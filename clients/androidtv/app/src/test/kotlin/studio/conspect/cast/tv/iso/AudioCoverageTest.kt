@@ -55,6 +55,21 @@ class AudioCoverageTest {
         assertFalse(coverage.covered())
     }
 
+    @Test fun overlappingTailCannotExtendSoundBeyondLastPictureEvenWhenMuxCountsMatch() {
+        for (span in listOf(127_998L, 128_000L, 128_002L)) {
+            val coverage = AudioCoverage()
+            coverage.video(0)
+            coverage.video(span)
+            coverage.audio(0)
+            coverage.audio(21_334)
+            coverage.audio(span - 21_333)
+            coverage.audio(span - 15_333) // entirely inside the previous packet up to the last picture
+            // 2 * 21,333 1/3 + 21,333 us; only the shortest span reaches half coverage.
+            assertEquals(span == 127_998L, coverage.covered())
+            assertEquals(span == 127_998L, coverage.matchesMux(2, 4))
+        }
+    }
+
     @Test fun packetBarelyInsideEitherPictureBoundaryCannotSupplyAWholePacket() {
         for (leading in listOf(true, false)) {
             val coverage = AudioCoverage()
