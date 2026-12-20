@@ -22268,6 +22268,7 @@ fn open_and_stream(
                 let ts = p.pts().or_else(|| p.dts())?;
                 i64::try_from(i128::from(ts) * 1_000_000_000 * tb_num / tb_den).ok()
             },
+            |(_, packet)| packet.size(),
             LIVE_PREBUFFER,
             LIVE_PREBUFFER_DEADLINE,
             stop,
@@ -23605,13 +23606,18 @@ const LIVE_PREBUFFER: Duration = Duration::from_secs(6);
 /// whatever has arrived.
 const LIVE_PREBUFFER_DEADLINE: Duration = Duration::from_secs(12);
 
+/// Stop pulling after the crossing packet. A large keyframe is retained intact.
+const LIVE_PREBUFFER_BYTES: usize = 32 * 1024 * 1024;
+
 /// Pull from `reader` until the queued packets span `target` of media (by
 /// `media_ns`, `None` for packets without a timestamp or of another stream),
-/// a terminal item arrives, `deadline` passes, or `stop` is raised. Returns the
+/// one read-ahead window or payload watermark is reached, a terminal item
+/// arrives, `deadline` passes, or `stop` is raised. Returns the
 /// items in order, for the caller to process before reading on.
 fn prebuffer<P>(
     reader: &PacketReader<P>,
     media_ns: impl Fn(&P) -> Option<i64>,
+    payload_bytes: impl Fn(&P) -> usize,
     target: Duration,
     deadline: Duration,
     stop: &AtomicBool,
@@ -23620,7 +23626,11 @@ fn prebuffer<P>(
     let end = Instant::now() + deadline;
     let want = i64::try_from(target.as_nanos()).unwrap_or(i64::MAX);
     let mut first: Option<i64> = None;
-    while !stop.load(Ordering::Acquire) {
+    let mut bytes = 0_usize;
+    while queued.len() < READ_AHEAD_PACKETS
+        && bytes < LIVE_PREBUFFER_BYTES
+        && !stop.load(Ordering::Acquire)
+    {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
@@ -23629,7 +23639,11 @@ fn prebuffer<P>(
             continue;
         };
         let span = match &item {
-            ReadItem::Packet(p) => media_ns(p).map(|t| t.saturating_sub(*first.get_or_insert(t))),
+            ReadItem::Packet(p) => {
+                // Count all routed packets, including untimed video and subtitles.
+                bytes = bytes.saturating_add(payload_bytes(p));
+                media_ns(p).map(|t| t.saturating_sub(*first.get_or_insert(t)))
+            }
             ReadItem::Eof | ReadItem::Error(_) => {
                 queued.push_back(item);
                 break;
@@ -31633,6 +31647,7 @@ mod packet_reader_tests {
         let got = prebuffer(
             &reader,
             |i: &usize| (*i != 3).then(|| i64::try_from(*i).unwrap() * 100_000_000),
+            |_| 1,
             Duration::from_secs(1),
             Duration::from_secs(5),
             &stop,
@@ -31657,6 +31672,80 @@ mod packet_reader_tests {
     }
 
     #[test]
+    fn prebuffer_bounds_untimed_flood_and_preserves_every_packet_through_error() {
+        let mut next = 0;
+        let reader = spawn_packet_reader("untimed", 3, move || {
+            let id = next;
+            next += 1;
+            Some(if id == 16 * super::READ_AHEAD_PACKETS {
+                ReadItem::Error("end of burst".into())
+            } else {
+                ReadItem::Packet(id)
+            })
+        })
+        .expect("spawn");
+        let mut pending = prebuffer(
+            &reader,
+            |id| match id % 3 {
+                0 => None,
+                1 => Some(0),
+                _ => Some(-1),
+            },
+            |_| 0,
+            super::LIVE_PREBUFFER,
+            super::LIVE_PREBUFFER_DEADLINE,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(pending.len(), super::READ_AHEAD_PACKETS);
+        for expected in 0..16 * super::READ_AHEAD_PACKETS {
+            let item = pending
+                .pop_front()
+                .or_else(|| reader.next(Duration::from_secs(2)));
+            assert!(matches!(item, Some(ReadItem::Packet(id)) if id == expected));
+        }
+        assert!(
+            matches!(reader.next(Duration::from_secs(2)),Some(ReadItem::Error(e)) if e=="end of burst")
+        );
+    }
+
+    #[test]
+    fn prebuffer_keeps_the_crossing_packet_even_without_media_time() {
+        let limit = super::LIVE_PREBUFFER_BYTES;
+        for sizes in [
+            vec![limit],
+            vec![limit + 1],
+            vec![limit - 1, 1],
+            vec![17, usize::MAX],
+        ] {
+            let mut packets = sizes.clone().into_iter().chain([42]);
+            let reader = spawn_packet_reader("payload", 2, move || {
+                Some(packets.next().map_or(ReadItem::Eof, ReadItem::Packet))
+            })
+            .expect("spawn");
+            let got = prebuffer(
+                &reader,
+                |_| None,
+                |n| *n,
+                super::LIVE_PREBUFFER,
+                super::LIVE_PREBUFFER_DEADLINE,
+                &AtomicBool::new(false),
+            );
+            assert_eq!(got.len(), sizes.len());
+            for (item, size) in got.into_iter().zip(sizes) {
+                assert!(matches!(item,ReadItem::Packet(n) if n==size));
+            }
+            assert!(matches!(
+                reader.next(Duration::from_secs(2)),
+                Some(ReadItem::Packet(42))
+            ));
+            assert!(matches!(
+                reader.next(Duration::from_secs(2)),
+                Some(ReadItem::Eof)
+            ));
+        }
+    }
+
+    #[test]
     fn prebuffer_gives_up_at_the_deadline_or_a_terminal_item() {
         let reader = spawn_packet_reader("t", 4, move || {
             std::thread::sleep(Duration::from_millis(20));
@@ -31668,6 +31757,7 @@ mod packet_reader_tests {
         let got = prebuffer(
             &reader,
             |_| Some(0),
+            |_| 0,
             Duration::from_secs(6),
             Duration::from_millis(200),
             &stop,
@@ -31691,6 +31781,7 @@ mod packet_reader_tests {
         let got = prebuffer(
             &eof,
             |_| Some(0),
+            |_| 0,
             Duration::from_secs(6),
             Duration::from_secs(5),
             &stop,
