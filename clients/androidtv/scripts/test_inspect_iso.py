@@ -13,6 +13,27 @@ import inspect_iso as iso
 
 
 class TimingTests(unittest.TestCase):
+    def test_single_frame_loss_visible_even_at_acceptable_average_rate(self):
+        stats = iso.PictureStats('1/90000')
+        for index in range(61):
+            if index != 30:
+                stats.add(index * 3000)
+        report = stats.summary()
+        self.assertTrue(report['cadence_in_target'])
+        self.assertEqual(report['gaps_over_50ms'], 1)
+        self.assertEqual(report['gaps_over_100ms'], 0)
+        self.assertEqual(report['max_interval_us_ceil'], 66667)
+
+    def test_gap_counts_use_strict_thresholds_without_rounding(self):
+        stats = iso.PictureStats('1/27000000')
+        pts = 10**17
+        stats.add(pts)
+        for delta in (1349999, 1350000, 1350001, 2700000, 2700001):
+            pts += delta
+            stats.add(pts)
+        self.assertEqual(stats.summary()['gaps_over_50ms'], 3)
+        self.assertEqual(stats.summary()['gaps_over_100ms'], 1)
+
     def test_nonpositive_or_fractional_minimum_rejected_before_open(self):
         for seconds in (0, -1, 0.5, True):
             with self.assertRaises(ValueError):

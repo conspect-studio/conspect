@@ -18,6 +18,7 @@ class PictureStats:
         if self.scale <= 0:
             raise ValueError('invalid time base')
         self.count = self.maximum = self.gaps = self.repeats = self.regressions = 0
+        self.over_50ms = 0
         self.first = self.last = None
 
     def add(self, pts):
@@ -28,6 +29,7 @@ class PictureStats:
             self.regressions += delta < 0
             self.repeats += delta == 0
             self.maximum = max(self.maximum, delta)
+            self.over_50ms += delta * self.scale.numerator * 20 > self.scale.denominator
             self.gaps += delta * self.scale.numerator * 10 > self.scale.denominator
         self.count += 1
         self.last = pts
@@ -42,7 +44,8 @@ class PictureStats:
                     picture_span_us_floor=math.floor(span * 1_000_000), minimum_span_seconds=minimum_span,
                     minimum_span_met=None if minimum_span is None else span >= minimum_span,
                     max_interval_us_ceil=-(-interval.numerator // interval.denominator),
-                    gaps_over_100ms=self.gaps, repeats=self.repeats, regressions=self.regressions,
+                    gaps_over_50ms=self.over_50ms, gaps_over_100ms=self.gaps,
+                    repeats=self.repeats, regressions=self.regressions,
                     cadence_in_target=29 <= rate <= 31 and not (self.gaps or self.repeats or self.regressions))
 
 

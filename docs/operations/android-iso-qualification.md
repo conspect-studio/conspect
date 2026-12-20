@@ -99,6 +99,14 @@ or half the span uncovered, whichever is smaller, fails. Inspect even smaller
 gaps. Silent samples still count as covered. Check intended duration, orientation,
 actual sound, synchronization, recovery and receiver output independently.
 
+`gaps_over_50ms` counts decoded picture intervals longer than 1.5 nominal frames
+at 30 fps. It includes all `gaps_over_100ms`. Only the latter count fails the
+interval target. Check both counts before estimating drift: a 66.7 ms gap can
+coexist with an acceptable average rate. Never fit across that gap. The private
+Android timing record uses the 50 ms threshold in extractor order, not decoded
+picture order. Reordering and time-base rounding can make the counts differ;
+neither count alone proves camera frame loss.
+
 For a microphone trial with a deliberate, clearly audible marker, add
 `--require-signal` to the command above. This optional screen requires at least
 one decoded audio peak at or above −40 dBFS within the picture span. A tone
