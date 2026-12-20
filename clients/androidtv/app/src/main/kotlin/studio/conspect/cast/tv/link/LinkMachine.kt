@@ -67,7 +67,11 @@ object LinkMachine {
         is LinkEvent.Stop -> stop(s, e.reason)
         is LinkEvent.ClearDenial -> Transition(s.copy(denied = s.denied - e.key))
         is LinkEvent.Revoked -> revoke(s, e.instanceIds, e.approvalIds)
-        LinkEvent.Booted -> Transition(s.copy(active = null)) // no sensor, no resume, nothing started
+        // Only durable link information survives boot. Presence, pending offers,
+        // review evidence and capture choices belong to the previous session.
+        LinkEvent.Booted -> Transition(LinkState(
+            grant = s.grant, denied = s.denied, revokedApprovals = s.revokedApprovals,
+        ))
         LinkEvent.Forget -> forget(s)
     }
 
