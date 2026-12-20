@@ -810,3 +810,85 @@ async fn direct_report_handoff_keeps_the_existing_stream_until_engine_stop() {
     assert!(rig.state.cast_streams.list().is_empty());
     assert_eq!(wait_for_frame(&sent, "STOP").await["sessionId"], "s-1");
 }
+
+#[tokio::test]
+async fn maintained_session_recovers_with_fresh_grant_until_cancelled() {
+    let first = rig();
+    let mut body = start_body(Some(serde_json::json!({"bus":"program"})));
+    body["maintain"] = true.into();
+    let (code, session) = start(&first, OPERATOR_TOKEN, body.clone()).await;
+    assert_eq!(code, StatusCode::CREATED, "{session}");
+    assert_eq!(session["maintain"], true);
+    let id = session["id"].as_str().unwrap();
+    let token = token_of_only_stream(&first.state);
+    let (code, _) = start(&first, OPERATOR_TOKEN, body).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let file = first
+        .state
+        .boot_model
+        .as_ref()
+        .unwrap()
+        .state_dir()
+        .join("cast-intents.json");
+    let journal = std::fs::read_to_string(&file).unwrap();
+    assert!(!journal.contains(&token) && !journal.contains(OPERATOR_TOKEN));
+    // New registry, new actor, same on-disk desired state. The scripted receiver
+    // has another sender: verify the worker reports busy without touching it.
+    let second = rig();
+    let dir = second.state.boot_model.as_ref().unwrap().state_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cast-intents.json"), &journal).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        while second.state.cast_sessions.maintenance.retry(id).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        second
+            .state
+            .cast_sessions
+            .maintenance
+            .retry(id)
+            .unwrap()
+            .reason,
+        "busy"
+    );
+    assert_ne!(token_of_only_stream(&second.state), token);
+    let r = send(
+        &second.router,
+        delete(&format!("/api/v1/cast/sessions/{id}"), OPERATOR_TOKEN),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(second.state.cast_streams.list().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("cast-intents.json")).unwrap(),
+        "[]"
+    );
+    assert!(!sent_payloads(&second.sent)
+        .iter()
+        .any(|(_, msg)| matches!(msg["type"].as_str(), Some("STOP" | "LOAD" | "LAUNCH"))));
+    let denied = rig();
+    let dir = denied.state.boot_model.as_ref().unwrap().state_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&journal).unwrap();
+    saved[0]["owner"] = "key:removed".into();
+    std::fs::write(dir.join("cast-intents.json"), saved.to_string()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        while denied.state.cast_sessions.maintenance.retry(id).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(denied.state.cast_streams.list().is_empty());
+    assert_eq!(sent_payloads(&denied.sent).len(), 0);
+    let r = send(
+        &denied.router,
+        delete(&format!("/api/v1/cast/sessions/{id}"), OPERATOR_TOKEN),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+}

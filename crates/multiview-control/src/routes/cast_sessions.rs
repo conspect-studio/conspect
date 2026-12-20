@@ -61,12 +61,16 @@ const CAST_SESSION_KIND: &str = "cast-session";
 /// teardown is a couple of small writes on an open channel — two seconds is
 /// generous; a wedged channel is aborted at the window so `DELETE` stays
 /// bounded.
+pub(crate) mod maintain;
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The `POST /api/v1/cast/sessions` request body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct StartCastSessionRequest {
+    /// Restore this feed after engine restart. Requires a durable identity.
+    #[serde(default)]
+    pub maintain: bool,
     /// The device authority to dial: `host[:port]`, IPv6 bracketed
     /// (`[2001:db8::20]:8009`); the CASTV2 port 8009 is the default when
     /// omitted (Cast **groups** advertise non-default ports — give the
@@ -105,6 +109,16 @@ pub struct StartCastSessionRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CastSessionDoc {
+    /// Whether the engine retains this assignment across restarts.
+    #[serde(default)]
+    pub maintain: bool,
+    /// Feed requested by the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="openapi", schema(value_type=Option<Object>))]
+    pub feed: Option<multiview_config::VideoFeed>,
+    /// Real retry deadline, not a browser-side estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<crate::devices::cast::maintenance::Retry>,
     /// The runtime session id (`cast-session-…`, UUID-fresh per start).
     pub id: String,
     /// The operator-facing name, if given.
@@ -192,7 +206,17 @@ fn doc(state: &AppState, record: CastSessionRecord) -> CastSessionDoc {
         .as_deref()
         .and_then(|id| state.cast_streams.get(id))
         .and_then(|(view, _token)| view.last_report);
+    let intent = state.cast_sessions.maintenance.get(&record.id);
     CastSessionDoc {
+        maintain: intent.is_some(),
+        retry: state.cast_sessions.maintenance.retry(&record.id),
+        feed: intent.map(|i| i.feed).or_else(|| {
+            record
+                .stream_id
+                .as_deref()
+                .and_then(|id| state.cast_streams.get(id))
+                .map(|(v, _)| v.feed.video_feed())
+        }),
         id: record.id,
         name: record.name,
         address: record.address,
@@ -305,6 +329,9 @@ pub(crate) async fn start_cast_session(
     Json(request): Json<StartCastSessionRequest>,
 ) -> ControlResult<Response> {
     principal.role.require(Action::Write)?;
+    if request.maintain {
+        return maintain::create(state, principal, origin, request).await;
+    }
     if request.handoff_stream.is_some() || request.receiver_session.is_some() {
         return handoff(&state, &principal, request).await;
     }
@@ -479,7 +506,7 @@ async fn start_stream_session(
             Ok(minted) => minted,
             Err(refused) => return Ok(refused),
         };
-    register_stream_session(state, principal, request, &base, minted).await
+    register_stream_session(state, principal, request, &base, minted, None).await
 }
 
 async fn handoff(
@@ -548,6 +575,7 @@ async fn handoff(
             &request,
             &base,
             crate::routes::cast_streams::Minted { view, token },
+            None,
         )
         .await
     })
@@ -595,6 +623,7 @@ async fn register_stream_session(
     request: &StartCastSessionRequest,
     base: &str,
     minted: crate::routes::cast_streams::Minted,
+    desired_id: Option<String>,
 ) -> ControlResult<Response> {
     use crate::devices::cast::media::{CastMediaTarget, HlsSegmentFormat};
     use crate::devices::cast::protocol::DEFAULT_LOAD_TITLE;
@@ -604,7 +633,7 @@ async fn register_stream_session(
     let url = format!("{base}/cast/{}/master.m3u8", minted.token);
     let media_url = redact_cast_url(&url);
     let app_id = receiver_id(state);
-    let id = format!("cast-session-{}", uuid::Uuid::new_v4());
+    let id = desired_id.unwrap_or_else(|| format!("cast-session-{}", uuid::Uuid::new_v4()));
     let device: Result<multiview_config::Device, _> = serde_json::from_value(serde_json::json!({
         "id": id,
         "display_name": request.name,
@@ -699,7 +728,7 @@ async fn register_stream_session(
 /// cast sweep; never awaits a device on the caller's path (the graceful
 /// join runs in its own task).
 pub(crate) fn reap_streamless_sessions(state: &AppState) {
-    let orphans: Vec<String> = state
+    let orphans: Vec<_> = state
         .cast_sessions
         .list()
         .into_iter()
@@ -709,10 +738,10 @@ pub(crate) fn reap_streamless_sessions(state: &AppState) {
                 .as_deref()
                 .is_some_and(|stream| state.cast_streams.get(stream).is_none())
         })
-        .map(|record| record.id)
+        .filter_map(|record| record.stream_id.map(|stream| (record.id, stream)))
         .collect();
-    for id in orphans {
-        if state.cast_sessions.remove(&id).is_none() {
+    for (id, stream) in orphans {
+        if !state.cast_sessions.retire(&id, &stream) {
             continue;
         }
         let _dispatched = state.device_pollers.dispatch(&id, PollerControl::StopCast);
@@ -726,6 +755,7 @@ pub(crate) fn reap_streamless_sessions(state: &AppState) {
             task_state.device_pollers.clear_tombstone(&id);
             task_state.device_status.forget(&id);
             task_state.device_drivers.forget(&id);
+            task_state.cast_sessions.retired(&id);
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             drop(runtime.spawn(finish));
@@ -766,13 +796,20 @@ pub(crate) async fn list_cast_sessions(
     // the address/media-URL of) sessions it cannot fetch. The same
     // `authorize_object` predicate the per-object handlers use; an unscoped
     // principal (admin/unrestricted operator) keeps every row.
-    let sessions = state
+    let mut sessions: Vec<_> = state
         .cast_sessions
         .list()
         .into_iter()
         .filter(|record| crate::auth::authorize_object(&principal, &record.id).is_ok())
         .map(|record| doc(&state, record))
         .collect();
+    for intent in state.cast_sessions.maintenance.all() {
+        if !sessions.iter().any(|s| s.id == intent.id)
+            && crate::auth::authorize_object(&principal, &intent.id).is_ok()
+        {
+            sessions.push(maintain::pending(&state, intent));
+        }
+    }
     Ok(Json(sessions))
 }
 
@@ -801,6 +838,11 @@ pub(crate) async fn get_cast_session(
     crate::auth::authorize_object(&principal, &id)?;
     crate::cast_streams::lifecycle::sweep_now(&state);
     reap_streamless_sessions(&state);
+    if let Some(intent) = state.cast_sessions.maintenance.get(&id) {
+        if state.cast_sessions.get(&id).is_none() {
+            return Ok(Json(maintain::pending(&state, intent)));
+        }
+    }
     let record = state
         .cast_sessions
         .get(&id)
@@ -841,6 +883,31 @@ pub(crate) async fn stop_cast_session(
 ) -> ControlResult<StatusCode> {
     principal.role.require(Action::Write)?;
     crate::auth::authorize_object(&principal, &id)?;
+    if state.cast_sessions.maintenance.get(&id).is_some() {
+        return tokio::spawn(async move {
+            let _guard = state.cast_sessions.transitions.lock().await;
+            state
+                .cast_sessions
+                .maintenance
+                .remove(&id)
+                .await
+                .map_err(|_| ControlError::Conflict("Could not cancel automatic retries".into()))?;
+            if state.cast_sessions.get(&id).is_none() {
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            stop_live(&state, &principal, id).await
+        })
+        .await
+        .map_err(|_| ControlError::Conflict("Stop interrupted".into()))?;
+    }
+    stop_live(&state, &principal, id).await
+}
+
+async fn stop_live(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
+) -> ControlResult<StatusCode> {
     let record = state
         .cast_sessions
         .remove(&id)
@@ -856,7 +923,7 @@ pub(crate) async fn stop_cast_session(
     // The session owns its cast stream: revoked once the receiver was told
     // to STOP (so the TV ends on the STOP, not on a 404 first).
     if let Some(stream_id) = record.stream_id.as_deref() {
-        revoke_stream(&state, stream_id);
+        revoke_stream(state, stream_id);
     }
     // The id is UUID-fresh and never reused: clear its tombstone so the set
     // stays bounded under churning ad-hoc sessions (the tombstone's job —

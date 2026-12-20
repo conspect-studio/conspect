@@ -738,3 +738,9 @@
  .production-desk[data-dense=true] .bd-wall-tile>small,
  .production-desk[data-dense=true] .bd-wall-tile>span:last-child{height:auto;min-height:14px;line-height:12px;padding:1px 3px;white-space:nowrap}
 }
+
+/* Keep the active tab clear of health when the Cast launcher is present. */
+@media(min-width:1280px) and (max-width:1439px){
+ .bd-top:has(.bd-cast-launcher) .bd-brand small{display:none}
+ .bd-top:has(.bd-cast-launcher) .bd-health [role=status]>:nth-child(n+2){display:none}
+}

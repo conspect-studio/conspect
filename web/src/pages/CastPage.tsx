@@ -1,120 +1,219 @@
-// Cast — two ways to show the engine on a Google Cast / Chromecast receiver:
+// Cast — show a feed on one or more displays (Google Cast / Chromecast).
 //
-//   * "Cast from this browser" (`../cast/BrowserCastSection`): this Chrome or
-//     Edge is the Cast sender; the TV fetches a token URL from a cast output.
-//   * "Cast from the engine (same network)", below: the engine dials the
-//     receiver itself (ADR-M011).
-//
-// Engine side: an operator casts a running output's rendition to a Cast receiver on the
-// network as an EPHEMERAL session, then optionally promotes it to a permanent
-// managed device. Discovered Cast receivers come from the shared discovery
-// inventory (driver_kind === 'cast'); the live ephemeral session list is POLLED
-// (the cast.session.started/.removed realtime events live on a separate lane, so
-// this surface refetches — a live-WS upgrade is a later drop-in). Volume is a
-// 202 command: the applied level lands on the realtime stream, surfaced here as
-// the accepted operation id.
+// Three views in one route:
+//   * overview  — "Your displays": every engine session with plain status, a
+//     live reconnect countdown and per-row actions (`../cast/DisplayList`).
+//   * start     — choose one feed, one or more displays, optional auto-reconnect.
+//   * browser   — "Cast from this browser" (`../cast/BrowserCastSection`).
+// The engine owns engine sessions (ADR-M011): they continue after this page
+// closes. The session list is polled; retries carry their own countdown.
 import { useEffect, useMemo, useState } from 'react';
 import type { JSX } from 'react';
-import { Trans, useLingui } from '@lingui/react/macro';
-import { Cast, RefreshCw, Save, Trash2, Volume2 } from 'lucide-react';
+import { Plural, Trans, useLingui } from '@lingui/react/macro';
+import { useQueryClient } from '@tanstack/react-query';
 
 import {
   useCastSessions,
-  useSaveCastSession,
-  useSetCastVolume,
   useStartCastSession,
   useStopCastSession,
 } from '../api/cast-sessionsQueries';
 import type { CastSession } from '../api/cast-sessionsQueries';
-import { DISCOVERY_INVENTORY_QUERY_KEY, useDiscoveredInventory } from '../devices/queries';
-import { scanDevices } from '../devices/api';
-import { useQueryClient } from '@tanstack/react-query';
 import { feedFromKey } from '../api/outputRouting';
 import { BrowserCastSection } from '../cast/BrowserCastSection';
 import { CastFeedPicker, useFeedOptions } from '../cast/CastFeedPicker';
-import { formatAgo } from '../cast/castFormat';
-import { parseReceiverReport, receiverErrorCodes } from '../cast/castReport';
+import { displayStatus, unescapeDnsName, sessionName, feedLabelOf } from '../cast/castDisplays';
+import { DisplayList } from '../cast/DisplayList';
+import { DisplaySettingsDialog } from '../cast/DisplaySettingsDialog';
+import { feedKey } from '../api/outputRouting';
 import { PageHeader } from '../components/PageHeader';
-import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '../components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
 import { toast } from '../components/ui/use-toast';
+import { scanDevices } from '../devices/api';
+import { DISCOVERY_INVENTORY_QUERY_KEY, useDiscoveredInventory } from '../devices/queries';
 
-/** The start-cast dialog draft. */
-interface StartDraft {
-  readonly address: string;
+type View = 'overview' | 'start' | 'browser';
+
+/** A display the operator can pick: discovered on the network, or typed in by address. */
+interface Candidate {
+  readonly key: string;
   readonly name: string;
-  readonly output: string;
-  /** The feed select value (`bus:program`, `src:<id>`, `aux:<layout>`). */
-  readonly feed: string;
+  readonly address: string;
+  readonly model: string | null;
 }
 
-/** The engine-side session state line: player state, idle reason, receiver report. */
-function sessionStateLine(session: CastSession): string | null {
-  const parts: string[] = [];
-  if (typeof session.player_state === 'string' && session.player_state !== '') parts.push(session.player_state);
-  if (typeof session.idle_reason === 'string' && session.idle_reason !== '') parts.push(session.idle_reason);
-  const report = parseReceiverReport(session.last_report?.report);
-  if (report !== null) {
-    if (report.width !== null && report.height !== null) parts.push(`${String(report.width)}×${String(report.height)}`);
-    if (report.latencyS !== null) parts.push(`${report.latencyS.toFixed(1)} s`);
-    const codes = report.state === 'error' ? receiverErrorCodes(report.error) : null;
-    if (report.error?.message !== null && report.error?.message !== undefined) parts.push(report.error.message);
-    if (codes !== null) parts.push(codes);
-  }
-  return parts.length === 0 ? null : parts.join(' · ');
-}
-
-/** The save-as-device dialog draft (keyed to a session). */
-interface SaveDraft {
-  readonly session: CastSession;
-  readonly deviceId: string;
-  readonly displayName: string;
-}
-
-/** The volume dialog draft (keyed to a session). */
-interface VolumeDraft {
-  readonly session: CastSession;
-  readonly levelPercent: string;
-}
-
-/** The cast-session management page. */
 export function CastPage(): JSX.Element {
-  const { t, i18n } = useLingui();
-  const [nowMs] = useState(() => Date.now());
+  const initialFeed = new URLSearchParams(window.location.search).get('feed');
+  const [view, setView] = useState<View>(initialFeed === null ? 'overview' : 'start');
+  const [feedKeyState, setFeedKey] = useState(initialFeed ?? 'bus:program');
+  const [castAgain, setCastAgain] = useState<CastSession | null>(null);
   const sessions = useCastSessions();
+  const stop = useStopCastSession();
+  const { t } = useLingui();
+  const feedOptions = useFeedOptions();
+  const [settings, setSettings] = useState<CastSession | null>(null);
+  const [pendingStop, setPendingStop] = useState<CastSession | null>(null);
+  const live: readonly CastSession[] = useMemo(() => sessions.data ?? [], [sessions.data]);
+
+  const confirmStop = (): void => {
+    const target = pendingStop;
+    if (target === null) return;
+    setPendingStop(null);
+    stop.mutate(target.id, {
+      onSuccess: (): void => { toast({ title: t`Stopped` }); },
+      onError: (error): void => { toast({ title: t`Could not stop the cast`, description: error.message, variant: 'destructive' }); },
+    });
+  };
+
+  if (view === 'start') {
+    return (
+      <StartView
+        feedOptions={feedOptions}
+        feedKeyValue={feedKeyState}
+        onFeed={setFeedKey}
+        sessions={live}
+        previous={castAgain}
+        onDone={(): void => { setCastAgain(null); setView('overview'); }}
+      />
+    );
+  }
+  if (view === 'browser') {
+    return (
+      <>
+        <PageHeader
+          title={<Trans>Cast from this browser</Trans>}
+          description={<Trans>If you close this page, you may lose control of playback.</Trans>}
+          actions={<Button variant="outline" className="min-h-11" onClick={(): void => { setView('overview'); }}><Trans>Back to Cast</Trans></Button>}
+        />
+        <BrowserCastSection />
+      </>
+    );
+  }
+
+  const stopName = pendingStop === null ? '' : sessionName(pendingStop);
+  const stopFeed = pendingStop === null ? null : feedLabelOf(pendingStop.feed, feedOptions);
+  const cancellingRetries = pendingStop?.retry !== null && pendingStop?.retry !== undefined;
+  const removing = pendingStop !== null && !cancellingRetries && (pendingStop.player_state === 'idle' || pendingStop.player_state === 'no-media');
+  return (
+    <>
+      <PageHeader
+        title={<Trans>Cast</Trans>}
+        description={<Trans>The engine controls these displays, even when you close this page.</Trans>}
+        actions={<Button className="min-h-11" onClick={(): void => { setCastAgain(null); setView('start'); }}><Trans>Start a cast</Trans></Button>}
+      />
+      <section aria-labelledby="cast-displays" className="mb-6 grid gap-3">
+        <h2 id="cast-displays" className="text-lg font-semibold"><Trans>Your displays</Trans></h2>
+        {sessions.isPending ? (
+          <div role="status" aria-live="polite" className="rounded-xl border bg-card p-6 text-sm text-muted-foreground">
+            <Trans>Loading your displays…</Trans>
+          </div>
+        ) : sessions.isError ? (
+          <div role="alert" className="grid gap-3 rounded-xl border border-destructive bg-card p-6 text-sm">
+            <p><Trans>We couldn’t load your displays.</Trans> <span className="text-muted-foreground">{sessions.error.message}</span></p>
+            <p><Trans>Playback may continue. Try again to refresh display status.</Trans></p>
+            <Button variant="outline" className="min-h-11 w-fit" onClick={(): void => { void sessions.refetch(); }}><Trans>Try again</Trans></Button>
+          </div>
+        ) : live.length === 0 ? (
+          <EmptyDisplays onStart={(): void => { setView('start'); }} />
+        ) : (
+          <DisplayList
+            sessions={live}
+            feedOptions={feedOptions}
+            stopping={stop.isPending}
+            onSettings={setSettings}
+            onStop={setPendingStop}
+            onCastAgain={(session): void => {
+              setCastAgain(session);
+              if (session.feed !== null && session.feed !== undefined) setFeedKey(feedKey(session.feed));
+              setView('start');
+            }}
+          />
+        )}
+      </section>
+      <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+        <p className="text-muted-foreground">
+          {live.length === 0 ? <Trans>Try your browser if the engine can’t find your display.</Trans> : <Trans>Stop ends playback on the display and cancels retries.</Trans>}
+        </p>
+        <Button variant="link" className="min-h-11" onClick={(): void => { setView('browser'); }}><Trans>Cast from this browser →</Trans></Button>
+      </div>
+
+      <DisplaySettingsDialog session={live.find((s) => s.id === settings?.id) ?? null} onClose={(): void => { setSettings(null); }} />
+
+      <Dialog open={pendingStop !== null} onOpenChange={(open): void => { if (!open) setPendingStop(null); }}>
+        <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-xl [overflow-wrap:anywhere]">
+          <DialogHeader>
+            <DialogTitle>
+              {cancellingRetries ? <Trans>Cancel retries for <span lang="" dir="auto">{stopName}</span>?</Trans> : removing ? <Trans>Remove <span lang="" dir="auto">{stopName}</span>?</Trans> : <Trans>Stop casting to <span lang="" dir="auto">{stopName}</span>?</Trans>}
+            </DialogTitle>
+            <DialogDescription>
+              {cancellingRetries ? <Trans>The engine will stop trying to reconnect this display. Other displays are unaffected.</Trans> : removing
+                ? <Trans>This removes the display from the list.</Trans>
+                : stopFeed !== null
+                  ? <Trans>This ends {stopFeed} on this display and cancels automatic retries. Other displays stay on air.</Trans>
+                  : <Trans>This ends playback on this display and cancels automatic retries. Other displays stay on air.</Trans>}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" className="min-h-11" onClick={(): void => { setPendingStop(null); }}>
+              {cancellingRetries ? <Trans>Keep trying</Trans> : removing ? <Trans>Cancel</Trans> : <Trans>Keep playing</Trans>}
+            </Button>
+            <Button variant="destructive" className="min-h-11 bg-red-800 text-white hover:bg-red-900" onClick={confirmStop}>
+              {removing ? <Trans>Remove</Trans> : cancellingRetries ? <Trans>Cancel retries</Trans> : <Trans>Stop casting</Trans>}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
+
+function EmptyDisplays({ onStart }: { readonly onStart: () => void }): JSX.Element {
+  return (
+    <div className="rounded-xl border bg-card p-8 text-center">
+      <p className="font-semibold"><Trans>No displays yet</Trans></p>
+      <p className="mx-auto mt-1 max-w-md text-sm text-muted-foreground">
+        <Trans>Start a cast to show a feed on a TV or display on your network.</Trans>
+      </p>
+      <Button className="mt-4 min-h-11" onClick={onStart}><Trans>Start a cast</Trans></Button>
+    </div>
+  );
+}
+
+function StartView({
+  feedOptions,
+  feedKeyValue,
+  onFeed,
+  sessions,
+  previous,
+  onDone,
+}: {
+  readonly feedOptions: ReturnType<typeof useFeedOptions>;
+  readonly feedKeyValue: string;
+  readonly onFeed: (key: string) => void;
+  readonly sessions: readonly CastSession[];
+  readonly previous: CastSession | null;
+  readonly onDone: () => void;
+}): JSX.Element {
+  const { t } = useLingui();
+  const queryClient = useQueryClient();
   const discovery = useDiscoveredInventory();
   const start = useStartCastSession();
   const stop = useStopCastSession();
-  const save = useSaveCastSession();
-  const volume = useSetCastVolume();
-  const feedOptions = useFeedOptions();
-  const queryClient = useQueryClient();
-  const [startDraft, setStartDraft] = useState<StartDraft | null>(null);
-  const [saveDraft, setSaveDraft] = useState<SaveDraft | null>(null);
-  const [volumeDraft, setVolumeDraft] = useState<VolumeDraft | null>(null);
-  const [pendingStop, setPendingStop] = useState<CastSession | null>(null);
-  const [selectedReceivers, setSelectedReceivers] = useState<string[]>([]);
-  const [batchPending, setBatchPending] = useState(false);
-  const [feedKey, setFeedKey] = useState(() => new URLSearchParams(window.location.search).get('feed') ?? 'bus:program');
-  const selectedFeed = feedOptions.find((option) => option.key === feedKey) ?? feedOptions[0];
+  const presetAddress = previous?.address ?? null;
   const [scanPending, setScanPending] = useState(true);
   const [scan, setScan] = useState(0);
-  const [progress, setProgress] = useState('');
-  const [failures, setFailures] = useState<string[]>([]);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [manual, setManual] = useState<Candidate[]>(previous === null ? [] : [{ key: `addr:${previous.address}`, address: previous.address, name: sessionName(previous), model: null }]);
+  const [selected, setSelected] = useState<string[]>(presetAddress === null ? [] : [`addr:${presetAddress}`]);
+  const [maintain, setMaintain] = useState(previous?.maintain === true);
+  const [adding, setAdding] = useState(false);
+  const [address, setAddress] = useState(presetAddress ?? '');
+  const [addName, setAddName] = useState('');
+  const [pending, setPending] = useState(false);
+  const [failures, setFailures] = useState<string[]>([]);
 
-  // Ask the engine for a fresh mDNS browse when the page opens; the rows land
-  // in the inventory once the scan's budget has passed.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let live = true;
@@ -129,7 +228,7 @@ export function CastPage(): JSX.Element {
       .catch((error: unknown) => {
         if (!live) return;
         setScanPending(false);
-        setScanError(error instanceof Error ? error.message : t`Could not start discovery scan`);
+        setScanError(error instanceof Error ? error.message : t`Could not start the search`);
       });
     return (): void => {
       live = false;
@@ -137,601 +236,162 @@ export function CastPage(): JSX.Element {
     };
   }, [queryClient, scan, t]);
 
-  const refreshReceivers = (): void => {
-    setScanPending(true);
-    setScanError(null);
-    setScan((count) => count + 1);
-  };
-
-  const liveSessions = useMemo<CastSession[]>(() => sessions.data ?? [], [sessions.data]);
-  // Discovered Cast receivers only (driver_kind === 'cast').
-  const castDevices = useMemo(
-    () => (discovery.data ?? []).filter((service) => service.driverKind === 'cast'),
+  const feedValue = feedOptions.find((o) => o.key === feedKeyValue)?.key ?? feedOptions[0]?.key ?? 'bus:program';
+  const feedLabel = feedOptions.find((o) => o.key === feedValue)?.label ?? '';
+  const discovered: Candidate[] = useMemo(
+    () => (discovery.data ?? [])
+      .filter((service) => service.driverKind === 'cast')
+      .map((service) => ({
+        key: `addr:${service.primaryAddress}`,
+        name: unescapeDnsName(service.txt.fn ?? service.name),
+        address: service.primaryAddress,
+        model: service.txt.md === undefined ? null : unescapeDnsName(service.txt.md),
+      })),
     [discovery.data],
   );
+  const candidates = [...discovered, ...manual.filter((m) => !discovered.some((d) => d.address === m.address))];
+  const casting = (address: string): boolean => sessions.some((s) => s.address === address && (previous?.id !== s.id || !['problem', 'stopped'].includes(displayStatus(s))));
+  const chosen = candidates.filter((c) => selected.includes(c.key) && !casting(c.address));
+  const feed = feedFromKey(feedValue);
 
-  const openStart = (address = '', name = '', feed = ''): void => {
-    setStartDraft({ address, name, output: '', feed });
+  const addManual = (): void => {
+    const trimmed = address.trim();
+    if (trimmed === '') {
+      toast({ title: t`Enter the display’s address`, variant: 'destructive' });
+      return;
+    }
+    const key = `addr:${trimmed}`;
+    if (!candidates.some((c) => c.key === key)) {
+      setManual((current) => [...current, { key, name: addName.trim() === '' ? trimmed : addName.trim(), address: trimmed, model: null }]);
+    }
+    setSelected((current) => (current.includes(key) ? current : [...current, key]));
+    setAddress('');
+    setAddName('');
+    setAdding(false);
   };
 
-  const targets = castDevices.filter((service) => selectedReceivers.includes(service.key)
-    && !liveSessions.some((session) => session.address === service.primaryAddress));
-  const castSelected = async (): Promise<void> => {
-    if (batchPending || !selectedFeed || targets.length === 0) return;
-    const feed = feedFromKey(selectedFeed.key);
-    if (feed === undefined) return;
-    setBatchPending(true);
+  const submit = async (): Promise<void> => {
+    if (pending || feed === undefined || chosen.length === 0) return;
+    setPending(true);
     setFailures([]);
     const retry: string[] = [];
     const errors: string[] = [];
-    // Let the first take settle before other TVs share its encoder.
-    for (const service of targets) {
-      const name = service.txt.fn ?? service.name;
-      setProgress(name);
+    // One at a time so the first take settles before other displays share its encoder.
+    for (const candidate of chosen) {
       try {
-        await start.mutateAsync({ address: service.primaryAddress, name, feed });
+        if (candidate.address === presetAddress && previous !== null && sessions.some((s) => s.id === previous.id)) {
+          await stop.mutateAsync(previous.id);
+        }
+        await start.mutateAsync({ address: candidate.address, name: candidate.name, feed, ...(maintain ? { maintain: true } : {}) });
       } catch (error) {
-        retry.push(service.key);
-        errors.push(`${name}: ${error instanceof Error ? error.message : t`Could not start the cast session`}`);
+        retry.push(candidate.key);
+        errors.push(`${candidate.name}: ${error instanceof Error ? error.message : t`Could not start`}`);
       }
     }
-    setProgress('');
-    setBatchPending(false);
-    setSelectedReceivers(retry);
+    setPending(false);
+    setSelected(retry);
     setFailures(errors);
-    const successes = targets.length - retry.length;
-    toast({ title: t`Engine sessions requested: ${successes}` });
-  };
-
-  const submitStart = (): void => {
-    if (startDraft === null) {
-      return;
-    }
-    const address = startDraft.address.trim();
-    if (address === '') {
-      toast({ title: t`A receiver address is required`, variant: 'destructive' });
-      return;
-    }
-    const name = startDraft.name.trim();
-    const output = startDraft.output.trim();
-    const feed = startDraft.feed === '' ? undefined : feedFromKey(startDraft.feed);
-    start.mutate(
-      {
-        address,
-        ...(name !== '' ? { name } : {}),
-        ...(output !== '' ? { output } : {}),
-        ...(feed !== undefined ? { feed } : {}),
-      },
-      {
-        onSuccess: (session): void => {
-          toast({ title: t`Cast session started`, description: session.id });
-          setStartDraft(null);
-        },
-        onError: (error): void => {
-          toast({
-            title: t`Could not start the cast session`,
-            description: error.message,
-            variant: 'destructive',
-          });
-        },
-      },
-    );
-  };
-
-  const submitSave = (): void => {
-    if (saveDraft === null) {
-      return;
-    }
-    const deviceId = saveDraft.deviceId.trim();
-    if (deviceId === '') {
-      toast({ title: t`A device id is required`, variant: 'destructive' });
-      return;
-    }
-    const displayName = saveDraft.displayName.trim();
-    save.mutate(
-      {
-        id: saveDraft.session.id,
-        request: {
-          device_id: deviceId,
-          ...(displayName !== '' ? { display_name: displayName } : {}),
-        },
-      },
-      {
-        onSuccess: (resource): void => {
-          toast({ title: t`Saved as device`, description: resource.id });
-          setSaveDraft(null);
-        },
-        onError: (error): void => {
-          toast({
-            title: t`Could not save as a device`,
-            description: error.message,
-            variant: 'destructive',
-          });
-        },
-      },
-    );
-  };
-
-  const submitVolume = (): void => {
-    if (volumeDraft === null) {
-      return;
-    }
-    const level = Number.parseInt(volumeDraft.levelPercent, 10);
-    if (!Number.isFinite(level) || level < 0 || level > 100) {
-      toast({ title: t`Volume must be between 0 and 100`, variant: 'destructive' });
-      return;
-    }
-    volume.mutate(
-      { id: volumeDraft.session.id, request: { level_percent: level } },
-      {
-        onSuccess: (accepted): void => {
-          toast({
-            title: t`Volume change accepted`,
-            description: t`Operation ${accepted.operation_id}; the level arrives on the realtime stream.`,
-          });
-          setVolumeDraft(null);
-        },
-        onError: (error): void => {
-          toast({
-            title: t`Could not set the volume`,
-            description: error.message,
-            variant: 'destructive',
-          });
-        },
-      },
-    );
-  };
-
-  const confirmStop = (): void => {
-    const target = pendingStop;
-    if (target === null) {
-      return;
-    }
-    stop.mutate(target.id, {
-      onSuccess: (): void => {
-        toast({ title: t`Cast session stopped` });
-      },
-      onError: (error): void => {
-        toast({
-          title: t`Could not stop the cast session`,
-          description: error.message,
-          variant: 'destructive',
-        });
-      },
-    });
-    setPendingStop(null);
+    if (errors.length === 0) onDone();
+    else if (retry.length < chosen.length) toast({ title: t`Some displays started`, description: t`Fix the others below and try again.` });
   };
 
   return (
     <>
       <PageHeader
-        title={<Trans>Cast</Trans>}
-        description={
-          <Trans>
-            Choose a feed and one or more TVs. The engine keeps each session active after you close this page.
-          </Trans>
-        }
+        title={<Trans>Start a cast</Trans>}
+        description={<Trans>Select one feed and one or more displays.</Trans>}
+        actions={<Button variant="outline" className="min-h-11" onClick={onDone}><Trans>Back to Cast</Trans></Button>}
       />
-
-      <section aria-labelledby="cast-engine" className="mb-4 grid gap-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 id="cast-engine" className="text-sm font-semibold">
-            <Trans>Cast from the engine (same network)</Trans>
-          </h2>
-          <Button onClick={(): void => { openStart(); }}>
-            <Cast aria-hidden="true" />
-            <Trans>Start cast</Trans>
-          </Button>
-        </div>
-        <p className="text-sm text-muted-foreground">
-          <Trans>
-            The engine connects directly to each TV. If a TV is missing, rescan or enter its address with Start cast.
-          </Trans>
-        </p>
+      <section aria-labelledby="cast-feed" className="mb-6 grid gap-2">
+        <h2 id="cast-feed" className="text-lg font-semibold"><Trans>Feed</Trans></h2>
+        <CastFeedPicker options={feedOptions} value={feedValue} label={t`Feed to show`} onChange={onFeed} />
       </section>
 
-      <section aria-labelledby="cast-discovered" className="mb-8">
-        <h3 id="cast-discovered" className="mb-2 text-sm font-semibold">
-          <Trans>Discovered receivers</Trans>
-        </h3>
-        <div className="mb-3 flex items-center gap-2">
-          <Button variant="outline" size="sm" disabled={scanPending} onClick={refreshReceivers}>
-            <RefreshCw aria-hidden="true" />
-            {scanPending ? <Trans>Scanning…</Trans> : <Trans>Rescan</Trans>}
+      <section aria-labelledby="cast-pick" className="mb-4 grid gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <h2 id="cast-pick" className="font-semibold"><Trans>Displays · <Plural value={chosen.length} one="# selected" other="# selected" /></Trans></h2>
+          <Button variant="link" className="min-h-11" disabled={scanPending} onClick={(): void => { setScanPending(true); setScanError(null); setScan((n) => n + 1); }}>
+            {scanPending ? <Trans>Searching…</Trans> : <Trans>Rescan</Trans>}
           </Button>
-          {scanPending ? <span role="status"><Trans>Searching the network…</Trans></span> : null}
-          {scanError !== null ? <span role="alert"><Trans>Could not scan:</Trans> {scanError}</span> : null}
         </div>
-        {discovery.isPending ? (
-          <p role="status" aria-live="polite" className="text-sm text-muted-foreground">
-            <Trans>Looking for Cast receivers…</Trans>
-          </p>
-        ) : discovery.isError ? (
-          <p role="alert" className="text-sm text-destructive">
-            <Trans>Could not load discovery:</Trans> {discovery.error.message}
-          </p>
-        ) : castDevices.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            <Trans>
-              No Cast receivers discovered. You can still start a session by
-              entering a receiver address directly.
-            </Trans>
-          </p>
+        {scanPending ? <p role="status" className="text-sm text-muted-foreground"><Trans>Searching the network…</Trans></p> : null}
+        {scanError !== null ? <p role="alert" className="text-sm text-destructive"><Trans>Could not search the network.</Trans> {scanError}</p> : null}
+        {discovery.isError ? (
+          <p role="alert" className="text-sm text-destructive"><Trans>We couldn’t load the list of displays.</Trans> {discovery.error.message}</p>
+        ) : candidates.length === 0 ? (
+          discovery.isPending || scanPending ? null : (
+            <div className="rounded-xl border bg-card p-6 text-center text-sm">
+              <p className="font-semibold"><Trans>No displays found</Trans></p>
+              <p className="text-muted-foreground"><Trans>Check that your display is on and reachable from the engine. If it is on another network, add its address.</Trans></p>
+            </div>
+          )
         ) : (
-          <>
-          <div className="mb-3 flex flex-wrap items-center gap-2">
-            <CastFeedPicker options={feedOptions} value={selectedFeed?.key ?? 'bus:program'} label={t`Engine feed`} onChange={setFeedKey} />
-            <Button size="sm" disabled={targets.length === 0 || batchPending || start.isPending} onClick={() => { void castSelected(); }}>
-              <Cast aria-hidden="true" />
-              <Trans>Cast {selectedFeed?.label} to {targets.length} selected</Trans>
-            </Button>
-            <span className="text-xs text-muted-foreground"><Trans>Each receiver gets an independent session with the same feed.</Trans></span>
-          </div>
-          {progress !== '' && <p role="status"><Trans>Starting {progress}…</Trans></p>}
-          {failures.map((failure) => <p key={failure} role="alert">{failure}</p>)}
-          <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label={t`Cast receivers seen on the network (untrusted hints).`}>
-            {castDevices.map((service) => {
-              const friendly = service.txt.fn ?? service.name;
-              const running = liveSessions.find((x) => x.address === service.primaryAddress);
-              const seen = service.lastSeenUnixNs > 0 ? formatAgo(Math.round(service.lastSeenUnixNs / 1e6), nowMs, i18n.locale) : null;
+          <ul aria-label={t`Displays on the network`} className="divide-y overflow-hidden rounded-xl border bg-card">
+            {candidates.map((c) => {
+              const busy = casting(c.address);
               return (
-                <li key={service.key} className="grid gap-3 rounded-xl border bg-card p-4 shadow-sm">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <label className="mb-1 flex items-center gap-2 text-xs">
-                        <input type="checkbox" aria-label={`${t`Select receiver`}: ${friendly}`} checked={selectedReceivers.includes(service.key)} disabled={batchPending || running !== undefined} onChange={(event): void => {
-                          setSelectedReceivers((current) => event.target.checked ? [...current, service.key] : current.filter((key) => key !== service.key));
-                        }} />
-                        <Trans>Select for same-feed cast</Trans>
-                      </label>
-                      <p lang="" dir="auto" className="truncate font-medium">{friendly}</p>
-                      <p lang="" dir="auto" className="truncate text-xs text-muted-foreground">{service.txt.md ?? '—'}</p>
-                    </div>
-                    {running !== undefined ? (
-                      <Badge variant="live"><span aria-hidden="true">●</span> <Trans>Casting</Trans></Badge>
-                    ) : (
-                      <Badge variant="outline"><span aria-hidden="true">○</span> <Trans>Available</Trans></Badge>
-                    )}
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    <code lang="" dir="auto">{service.primaryAddress}</code>
-                    {seen !== null ? <> · <Trans>seen {seen}</Trans></> : null}
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      className="min-h-11"
-                      disabled={batchPending || running !== undefined}
-                      aria-label={`${t`Cast to`}: ${friendly}`}
-                      onClick={(): void => { openStart(service.primaryAddress, friendly, selectedFeed?.key); }}
-                    >
-                      <Cast aria-hidden="true" />
-                      <Trans>Cast {selectedFeed?.label}</Trans>
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="min-h-11"
-                      aria-label={`${t`More feeds for`} ${friendly}`}
-                      onClick={(): void => { openStart(service.primaryAddress, friendly); }}
-                    >
-                      <Trans>Layout, source…</Trans>
-                    </Button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-          </>
-        )}
-      </section>
-
-      <section aria-labelledby="cast-sessions">
-        <h3 id="cast-sessions" className="mb-2 text-sm font-semibold">
-          <Trans>Live sessions</Trans>
-        </h3>
-        {sessions.isPending ? (
-          <p role="status" aria-live="polite" className="text-sm text-muted-foreground">
-            <Trans>Loading cast sessions…</Trans>
-          </p>
-        ) : sessions.isError ? (
-          <p role="alert" className="text-sm text-destructive">
-            <Trans>Could not load cast sessions:</Trans> {sessions.error.message}
-          </p>
-        ) : liveSessions.length === 0 ? (
-          <div className="rounded-md border border-dashed p-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              <Trans>No cast sessions are running.</Trans>
-            </p>
-          </div>
-        ) : (
-          <ul className="grid gap-3 lg:grid-cols-2" aria-label={t`Live ephemeral cast sessions.`}>
-            {liveSessions.map((session) => {
-              const line = sessionStateLine(session);
-              const report = parseReceiverReport(session.last_report?.report);
-              const failed = report?.state === 'error';
-              return (
-                <li key={session.id} className="grid gap-3 rounded-xl border bg-card p-4 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p lang="" dir="auto" className="font-medium">
-                      {session.name !== null && session.name !== undefined && session.name !== '' ? session.name : session.id}
-                    </p>
-                    <Badge variant={failed ? 'nosignal' : report?.state === 'playing' ? 'live' : 'outline'}>
-                      <span aria-hidden="true">{failed ? '✕' : report?.state === 'playing' ? '●' : '○'}</span> {session.state}
-                    </Badge>
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    <code lang="" dir="auto">{session.address}</code> · <code>{session.output}</code>
-                  </p>
-                  {line !== null ? <p className="text-sm text-muted-foreground" lang="" dir="auto">{line}</p> : null}
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="min-h-11"
-                      aria-label={`${t`Set volume`}: ${session.id}`}
-                      onClick={(): void => { setVolumeDraft({ session, levelPercent: '50' }); }}
-                    >
-                      <Volume2 aria-hidden="true" />
-                      <Trans>Volume</Trans>
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="min-h-11"
-                      aria-label={`${t`Save as device`}: ${session.id}`}
-                      onClick={(): void => { setSaveDraft({ session, deviceId: '', displayName: session.name ?? '' }); }}
-                    >
-                      <Save aria-hidden="true" />
-                      <Trans>Save as device</Trans>
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="min-h-11"
-                      disabled={stop.isPending}
-                      aria-label={`${t`Stop session`}: ${session.id}`}
-                      onClick={(): void => { setPendingStop(session); }}
-                    >
-                      <Trash2 aria-hidden="true" />
-                      <Trans>Stop</Trans>
-                    </Button>
-                  </div>
+                <li key={c.key}>
+                  <label className="flex min-h-14 items-center gap-4 px-4 py-2">
+                    <input
+                      type="checkbox"
+                      className="size-5 accent-primary"
+                      aria-labelledby={`${c.key}-name`}
+                      checked={selected.includes(c.key) && !busy}
+                      disabled={pending || busy}
+                      onChange={(event): void => {
+                        setSelected((current) => (event.target.checked ? [...current, c.key] : current.filter((k) => k !== c.key)));
+                      }}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span id={`${c.key}-name`} lang="" dir="auto" className="block truncate font-medium">{c.name}</span>
+                      {c.model !== null ? <span lang="" dir="auto" className="block truncate text-xs text-muted-foreground">{c.model}</span> : null}
+                    </span>
+                    <span className="text-sm text-muted-foreground">{busy ? <Trans>Already casting</Trans> : <Trans>Available</Trans>}</span>
+                  </label>
                 </li>
               );
             })}
           </ul>
         )}
+        <div>
+          <Button variant="link" className="min-h-11 px-0" aria-expanded={adding} onClick={(): void => { setAdding((v) => !v); }}>
+            <span aria-hidden="true">{adding ? '−' : '+'}</span> <Trans>Add by address</Trans>
+          </Button>
+          {adding ? (
+            <div className="grid gap-3 rounded-xl border bg-card p-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
+              <div className="grid gap-1.5">
+                <Label htmlFor="cast-address"><Trans>Display address</Trans></Label>
+                <Input id="cast-address" value={address} placeholder="[2001:db8::5]:8009" onChange={(e): void => { setAddress(e.target.value); }} />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="cast-name"><Trans>Name (optional)</Trans></Label>
+                <Input id="cast-name" value={addName} placeholder={t`e.g. Lobby TV`} onChange={(e): void => { setAddName(e.target.value); }} />
+              </div>
+              <Button variant="outline" className="min-h-11" onClick={addManual}><Trans>Add display</Trans></Button>
+            </div>
+          ) : null}
+        </div>
       </section>
 
-      <BrowserCastSection />
+      <section className="mb-6 rounded-xl border bg-card p-4">
+        <div className="flex items-start gap-3">
+          <input id="cast-maintain" aria-describedby="cast-maintain-help" type="checkbox" className="mt-1 size-5 accent-primary" checked={maintain} disabled={pending} onChange={(e): void => { setMaintain(e.target.checked); }} />
+          <span>
+            <Label htmlFor="cast-maintain" className="block font-semibold"><Trans>Reconnect automatically</Trans></Label>
+            <span id="cast-maintain-help" className="block text-sm text-muted-foreground"><Trans>Reconnect after a network loss, a display stop or an engine restart. Wait if another app is playing.</Trans></span>
+            <span className="block text-sm text-muted-foreground"><Trans>Off by default. Stop cancels retries.</Trans></span>
+          </span>
+        </div>
+      </section>
 
-      {/* Start-cast dialog */}
-      <Dialog
-        open={startDraft !== null}
-        onOpenChange={(open): void => {
-          if (!open) {
-            setStartDraft(null);
-          }
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              <Trans>Start a cast session</Trans>
-            </DialogTitle>
-            <DialogDescription>
-              <Trans>
-                Cast a running output's rendition to a Cast receiver. Leave the
-                output blank to use the first declared rendition.
-              </Trans>
-            </DialogDescription>
-          </DialogHeader>
-          {startDraft !== null ? (
-            <div className="grid gap-4">
-              <div className="grid gap-1.5">
-                <Label htmlFor="cast-address">
-                  <Trans>Receiver address</Trans>
-                </Label>
-                <Input
-                  id="cast-address"
-                  value={startDraft.address}
-                  placeholder="[2001:db8::5]:8009"
-                  onChange={(e): void => {
-                    setStartDraft({ ...startDraft, address: e.target.value });
-                  }}
-                />
-              </div>
-              <div className="grid gap-1.5">
-                <Label htmlFor="cast-name">
-                  <Trans>Name (optional)</Trans>
-                </Label>
-                <Input
-                  id="cast-name"
-                  value={startDraft.name}
-                  placeholder={t`e.g. Lobby TV`}
-                  onChange={(e): void => {
-                    setStartDraft({ ...startDraft, name: e.target.value });
-                  }}
-                />
-              </div>
-              <CastFeedPicker
-                options={[{ key: '', label: t`The output's own rendition`, group: 'buses' }, ...feedOptions]}
-                value={startDraft.feed}
-                label={t`What to show`}
-                onChange={(key): void => {
-                  setStartDraft({ ...startDraft, feed: key });
-                }}
-              />
-              <div className="grid gap-1.5">
-                <Label htmlFor="cast-output">
-                  <Trans>Output id (optional)</Trans>
-                </Label>
-                <Input
-                  id="cast-output"
-                  value={startDraft.output}
-                  placeholder={t`first declared rendition`}
-                  onChange={(e): void => {
-                    setStartDraft({ ...startDraft, output: e.target.value });
-                  }}
-                />
-              </div>
-            </div>
-          ) : null}
-          <DialogFooter>
-            <Button variant="outline" onClick={(): void => { setStartDraft(null); }}>
-              <Trans>Cancel</Trans>
-            </Button>
-            <Button onClick={submitStart} disabled={start.isPending}>
-              <Trans>Start</Trans>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Save-as-device dialog */}
-      <Dialog
-        open={saveDraft !== null}
-        onOpenChange={(open): void => {
-          if (!open) {
-            setSaveDraft(null);
-          }
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              <Trans>Save as a device</Trans>
-            </DialogTitle>
-            <DialogDescription>
-              <Trans>
-                Promote this ephemeral session to a permanent managed Cast
-                device.
-              </Trans>
-            </DialogDescription>
-          </DialogHeader>
-          {saveDraft !== null ? (
-            <div className="grid gap-4">
-              <div className="grid gap-1.5">
-                <Label htmlFor="cast-save-id">
-                  <Trans>Device id</Trans>
-                </Label>
-                <Input
-                  id="cast-save-id"
-                  value={saveDraft.deviceId}
-                  placeholder={t`e.g. cast-lobby`}
-                  onChange={(e): void => {
-                    setSaveDraft({ ...saveDraft, deviceId: e.target.value });
-                  }}
-                />
-              </div>
-              <div className="grid gap-1.5">
-                <Label htmlFor="cast-save-name">
-                  <Trans>Display name (optional)</Trans>
-                </Label>
-                <Input
-                  id="cast-save-name"
-                  value={saveDraft.displayName}
-                  onChange={(e): void => {
-                    setSaveDraft({ ...saveDraft, displayName: e.target.value });
-                  }}
-                />
-              </div>
-            </div>
-          ) : null}
-          <DialogFooter>
-            <Button variant="outline" onClick={(): void => { setSaveDraft(null); }}>
-              <Trans>Cancel</Trans>
-            </Button>
-            <Button onClick={submitSave} disabled={save.isPending}>
-              <Trans>Save</Trans>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Volume dialog */}
-      <Dialog
-        open={volumeDraft !== null}
-        onOpenChange={(open): void => {
-          if (!open) {
-            setVolumeDraft(null);
-          }
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              <Trans>Set the receiver volume</Trans>
-            </DialogTitle>
-            <DialogDescription>
-              <Trans>
-                The volume change is accepted asynchronously; the applied level
-                arrives on the realtime stream.
-              </Trans>
-            </DialogDescription>
-          </DialogHeader>
-          {volumeDraft !== null ? (
-            <div className="grid gap-1.5">
-              <Label htmlFor="cast-volume">
-                <Trans>Volume (0–100)</Trans>
-              </Label>
-              <Input
-                id="cast-volume"
-                type="number"
-                min={0}
-                max={100}
-                value={volumeDraft.levelPercent}
-                onChange={(e): void => {
-                  setVolumeDraft({ ...volumeDraft, levelPercent: e.target.value });
-                }}
-              />
-            </div>
-          ) : null}
-          <DialogFooter>
-            <Button variant="outline" onClick={(): void => { setVolumeDraft(null); }}>
-              <Trans>Cancel</Trans>
-            </Button>
-            <Button onClick={submitVolume} disabled={volume.isPending}>
-              <Trans>Set volume</Trans>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Stop confirmation */}
-      <Dialog
-        open={pendingStop !== null}
-        onOpenChange={(open): void => {
-          if (!open) {
-            setPendingStop(null);
-          }
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              <Trans>Stop this cast session?</Trans>
-            </DialogTitle>
-            <DialogDescription>
-              <Trans>The receiver stops playing the cast output.</Trans>
-            </DialogDescription>
-          </DialogHeader>
-          {pendingStop !== null ? (
-            <p className="text-sm">
-              <code>{pendingStop.id}</code>
-            </p>
-          ) : null}
-          <DialogFooter>
-            <Button variant="outline" onClick={(): void => { setPendingStop(null); }}>
-              <Trans>Cancel</Trans>
-            </Button>
-            <Button variant="destructive" onClick={confirmStop}>
-              <Trans>Stop</Trans>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {chosen.length === 0 && <p className="mb-2 text-sm text-muted-foreground"><Trans>Select a display to start casting.</Trans></p>}
+      {failures.map((failure) => <p key={failure} role="alert" className="mb-2 text-sm text-destructive">{failure}</p>)}
+      <div className="flex flex-wrap justify-between gap-3">
+        <Button variant="outline" className="min-h-11" onClick={onDone}><Trans>Cancel</Trans></Button>
+        <Button className="min-h-11" disabled={pending || chosen.length === 0 || feed === undefined} onClick={(): void => { void submit(); }}>
+          {pending ? <Trans>Starting…</Trans> : <Trans>Cast {feedLabel} to <Plural value={chosen.length} one="# display" other="# displays" /></Trans>}
+        </Button>
+      </div>
     </>
   );
 }

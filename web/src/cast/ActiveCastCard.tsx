@@ -163,7 +163,7 @@ export function ActiveCastCard({
   };
 
   return (
-    <section aria-labelledby="cast-active" className="grid gap-4 rounded-xl border bg-card p-4 shadow-sm md:p-5">
+    <section aria-labelledby="cast-active" className="grid min-w-0 grid-cols-1 gap-4 rounded-xl border bg-card p-4 shadow-sm md:p-5">
       <header className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h3 id="cast-active" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
           <Trans>Casting from this browser</Trans>
@@ -175,12 +175,51 @@ export function ActiveCastCard({
         )}
         {live.latencyMs !== null ? (
           <span className="font-mono text-xs tabular-nums text-muted-foreground" title={t`How far the TV is behind the engine`}>
-            {formatMs(live.latencyMs)} <Trans>behind</Trans>
+            <bdi dir="ltr">{formatMs(live.latencyMs)}</bdi> <Trans>behind</Trans>
           </span>
         ) : null}
       </header>
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-        <div className="grid content-start gap-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-3 border-y py-3">
+        <Button
+          variant="outline"
+          size="icon"
+          aria-pressed={cast.muted === true}
+          aria-label={cast.muted === true ? t`Unmute the TV` : t`Mute the TV`}
+          title={cast.muted === true ? t`Unmute the TV` : t`Mute the TV`}
+          onClick={(): void => { void controller.setMuted(cast.muted !== true); }}
+        >
+          {cast.muted === true ? <VolumeX aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
+        </Button>
+        <label className="flex min-w-0 basis-[calc(100%-4rem)] grow items-center gap-2 text-sm sm:flex-none">
+          <span><Trans>TV volume</Trans></span>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={volumePercent}
+            aria-valuetext={`${String(volumePercent)}%`}
+            className="h-11 min-w-0 w-24 flex-1 sm:w-40 accent-[var(--status-live)]"
+            onChange={(e): void => { void controller.setVolume(Number(e.target.value) / 100); }}
+          />
+          <span aria-hidden="true" className="w-10 font-mono tabular-nums">{volumePercent}%</span>
+        </label>
+        <span className="hidden flex-1 sm:block" />
+        <Button variant="outline" className="min-h-11" onClick={(): void => { setStatsOpen(true); }} aria-keyshortcuts="I">
+          <Activity aria-hidden="true" />
+          <Trans>Stats for nerds</Trans>
+        </Button>
+        <Button variant="outline" className="min-h-11" disabled={busy} onClick={recast}>
+          <RefreshCw aria-hidden="true" />
+          <Trans>Recast</Trans>
+        </Button>
+        <Button variant="destructive" className="order-first bg-red-800 text-white hover:bg-red-900 min-h-11 w-full sm:order-none sm:w-auto" disabled={cast.status === 'stopping'} onClick={(): void => { void controller.stop(); }}>
+          <Square aria-hidden="true" />
+          <Trans>Stop casting</Trans>
+        </Button>
+      </div>
+      <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+        <div className="grid min-w-0 grid-cols-1 content-start gap-3">
           <Thumbnail path={thumbPath} name={shows} />
           <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-sm">
             <dt className="text-muted-foreground"><Trans>Device</Trans></dt>
@@ -215,7 +254,7 @@ export function ActiveCastCard({
             }}
           />
         </div>
-        <div className="grid content-start gap-4">
+        <div className="grid min-w-0 grid-cols-1 content-start gap-4">
           {cast.audioTracks.length > 1 ? (
             <AudioPicker
               tracks={cast.audioTracks}
@@ -253,7 +292,7 @@ export function ActiveCastCard({
             </div>
           ) : null}
           {output !== null ? (
-            <div className="grid gap-1">
+            <div className="grid min-w-0 grid-cols-1 gap-1">
               <CastFeedPicker
                 options={options}
                 value={targetKey}
@@ -265,45 +304,6 @@ export function ActiveCastCard({
             </div>
           ) : null}
         </div>
-      </div>
-      <div className="sticky bottom-0 z-10 -mx-4 flex flex-wrap items-center gap-3 border-t bg-card/95 px-4 py-3 backdrop-blur md:-mx-5 md:px-5">
-        <Button
-          variant="outline"
-          size="icon"
-          aria-pressed={cast.muted === true}
-          aria-label={cast.muted === true ? t`Unmute the TV` : t`Mute the TV`}
-          title={cast.muted === true ? t`Unmute the TV` : t`Mute the TV`}
-          onClick={(): void => { void controller.setMuted(cast.muted !== true); }}
-        >
-          {cast.muted === true ? <VolumeX aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
-        </Button>
-        <label className="flex items-center gap-2 text-sm">
-          <span><Trans>TV volume</Trans></span>
-          <input
-            type="range"
-            min={0}
-            max={100}
-            step={1}
-            value={volumePercent}
-            aria-valuetext={`${String(volumePercent)}%`}
-            className="h-11 w-40 accent-[var(--status-live)]"
-            onChange={(e): void => { void controller.setVolume(Number(e.target.value) / 100); }}
-          />
-          <span aria-hidden="true" className="w-10 font-mono tabular-nums">{volumePercent}%</span>
-        </label>
-        <span className="hidden flex-1 sm:block" />
-        <Button variant="outline" className="min-h-11" onClick={(): void => { setStatsOpen(true); }} aria-keyshortcuts="I">
-          <Activity aria-hidden="true" />
-          <Trans>Stats for nerds</Trans>
-        </Button>
-        <Button variant="outline" className="min-h-11" disabled={busy} onClick={recast}>
-          <RefreshCw aria-hidden="true" />
-          <Trans>Recast</Trans>
-        </Button>
-        <Button variant="destructive" className="order-first min-h-11 w-full sm:order-none sm:w-auto" disabled={cast.status === 'stopping'} onClick={(): void => { void controller.stop(); }}>
-          <Square aria-hidden="true" />
-          <Trans>Stop casting</Trans>
-        </Button>
       </div>
       {shortcuts ? (
         <p className="text-sm text-muted-foreground" data-testid="cast-shortcuts">

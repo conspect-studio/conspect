@@ -155,6 +155,25 @@ pub type LoadAcceptedHook = Arc<dyn Fn() + Send + Sync>;
 /// while not playing. Runs on the actor task: cheap and non-blocking.
 pub type PlayerStateHook = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
+/// Observes every maintained-mode retry decision: `(failure, delay_secs,
+/// reason)` where `failure` is the consecutive failure count (reset by
+/// healthy playback), `delay_secs` the real delay until the next attempt
+/// (bounded exponential [`MAINTENANCE_BACKOFF_SECS`]) and `reason` one of
+/// `network` (connect/channel failure), `receiver` (our app stopped or
+/// refused the LAUNCH), `busy` (another sender holds the device),
+/// `connecting` (the receiver answered nothing in time while establishing)
+/// or `playing` (the heartbeat of a playing session expired). Runs on the
+/// actor task: cheap and non-blocking.
+pub type MaintenanceHook = Arc<dyn Fn(u32, u64, &str) + Send + Sync>;
+
+pub(crate) fn media_fingerprint(url: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(url.as_bytes()).into()
+}
+
+/// The maintained-mode retry ladder (seconds); the last step repeats forever.
+pub const MAINTENANCE_BACKOFF_SECS: [u64; 5] = [5, 10, 20, 40, 60];
+
 /// Longest receiver-supplied reason kept (characters).
 const MAX_REASON_CHARS: usize = 64;
 
@@ -305,6 +324,15 @@ pub struct CastSessionActor<C: CastConnector> {
     idle_reason: Option<String>,
     /// The LOAD's `customData.title`.
     title: String,
+    /// Opt-in maintained mode: never-give-up supervision with a bounded
+    /// exponential backoff, `GET_STATUS` before every LAUNCH, and no
+    /// hands-off terminal preemption state.
+    maintenance: Option<MaintenanceHook>,
+    /// Consecutive failures since the last healthy playback.
+    failures: u32,
+    prior_media: Option<[u8; 32]>,
+    /// Why the next retry is happening (consumed by the retry pause).
+    retry_reason: Option<&'static str>,
 }
 
 impl<C: CastConnector + 'static> CastSessionActor<C> {
@@ -342,7 +370,112 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             player_state: None,
             idle_reason: None,
             title: DEFAULT_LOAD_TITLE.to_owned(),
+            maintenance: None,
+            failures: 0,
+            prior_media: None,
+            retry_reason: None,
         }
+    }
+
+    /// Opt in to maintained mode: the actor keeps retrying forever on the
+    /// bounded 5/10/20/40/60 s ladder (reset by healthy playback), asks
+    /// `GET_STATUS` before every LAUNCH (including the first), never
+    /// launches over or stops any active app (rechecking until free), and
+    /// treats loss or preemption as a retry trigger. `hook` observes each
+    /// decision as `(failure, delay_secs, reason)`.
+    #[must_use]
+    pub fn with_maintenance(mut self, hook: MaintenanceHook) -> Self {
+        self.maintenance = Some(hook);
+        self
+    }
+
+    /// A previous assignment proves ownership only by an exact prior media match.
+    #[must_use]
+    pub fn with_prior_media(mut self, prior: Option<[u8; 32]>) -> Self {
+        self.prior_media = prior;
+        self
+    }
+
+    /// Continue the same backoff when a short-lived media grant expires.
+    #[must_use]
+    pub(crate) fn with_prior_failures(mut self, count: u32) -> Self {
+        self.failures = count;
+        self
+    }
+
+    /// The pause before the next attempt: the legacy flat cadence, or in
+    /// maintained mode the next ladder step (reported through the hook).
+    fn retry_delay(&mut self) -> Duration {
+        let Some(hook) = self.maintenance.clone() else {
+            return self.config.reconnect_delay;
+        };
+        self.failures = self.failures.saturating_add(1);
+        let idx = usize::try_from(self.failures - 1)
+            .unwrap_or(usize::MAX)
+            .min(MAINTENANCE_BACKOFF_SECS.len() - 1);
+        let secs = MAINTENANCE_BACKOFF_SECS.get(idx).copied().unwrap_or(60);
+        let reason = self.retry_reason.take().unwrap_or("network");
+        hook(self.failures, secs, reason);
+        Duration::from_secs(secs)
+    }
+
+    /// Schedule the supervised re-LOAD: the flat reload delay, or in
+    /// maintained mode the next backoff step (reported as `receiver`).
+    fn schedule_reload(&mut self) {
+        let delay = if self.maintenance.is_some() {
+            self.retry_reason = Some("receiver");
+            self.retry_delay()
+        } else {
+            self.config.reload_delay
+        };
+        self.reload_due = Some(Instant::now() + delay);
+    }
+
+    /// Maintained mode: another sender holds the device. Never launch,
+    /// never stop; drop the channel and recheck on the backoff.
+    fn note_busy(&mut self) -> PollerStep {
+        self.app = None;
+        self.media_session_id = None;
+        self.reload_due = None;
+        self.preempted = false;
+        self.channel = None;
+        self.retry_reason = Some("busy");
+        self.mode = "busy";
+        let _ = self.drive(LifecycleEvent::ProbeOk);
+        self.drive(LifecycleEvent::DeviceFault)
+    }
+
+    /// Maintained pre-LAUNCH check: `GET_STATUS`, and any active app (even
+    /// our own app id under another session) means busy. `Some(step)` ends
+    /// the attempt.
+    async fn maintained_gate(&mut self, channel: &mut C::Channel) -> Option<PollerStep> {
+        let id = self.next_request_id();
+        if channel.send(protocol::get_status_frame(id)).await.is_err() {
+            return Some(self.channel_died());
+        }
+        let status = match self.pump_for_receiver_status(channel).await {
+            Ok(status) => status,
+            Err(step) => return Some(step),
+        };
+        if let [app] = status.applications.as_slice() {
+            if self.prior_media.is_some()
+                && !app.is_idle_screen
+                && app.app_id == self.config.app_id.as_str()
+                && !app.transport_id.is_empty()
+                && !app.session_id.is_empty()
+            {
+                // Only a read-only media probe follows. A shared app ID is not proof.
+                self.app = Some(LaunchedApp {
+                    session_id: app.session_id.clone(),
+                    transport_id: app.transport_id.clone(),
+                });
+                return None;
+            }
+        }
+        if status.applications.iter().any(|a| !a.is_idle_screen) {
+            return Some(self.note_busy());
+        }
+        None
     }
 
     /// Attach the [`PlayerStateHook`] fired on every published status.
@@ -416,6 +549,15 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         self.broadcaster.registry().snapshot(&self.device_id)
     }
 
+    fn expected_status(&self, frame: &CastFrame) -> bool {
+        self.maintenance.is_none()
+            || (frame.source == PLATFORM_RECEIVER_ID
+                && serde_json::from_str::<serde_json::Value>(&frame.payload).is_ok_and(|message| {
+                    message.get("requestId").and_then(serde_json::Value::as_u64)
+                        == Some(self.request_id.into())
+                }))
+    }
+
     /// The next CASTV2 request id (wrapping; correlation only).
     fn next_request_id(&mut self) -> u32 {
         self.request_id = self.request_id.wrapping_add(1);
@@ -448,6 +590,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// `media_session_id`) is kept: the reconnect's `GET_STATUS` check
     /// decides whether the receiver session survived the blip.
     fn channel_died(&mut self) -> PollerStep {
+        self.retry_reason.get_or_insert("network");
         self.channel = None;
         self.reload_due = None;
         self.drive(LifecycleEvent::Unreachable)
@@ -527,6 +670,13 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 ReconnectTriage::Resolved(step) => return step,
                 ReconnectTriage::ReEstablish(open) => channel = open,
             }
+        } else if self.maintenance.is_some() {
+            if let Some(step) = self.maintained_gate(&mut channel).await {
+                return step;
+            }
+            if let Some(prior) = self.app.take() {
+                return self.verify_media(channel, prior).await;
+            }
         }
 
         let launch_id = self.next_request_id();
@@ -598,6 +748,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 }
                 Err(_elapsed) => {
                     tracing::debug!(device = %self.device_id, "cast LAUNCH timed out");
+                    self.retry_reason.get_or_insert("connecting");
                     return Err(self.channel_died());
                 }
             };
@@ -609,6 +760,16 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     }
                 }
                 InboundMessage::ReceiverStatus(status) => {
+                    if !self.expected_status(&frame) {
+                        if status
+                            .applications
+                            .iter()
+                            .any(|a| !a.is_idle_screen && a.app_id != self.config.app_id.as_str())
+                        {
+                            return Err(self.note_busy());
+                        }
+                        continue;
+                    }
                     if let Some(app) = status
                         .applications
                         .iter()
@@ -636,6 +797,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     // reconnect re-LAUNCHes.
                     self.channel = None;
                     self.app = None;
+                    self.retry_reason = Some("receiver");
                     let _ = self.drive(LifecycleEvent::ProbeOk);
                     return Err(self.drive(LifecycleEvent::DeviceFault));
                 }
@@ -677,6 +839,22 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             .iter()
             .find(|a| a.session_id == prior.session_id)
         {
+            if self.maintenance.is_some() {
+                if ours.app_id != self.config.app_id.as_str()
+                    || ours.transport_id != prior.transport_id
+                {
+                    return ReconnectTriage::Resolved(self.note_busy());
+                }
+                // The receiver app can survive a foreign media takeover. Do not
+                // resume control merely because its platform session survived.
+                self.app = None;
+                self.media_session_id = None;
+                let step = self.verify_media(channel, prior.clone()).await;
+                if self.channel.is_none() && self.retry_reason != Some("busy") {
+                    self.app = Some(prior.clone());
+                }
+                return ReconnectTriage::Resolved(step);
+            }
             // Our receiver session survived the blip: re-CONNECT to its
             // transport and resume supervising — no re-LAUNCH, no re-LOAD,
             // playback untouched.
@@ -695,6 +873,9 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             self.reload_due = None;
             return ReconnectTriage::Resolved(self.drive(LifecycleEvent::ProbeOk));
         }
+        if self.maintenance.is_some() && status.applications.iter().any(|a| !a.is_idle_screen) {
+            return ReconnectTriage::Resolved(self.note_busy());
+        }
         if status.applications.iter().any(|a| !a.is_idle_screen) {
             // Our session is gone and another sender's app runs (the idle
             // screen does not count): preempted during the blip — keep the
@@ -708,6 +889,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         // the app idled out or crashed — the caller re-establishes.
         self.app = None;
         self.media_session_id = None;
+        self.retry_reason = None;
         ReconnectTriage::ReEstablish(channel)
     }
 
@@ -732,6 +914,36 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         }) else {
             return self.channel_died();
         };
+        self.verify_media(
+            channel,
+            LaunchedApp {
+                session_id: app.session_id,
+                transport_id: app.transport_id,
+            },
+        )
+        .await
+    }
+
+    fn matches_previous(&self, body: &serde_json::Value, entry: &MediaStatusEntry) -> bool {
+        self.maintenance.is_some()
+            && self.prior_media.is_some()
+            && entry.media_session_id.is_some()
+            && body
+                .get("status")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|a| a.len() == 1)
+            && body
+                .pointer("/status/0/mediaSessionId")
+                .and_then(serde_json::Value::as_i64)
+                == entry.media_session_id
+            && body
+                .pointer("/status/0/media/contentId")
+                .and_then(serde_json::Value::as_str)
+                .map(media_fingerprint)
+                == self.prior_media
+    }
+
+    async fn verify_media(&mut self, mut channel: C::Channel, app: LaunchedApp) -> PollerStep {
         let request = self.next_request_id();
         let mut query = protocol::get_status_frame(request);
         protocol::NS_MEDIA.clone_into(&mut query.namespace);
@@ -765,8 +977,23 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                         continue;
                     }
                     let [entry] = entries.as_slice() else {
-                        return self.channel_died();
+                        return if self.maintenance.is_some() {
+                            self.note_busy()
+                        } else {
+                            self.channel_died()
+                        };
                     };
+                    if self.matches_previous(&body, entry) {
+                        self.prior_media = None;
+                        self.app = Some(app);
+                        self.channel = Some(channel);
+                        self.reload().await;
+                        if self.channel.is_none() {
+                            return PollerStep::Unreachable;
+                        }
+                        self.mode = "loading";
+                        return self.drive(LifecycleEvent::ProbeOk);
+                    }
                     if entry.media_session_id.is_none()
                         || entry.player_state == PlayerState::Idle
                         || body
@@ -778,7 +1005,11 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                             .and_then(serde_json::Value::as_str)
                             != Some(self.media.url.as_str())
                     {
-                        return self.channel_died();
+                        return if self.maintenance.is_some() {
+                            self.note_busy()
+                        } else {
+                            self.channel_died()
+                        };
                     }
                     if self.join_guard.as_ref().is_some_and(|accept| !accept()) {
                         return self.channel_died();
@@ -819,6 +1050,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 }
                 Err(_elapsed) => {
                     tracing::debug!(device = %self.device_id, "cast GET_STATUS timed out");
+                    self.retry_reason.get_or_insert("connecting");
                     return Err(self.channel_died());
                 }
             };
@@ -829,7 +1061,9 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                         return Err(self.channel_died());
                     }
                 }
-                InboundMessage::ReceiverStatus(status) => return Ok(status),
+                InboundMessage::ReceiverStatus(status) if self.expected_status(&frame) => {
+                    return Ok(status)
+                }
                 InboundMessage::CloseConnection => return Err(self.channel_died()),
                 // Anything else just refreshes the liveness stamp above
                 // while we wait for the status answer.
@@ -885,6 +1119,9 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     // Media Receiver: surface it, degrade, go hands-off
                     // (ADR-M011 — never fight).
                     self.note_preempted();
+                    if self.maintenance.is_some() {
+                        return self.note_busy();
+                    }
                     return self.drive(LifecycleEvent::DeviceFault);
                 }
                 // Our app died (idle-kill / crash) and nothing replaced it
@@ -895,6 +1132,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 self.media_session_id = None;
                 self.reload_due = None;
                 self.mode = "relaunching";
+                self.retry_reason = Some("receiver");
                 self.channel = None;
                 return self.drive(LifecycleEvent::DeviceFault);
             }
@@ -904,6 +1142,11 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     // attribute it to this session (a foreign PLAYING must
                     // not un-degrade a preempted session).
                 } else if self.app.is_some() {
+                    if self.maintenance.is_some()
+                        && !self.matches_maintained_media(&frame, &entries)
+                    {
+                        return self.note_busy();
+                    }
                     self.follow_receiver_swap(&frame, &entries);
                     return self.handle_media_status(&entries);
                 }
@@ -924,7 +1167,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     let reason = reason.as_deref().unwrap_or(kind.as_str()).to_owned();
                     self.note_reason(Some(&reason));
                     if self.reload_due.is_none() {
-                        self.reload_due = Some(Instant::now() + self.config.reload_delay);
+                        self.schedule_reload();
                     }
                     return self.drive(LifecycleEvent::DeviceFault);
                 }
@@ -986,6 +1229,34 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         }
     }
 
+    // A first active row (including after an empty status) needs positive
+    // evidence of our URL. Updates may omit media for an already-owned id.
+    fn matches_maintained_media(&self, frame: &CastFrame, entries: &[MediaStatusEntry]) -> bool {
+        if self
+            .app
+            .as_ref()
+            .is_none_or(|a| a.transport_id != frame.source)
+        {
+            return false;
+        }
+        if entries.iter().all(|e| e.player_state == PlayerState::Idle) {
+            return true;
+        }
+        let [entry] = entries else {
+            return false;
+        };
+        if entry.media_session_id.is_none() {
+            return false;
+        }
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(&frame.payload) else {
+            return false;
+        };
+        match body.pointer("/status/0/media/contentId") {
+            Some(content) => content.as_str() == Some(self.media.url.as_str()),
+            None => self.media_session_id == entry.media_session_id,
+        }
+    }
+
     /// Attribute a `MEDIA_STATUS` to our media session and drive the
     /// lifecycle from it. Only called established and not preempted.
     fn handle_media_status(&mut self, entries: &[MediaStatusEntry]) -> PollerStep {
@@ -998,7 +1269,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     device = %self.device_id,
                     "cast media session vanished; re-LOAD scheduled"
                 );
-                self.reload_due = Some(Instant::now() + self.config.reload_delay);
+                self.schedule_reload();
             }
             self.media_session_id = None;
             self.mode = "no-media";
@@ -1013,6 +1284,9 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 // ACTIVE on the same app (the join-style takeover — no
                 // receiver-status change at all): preempted.
                 self.note_preempted();
+                if self.maintenance.is_some() {
+                    return self.note_busy();
+                }
                 return self.drive(LifecycleEvent::DeviceFault);
             }
             // Only foreign IDLE rows: a dead session's tail — ignored
@@ -1025,6 +1299,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         // above re-detect that as a preemption on the next status that
         // excludes it.
         if let Some(entry) = entries.iter().find(|e| e.player_state != PlayerState::Idle) {
+            self.prior_media = None;
             self.media_session_id = entry.media_session_id;
             // The receiver ACCEPTED our LOAD — an active media session is
             // attributed to us for the first time. This is the one moment a
@@ -1053,6 +1328,9 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         match state {
             PlayerState::Playing | PlayerState::Buffering | PlayerState::Paused => {
                 self.note_reason(None);
+                if state == PlayerState::Playing {
+                    self.failures = 0;
+                }
                 // Healthy playback cancels any pending IDLE re-LOAD (the
                 // media recovered on its own).
                 self.reload_due = None;
@@ -1066,7 +1344,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                         idle_reason = idle_reason.unwrap_or("unspecified"),
                         "cast media went IDLE; re-LOAD scheduled"
                     );
-                    self.reload_due = Some(Instant::now() + self.config.reload_delay);
+                    self.schedule_reload();
                 }
                 self.drive(LifecycleEvent::DeviceFault)
             } // The match is exhaustive in this crate even though `PlayerState`
@@ -1121,6 +1399,9 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 // Default Media Receiver keeps playing when a sender merely
                 // disconnects), then a courtesy CLOSE, then exit.
                 let stop_id = self.next_request_id();
+                if self.maintenance.is_some() && self.media_session_id.is_none() {
+                    return false;
+                }
                 if let (Some(channel), Some(app)) = (self.channel.as_mut(), self.app.as_ref()) {
                     let _ = channel
                         .send(protocol::stop_frame(stop_id, &app.session_id))
@@ -1209,6 +1490,9 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                                 device = %self.device_id,
                                 "cast session heartbeat expired; reconnecting"
                             );
+                            if self.mode == "playing" {
+                                self.retry_reason = Some("playing");
+                            }
                             let _ = self.channel_died();
                             break;
                         }
@@ -1253,7 +1537,8 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// [`PollerControl::StopCast`] teardown ran, or the control channel
     /// closed — the handle is gone).
     async fn reconnect_pause(&mut self, control: &mut mpsc::Receiver<PollerControl>) -> bool {
-        let retry = tokio::time::sleep(self.config.reconnect_delay);
+        let delay = self.retry_delay();
+        let retry = tokio::time::sleep(delay);
         tokio::pin!(retry);
         loop {
             tokio::select! {

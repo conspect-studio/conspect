@@ -17992,6 +17992,13 @@
             "type": "string",
             "description": "The device authority dialled (`host[:port]`, IPv6 bracketed)."
           },
+          "feed": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Feed requested by the operator."
+          },
           "id": {
             "type": "string",
             "description": "The runtime session id (`cast-session-…`, UUID-fresh per start)."
@@ -18014,6 +18021,10 @@
               }
             ]
           },
+          "maintain": {
+            "type": "boolean",
+            "description": "Whether the engine retains this assignment across restarts."
+          },
           "media_url": {
             "type": "string",
             "description": "The device-reachable media URL the session LOADs. For a session\nthat plays a cast stream the token is redacted:\n`https://…/cast/<redacted>/master.m3u8`."
@@ -18035,6 +18046,17 @@
               "null"
             ],
             "description": "The receiver's player state as last reported: `connecting`,\n`loading`, `playing`, `buffering`, `paused`, `idle`, `load-failed`,\n`no-media`, `preempted`, `relaunching`."
+          },
+          "retry": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Retry",
+                "description": "Real retry deadline, not a browser-side estimate."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "started_unix_ns": {
             "type": [
@@ -26841,6 +26863,40 @@
           "receiver"
         ]
       },
+      "Retry": {
+        "type": "object",
+        "description": "Retry status of an intent (in-memory only).",
+        "required": [
+          "attempt",
+          "delay_seconds",
+          "next_retry_unix_ms",
+          "reason"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Attempt number.",
+            "minimum": 0
+          },
+          "delay_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Delay before the next attempt, seconds.",
+            "minimum": 0
+          },
+          "next_retry_unix_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Next attempt, unix milliseconds.",
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string",
+            "description": "Last failure reason."
+          }
+        }
+      },
       "ReturnPatch": {
         "type": "object",
         "required": [
@@ -29262,6 +29318,10 @@
               "null"
             ],
             "description": "Existing stream owned by this sender. Set address to the empty string\nto use the direct receiver report peer, or supply its known authority."
+          },
+          "maintain": {
+            "type": "boolean",
+            "description": "Restore this feed after engine restart. Requires a durable identity."
           },
           "name": {
             "type": [

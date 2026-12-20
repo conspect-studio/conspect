@@ -714,7 +714,7 @@ msgstr ""
 msgid "A CSS-grid layout with <0>columns</0> and <1>rows</1> track lists (<2>fr</2> / <3>px</3> / <4>%</4>), a <5>gap</5>, and an <6>areas</6> map that names where each cell sits."
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "A device id is required"
 msgstr ""
 
@@ -808,10 +808,6 @@ msgstr ""
 
 #: src/pages/ProbesPage.tsx
 msgid "A probe watches one cell for a fail state and raises an alarm after its dwell window."
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "A receiver address is required"
 msgstr ""
 
 #: src/pages/DevicesPage.tsx
@@ -1175,6 +1171,10 @@ msgstr ""
 msgid "Add at least one member device to the group."
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Add by address"
+msgstr ""
+
 #: src/layout/components/GridLayoutEditor.tsx
 #: src/layout/components/LayoutEditor.tsx
 msgid "Add cell"
@@ -1182,6 +1182,10 @@ msgstr ""
 
 #: src/layout/components/GridLayoutEditor.tsx
 msgid "Add column"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Add display"
 msgstr ""
 
 #: src/pages/AudioPage.tsx
@@ -1235,6 +1239,10 @@ msgstr ""
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Added"
+msgstr ""
+
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "Address"
 msgstr ""
 
 #: src/pages/docs/DevicesAdoptHelpPage.tsx
@@ -1454,6 +1462,10 @@ msgstr ""
 msgid "Already added"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Already casting"
+msgstr ""
+
 #: src/pages/LayoutsPage.tsx
 msgid "Already using these buses"
 msgstr ""
@@ -1596,6 +1608,14 @@ msgstr ""
 
 #: src/vision/Inspector.tsx
 msgid "Another analysis is running. Retry shortly."
+msgstr ""
+
+#: src/cast/castDisplays.ts
+msgid "Another app is playing on the display"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Another app is playing. We’ll check again in {seconds}s and resume when free."
 msgstr ""
 
 #: src/resources/FormControls.tsx
@@ -1863,6 +1883,12 @@ msgstr ""
 msgid "Attached automatically"
 msgstr ""
 
+#. placeholder {0}: session.retry.attempt
+#. placeholder {1}: session.retry.delay_seconds
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "attempt {0}, every {1}s"
+msgstr ""
+
 #: src/app/navigation.tsx
 #: src/cast/StatsForNerds.tsx
 #: src/cast/TrackPickers.tsx
@@ -2042,6 +2068,10 @@ msgstr ""
 msgid "AUTO frames"
 msgstr ""
 
+#: src/cast/DisplayList.tsx
+msgid "Auto-reconnect on"
+msgstr ""
+
 #: src/pages/approved/SourcesSurface.tsx
 #: src/pages/RelayManagementPage.tsx
 msgid "Automatic"
@@ -2108,6 +2138,10 @@ msgstr ""
 
 #: src/pages/approved/BusInspector.tsx
 msgid "Back to bus search"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Back to Cast"
 msgstr ""
 
 #: src/pages/NotFoundPage.tsx
@@ -2536,6 +2570,22 @@ msgstr ""
 msgid "Cancel job"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Cancel retries"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Cancel retries for <0>{stopName}</0>?"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Cancel retries: {name}"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Cancel retries…"
+msgstr ""
+
 #: src/pages/SalvosPage.tsx
 msgid "Cancel salvo"
 msgstr ""
@@ -2727,28 +2777,26 @@ msgstr ""
 msgid "Cast"
 msgstr ""
 
-#. placeholder {0}: selectedFeed?.label
-#: src/pages/CastPage.tsx
-msgid "Cast {0}"
-msgstr ""
-
-#. placeholder {0}: selectedFeed?.label
-#. placeholder {1}: targets.length
-#: src/pages/CastPage.tsx
-msgid "Cast {0} to {1} selected"
-msgstr ""
-
 #. placeholder {0}: target.name
 #: src/cast/CastButton.tsx
 msgid "Cast {0} to a TV (Google Cast)"
+msgstr ""
+
+#. placeholder {0}: chosen.length
+#: src/pages/CastPage.tsx
+msgid "Cast {feedLabel} to {0, plural, one {# display} other {# displays}}"
 msgstr ""
 
 #: src/cast/DeskCastButton.tsx
 msgid "Cast {name} from the engine"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Cast a running output's rendition to a Cast receiver. Leave the output blank to use the first declared rendition."
+#: src/cast/DisplayList.tsx
+msgid "Cast again"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Cast again: {name}"
 msgstr ""
 
 #: src/pages/DevicesPage.tsx
@@ -2767,12 +2815,13 @@ msgstr ""
 msgid "Cast failed"
 msgstr ""
 
+#: src/cast/BrowserCastSection.tsx
 #: src/pages/CastPage.tsx
-msgid "Cast from the engine (same network)"
+msgid "Cast from this browser"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx
-msgid "Cast from this browser"
+#: src/pages/CastPage.tsx
+msgid "Cast from this browser →"
 msgstr ""
 
 #: src/cast/CastButton.tsx
@@ -2791,40 +2840,26 @@ msgstr ""
 msgid "Cast output"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Cast receivers seen on the network (untrusted hints)."
-msgstr ""
-
 #: src/cast/castLoad.ts
 msgid "Cast session error."
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Cast session started"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Cast session stopped"
-msgstr ""
-
 #: src/cast/DeskCastButton.tsx
+#: src/cast/DisplayList.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Cast settings"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Cast settings: {name}"
 msgstr ""
 
 #: src/pages/docs/SyncHelpPage.tsx
 msgid "Cast targets"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Cast to"
-msgstr ""
-
 #: src/cast/CastLauncher.tsx
-msgid "Cast to a TV"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Casting"
+msgid "Cast to a display"
 msgstr ""
 
 #: src/cast/ActiveCastCard.tsx
@@ -3001,6 +3036,14 @@ msgstr ""
 msgid "Check that the engine is reachable, then reload this page."
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Check that your display is on and reachable from the engine. If it is on another network, add its address."
+msgstr ""
+
+#: src/cast/castDisplays.ts
+msgid "Check the feed and operator access"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Check the load error below. Retry the same load if needed."
 msgstr ""
@@ -3046,8 +3089,8 @@ msgstr ""
 msgid "Choose a data source…"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Choose a feed and one or more TVs. The engine keeps each session active after you close this page."
+#: src/cast/CastLauncher.tsx
+msgid "Choose a display in this browser…"
 msgstr ""
 
 #: src/pages/OutputFeedRow.tsx
@@ -3055,7 +3098,7 @@ msgid "Choose a feed and plan it first"
 msgstr ""
 
 #: src/cast/CastLauncher.tsx
-msgid "Choose a feed, then select one or more receivers on the Cast page."
+msgid "Choose a feed, then pick one or more displays on the Cast page."
 msgstr ""
 
 #: src/pages/OutputFeedRow.tsx
@@ -3087,10 +3130,6 @@ msgstr ""
 #. placeholder {0}: limit / 60
 #: src/pages/WindyWeather.tsx
 msgid "Choose a supported weather interval up to {0} hours."
-msgstr ""
-
-#: src/cast/CastLauncher.tsx
-msgid "Choose a TV in this browser…"
 msgstr ""
 
 #: src/pages/WindyWeather.tsx
@@ -3824,6 +3863,10 @@ msgstr ""
 msgid "Continue"
 msgstr ""
 
+#: src/cast/BrowserCastSection.tsx
+msgid "Continue after I close this page"
+msgstr ""
+
 #: src/pages/SourcesPage.tsx
 msgid "Continue past the target"
 msgstr ""
@@ -4004,6 +4047,10 @@ msgstr ""
 msgid "Could not confirm that the monitor stopped. Check its status."
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "Could not connect to the display"
+msgstr ""
+
 #: src/iptv/NetworkDialog.tsx
 msgid "Could not copy"
 msgstr ""
@@ -4078,20 +4125,12 @@ msgstr ""
 msgid "Could not load capabilities."
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Could not load cast sessions:"
-msgstr ""
-
 #: src/pages/DeviceDetailPage.tsx
 msgid "Could not load device:"
 msgstr ""
 
 #: src/pages/DevicesPage.tsx
 msgid "Could not load devices:"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Could not load discovery:"
 msgstr ""
 
 #: src/pages/DevicesPage.tsx
@@ -4269,7 +4308,7 @@ msgstr ""
 msgid "Could not save"
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Could not save as a device"
 msgstr ""
 
@@ -4310,14 +4349,14 @@ msgid "Could not save the rundown"
 msgstr ""
 
 #: src/pages/CastPage.tsx
-msgid "Could not scan:"
+msgid "Could not search the network."
 msgstr ""
 
 #: src/pages/SupportPage.tsx
 msgid "Could not send the reply"
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Could not set the volume"
 msgstr ""
 
@@ -4326,11 +4365,7 @@ msgid "Could not show the test pattern"
 msgstr ""
 
 #: src/pages/CastPage.tsx
-msgid "Could not start discovery scan"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Could not start the cast session"
+msgid "Could not start"
 msgstr ""
 
 #: src/pages/DevicesPage.tsx
@@ -4338,7 +4373,11 @@ msgid "Could not start the scan"
 msgstr ""
 
 #: src/pages/CastPage.tsx
-msgid "Could not stop the cast session"
+msgid "Could not start the search"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Could not stop the cast"
 msgstr ""
 
 #: src/pages/FillRefreshStatus.tsx
@@ -5010,6 +5049,8 @@ msgstr ""
 msgid "Detail"
 msgstr ""
 
+#: src/cast/DisplayList.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 #: src/components/broadcast/TaskWorkspace.tsx
 #: src/events/JournalPanel.tsx
 #: src/iptv/IptvOrgPage.tsx
@@ -5031,6 +5072,10 @@ msgstr ""
 msgid "Details: {0}"
 msgstr ""
 
+#: src/cast/DisplayList.tsx
+msgid "Details: {name}"
+msgstr ""
+
 #: src/pages/ProbesPage.tsx
 msgid "Detect per-cell fail states — black, freeze, silence, and loudness violations — and raise X.733 alarms."
 msgstr ""
@@ -5046,7 +5091,7 @@ msgstr ""
 msgid "Device"
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Device id"
 msgstr ""
 
@@ -5172,10 +5217,6 @@ msgstr ""
 msgid "Discovered peers (untrusted, read-only)."
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Discovered receivers"
-msgstr ""
-
 #: src/pages/DevicesPage.tsx
 #: src/pages/MeshPage.tsx
 msgid "Discovery"
@@ -5214,8 +5255,24 @@ msgstr ""
 msgid "Dismiss operation"
 msgstr ""
 
+#: src/cast/CastLauncher.tsx
+msgid "display"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Display address"
+msgstr ""
+
+#: src/cast/BrowserCastSection.tsx
+msgid "Display address for the engine"
+msgstr ""
+
 #: src/pages/SourcesPage.tsx
 msgid "Display format"
+msgstr ""
+
+#: src/cast/castDisplays.ts
+msgid "Display in use"
 msgstr ""
 
 #: src/pages/graphics/DataView.tsx
@@ -5224,7 +5281,7 @@ msgstr ""
 msgid "Display name"
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Display name (optional)"
 msgstr ""
 
@@ -5237,6 +5294,15 @@ msgstr ""
 #: src/pages/docs/DisplayNodesHelpPage.tsx
 #: src/pages/docs/SyncHelpPage.tsx
 msgid "Display nodes"
+msgstr ""
+
+#. placeholder {0}: chosen.length
+#: src/pages/CastPage.tsx
+msgid "Displays · {0, plural, one {# selected} other {# selected}}"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Displays on the network"
 msgstr ""
 
 #: src/iptv/NetworkDialog.tsx
@@ -5472,7 +5538,7 @@ msgstr ""
 msgid "e.g. cam1-clean"
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "e.g. cast-lobby"
 msgstr ""
 
@@ -5583,10 +5649,6 @@ msgstr ""
 
 #: src/pages/AudioPage.tsx
 msgid "Each output picks its audio from this set: “program” mode carries the prog mix; “tracks” mode selects any of the names above. Manage that per-output choice on the Outputs page."
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Each receiver gets an independent session with the same feed."
 msgstr ""
 
 #: src/pages/approved/RoutingSurface.tsx
@@ -5764,10 +5826,6 @@ msgstr ""
 msgid "Engine default (reclock to house)"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Engine feed"
-msgstr ""
-
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Engine not confirming (stale)"
 msgstr ""
@@ -5780,8 +5838,8 @@ msgstr ""
 msgid "Engine not connected"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Engine sessions requested: {successes}"
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "Engine state"
 msgstr ""
 
 #: src/cast/StatsForNerds.tsx
@@ -5872,6 +5930,10 @@ msgstr ""
 
 #: src/resources/FormControls.tsx
 msgid "Enter an exact rational rate like 60000/1001, or a whole number like 50 — never a decimal."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Enter the display’s address"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -6149,12 +6211,20 @@ msgstr ""
 msgid "Feature guide"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Feed"
+msgstr ""
+
 #: src/pages/OutputFeedRow.tsx
 msgid "Feed change on {outputName}"
 msgstr ""
 
 #: src/pages/approved/BusInspector.tsx
 msgid "Feed size"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Feed to show"
 msgstr ""
 
 #: src/pages/M3uImportDialog.tsx
@@ -6251,10 +6321,6 @@ msgstr ""
 msgid "Find the destination across the top. Select a source in its column to cue a change. Review before taking."
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "first declared rendition"
-msgstr ""
-
 #: src/cast/StatsForNerds.tsx
 msgid "First frame"
 msgstr ""
@@ -6272,6 +6338,10 @@ msgstr ""
 #: src/pages/OutputsPage.tsx
 #: src/resources/CrudPage.tsx
 msgid "Fix the highlighted fields, then save again."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Fix the others below and try again."
 msgstr ""
 
 #: src/layout/components/GridLayoutEditor.tsx
@@ -7184,6 +7254,10 @@ msgstr ""
 msgid "If you can spare it, leaving telemetry on helps a small team build the right things — thank you."
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "If you close this page, you may lose control of playback."
+msgstr ""
+
 #: src/pages/WelcomePage.tsx
 msgid "If you have a 6-character pairing code, claim this machine to your account."
 msgstr ""
@@ -7548,8 +7622,25 @@ msgstr ""
 msgid "Keep inline source"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Keep playing"
+msgstr ""
+
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "Keep this display"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Keep trying"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Keep without schedule"
+msgstr ""
+
+#. placeholder {0}: retry.attempt
+#: src/cast/DisplayList.tsx
+msgid "Keeps trying · attempt {0}"
 msgstr ""
 
 #: src/components/switcher/KeyerPanel.tsx
@@ -7873,10 +7964,6 @@ msgstr ""
 msgid "Layout saved, not applied: the switcher is on"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Layout, source…"
-msgstr ""
-
 #: src/pages/OutputFeedRow.tsx
 msgid "layout: {id}"
 msgstr ""
@@ -7950,6 +8037,10 @@ msgstr ""
 
 #: src/pages/SourcesPage.tsx
 msgid "Legacy default (started at boot)"
+msgstr ""
+
+#: src/cast/BrowserCastSection.tsx
+msgid "Let the engine take control"
 msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx
@@ -8098,10 +8189,6 @@ msgstr ""
 msgid "Live engine status at a glance."
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Live ephemeral cast sessions."
-msgstr ""
-
 #: src/cast/StatsForNerds.tsx
 msgid "Live figures from the engine and from the TV. A dash means the TV did not report it; nothing here is guessed."
 msgstr ""
@@ -8137,10 +8224,6 @@ msgstr ""
 
 #: src/pages/MonitoringPage.tsx
 msgid "Live program output and per-input previews, with each tile's lifecycle state from the engine stream."
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Live sessions"
 msgstr ""
 
 #: src/pages/SourcesPage.tsx
@@ -8266,10 +8349,6 @@ msgstr ""
 
 #: src/pages/CapabilitiesPage.tsx
 msgid "Loading capabilities…"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Loading cast sessions…"
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -8429,6 +8508,10 @@ msgstr ""
 msgid "Loading vision tools…"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Loading your displays…"
+msgstr ""
+
 #: src/pages/DashboardPage.tsx
 #: src/pages/graphics/DataView.tsx
 #: src/pages/graphics/PlayoutView.tsx
@@ -8529,10 +8612,6 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Longitude"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Looking for Cast receivers…"
 msgstr ""
 
 #: src/pages/VtMonitor.tsx
@@ -9038,10 +9117,6 @@ msgstr ""
 msgid "More"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "More feeds for"
-msgstr ""
-
 #: src/pages/approved/MediaSurface.tsx
 msgid "Most recent"
 msgstr ""
@@ -9266,6 +9341,10 @@ msgstr ""
 msgid "Network path of this probe"
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "Network unavailable"
+msgstr ""
+
 #: src/iptv/SourceLinks.tsx
 msgid "Network: {sourceName}"
 msgstr ""
@@ -9425,6 +9504,10 @@ msgstr ""
 msgid "No audit entries match."
 msgstr ""
 
+#: src/cast/DisplayList.tsx
+msgid "No auto-reconnect"
+msgstr ""
+
 #: src/events/AutomationPanel.tsx
 msgid "No automation actions yet."
 msgstr ""
@@ -9439,14 +9522,6 @@ msgstr ""
 
 #: src/cast/castLoad.ts
 msgid "No Cast receiver is available on this network."
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "No Cast receivers discovered. You can still start a session by entering a receiver address directly."
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "No cast sessions are running."
 msgstr ""
 
 #: src/layout/components/CellsForm.tsx
@@ -9487,6 +9562,14 @@ msgstr ""
 
 #: src/pages/DevicesPage.tsx
 msgid "No devices adopted."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "No displays found"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "No displays yet"
 msgstr ""
 
 #: src/layout/components/SourcePalette.tsx
@@ -10259,6 +10342,10 @@ msgstr ""
 msgid "OFF AIR"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Off by default. Stop cancels retries."
+msgstr ""
+
 #: src/pages/AudioPage.tsx
 msgid "off PGM"
 msgstr ""
@@ -10491,11 +10578,6 @@ msgid "Operation {0} · expected generation {1} · observed generation {2}"
 msgstr ""
 
 #. placeholder {0}: accepted.operation_id
-#: src/pages/CastPage.tsx
-msgid "Operation {0}; the level arrives on the realtime stream."
-msgstr ""
-
-#. placeholder {0}: accepted.operation_id
 #: src/pages/SyncGroupsPage.tsx
 msgid "Operation {0}; the measured skew arrives on the realtime stream."
 msgstr ""
@@ -10540,12 +10622,12 @@ msgstr ""
 msgid "Optional <0>captions</0> select a caption or subtitle track (auto, teletext page, CEA-608/708 service, a track id, or a sidecar file). The engine never decodes a track it will not show."
 msgstr ""
 
-#: src/pages/DevicesPage.tsx
-msgid "Optional for display nodes — an enrolled node is located by its keypair identity."
+#: src/cast/BrowserCastSection.tsx
+msgid "Optional display address"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx
-msgid "Optional receiver address"
+#: src/pages/DevicesPage.tsx
+msgid "Optional for display nodes — an enrolled node is located by its keypair identity."
 msgstr ""
 
 #: src/cast/CastLauncher.tsx
@@ -10610,6 +10692,7 @@ msgstr ""
 msgid "Outcome unknown; refresh the engine state before taking again"
 msgstr ""
 
+#: src/cast/DisplaySettingsDialog.tsx
 #: src/pages/IptvPage.tsx
 msgid "Output"
 msgstr ""
@@ -10634,10 +10717,6 @@ msgstr ""
 
 #: src/pages/MonitoringPage.tsx
 msgid "Output cards — program still images (JPEG, ~1 fps)"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Output id (optional)"
 msgstr ""
 
 #: src/pages/OutputsPage.tsx
@@ -10831,8 +10910,13 @@ msgstr ""
 msgid "Pause to jog or seek"
 msgstr ""
 
+#: src/cast/castDisplays.ts
 #: src/pages/MediaPlayersPage.tsx
 msgid "Paused"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Paused · Display in use"
 msgstr ""
 
 #: src/pages/approved/BusInspector.tsx
@@ -11095,6 +11179,14 @@ msgstr ""
 msgid "Playback"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Playback may continue. Try again to refresh display status."
+msgstr ""
+
+#: src/cast/castDisplays.ts
+msgid "Playback stopped"
+msgstr ""
+
 #: src/pages/MonitoringPage.tsx
 msgid "Playback transport"
 msgstr ""
@@ -11125,6 +11217,7 @@ msgstr ""
 msgid "Players"
 msgstr ""
 
+#: src/cast/castDisplays.ts
 #: src/cast/castLabels.ts
 #: src/pages/MediaPlayersPage.tsx
 msgid "Playing"
@@ -11393,6 +11486,10 @@ msgstr ""
 msgid "Probing…"
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "Problem"
+msgstr ""
+
 #: src/components/broadcast/ProducerStatus.tsx
 msgid "Producer state not reported"
 msgstr ""
@@ -11532,10 +11629,6 @@ msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Program-output timing is designed to remain independent of this device: if it fails, bound sources ride the tile ladder and outputs ride their failover policy. Continuity is a design objective, not an uptime warranty."
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Promote this ephemeral session to a permanent managed Cast device."
 msgstr ""
 
 #: src/pages/WindyRecording.tsx
@@ -11824,12 +11917,8 @@ msgstr ""
 msgid "Recast"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Receiver address"
-msgstr ""
-
-#: src/cast/BrowserCastSection.tsx
-msgid "Receiver address for transfer"
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "Receiver"
 msgstr ""
 
 #: src/cast/StatsForNerds.tsx
@@ -11873,12 +11962,25 @@ msgstr ""
 msgid "Reconfiguration locked"
 msgstr ""
 
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "Reconnect"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Reconnect after a network loss, a display stop or an engine restart. Wait if another app is playing."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Reconnect automatically"
+msgstr ""
+
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/ResiliencePage.tsx
 msgid "Reconnect behaviour"
 msgstr ""
 
 #: src/app/AppLayout.tsx
+#: src/cast/castDisplays.ts
 #: src/components/ConnectionStatus.tsx
 #: src/components/TileStateBadge.tsx
 #: src/pages/OutputsPage.tsx
@@ -11887,6 +11989,10 @@ msgstr ""
 
 #: src/pages/docs/concepts/ResiliencePage.tsx
 msgid "RECONNECTING"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Reconnecting…"
 msgstr ""
 
 #: src/pages/MediaPlayersPage.tsx
@@ -12105,6 +12211,7 @@ msgstr ""
 
 #: src/layout/components/CellsForm.tsx
 #: src/layout/components/GridLayoutEditor.tsx
+#: src/pages/CastPage.tsx
 #: src/pages/OutputFormatFields.tsx
 #: src/pages/SettingsPage.tsx
 #: src/pages/SyncGroupsPage.tsx
@@ -12119,6 +12226,10 @@ msgstr ""
 #. placeholder {0}: nameOf(id)
 #: src/pages/graphics/PlayoutView.tsx
 msgid "Remove {0} from the rundown"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Remove <0>{stopName}</0>?"
 msgstr ""
 
 #: src/layout/components/CellsForm.tsx
@@ -12153,6 +12264,14 @@ msgstr ""
 #. placeholder {0}: index + 1
 #: src/pages/OutputFormatFields.tsx
 msgid "Remove subtitle slot {0}"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Remove: {name}"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Remove…"
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -12443,6 +12562,10 @@ msgstr ""
 
 #: src/components/broadcast/library/VTReferenceSummary.tsx
 msgid "Retry detach (same operation)"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Retry in {seconds}s"
 msgstr ""
 
 #: src/preview/PreviewSurface.tsx
@@ -12851,7 +12974,6 @@ msgid "Satellite prediction"
 msgstr ""
 
 #: src/components/broadcast/library/VTReferenceSummary.tsx
-#: src/pages/CastPage.tsx
 #: src/pages/IptvPage.tsx
 #: src/pages/LayoutsPage.tsx
 #: src/pages/OutputsPage.tsx
@@ -12870,11 +12992,7 @@ msgstr ""
 msgid "Save & unload"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Save as a device"
-msgstr ""
-
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Save as device"
 msgstr ""
 
@@ -12932,6 +13050,10 @@ msgstr ""
 msgid "Save stores this layout for later use. Save & apply stores it, then asks the running engine to use it now. Saved layouts are not separate live renderers."
 msgstr ""
 
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "Save this display as a permanent device."
+msgstr ""
+
 #: src/pages/SettingsPage.tsx
 msgid "Save Windy account"
 msgstr ""
@@ -12968,7 +13090,7 @@ msgstr ""
 msgid "Saved as {0}. Restart Conspect with this file to apply stored changes."
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Saved as device"
 msgstr ""
 
@@ -13032,10 +13154,6 @@ msgstr ""
 
 #: src/pages/docs/ConfigPage.tsx
 msgid "Scan the canvas out to a local HDMI/DisplayPort screen by KMS <0>connector</0> (a <1>display-kms</1> build), with an optional exact <2>mode</2> override or a <3>forced_mode</3> for screens that report no EDID. The refresh is an exact rational like <4>\"60000/1001\"</4>, never a decimal."
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Scanning…"
 msgstr ""
 
 #: src/vision/RecordView.tsx
@@ -13172,6 +13290,10 @@ msgstr ""
 msgid "Searching the network…"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Searching…"
+msgstr ""
+
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "Secure Reliable Transport — an open-source UDP protocol for carrying streams across unmanaged networks. It repairs packet loss by retransmission inside a configurable latency window and encrypts with AES, making it the standard choice for contribution over the internet."
 msgstr ""
@@ -13199,10 +13321,6 @@ msgstr ""
 
 #: src/devices/lastSeen.tsx
 msgid "seen (age unknown)"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "seen {seen}"
 msgstr ""
 
 #: src/pages/OutputsPage.tsx
@@ -13255,6 +13373,10 @@ msgstr ""
 msgid "Select a DIP for the next AUTO"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Select a display to start casting."
+msgstr ""
+
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Select a MIX for the next AUTO"
 msgstr ""
@@ -13301,15 +13423,11 @@ msgid "Select crosspoints first"
 msgstr ""
 
 #: src/pages/CastPage.tsx
-msgid "Select for same-feed cast"
+msgid "Select one feed and one or more displays."
 msgstr ""
 
 #: src/pages/graphics/PlayoutView.tsx
 msgid "Select or cue an item to see its fields."
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Select receiver"
 msgstr ""
 
 #: src/iptv/IptvOrgPage.tsx
@@ -13429,6 +13547,10 @@ msgstr ""
 msgid "Serves the canvas at a <0>mount</0> with a <1>latency_profile</1> hint."
 msgstr ""
 
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "Session"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Session name"
 msgstr ""
@@ -13457,15 +13579,11 @@ msgstr ""
 msgid "Set at start"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Set the receiver volume"
-msgstr ""
-
 #: src/pages/WindyFillDialog.tsx
 msgid "Set up schedule…"
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Set volume"
 msgstr ""
 
@@ -13704,6 +13822,10 @@ msgstr ""
 
 #: src/pages/SourcesPage.tsx
 msgid "Solid colour"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Some displays started"
 msgstr ""
 
 #: src/pages/M3uImportDialog.tsx
@@ -13959,7 +14081,6 @@ msgid "Stalled"
 msgstr ""
 
 #: src/components/SourceLifecycleActions.tsx
-#: src/pages/CastPage.tsx
 #: src/pages/SourcesPage.tsx
 msgid "Start"
 msgstr ""
@@ -13969,15 +14090,15 @@ msgid "Start {name}"
 msgstr ""
 
 #: src/pages/CastPage.tsx
-msgid "Start a cast session"
+msgid "Start a cast"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Start a cast to show a feed on a TV or display on your network."
 msgstr ""
 
 #: src/pages/AccountPage.tsx
 msgid "Start a transfer"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Start cast"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -14021,10 +14142,6 @@ msgstr ""
 msgid "Starting"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Starting {progress}…"
-msgstr ""
-
 #: src/vision/VisualRouting.tsx
 msgid "Starting local OCR…"
 msgstr ""
@@ -14035,6 +14152,11 @@ msgstr ""
 
 #: src/components/SourceDemandBadge.tsx
 msgid "Starting: {startingPhase}"
+msgstr ""
+
+#: src/cast/castDisplays.ts
+#: src/pages/CastPage.tsx
+msgid "Starting…"
 msgstr ""
 
 #: src/pages/WindyWeather.tsx
@@ -14172,7 +14294,6 @@ msgstr ""
 #: src/cast/CastButton.tsx
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 #: src/components/SourceLifecycleActions.tsx
-#: src/pages/CastPage.tsx
 #: src/pages/MediaPlayersPage.tsx
 msgid "Stop"
 msgstr ""
@@ -14188,7 +14309,16 @@ msgstr ""
 
 #: src/cast/ActiveCastCard.tsx
 #: src/cast/CastButton.tsx
+#: src/pages/CastPage.tsx
 msgid "Stop casting"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Stop casting to <0>{stopName}</0>?"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Stop ends playback on the display and cancels retries."
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -14224,14 +14354,6 @@ msgstr ""
 msgid "Stop server monitor"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Stop session"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Stop this cast session?"
-msgstr ""
-
 #: src/vision/SpeechPanel.tsx
 msgid "Stop transcription"
 msgstr ""
@@ -14240,10 +14362,24 @@ msgstr ""
 msgid "Stop watch"
 msgstr ""
 
+#: src/cast/DisplayList.tsx
+msgid "Stop: {name}"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Stop…"
+msgstr ""
+
+#: src/cast/castDisplays.ts
 #: src/components/broadcast/ProducerStatus.tsx
+#: src/pages/CastPage.tsx
 #: src/pages/MediaPlayersPage.tsx
 #: src/vision/SpeechPanel.tsx
 msgid "Stopped"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+msgid "Stopped at the display"
 msgstr ""
 
 #: src/vision/Inspector.tsx
@@ -15088,6 +15224,14 @@ msgstr ""
 msgid "The device stopped answering. The control plane reconnects with backoff and jitter (exactly like input reconnect), raises the configured offline alarm after a dwell, and re-converges the desired state when the device returns. \"Probe now\" overrides a parked backoff."
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "The display could not play the stream."
+msgstr ""
+
+#: src/cast/castDisplays.ts
+msgid "The display stopped responding"
+msgstr ""
+
 #: src/pages/docs/ConfigPage.tsx
 msgid "The document is validated as a whole: source and cell ids must be unique, every <0>input_id</0> must resolve to a declared source, every grid cell must reference an existing area, and the cadence must be a usable rational. Because TOML and JSON encode the same model, a config can be authored by hand and exported as JSON over the API, or vice versa."
 msgstr ""
@@ -15105,11 +15249,11 @@ msgid "The end tick is recalculated at submission. Review reserves no capacity. 
 msgstr ""
 
 #: src/cast/BrowserCastSection.tsx
-msgid "The engine can take control if it can reach this TV. Leave the address blank to use the TV’s last report."
+msgid "The engine checks the display first. If it cannot connect, this browser stays in control. Leave the address blank to use the display’s last report."
 msgstr ""
 
 #: src/pages/CastPage.tsx
-msgid "The engine connects directly to each TV. If a TV is missing, rescan or enter its address with Start cast."
+msgid "The engine controls these displays, even when you close this page."
 msgstr ""
 
 #: src/cast/castLoad.ts
@@ -15129,7 +15273,7 @@ msgid "The engine is busy and did not switch the cast output in time. Try again.
 msgstr ""
 
 #: src/cast/BrowserCastSection.tsx
-msgid "The engine now controls this TV. See Live sessions."
+msgid "The engine now controls this display. See Your displays."
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
@@ -15143,6 +15287,10 @@ msgstr ""
 
 #: src/cast/ActiveCastCard.tsx
 msgid "The engine serves no still for this feed."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "The engine will stop trying to reconnect this display. Other displays are unaffected."
 msgstr ""
 
 #: src/pages/docs/ComposePage.tsx
@@ -15366,10 +15514,6 @@ msgstr ""
 msgid "The output clock, genlock, PTP, and wall-clock time — how frames are paced and aligned."
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "The output's own rendition"
-msgstr ""
-
 #: src/pages/SwitcherPage.tsx
 msgid "The patch cannot be taken"
 msgstr ""
@@ -15420,10 +15564,6 @@ msgstr ""
 
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "The Real Time Streaming Protocol — the standard way IP cameras and encoders serve a live stream by URL (for example <0>rtsp://camera.local:8554/main</0>). The control channel negotiates the session and the media flows as RTP, over UDP or interleaved in TCP, with latency well under a second."
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "The receiver stops playing the cast output."
 msgstr ""
 
 #: src/pages/LogsPage.tsx
@@ -15619,10 +15759,6 @@ msgstr ""
 msgid "The vendor's stable handle (UUID / PCI bus id), never the index."
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "The volume change is accepted asynchronously; the applied level arrives on the realtime stream."
-msgstr ""
-
 #: src/pages/SettingsPage.tsx
 msgid "The watch status is unavailable."
 msgstr ""
@@ -15691,16 +15827,16 @@ msgstr ""
 msgid "This area has no cell, so nothing will render in it."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx
-msgid "This browser is the Cast sender; the TV fetches the stream straight from this server over HTTPS. Works wherever the engine runs, as long as the TV can reach this address."
-msgstr ""
-
 #: src/pages/WindyFillDialog.tsx
 msgid "This browser only. Does not change playback or the schedule."
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
 msgid "This browser only. Open a session to edit or rename it. Opening does not affect VT playback or its schedule."
+msgstr ""
+
+#: src/cast/BrowserCastSection.tsx
+msgid "This browser sends the video; the display fetches it from this server over HTTPS, so the display must be able to reach this address."
 msgstr ""
 
 #: src/api/castStreams.ts
@@ -15741,6 +15877,14 @@ msgstr ""
 
 #: src/pages/SyncGroupsPage.tsx
 msgid "this document's shape isn't editable in this UI; it is preserved as authored"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "This ends {stopFeed} on this display and cancels automatic retries. Other displays stay on air."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "This ends playback on this display and cancels automatic retries. Other displays stay on air."
 msgstr ""
 
 #: src/pages/OutputsPage.tsx
@@ -15867,6 +16011,10 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
 msgid "This preview has already been submitted. Check the load result below."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "This removes the display from the list."
 msgstr ""
 
 #: src/pages/AccountPage.tsx
@@ -16181,10 +16329,6 @@ msgstr ""
 msgid "Transfer"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx
-msgid "Transfer control to the engine"
-msgstr ""
-
 #: src/pages/AccountPage.tsx
 msgid "Transfer ownership"
 msgstr ""
@@ -16276,6 +16420,14 @@ msgstr ""
 msgid "Try a broader phrase or select All dates."
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Try again"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Try your browser if the engine can’t find your display."
+msgstr ""
+
 #: src/pages/docs/ConfigPage.tsx
 msgid "TURN credentials are server-side configuration: they live in the config file (or a <0>secret_ref</0> indirection) and are used by the server when it gathers connection candidates. They are <1>never sent to the browser</1> — the client offers a plain connection and the server returns the negotiated path — so no relay password is exposed to a viewer. URLs are IPv6-first and bracket literal IPv6 addresses."
 msgstr ""
@@ -16285,7 +16437,6 @@ msgid "Turning it on"
 msgstr ""
 
 #: src/cast/BrowserCastSection.tsx
-#: src/cast/CastLauncher.tsx
 msgid "TV"
 msgstr ""
 
@@ -16842,19 +16993,19 @@ msgstr ""
 msgid "Visual routing"
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Volume"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Volume (0–100)"
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "Volume change sent"
 msgstr ""
 
-#: src/pages/CastPage.tsx
-msgid "Volume change accepted"
+#: src/cast/DisplaySettingsDialog.tsx
+msgid "Volume is available when playback resumes."
 msgstr ""
 
-#: src/pages/CastPage.tsx
+#: src/cast/DisplaySettingsDialog.tsx
 msgid "Volume must be between 0 and 100"
 msgstr ""
 
@@ -16958,6 +17109,10 @@ msgstr ""
 msgid "Waiting for write access and current routing readback."
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "Waiting to reconnect"
+msgstr ""
+
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Wall changed. Dismiss and review the current wall again."
 msgstr ""
@@ -17035,6 +17190,14 @@ msgstr ""
 
 #: src/vision/Inspector.tsx
 msgid "Watching {source} · every {interval} s"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "We couldn’t load the list of displays."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "We couldn’t load your displays."
 msgstr ""
 
 #: src/pages/WindyRecording.tsx
@@ -17179,10 +17342,6 @@ msgstr ""
 #: src/cast/BrowserCastSection.tsx
 #: src/cast/CastLauncher.tsx
 msgid "What to cast"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "What to show"
 msgstr ""
 
 #: src/pages/docs/concepts/CodecsPage.tsx
@@ -17460,6 +17619,11 @@ msgstr ""
 
 #: src/pages/WelcomePage.tsx
 msgid "You're set"
+msgstr ""
+
+#: src/cast/DisplayList.tsx
+#: src/pages/CastPage.tsx
+msgid "Your displays"
 msgstr ""
 
 #: src/pages/LicencePage.tsx

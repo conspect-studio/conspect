@@ -78,15 +78,19 @@ impl<C: CastConnector + 'static> DevicePollerFactory for CastSessionFactory<C> {
         let player_state: super::session::PlayerStateHook =
             Arc::new(move |mode: &str, reason: Option<&str>| {
                 state_store.set_player_state(&state_id, mode, reason);
+                if matches!(mode, "playing" | "paused" | "buffering") {
+                    state_store.maintenance.set_retry(&state_id, None);
+                }
             });
         // The started-at stamp (DEV-D3.1): at the actor's LOAD-accept moment
         // (the receiver created our media session — the cast verifiably began)
         // stamp the ephemeral session record from the control plane's
         // injectable clock. First-write-wins in the store; a no-op for a
         // SAVED cast device's id (no ephemeral record to stamp).
-        let stamp_store = Arc::clone(&wiring.cast_sessions);
-        let stamp_clock = Arc::clone(&wiring.clock);
-        let stamp_id = device.id.clone();
+        let desired = wiring.cast_sessions.maintenance.get(&device.id);
+        let proof = desired
+            .as_ref()
+            .map(|_| super::session::media_fingerprint(&target.url));
         let mut actor = CastSessionActor::new(
             &device.id,
             Arc::clone(&self.connector),
@@ -95,10 +99,37 @@ impl<C: CastConnector + 'static> DevicePollerFactory for CastSessionFactory<C> {
             wiring.broadcaster.clone(),
             config,
         )
-        .with_load_accepted_hook(Arc::new(move || {
-            stamp_store.mark_started(&stamp_id, (stamp_clock)().as_nanos());
-        }))
+        .with_load_accepted_hook(accepted_hook(wiring, device, proof))
         .with_player_state_hook(player_state);
+        if let Some(intent) = desired {
+            actor = actor.with_prior_media(intent.prior_media);
+            let store = Arc::clone(&wiring.cast_sessions);
+            let id = device.id.clone();
+            actor = actor
+                .with_prior_failures(
+                    store
+                        .maintenance
+                        .retry(&id)
+                        .map_or(0, |retry| retry.attempt),
+                )
+                .with_maintenance(Arc::new(move |attempt, delay, reason| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    store.maintenance.set_retry(
+                        &id,
+                        Some(super::maintenance::Retry {
+                            attempt,
+                            delay_seconds: delay,
+                            reason: reason.to_owned(),
+                            next_retry_unix_ms: u64::try_from(now)
+                                .unwrap_or_default()
+                                .saturating_add(delay * 1000),
+                        }),
+                    );
+                }));
+        }
         if let Some(session) = handoff {
             let store = Arc::clone(&wiring.cast_sessions);
             let clock = Arc::clone(&wiring.clock);
@@ -185,4 +216,36 @@ fn fallback_runtime() -> Option<&'static tokio::runtime::Runtime> {
                 .ok()
         })
         .as_ref()
+}
+
+fn accepted_hook(
+    wiring: &PollerWiring,
+    device: &Device,
+    proof: Option<[u8; 32]>,
+) -> super::session::LoadAcceptedHook {
+    let stamp_store = Arc::clone(&wiring.cast_sessions);
+    let stamp_clock = Arc::clone(&wiring.clock);
+    let stamp_id = device.id.clone();
+
+    let remembered = std::sync::atomic::AtomicBool::new(false);
+    Arc::new(move || {
+        stamp_store.mark_started(&stamp_id, (stamp_clock)().as_nanos());
+        if let Some(digest) = proof {
+            if !remembered.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let store = Arc::clone(&stamp_store);
+                let id = stamp_id.clone();
+                tokio::spawn(async move {
+                    let _guard = store.transitions.lock().await;
+                    if store.launch_of(&id).is_some_and(|launch| {
+                        super::session::media_fingerprint(&launch.media.url) == digest
+                    }) && store.maintenance.remember(&id, digest).await.is_err()
+                    {
+                        tracing::warn!(
+                            "Cannot save Cast recovery proof; will wait for an idle display"
+                        );
+                    }
+                });
+            }
+        }
+    })
 }

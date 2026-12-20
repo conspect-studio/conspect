@@ -37,6 +37,8 @@ import type {
 } from './cast-sessions';
 
 export type {
+  CastRetry,
+  CastRetryReason,
   CastSession,
   CastVolumeRequest,
   Resource,

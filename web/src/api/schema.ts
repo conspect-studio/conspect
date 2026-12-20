@@ -5058,6 +5058,8 @@ export interface components {
         CastSessionDoc: {
             /** @description The device authority dialled (`host[:port]`, IPv6 bracketed). */
             address: string;
+            /** @description Feed requested by the operator. */
+            feed?: Record<string, never> | null;
             /** @description The runtime session id (`cast-session-…`, UUID-fresh per start). */
             id: string;
             /**
@@ -5066,6 +5068,8 @@ export interface components {
              */
             idle_reason?: string | null;
             last_report?: components["schemas"]["ReceiverReport"] | null;
+            /** @description Whether the engine retains this assignment across restarts. */
+            maintain?: boolean;
             /**
              * @description The device-reachable media URL the session LOADs. For a session
              *     that plays a cast stream the token is redacted:
@@ -5082,6 +5086,7 @@ export interface components {
              *     `no-media`, `preempted`, `relaunching`.
              */
             player_state?: string | null;
+            retry?: components["schemas"]["Retry"] | null;
             /**
              * Format: int64
              * @description When the receiver **accepted** the session's `LOAD` (the first
@@ -9446,6 +9451,26 @@ export interface components {
          * @enum {string}
          */
         ResourceType: "node" | "device" | "sender" | "receiver";
+        /** @description Retry status of an intent (in-memory only). */
+        Retry: {
+            /**
+             * Format: int32
+             * @description Attempt number.
+             */
+            attempt: number;
+            /**
+             * Format: int64
+             * @description Delay before the next attempt, seconds.
+             */
+            delay_seconds: number;
+            /**
+             * Format: int64
+             * @description Next attempt, unix milliseconds.
+             */
+            next_retry_unix_ms: number;
+            /** @description Last failure reason. */
+            reason: string;
+        };
         ReturnPatch: {
             cell: string;
             /**
@@ -10430,6 +10455,8 @@ export interface components {
              *     to use the direct receiver report peer, or supply its known authority.
              */
             handoff_stream?: string | null;
+            /** @description Restore this feed after engine restart. Requires a durable identity. */
+            maintain?: boolean;
             /** @description An operator-facing name for the session (e.g. the room/TV name). */
             name?: string | null;
             /**
