@@ -85,6 +85,7 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true,
     private val recordingLevel = Meter()
     private val secondaryLevel = Meter()
     private var started = false
+    private var terminalOverflow = false
     @Volatile var reason: IsoReason? = null
         private set
 
@@ -150,6 +151,12 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true,
     }
 
     fun liveAllowed() = allowed() && synchronized(this) { live }
+
+    // Only the overflow that ended capture qualifies. A later sensor error while
+    // live audio survives a queue overflow is a separate, terminal failure.
+    @Synchronized fun releasedAfterOverflow(cause: IsoReason, released: Boolean) =
+        terminalOverflow && released && cause == IsoReason.ERROR
+
     fun isoAllowed(): Boolean {
         val failure = try { denied() } catch (_: Exception) { IsoReason.ERROR }
         if (failure != null) stop(failure)
@@ -178,6 +185,7 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true,
                 else {
                     clearIso(IsoReason.ERROR)
                     if (!live) {
+                        terminalOverflow = true
                         stop(IsoReason.ERROR)
                         return false
                     }
@@ -262,6 +270,7 @@ internal class LocalMicSource private constructor(
     fun isoPeak() = buffer.isoPeak(SystemClock.elapsedRealtime())
     fun livePeak() = buffer.livePeak(SystemClock.elapsedRealtime())
     fun isoAllowed() = buffer.isoAllowed()
+    fun releasedAfterOverflow(cause: IsoReason, released: Boolean) = buffer.releasedAfterOverflow(cause, released)
     val isoReason get() = buffer.isoReason
     fun sealIso() = buffer.sealIso()
     fun stopIso() = buffer.stopIso()

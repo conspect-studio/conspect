@@ -152,6 +152,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         private var audio: SharedWriter.Result? = null
         private var micClosed = false
         private var micClean = false
+        private var overflowReleased = false
         private var releaseReported = false
         private var boundary: Long? = null
         private var done = false
@@ -183,9 +184,11 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
                 val closed: (IsoReason, Boolean) -> Unit = { cause, released ->
                     micClosed = true
                     micClean = released && cause == IsoReason.STOPPED
+                    overflowReleased = source?.releasedAfterOverflow(cause, released) == true
                     // The writer may close the last ISO-only microphone before its own
-                    // completion reaches main. Let that completion decide the handoff.
-                    if (reason == null && !micClean) request(IsoReason.ERROR)
+                    // completion reaches main. A full private queue also fails the
+                    // writer, but confirmed sensor release need not revoke live video.
+                    if (reason == null && !micClean && !overflowReleased) request(IsoReason.ERROR)
                     join()
                 }
                 val mic = if (micRevoked.get()) LocalMicSource.startRecordingFromLocalAction(app, foreground, closed)
@@ -238,7 +241,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
 
         private fun join() {
             // A writer fault can initiate the handoff after the mic already closed.
-            if (!releaseReported && handoff != null && micClean && audio != null && reason == null) {
+            if (!releaseReported && handoff != null && (micClean || overflowReleased) && audio != null && reason == null) {
                 releaseReported = true
                 microphoneReleased()
             }
