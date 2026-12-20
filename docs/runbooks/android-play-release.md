@@ -5,6 +5,9 @@ The CI path that prepares `studio.conspect.cast.tv` for a future Google Play **i
 at job level, so they cannot enter `play-internal` or access Play secrets; no CI job has a credential to write the release ledger. Decision: [ADR-0115](../decisions/ADR-0115-conspect-android-app.md),
 "Release decision" and "Browser bootstrap runbook".
 
+Before a first user release, require [physical ISO and concurrent sharing qualification](../operations/android-iso-qualification.md)
+for #860. Unsigned preparation and internal testing do not establish device support.
+
 ## Resources
 
 | Resource | Where | Notes |
