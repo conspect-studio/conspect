@@ -237,6 +237,18 @@ class IsoPhoneTests(unittest.TestCase):
             with self.assertRaises(es.Fail):
                 iso.instrument_mic_only(device)
 
+    def test_handoff_requires_both_tracks_after_save_and_video_after_mic_stop(self):
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=BOTH_ISO_FIRST,true,2300000,720x1280\n'
+                'INSTRUMENTATION_STATUS: iso_handoff=48100,106000,48000,12,5\n'
+                'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(iso.instrument_handoff(device)['live_after_save'], 48000)
+        for token in ['true', '720x1280', '48100', '106000', '48000', '12', ',5', 'BOTH_ISO_FIRST']:
+            device.shell.return_value = good.replace(token, '0')
+            with self.assertRaises(es.Fail):
+                iso.instrument_handoff(device)
+
     def test_controller_requires_secondary_media_continuation_and_saved_picture(self):
         good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=BOTH_SAVED,true,4600000,720x1280\n'
                 'INSTRUMENTATION_STATUS: iso_both=30,25,22,500000,48000,198000,96000\n'

@@ -45,13 +45,16 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         private var micClean = false
         private var boundary: Long? = null
         private var done = false
+        private var detached: IsoResult? = null
+        private var handoff: ((BothResult) -> Unit)? = null
+        private var reported = false
 
         fun begin(cameraId: String) {
             recorder = LocalIsoRecorder.startFromLocalAction(app, cameraId, take.video, foreground, video,
                 onStartRequested = ::beginAudio, preview = preview,
                 onStarted = { if (reason == null && writer != null) started() }) {
                 camera = it
-                if (reason == null) request(IsoReason.ERROR)
+                if (reason == null && (handoff == null || it.reason != IsoReason.STOPPED)) request(IsoReason.ERROR)
                 join()
             }
         }
@@ -63,7 +66,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
                 val mic = LocalMicSource.startBothFromLocalAction(app, foreground) { cause, released ->
                     micClosed = true
                     micClean = released && cause == IsoReason.STOPPED
-                    if (reason == null) request(IsoReason.ERROR)
+                    if (reason == null && (handoff == null || !micClean)) request(IsoReason.ERROR)
                     join()
                 }
                 source = mic
@@ -71,11 +74,21 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
                 writer = SharedWriter.start(mic, take.audio) { result ->
                     main.post {
                         audio = result
-                        if (reason == null) request(IsoReason.ERROR)
+                        if (reason == null && (handoff == null || !result.complete)) request(IsoReason.ERROR)
                         join()
                     }
                 }
             } catch (_: Exception) { request(IsoReason.ERROR) }
+        }
+
+        override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
+            val encoder = writer ?: return false
+            if (done || reason != null || handoff != null || !micAllowed() || !video.acceptingFrames) return false
+            if (!recorder.stopIsoKeepingLive { detached = it; join() }) return false
+            handoff = saved
+            boundary = encoder.stop()
+            if (boundary == null) request(IsoReason.ERROR)
+            return true
         }
 
         override fun request(reason: IsoReason) {
@@ -83,7 +96,9 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
             this.reason = reason
             stopLiveVideo()
             stopLiveMic()
-            if (reason == IsoReason.STOPPED) boundary = writer?.stop() else writer?.abort()
+            if (handoff == null) {
+                if (reason == IsoReason.STOPPED) boundary = writer?.stop() else writer?.abort()
+            }
             if (writer == null) source?.stop()
             if (camera == null) when (reason) {
                 IsoReason.STOPPED -> recorder.stop()
@@ -93,14 +108,22 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         }
 
         private fun join() {
+            val iso = detached
+            if (!reported && iso != null && audio != null) {
+                reported = true
+                checkNotNull(handoff)(outcome(iso, true))
+            }
             val result = camera ?: return
             if (done || (source != null && !micClosed) || (writer != null && audio == null)) return
             done = true
+            finished(outcome(result, micClean && reason == IsoReason.STOPPED))
+        }
+
+        private fun outcome(result: IsoResult, stopped: Boolean): BothResult {
             val videoNs = result.clock?.startElapsedNs ?: 0L
             val audioNs = source?.startElapsedNs ?: 0L
-            val ready = micClean && audio?.complete == true && boundary == audio?.samples &&
-                reason == IsoReason.STOPPED && videoNs > 0 && audioNs > 0
-            finished(BothResult(result, ready) { v, a, out -> muxSharedTake(v, a, out, videoNs, audioNs) })
+            val ready = stopped && audio?.complete == true && boundary == audio?.samples && videoNs > 0 && audioNs > 0
+            return BothResult(result, ready) { v, a, out -> muxSharedTake(v, a, out, videoNs, audioNs) }
         }
     }
 }

@@ -159,6 +159,11 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
 
     fun assertGate(open: Boolean) = check(live.acceptingFrames == open && !failed.get())
 
+    fun decodedCount(): Int {
+        assertGate(true)
+        return checkNotNull(encoder).decodedFrames
+    }
+
     fun verifyReverseClosed(file: File): String {
         stage("reverse-closed")
         check(detached.await(5, SECONDS) && confirmed.get() && !live.acceptingFrames)

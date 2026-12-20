@@ -104,6 +104,7 @@ class IsoCameraInstrumentedTest {
             check(audio && manager.cameraIdList.size == 1)
             check(!args.containsKey("isoReverse") && !args.containsKey("isoDual") && !args.containsKey("isoUi"))
             if (args.getString("sharedMux") == "controller") return bothControllerProof(camera) { decode(it, true) }
+            if (args.getString("sharedMux") == "handoff") return bothControllerProof(camera, true) { decode(it, true) }
             check(args.getString("sharedMux") == "local-both")
             return sharedMuxProof(camera) { decode(it, true) }
         }
