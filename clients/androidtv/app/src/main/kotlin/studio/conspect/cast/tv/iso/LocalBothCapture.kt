@@ -129,20 +129,23 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
     override fun poll(out: ShortArray) = if (micAllowed()) source?.poll(out) else null
 
     override fun open(cameraId: String, take: IsoClipStore.SharedTake, foreground: () -> Boolean,
-        started: () -> Unit, writerFailed: () -> Unit, finished: (BothResult) -> Unit): IsoStop {
+        started: () -> Unit, writerFailed: () -> Unit, microphoneReleased: () -> Unit,
+        finished: (BothResult) -> Unit): IsoStop {
         check(!opened && Looper.myLooper() == Looper.getMainLooper())
         opened = true
-        return Run(take, foreground, started, writerFailed, finished).apply { begin(cameraId) }
+        return Run(take, foreground, started, writerFailed, microphoneReleased, finished).apply { begin(cameraId) }
     }
 
     private inner class Run(val take: IsoClipStore.SharedTake, val foreground: () -> Boolean,
-        val started: () -> Unit, val writerFailed: () -> Unit, val finished: (BothResult) -> Unit) : IsoStop {
+        val started: () -> Unit, val writerFailed: () -> Unit, val microphoneReleased: () -> Unit,
+        val finished: (BothResult) -> Unit) : IsoStop {
         private lateinit var recorder: LocalIsoRecorder
         private var reason: IsoReason? = null
         private var camera: IsoResult? = null
         private var audio: SharedWriter.Result? = null
         private var micClosed = false
         private var micClean = false
+        private var releaseReported = false
         private var boundary: Long? = null
         private var done = false
         private var detached: IsoResult? = null
@@ -226,6 +229,11 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         }
 
         private fun join() {
+            // A writer fault can initiate the handoff after the mic already closed.
+            if (!releaseReported && handoff != null && micClean && audio != null && reason == null) {
+                releaseReported = true
+                microphoneReleased()
+            }
             val iso = detached
             if (!reported && iso != null && audio != null) {
                 reported = true

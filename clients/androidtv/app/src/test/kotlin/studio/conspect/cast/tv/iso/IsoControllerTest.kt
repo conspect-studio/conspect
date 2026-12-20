@@ -18,6 +18,7 @@ class IsoControllerTest {
     private var readFails = false
     private var clock = 42L
     private var allowed = true
+    private var audioAllowed = true
     private var visible = true
     private var valid = true
     private var covered: () -> Boolean = { true }
@@ -31,7 +32,7 @@ class IsoControllerTest {
         }
     }
     private val controller by lazy {
-        IsoController({ store }, { check(!readFails); free }, { allowed }, { clock }, { disk.add(it) }, { main.add(it) },
+        IsoController({ store }, { check(!readFails); free }, { allowed && (!it || audioAllowed) }, { clock }, { disk.add(it) }, { main.add(it) },
             { timers.add(it) }, audioCovered = { covered() }) { options, started, finished ->
             val session = Session(options, started, finished)
             sessions.add(session)
@@ -49,17 +50,21 @@ class IsoControllerTest {
     private var stops = mutableListOf<IsoReason>()
     private var sharedDone: ((BothResult) -> Unit)? = null
     private lateinit var writerFailed: () -> Unit
+    private lateinit var micReleased: () -> Unit
+    private lateinit var captureAllowed: () -> Boolean
     private var handoff: ((BothResult) -> Unit)? = null
     private var canDetach = true
     private lateinit var inputs: IsoClipStore.SharedTake
     private var joins = 0
     private fun both() {
-        controller.startBoth("0", { visible }, BothCapture { camera, take, enabled, started, failed, done ->
+        controller.startBoth("0", { visible }, BothCapture { camera, take, enabled, started, failed, released, done ->
             check(camera == "0")
             check(enabled())
             inputs = take
             sharedDone = done
             writerFailed = failed
+            micReleased = released
+            captureAllowed = enabled
             started()
             object : IsoStop {
                 override fun request(reason: IsoReason) { stops.add(reason) }
@@ -81,6 +86,47 @@ class IsoControllerTest {
             joins++
             out.writeText(v.readText() + a.readText())
         })
+    }
+
+    @Test fun confirmedAudioReleaseBeforePublicationLeavesOnlyVideoPermissionRequired() {
+        both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        micReleased(); micReleased()
+        audioAllowed = false; controller.permissionsChanged()
+        assertTrue(captureAllowed() && stops.isEmpty())
+        finishBoth(partial = true); drain()
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+        assertFalse(controller.state.microphone)
+        visible = false; assertFalse(captureAllowed())
+        visible = true; allowed = false; controller.permissionsChanged()
+        assertFalse(captureAllowed())
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(); drain(); assertFalse(controller.busy)
+    }
+
+    @Test fun microphoneMayCloseAfterSaveButNeverChangesTheNextTake() {
+        both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        finishBoth(partial = true); drain()
+        assertTrue(controller.state.microphone)
+        val late = micReleased
+        late(); assertFalse(controller.state.microphone)
+        audioAllowed = false; controller.permissionsChanged()
+        assertTrue(stops.isEmpty() && captureAllowed())
+        controller.stop(); finishBoth(); drain()
+        audioAllowed = true; both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        late(); assertTrue(controller.state.microphone)
+        audioAllowed = false; controller.permissionsChanged()
+        assertFalse(captureAllowed())
+        assertEquals(listOf(IsoReason.STOPPED, IsoReason.PERMISSION_LOST), stops)
+        finishBoth(ready = false); drain()
+    }
+
+    @Test fun prematureReleaseCannotRelaxAnActiveRecordingGrant() {
+        both(); drain(); micReleased()
+        assertTrue(controller.state.microphone && controller.state.recording)
+        audioAllowed = false; controller.permissionsChanged()
+        assertFalse(captureAllowed())
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(ready = false); drain()
     }
 
     @Test fun brokenWriterStopsOnlyRecordingAndNeverPublishesSilentFallback() {

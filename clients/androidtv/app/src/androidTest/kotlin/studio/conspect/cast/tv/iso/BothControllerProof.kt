@@ -27,6 +27,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
     val recording = CountDownLatch(1)
     val closed = CountDownLatch(1)
     val published = CountDownLatch(1)
+    val videoWithoutMic = CountDownLatch(1)
     var publishedId: String? = null
     var saved: IsoState? = null
     val callback = ActivityLifecycleCallback { activity, stage ->
@@ -57,6 +58,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                         if (state.recording) recording.countDown()
                         if (state.busy && state.active && state.outcome == IsoOutcome.SAVED) {
                             publishedId = state.clipId
+                            if (!state.microphone) videoWithoutMic.countDown()
                             published.countDown()
                         }
                         if (!state.busy) { saved = state; closed.countDown() }
@@ -93,6 +95,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                         check(controller.latestPeak() == null)
                     }
                     check(published.await(60, SECONDS) && publishedId != null)
+                    if (recordOnly || survivor == Survivor.VIDEO) check(videoWithoutMic.await(5, SECONDS))
                     val frozen = capture.orderedSamples
                     val initial = if (micSurvives) 0 else sink.decodedCount()
                     var after = 0L
@@ -108,6 +111,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     }
                     if (survivor == null) {
                         capture.stopLiveMic()
+                        check(videoWithoutMic.await(5, SECONDS))
                         val videoOnly = sink.decodedCount()
                         while (sink.decodedCount() - videoOnly < 5) {
                             check(!capture.micAllowed() && capture.poll(pcm) == null)

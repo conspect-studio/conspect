@@ -50,7 +50,7 @@ internal fun interface IsoStop {
  * finished is terminal and must await all writers. No attach to a running ISO. */
 internal fun interface BothCapture {
     fun open(cameraId: String, take: IsoClipStore.SharedTake, foreground: () -> Boolean, started: () -> Unit,
-        writerFailed: () -> Unit, finished: (BothResult) -> Unit): IsoStop
+        writerFailed: () -> Unit, microphoneReleased: () -> Unit, finished: (BothResult) -> Unit): IsoStop
 }
 
 internal class BothResult(val video: IsoResult, val ready: Boolean, val mux: (File, File, File) -> Unit)
@@ -118,6 +118,8 @@ internal class IsoController(
         var silentBoth: IsoClipStore.Reservation? = null
         var shared: IsoClipStore.SharedTake? = null
         var writerFailed = false
+        // Camera workers read this only after a clean AudioRecord release on main.
+        @Volatile var microphoneReleased = false
         var isoFirst = false
         var liveClosed = false
         var disposition: IsoState? = null
@@ -254,9 +256,9 @@ internal class IsoController(
             }
             try {
                 // A clean stop invalidates the take, not actual access to pre-stop queued audio.
-                val handle = capture.open(cameraId, inputs, { isForeground() && permitted(true) }, {
+                val handle = capture.open(cameraId, inputs, { isForeground() && permitted(!current.microphoneReleased) }, {
                     if (gate.started(take)) state = state.copy(recording = true, startedAtMillis = now(), message = "Recording")
-                }, { writerFailed(current) }, { disposeBoth(current, it) })
+                }, { writerFailed(current) }, { microphoneReleased(current) }, { disposeBoth(current, it) })
                 if (!current.disposing) {
                     current.recorder = handle
                     current.requested?.let(handle::request)
@@ -264,6 +266,12 @@ internal class IsoController(
                 }
             } catch (_: Exception) { disposeBoth(current, null) }
         }
+    }
+
+    private fun microphoneReleased(current: Session) {
+        if (session !== current || !current.isoFirst || current.liveClosed || current.microphoneReleased) return
+        current.microphoneReleased = true
+        state = state.copy(microphone = false)
     }
 
     /** A writer can fail before the user stops, or while draining a clean seal. Never
@@ -308,7 +316,8 @@ internal class IsoController(
     private fun finishDisposition(current: Session, next: IsoState) {
         current.disposition = next
         if (current.liveClosed) complete(current, next)
-        else state = next.copy(busy = true, active = true, microphone = current.shared != null, stopping = state.stopping)
+        else state = next.copy(busy = true, active = true, stopping = state.stopping,
+            microphone = current.shared != null && !current.microphoneReleased)
     }
 
     private fun disposeBoth(current: Session, result: BothResult?, terminal: Boolean = true) {
