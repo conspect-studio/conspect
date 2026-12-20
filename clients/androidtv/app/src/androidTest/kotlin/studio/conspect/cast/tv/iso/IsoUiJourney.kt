@@ -19,6 +19,7 @@ import android.widget.Button
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.annotation.RequiresApi
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import androidx.test.core.app.ActivityScenario
@@ -142,25 +143,37 @@ internal class IsoUiJourney {
                 surface.player != null && surface.rendered()
             }
             stage("progress")
+            lateinit var playing: Player
             await(IsoLibraryActivity::class.java) { _, views ->
                 val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
                 val player = surface.player ?: return@await false
-                player.isPlaying && player.currentPosition >= 250 && surface.rendered() &&
-                    views.clickLabel(context.getString(R.string.iso_library_pause))
+                if (!player.isPlaying || player.currentPosition < 250 || !surface.rendered()) return@await false
+                playing = player
+                views.clickLabel(context.getString(R.string.iso_library_pause))
             }
             stage("pause")
+            val playLabel = context.getString(R.string.iso_library_metadata, context.getString(R.string.iso_library_play), length)
             await(IsoLibraryActivity::class.java) { _, views ->
-                views.filterIsInstance<PlayerView>().singleOrNull()?.player?.isPlaying == false
+                // Buffering, suppression, player replacement or natural EOF is not a pause.
+                val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
+                surface.player === playing && !playing.isPlaying && !playing.playWhenReady &&
+                    playing.playbackState == Player.STATE_READY && playing.currentPosition >= 250 &&
+                    surface.rendered() && views.has(playLabel)
             }
             stage("destination")
             val picker = IsoDocumentPicker(clip.id, file)
             val export = context.getString(R.string.iso_library_export)
+            fun awaitReloadedDetail() = await(IsoLibraryActivity::class.java) { _, views ->
+                val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
+                views.has(export) && views.has(playLabel) && views.has(context.getString(R.string.iso_library_silent)) &&
+                    surface.player == null && !surface.rendered()
+            }
             stage("export")
             await(IsoLibraryActivity::class.java) { _, views -> views.clickLabel(export) }
             stage("picker")
             picker.cancel()
             stage("cancel")
-            await(IsoLibraryActivity::class.java) { _, views -> views.has(export) }
+            awaitReloadedDetail()
             check(store.list().single() == clip)
             picker.requireNoCopy()
             stage("retry")
@@ -168,7 +181,7 @@ internal class IsoUiJourney {
             stage("save-copy")
             picker.save()
             stage("verify-copy")
-            await(IsoLibraryActivity::class.java) { _, views -> views.has(export) }
+            awaitReloadedDetail()
             check(store.list().single() == clip)
             val copy = picker.readVerifiedCopy()
             val audit = PresentationAudit()
