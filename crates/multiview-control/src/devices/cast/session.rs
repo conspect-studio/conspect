@@ -277,6 +277,7 @@ pub struct CastSessionActor<C: CastConnector> {
     /// preempted.
     app: Option<LaunchedApp>,
     handoff: Option<String>,
+    receiver_ladder: bool,
     join_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Our media session within the app, once adopted from the first active
     /// `MEDIA_STATUS` after a LOAD (`None` = a LOAD answer is awaited).
@@ -329,6 +330,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             channel: None,
             app: None,
             handoff: None,
+            receiver_ladder: false,
             join_guard: None,
             media_session_id: None,
             request_id: 0,
@@ -347,6 +349,14 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     #[must_use]
     pub fn with_player_state_hook(mut self, hook: PlayerStateHook) -> Self {
         self.player_state = Some(hook);
+        self
+    }
+
+    /// Enable CAF media-id rotation only for an engine-minted, per-session
+    /// stream grant. A shared rendition URL cannot prove continuity.
+    #[must_use]
+    pub fn with_receiver_ladder(mut self) -> Self {
+        self.receiver_ladder = true;
         self
     }
 
@@ -894,6 +904,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     // attribute it to this session (a foreign PLAYING must
                     // not un-degrade a preempted session).
                 } else if self.app.is_some() {
+                    self.follow_receiver_swap(&frame, &entries);
                     return self.handle_media_status(&entries);
                 }
             }
@@ -933,6 +944,46 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             _ => {}
         }
         step_for(self.lifecycle.state())
+    }
+
+    /// CAF replaces its media session when the Conspect receiver moves from
+    /// HLS to a pushed transport or back. Only follow the same tokenized
+    /// content on the current app transport, never a foreign sender's URL.
+    fn follow_receiver_swap(&mut self, frame: &CastFrame, entries: &[MediaStatusEntry]) {
+        let [entry] = entries else {
+            return;
+        };
+        let (Some(ours), Some(next), Some(app)) =
+            (self.media_session_id, entry.media_session_id, &self.app)
+        else {
+            return;
+        };
+        if ours == next
+            || entry.player_state == PlayerState::Idle
+            || frame.source != app.transport_id
+            || self.config.app_id == protocol::CastAppId::DEFAULT_MEDIA_RECEIVER
+            || !self.receiver_ladder
+        {
+            return;
+        }
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(&frame.payload) else {
+            return;
+        };
+        if body
+            .get("status")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|rows| rows.len() == 1)
+            && body
+                .pointer("/status/0/mediaSessionId")
+                .and_then(serde_json::Value::as_i64)
+                == Some(next)
+            && body
+                .pointer("/status/0/media/contentId")
+                .and_then(serde_json::Value::as_str)
+                == Some(self.media.url.as_str())
+        {
+            self.media_session_id = Some(next);
+        }
     }
 
     /// Attribute a `MEDIA_STATUS` to our media session and drive the
