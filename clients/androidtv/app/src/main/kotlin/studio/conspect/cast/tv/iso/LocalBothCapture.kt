@@ -9,7 +9,8 @@ import studio.conspect.cast.tv.iso.store.IsoClipStore
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Main-thread join. A secondary microphone never writes the file or delays its handoff. */
-internal class SilentRoute(private val stopMic: () -> Unit, private val finished: (IsoResult) -> Unit) {
+internal class SilentRoute(private val stopMic: () -> Unit, private val finished: (IsoResult) -> Unit,
+    private val retireMic: () -> Unit = {}) {
     private var micOpen = false
     private var stopping = false
     @Volatile private var camera: IsoResult? = null
@@ -19,7 +20,13 @@ internal class SilentRoute(private val stopMic: () -> Unit, private val finished
 
     fun cameraClosedCleanly() = camera.cleanStop()
     fun micStarted() { check(!stopping && camera == null); micOpen = true }
-    fun micClosed() { micOpen = false; join() }
+    fun micClosed() {
+        micOpen = false
+        // Retire the original submission's request, not just the PCM source. Otherwise
+        // Stop recording can wait for a handoff to a microphone that already ended.
+        retireMic()
+        join()
+    }
     fun stop() {
         if (!stopping && micOpen) stopMic()
         stopping = true
@@ -49,7 +56,8 @@ private fun IsoResult?.cleanStop() = this != null && reason == IsoReason.STOPPED
 
 /** The MP4 writer never receives microphone data. A separately selected microphone
  * can only populate the revocable latest-chunk consumer, not an ordered queue. */
-internal class SilentVideoCapture(context: Context, private val video: LocalLiveVideo, shareMicrophone: Boolean) : SecondaryAudio {
+internal class SilentVideoCapture(context: Context, private val video: LocalLiveVideo, shareMicrophone: Boolean,
+    private val retireMic: () -> Unit) : SecondaryAudio {
     private val app = context.applicationContext
     private val revoked = AtomicBoolean(!shareMicrophone)
     @Volatile private var source: LocalMicSource? = null
@@ -65,7 +73,7 @@ internal class SilentVideoCapture(context: Context, private val video: LocalLive
         require(!options.microphone)
         check(!opened && Looper.myLooper() == Looper.getMainLooper())
         opened = true
-        val route = SilentRoute(::stopLiveMic, finished)
+        val route = SilentRoute(::stopLiveMic, finished, retireMic)
         val recorder = LocalIsoRecorder.startFromLocalAction(app, options.cameraId, options.output,
             options.isForeground, video, microphone = false, onStarted = started, preview = options.preview,
             onStartRequested = {
@@ -78,7 +86,10 @@ internal class SilentVideoCapture(context: Context, private val video: LocalLive
                         route.micStarted()
                         source = mic
                         if (revoked.get()) mic.stopLive()
-                    } catch (_: Exception) { stopLiveMic() }
+                    } catch (_: Exception) {
+                        stopLiveMic()
+                        route.micClosed()
+                    }
                 }
             }, onFinished = route::cameraClosed)
         return object : IsoStop {

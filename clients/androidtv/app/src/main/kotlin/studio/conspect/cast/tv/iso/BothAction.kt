@@ -93,7 +93,8 @@ internal class LocalBothAction(context: Context, private val cameraId: String, p
             !needsMic || app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED,
             video.revoked || !video.surface.isValid || preview === video.surface || preview?.isValid == false,
             silent = { share ->
-                val capture = SilentVideoCapture(app, video, share)
+                // Mic start and terminal notifications are posted to main after submit.
+                val capture = SilentVideoCapture(app, video, share) { consumer?.controls?.stopMic() }
                 val stops = controller.startSilentBoth(cameraId, visible, preview) { options, started, finished ->
                     // Recheck the original choice after asynchronous disk reservation. Do
                     // not make an already-running silent file depend on live audio access.
