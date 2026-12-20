@@ -2,6 +2,8 @@ package studio.conspect.cast.tv.iso
 
 import android.app.Activity
 import android.graphics.Rect
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -73,10 +75,12 @@ internal class IsoUiJourney {
             }
             stage("preview")
             var firstTimestamp = 0L
+            var displayTurn = -1
             await(IsoActivity::class.java) { activity, views ->
                 val texture = views.filterIsInstance<TextureView>().singleOrNull()
                 val timestamp = texture?.surfaceTexture?.timestamp ?: 0L
                 if (firstTimestamp == 0L) firstTimestamp = timestamp
+                displayTurn = texture?.display?.rotation ?: return@await false
                 activity.secure() && timestamp > firstTimestamp && views.has("Ready to record") &&
                     views.has("Mic off   ·   No audio track") && views.clickLabel("Start recording")
             }
@@ -124,6 +128,17 @@ internal class IsoUiJourney {
             // using the same container duration as the library (not the video track duration).
             val length = MediaMetadataRetriever().use { reader ->
                 file.inputStream().use { reader.setDataSource(it.fd) }
+                // Independent of recordingRotation: compare the MP4 matrix with the stable AVD display.
+                val info = checkNotNull(context.getSystemService(CameraManager::class.java)).getCameraCharacteristics(camera)
+                val sensor = checkNotNull(info[CameraCharacteristics.SENSOR_ORIENTATION])
+                val angle = checkNotNull(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)).toInt()
+                check(displayTurn in 0..3 && angle in listOf(0, 90, 180, 270))
+                val natural = when (info[CameraCharacteristics.LENS_FACING]) {
+                    CameraCharacteristics.LENS_FACING_BACK -> (angle + 90 * displayTurn) % 360
+                    CameraCharacteristics.LENS_FACING_FRONT -> (angle + 360 - 90 * displayTurn) % 360
+                    else -> angle
+                }
+                check(natural == sensor) { "ISO file orientation differs from capture display" }
                 duration(checkNotNull(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)).toLong() * 1000)
             }
             stage("library")

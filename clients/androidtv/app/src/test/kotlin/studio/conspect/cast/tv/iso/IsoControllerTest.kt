@@ -657,6 +657,21 @@ class IsoControllerTest {
         assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
     }
 
+    @Test fun reservationKeepsOriginalDisplayRotationAcrossBusyStartsAndResetsForNextTake() {
+        for (turn in listOf(1, 3, 2, 0)) {
+            controller.start("0", true, { visible }, displayRotation = turn)
+            controller.start("0", true, { visible }, displayRotation = (turn + 1) % 4)
+            drain()
+            val current = sessions.last()
+            assertEquals(turn, current.options.displayRotation)
+            controller.foregroundLost()
+            current.finish(IsoReason.FOREGROUND_LOST)
+            drain()
+            assertFalse(controller.busy)
+        }
+        assertEquals(listOf(1, 3, 2, 0), sessions.map { it.options.displayRotation })
+    }
+
     @Test fun staleCallbacksCannotPublishOrStopAnotherTake() {
         start()
         drain()
