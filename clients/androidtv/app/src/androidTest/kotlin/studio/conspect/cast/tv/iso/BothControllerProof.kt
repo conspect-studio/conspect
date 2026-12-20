@@ -84,6 +84,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     else check(checkNotNull(capture.livePeak()) in 0..32768)
                 }
                 val evidence: String
+                var stall: String? = null
                 if (isoFirst) {
                     when (survivor) {
                         Survivor.MIC, Survivor.LIVE_ONLY -> sink.detach()
@@ -137,6 +138,30 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     check(capture.orderedSamples == frozen)
                     scenario.onActivity { controller.stop() }
                 } else {
+                    // Leave the secondary PCM slot unread while the ordered AAC writer advances.
+                    // Compare absolute sample indexes, not just wall time or a nonempty buffer.
+                    fun nextChunk(): studio.conspect.cast.tv.iso.camera.MicChunk {
+                        val until = SystemClock.elapsedRealtime() + 5_000
+                        while (closed.count > 0 && SystemClock.elapsedRealtime() < until) {
+                            capture.poll(pcm)?.let { pcm.fill(0); return it }
+                            SystemClock.sleep(3)
+                        }
+                        error("Secondary microphone did not advance")
+                    }
+                    val previous = nextChunk().let { it.first + it.count }
+                    val before = capture.orderedSamples
+                    val start = SystemClock.elapsedRealtime()
+                    while (SystemClock.elapsedRealtime() - start < 2_000 ||
+                        capture.orderedSamples - maxOf(before, previous) < 96_000 + pcm.size) {
+                        check(closed.count > 0 && capture.micAllowed() && SystemClock.elapsedRealtime() - start < 15_000)
+                        SystemClock.sleep(10)
+                    }
+                    val advanced = capture.orderedSamples
+                    val elapsed = SystemClock.elapsedRealtime() - start
+                    val resumed = nextChunk()
+                    val end = resumed.first + resumed.count
+                    check(resumed.first - previous >= 96_000 && end >= advanced)
+                    stall = "$elapsed,$previous,$before,$advanced,${resumed.first},$end"
                     capture.stopLiveMic()
                     sink.detach()
                     val boundary = capture.orderedSamples
@@ -182,6 +207,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 ins.sendStatus(2, Bundle().apply {
                     val tag = survivor?.let { "KEEP_${it.name}" } ?: if (isoFirst) "BOTH_ISO_FIRST" else "BOTH_SAVED"
                     putString("iso_result", "$tag,${!silent},${checkNotNull(decoded)}")
+                    stall?.let { putString("iso_pcm_stall", it) }
                     putString(if (survivor != null) "iso_survivor" else if (isoFirst) "iso_handoff" else "iso_both", evidence)
                 })
             } finally {

@@ -353,8 +353,17 @@ def instrument_controller(device: cs.OwnedDevice) -> dict:
     if not (accepted >= 10 and 3 <= decoded <= encoded <= accepted and encoded >= 5 and span >= 100_000
             and 48000 <= live <= ordered and 96000 <= after <= ordered):
         raise cc.fail('insufficient shared controller continuation')
+    stalls = re.findall(r'^INSTRUMENTATION_STATUS: iso_pcm_stall=([^\r\n]*)', output, re.M)
+    if len(stalls) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){5}[0-9]{1,9}', stalls[0]):
+        raise cc.fail('missing shared PCM stall evidence')
+    elapsed, previous, before, advanced, resumed, end = map(int, stalls[0].split(','))
+    if not (2000 <= elapsed <= 15000 and live <= previous and advanced - max(before, previous) >= 96000
+            and resumed - previous >= 96000 and 1 <= end - resumed <= 960
+            and advanced <= ordered - after and advanced <= end <= ordered):
+        raise cc.fail('insufficient ordered recording or stale PCM after stall')
     return dict(take=take, secondary_decoded=decoded, secondary_span_us=span, live_samples=live,
-                ordered_samples=ordered, after_detach=after)
+                ordered_samples=ordered, after_detach=after,
+                stall=dict(elapsed_ms=elapsed, ordered_growth=advanced - before, skipped_live=resumed - previous))
 
 
 def instrument_mux(device: cs.OwnedDevice) -> dict:

@@ -326,7 +326,8 @@ class IsoPhoneTests(unittest.TestCase):
                 iso.instrument_controller(device)
         for row in ['', stall * 2, stall.replace('2100', '1999'), stall.replace('51000', '47000'),
                     stall.replace('50000', '51001'), stall.replace('51000', '51201'),
-                    stall.replace('147200', '146039').replace('148160', '146999'),
+                    stall.replace('147000', '148161'), stall.replace('147000', '146999'),
+                    stall.replace('147000,147200,148160', '162001,162001,162961'),
                     stall.replace('148160', '148161'), stall.replace('148160', '147200'),
                     stall.replace('147200,148160', '257041,258001'), stall.replace('50000', 'nan')]:
             device.shell.return_value = good.replace(stall, row)
