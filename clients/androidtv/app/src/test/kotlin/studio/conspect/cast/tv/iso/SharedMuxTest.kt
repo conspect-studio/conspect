@@ -4,6 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SharedMuxTest {
+    @Test fun apparentVideoEofCannotOverrideAReportedSourceFrameCount() {
+        val shorter = AudioCoverage().apply {
+            repeat(89) { video(it * 1_000_000L / 30) }
+            repeat(141) { audio(it * 64_000L / 3) }
+        }
+        assertTrue(shorter.matchesMux(89, 141))
+        assertTrue(accountsForAac(141, 141, 0))
+        assertFalse(accountsForVideo("90", 89))
+        assertFalse(accountsForVideo("90", 91))
+        assertTrue(accountsForVideo("90", 90))
+        for (bad in listOf("", "0", "-1", "90.0", "9223372036854775808")) {
+            assertFalse(accountsForVideo(bad, 90))
+        }
+        // Older platforms and containers without a count retain the output audit.
+        assertTrue(accountsForVideo(null, 90))
+        assertFalse(accountsForVideo(null, 0))
+    }
+
     @Test fun stagedAacMustAccountForEveryWriterPacketIncludingIntentionalTrims() {
         // An extractor ending a packet early can still pass both output counts and
         // the audio coverage tolerance. The writer saw 141 non-config packets.
