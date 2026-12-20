@@ -6,6 +6,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import studio.conspect.cast.tv.iso.camera.IsoReason
 import studio.conspect.cast.tv.iso.camera.IsoResult
+import studio.conspect.cast.tv.iso.camera.MicBuffer
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import java.util.ArrayDeque
 
@@ -200,6 +201,65 @@ class IsoControllerTest {
         canDetach = false; audioAllowed = false; controller.permissionsChanged()
         assertEquals(listOf(IsoReason.PERMISSION_LOST, IsoReason.PERMISSION_LOST), stops)
         finishBoth(); drain(); assertEquals(0, joins)
+    }
+
+    @Test fun deniedMicDuringSealedDrainCannotPublishEvenIfVideoFinalizes() {
+        deniedAfterSeal(published = false)
+    }
+
+    @Test fun deniedLiveMicAfterPublicationCannotInvalidateSavedFileOrRestart() {
+        deniedAfterSeal(published = true)
+    }
+
+    private fun deniedAfterSeal(published: Boolean) {
+        val take = checkNotNull(both()); drain()
+        val mic = MicBuffer(withIso = true, withLive = true, elapsed = { 0L }) { null }
+        val pcm = ShortArray(960) { 12 }
+        val controls = BothControls(take, {}, mic::stopLive, shareMic = true)
+        retireDeniedMic = {
+            mic.stop(IsoReason.PERMISSION_LOST)
+            controls.stopMic()
+            controls.videoRequested
+        }
+        assertTrue(mic.start() && mic.offer(pcm, pcm.size))
+        assertTrue(controls.stopRecording())
+        assertEquals(960L, mic.sealIso())
+        if (published) {
+            assertEquals(960, mic.pollIso(pcm)?.count)
+            mic.stopIso()
+            finishBoth(partial = true); drain()
+            assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+            assertNotNull(controller.state.clipId)
+        }
+        val id = controller.state.clipId
+        assertTrue(mic.liveAllowed())
+        audioAllowed = false
+        repeat(2) { controller.permissionsChanged() }
+        assertFalse(controls.micRequested)
+        assertTrue(controls.videoRequested && stops.isEmpty())
+        assertTrue(controller.state.microphone) // Not proof of sensor release yet.
+        audioAllowed = true; controller.permissionsChanged()
+        assertFalse(mic.liveAllowed() || mic.offer(pcm, pcm.size))
+        assertNull(mic.poll(pcm)); assertNull(mic.pollIso(pcm))
+        if (!published) {
+            assertEquals(IsoReason.PERMISSION_LOST, mic.isoReason)
+            writerFailed()
+            finishBoth(partial = true); drain()
+        }
+        micReleased()
+        assertFalse(controller.state.microphone)
+        assertTrue(controller.state.active && stops.isEmpty())
+        val expected = if (published) IsoOutcome.SAVED else IsoOutcome.FAILED
+        assertEquals(expected, controller.state.outcome)
+        assertEquals(id, controller.state.clipId)
+        controls.stopVideo()
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        sharedDone!!(BothResult(IsoResult(inputs.video, IsoReason.STOPPED, true), false) { _, _, _ -> fail() })
+        drain()
+        assertFalse(controller.busy)
+        assertEquals(expected, controller.state.outcome)
+        assertEquals(id, controller.state.clipId)
+        assertEquals(if (published) 1 else 0, joins)
     }
 
     @Test fun confirmedAudioReleaseBeforePublicationLeavesOnlyVideoPermissionRequired() {
