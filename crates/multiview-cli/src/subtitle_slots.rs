@@ -281,7 +281,8 @@ impl Pending {
 
     /// Offer the unsent cues in order until the feed refuses one (kept for
     /// the next tick). Never blocks.
-    fn flush(&mut self, feed: &SubtitleFeed) {
+    fn flush(&mut self, feed: &SubtitleFeed) -> bool {
+        let before = self.cues.len();
         while let Some(cue) = self.cues.pop_front() {
             let (start, open) = (cue.start, cue.is_open());
             match feed.try_offer(cue) {
@@ -298,6 +299,7 @@ impl Pending {
                 }
             }
         }
+        self.cues.len() < before
     }
 }
 
@@ -392,6 +394,8 @@ pub struct SubtitleOutputSampler {
     bindings: Vec<Option<usize>>,
     feed: SubtitleFeed,
     slots: Vec<(SubtitleSlotSampler, Pending)>,
+    // Rotate on service, not time: a periodic drain can alias tick indices.
+    retry_from: usize,
 }
 
 impl SubtitleOutputSampler {
@@ -409,17 +413,22 @@ impl SubtitleOutputSampler {
             bindings: Vec::new(),
             feed,
             slots,
+            retry_from: 0,
         }
     }
 
     /// Close every active cue at a generation boundary.
     fn reset_generation(&mut self, now: MediaTime) {
-        for (sampler, pending) in &mut self.slots {
+        let mut first = None;
+        for (i, (sampler, pending)) in retry_order(&mut self.slots, self.retry_from) {
             for cue in sampler.sample(now, None, None) {
                 pending.push(cue, &self.feed);
             }
-            pending.flush(&self.feed);
+            if pending.flush(&self.feed) {
+                first.get_or_insert(i);
+            }
         }
+        self.advance_retry(first);
         // The new epoch's samples still belong to this instant. Only the
         // complete sampling pass below may publish a watermark.
     }
@@ -439,9 +448,25 @@ impl SubtitleOutputSampler {
         self.standalone = Some(plan);
     }
 
+    // Advance after the first success, even when several slots sent cues:
+    // jumping past the last one could repeatedly skip a refused slot.
+    fn advance_retry(&mut self, first: Option<usize>) -> bool {
+        if self.slots.iter().all(|(_, p)| p.cues.is_empty()) {
+            self.retry_from = 0;
+            return true;
+        }
+        if let Some(i) = first {
+            self.retry_from = (i + 1) % self.slots.len();
+        }
+        false
+    }
+
     fn tick_shared(&mut self, now: MediaTime, plan: &CuePlan) {
-        for (i, (sampler, pending)) in self.slots.iter_mut().enumerate() {
-            pending.flush(&self.feed);
+        let mut first = None;
+        for (i, (sampler, pending)) in retry_order(&mut self.slots, self.retry_from) {
+            if pending.flush(&self.feed) {
+                first.get_or_insert(i);
+            }
             let binding = self.bindings.get(i).copied().flatten();
             let source = binding
                 .and_then(|index| plan.sources.get(index))
@@ -459,19 +484,22 @@ impl SubtitleOutputSampler {
                 }
                 pending.push(cue, &self.feed);
             }
-            pending.flush(&self.feed);
+            if pending.flush(&self.feed) {
+                first.get_or_insert(i);
+            }
         }
         // MED3-1: every change observed through `now` is in the feed only
         // when no slot still holds an unsent one; while any does, the
         // watermark stays put (the sink then holds back open-cue pieces).
-        if self
-            .slots
-            .iter()
-            .all(|(_, pending)| pending.cues.is_empty())
-        {
+        if self.advance_retry(first) {
             self.feed.mark_accepted_through(now);
         }
     }
+}
+
+fn retry_order<T>(slots: &mut [T], start: usize) -> impl Iterator<Item = (usize, &mut T)> {
+    let (prefix, suffix) = slots.split_at_mut(start);
+    (start..).zip(suffix).chain(prefix.iter_mut().enumerate())
 }
 
 /// Every HLS output's subtitle sampler for one run, plus the resolver. Built
@@ -758,6 +786,103 @@ mod tests {
         let reopen = rx.drain_confirmed();
         assert_eq!(reopen.cues[0].start, at(4));
         assert_eq!(reopen.confirmed_through, Some(at(6)));
+    }
+
+    #[test]
+    fn periodic_subtitle_drain_serves_every_slot_without_delaying_other_outputs() {
+        use multiview_config::MAX_SUBTITLE_SLOTS as SLOTS;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let routes = subtitle_routes(vec![Some("cam".into()); SLOTS]);
+        let mut outputs = Vec::new();
+        let mut readers = Vec::new();
+        for capacity in [1, 2 * SLOTS, 2 * SLOTS, 2 * SLOTS] {
+            let (feed, rx) = subtitle_feed_with_capacity(capacity);
+            outputs.push(SubtitleOutputSampler::new(Arc::clone(&routes), feed, SLOTS));
+            readers.push(rx);
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let fps = Rational::new(25, 1);
+        let mut run = SubtitleRun::new(
+            outputs,
+            Box::new(move |_, now| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                (now < at(4096)).then(|| bound_cue_lines(&[now.as_nanos().to_string()]))
+            }),
+            fps,
+        );
+        let mut served = [0; SLOTS];
+        let mut open = [None; SLOTS];
+        let mut generation = 0;
+        for tick in 0..4096 {
+            // A tick-based rotation would alias this reader. Exercise both
+            // normal retries and the generation fence on a freed position.
+            if tick >= 2048 && tick % 8 == 0 {
+                generation += 1;
+            }
+            run.tick_window(PresentationWindow::new(tick, fps, generation).unwrap());
+            let now = at(i64::try_from(tick).unwrap());
+            for rx in &readers[1..] {
+                let fast = rx.drain_confirmed();
+                assert_eq!(fast.confirmed_through, Some(now));
+                assert_eq!(fast.cues.len(), if tick == 0 { SLOTS } else { 2 * SLOTS });
+                for slot in 0..SLOTS {
+                    let mut events = fast.cues.iter().filter(|cue| usize::from(cue.slot) == slot);
+                    if tick > 0 {
+                        let close = events.next().unwrap();
+                        assert_eq!(
+                            (close.start, close.end),
+                            (at(i64::try_from(tick).unwrap() - 1), now)
+                        );
+                    }
+                    let start = events.next().unwrap();
+                    assert!(start.is_open());
+                    assert_eq!(start.start, now);
+                    assert_eq!(start.lines, [now.as_nanos().to_string()]);
+                }
+            }
+            assert!(run.outputs[0]
+                .slots
+                .iter()
+                .all(|(_, p)| p.cues.len() <= MAX_PENDING_PER_SLOT));
+            if tick % 8 == 7 {
+                let batch = readers[0].drain_confirmed();
+                assert_eq!(batch.confirmed_through, None);
+                assert_eq!(batch.cues.len(), 1);
+                let cue = &batch.cues[0];
+                let i = usize::from(cue.slot);
+                served[i] += 1;
+                if let Some(start) = open[i].take() {
+                    assert!(!cue.is_open());
+                    assert_eq!(cue.start, start);
+                }
+                if cue.is_open() {
+                    open[i] = Some(cue.start);
+                }
+                if tick % 64 == 63 {
+                    assert_eq!(served, [1; SLOTS]);
+                    served.fill(0);
+                }
+            }
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 4096);
+        assert!(run.outputs[0].feed.stats().feed_dropped() > 0);
+        for tick in 4096..=4136 {
+            run.tick(tick);
+            let batch = readers[0].drain_confirmed();
+            for cue in batch.cues {
+                assert!(!cue.is_open());
+                assert!(cue.end <= at(4096));
+                if let Some(start) = open[usize::from(cue.slot)].take() {
+                    assert_eq!(cue.start, start);
+                }
+            }
+            if tick == 4136 {
+                assert_eq!(batch.confirmed_through, Some(at(4136)));
+            }
+        }
+        assert_eq!(open, [None; SLOTS]);
     }
 
     #[test]
