@@ -14569,11 +14569,50 @@ mod live_edit_audio_regression_tests {
         assert_eq!(slot.load().and_then(|anchor| anchor.raw_pts0_ns), Some(22));
     }
 
+    // The managed harness runs alone in its own process. Record the actual
+    // successful scheduled publication, not just elapsed time or fetch startup.
+    pub(super) static MANAGED_LIFECYCLE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    /// Run the same native A/V replacement under an explicit managed policy.
+    /// Isolate the environment (and the shared source ID) from parallel tests.
+    #[test]
+    fn managed_hls_edit_replaces_playing_video_and_program_tone() {
+        const CHILD: &str = "MULTIVIEW_TEST_MANAGED_HLS_EDIT";
+        if std::env::var_os(CHILD).is_some() {
+            exercise_http_hls_edit(true);
+            return;
+        }
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg("pipeline::live_edit_audio_regression_tests::managed_hls_edit_replaces_playing_video_and_program_tone")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .env(
+                "MULTIVIEW_LIVE_BUFFER_TARGET_MS",
+                r#"{"edited-http":11000}"#,
+            )
+            .output()
+            .expect("isolated live HLS test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("managed A/B playback verified"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     /// A real loopback HLS edit replaces the production fetcher, audio worker,
     /// video anchor, and running program bus without a process restart.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn same_id_http_hls_edit_replaces_shared_fetch_audio_and_program() {
+        exercise_http_hls_edit(false);
+    }
+
+    // The parent needs a positive witness from the isolated test process:
+    // a filter matching zero tests also exits successfully.
+    #[allow(clippy::too_many_lines, clippy::print_stdout)]
+    fn exercise_http_hls_edit(managed: bool) {
         let dir = tempfile::tempdir().expect("fixture directory");
         let a = dir.path().join("a.ts");
         let b = dir.path().join("b.ts");
@@ -14652,6 +14691,7 @@ segment_ms = 1000
             AudioFormat::new(48_000, ChannelLayout::Stereo),
             Rational::new(25, 1),
         );
+        let a_start = Instant::now();
         submit("a");
         let deadline = Instant::now() + Duration::from_secs(25);
         while crate::hls_fetch::shared_url("edited-http", live_lifecycle("edited-http")).is_none() {
@@ -14669,13 +14709,37 @@ segment_ms = 1000
             .test_source_store("edited-http")
             .expect("A audio store");
         let deadline = Instant::now() + Duration::from_secs(25);
-        while live_anchor_slot("edited-http").load().is_none() {
+        // Lifecycle creation publishes a zero-time sentinel before decode.
+        while live_anchor_slot("edited-http")
+            .load()
+            .is_none_or(|anchor| anchor.raw_pts0_ns.is_none())
+        {
             assert!(Instant::now() < deadline, "A video must publish its anchor");
             std::thread::sleep(Duration::from_millis(10));
         }
         let old_anchor = live_anchor_slot("edited-http")
             .load()
             .expect("A video anchor");
+        assert!(
+            old_anchor.raw_pts0_ns.is_some(),
+            "placeholder is not A video"
+        );
+        assert_eq!(
+            tile.peek_at_with_source_time(old_anchor.out0)
+                .expect("A picture")
+                .generation,
+            a_lifecycle
+        );
+        if managed {
+            // 11 s target minus at most 6 s credit and the 2 s ring hold.
+            wait_until(|| {
+                MANAGED_LIFECYCLE.load(Ordering::Acquire) == a_lifecycle && a_lifecycle != 0
+            });
+            assert!(
+                a_start.elapsed() >= Duration::from_secs(3),
+                "A bypassed managed release"
+            );
+        }
         let old_stop = registry
             .lock()
             .expect("registry")
@@ -14691,6 +14755,7 @@ segment_ms = 1000
         )
         .expect("A at unity");
 
+        let b_start = Instant::now();
         submit("b");
         let deadline = Instant::now() + Duration::from_secs(25);
         while live_lifecycle("edited-http") == a_lifecycle {
@@ -14772,6 +14837,21 @@ segment_ms = 1000
             std::thread::sleep(Duration::from_millis(10));
         }
         let new_anchor = live_anchor_slot("edited-http").load().expect("B anchor");
+        assert_eq!(
+            tile.peek_at_with_source_time(new_anchor.out0)
+                .expect("B picture")
+                .generation,
+            b_lifecycle
+        );
+        if managed {
+            wait_until(|| {
+                MANAGED_LIFECYCLE.load(Ordering::Acquire) == b_lifecycle && b_lifecycle != 0
+            });
+            assert!(
+                b_start.elapsed() >= Duration::from_secs(3),
+                "B bypassed managed release"
+            );
+        }
         assert!(
             new_anchor.generation > old_anchor.generation,
             "B replaces A anchor"
@@ -14829,6 +14909,9 @@ segment_ms = 1000
         );
         hub.shutdown();
         origin_stop.store(true, Ordering::Release);
+        if managed {
+            println!("managed A/B playback verified: B tone crossings={crossings}");
+        }
     }
 
     /// The production hub and pipeline ingest spawner must replace BOTH workers
@@ -22431,6 +22514,11 @@ fn open_and_stream(
                     due.then_some((pts, raw_ns)),
                     event_clock,
                 ) {
+                    #[cfg(test)]
+                    if scheduled.is_some() && plan.id == "edited-http" {
+                        live_edit_audio_regression_tests::MANAGED_LIFECYCLE
+                            .store(plan.lifecycle, Ordering::Release);
+                    }
                     if due {
                         if let Some(raw) = raw_ns {
                             last_raw_offset = Some(at.as_nanos().saturating_sub(raw));
