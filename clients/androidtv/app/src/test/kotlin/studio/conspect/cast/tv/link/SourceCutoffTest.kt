@@ -49,7 +49,11 @@ class SourceCutoffTest {
         assertTrue(audio.offer(shortArrayOf(11), 1))
     }
 
-    private val cutoff = ComparisonCutoff(scope, controls)
+    private val cutoff = ComparisonCutoff(key, scope, controls)
+
+    // Feed decisions belong to the lineage, not to a per-submission command handler.
+    // A feed gap is not a stale session command. Denial here retires both tracks.
+    private fun advance(next: Long) = scope.advance(next, trusted = true).also { controls.stopSharing() }
 
     @Test fun staleCameraStopAndCurrentMicStopPreserveVideoUntilMatchingCameraCutoff() {
         start()
@@ -71,7 +75,7 @@ class SourceCutoffTest {
 
     @Test fun authorityGapDuringBorrowSuppressesOutputAndClosesAllTokensOnce() {
         start()
-        duringBorrow = { assertEquals(DENIED, cutoff.advance(3)) }
+        duringBorrow = { assertEquals(DENIED, advance(3)) }
         frames.offer(Token(1))
         frames.offer(Token(2)) // Busy: no second pending frame.
         assertEquals(listOf(2), closed)
@@ -128,7 +132,7 @@ class SourceCutoffTest {
 
     @Test fun uncertainAuthorityCutsBothEvenWhenAdvanceIsDenied() {
         start()
-        assertEquals(DENIED, cutoff.advance(3))
+        assertEquals(DENIED, advance(3))
         for (track in SourceTrack.entries) assertEquals(DENIED, scope.callback(key, track, yes))
         assertEquals(listOf("video", "mic", "last"), cuts)
         checkPrivateContinuation()
@@ -136,13 +140,24 @@ class SourceCutoffTest {
 
     @Test fun retiredHandlerCannotApplyValidReplacementCommandsToTheNewSession() {
         start()
-        assertEquals(STOPPED, cutoff.advance(2))
+        assertEquals(STOPPED, advance(2))
         val fresh = key.copy(session = "s2", revokeGeneration = "gen_2")
         assertEquals(ACCEPTED, scope.approveLocal(fresh, yes, yes))
         for (track in SourceTrack.entries) assertEquals(ACCEPTED, scope.startLocal(fresh, track, yes))
         for (track in SourceTrack.entries) assertEquals(DENIED, cutoff.stop(fresh, track))
         assertEquals(DENIED, cutoff.end(fresh))
         for (track in SourceTrack.entries) assertEquals(ACCEPTED, scope.callback(fresh, track, yes))
+        val newCuts = mutableListOf<String>()
+        val replacement = ComparisonCutoff(fresh, scope, BothControls(
+            TakeStops({ error("unexpected ISO stop") }, { newCuts.add("last") }, { error("unexpected stop all") }),
+            { newCuts.add("video") }, { newCuts.add("mic") }, shareMic = true,
+        ))
+        assertEquals(DENIED, replacement.end(key))
+        assertTrue(newCuts.isEmpty())
+        assertEquals(STOPPED, replacement.stop(fresh, CAMERA))
+        assertEquals(ACCEPTED, scope.callback(fresh, MIC, yes))
+        assertEquals(STOPPED, replacement.end(fresh))
+        assertEquals(listOf("video", "mic", "last"), newCuts)
         assertEquals(listOf("video", "mic", "last"), cuts)
         checkPrivateContinuation()
     }
@@ -150,7 +165,7 @@ class SourceCutoffTest {
     @Test fun exactAdvanceClosesOldControlsAndCannotTransferQueuedAudio() {
         start()
         frames.offer(Token(1))
-        assertEquals(STOPPED, cutoff.advance(2))
+        assertEquals(STOPPED, advance(2))
         val fresh = key.copy(session = "s2", revokeGeneration = "gen_2")
         assertEquals(ACCEPTED, scope.approveLocal(fresh, yes, yes))
         assertEquals(DENIED, cutoff.end(key))
@@ -166,17 +181,21 @@ class SourceCutoffTest {
 }
 
 // Test adapter for one submission. Intentionally has no Start or network entry point.
-private class ComparisonCutoff(private val scope: SourceGeneration, private val controls: BothControls) {
-    fun stop(key: SourceBinding, track: SourceTrack) = scope.stop(key, track).also {
-        if (it == STOPPED) {
+private class ComparisonCutoff(private val owner: SourceBinding, private val scope: SourceGeneration,
+    private val controls: BothControls) {
+    fun stop(key: SourceBinding, track: SourceTrack): SourceDecision {
+        if (key != owner) return DENIED
+        val result = scope.stop(key, track)
+        if (result == STOPPED) {
             if (track == MIC) controls.stopMic() else controls.stopVideo()
         }
+        return result
     }
 
-    fun end(key: SourceBinding) = scope.revokeSession(key).also {
-        if (it == STOPPED) controls.stopSharing()
+    fun end(key: SourceBinding): SourceDecision {
+        if (key != owner) return DENIED
+        val result = scope.revokeSession(key)
+        if (result == STOPPED) controls.stopSharing()
+        return result
     }
-
-    // A feed gap is not a stale session command. Denial here retires both.
-    fun advance(next: Long) = scope.advance(next, trusted = true).also { controls.stopSharing() }
 }
