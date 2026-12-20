@@ -50,7 +50,7 @@ internal fun interface IsoStop {
  * finished is terminal and must await all writers. No attach to a running ISO. */
 internal fun interface BothCapture {
     fun open(cameraId: String, take: IsoClipStore.SharedTake, foreground: () -> Boolean, started: () -> Unit,
-        finished: (BothResult) -> Unit): IsoStop
+        writerFailed: () -> Unit, finished: (BothResult) -> Unit): IsoStop
 }
 
 internal class BothResult(val video: IsoResult, val ready: Boolean, val mux: (File, File, File) -> Unit)
@@ -117,6 +117,7 @@ internal class IsoController(
     private class Session(val take: TakeGate.Take) {
         var silentBoth: IsoClipStore.Reservation? = null
         var shared: IsoClipStore.SharedTake? = null
+        var writerFailed = false
         var isoFirst = false
         var liveClosed = false
         var disposition: IsoState? = null
@@ -255,7 +256,7 @@ internal class IsoController(
                 // A clean stop invalidates the take, not actual access to pre-stop queued audio.
                 val handle = capture.open(cameraId, inputs, { isForeground() && permitted(true) }, {
                     if (gate.started(take)) state = state.copy(recording = true, startedAtMillis = now(), message = "Recording")
-                }, { disposeBoth(current, it) })
+                }, { writerFailed(current) }, { disposeBoth(current, it) })
                 if (!current.disposing) {
                     current.recorder = handle
                     current.requested?.let(handle::request)
@@ -263,6 +264,15 @@ internal class IsoController(
                 }
             } catch (_: Exception) { disposeBoth(current, null) }
         }
+    }
+
+    /** A writer can fail before the user stops, or while draining a clean seal. Never
+     * allow a late callback to detach a newer session or override a pending shutdown. */
+    private fun writerFailed(current: Session) {
+        if (session !== current || current.disposing || current.writerFailed) return
+        current.writerFailed = true
+        if (current.isoFirst || !current.take.enabled()) return
+        if (!stopIsoKeepingLive()) request(IsoReason.ERROR)
     }
 
     /** Main-thread, one way. A later stop or cancel targets only the remaining consumers.
@@ -314,7 +324,7 @@ internal class IsoController(
             }
             val video = result.video
             if (!video.releaseConfirmed || video.output != inputs.video) return@io failure("Could not finalize local recording")
-            if (!result.ready) {
+            if (current.writerFailed || !result.ready) {
                 clips.abandonShared(inputs, discard = false)
                 return@io failure("Could not finalize local recording")
             }

@@ -128,14 +128,14 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
     fun poll(out: ShortArray) = if (micAllowed()) source?.poll(out) else null
 
     override fun open(cameraId: String, take: IsoClipStore.SharedTake, foreground: () -> Boolean,
-        started: () -> Unit, finished: (BothResult) -> Unit): IsoStop {
+        started: () -> Unit, writerFailed: () -> Unit, finished: (BothResult) -> Unit): IsoStop {
         check(!opened && Looper.myLooper() == Looper.getMainLooper())
         opened = true
-        return Run(take, foreground, started, finished).apply { begin(cameraId) }
+        return Run(take, foreground, started, writerFailed, finished).apply { begin(cameraId) }
     }
 
     private inner class Run(val take: IsoClipStore.SharedTake, val foreground: () -> Boolean,
-        val started: () -> Unit, val finished: (BothResult) -> Unit) : IsoStop {
+        val started: () -> Unit, val writerFailed: () -> Unit, val finished: (BothResult) -> Unit) : IsoStop {
         private lateinit var recorder: LocalIsoRecorder
         private var reason: IsoReason? = null
         private var camera: IsoResult? = null
@@ -171,7 +171,9 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
                 val closed: (IsoReason, Boolean) -> Unit = { cause, released ->
                     micClosed = true
                     micClean = released && cause == IsoReason.STOPPED
-                    if (reason == null && (handoff == null || !micClean)) request(IsoReason.ERROR)
+                    // The writer may close the last ISO-only microphone before its own
+                    // completion reaches main. Let that completion decide the handoff.
+                    if (reason == null && !micClean) request(IsoReason.ERROR)
                     join()
                 }
                 val mic = if (micRevoked.get()) LocalMicSource.startRecordingFromLocalAction(app, foreground, closed)
@@ -181,7 +183,8 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
                 writer = SharedWriter.start(mic, take.audio) { result ->
                     main.post {
                         audio = result
-                        if (reason == null && (handoff == null || !result.complete)) request(IsoReason.ERROR)
+                        if (reason == null && !result.complete) writerFailed()
+                        if (reason == null && handoff == null) request(IsoReason.ERROR)
                         join()
                     }
                 }
@@ -190,13 +193,18 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
 
         override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
             val encoder = writer ?: return false
-            if (done || reason != null || handoff != null || !foreground() || source?.isoAllowed() != true) return false
+            val failed = audio?.complete == false
+            if (done || reason != null || handoff != null || !foreground()) return false
+            if (!failed && source?.isoAllowed() != true) return false
             if (!beginIsoHandoff(video.acceptingFrames, micAllowed(),
                     replaceVideo = { recorder.stopIsoKeepingLive { detached = it; join() } },
                     closeCamera = { closingCameraForIso = true; recorder.stop() })) return false
             handoff = saved
-            boundary = encoder.stop()
-            if (boundary == null) request(IsoReason.ERROR)
+            if (!failed) {
+                boundary = encoder.stop()
+                // A concurrent writer failure can already have purged the queue. Its
+                // completion reports failure after this handoff has returned to main.
+            }
             return true
         }
 

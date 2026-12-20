@@ -48,16 +48,18 @@ class IsoControllerTest {
 
     private var stops = mutableListOf<IsoReason>()
     private var sharedDone: ((BothResult) -> Unit)? = null
+    private lateinit var writerFailed: () -> Unit
     private var handoff: ((BothResult) -> Unit)? = null
     private var canDetach = true
     private lateinit var inputs: IsoClipStore.SharedTake
     private var joins = 0
     private fun both() {
-        controller.startBoth("0", { visible }, BothCapture { camera, take, enabled, started, done ->
+        controller.startBoth("0", { visible }, BothCapture { camera, take, enabled, started, failed, done ->
             check(camera == "0")
             check(enabled())
             inputs = take
             sharedDone = done
+            writerFailed = failed
             started()
             object : IsoStop {
                 override fun request(reason: IsoReason) { stops.add(reason) }
@@ -79,6 +81,44 @@ class IsoControllerTest {
             joins++
             out.writeText(v.readText() + a.readText())
         })
+    }
+
+    @Test fun brokenWriterStopsOnlyRecordingAndNeverPublishesSilentFallback() {
+        both(); drain(); writerFailed()
+        assertTrue(stops.isEmpty())
+        assertFalse(controller.state.recording)
+        assertTrue(controller.busy && controller.state.active)
+        writerFailed()
+        finishBoth(partial = true); drain() // Even a later optimistic result cannot override the fault.
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertEquals(0, joins)
+        assertTrue(store.list().isEmpty() && controller.busy && stops.isEmpty())
+        controller.foregroundLost(); finishBoth(); drain()
+        assertEquals(listOf(IsoReason.FOREGROUND_LOST), stops)
+        assertFalse(controller.busy)
+    }
+
+    @Test fun rejectedWriterFaultHandoffStopsOnceAndIgnoresOldSignal() {
+        both(); drain(); canDetach = false
+        val stale = writerFailed
+        stale(); stale(); finishBoth(); drain()
+        assertEquals(listOf(IsoReason.ERROR), stops)
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertEquals(0, joins)
+        both(); drain(); stale()
+        assertTrue(controller.state.recording)
+        controller.stop(); finishBoth(); drain()
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+    }
+
+    @Test fun failureDuringSealDoesNotRevokeHealthySecondaryConsumers() {
+        both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        writerFailed(); finishBoth(partial = true); drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertTrue(controller.busy && stops.isEmpty())
+        assertEquals(0, joins)
+        controller.stop(); finishBoth(); drain()
+        assertFalse(controller.busy)
     }
 
     @Test fun isoFirstPublishesOnceAndKeepsControllerUntilLiveEnds() {
