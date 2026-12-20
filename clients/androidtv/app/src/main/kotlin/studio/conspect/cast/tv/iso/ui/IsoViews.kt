@@ -150,8 +150,11 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
             minHeight = dp(if (link) 48 else 54)
             setPadding(dp(6), dp(9), dp(6), dp(9))
             isEnabled = enabled
-            setOnClickListener { action() }
+            setOnClickListener { if (it.acceptsInput()) action() }
         }, gap, weight)
+
+    // A queued performClick can outlive the setup screen or an individual replaced button.
+    private fun View.acceptsInput() = isAttachedToWindow && isShown && isEnabled
 
     /** The timer and Stop live outside the scrolling preview and details, even at large type. */
     fun recordingBanner(): Pair<TextView, TextView> {
@@ -219,7 +222,12 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
             }
         }
         buttons.forEachIndexed { index, button ->
-            button.setOnClickListener { select(index); update(index) }
+            button.setOnClickListener {
+                if (it.acceptsInput()) {
+                    select(index)
+                    update(index)
+                }
+            }
             button.setOnKeyListener { _, key, event ->
                 val other = when (key) {
                     KeyEvent.KEYCODE_DPAD_LEFT -> index - 1
@@ -254,6 +262,11 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
             note.text = if (on) "Audio will start with recording, not preview." else "No audio track will be saved."
         }
         explain(checked)
-        toggle.setOnCheckedChangeListener { _, on -> explain(on); changed(on) }
+        toggle.setOnCheckedChangeListener { view, on ->
+            if (view.acceptsInput()) {
+                explain(on)
+                changed(on)
+            }
+        }
     }
 }

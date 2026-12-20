@@ -31,6 +31,7 @@ import studio.conspect.cast.tv.iso.ui.ActiveCapture
 import studio.conspect.cast.tv.iso.ui.ActiveCaptureView
 import studio.conspect.cast.tv.iso.ui.CaptureChoice
 import studio.conspect.cast.tv.iso.ui.CaptureChoiceView
+import studio.conspect.cast.tv.iso.ui.IsoViews
 import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
 import java.security.MessageDigest
@@ -120,8 +121,43 @@ class IsoLibraryReviewTest {
         reviewChoices(both = false)
         reviewActive(fileOnly = false)
         reviewActive(fileOnly = true)
+        checkRetiredSetup()
         check(store.list().isEmpty() && store.incompleteIds().isEmpty())
         check(app.checkSelfPermission(CAMERA) == PERMISSION_DENIED && app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_DENIED)
+    }
+
+    /** Replay queued input on replaced controls without opening hardware or requesting access. */
+    private fun checkRetiredSetup() {
+        ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
+            lateinit var decor: View
+            scenario.onActivity { decor = it.window.decorView }
+            await(decor) { decor.isShown && decor.isLaidOut }
+            scenario.onActivity { host ->
+                val events = mutableListOf<String>()
+                val setup = IsoViews(host)
+                setup.cameras(listOf("Rear", "Front"), 0) { events.add("camera:$it") }
+                setup.mic(false) { events.add("mic:$it") }
+                val old = setup.primary("Preview") { events.add("old") }
+                setup.showSetupColumn()
+                val controls = host.window.decorView.tree()
+                val mic = controls.filterIsInstance<Switch>().single()
+                val front = controls.button("Front")
+                val current = setup.primary("Updated") { events.add("current") }
+                check(!old.isAttachedToWindow)
+                old.performClick()
+                mic.performClick()
+                front.performClick()
+                current.performClick()
+                val expected = listOf("mic:true", "camera:1", "current")
+                check(events == expected)
+                host.setContentView(View(host))
+                for (control in listOf(mic, front, current)) {
+                    check(!control.isAttachedToWindow)
+                    control.performClick()
+                }
+                check(events == expected)
+            }
+        }
     }
 
     /** Frozen local telemetry, never an IsoController instance or a sensor submission. */
