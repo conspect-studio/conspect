@@ -24,10 +24,11 @@ if [ -n "$packages" ]; then
 fi
 adb -s "$ANDROID_SERIAL" install -R -t app/build/outputs/apk/debug/app-debug.apk
 adb -s "$ANDROID_SERIAL" install -R -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-adb -s "${ANDROID_SERIAL:?}" shell am instrument -w -r \
+result=$(adb -s "${ANDROID_SERIAL:?}" shell am instrument -w -r \
   -e class studio.conspect.cast.tv.link.LabKeyProof \
   -e labKey disposable-offline-b721d8a9 \
-  studio.conspect.cast.tv.test/androidx.test.runner.AndroidJUnitRunner | python3 -B scripts/inspect_iso_lab_key.py
+  studio.conspect.cast.tv.test/androidx.test.runner.AndroidJUnitRunner | python3 -B scripts/inspect_iso_lab_key.py) || exit 1
+printf '%s\n' "$result"
 )
 ```
 
