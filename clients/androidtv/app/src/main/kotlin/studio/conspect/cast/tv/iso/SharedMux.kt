@@ -18,13 +18,14 @@ internal class SharedMuxClock(videoNs: Long, audioNs: Long, private val duration
 }
 
 /** Off-main, after both writers close. Only caller-owned private inputs from the same take.
- * Create a fresh sibling; never overwrite or remove either original, even on low space. */
-internal fun muxSharedTake(video: File, audio: File, videoNs: Long, audioNs: Long): File {
+ * Write a freshly reserved sibling; never overwrite or remove either original, even on low space. */
+internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long, audioNs: Long) {
     val dir = requireNotNull(video.parentFile)
     require(audio.parentFile == dir && audio != video)
+    require(output.parentFile == dir && output != video && output != audio && output.canonicalFile == output &&
+        output.isFile && output.length() == 0L)
     val clip = requireNotNull(IsoClipProbe.inspect(video, false))
     val clock = SharedMuxClock(videoNs, audioNs, clip.durationUs)
-    val output = File.createTempFile("shared-", ".mp4", dir)
     var success = false
     try {
         withTrack(video, MediaFormat.MIMETYPE_VIDEO_AVC) { picture, avc ->
@@ -67,7 +68,6 @@ internal fun muxSharedTake(video: File, audio: File, videoNs: Long, audioNs: Lon
         check(IsoClipProbe.inspect(output, true) != null)
         check(audioCovered(output))
         success = true
-        return output
     } finally {
         if (!success) output.delete()
     }

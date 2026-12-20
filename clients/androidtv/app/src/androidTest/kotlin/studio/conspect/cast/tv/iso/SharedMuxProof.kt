@@ -8,6 +8,7 @@ import androidx.test.runner.lifecycle.ActivityLifecycleCallback
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import studio.conspect.cast.tv.iso.camera.*
+import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -24,8 +25,11 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
     val directory = File(context.noBackupFilesDir, "mux-${SystemClock.elapsedRealtimeNanos()}")
     check(directory.mkdir())
     try {
-        val video = File.createTempFile("camera-", ".mp4", directory)
-        val audio = File.createTempFile("shared-", ".m4a", directory)
+        fun open() = IsoClipStore(directory) { file, mic -> IsoClipProbe.inspectForPublication(file, mic) != null }
+        val store = open()
+        val take = store.reserveShared(IsoCapacity.HEADROOM * 2)
+        val video = take.video
+        val audio = take.audio
         val active = AtomicBoolean()
         val ready = CountDownLatch(1)
         val closed = CountDownLatch(1)
@@ -136,8 +140,8 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
         val videoNs = checkNotNull(result.clock).startElapsedNs
         val audioNs = checkNotNull(mic).startElapsedNs
         stage("released")
-        val output = try {
-            muxSharedTake(video, audio, videoNs, audioNs)
+        try {
+            store.joinShared(take, IsoCapacity.HEADROOM) { v, a, output -> muxSharedTake(v, a, output, videoNs, audioNs) }
         } catch (failure: Exception) {
             val line = failure.stackTrace.firstOrNull { it.fileName == "SharedMux.kt" }?.lineNumber ?: 0
             val duration = IsoClipProbe.inspect(video, false)?.durationUs ?: 0
@@ -148,8 +152,13 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
             throw failure
         }
         stage("muxed")
-        val decoded = decode(output)
         check(IsoClipProbe.inspect(video, false) != null && audio.length() > 0)
+        val reopened = open()
+        val clip = reopened.recover().single()
+        check(clip.id == take.id && clip.microphone == true && clip.status == IsoClipStore.Status.RECOVERED)
+        check(!video.exists() && !audio.exists() && reopened.recover().isEmpty())
+        val decoded = decode(reopened.playbackFile(clip.id))
+        check(reopened.delete(clip.id) && reopened.list().isEmpty())
         ins.sendStatus(2, Bundle().apply {
             putString("iso_result", "SHARED_MUX,true,$decoded")
             putString("iso_codec_clock", timing)
