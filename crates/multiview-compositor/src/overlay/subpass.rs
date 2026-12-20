@@ -1542,7 +1542,7 @@ fn apply_overlays_with_limit(
     Ok(output)
 }
 
-/// Below this many pixels a rect's thread-spawn overhead outweighs the win, so
+/// Below this many pixels a rect stays serial (original scoped-thread cutoff), so
 /// it bakes on the calling thread (also covers tiny/test rects).
 ///
 /// Measured with the exact colour memos (`color_memo`): per-pixel work is then
@@ -1551,6 +1551,27 @@ fn apply_overlays_with_limit(
 /// ~14 ms/bake vs ~7.5 ms at 256×256; 512×512 measured the same as 256×256.
 /// Large cards (≥ 256×256) still fan out across bands.
 const PARALLEL_RECT_PIXEL_THRESHOLD: u64 = 256 * 256;
+
+#[cfg(test)]
+static BAND_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// Only one bake at a time can dispatch to the private overlay team. Never
+// queue behind another stream, even while the first caller starts workers.
+static OVERLAY_TEAM: std::sync::Mutex<std::sync::OnceLock<Option<rayon_core::ThreadPool>>> =
+    std::sync::Mutex::new(std::sync::OnceLock::new());
+
+fn overlay_team(workers: usize) -> Option<rayon_core::ThreadPool> {
+    let builder = rayon_core::ThreadPoolBuilder::new()
+        .num_threads(workers.clamp(1, 8))
+        .thread_name(|index| format!("overlay-{index}"));
+    #[cfg(test)]
+    let builder = builder.spawn_handler(|thread| {
+        std::thread::Builder::new().spawn(move || thread.run())?;
+        BAND_STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    });
+    builder.build().ok()
+}
 
 /// The number of worker threads to fan a large dirty rect's bands across:
 /// available parallelism clamped to `[1, 8]`. This is a local worker cap, not
@@ -1589,6 +1610,7 @@ fn bake_rect_bands(
     uv_plane: &mut [u8],
     pool: Option<&OverlayOutputPool>,
 ) -> Result<()> {
+    const PANIC: &str = "overlay band worker thread panicked";
     let rect_rows = rect.y1.saturating_sub(rect.y0);
     let rect_cols = rect.x1.saturating_sub(rect.x0);
     let rect_pixels = u64::from(rect_rows) * u64::from(rect_cols);
@@ -1612,6 +1634,7 @@ fn bake_rect_bands(
         );
     }
 
+    let workers = workers.min(8);
     // Even split of chroma row-pairs across workers (ceil); the number of
     // resulting bands may be < `workers`. Each band's `[band_y0, band_y1)` is a
     // whole-NV12 even row range, so a 2×2 chroma block never spans two bands.
@@ -1633,64 +1656,62 @@ fn bake_rect_bands(
     let (uv_rect, _) =
         uv_tail.split_at_mut(usize::try_from(rect_rows / 2).unwrap_or(0) * uv_row_bytes);
 
-    let y_bands = y_rect.chunks_mut(usize::try_from(band_rows).unwrap_or(1) * y_row_bytes);
-    let uv_bands = uv_rect.chunks_mut(usize::try_from(band_rows / 2).unwrap_or(1) * uv_row_bytes);
-
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for (band_index, (band_y, band_uv)) in y_bands.zip(uv_bands).enumerate() {
-            let band_y0 = rect.y0.saturating_add(
-                u32::try_from(band_index)
-                    .unwrap_or(0)
-                    .saturating_mul(band_rows),
-            );
-            let band_h = u32::try_from(band_y.len() / y_row_bytes.max(1)).unwrap_or(0);
-            let band_y1 = band_y0.saturating_add(band_h);
-            // The band touches only its own global rows, offset into `band_y`
-            // / `band_uv` by the band's local row index: pass a zero-origin
-            // view via a tiny adapter closure instead of re-deriving indices.
-            let handle = scope.spawn(move || {
-                bake_rect_band_into(
-                    image,
-                    list,
-                    footprints,
-                    rect,
-                    band_y0,
-                    band_y1,
-                    members,
-                    color,
-                    canvas,
-                    w,
-                    band_y,
-                    band_uv,
-                    pool.and_then(|p| p.bands.get(band_index)),
+    let y_len = usize::try_from(band_rows).unwrap_or(1) * y_row_bytes;
+    let uv_len = usize::try_from(band_rows / 2).unwrap_or(1) * uv_row_bytes;
+    let draw = |band_index: usize, band_y: &mut [u8], band_uv: &mut [u8], (): &mut ()| {
+        let band_y0 = rect.y0.saturating_add(
+            u32::try_from(band_index)
+                .unwrap_or(0)
+                .saturating_mul(band_rows),
+        );
+        let band_h = u32::try_from(band_y.len() / y_row_bytes.max(1)).unwrap_or(0);
+        let band_y1 = band_y0.saturating_add(band_h);
+        // The band touches only its own global rows, offset into `band_y`
+        // / `band_uv` by the band's local row index: pass a zero-origin
+        // view via a tiny adapter closure instead of re-deriving indices.
+        bake_rect_band_into(
+            image,
+            list,
+            footprints,
+            rect,
+            band_y0,
+            band_y1,
+            members,
+            color,
+            canvas,
+            w,
+            band_y,
+            band_uv,
+            pool.and_then(|p| p.bands.get(band_index)),
+        )
+    };
+    if let Ok(slot) = OVERLAY_TEAM.try_lock() {
+        // Warm to the host budget, not a smaller first rectangle's split.
+        if let Some(team) = slot.get_or_init(|| overlay_team(parallel_worker_count().max(workers)))
+        {
+            return team.install(|| {
+                crate::pipeline::join_bands(
+                    0,
+                    (y_len, uv_len),
+                    PANIC,
+                    y_rect,
+                    uv_rect,
+                    &mut [(); 8],
+                    &draw,
                 )
             });
-            handles.push(handle);
         }
-        let mut first_err: Option<Error> = None;
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(Error::Geometry(
-                            "overlay band worker thread panicked".to_owned(),
-                        ));
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    })
+    }
+    // Keep the same scratch bound even when another stream owns the team.
+    for (index, (y, uv)) in y_rect
+        .chunks_mut(y_len)
+        .zip(uv_rect.chunks_mut(uv_len))
+        .enumerate()
+    {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(index, y, uv, &mut ())))
+            .map_err(|_| Error::Geometry(PANIC.to_owned()))??;
+    }
+    Ok(())
 }
 
 /// Bake rows `[band_y0, band_y1)` of `rect` directly into the full-canvas
@@ -2237,6 +2258,77 @@ mod dirty_rects_tests {
         for tick in 3..15 {
             check(tick, if tick % 2 == 0 { 256 } else { 48 });
         }
+    }
+
+    #[test]
+    fn dense_overlay_workers_are_bounded_across_bakes() {
+        use std::io::Write as _;
+        use std::sync::atomic::Ordering;
+        let canvas = CanvasColor::default();
+        let _ = super::super::color_memo::prewarm_overlay_decode_table(canvas);
+        let image = Nv12Image::solid(320, 288, 80, 110, 130, canvas.output_tag()).unwrap();
+        let pool = super::OverlayOutputPool::default();
+        let mut list = OverlayDrawList::new();
+        list.push(rect(14, 10, 256, 262));
+        list.push(rect(20, 82, 88, 120));
+        let area = DirtyRect {
+            x0: 14,
+            y0: 10,
+            x1: 270,
+            y1: 272,
+        };
+        let footprints = list
+            .primitives
+            .iter()
+            .map(|p| super::primitive_dirty_rect(p, 320, 288))
+            .collect::<Vec<_>>();
+        let bake = |workers| {
+            let mut y = image.y_plane().to_vec();
+            let mut uv = image.uv_plane().to_vec();
+            super::bake_rect_bands(
+                &image,
+                &list,
+                &footprints,
+                area,
+                &[area],
+                canvas.output_tag(),
+                canvas,
+                320,
+                workers,
+                &mut y,
+                &mut uv,
+                Some(&pool),
+            )
+            .unwrap();
+            (y, uv)
+        };
+        let expected = bake(1);
+        assert_ne!(expected.0, image.y_plane());
+        let held = bake(4);
+        let mut ns = Vec::new();
+        for tick in 0..64 {
+            let start = std::time::Instant::now();
+            let actual = bake(if tick % 2 == 0 { 4 } else { 7 });
+            ns.push(start.elapsed().as_nanos());
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(held, expected);
+        ns.sort_unstable();
+        // Force the caller-only path even when the team is already warm.
+        let _busy = super::OVERLAY_TEAM.lock().unwrap();
+        assert_eq!(bake(7), expected);
+        let starts = super::BAND_STARTS.load(Ordering::Relaxed);
+        writeln!(
+            std::io::stderr().lock(),
+            "dense_overlay starts={starts} p50={} max={}",
+            ns[31],
+            ns[63]
+        )
+        .unwrap();
+        assert!(
+            (2..=8).contains(&starts),
+            "unexpected band starts: {starts}"
+        );
     }
 
     #[test]

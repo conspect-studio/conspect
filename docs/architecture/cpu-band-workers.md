@@ -36,3 +36,46 @@ test `band_scratch_reused_after_warmup_parallel_path` also recorded five.
 The injected failure test checks completion of four jobs, row-order error
 precedence and reuse after a panic. Eight scratch and five tile-driven
 integration cases passed. No speed or production timing claim.
+
+## Overlay follow-up (#787, R3)
+
+Before implementation: use one process-wide overlay team, separate from
+the CPU backend to avoid putting the protected composite behind a slow
+bake. Replace scoped fan-out for large rectangles, including stateless
+callers. Keep the existing per-rect band geometry and worker cap (eight).
+Create the team only at the first large parallel bake. Do not add a team
+per routed stream. A single nonblocking admission attempt covers each
+parallel rect, including startup. On contention, poison or startup failure
+render the same bands serially on the caller; never wait for another bake
+or queue another frame. Do not retry failed thread startup each tick.
+
+Reuse #416's synchronous split/join with separate scratch types and error
+labels. Never change the decode/blend/encode body or retain frame data in
+the team. Verify actual starts, uneven and offset regions, all slots busy,
+held outputs and exact Y/UV against serial. Keep the previous threshold;
+revert dispatch if concurrent service suffers. No timestamp changes.
+
+### Dense-band evidence (#768)
+
+`dense_overlay_workers_are_bounded_across_bakes`, Linux debug test build,
+eight alternating process pairs vs `50b0667c3` with the same failing budget
+probe. Serial oracle, retained four-band warmup, then 64 draws alternating
+four and seven bands on a 256×262 region offset into 320×288 NV12. Timed
+plane copies and dispatch, not comparisons. Prewarmed decode. Every Y and
+UV byte matched, including a further forced busy-team draw in the new test.
+
+| Median per process | Scoped | Persistent |
+| --- | ---: | ---: |
+| Overlay starts | 356 | 8 |
+| Bake p50 / max (ms) | 14.984 / 27.225 | 14.988 / 26.336 |
+| CPU (core-seconds) | 9.435 | 9.442 |
+| Peak RSS / PSS (KiB) | 211070 / 208827 | 211262 / 209058.5 |
+
+Separate clone/clone3 traces: 365 → 17 successful starts including test
+and eight prewarm workers. Sampled every 10 ms, peak threads/runnable 10/8
+both. `wait4` includes startup, baseline assertion failure and candidate's
+extra contention check; zero block I/O. No network or GPU. Allocation totals
+and production gaps unknown. A first prototype sized to four initial jobs
+regressed median time from 14.33 to 17.86 ms; warm to the host budget
+instead. This removes thread churn, not a demonstrated latency win. A busy
+stream may run slower serially; never enqueue its work on another stream.

@@ -1364,8 +1364,8 @@ mod cpu_budget_tests {
             let result = team.install(|| {
                 join_bands(
                     0,
-                    4,
-                    2,
+                    (4, 2),
+                    "composite worker thread panicked",
                     &mut [0; 14],
                     &mut [0; 7],
                     &mut pool.bands,
@@ -1696,8 +1696,8 @@ fn composite_parallel(
     team.install(|| {
         join_bands(
             0,
-            y_band_len,
-            uv_band_len,
+            (y_band_len, uv_band_len),
+            "composite worker thread panicked",
             y_plane,
             uv_plane,
             bands,
@@ -1728,33 +1728,30 @@ fn composite_parallel(
 
 /// Split only at whole chroma bands. A short final band and surplus scratch
 /// slots are both valid. Always finish both sides before returning errors.
-fn join_bands(
+pub(crate) fn join_bands<S: Send>(
     first: usize,
-    y_len: usize,
-    uv_len: usize,
+    lengths: (usize, usize),
+    panic_message: &'static str,
     y: &mut [u8],
     uv: &mut [u8],
-    scratch: &mut [BandScratch],
-    draw: &(impl Fn(usize, &mut [u8], &mut [u8], &mut BandScratch) -> Result<()> + Sync),
+    scratch: &mut [S],
+    draw: &(impl Fn(usize, &mut [u8], &mut [u8], &mut S) -> Result<()> + Sync),
 ) -> Result<()> {
+    let (y_len, uv_len) = lengths;
     let mid = y.len().div_ceil(y_len) / 2;
     if mid == 0 {
         let slot = scratch
             .first_mut()
             .ok_or_else(|| Error::Geometry("missing band scratch".to_owned()))?;
         return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(first, y, uv, slot)))
-            .unwrap_or_else(|_| {
-                Err(Error::Geometry(
-                    "composite worker thread panicked".to_owned(),
-                ))
-            });
+            .unwrap_or_else(|_| Err(Error::Geometry(panic_message.to_owned())));
     }
     let (ya, yb) = y.split_at_mut(mid * y_len);
     let (ua, ub) = uv.split_at_mut(mid * uv_len);
     let (sa, sb) = scratch.split_at_mut(mid);
     let (left, right) = rayon_core::join(
-        || join_bands(first, y_len, uv_len, ya, ua, sa, draw),
-        || join_bands(first + mid, y_len, uv_len, yb, ub, sb, draw),
+        || join_bands(first, lengths, panic_message, ya, ua, sa, draw),
+        || join_bands(first + mid, lengths, panic_message, yb, ub, sb, draw),
     );
     left.and(right)
 }
