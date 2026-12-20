@@ -43,6 +43,28 @@ class AudioCoverageTest {
         assertFalse(coverage.covered())
     }
 
+    @Test fun packetBarelyInsideEitherPictureBoundaryCannotSupplyAWholePacket() {
+        for (leading in listOf(true, false)) {
+            val coverage = AudioCoverage()
+            coverage.video(1_000_000)
+            coverage.video(1_801_000_000)
+            if (leading) coverage.audio(978_667) // 1/3 us inside
+            repeat(84_351) { coverage.audio(1_450_000L + it * 21_334L) }
+            if (!leading) coverage.audio(1_800_999_999) // 1 us inside
+            assertFalse(coverage.covered())
+        }
+    }
+
+    @Test fun partialPacketsStillContributeAtBothEnds() {
+        val coverage = AudioCoverage()
+        coverage.video(10_000)
+        coverage.video(90_000)
+        coverage.audio(0) // 11,333 1/3 us
+        coverage.audio(61_333) // 21,333 1/3 us
+        coverage.audio(82_666) // 7,334 us
+        assertTrue(coverage.covered())
+    }
+
     @Test fun exactPacketBudgetAllowsNormalMicrosecondRoundingAtTheLimit() {
         val coverage = AudioCoverage()
         coverage.video(0)
