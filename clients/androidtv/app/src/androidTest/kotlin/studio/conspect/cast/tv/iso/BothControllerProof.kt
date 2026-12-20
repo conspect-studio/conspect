@@ -82,7 +82,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     check(action.submit(foreground::get) == null)
                     panel = ActiveCaptureView(host, active, controller, capture, choice.recordMic, "Rear camera")
                     remove = controller.observe { state ->
-                        checkNotNull(panel).render(state)
+                        checkNotNull(panel).render()
                         if (state.recording) recording.countDown()
                         if (state.busy && state.active && state.outcome == IsoOutcome.SAVED) {
                             publishedId = state.clipId

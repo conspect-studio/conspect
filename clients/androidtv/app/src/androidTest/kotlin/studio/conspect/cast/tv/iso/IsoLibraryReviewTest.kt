@@ -27,6 +27,9 @@ import studio.conspect.cast.tv.R.string as S
 import studio.conspect.cast.tv.iso.library.IsoLibraryActivity
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
+import studio.conspect.cast.tv.iso.ui.ActiveCapture
+import studio.conspect.cast.tv.iso.ui.ActiveCaptureView
+import studio.conspect.cast.tv.iso.ui.CaptureChoice
 import studio.conspect.cast.tv.iso.ui.CaptureChoiceView
 import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
@@ -115,7 +118,62 @@ class IsoLibraryReviewTest {
         }
         reviewChoices(both = true)
         reviewChoices(both = false)
+        reviewActive(fileOnly = false)
+        reviewActive(fileOnly = true)
+        check(store.list().isEmpty() && store.incompleteIds().isEmpty())
         check(app.checkSelfPermission(CAMERA) == PERMISSION_DENIED && app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_DENIED)
+    }
+
+    /** Frozen local telemetry, never an IsoController instance or a sensor submission. */
+    private fun reviewActive(fileOnly: Boolean) {
+        val destination = "Test only · Local sink"
+        val save = "Stop recording and save"
+        val events = mutableListOf<String>()
+        ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
+            lateinit var root: View
+            lateinit var panel: ActiveCaptureView
+            scenario.onActivity { host ->
+                root = host.window.decorView
+                var state = IsoState(busy = true, active = true, recording = true, microphone = true, startedAtMillis = 1000)
+                val stops = TakeStops({
+                    events.add("save")
+                    state = state.copy(recording = false)
+                    true
+                }, { events.add("last") }, { error("Stop all was not requested") })
+                val controls = BothControls(stops, { events.add("video") }, { events.add("mic") }, true)
+                val model = ActiveCapture(CaptureChoice.Selection(true, true, true, true), destination, controls)
+                panel = ActiveCaptureView(host, model, true, "Rear camera") {
+                    ActiveCaptureView.Reading(state, 373_000, IsoController.StorageReading(5_900_000_000, 2_500_000_000), 725, 312)
+                }
+                panel.render()
+            }
+            fun shot(name: String, tracks: String, primary: String, saving: Boolean = false) {
+                await(root) { it.filterIsInstance<ScrollView>().single().scrollTo(0, 0); true }
+                capture(name, root) { views ->
+                    views.visible(destination) && views.visible(tracks) && views.visible(primary) &&
+                        views.button(primary).isEnabled && views.visible(if (saving) "Saving private file…" else "Recording") &&
+                        views.has("00:06:12") == !saving && views.has(save) == !saving &&
+                        views.has("Recording mic · Relative peak 725") == !saving &&
+                        views.has("Local mic level · Relative peak 312") == !fileOnly &&
+                        views.has("Stop live mic") == !fileOnly && views.has("Stop sharing") == !fileOnly &&
+                        views.has("Stop live video") == (name == "active-both")
+                }
+            }
+            try {
+                if (fileOnly) {
+                    scenario.clickVisible("Stop sharing")
+                    shot("active-file-only", "Sharing stopped", save)
+                    scenario.onActivity { check(events == listOf("video", "mic", "last")) }
+                } else {
+                    shot("active-both", "Local only · Camera + mic", "Stop all")
+                    scenario.clickVisible("Stop live video")
+                    shot("active-mic-only", "Local only · Mic only", "Stop all")
+                    scenario.clickVisible(save)
+                    shot("active-saving", "Local only · Mic only", "Stop all", saving = true)
+                    scenario.onActivity { check(events == listOf("video", "save")) }
+                }
+            } finally { scenario.onActivity { panel.close() } }
+        }
     }
 
     private fun reviewChoices(both: Boolean) {

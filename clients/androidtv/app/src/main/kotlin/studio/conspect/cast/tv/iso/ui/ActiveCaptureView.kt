@@ -17,8 +17,15 @@ import java.util.Locale
 /** Local test sinks only. The owner observes this take, handles foreground loss and
  * closes the panel on disposal. No activity route, receiver state or start action. */
 internal class ActiveCaptureView(private val host: Activity, private val model: ActiveCapture,
-    private val controller: IsoController, private val audio: SecondaryAudio,
-    private val recordMic: Boolean, camera: String) {
+    private val recordMic: Boolean, camera: String, private val sample: () -> Reading) {
+    class Reading(val state: IsoState, val now: Long, val storage: IsoController.StorageReading?,
+        val recordingPeak: Int?, val localPeak: Int?)
+
+    constructor(host: Activity, model: ActiveCapture, controller: IsoController, audio: SecondaryAudio,
+        recordMic: Boolean, camera: String) : this(host, model, recordMic, camera, {
+        Reading(controller.state, SystemClock.elapsedRealtime(), controller.freshStorage(),
+            controller.latestPeak(), audio.livePeak())
+    })
     private val views = IsoViews(host)
     private val status = views.pinnedStatus()
     private val file = views.text(status, "", RED, 18, true, 0)
@@ -46,30 +53,35 @@ internal class ActiveCaptureView(private val host: Activity, private val model: 
         views.showSetupColumn()
     }
 
-    private val tick = Runnable { render(controller.state) }
+    private val tick = Runnable { render() }
 
-    fun render(state: IsoState) {
+    fun render() {
         if (closed) return
         status.removeCallbacks(tick)
-        display = model.update(state, controller.latestPeak(), audio.livePeak())
+        val reading = sample()
+        val state = reading.state
+        display = model.update(state, reading.recordingPeak, reading.localPeak)
         if (binding !== display.binding) {
             binding = display.binding
             bind(display, state)
         }
         val capturing = Stop.RECORDING in display.stops
         if (capturing) {
-            val seconds = ((SystemClock.elapsedRealtime() - (state.startedAtMillis ?: SystemClock.elapsedRealtime()))
-                .coerceAtLeast(0L)) / 1000
-            clock.text = String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
-            val space = controller.freshStorage()
+            val seconds = (reading.now - (state.startedAtMillis ?: reading.now)).coerceAtLeast(0L) / 1000
+            val time = String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+            if (clock.text != time) clock.text = time
+            val space = reading.storage
             val low = space != null && IsoCapacity.secondsLeft(space.budgetBytes, recordMic) < 60
             storage.setTextColor(if (low) AMBER else WHITE)
-            storage.text = if (space == null) "Storage estimate unavailable" else
+            val capacity = if (space == null) "Storage estimate unavailable" else
                 "${Formatter.formatFileSize(host, space.freeBytes)} free · ${estimate(space.budgetBytes, recordMic)}"
-            recordLevel.text = if (recordMic) level("Recording mic", display.recordPeak) else "Recording mic off · Silent file"
+            if (storage.text != capacity) storage.text = capacity
+            val label = if (recordMic) level("Recording mic", display.recordPeak) else "Recording mic off · Silent file"
+            if (recordLevel.text != label) recordLevel.text = label
         }
         recordBars.update(display.recordPeak)
-        localLevel.text = level("Local mic level", display.localPeak)
+        val local = level("Local mic level", display.localPeak)
+        if (localLevel.text != local) localLevel.text = local
         localBars.update(display.localPeak)
         if (state.busy && state.active && display.stops.isNotEmpty()) status.postDelayed(tick, 250)
     }
@@ -97,7 +109,7 @@ internal class ActiveCaptureView(private val host: Activity, private val model: 
         fun press(stop: Stop) {
             if (closed || !status.isShown || !status.hasWindowFocus() || binding !== snapshot.binding) return
             model.press(snapshot, stop)
-            render(controller.state)
+            render()
         }
         fun secondary(parent: LinearLayout, stop: Stop, label: String) {
             if (stop in stops) buttons.add(views.button(parent, label) { press(stop) })
