@@ -13,6 +13,21 @@ import inspect_iso as iso
 
 
 class TimingTests(unittest.TestCase):
+    def test_clean_decoded_prefix_does_not_hide_index_disagreement(self):
+        video = 'codec_type=video|codec_name=h264|width=1280|height=720|time_base=1/30'
+        frames = [f'pts={i}' for i in range(89)]
+        for indexed, status in [('90', 1), ('88', 1), ('89', 0), ('N/A', 0), (None, 0)]:
+            stream = video if indexed is None else video + '|nb_frames=' + indexed
+            with self.subTest(indexed=indexed), patch.object(iso, '_lines', side_effect=[[stream], frames, []]) as run, \
+                    patch.object(sys, 'argv', ['inspect_iso.py', '--audio', 'silent', __file__]), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(iso.main(), status)
+                self.assertIn('nb_frames', ' '.join(run.call_args_list[0].args[0]))
+                report = json.loads(output.getvalue())
+                self.assertTrue(report['cadence_in_target'])
+                self.assertEqual(report['pictures'], 89)
+                self.assertEqual(report['indexed_pictures'], int(indexed) if indexed not in (None, 'N/A') else None)
+
     def test_audio_edges_distinguish_late_start_early_stop_and_interior_loss(self):
         video = 'codec_type=video|codec_name=h264|width=1280|height=720|time_base=1/30'
         audio = 'codec_type=audio|codec_name=aac|sample_rate=48000|time_base=1/48000'
