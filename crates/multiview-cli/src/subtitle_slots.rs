@@ -118,7 +118,7 @@ impl From<BoundedLines> for CueSample {
 pub(crate) type SampleResolver =
     Box<dyn FnMut(&str, MediaTime, Option<SourceFrameTime>) -> Option<CueSample> + Send>;
 
-#[cfg(feature = "overlay")]
+#[cfg(all(feature = "ffmpeg", feature = "overlay"))]
 impl CueSample {
     pub(crate) fn projected(
         store: &Arc<CaptionCueStore<CaptionCue>>,
