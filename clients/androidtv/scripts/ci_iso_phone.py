@@ -56,12 +56,26 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     codes = [line.partition(': ')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS_CODE:')]
     if (lines[-1:] != ['INSTRUMENTATION_CODE: -1'] or codes != ['1'] + ['2'] * (len(reasons) + extra_statuses) + ['0']
+            or sum(line.startswith('INSTRUMENTATION_CODE:') for line in lines) != 1
             or [line for line in lines if line.startswith('OK (')] != ['OK (1 test)']
-            or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED')) for line in lines)):
+            or lines.index('OK (1 test)') < lines.index('INSTRUMENTATION_STATUS_CODE: 0')
+            or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED',
+                                    'INSTRUMENTATION_RESULT: shortMsg=')) for line in lines)):
         raise cc.fail('expected one successful camera test and all take status records')
     prefix = 'INSTRUMENTATION_STATUS: iso_result='
-    records = [line[len(prefix):] for line in lines if line.startswith(prefix)]
-    if len(records) != len(reasons):
+    records = []
+    pending = None
+    for line in lines:
+        if line.startswith(prefix):
+            if pending is not None:
+                raise cc.fail('multiple camera results in one status')
+            pending = line[len(prefix):]
+        elif line.startswith('INSTRUMENTATION_STATUS_CODE:') and pending is not None:
+            if line != 'INSTRUMENTATION_STATUS_CODE: 2':
+                raise cc.fail('camera result outside progress status')
+            records.append(pending)
+            pending = None
+    if pending is not None or len(records) != len(reasons):
         raise cc.fail('wrong number of camera results')
     results = []
     for reason, record in zip(reasons, records):
