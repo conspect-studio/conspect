@@ -32,6 +32,25 @@ class AudioCoverageTest {
         assertFalse(observed(500_001, 100, 2_112_000, 2_500_000))
     }
 
+    @Test fun roundingEachPacketUpCannotCreateExtraAudioAcrossThirtyMinutes() {
+        val coverage = AudioCoverage()
+        coverage.video(1_000_000)
+        coverage.video(1_801_000_000)
+        repeat(40) { coverage.audio(it * 21_334L) } // wholly before the first picture
+        repeat(84_350) { coverage.audio(1_450_000L + it * 21_334L) }
+        repeat(40) { coverage.audio(1_801_000_000L + it * 21_334L) }
+        // Rounded intervals miss 477,100 us, but the sample count is short by 533,333 1/3 us.
+        assertFalse(coverage.covered())
+    }
+
+    @Test fun exactPacketBudgetAllowsNormalMicrosecondRoundingAtTheLimit() {
+        val coverage = AudioCoverage()
+        coverage.video(0)
+        coverage.video(1_800_500_000L)
+        repeat(84_375) { coverage.audio(500_000L + it * 64_000L / 3) }
+        assertTrue(coverage.covered())
+    }
+
     @Test fun rejectMissingSamplesAndRegressingAudio() {
         val coverage = AudioCoverage()
         coverage.video(0)
