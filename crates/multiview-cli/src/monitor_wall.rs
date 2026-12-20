@@ -176,6 +176,77 @@ pub fn assign_cells(config: &WallConfig, ids: &[String]) -> Vec<WallCell> {
 
 pub use crate::nv12_blit::blit_cell;
 
+// WallConfig::validated bounds the row-major grid to 8 × 8. Index keys are
+// meaningful only within a layout; retire both canvases with the session.
+const MAX_CELLS: usize = 64;
+
+#[derive(Default)]
+struct Canvas {
+    image: Option<Arc<Nv12Image>>,
+    publications: Option<[Option<std::num::NonZeroU64>; MAX_CELLS]>,
+}
+
+#[derive(Default)]
+struct Canvases([Canvas; 2]);
+
+#[cfg(all(test, feature = "gpl-codecs"))]
+std::thread_local! {
+    static RENDERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FAIL_ENCODER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Canvases {
+    fn render(
+        &mut self,
+        config: &WallConfig,
+        cells: &[WallCell],
+        stores: &SharedStores,
+    ) -> Option<Arc<Nv12Image>> {
+        #[cfg(all(test, feature = "gpl-codecs"))]
+        RENDERS.set(RENDERS.get() + 1);
+        let snapshot = stores.load();
+        // Load each source once: the cache key must describe the exact bytes
+        // we blit, even when a producer publishes during this sweep.
+        let mut frames = [const { None }; MAX_CELLS];
+        let mut keys = [None; MAX_CELLS];
+        let mut known = true;
+        for (i, cell) in cells.iter().enumerate() {
+            if let Some(frame) = snapshot.get(&cell.source).and_then(|s| s.slot().load()) {
+                let key = frame.publication_id();
+                known &= key.is_some();
+                *keys.get_mut(i)? = key;
+                *frames.get_mut(i)? = Some(frame);
+            }
+        }
+        self.0.swap(0, 1);
+        let canvas = self.0.first_mut()?;
+        if known && canvas.publications.as_ref() == Some(&keys) {
+            return canvas.image.clone();
+        }
+        let (w, h) = (config.width(), config.height());
+        let (y, uv) = if let Some(image) = canvas.image.as_mut().and_then(Arc::get_mut) {
+            let (y, uv) = image.planes_mut();
+            y.fill(16);
+            uv.fill(128);
+            (y, uv)
+        } else {
+            let color = ColorInfo::default().resolve_defaults(w, h);
+            let len = usize::try_from(w.checked_mul(h)?).ok()?;
+            let fresh = Nv12Image::new(w, h, vec![16; len], vec![128; len / 2], color).ok()?;
+            Arc::get_mut(canvas.image.insert(Arc::new(fresh)))?.planes_mut()
+        };
+        for (cell, frame) in cells.iter().zip(frames) {
+            if let Some(frame) = frame {
+                if frame.width() >= 2 && frame.height() >= 2 {
+                    blit_cell(&frame, w, y, uv, cell);
+                }
+            }
+        }
+        canvas.publications = known.then_some(keys);
+        canvas.image.clone()
+    }
+}
+
 /// Compose one wall picture from the newest frame of each cell's source.
 /// A source with no frame (or an odd/empty picture) leaves its cell black.
 #[must_use]
@@ -345,6 +416,7 @@ impl Run {
     fn main(&mut self, slot: &WindowSubscriptionSlot, stop: &AtomicBool) {
         let period = self.frame_period();
         let mut session: Option<Session> = None;
+        let mut canvases = Canvases::default();
         let mut failed_for: Option<(Arc<SubscriptionFactory>, u64)> = None;
         let mut next = Instant::now();
         let mut frame_index: u64 = 0;
@@ -367,6 +439,7 @@ impl Run {
             let current = slot.load();
             let Some(factory) = current.as_ref() else {
                 session = None;
+                canvases = Canvases::default();
                 self.geometry.store(None);
                 self.picture.store(None);
                 continue;
@@ -393,10 +466,11 @@ impl Run {
             }
             let picture = if session.is_none() {
                 compose_unless_fenced(factory, failed_for.as_ref(), || {
-                    compose(&self.config, &self.cells, &self.stores)
+                    canvases = Canvases::default();
+                    canvases.render(&self.config, &self.cells, &self.stores)
                 })
             } else {
-                compose(&self.config, &self.cells, &self.stores)
+                canvases.render(&self.config, &self.cells, &self.stores)
             };
             let Some(picture) = picture else {
                 continue;
@@ -415,13 +489,14 @@ impl Run {
                         self.picture
                             .store(Some(Arc::new(crate::preview::WallPicture {
                                 generation: self.generation,
-                                image: Arc::new(picture),
+                                image: picture,
                             })));
                         self.publish_geometry();
                     }
                     Err(reason) => {
                         tracing::warn!(%reason, "monitor wall unavailable for this run");
                         failed_for = Some((factory.clone(), key));
+                        canvases = Canvases::default();
                     }
                 }
                 continue;
@@ -433,6 +508,7 @@ impl Run {
                 tracing::warn!("monitor wall encoder failed; wall disabled for this run");
                 failed_for = Some((active.factory.clone(), active.factory.generation()));
                 session = None;
+                canvases = Canvases::default();
                 self.geometry.store(None);
                 self.picture.store(None);
                 continue;
@@ -442,7 +518,7 @@ impl Run {
             self.picture
                 .store(Some(Arc::new(crate::preview::WallPicture {
                     generation: self.generation,
-                    image: Arc::new(picture),
+                    image: picture,
                 })));
             self.publish_geometry();
         }
@@ -504,6 +580,10 @@ impl Run {
         let mut config =
             multiview_output::EncodeConfig::mpeg2(self.config.width(), self.config.height());
         config.codec_name.clone_from(&self.config.encoder);
+        #[cfg(all(test, feature = "gpl-codecs"))]
+        if FAIL_ENCODER.replace(false) {
+            "missing-wall-test-encoder".clone_into(&mut config.codec_name);
+        }
         config.format = if self.config.encoder.ends_with("_nvenc") {
             ffmpeg_next::format::Pixel::NV12
         } else {
@@ -634,6 +714,10 @@ impl Run {
         picture: &Nv12Image,
         period: Duration,
     ) -> Result<(), ()> {
+        #[cfg(all(test, feature = "gpl-codecs"))]
+        if FAIL_ENCODER.replace(false) {
+            return Err(());
+        }
         let frame = crate::pipeline::nv12_to_decoded(picture).map_err(|_| ())?;
         let packets = session
             .encoder
@@ -655,6 +739,178 @@ impl Run {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gpl-codecs")]
+    #[test]
+    fn wall_run_fences_open_and_midstream_faults_until_factory_replacement() {
+        use crate::output_window_registry::OutputWindowRegistry;
+        let slot = crate::output_window_registry::window_subscription_slot();
+        let geometry = crate::preview::wall_slot();
+        let picture = crate::preview::wall_picture_slot();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stores = crate::live_sources::shared_stores(std::collections::HashMap::new());
+        let (_r1, first) = OutputWindowRegistry::bare(Vec::new(), 7);
+        let (_r2, second) = OutputWindowRegistry::bare(Vec::new(), 8);
+        let (_r3, third) = OutputWindowRegistry::bare(Vec::new(), 9);
+        let second = Arc::new(second);
+        let third = Arc::new(third);
+        slot.store(Some(Arc::new(first)));
+        RENDERS.set(0);
+        let hook: FrameHook = {
+            let slot = slot.clone();
+            let geometry = geometry.clone();
+            let picture = picture.clone();
+            let stop = stop.clone();
+            let stores = stores.clone();
+            Box::new(move |i| match i {
+                0 => FAIL_ENCODER.set(true),
+                1..=12 | 15..=26 => {
+                    assert_eq!(RENDERS.get(), if i <= 12 { 1 } else { 4 });
+                    assert!(geometry.load().is_none() && picture.load().is_none());
+                    if i == 2 || i == 16 {
+                        stores.rcu(|map| {
+                            let mut next = (**map).clone();
+                            let id = format!("source-{i}");
+                            next.insert(
+                                id.clone(),
+                                Arc::new(multiview_framestore::TileStore::with_defaults(id)),
+                            );
+                            next
+                        });
+                    }
+                    if i == 12 {
+                        slot.store(Some(second.clone()));
+                    }
+                    if i == 26 {
+                        slot.store(Some(third.clone()));
+                    }
+                }
+                13 | 14 | 27 => {
+                    assert!(geometry.load().is_some() && picture.load().is_some());
+                    if i == 14 {
+                        FAIL_ENCODER.set(true);
+                    }
+                    if i == 27 {
+                        stop.store(true, Ordering::Release);
+                    }
+                }
+                _ => assert!(i <= 27, "worker exceeded the scripted run"),
+            })
+        };
+        let mut run = Run {
+            publisher: None,
+            config: WallConfig {
+                columns: 2,
+                rows: 1,
+                cell_width: 64,
+                cell_height: 36,
+                encoder: "libx264".to_owned(),
+                ..WallConfig::default()
+            },
+            cadence: Rational::new(25, 1),
+            stores,
+            geometry,
+            picture,
+            generation: 0,
+            cells: Vec::new(),
+            live_changed: false,
+            hook: Some(hook),
+        };
+        run.main(&slot, &stop);
+        assert_eq!(RENDERS.get(), 6);
+        assert_eq!(run.cells.len(), 2);
+    }
+
+    #[test]
+    fn canvases_reuse_planes_and_match_fresh_composition_under_churn() {
+        use multiview_core::time::MediaTime;
+        use std::io::Write as _;
+        let config = WallConfig {
+            columns: 2,
+            rows: 1,
+            cell_width: 160,
+            cell_height: 90,
+            ..WallConfig::default()
+        };
+        let a = Arc::new(multiview_framestore::TileStore::with_defaults("a"));
+        let stores = crate::live_sources::shared_stores(std::collections::HashMap::from([(
+            "a".to_owned(),
+            a.clone(),
+        )]));
+        let mut cells = assign_cells(&config, &["a".to_owned(), "b".to_owned()]);
+        let solid = |v| {
+            Nv12Image::solid(
+                64,
+                36,
+                v,
+                90,
+                160,
+                ColorInfo::default().resolve_defaults(64, 36),
+            )
+            .unwrap()
+        };
+        a.publish(solid(200), MediaTime::ZERO);
+        let mut pool = Canvases::default();
+        let mut latest = None;
+        for _ in 0..4 {
+            latest = pool.render(&config, &cells, &stores);
+        }
+        let start = Instant::now();
+        let costs = allocation_counter::measure(|| {
+            for _ in 0..512 {
+                latest = Some(pool.render(&config, &cells, &stores).unwrap());
+            }
+        });
+        writeln!(
+            std::io::stderr().lock(),
+            "wall steady count={} bytes={} us={}",
+            costs.count_total,
+            costs.bytes_total,
+            start.elapsed().as_micros()
+        )
+        .unwrap();
+        // Changing pictures also reuse both planes while the latest is held.
+        for tick in 1..=16 {
+            a.publish(solid(tick), MediaTime::ZERO);
+            let update = allocation_counter::measure(|| {
+                latest = Some(pool.render(&config, &cells, &stores).unwrap());
+            });
+            assert_eq!(update.bytes_total, 0);
+            assert_eq!(latest.as_ref().unwrap().y_plane()[0], tick);
+        }
+        let mut held = vec![(latest.unwrap(), compose(&config, &cells, &stores).unwrap())];
+        for tick in 1..=1024_i64 {
+            if tick % 64 == 0 {
+                cells = if tick % 128 == 0 {
+                    assign_cells(&config, &["a".into(), "b".into()])
+                } else {
+                    assign_cells(&config, &["b".into()])
+                };
+                pool = Canvases::default();
+            }
+            if tick % 11 == 0 {
+                a.clear();
+            } else if tick % 3 == 0 {
+                a.publish(
+                    solid(u8::try_from(tick % 200).unwrap()),
+                    MediaTime::from_nanos(tick),
+                );
+            }
+            let expected = compose(&config, &cells, &stores).unwrap();
+            let actual = pool.render(&config, &cells, &stores).unwrap();
+            assert_eq!(*actual, expected);
+            if tick % 32 <= 2 {
+                held.push((actual, expected));
+            }
+        }
+        for (picture, original) in held {
+            assert_eq!(*picture, original);
+        }
+        assert_eq!(
+            costs.bytes_total, 0,
+            "no steady wall allocation after warm-up"
+        );
+    }
 
     fn factory(generation: u64) -> Arc<SubscriptionFactory> {
         Arc::new(
