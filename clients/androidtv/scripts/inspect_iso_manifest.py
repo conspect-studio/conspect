@@ -12,12 +12,35 @@ A = '{http://schemas.android.com/apk/res/android}'
 OPTIONAL = {'android.' + name for name in (
     'software.leanback', 'hardware.touchscreen', 'hardware.camera', 'hardware.camera.any',
     'hardware.camera.autofocus', 'hardware.microphone')}
+PLATFORM = {'android.permission.' + name for name in (
+    'CAMERA', 'RECORD_AUDIO', 'INTERNET', 'ACCESS_NETWORK_STATE')}
 LIMIT = 2 * 1024 * 1024
 
 
 def require(ok, problem):
     if not ok:
         raise ValueError(problem)
+
+
+def check_privacy(root, app):
+    # Match the reviewed platform permission set, not private app-defined permissions.
+    permissions = []
+    for element in root:
+        if not element.tag.startswith('uses-permission'):
+            continue
+        name = element.get(A+'name', '')
+        if name.startswith('android.permission.'):
+            require(element.tag == 'uses-permission' and A+'maxSdkVersion' not in element.attrib,
+                    'conditional platform permission')
+            permissions.append(name)
+    require(sorted(permissions) == sorted(PLATFORM), 'unexpected platform permissions')
+    require(app.get(A+'allowBackup') == app.get(A+'usesCleartextTraffic') == 'false',
+            'backup or cleartext opt-out missing')
+    for provider in app.findall('provider'):
+        require(provider.get(A+'exported') == 'false', 'provider not explicitly private')
+    for alias in app.findall('activity-alias'):
+        target = alias.get(A+'targetActivity', '')
+        require(not target.startswith(('.iso.', APP+'.iso.')), 'unexpected ISO alias')
 
 
 def check_manifest(data):
@@ -38,6 +61,7 @@ def check_manifest(data):
     app, = root.findall('application')
     require(app.get(A+'debuggable', 'false') == 'false' and app.get(A+'enabled', 'true') == 'true',
             'debuggable or disabled application')
+    check_privacy(root, app)
     activities = {}
     for activity in app.findall('activity'):
         name = activity.get(A+'name', '')
@@ -50,7 +74,8 @@ def check_manifest(data):
         activity = activities.get(APP+suffix)
         require(activity is not None and activity.get(A+'enabled', 'true') == 'true', 'missing or disabled route')
         if category is None:
-            require(activity.get(A+'exported') == 'false', 'private ISO activity')
+            require(activity.get(A+'exported') == 'false' and not activity.findall('intent-filter'),
+                    'unexpected ISO entry point')
             continue
         require(activity.get(A+'exported') == 'true', 'missing exported launcher')
         require(any(any(a.get(A+'name') == 'android.intent.action.MAIN' for a in group.findall('action'))
