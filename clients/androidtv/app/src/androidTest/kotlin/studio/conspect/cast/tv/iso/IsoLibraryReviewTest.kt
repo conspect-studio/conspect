@@ -14,6 +14,7 @@ import android.view.ViewGroup
 import android.view.inspector.WindowInspector
 import android.widget.Button
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import androidx.media3.common.util.UnstableApi
 import androidx.test.core.app.ActivityScenario
@@ -26,11 +27,13 @@ import studio.conspect.cast.tv.R.string as S
 import studio.conspect.cast.tv.iso.library.IsoLibraryActivity
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
+import studio.conspect.cast.tv.iso.ui.CaptureChoiceView
+import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.FutureTask
 
-/** Gate 2: actual app windows; only the private files are fixtures. Never launch capture or an export picker. */
+/** Actual library windows and isolated choice controls with test data. Never start capture or export. */
 @RunWith(AndroidJUnit4::class)
 @androidx.annotation.OptIn(UnstableApi::class)
 class IsoLibraryReviewTest {
@@ -109,6 +112,51 @@ class IsoLibraryReviewTest {
             check(initial == store.list() && store.incompleteIds() == listOf(cases.last().id()))
         } finally {
             cases.forEach { check(store.delete(it.id())) }
+        }
+        reviewChoices(both = true)
+        reviewChoices(both = false)
+        check(app.checkSelfPermission(CAMERA) == PERMISSION_DENIED && app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_DENIED)
+    }
+
+    private fun reviewChoices(both: Boolean) {
+        val destination = "Test only · Studio A / A7C4"
+        ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
+            lateinit var root: View
+            scenario.onActivity { host ->
+                root = host.window.decorView
+                CaptureChoiceView(host, both, if (both) "rear camera" else "", destination, "Test · 5.9 GB free") {
+                    error("Review must never submit")
+                }.show()
+            }
+            fun toggle(label: String) = await(root) { views ->
+                views.filterIsInstance<Switch>().single { it.text.toString() == label }.click()
+            }
+            fun shot(name: String, summary: String, vararg enabled: String) {
+                val action = if (both) "Start sharing and recording" else "Share microphone"
+                await(root) { views -> views.filterIsInstance<ScrollView>().single().scrollTo(0, 0); true }
+                capture(name, root) { views ->
+                    val switches = views.filterIsInstance<Switch>()
+                    views.visible(destination) && views.has(summary) && views.visible(action) &&
+                        views.button(action).isEnabled == enabled.isNotEmpty() &&
+                        switches.size == (if (both) 4 else 1) && switches.all { it.isEnabled && it.fullyVisible() } &&
+                        switches.filter { it.isChecked }.map { it.text.toString() } == enabled.toList()
+                }
+            }
+            if (both) {
+                shot("choice-off", "Choose both camera switches to start.")
+                toggle("Share rear camera · Off")
+                toggle("Share microphone · Off")
+                toggle("Save rear camera here · Off")
+                shot("choice-live-mic", "Will share video + mic. File: silent.",
+                    "Share rear camera · On", "Share microphone · On", "Save rear camera here · On")
+                toggle("Share microphone · On")
+                toggle("Record microphone · Off")
+                shot("choice-record-mic", "Will share video only. File: video + mic.",
+                    "Share rear camera · On", "Save rear camera here · On", "Record microphone · On")
+            } else {
+                toggle("Share microphone · Off")
+                shot("choice-mic-only", "Will share microphone only. No local recording.", "Share microphone · On")
+            }
         }
     }
 

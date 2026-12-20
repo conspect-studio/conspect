@@ -22,6 +22,7 @@ AVD = 'conspect-iso-phone-ci'
 REVIEW = {'iso-review-phone': 'phone', 'iso-review-tablet': 'tablet'}
 REVIEW_CLASS = es.APP_ID + '.iso.IsoLibraryReviewTest'
 REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable']
+REVIEW_STATES += ['choice-off', 'choice-live-mic', 'choice-record-mic', 'choice-mic-only']
 
 
 def require_host(mode: str) -> str:
@@ -498,6 +499,8 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
                         run_url=os.environ['RUN_URL'], fingerprint=device.shell('getprop', 'ro.build.fingerprint'),
                         fixture_sha256='66da9f3cc77b779a0f17e1f1eefaf737c73dcd36e760ad27ae2178468673daca',
                         limits='Debug library UI, private synthetic silent blue clips and a truncated fixture. '
+                               'Choice screens are isolated native controls with test destination and storage, '
+                               'no production route, pairing, sensor permissions, recording or live delivery. '
                                'Status fixtures, not actual low storage, crash or recording. Export cancelled; no picker or copy.')
         if dual or reverse:
             proof = {'dual': instrument_dual(device)} if dual else {'reverse': instrument_reverse(device)}
