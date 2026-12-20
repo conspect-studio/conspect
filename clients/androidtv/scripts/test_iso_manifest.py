@@ -21,6 +21,55 @@ class ManifestTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_manifest(self.source)
 
+    def test_platform_permissions_are_explicit_and_not_version_capped(self):
+        for permission in self.root.findall('uses-permission'):
+            self.root.remove(permission)
+            self.reject()
+            self.root.append(permission)
+            permission.set(self.a+'maxSdkVersion', '32')
+            self.reject()
+            del permission.attrib[self.a+'maxSdkVersion']
+        for tag in ('uses-permission', 'uses-permission-sdk-23', 'uses-permission-sdk-m'):
+            extra = ET.SubElement(self.root, tag, {self.a+'name': 'android.permission.READ_MEDIA_VIDEO'})
+            self.reject()
+            self.root.remove(extra)
+        ET.SubElement(self.root, 'uses-permission', {
+            self.a+'name': 'studio.conspect.cast.tv.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'})
+        self.assertEqual(check_manifest(ET.tostring(self.root)), 36)
+
+    def test_require_explicit_backup_and_cleartext_opt_out(self):
+        app = self.root.find('application')
+        for name in ('allowBackup', 'usesCleartextTraffic'):
+            del app.attrib[self.a+name]
+            self.reject()
+            app.set(self.a+name, 'true')
+            self.reject()
+            app.set(self.a+name, 'false')
+
+    def test_private_activities_cannot_gain_filter_or_public_alias(self):
+        app = self.root.find('application')
+        for activity in app.findall('activity'):
+            name = activity.get(self.a+'name')
+            if not name.startswith('.iso.'):
+                continue
+            group = ET.SubElement(activity, 'intent-filter')
+            self.reject()
+            activity.remove(group)
+            for target in (name, 'studio.conspect.cast.tv'+name):
+                alias = ET.SubElement(app, 'activity-alias', {self.a+'name': '.Other', self.a+'targetActivity': target})
+                self.reject()
+                alias.set(self.a+'exported', 'true')
+                self.reject()
+                app.remove(alias)
+
+    def test_provider_must_be_explicitly_private(self):
+        provider = ET.SubElement(self.root.find('application'), 'provider')
+        self.reject()
+        provider.set(self.a+'exported', 'true')
+        self.reject()
+        provider.set(self.a+'exported', 'false')
+        self.assertEqual(check_manifest(ET.tostring(self.root)), 36)
+
     def test_relative_and_expanded_names(self):
         for target in (36, 37):
             self.sdk.set(self.a+'targetSdkVersion', str(target))
