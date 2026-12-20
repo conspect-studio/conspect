@@ -36,6 +36,7 @@ import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.FutureTask
 
 /** Synthetic AVD only. Exercise the real system picker. No media or private names leave the AVD. */
@@ -160,14 +161,30 @@ internal class IsoUiJourney {
                     playing.playbackState == Player.STATE_READY && playing.currentPosition >= 250 &&
                     surface.rendered() && views.has(playLabel)
             }
+            val export = context.getString(R.string.iso_library_export)
+            val title = context.getString(R.string.iso_library_take, clip.id.take(8).uppercase(Locale.ROOT))
+            fun awaitReloadedDetail(previous: Activity? = null) = await(IsoLibraryActivity::class.java) { activity, views ->
+                if (previous != null && (activity === previous || !previous.isDestroyed ||
+                        !previous.isChangingConfigurations)) return@await false
+                val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
+                views.has(title) && views.has(export) && views.has(playLabel) &&
+                    views.has(context.getString(R.string.iso_library_silent)) && surface.player == null &&
+                    !surface.rendered() && !IsoController.get(context.applicationContext).state.active
+            }
+            // Exercise paused detail restoration before leaving for the external picker.
+            val before = fingerprint(file)
+            lateinit var pausedDetail: Activity
+            await(IsoLibraryActivity::class.java) { activity, views ->
+                if (views.filterIsInstance<PlayerView>().singleOrNull()?.player !== playing) return@await false
+                pausedDetail = activity
+                activity.recreate()
+                true
+            }
+            awaitReloadedDetail(pausedDetail)
+            check(store.list().single() == clip && store.timing(clip.id) == timing)
+            check(before.contentEquals(fingerprint(store.playbackFile(clip.id))))
             stage("destination")
             val picker = IsoDocumentPicker(clip.id, file)
-            val export = context.getString(R.string.iso_library_export)
-            fun awaitReloadedDetail() = await(IsoLibraryActivity::class.java) { _, views ->
-                val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
-                views.has(export) && views.has(playLabel) && views.has(context.getString(R.string.iso_library_silent)) &&
-                    surface.player == null && !surface.rendered()
-            }
             stage("export")
             await(IsoLibraryActivity::class.java) { _, views -> views.clickLabel(export) }
             stage("picker")
