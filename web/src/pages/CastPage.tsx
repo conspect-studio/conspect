@@ -367,10 +367,10 @@ export function CastPage(): JSX.Element {
             </Button>
             <span className="text-xs text-muted-foreground"><Trans>Each receiver gets an independent session with the same feed.</Trans></span>
           </div>
-          <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label={t`Cast receivers seen on the network (untrusted hints).`}>
-            {progress !== '' && <p role="status"><Trans>Starting {progress}…</Trans></p>}
+          {progress !== '' && <p role="status"><Trans>Starting {progress}…</Trans></p>}
           {failures.map((failure) => <p key={failure} role="alert">{failure}</p>)}
-          {castDevices.map((service) => {
+          <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label={t`Cast receivers seen on the network (untrusted hints).`}>
+            {castDevices.map((service) => {
               const friendly = service.txt.fn ?? service.name;
               const running = liveSessions.find((x) => x.address === service.primaryAddress);
               const seen = service.lastSeenUnixNs > 0 ? formatAgo(Math.round(service.lastSeenUnixNs / 1e6), nowMs, i18n.locale) : null;
