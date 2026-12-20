@@ -154,6 +154,7 @@ class IsoCameraInstrumentedTest {
         take(camera, audio, IsoReason.STOPPED)
         // Reopen the same camera after shutdown; pause the actual Activity during the second take.
         if (!audio) take(camera, false, IsoReason.FOREGROUND_LOST)
+        if (!audio) take(camera, false, IsoReason.PERMISSION_LOST)
     }
 
     private fun videoOnly(camera: String) {
@@ -269,7 +270,14 @@ class IsoCameraInstrumentedTest {
                         checkNotNull(recorder).stop()
                         if (dual?.reverse != null) dual.assertGate(false)
                     }
-                    else scenario.moveToState(Lifecycle.State.CREATED)
+                    else if (expected == IsoReason.PERMISSION_LOST) scenario.onActivity {
+                        // Inject a previously observed denial with permission currently granted.
+                        // This is not the separate OS revoke/process-death exercise.
+                        check(resumed.get() && context.checkSelfPermission(android.Manifest.permission.CAMERA) ==
+                            android.content.pm.PackageManager.PERMISSION_GRANTED)
+                        checkNotNull(recorder).permissionLost()
+                        checkNotNull(recorder).stop() // A later clean stop must not win.
+                    } else scenario.moveToState(Lifecycle.State.CREATED)
                     check(finished.await(30, SECONDS)) { "camera did not close" }
                     val final = result.get()
                     check(final.reason == expected && final.finalized && final.releaseConfirmed && final.output == file) { "stop: ${final.reason}" }
@@ -283,7 +291,8 @@ class IsoCameraInstrumentedTest {
                 val decoded = decode(file, false)
                 recovery.prepare(file)
                 report("PENDING", false, decoded)
-            } else if (dual == null) report(expected.name, audio, decode(file, audio))
+            } else if (expected == IsoReason.PERMISSION_LOST) report("LATCHED_DENIAL", audio, decode(file, audio))
+            else if (dual == null) report(expected.name, audio, decode(file, audio))
             else if (dual.reverse != null) report(if (audio) "ISO_MIC_FIRST" else "ISO_FIRST", audio, dual.verifyReverseClosed(file))
             else report(if (dual.consumerLoss) "CONSUMER_LOST" else "DUAL_DETACHED", false, dual.verify(file))
         } finally {

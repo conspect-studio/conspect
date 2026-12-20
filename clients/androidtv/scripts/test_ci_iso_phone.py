@@ -601,11 +601,13 @@ class IsoPhoneTests(unittest.TestCase):
             return f'INSTRUMENTATION_STATUS: iso_result={reason},{audio},3456000,720x1280\nINSTRUMENTATION_STATUS_CODE: 2\n'
         start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
         end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
-        silent = start + case('STOPPED', 'false') + case('FOREGROUND_LOST', 'false') + end
+        loss = case('LATCHED_DENIAL', 'false')
+        silent = start + case('STOPPED', 'false') + case('FOREGROUND_LOST', 'false') + loss + end
         mic = start + case('STOPPED', 'true') + end
-        self.assertEqual(len(iso.parse_results(silent, False)), 2)
+        self.assertEqual(len(iso.parse_results(silent, False)), 3)
         self.assertEqual(len(iso.parse_results(mic, True)), 1)
         for bad in (mic, start + end, silent.replace('720x1280', ''), silent.replace('3456000', '0'),
+                    silent.replace(loss, ''), silent.replace(loss, loss * 2), silent.replace('LATCHED_DENIAL', 'STOPPED'),
                     silent.replace('FOREGROUND_LOST', 'STOPPED'), silent.replace('OK (1 test)', 'OK (0 tests)'),
                     silent.replace('CODE: 0', 'CODE: -3'), silent + '\nFAILURES!!!', silent + '\n' + silent):
             with self.assertRaises(es.Fail):
