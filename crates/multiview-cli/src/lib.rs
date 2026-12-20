@@ -204,6 +204,7 @@ pub mod outputs;
 /// emits `ShedLoad`, and drives the engine make-before-break crosspoint.
 pub mod placement;
 pub mod preview;
+pub mod restart;
 pub mod run;
 #[cfg(test)]
 mod source_event_automation_e2e;

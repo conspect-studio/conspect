@@ -199,13 +199,33 @@ fn splice_output_routing(
 /// `active.toml`.
 /// # Errors
 /// A corrupt accepted record or incompatible boot splice prevents startup.
-#[allow(clippy::too_many_lines)]
-// reason: one ordered decision (accepted state → last-good fallback → start
-// policy → active.toml resume → boot); splitting it scatters the precedence.
 pub fn resolve_start_config(
     boot: MultiviewConfig,
     boot_text: String,
     boot_path: &Path,
+) -> Result<StartConfig, String> {
+    resolve(boot, boot_text, boot_path, None)
+}
+
+/// Resolve an unbounded engine start, spending any intentional restart handoff.
+/// Preflight and bounded runs use [`resolve_start_config`] instead.
+/// # Errors
+/// As for [`resolve_start_config`].
+pub fn resolve_run_config(
+    boot: MultiviewConfig,
+    boot_text: String,
+    boot_path: &Path,
+) -> Result<StartConfig, String> {
+    let handoff = crate::restart::take_marker(boot_path, &boot_text)?;
+    resolve(boot, boot_text, boot_path, handoff)
+}
+
+#[allow(clippy::too_many_lines)] // One ordered decision, including accepted and fallback precedence.
+fn resolve(
+    boot: MultiviewConfig,
+    boot_text: String,
+    boot_path: &Path,
+    handoff: Option<MultiviewConfig>,
 ) -> Result<StartConfig, String> {
     // Accepted intent outranks the observational active snapshot, including
     // when the boot file selected its normal boot policy.
@@ -253,7 +273,7 @@ pub fn resolve_start_config(
         .control
         .as_ref()
         .map_or(StartMode::Boot, |control| control.start);
-    if start != StartMode::Resume {
+    if start != StartMode::Resume && handoff.is_none() {
         return Ok(StartConfig {
             running: boot.clone(),
             loaded: boot,
@@ -267,14 +287,15 @@ pub fn resolve_start_config(
             accepted_text: None,
         });
     }
-    Ok(match load_resume_config(boot_path) {
+    let candidate = handoff.map_or_else(|| load_resume_config(boot_path), Ok);
+    Ok(match candidate {
         Ok(active) => {
             let running = splice_storeless_sections(active, &boot);
             match running.validate() {
                 Ok(()) => {
                     tracing::info!(
                         boot = %boot_path.display(),
-                        "start = \"resume\": starting from the persisted Running state \
+                        "starting from the persisted Running state \
                          (active.toml) with the restart-only sections from the boot \
                          file; the boot file stays the Loaded snapshot and the watch \
                          target"
@@ -961,6 +982,87 @@ segment_ms = 1000
 cell = "cell_b"
 source = { input_id = "in_b", kind = { kind = "video" } }
 "#;
+
+    #[test]
+    fn operator_restart_rejects_stale_or_ambiguous_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boot.toml");
+        let text = toml::to_string(&doc("")).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        let state = multiview_control::boot_model::state_dir_for(&path);
+        std::fs::create_dir_all(&state).unwrap();
+        let active = state.join("active.toml");
+        let marker = state.join("restart-resume-v1");
+        assert!(crate::restart::arm(&path).is_err());
+        let device=doc("[[sources]]\nid = \"cam\"\nkind = \"device\"\nbackend = \"avfoundation\"\ndevice = \"0\"\n");
+        std::fs::write(&active, toml::to_string(&device).unwrap()).unwrap();
+        assert!(crate::restart::arm(&path).is_err());
+        assert!(!marker.exists());
+        for case in 0..5 {
+            std::fs::write(&active, &text).unwrap();
+            crate::restart::arm(&path).unwrap();
+            let mut input = text.clone();
+            let mut config = path.clone();
+            match case {
+                0 => input.push('\n'),
+                1 => std::fs::write(&active, format!("{text}\n")).unwrap(),
+                2 => config.set_file_name("other.toml"),
+                3 => std::fs::write(&marker, "malformed").unwrap(),
+                _ => std::fs::write(state.join("desired.json"), "broken").unwrap(),
+            }
+            let start = super::resolve_run_config(doc(""), input, &config);
+            if case == 4 {
+                assert!(start.is_err());
+            } else {
+                assert!(!start.unwrap().resumed);
+            }
+            assert!(!marker.exists());
+        }
+        std::fs::create_dir(&marker).unwrap();
+        assert!(crate::restart::take_marker(&path, &text).is_err());
+    }
+
+    #[test]
+    fn operator_restart_is_one_shot_and_preserves_live_sources_and_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boot.toml");
+        let boot = doc("");
+        let text = toml::to_string(&boot).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        let active=doc("[[sources]]\nid = \"live\"\nkind = \"bars\"\n[[routing.output]]\noutput = \"o1\"\nvideo = { source = \"live\" }\n");
+        let state = multiview_control::boot_model::state_dir_for(&path);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("active.toml"), toml::to_string(&active).unwrap()).unwrap();
+        let start = || super::resolve_run_config(boot.clone(), text.clone(), &path).unwrap();
+        assert!(!start().resumed, "crash must not override boot");
+        crate::restart::arm(&path).unwrap();
+        assert!(
+            !super::resolve_start_config(boot.clone(), text.clone(), &path)
+                .unwrap()
+                .resumed,
+            "preflight does not spend the marker"
+        );
+        let resumed = start();
+        assert!(resumed.resumed);
+        assert_eq!(resumed.loaded.sources.len(), 2);
+        assert_eq!(resumed.running.sources.len(), 3);
+        assert_eq!(
+            feed_of(&resumed.running, "o1"),
+            Some(VideoFeed::Source("live".into()))
+        );
+        assert!(!start().resumed);
+        for _ in 0..16 {
+            crate::restart::arm(&path).unwrap();
+            let winners = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..8).map(|_| s.spawn(|| start().resumed)).collect();
+                handles
+                    .into_iter()
+                    .map(|h| usize::from(h.join().unwrap()))
+                    .sum::<usize>()
+            });
+            assert_eq!(winners, 1);
+        }
+    }
 
     #[test]
     fn the_accepted_output_row_wins_over_the_boot_row() {
