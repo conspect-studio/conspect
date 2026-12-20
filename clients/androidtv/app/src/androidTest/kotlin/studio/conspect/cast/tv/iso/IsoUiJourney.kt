@@ -43,7 +43,9 @@ internal class IsoUiJourney {
     private val context = instrumentation.targetContext
     private val monitor = ActivityLifecycleMonitorRegistry.getInstance()
 
-    fun run(camera: String, screenOff: Boolean, shell: (String) -> String, decode: (File) -> String): String {
+    enum class Mode { UI_DELETED, SCREEN_OFF, RECREATED }
+
+    fun run(camera: String, mode: Mode, shell: (String) -> String, decode: (File) -> String): String {
         stage("shell")
         val store = IsoClipStore(context.noBackupFilesDir) { file, mic -> IsoClipProbe.inspect(file, mic) != null }
         check(store.list().isEmpty() && store.incompleteIds().isEmpty())
@@ -70,9 +72,13 @@ internal class IsoUiJourney {
                     val timer = view.text.toString()
                     view.parent === label.parent && view.getGlobalVisibleRect(Rect()) &&
                         timer.matches(Regex("00:00:[0-5][0-9]")) && timer.takeLast(2).toInt() >= 4
-                } && (screenOff || views.clickLabel("Stop recording"))
+                } && (mode != Mode.UI_DELETED || views.clickLabel("Stop recording"))
             }
-            if (screenOff) return interruptBySleep(store, shell, decode)
+            when (mode) {
+                Mode.SCREEN_OFF -> return interruptBySleep(store, shell, decode)
+                Mode.RECREATED -> return interruptByRecreation(store, decode)
+                Mode.UI_DELETED -> Unit
+            }
             stage("save")
             await(IsoActivity::class.java) { _, views -> views.has("Recording saved") }
             stage("decode")
@@ -202,6 +208,42 @@ internal class IsoUiJourney {
                 } while (more)
             }
         }
+    }
+
+    private fun interruptByRecreation(store: IsoClipStore, decode: (File) -> String): String {
+        check(store.list().isEmpty())
+        val controller = IsoController.get(context.applicationContext)
+        lateinit var original: Activity
+        stage("recreate")
+        await(IsoActivity::class.java) { activity, views ->
+            check(controller.state.active && views.has("●  Recording"))
+            original = activity
+            activity.recreate()
+            true
+        }
+        lateinit var replacement: Activity
+        await(IsoActivity::class.java) { activity, _ ->
+            replacement = activity
+            activity !== original && original.isDestroyed && original.isChangingConfigurations
+        }
+        stage("replaced")
+        fun stopped() = await(IsoActivity::class.java) { activity, views ->
+            activity === replacement && views.has("Recording stopped") && views.none { it is TextureView } &&
+                !controller.state.active
+        }
+        stopped()
+        val clip = store.list().single()
+        check(clip.status == IsoClipStore.Status.INTERRUPTED && clip.microphone == false)
+        val file = store.playbackFile(clip.id)
+        val bytes = fingerprint(file)
+        stage("interrupted")
+        val decoded = decode(file)
+        SystemClock.sleep(2000)
+        stopped()
+        check(store.list() == listOf(clip) && store.incompleteIds().isEmpty() && bytes.contentEquals(fingerprint(file)))
+        check(store.delete(clip.id))
+        stage("unchanged")
+        return decoded
     }
 
     private fun interruptBySleep(store: IsoClipStore, shell: (String) -> String, decode: (File) -> String): String {

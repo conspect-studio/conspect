@@ -140,13 +140,14 @@ class IsoCameraInstrumentedTest {
         }
         if (args.containsKey("isoUi")) {
             check(!audio && manager.cameraIdList.size == 1)
-            val screenOff = when (args.getString("isoUi")) {
-                "record-play-delete" -> false
-                "screen-off" -> true
+            val journey = when (args.getString("isoUi")) {
+                "record-play-delete" -> IsoUiJourney.Mode.UI_DELETED
+                "screen-off" -> IsoUiJourney.Mode.SCREEN_OFF
+                "recreate" -> IsoUiJourney.Mode.RECREATED
                 else -> error("unknown UI journey")
             }
-            val decoded = IsoUiJourney().run(camera, screenOff, ::shell) { decode(it, false) }
-            report(if (screenOff) "SCREEN_OFF" else "UI_DELETED", false, decoded)
+            val decoded = IsoUiJourney().run(camera, journey, ::shell) { decode(it, false) }
+            report(journey.name, false, decoded)
             return
         }
         if (audio) instrumentation.context.assets.open("iso/tone.mp4").use { checkCoverageFixtures(context.cacheDir, it) }

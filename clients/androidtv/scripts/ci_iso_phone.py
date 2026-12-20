@@ -131,6 +131,18 @@ def instrument_key(device: cs.OwnedDevice) -> dict:
     return dict(security_level=match[1], proof=records[0])
 
 
+def instrument_recreate(device: cs.OwnedDevice) -> dict:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'recreate',
+                          f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=240)
+    stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_stage=([^\r\n]*)', output, re.M)
+    expected = ['shell', 'setup', 'preview', 'record', 'recreate', 'replaced', 'interrupted', 'unchanged']
+    if stages != expected:
+        raise cc.fail('ISO activity recreation proof incomplete')
+    take, = parse_takes(output, False, ['RECREATED'], len(stages))
+    return dict(stages=stages, take=take)
+
+
 def instrument_screen_off(device: cs.OwnedDevice) -> dict:
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'screen-off',
@@ -618,6 +630,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             result['active_restart'] = instrument_active_restart(device)
             result['injected_capacity'] = instrument_capacity(device)
             result['ui'] = instrument_ui(device)
+            result['recreation'] = instrument_recreate(device)
             result['screen_off'] = instrument_screen_off(device)
         else:
             result['mic_only'] = mic_only

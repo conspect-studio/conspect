@@ -60,6 +60,22 @@ class IsoPhoneTests(unittest.TestCase):
                 iso.instrument_key(device)
             self.assertNotIn('sensitive', str(failure.exception))
 
+    def test_recreation_requires_new_activity_interrupted_file_and_no_restart(self):
+        stages = ['shell', 'setup', 'preview', 'record', 'recreate', 'replaced', 'interrupted', 'unchanged']
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(
+            f'INSTRUMENTATION_STATUS: iso_stage={s}\nINSTRUMENTATION_STATUS_CODE: 2\n' for s in stages)
+            + 'INSTRUMENTATION_STATUS: iso_result=RECREATED,false,4123000,720x1280\n'
+              'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(iso.instrument_recreate(device)['stages'], stages)
+        self.assertIn('recreate', device.shell.call_args.args)
+        for old, new in [('replaced', 'recreate'), ('interrupted', 'saved'), ('unchanged', 'restarted'),
+                         ('false', 'true'), ('RECREATED', 'SCREEN_OFF'), ('4123000', '0000001')]:
+            device.shell.return_value = good.replace(old, new)
+            with self.assertRaises(es.Fail):
+                iso.instrument_recreate(device)
+
     def test_screen_off_requires_finalization_before_wake_and_no_restart(self):
         stages = ['shell', 'setup', 'preview', 'record', 'sleep', 'noninteractive', 'interrupted', 'wake', 'unchanged']
         good = ('INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(
