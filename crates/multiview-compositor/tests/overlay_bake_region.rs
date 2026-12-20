@@ -163,7 +163,8 @@ fn sparse_bake_covers_news_style_badges_meters_glyphs_and_clipped_captions() {
         src_height: 2,
         rgba: vec![
             120, 50, 25, 180, 0, 0, 0, 0, 40, 80, 100, 200, 90, 20, 10, 120,
-        ],
+        ]
+        .into(),
         alpha: 0.7,
     });
     let canvas = CanvasColor::default();
@@ -463,7 +464,7 @@ fn bake_matches_the_full_canvas_reference_inside_rects_and_passes_through_outsid
         dest: OverlayRect::new(28, 30, 8, 8),
         src_width: 2,
         src_height: 2,
-        rgba: vec![255u8; 2 * 2 * 4],
+        rgba: vec![255u8; 2 * 2 * 4].into(),
         alpha: 1.0,
     });
     list.push(OverlayPrimitive::Glyph {

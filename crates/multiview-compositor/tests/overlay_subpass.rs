@@ -291,7 +291,7 @@ fn image_primitive_blits_a_premultiplied_bitmap_inside_its_dest() {
         dest: OverlayRect::new(4, 5, 2, 2),
         src_width: 2,
         src_height: 2,
-        rgba,
+        rgba: rgba.into(),
         alpha: 1.0,
     });
 
@@ -328,7 +328,7 @@ fn image_primitive_nearest_neighbour_upscales_to_fill_the_dest() {
         dest: OverlayRect::new(1, 1, 4, 4),
         src_width: 2,
         src_height: 2,
-        rgba,
+        rgba: rgba.into(),
         alpha: 1.0,
     });
 
@@ -370,7 +370,7 @@ fn image_primitive_half_alpha_premultiplied_src_blends_over_without_double_premu
         dest: OverlayRect::new(2, 2, 1, 1),
         src_width: 1,
         src_height: 1,
-        rgba,
+        rgba: rgba.into(),
         alpha: 1.0,
     });
 
@@ -408,7 +408,7 @@ fn image_primitive_alpha_scalar_fades_the_premultiplied_src() {
         dest: OverlayRect::new(2, 2, 1, 1),
         src_width: 1,
         src_height: 1,
-        rgba,
+        rgba: rgba.into(),
         alpha: 0.5,
     });
 

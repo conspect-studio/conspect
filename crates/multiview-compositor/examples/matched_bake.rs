@@ -74,7 +74,8 @@ fn fixture(n: usize) -> OverlayDrawList {
             20,
             10,
             220,
-        ],
+        ]
+        .into(),
         alpha: 0.8,
     });
     list

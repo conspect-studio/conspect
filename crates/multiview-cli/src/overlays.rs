@@ -3360,6 +3360,79 @@ mod tests {
     }
 
     #[test]
+    fn bitmap_payload_is_shared_through_sampling_and_retained_draw_lists() {
+        use multiview_ffmpeg::caption::{CaptionCue, CueRect};
+        use multiview_framestore::tile::SourceFrameTime;
+        let store = std::sync::Arc::new(crate::captions::CueStore::new());
+        let generation = store.generation();
+        let cue = CaptionCue::try_bitmap(
+            MediaTime::from_nanos(0),
+            MediaTime::from_nanos(1024),
+            vec![255; MAX_BURN_BITMAP_BYTES],
+            CueRect::new(0, 0, 512, 128),
+        )
+        .unwrap();
+        let CaptionCue::Bitmap {
+            bitmap: original, ..
+        } = &cue
+        else {
+            panic!("bitmap")
+        };
+        let pixels = original.rgba.as_ptr();
+        crate::captions::publish_window_cues(&store, vec![cue]);
+        let stores = HashMap::from([("in_a".to_owned(), store)]);
+        let times = |n, generation| {
+            HashMap::from([(
+                "in_a".to_owned(),
+                SourceFrameTime {
+                    pts: MediaTime::from_nanos(n),
+                    generation,
+                    event_clock: None,
+                },
+            )])
+        };
+        let mut baker = OverlayBaker::new(quad_tiles(), epoch_clock()).unwrap();
+        let dyns = dynamics(&[("in_a", -3.0, SourceState::Live)]);
+        let mut retained = Vec::new();
+        let mut copies = 0_u64;
+        for n in 0..1024 {
+            let sampled = crate::pipeline::sample_caption_bitmaps(&stores, &times(n, generation));
+            copies += u64::from(sampled["in_a"].rgba.as_ptr() != pixels);
+            let list = baker
+                .draw_list(MediaTime::from_nanos(n), &dyns, &no_captions(), &sampled)
+                .unwrap();
+            let image = list
+                .primitives
+                .iter()
+                .find_map(|p| match p {
+                    OverlayPrimitive::Image { rgba, .. } => Some(rgba),
+                    _ => None,
+                })
+                .unwrap();
+            copies += u64::from(image.as_ptr() != sampled["in_a"].rgba.as_ptr());
+            if n % 32 == 0 {
+                retained.push(list.clone());
+            }
+        }
+        assert!(
+            crate::pipeline::sample_caption_bitmaps(&stores, &times(1024, generation)).is_empty()
+        );
+        assert!(
+            crate::pipeline::sample_caption_bitmaps(&stores, &times(0, generation + 1)).is_empty()
+        );
+        drop(stores);
+        assert_eq!(retained.len(), 32);
+        eprintln!(
+            "bitmap: 1024 samples, payload copies={copies}, bytes={}",
+            copies * 262_144
+        );
+        assert_eq!(copies, 0);
+        for list in retained {
+            assert!(list.primitives.iter().any(|p|matches!(p,OverlayPrimitive::Image{rgba,..} if rgba.as_ptr()==pixels && rgba.len()==MAX_BURN_BITMAP_BYTES && rgba.iter().all(|&x|x==255))));
+        }
+    }
+
+    #[test]
     fn bitmap_caption_burns_into_only_its_own_tile_bottom_anchored() {
         // A CueBitmap published for in_a must produce >=1 Image primitive whose
         // dest is inside in_a's cell rect; in_b (no bitmap) gets none. The dest is

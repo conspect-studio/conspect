@@ -187,9 +187,31 @@ pub struct CueText {
 pub struct CueBitmap {
     /// Premultiplied-RGBA pixels, row-major, `width * height * 4` bytes, tightly
     /// packed (no row padding — the decoder copies into a tight buffer).
-    pub rgba: Vec<u8>,
+    /// Frozen once before publication; sampling shares the allocation.
+    #[serde(with = "shared_pixels")]
+    pub rgba: std::sync::Arc<[u8]>,
     /// Placement rect relative to the source frame.
     pub rect: CueRect,
+}
+
+// Keep the original byte sequence representation without enabling serde's
+// blanket reference-counted serialization across the whole workspace.
+mod shared_pixels {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub(super) fn serialize<S: Serializer>(
+        pixels: &[u8],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        pixels.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<[u8]>, D::Error> {
+        Vec::<u8>::deserialize(deserializer).map(Arc::from)
+    }
 }
 
 /// One caption cue on the source's normalised nanosecond timeline.
@@ -273,7 +295,10 @@ impl CaptionCue {
         Ok(Self::Bitmap {
             start,
             end,
-            bitmap: CueBitmap { rgba, rect },
+            bitmap: CueBitmap {
+                rgba: rgba.into(),
+                rect,
+            },
         })
     }
 
@@ -515,6 +540,30 @@ mod tests {
         let err = CaptionCue::try_bitmap(ns(0), ns(10), Vec::new(), rect)
             .expect_err("zero width must be rejected");
         assert!(matches!(err, CueError::InvalidBitmap { .. }));
+    }
+
+    #[test]
+    fn shared_bitmap_preserves_wire_bytes_and_survives_original_drop() {
+        let cue = CaptionCue::try_bitmap(
+            MediaTime::from_nanos(1),
+            MediaTime::from_nanos(2),
+            vec![1, 2, 3, 4],
+            CueRect::new(0, 0, 1, 1),
+        )
+        .unwrap();
+        let value = serde_json::to_value(&cue).unwrap();
+        assert_eq!(value["bitmap"]["rgba"], serde_json::json!([1, 2, 3, 4]));
+        let restored: CaptionCue = serde_json::from_value(value).unwrap();
+        assert_eq!(cue, restored);
+        let cloned = restored.clone();
+        let CaptionCue::Bitmap { bitmap, .. } = &restored else {
+            panic!("bitmap")
+        };
+        let weak = std::sync::Arc::downgrade(&bitmap.rgba);
+        drop(restored);
+        assert!(weak.upgrade().is_some());
+        drop(cloned);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

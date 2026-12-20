@@ -136,7 +136,8 @@ fn realistic_overlay_list() -> OverlayDrawList {
         src_height: 2,
         rgba: vec![
             80, 60, 30, 180, 30, 40, 50, 210, 0, 10, 30, 160, 90, 20, 10, 220,
-        ],
+        ]
+        .into(),
         alpha: 0.8,
     });
 

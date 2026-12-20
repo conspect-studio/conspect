@@ -67,7 +67,8 @@ fn coalesced_odd_edges_and_all_primitives_match_the_reference() {
         src_height: 2,
         rgba: vec![
             20, 140, 70, 180, 20, 40, 70, 220, 80, 30, 20, 160, 90, 20, 10, 200,
-        ],
+        ]
+        .into(),
         alpha: 0.7,
     });
     // A separate clipped caption tests unchanged passthrough between regions.
@@ -75,7 +76,7 @@ fn coalesced_odd_edges_and_all_primitives_match_the_reference() {
         dest: OverlayRect::new(-5, 53, 15, 14),
         src_width: 1,
         src_height: 1,
-        rgba: vec![120, 60, 25, 170],
+        rgba: vec![120, 60, 25, 170].into(),
         alpha: 0.8,
     });
     let actual = apply_overlays_to_nv12(&input, &list, canvas).unwrap();

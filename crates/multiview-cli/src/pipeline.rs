@@ -12273,7 +12273,7 @@ fn run_push_output(
 /// omitted. Called per tick on the hot loop — a pure lock-free read that can
 /// neither pace nor stall the engine (invariants #1/#10).
 #[cfg(feature = "overlay")]
-fn sample_caption_bitmaps(
+pub(crate) fn sample_caption_bitmaps(
     stores: &std::collections::HashMap<String, Arc<crate::captions::CueStore>>,
     times: &std::collections::HashMap<String, multiview_framestore::tile::SourceFrameTime>,
 ) -> std::collections::HashMap<String, multiview_ffmpeg::caption::CueBitmap> {
@@ -12282,9 +12282,8 @@ fn sample_caption_bitmaps(
         let Some(selected) = times.get(id) else {
             continue;
         };
-        // Issue #430: borrow the cue and copy its pixels only within the
-        // burn-in bounds (an oversize cue is refused and counted, never
-        // copied on the clock thread).
+        // #430/#784: retain shared pixels only within the burn-in bounds.
+        // Oversize cues are refused and counted without taking a reference.
         let bitmap = store
             .with_active_at_generation(selected.pts, selected.generation, |cue| match cue {
                 multiview_ffmpeg::caption::CaptionCue::Bitmap { bitmap, .. } => {
