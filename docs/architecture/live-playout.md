@@ -38,3 +38,26 @@ limit. It excludes side data, decoder memory and the independent bounded
 reader channel. Do not drop, block the clock, wait for EOF, or alter
 subsequent packet, error or stop handling. Stress a tiny channel with many
 windows of untimed packets and verify exact order through termination.
+
+## Opt-in live HLS wiring (R3, before production code)
+
+Set `MULTIVIEW_LIVE_BUFFER_TARGET_MS='{"news":"auto","sports":9000}'`
+before opening a managed live HLS input. Exact source IDs only, fixed
+2250–30000 ms or `auto` using the fetcher's opening target duration. An
+absent/invalid selection, direct libav fallback, file, device or player
+keeps existing pacing. Remove the selection and reopen to roll back.
+
+Carry monotonic demux arrival beside packets through the bounded queue.
+On the decode worker keep at most 128 submitted video timestamps; match by
+raw PTS across reordering, consume once, use decode time on a miss. Convert
+age to the current output epoch. Count only the initial prebuffer's known
+video span (up to six seconds) against startup delay, never an extrapolated
+live edge. No seek or startup discard. Keep publishing via the old pacer
+until an epoch exists. Once selected, stop-aware waits replace, not augment,
+PTS pacing. Reconnect on epoch replacement or a stalled clock rather than
+publishing against a stale origin. No lock across waits; the sole submission
+path remains the joint producer-fenced frame and anchor. A shrink defers
+its remap until the next published picture, even without raw timestamps.
+Bound diagnostics to one summary per 30 seconds per connection. Exercise
+reorder, stale entries, discontinuity, stop, epoch loss, late burst and
+recovery with deterministic clocks; opt-in is not fleet qualification.

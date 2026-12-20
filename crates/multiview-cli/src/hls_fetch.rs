@@ -892,6 +892,11 @@ impl Drop for HlsFetcher {
 }
 
 impl HlsFetcher {
+    /// Snapshot once on the ingest worker, never in the output loop.
+    pub(crate) fn playout_duration(&self) -> Option<Duration> {
+        Duration::try_from_secs_f64(self.shared.lock().target_duration).ok()
+    }
+
     /// Start fetching `playlist_url` (a live MEDIA playlist) and wait until its
     /// first segment is in memory. Returns `Err` when the playlist cannot be
     /// handled this way (the caller opens the origin with libav instead), when
