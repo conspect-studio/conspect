@@ -134,6 +134,19 @@ class SourceCutoffTest {
         checkPrivateContinuation()
     }
 
+    @Test fun retiredHandlerCannotApplyValidReplacementCommandsToTheNewSession() {
+        start()
+        assertEquals(STOPPED, cutoff.advance(2))
+        val fresh = key.copy(session = "s2", revokeGeneration = "gen_2")
+        assertEquals(ACCEPTED, scope.approveLocal(fresh, yes, yes))
+        for (track in SourceTrack.entries) assertEquals(ACCEPTED, scope.startLocal(fresh, track, yes))
+        for (track in SourceTrack.entries) assertEquals(DENIED, cutoff.stop(fresh, track))
+        assertEquals(DENIED, cutoff.end(fresh))
+        for (track in SourceTrack.entries) assertEquals(ACCEPTED, scope.callback(fresh, track, yes))
+        assertEquals(listOf("video", "mic", "last"), cuts)
+        checkPrivateContinuation()
+    }
+
     @Test fun exactAdvanceClosesOldControlsAndCannotTransferQueuedAudio() {
         start()
         frames.offer(Token(1))
