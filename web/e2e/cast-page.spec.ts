@@ -80,6 +80,8 @@ test('cast page: session card, ladder lock, tracks, stats drawer', async ({ page
   await mockApi(page);
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto('/cast');
+  // The page opens on "Your displays"; the browser sender is one click away.
+  await page.getByRole('button', { name: /Cast from this browser/ }).click();
   await expect(page.getByTestId('transport-ladder')).toBeVisible({ timeout: 15000 });
   await emitNerd(page);
   await expect(page.getByTestId('live-badge')).toBeVisible();
