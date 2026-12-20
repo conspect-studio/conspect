@@ -2238,7 +2238,9 @@ jobs:
       - name: unsigned release bundle is reproducible
         run: |
           ./gradlew --no-daemon -q -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 bundleRelease
+          python3 -B scripts/inspect_iso_manifest.py < app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
           a="$(sha256sum app/build/outputs/bundle/release/app-release.aab | cut -d' ' -f1)"
           ./gradlew --no-daemon -q --no-build-cache -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 clean bundleRelease
+          python3 -B scripts/inspect_iso_manifest.py < app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
           b="$(sha256sum app/build/outputs/bundle/release/app-release.aab | cut -d' ' -f1)"
           echo "a=$a b=$b"; [ "$a" = "$b" ]

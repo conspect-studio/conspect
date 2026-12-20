@@ -123,6 +123,7 @@ jobs:
             -PconspectVersionCode=${{ needs.check-tag.outputs.version_code }} \
             -PconspectVersionName=${{ needs.check-tag.outputs.version_name }} \
             bundleRelease
+          python3 -B scripts/inspect_iso_manifest.py < app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
           cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/unsigned.aab"
           sha256sum "$RUNNER_TEMP/unsigned.aab"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
