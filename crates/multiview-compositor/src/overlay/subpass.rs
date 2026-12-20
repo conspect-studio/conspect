@@ -201,7 +201,7 @@ pub enum OverlayPrimitive {
         src_height: u32,
         /// Premultiplied-RGBA source pixels, row-major, tightly packed (no row
         /// padding): exactly `src_width * src_height * 4` bytes.
-        rgba: Vec<u8>,
+        rgba: std::sync::Arc<[u8]>,
         /// Uniform layer opacity in `0.0..=1.0`, applied channel-wise to the
         /// already-premultiplied source. `1.0` leaves the cue unchanged.
         alpha: f32,

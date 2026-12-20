@@ -217,7 +217,7 @@ fn packing_an_image_routes_to_the_texture_branch_with_layer_and_size() {
         dest: OverlayRect::new(20, 30, 64, 48),
         src_width: 16,
         src_height: 12,
-        rgba: bitmap(16, 12, 0x55),
+        rgba: bitmap(16, 12, 0x55).into(),
         alpha: 0.75,
     };
     // Pack onto texture-array layer 7.
@@ -253,7 +253,7 @@ fn the_general_pack_still_routes_image_to_kind_image() {
         dest: OverlayRect::new(0, 0, 8, 8),
         src_width: 8,
         src_height: 8,
-        rgba: bitmap(8, 8, 0x01),
+        rgba: bitmap(8, 8, 0x01).into(),
         alpha: 1.0,
     };
     let packed = OverlayPrimGpu::pack(&prim, 0, 0);

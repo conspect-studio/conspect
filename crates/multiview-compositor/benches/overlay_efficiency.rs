@@ -282,7 +282,7 @@ fn bench_region_limited_bake(c: &mut Criterion) {
         dest: OverlayRect::new(-8, 1040, 220, 55),
         src_width: 2,
         src_height: 2,
-        rgba: [100, 50, 20, 180].repeat(4),
+        rgba: [100, 50, 20, 180].repeat(4).into(),
         alpha: 0.7,
     });
     let hd_optimized = time_avg(3, || {

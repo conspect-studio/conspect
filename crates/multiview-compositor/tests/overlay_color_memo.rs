@@ -212,7 +212,7 @@ fn primitive() -> impl Strategy<Value = OverlayPrimitive> {
                 dest: OverlayRect::new(x, y, w, h),
                 src_width: 2,
                 src_height: 2,
-                rgba,
+                rgba: rgba.into(),
                 alpha,
             }),
     ]

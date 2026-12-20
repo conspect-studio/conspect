@@ -40,7 +40,7 @@ fn one_image_list() -> OverlayDrawList {
         dest: OverlayRect::new(8, 6, 32, 24),
         src_width: 16,
         src_height: 12,
-        rgba: image_bitmap(16, 12, 0x90),
+        rgba: image_bitmap(16, 12, 0x90).into(),
         alpha: 0.8,
     });
     list
@@ -225,7 +225,7 @@ mod gpu_parity {
             dest: OverlayRect::new(20, 12, 48, 32),
             src_width: sw,
             src_height: sh,
-            rgba,
+            rgba: rgba.into(),
             alpha: 0.9,
         }
     }
