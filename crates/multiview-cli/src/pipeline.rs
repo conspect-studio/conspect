@@ -21977,7 +21977,7 @@ fn open_and_stream(
     };
 
     // The fetcher lives for this connection (it stops when this returns).
-    let _hls_fetcher = hls_fetcher;
+    let connection_fetcher = hls_fetcher;
     let (stream_index, params, time_base, declared_fps) = best_video_stream_params(&input)?;
 
     // Prefer NVDEC hardware decode (`*_cuvid`) so 4K H.264/HEVC decode runs on
@@ -22203,6 +22203,12 @@ fn open_and_stream(
     // writer per connection, fed on the demux thread. Without a consumer it
     // costs one atomic load per video packet; it never blocks this thread.
     let mut tap_writer = tap_writer_for(plan, &input, stream_index, declared_fps);
+    let mut managed = if plan.live {
+        live_playout::Worker::selected(&plan.id, connection_fetcher.as_ref(), declared_fps)
+    } else {
+        None
+    };
+    let track_arrival = managed.is_some();
     let reader = spawn_packet_reader(&plan.id, READ_AHEAD_PACKETS, move || {
         let mut packet = ffmpeg::codec::packet::Packet::empty();
         match packet.read(&mut input) {
@@ -22228,7 +22234,11 @@ fn open_and_stream(
                         writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
                     }
                 }
-                Some(ReadItem::Packet((video_fence, packet)))
+                Some(ReadItem::Packet((
+                    video_fence,
+                    track_arrival.then_some(last_device_frame),
+                    packet,
+                )))
             }
             Ok(()) => {
                 if let Some(&(kind, tb, pid)) = metadata_streams.get(&packet.stream()) {
@@ -22261,14 +22271,14 @@ fn open_and_stream(
         let tb_den = i128::from(time_base.den);
         prebuffer(
             &reader,
-            |(_, p): &(u64, ffmpeg::codec::packet::Packet)| {
+            |(_, _, p)| {
                 if p.stream() != stream_index || tb_den <= 0 {
                     return None;
                 }
                 let ts = p.pts().or_else(|| p.dts())?;
                 i64::try_from(i128::from(ts) * 1_000_000_000 * tb_num / tb_den).ok()
             },
-            |(_, packet)| packet.size(),
+            |(_, _, packet)| packet.size(),
             LIVE_PREBUFFER,
             LIVE_PREBUFFER_DEADLINE,
             stop,
@@ -22276,6 +22286,15 @@ fn open_and_stream(
     } else {
         std::collections::VecDeque::new()
     };
+
+    if let Some(worker) = managed.as_mut() {
+        worker.prebuffer(pending.iter().filter_map(|item| match item {
+            ReadItem::Packet((_, _, p)) if p.stream() == stream_index => {
+                ticks_to_ns(p.pts().or_else(|| p.dts())?, time_base)
+            }
+            _ => None,
+        }));
+    }
 
     // Pump packets, publishing each decoded+scaled frame into the store.
     let mut drained = false;
@@ -22365,7 +22384,21 @@ fn open_and_stream(
             // its SOURCE-RELATIVE media time — the timeline the output clock
             // latches against (latch-on-tick; see `publish_time`). Re-check `stop`
             // after the (possibly long) pace wait.
-            pacer.wait_for(pts, stop);
+            let decision = match managed.as_mut() {
+                Some(worker) => {
+                    worker.pace(&plan.output_origin, pts.as_nanos(), decoded.raw_pts, stop)?
+                }
+                None => live_playout::Decision::Legacy,
+            };
+            let scheduled = match decision {
+                live_playout::Decision::Legacy => {
+                    pacer.wait_for(pts, stop);
+                    None
+                }
+                live_playout::Decision::Stop => return Ok(()),
+                live_playout::Decision::Skip => continue,
+                live_playout::Decision::Publish(at, moved) => Some((at, moved)),
+            };
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -22374,12 +22407,14 @@ fn open_and_stream(
             // tile from the clock that samples it; a finite file/VOD keeps its
             // source-relative stamp (it plays from its own start).
             let at = if plan.live {
-                let at = stamper.stamp(&plan.output_origin, pts, pacer.publish_time(pts));
+                let (at, reanchored) = scheduled.unwrap_or_else(|| {
+                    let at = stamper.stamp(&plan.output_origin, pts, pacer.publish_time(pts));
+                    (at, stamper.take_reanchored().is_some())
+                });
                 // Expose the A/V anchor on a (re-)anchor, and when the raw clock
                 // moved under a continuous video timeline (see `anchor_due`).
                 // Always rebased on THIS frame: (at, pts, its raw PTS).
                 let raw_ns = decoded.raw_pts.and_then(|raw| ticks_to_ns(raw, time_base));
-                let reanchored = stamper.take_reanchored().is_some();
                 let due = anchor_due(reanchored, last_raw_offset, raw_ns, at);
                 // Both publications belong to one producer epoch. Keep the
                 // producer-side lifecycle lock across the frame AND its anchor:
@@ -22474,8 +22509,11 @@ fn open_and_stream(
             continue;
         };
         match item {
-            ReadItem::Packet((fence, packet)) => {
+            ReadItem::Packet((fence, arrival, packet)) => {
                 if packet.stream() == stream_index {
+                    if let (Some(worker), Some(arrival)) = (managed.as_mut(), arrival) {
+                        worker.arrivals.submit(packet.pts(), arrival);
+                    }
                     packet_gate.submitted(fence, packet.pts());
                     decoder.send_packet(&packet).map_err(|e| e.to_string())?;
                     if let Some(driver) = display.as_mut() {
@@ -23449,6 +23487,9 @@ pub(crate) fn sleep_interruptible(total: Duration, stop: &AtomicBool) {
 struct PtsWallClock {
     anchor: Option<(Instant, MediaTime)>,
 }
+
+#[path = "pipeline_playout.rs"]
+mod live_playout;
 
 impl PtsWallClock {
     fn new() -> Self {
