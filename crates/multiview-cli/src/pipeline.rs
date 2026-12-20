@@ -27737,6 +27737,178 @@ mod live_overlay_bake_tests {
         }
     }
 
+    fn caption_delivery_fixture() -> (
+        Vec<u8>,
+        Vec<multiview_output::hls::SubtitleCue>,
+        multiview_core::time::MediaTime,
+    ) {
+        use crate::subtitle_slots::{subtitle_routes, SubtitleOutputSampler, SubtitleRun};
+        use multiview_core::{presentation::PresentationWindow, time::MediaTime};
+        use multiview_ffmpeg::caption::CaptionCue;
+        use multiview_framestore::tile::SourceFrameTime;
+        use multiview_output::hls::subtitle::{subtitle_feed, SlotCues, SubtitleStats};
+        let fps = Rational::new(30000, 1001);
+        let grid = |tick| PresentationWindow::new(tick, fps, 0).unwrap();
+        let store = Arc::new(crate::captions::CueStore::new());
+        store.begin_generation(1);
+        for (start, end, label) in [(3, 8, "VISIBLE"), (8, 10, "SHED"), (13, 14, "VISIBLE")] {
+            let (from, to) = (grid(start).start, grid(end).start);
+            store.publish(
+                from,
+                to,
+                CaptionCue::try_text(from, to, vec![label.into()], None).unwrap(),
+            );
+        }
+        let mut burn =
+            crate::captions::SubtitleRouter::from_stores([("cam".into(), Arc::clone(&store))]);
+        let (feed, rx) = subtitle_feed();
+        let output = SubtitleOutputSampler::new(subtitle_routes(vec![Some("cam".into())]), feed, 1);
+        let mut run = SubtitleRun::with_samples(
+            vec![output],
+            Box::new(|_, _, _| panic!("unexpected re-read")),
+            fps,
+        );
+        let mut context = bake_context(&crate::live_overlays::overlay_apply_slot(Vec::new()));
+        context.cadence = fps;
+        let tiles = Arc::new(vec![crate::overlays::TileSpec::new(
+            "cam",
+            "CAM",
+            multiview_overlay::geometry::PixelRect {
+                x: 0.,
+                y: 0.,
+                width: 320.,
+                height: 180.,
+            },
+        )]);
+        context.tile_specs.clone_from(tiles.as_ref());
+        let mut baker = StreamBaker::new(context).unwrap();
+        let mut video = Vec::new();
+        let mut previous = None;
+        for tick in 0..=18 {
+            // Reproduce the consumer's last-good-canvas substitution. The
+            // two-tick cue inside the gap must never enter either rendition.
+            if !(8..11).contains(&tick) {
+                let mut frame = item(tick);
+                frame.tile_specs = Arc::clone(&tiles);
+                frame.source_times.insert(
+                    "cam".into(),
+                    SourceFrameTime {
+                        pts: grid(tick).start,
+                        generation: 1,
+                        event_clock: None,
+                    },
+                );
+                frame.captions = burn.sample_frame(&frame.source_times);
+                if tick == 13 {
+                    store.begin_generation(2);
+                }
+                previous = Some(baker.bake(&frame).unwrap());
+                run.tick_observed(
+                    grid(tick),
+                    &frame.source_times,
+                    |_| true,
+                    frame.captions.observed,
+                );
+            }
+            if tick < 18 {
+                video.extend_from_slice(previous.as_ref().unwrap().y_plane());
+            }
+        }
+        let batch = rx.drain_confirmed();
+        let stats = SubtitleStats::default();
+        let mut held = SlotCues::default();
+        for cue in batch.cues {
+            held.push(cue, &stats);
+        }
+        let pieces = held.publish(
+            MediaTime::ZERO,
+            grid(18).start,
+            batch.confirmed_through,
+            &stats,
+        );
+        (video, pieces, grid(18).start)
+    }
+
+    /// Decode both sides independently. The 90 kHz MPEG-TS clock is deliberately
+    /// nonzero; local `WebVTT` milliseconds alone are not presentation timestamps.
+    #[test]
+    fn decoded_webvtt_matches_baked_video_after_shed_and_eviction() {
+        use multiview_core::time::MediaTime;
+        use multiview_output::hls::subtitle::{first_video_pts_90k, render_vtt};
+        let (video, pieces, end) = caption_delivery_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("video.gray"), video).unwrap();
+        let invoke = |exe: &str, args: &str| {
+            let out = std::process::Command::new(exe)
+                .current_dir(dir)
+                .args(["-v", "error"])
+                .args(args.split_ascii_whitespace())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        invoke(
+            "ffmpeg",
+            &[
+                "-f rawvideo -pix_fmt gray -s 320x180 -framerate 30000/1001 -i video.gray",
+                "-c:v mpeg2video -threads 1 -bf 0 -q:v 2 -muxdelay 1 video.ts",
+            ]
+            .join(" "),
+        );
+        let origin = first_video_pts_90k(&std::fs::read(dir.join("video.ts")).unwrap()).unwrap();
+        assert!(origin > 0);
+        let vtt = render_vtt(
+            &pieces.iter().collect::<Vec<_>>(),
+            MediaTime::ZERO,
+            end,
+            MediaTime::ZERO,
+            origin,
+        );
+        assert!(vtt.contains(&format!("MPEGTS:{origin},LOCAL:00:00:00.000")));
+        std::fs::write(dir.join("slot.vtt"), vtt).unwrap();
+        let decoded = String::from_utf8(invoke("ffmpeg", "-i slot.vtt -f srt -")).unwrap();
+        let rows: Vec<_> = decoded.lines().filter(|s| !s.is_empty()).collect();
+        assert_eq!(
+            rows,
+            [
+                "1",
+                "00:00:00,100 --> 00:00:00,367",
+                "VISIBLE",
+                "2",
+                "00:00:00,433 --> 00:00:00,467",
+                "VISIBLE"
+            ]
+        );
+        // The central caption band excludes the tile's persistent chrome.
+        let pixels = invoke(
+            "ffmpeg",
+            "-threads 1 -i video.ts -vf crop=100:44:110:120 -pix_fmt gray -threads 1 -f rawvideo -",
+        );
+        let timestamps = invoke(
+            "ffprobe",
+            "-select_streams v:0 -show_entries frame=best_effort_timestamp -of json video.ts",
+        );
+        let probe: serde_json::Value = serde_json::from_slice(&timestamps).unwrap();
+        let frames = probe["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 18);
+        assert_eq!(pixels.len(), 18 * 4400);
+        for (tick, (frame, crop)) in frames.iter().zip(pixels.chunks_exact(4400)).enumerate() {
+            let pts = frame["best_effort_timestamp"].as_u64().unwrap();
+            assert_eq!(pts, origin + u64::try_from(tick).unwrap() * 3003);
+            let visible = crop.iter().filter(|&&y| y > 160).count() > 20;
+            let local = pts - origin;
+            let active =
+                (100 * 90..367 * 90).contains(&local) || (433 * 90..467 * 90).contains(&local);
+            assert_eq!(visible, active, "tick {tick} at {pts}");
+        }
+    }
+
     #[test]
     fn selected_source_event_reaches_stream_baker_pixels() {
         use multiview_core::source_event::{
