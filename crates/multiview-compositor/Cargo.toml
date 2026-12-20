@@ -13,6 +13,7 @@ publish = false
 
 [dependencies]
 multiview-core = { workspace = true }
+rayon-core = "1.13"
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
