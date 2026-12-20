@@ -4224,6 +4224,7 @@ dependencies = [
 name = "multiview-framestore"
 version = "0.1.4"
 dependencies = [
+ "allocation-counter",
  "multiview-core",
  "proptest",
  "proptest-state-machine",
