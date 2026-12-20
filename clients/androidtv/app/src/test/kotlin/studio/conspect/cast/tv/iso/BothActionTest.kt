@@ -2,8 +2,44 @@ package studio.conspect.cast.tv.iso
 
 import org.junit.Assert.*
 import org.junit.Test
+import studio.conspect.cast.tv.iso.camera.LiveOptIn
 
 class BothActionTest {
+    @Test fun cameraRetirementBeforeStopRecordingDoesNotStrandTheFile() {
+        for (shareMic in listOf(false, true)) {
+            val video = LiveOptIn().apply { claim(); activate() }
+            val cuts = mutableListOf<String>()
+            val stops = TakeStops({ cuts.lastOrNull() == "last" }, { cuts.add("last") }, { error("Stop all") })
+            val controls = BothControls(stops, { video.stop(); cuts.add("video") },
+                { cuts.add("mic") }, shareMic) { video.revoked }
+            controls.stopMic()
+            assertFalse(controls.stopRecording()) // failed handoff while video survives
+            assertTrue(video.acceptingFrames)
+            video.retire() // unexpected Camera2 sequence end, no Stop video tap
+            assertTrue(controls.stopRecording())
+            assertFalse(controls.videoRequested)
+            controls.stopSharing()
+            assertEquals(if (shareMic) listOf("mic", "video", "last") else listOf("video", "last"), cuts)
+        }
+    }
+
+    @Test fun onlyIrrevocableVideoLossCountsAndItNeverCutsTheRemainingMic() {
+        val video = LiveOptIn().apply { claim() }
+        val cuts = mutableListOf<String>()
+        val stops = TakeStops({ false }, { cuts.add("last") }, { error("Stop all") })
+        val controls = BothControls(stops, { video.stop(); cuts.add("video") },
+            { cuts.add("mic") }, true) { video.revoked }
+        assertFalse(controls.stopRecording()) // not yet accepting is not revoked
+        assertTrue(controls.videoRequested && cuts.isEmpty())
+        video.activate()
+        video.stop() // lost surface buffer
+        assertFalse(controls.stopRecording())
+        assertTrue(controls.micRequested)
+        assertEquals(listOf("video"), cuts)
+        controls.stopMic()
+        assertEquals(listOf("video", "mic", "last"), cuts)
+    }
+
     @Test fun nestedSourceStopsNotifyOnceAfterBothCallbacksReturn() {
         for (videoFirst in listOf(true, false)) {
             val calls = mutableListOf<String>()
