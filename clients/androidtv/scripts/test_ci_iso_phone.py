@@ -596,6 +596,23 @@ class IsoPhoneTests(unittest.TestCase):
             self.assertEqual(('pm', 'grant', es.APP_ID, 'android.permission.RECORD_AUDIO') in calls, audio)
             self.assertIn('virtual-mic' if audio else 'off', calls[-1])
 
+    def test_decoded_take_must_belong_to_one_successful_progress_event(self):
+        start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
+        row = 'INSTRUMENTATION_STATUS: iso_result=STOPPED,true,3456000,720x1280\n'
+        progress = 'INSTRUMENTATION_STATUS_CODE: 2\n'
+        finish = 'INSTRUMENTATION_STATUS_CODE: 0\n'
+        summary = 'OK (1 test)\nINSTRUMENTATION_CODE: -1'
+        good = start + row + progress + finish + summary
+        self.assertEqual(len(iso.parse_results(good, True)), 1)
+        for bad in (row + start + progress + finish + summary,
+                    start + progress + row + finish + summary,
+                    start + progress + finish + row + summary,
+                    'INSTRUMENTATION_CODE: 0\n' + good,
+                    good.replace(finish, finish + 'INSTRUMENTATION_RESULT: shortMsg=Process crashed.\n'),
+                    start + row + progress + 'OK (1 test)\n' + finish + 'INSTRUMENTATION_CODE: -1'):
+            with self.subTest(bad=bad), self.assertRaises(es.Fail):
+                iso.parse_results(bad, True)
+
     def test_rejects_missing_decode_wrong_mode_or_unclean_instrumentation(self):
         def case(reason, audio):
             return f'INSTRUMENTATION_STATUS: iso_result={reason},{audio},3456000,720x1280\nINSTRUMENTATION_STATUS_CODE: 2\n'
