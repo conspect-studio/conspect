@@ -92,8 +92,12 @@ capture, real elapsed time or synchronization.
 The checker expects encoded 1280×720 AVC and optionally 48 kHz AAC. It decodes
 through EOF and reports aggregate picture cadence, intervals and decoded audio
 coverage without printing the path, media or timestamps. Exit 2 means inspection
-failed (including an unexpected profile); 1 means cadence, requested span or coverage missed its
-target; 0 means **only these checks** succeeded. Coverage counts the union of
+failed (including an unexpected profile); 1 means a count mismatch or a missed
+cadence, requested span, signal or coverage target; 0 means **only these checks**
+succeeded. Compare `indexed_pictures` (video stream `nb_frames`) with decoded
+`pictures`. A missing count is `null`, not evidence of a match. Investigate a
+mismatch even at steady cadence: edit lists as well as incomplete decode can
+cause one. Equal counts do not establish picture integrity. Coverage counts the union of
 decoded audio intervals within the first-to-last picture span. More than 500 ms
 or half the span uncovered, whichever is smaller, fails. Inspect even smaller
 gaps. Silent samples still count as covered. Check intended duration, orientation,

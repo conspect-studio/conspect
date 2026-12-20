@@ -192,19 +192,25 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
               '-use_absolute_path', '0', '-threads', '1', '-i', str(path)]
     probe = ['ffprobe', *source, '-of', 'compact=p=0:nk=0', '-show_entries']
     streams = []
-    for line in _lines(probe + ['stream=codec_type,codec_name,width,height,time_base,sample_rate:stream_side_data=']):
+    for line in _lines(probe + ['stream=codec_type,codec_name,width,height,time_base,sample_rate,nb_frames:stream_side_data=']):
         if not line:
             continue
         if len(streams) >= 2:
             raise ValueError('unexpected stream count')
         streams.append(dict(field.split('=', 1) for field in line.split('|') if field))
     pictures, audio_scale = profile(streams, mic)
+    indexed = next(s.get('nb_frames') for s in streams if s['codec_type'] == 'video')
+    if indexed not in (None, 'N/A') and not re.fullmatch('[1-9][0-9]*', indexed):
+        raise ValueError('invalid video index count')
     for line in _lines(probe + ['frame=pts:frame_side_data=', '-select_streams', 'v:0']):
         if not line:
             continue
         frame = dict(field.split('=', 1) for field in line.split('|') if field)
         pictures.add(int(frame.get('pts', '')))
     result = pictures.summary(minimum_span)
+    # A clean decoded prefix can still disagree with the MP4 index. Edit lists
+    # can also cause disagreement; flag for review rather than diagnose loss.
+    result['indexed_pictures'] = None if indexed in (None, 'N/A') else int(indexed)
     result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None, signal_detected=None,
                   audio_gap_count=None, max_audio_gap_us_ceil=None,
                   leading_audio_gap_us_ceil=None, trailing_audio_gap_us_ceil=None)
@@ -249,6 +255,7 @@ def main():
         return 2
     print(json.dumps(result, sort_keys=True))
     return 0 if (result['cadence_in_target'] and result['audio_coverage_ok'] is not False
+                 and result['indexed_pictures'] in (None, result['pictures'])
                  and result['minimum_span_met'] is not False and result['signal_detected'] is not False) else 1
 
 
