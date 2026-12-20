@@ -561,6 +561,9 @@ def port_free(port: int) -> bool:
     return True
 
 
+MIN_APP_TARGET = 36
+
+
 def apk_target(badging: str) -> int:
     """Read the packaged app's target, not the compile SDK or AVD image API."""
     packages = [line for line in badging.splitlines() if line.startswith("package:")]
@@ -1652,8 +1655,8 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
     aapt = str(sdk / "build-tools" / cc.BUILD_TOOLS / "aapt2")
     release_target = apk_target(cc.tool(aapt, "dump", "badging", str(signed)))
     debug_target = apk_target(cc.tool(aapt, "dump", "badging", str(DEBUG_APK)))
-    if release_target != debug_target:
-        raise cc.fail("release and debug APK targets differ")
+    if release_target != debug_target or release_target < MIN_APP_TARGET:
+        raise cc.fail("APK targets must match and meet the unified mobile floor")
     os.environ["ANDROID_AVD_HOME"] = str(work / "avd")
     (work / "avd").mkdir()
     subprocess.run([str(sdk / "cmdline-tools/latest/bin/avdmanager"), "create", "avd", "-n", f"conspect-{form}-ci",
@@ -1837,8 +1840,8 @@ def require_builds(record: dict, form: str, shots: dict) -> None:
     release, debug = record["release_build"], record["debug_build"]
     require_typed(release, RELEASE_KEYS | {"target_sdk": int}, "release_build")
     require_typed(debug, {"variant": str, "apk_sha256": str, "target_sdk": int}, "debug_build")
-    if not 36 <= release["target_sdk"] == debug["target_sdk"] <= 999:
-        raise cc.fail("APK targets must match and meet the unified mobile floor (36)")
+    if not MIN_APP_TARGET <= release["target_sdk"] == debug["target_sdk"] <= 999:
+        raise cc.fail("APK targets must match and meet the unified mobile floor")
     hashes = [release["test_certificate_sha256"], release["unsigned_apk_sha256"], release["signed_apk_sha256"], debug["apk_sha256"]]
     if (release["variant"] != "release" or release["debuggable"] or release["play_build"] or release["signer"] != TEST_SIGNER
             or release["fixture_in_dex_or_manifest"] or debug["variant"] != DEBUG_VARIANT

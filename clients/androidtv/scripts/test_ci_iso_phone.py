@@ -8,6 +8,19 @@ import emulator_smoke as es
 
 
 class IsoPhoneTests(unittest.TestCase):
+    def test_iso_app_profile_requires_actual_mobile_target(self):
+        header = f"package: name='{es.APP_ID}' versionCode='1' compileSdkVersion='37'\nsdkVersion:'23'\n"
+        with patch.object(Path, 'read_bytes', return_value=b'abc'), patch.object(iso.cc, 'tool') as tool:
+            for target in ('', "targetSdkVersion:'35'", "targetSdkVersion:'36'\ntargetSdkVersion:'35'"):
+                tool.return_value = header + target
+                with self.assertRaises(es.Fail):
+                    iso.debug_profile(Path('sdk'))
+            tool.return_value = header + "targetSdkVersion:'36'"
+            self.assertEqual(iso.debug_profile(Path('sdk')), dict(
+                debug_target_sdk=36, debug_sha256='ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'))
+            tool.assert_called_with(str(Path('sdk/build-tools') / iso.cc.BUILD_TOOLS / 'aapt2'),
+                                    'dump', 'badging', str(iso.cs.DEBUG_APK))
+
     def test_share_only_requires_both_stop_orders_and_surviving_media(self):
         first = 'INSTRUMENTATION_STATUS: share_video_first=48000,48001,22,18,12,500000,0,0,0,no-file,idle\n'
         second = 'INSTRUMENTATION_STATUS: share_mic_first=48200,0,28,24,19,600000,7,11,18,no-file,idle\n'

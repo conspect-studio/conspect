@@ -538,6 +538,15 @@ def instrument_review(device: cs.OwnedDevice, staged: Path, form: str) -> list[d
     return shots
 
 
+def debug_profile(sdk: Path) -> dict:
+    digest = hashlib.sha256(cs.DEBUG_APK.read_bytes()).hexdigest()
+    aapt = sdk / 'build-tools' / cc.BUILD_TOOLS / 'aapt2'
+    target = cs.apk_target(cc.tool(str(aapt), 'dump', 'badging', str(cs.DEBUG_APK)))
+    if target < cs.MIN_APP_TARGET:
+        raise cc.fail('ISO app target below unified mobile floor')
+    return dict(debug_sha256=digest, debug_target_sdk=target)
+
+
 def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None = None, reverse: bool = False) -> dict:
     if reverse and (audio or dual or review is not None):
         raise cc.fail('reverse is a separate silent mode')
@@ -565,9 +574,9 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         cc.wait_for_boot(device, emulator)
         verify_device(device, review or 'phone')
         cs.prepare_screen(device)
-        debug_sha = hashlib.sha256(cs.DEBUG_APK.read_bytes()).hexdigest()
+        app = debug_profile(sdk)
         test_sha = hashlib.sha256(cs.TEST_APK.read_bytes()).hexdigest()
-        cs.install(device, cs.DEBUG_APK, debug_sha)
+        cs.install(device, cs.DEBUG_APK, app['debug_sha256'])
         if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
             raise cc.fail('instrumentation install failed')
         if server.poll() is not None or emulator.poll() is not None:
@@ -575,7 +584,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         if review:
             staged = work / 'screens'
             staged.mkdir()
-            return dict(screenshots=instrument_review(device, staged, review), debug_sha256=debug_sha, test_sha256=test_sha,
+            return dict(screenshots=instrument_review(device, staged, review), **app, test_sha256=test_sha,
                         profile=profile['device'], image=profile['image'], test_class=REVIEW_CLASS, form_factor=review,
                         run_url=os.environ['RUN_URL'], fingerprint=device.shell('getprop', 'ro.build.fingerprint'),
                         fixture_sha256='66da9f3cc77b779a0f17e1f1eefaf737c73dcd36e760ad27ae2178468673daca',
@@ -589,14 +598,14 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             if dual:
                 proof['consumer_loss'] = instrument_dual(device, loss=True)
                 proof['video_only'] = instrument_video_only(device)
-            return dict(**proof, debug_sha256=debug_sha, test_sha256=test_sha,
+            return dict(**proof, **app, test_sha256=test_sha,
                         profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                         limits='Synthetic phone camera to silent private MP4 and local YUV; dual mode decodes AVC in memory. '
                                'No network, receiver, microphone, preview, physical device or live sharing proof.')
         # Separate instrumentation invocation before any camera or microphone permission grant.
         key = instrument_key(device) if not audio else None
         mic_only = instrument_mic_only(device) if audio else None
-        result = dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
+        result = dict(takes=instrument(device, audio), **app, test_sha256=test_sha,
                       profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                       limits='Debug app, synthetic emulator camera, host audio disabled. Silent UI uses button listeners '
                               'and pre-granted camera permission. Mic-only, share-only and Both exercise native review clicks with '
