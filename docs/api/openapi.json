@@ -29256,6 +29256,13 @@
             ],
             "description": "What to show, as `POST /cast/streams` takes it\n(`{\"bus\":\"program\"|\"preview\"|\"clean\"}`, `{\"source\":\"<id>\"}`,\n`{\"layout\":\"<id>\"}`). When the engine runs a cast output the session\ncreates its own cast stream (same authorization as `POST\n/cast/streams`, owner = the caller) and LOADs\n`{control.cast_media_base}/cast/<token>/master.m3u8`; `output` may\nthen name a cast output. Without a cast output a `feed` is refused\n(`409 cast-unavailable`) and `output` names an HLS rendition as before."
           },
+          "handoff_stream": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Existing stream owned by this sender. Set address to the empty string\nto use the direct receiver report peer, or supply its known authority."
+          },
           "name": {
             "type": [
               "string",
@@ -29269,6 +29276,13 @@
               "null"
             ],
             "description": "The output id whose HLS rendition to cast. Omitted: the **first\ndeclared** rendition is cast (every HLS output is a rendition of the\nprogram canvas)."
+          },
+          "receiver_session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cast SDK session id. Required with `handoff_stream`; no feed or output."
           }
         }
       },

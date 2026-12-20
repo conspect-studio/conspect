@@ -2382,6 +2382,10 @@ msgstr ""
 msgid "Browse layers"
 msgstr ""
 
+#: src/cast/CastLauncher.tsx
+msgid "Browser Cast needs Chrome or Edge. Engine Cast works in any browser."
+msgstr ""
+
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Browser publish/play, live preview"
 msgstr ""
@@ -2717,14 +2721,25 @@ msgstr ""
 #: src/app/navigation.tsx
 #: src/cast/CastButton.tsx
 #: src/cast/CastLauncher.tsx
+#: src/cast/DeskCastButton.tsx
 #: src/components/broadcast/BroadcastShell.tsx
 #: src/pages/CastPage.tsx
 msgid "Cast"
 msgstr ""
 
+#. placeholder {0}: selectedFeed?.label
+#. placeholder {1}: selectedReceivers.length
+#: src/pages/CastPage.tsx
+msgid "Cast {0} to {1} selected"
+msgstr ""
+
 #. placeholder {0}: target.name
 #: src/cast/CastButton.tsx
 msgid "Cast {0} to a TV (Google Cast)"
+msgstr ""
+
+#: src/cast/DeskCastButton.tsx
+msgid "Cast {name} from the engine"
 msgstr ""
 
 #: src/pages/CastPage.tsx
@@ -2765,10 +2780,6 @@ msgstr ""
 
 #: src/cast/BrowserCastSection.tsx
 msgid "Cast needs Chrome or Edge on a computer or Android."
-msgstr ""
-
-#: src/cast/CastLauncher.tsx
-msgid "Cast needs Chrome or Edge on a computer or Android. Open Conspect there, or cast from the engine on the Cast page."
 msgstr ""
 
 #: src/cast/StatsForNerds.tsx
@@ -3021,6 +3032,10 @@ msgstr ""
 msgid "Checking switcher engine…"
 msgstr ""
 
+#: src/cast/BrowserCastSection.tsx
+msgid "Checking the receiver…"
+msgstr ""
+
 #: src/auth/LoginPage.tsx
 #: src/pages/WindyFillDialog.tsx
 msgid "Checking…"
@@ -3030,8 +3045,16 @@ msgstr ""
 msgid "Choose a data source…"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Choose a feed and one or more TVs. The engine keeps each session active after you close this page."
+msgstr ""
+
 #: src/pages/OutputFeedRow.tsx
 msgid "Choose a feed and plan it first"
+msgstr ""
+
+#: src/cast/CastLauncher.tsx
+msgid "Choose a feed, then select one or more receivers on the Cast page."
 msgstr ""
 
 #: src/pages/OutputFeedRow.tsx
@@ -3066,7 +3089,7 @@ msgid "Choose a supported weather interval up to {0} hours."
 msgstr ""
 
 #: src/cast/CastLauncher.tsx
-msgid "Choose a TV…"
+msgid "Choose a TV in this browser…"
 msgstr ""
 
 #: src/pages/WindyWeather.tsx
@@ -4285,6 +4308,10 @@ msgstr ""
 msgid "Could not save the rundown"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Could not scan:"
+msgstr ""
+
 #: src/pages/SupportPage.tsx
 msgid "Could not send the reply"
 msgstr ""
@@ -4295,6 +4322,10 @@ msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Could not show the test pattern"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Could not start discovery scan"
 msgstr ""
 
 #: src/pages/CastPage.tsx
@@ -4315,6 +4346,10 @@ msgstr ""
 
 #: src/pages/RoutingPage.tsx
 msgid "Could not take"
+msgstr ""
+
+#: src/cast/BrowserCastSection.tsx
+msgid "Could not transfer control."
 msgstr ""
 
 #: src/pages/DataPage.tsx
@@ -5549,6 +5584,10 @@ msgstr ""
 msgid "Each output picks its audio from this set: “program” mode carries the prog mix; “tracks” mode selects any of the names above. Manage that per-output choice on the Outputs page."
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Each receiver gets an independent session with the same feed."
+msgstr ""
+
 #: src/pages/approved/RoutingSurface.tsx
 msgid "each sink shows requested (config) against effective (measured). Where the API has no readback the value is Unknown, never assumed."
 msgstr ""
@@ -5724,6 +5763,10 @@ msgstr ""
 msgid "Engine default (reclock to house)"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Engine feed"
+msgstr ""
+
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Engine not confirming (stale)"
 msgstr ""
@@ -5734,6 +5777,10 @@ msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Engine not connected"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Engine sessions requested: {successes}"
 msgstr ""
 
 #: src/cast/StatsForNerds.tsx
@@ -9336,6 +9383,10 @@ msgstr ""
 msgid "No account"
 msgstr ""
 
+#: src/cast/castController.ts
+msgid "No active Cast session to transfer."
+msgstr ""
+
 #: src/pages/DevicesPage.tsx
 msgid "No active stream."
 msgstr ""
@@ -10492,6 +10543,14 @@ msgstr ""
 msgid "Optional for display nodes — an enrolled node is located by its keypair identity."
 msgstr ""
 
+#: src/cast/BrowserCastSection.tsx
+msgid "Optional receiver address"
+msgstr ""
+
+#: src/cast/CastLauncher.tsx
+msgid "Optional: use this browser instead"
+msgstr ""
+
 #: src/cast/StatsForNerds.tsx
 msgid "Opus (WebRTC)"
 msgstr ""
@@ -10893,10 +10952,6 @@ msgstr ""
 
 #: src/pages/ProbesPage.tsx
 msgid "Pick the cell this probe watches."
-msgstr ""
-
-#: src/cast/CastLauncher.tsx
-msgid "Pick what to show, then choose the TV in the browser's Cast picker."
 msgstr ""
 
 #. placeholder {0}: String(active.id)
@@ -11772,6 +11827,10 @@ msgstr ""
 msgid "Receiver address"
 msgstr ""
 
+#: src/cast/BrowserCastSection.tsx
+msgid "Receiver address for transfer"
+msgstr ""
+
 #: src/cast/StatsForNerds.tsx
 msgid "Receiver and capabilities"
 msgstr ""
@@ -12259,6 +12318,10 @@ msgstr ""
 
 #: src/pages/docs/ContainerPage.tsx
 msgid "Requires the NVIDIA driver and the NVIDIA Container Toolkit on the host. The modern path requests devices through CDI; NVENC and NVDEC also need the <0>video</0> driver capability."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Rescan"
 msgstr ""
 
 #: src/pages/approved/BusInspector.tsx
@@ -12970,6 +13033,10 @@ msgstr ""
 msgid "Scan the canvas out to a local HDMI/DisplayPort screen by KMS <0>connector</0> (a <1>display-kms</1> build), with an optional exact <2>mode</2> override or a <3>forced_mode</3> for screens that report no EDID. The refresh is an exact rational like <4>\"60000/1001\"</4>, never a decimal."
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Scanning…"
+msgstr ""
+
 #: src/vision/RecordView.tsx
 msgid "Scene"
 msgstr "المشهد"
@@ -13100,6 +13167,10 @@ msgstr ""
 msgid "Searching metadata…"
 msgstr "يجري البحث في البيانات الوصفية…"
 
+#: src/pages/CastPage.tsx
+msgid "Searching the network…"
+msgstr ""
+
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "Secure Reliable Transport — an open-source UDP protocol for carrying streams across unmanaged networks. It repairs packet loss by retransmission inside a configurable latency window and encrypts with AES, making it the standard choice for contribution over the internet."
 msgstr ""
@@ -13228,8 +13299,16 @@ msgstr ""
 msgid "Select crosspoints first"
 msgstr ""
 
+#: src/pages/CastPage.tsx
+msgid "Select for same-feed cast"
+msgstr ""
+
 #: src/pages/graphics/PlayoutView.tsx
 msgid "Select or cue an item to see its fields."
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Select receiver"
 msgstr ""
 
 #: src/iptv/IptvOrgPage.tsx
@@ -13486,10 +13565,6 @@ msgstr ""
 
 #: src/pages/approved/BusInspector.tsx
 msgid "Show more buses"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Show Program, Preview, a layout or a source on a Chromecast or Google Cast TV: from this browser, or from the engine when it shares the TV's network."
 msgstr ""
 
 #: src/pages/approved/ShowPage.tsx
@@ -14892,6 +14967,10 @@ msgid "The Cast request timed out."
 msgstr ""
 
 #: src/cast/castController.ts
+msgid "The Cast session changed during transfer."
+msgstr ""
+
+#: src/cast/castController.ts
 msgid "The cast settings are still loading. Try again in a moment."
 msgstr ""
 
@@ -15020,8 +15099,12 @@ msgstr ""
 msgid "The end tick is recalculated at submission. Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
 msgstr ""
 
+#: src/cast/BrowserCastSection.tsx
+msgid "The engine can take control if it can reach this TV. Leave the address blank to use the TV’s last report."
+msgstr ""
+
 #: src/pages/CastPage.tsx
-msgid "The engine dials the TV itself, so this only works when the engine and the TV share a network. A session can be saved as a permanent device. The session list refreshes on its own."
+msgid "The engine connects directly to each TV. If a TV is missing, rescan or enter its address with Start cast."
 msgstr ""
 
 #: src/cast/castLoad.ts
@@ -15038,6 +15121,10 @@ msgstr ""
 
 #: src/api/castStreams.ts
 msgid "The engine is busy and did not switch the cast output in time. Try again."
+msgstr ""
+
+#: src/cast/BrowserCastSection.tsx
+msgid "The engine now controls this TV. See Live sessions."
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
@@ -16087,6 +16174,10 @@ msgstr ""
 
 #: src/pages/SourcesPage.tsx
 msgid "Transfer"
+msgstr ""
+
+#: src/cast/BrowserCastSection.tsx
+msgid "Transfer control to the engine"
 msgstr ""
 
 #: src/pages/AccountPage.tsx

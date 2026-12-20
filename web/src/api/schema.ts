@@ -10425,6 +10425,11 @@ export interface components {
              *     (`409 cast-unavailable`) and `output` names an HLS rendition as before.
              */
             feed?: Record<string, never> | null;
+            /**
+             * @description Existing stream owned by this sender. Set address to the empty string
+             *     to use the direct receiver report peer, or supply its known authority.
+             */
+            handoff_stream?: string | null;
             /** @description An operator-facing name for the session (e.g. the room/TV name). */
             name?: string | null;
             /**
@@ -10433,6 +10438,8 @@ export interface components {
              *     program canvas).
              */
             output?: string | null;
+            /** @description Cast SDK session id. Required with `handoff_stream`; no feed or output. */
+            receiver_session?: string | null;
         };
         /**
          * @description Steps-mode duration rule.

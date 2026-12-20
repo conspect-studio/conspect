@@ -1587,7 +1587,7 @@ fn cast_app_id(config: &MultiviewConfig) -> Option<String> {
 /// `control.cast_media_base` × the [`hls_mounts`] this listener serves, giving
 /// output id → the device-reachable playlist URL a Cast session `LOAD`s.
 ///
-/// [`None`] when no `cast_media_base` is configured (the cast-session routes
+/// [`None`] when neither an explicit base nor a direct HTTPS origin is configured (the cast-session routes
 /// then refuse with an honest `409`) or when the configured base fails the
 /// driver's host rules (loopback / `.local` / bare LAN name — warned loudly,
 /// Cast delivery disabled rather than handing devices an unreachable URL).
@@ -1602,7 +1602,29 @@ pub fn cast_delivery(
     use multiview_control::devices::cast::media::{
         CastDelivery, CastMediaBase, CastMediaTarget, HlsSegmentFormat,
     };
-    let base = config.control.as_ref()?.cast_media_base.as_deref()?;
+    // Never infer a token destination from request headers. The configured
+    // direct HTTPS door is authoritative unless the operator overrides it.
+    let derived;
+    let base = if let Some(base) = config
+        .control
+        .as_ref()
+        .and_then(|c| c.cast_media_base.as_deref())
+    {
+        base
+    } else {
+        let network = config.network.as_ref()?;
+        if network.mode != Some(multiview_config::NetworkMode::Direct) {
+            return None;
+        }
+        let host = network.public_host.as_deref()?;
+        let port = network.effective_tcp_port()?;
+        derived = if port == 443 {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}:{port}")
+        };
+        &derived
+    };
     let base = match CastMediaBase::parse(base) {
         Ok(base) => base,
         Err(e) => {
@@ -6063,6 +6085,21 @@ input_id = "in_a"
             );
         }
         MultiviewConfig::load_from_toml(&doc).expect("parse HLS-outputs config")
+    }
+
+    #[test]
+    fn cast_uses_the_configured_direct_https_door_without_a_second_origin_setting() {
+        let mut config = config_with_hls_outputs(&[("program", "/srv/hls/index.m3u8")]);
+        assert!(cast_delivery(&config).is_none());
+        config.network = Some(serde_json::from_value(serde_json::json!({
+            "mode":"direct", "public_host":"studio.example.org", "https_port":443, "tcp_port":8443
+        })).expect("network"));
+        let delivery = cast_delivery(&config).expect("direct TLS origin");
+        assert!(delivery
+            .for_output("program")
+            .expect("output")
+            .url
+            .starts_with("https://studio.example.org:8443/"));
     }
 
     #[test]

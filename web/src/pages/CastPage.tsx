@@ -16,7 +16,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { JSX } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
-import { Cast, Save, Trash2, Volume2 } from 'lucide-react';
+import { Cast, RefreshCw, Save, Trash2, Volume2 } from 'lucide-react';
 
 import {
   useCastSessions,
@@ -99,6 +99,17 @@ export function CastPage(): JSX.Element {
   const volume = useSetCastVolume();
   const feedOptions = useFeedOptions();
   const queryClient = useQueryClient();
+  const [startDraft, setStartDraft] = useState<StartDraft | null>(null);
+  const [saveDraft, setSaveDraft] = useState<SaveDraft | null>(null);
+  const [volumeDraft, setVolumeDraft] = useState<VolumeDraft | null>(null);
+  const [pendingStop, setPendingStop] = useState<CastSession | null>(null);
+  const [selectedReceivers, setSelectedReceivers] = useState<string[]>([]);
+  const [batchPending, setBatchPending] = useState(false);
+  const [feedKey, setFeedKey] = useState(() => new URLSearchParams(window.location.search).get('feed') ?? 'bus:program');
+  const selectedFeed = feedOptions.find((option) => option.key === feedKey) ?? feedOptions[0];
+  const [scanPending, setScanPending] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+
   // Ask the engine for a fresh mDNS browse when the page opens; the rows land
   // in the inventory once the scan's budget has passed.
   useEffect(() => {
@@ -118,10 +129,19 @@ export function CastPage(): JSX.Element {
     };
   }, [queryClient]);
 
-  const [startDraft, setStartDraft] = useState<StartDraft | null>(null);
-  const [saveDraft, setSaveDraft] = useState<SaveDraft | null>(null);
-  const [volumeDraft, setVolumeDraft] = useState<VolumeDraft | null>(null);
-  const [pendingStop, setPendingStop] = useState<CastSession | null>(null);
+  const refreshReceivers = (): void => {
+    setScanPending(true);
+    setScanError(null);
+    scanDevices().then((accepted) => {
+      window.setTimeout(() => {
+        void queryClient.invalidateQueries({ queryKey: DISCOVERY_INVENTORY_QUERY_KEY });
+        setScanPending(false);
+      }, Math.min(Math.max(accepted.budget_ms, 500), 15_000) + 250);
+    }).catch((error: unknown) => {
+      setScanPending(false);
+      setScanError(error instanceof Error ? error.message : t`Could not start discovery scan`);
+    });
+  };
 
   const liveSessions = useMemo<CastSession[]>(() => sessions.data ?? [], [sessions.data]);
   // Discovered Cast receivers only (driver_kind === 'cast').
@@ -132,6 +152,32 @@ export function CastPage(): JSX.Element {
 
   const openStart = (address = '', name = '', feed = ''): void => {
     setStartDraft({ address, name, output: '', feed });
+  };
+
+  const castSelected = async (): Promise<void> => {
+    const targets = castDevices.filter((service) => selectedReceivers.includes(service.key));
+    if (batchPending || !selectedFeed) return;
+    const feed = feedFromKey(selectedFeed.key);
+    if (feed === undefined) return;
+    setBatchPending(true);
+    const results: PromiseSettledResult<CastSession>[] = [];
+    // The first take must settle before other TVs can share the same encoder.
+    for (const service of targets) {
+      const [result] = await Promise.allSettled([start.mutateAsync({
+      address: service.primaryAddress,
+      name: service.txt.fn ?? service.name,
+        feed,
+      })]);
+      results.push(result);
+    }
+    setBatchPending(false);
+    const successes = results.filter((result) => result.status === 'fulfilled').length;
+    const failures = results.length - successes;
+    toast({
+      title: t`Engine sessions requested: ${successes}`,
+      ...(failures > 0 ? { description: targets.filter((_, index) => results[index]?.status === 'rejected').map((service) => service.txt.fn ?? service.name).join(', '), variant: 'destructive' as const } : {}),
+    });
+    setSelectedReceivers([]);
   };
 
   const submitStart = (): void => {
@@ -259,13 +305,10 @@ export function CastPage(): JSX.Element {
         title={<Trans>Cast</Trans>}
         description={
           <Trans>
-            Show Program, Preview, a layout or a source on a Chromecast or Google Cast TV: from this browser,
-            or from the engine when it shares the TV&apos;s network.
+            Choose a feed and one or more TVs. The engine keeps each session active after you close this page.
           </Trans>
         }
       />
-
-      <BrowserCastSection />
 
       <section aria-labelledby="cast-engine" className="mb-4 grid gap-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -279,8 +322,7 @@ export function CastPage(): JSX.Element {
         </div>
         <p className="text-sm text-muted-foreground">
           <Trans>
-            The engine dials the TV itself, so this only works when the engine and the TV share a network. A
-            session can be saved as a permanent device. The session list refreshes on its own.
+            The engine connects directly to each TV. If a TV is missing, rescan or enter its address with Start cast.
           </Trans>
         </p>
       </section>
@@ -289,6 +331,14 @@ export function CastPage(): JSX.Element {
         <h3 id="cast-discovered" className="mb-2 text-sm font-semibold">
           <Trans>Discovered receivers</Trans>
         </h3>
+        <div className="mb-3 flex items-center gap-2">
+          <Button variant="outline" size="sm" disabled={scanPending} onClick={refreshReceivers}>
+            <RefreshCw aria-hidden="true" />
+            {scanPending ? <Trans>Scanning…</Trans> : <Trans>Rescan</Trans>}
+          </Button>
+          {scanPending ? <span role="status"><Trans>Searching the network…</Trans></span> : null}
+          {scanError !== null ? <span role="alert"><Trans>Could not scan:</Trans> {scanError}</span> : null}
+        </div>
         {discovery.isPending ? (
           <p role="status" aria-live="polite" className="text-sm text-muted-foreground">
             <Trans>Looking for Cast receivers…</Trans>
@@ -305,6 +355,15 @@ export function CastPage(): JSX.Element {
             </Trans>
           </p>
         ) : (
+          <>
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <CastFeedPicker options={feedOptions} value={selectedFeed?.key ?? 'bus:program'} label={t`Engine feed`} onChange={setFeedKey} />
+            <Button size="sm" disabled={selectedReceivers.length === 0 || batchPending || start.isPending} onClick={() => { void castSelected(); }}>
+              <Cast aria-hidden="true" />
+              <Trans>Cast {selectedFeed?.label} to {selectedReceivers.length} selected</Trans>
+            </Button>
+            <span className="text-xs text-muted-foreground"><Trans>Each receiver gets an independent session with the same feed.</Trans></span>
+          </div>
           <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label={t`Cast receivers seen on the network (untrusted hints).`}>
             {castDevices.map((service) => {
               const friendly = service.txt.fn ?? service.name;
@@ -314,6 +373,12 @@ export function CastPage(): JSX.Element {
                 <li key={service.key} className="grid gap-3 rounded-xl border bg-card p-4 shadow-sm">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
+                      <label className="mb-1 flex items-center gap-2 text-xs">
+                        <input type="checkbox" aria-label={`${t`Select receiver`}: ${friendly}`} checked={selectedReceivers.includes(service.key)} disabled={batchPending || running !== undefined} onChange={(event): void => {
+                          setSelectedReceivers((current) => event.target.checked ? [...current, service.key] : current.filter((key) => key !== service.key));
+                        }} />
+                        <Trans>Select for same-feed cast</Trans>
+                      </label>
                       <p lang="" dir="auto" className="truncate font-medium">{friendly}</p>
                       <p lang="" dir="auto" className="truncate text-xs text-muted-foreground">{service.txt.md ?? '—'}</p>
                     </div>
@@ -331,9 +396,9 @@ export function CastPage(): JSX.Element {
                     <Button
                       size="sm"
                       className="min-h-11"
-                      disabled={start.isPending || running !== undefined}
+                      disabled={batchPending || running !== undefined}
                       aria-label={`${t`Cast to`}: ${friendly}`}
-                      onClick={(): void => { openStart(service.primaryAddress, friendly, 'bus:program'); }}
+                      onClick={(): void => { openStart(service.primaryAddress, friendly, selectedFeed?.key); }}
                     >
                       <Cast aria-hidden="true" />
                       <Trans>Cast Program</Trans>
@@ -352,6 +417,7 @@ export function CastPage(): JSX.Element {
               );
             })}
           </ul>
+          </>
         )}
       </section>
 
@@ -432,6 +498,8 @@ export function CastPage(): JSX.Element {
           </ul>
         )}
       </section>
+
+      <BrowserCastSection />
 
       {/* Start-cast dialog */}
       <Dialog

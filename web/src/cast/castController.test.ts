@@ -137,6 +137,20 @@ describe('CastController', () => {
     expect(sdk.context.setOptions).not.toHaveBeenCalledWith(expect.objectContaining({ receiverApplicationId: 'CC1AD845' }));
   });
 
+  it('leaves without STOP or DELETE only after the engine confirms handoff', async () => {
+    make();
+    await controller.start(PROGRAM);
+    const join = vi.fn().mockRejectedValueOnce(new Error('unreachable')).mockResolvedValueOnce({ stream_id: 'cs-1' });
+    await expect(controller.handoff(join, '')).rejects.toThrow('unreachable');
+    expect(controller.getSnapshot().streamId).toBe('cs-1');
+    expect(sdk.endSession).not.toHaveBeenCalled();
+    await controller.handoff(join, '');
+    expect(join).toHaveBeenCalledWith(expect.objectContaining({ handoff_stream: 'cs-1', receiver_session: 'mock-session-1', address: '' }));
+    expect(sdk.endSession).toHaveBeenCalledWith(false);
+    expect(controller.getSnapshot().status).toBe('idle');
+    expect(api.remove).not.toHaveBeenCalled();
+  });
+
   it('deletes the stream when the picker is cancelled and returns to idle', async () => {
     // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- CAF rejects with the bare code string
     sdk.requestSession.mockImplementationOnce(() => Promise.reject('cancel'));

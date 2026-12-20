@@ -1147,3 +1147,43 @@ async fn a_rejected_load_never_fires_the_load_accepted_hook() {
         "a rejected LOAD must not stamp a start"
     );
 }
+
+#[tokio::test]
+async fn handoff_only_joins_the_exact_app_session_and_stream_without_loading() {
+    for (app, session, content, expected) in [
+        ("CC1AD845", "s-1", media().url, true),
+        ("CC1AD845", "s-1", "other".to_owned(), false),
+        ("CC1AD845", "other", media().url, false),
+        ("DEADBEEF", "s-1", media().url, false),
+    ] {
+        let (_, b) = broadcaster();
+        let mut status = from_device(
+            NS_MEDIA,
+            serde_json::json!({
+                "type":"MEDIA_STATUS", "requestId":2, "status":[{"mediaSessionId":17,
+                "playerState":"PLAYING", "media":{"contentId":content}}]
+            }),
+        );
+        status.source = "t-1".to_owned();
+        let (channel, sent) = ScriptedChannel::new(vec![
+            ScriptedInbound::Frame(receiver_status_with(app, session, "t-1")),
+            ScriptedInbound::Frame(status),
+        ]);
+        let mut actor = CastSessionActor::new(
+            "cast-1",
+            ScriptedConnector::new(vec![channel]),
+            "[2001:db8::20]:8009",
+            media(),
+            b,
+            CastSessionConfig::test_fast(),
+        )
+        .with_handoff("s-1");
+        assert_eq!(actor.connect_step().await == PollerStep::Online, expected);
+        assert_eq!(count_sent(&sent, "LAUNCH"), 0);
+        assert_eq!(count_sent(&sent, "LOAD"), 0);
+        assert_eq!(count_sent(&sent, "STOP"), 0);
+        if expected {
+            assert_eq!(count_sent(&sent, "GET_STATUS"), 2);
+        }
+    }
+}

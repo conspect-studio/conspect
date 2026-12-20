@@ -8,7 +8,8 @@
 import { useState } from 'react';
 import type { JSX } from 'react';
 import { useLingui } from '@lingui/react/macro';
-import { Settings } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Cast, Settings } from 'lucide-react';
 
 import { useCastConfig } from '../api/castStreamsQueries';
 import { Button } from '../components/ui/button';
@@ -46,6 +47,11 @@ function DeskCastButtonInner({
   const casting = cast.status !== 'idle' && cast.status !== 'error';
   return (
     <span className="relative inline-flex items-center gap-1">
+      <Button asChild variant="ghost" size="sm">
+        <Link to={`/cast?feed=bus:${bus}`} aria-label={t`Cast ${name} from the engine`} title={t`Cast ${name} from the engine`}>
+          <Cast aria-hidden="true" /><span className="hidden md:inline">{t`Cast`}</span>
+        </Link>
+      </Button>
       <CastButton compact labelOnWide className="md:w-auto md:px-2 md:gap-1" target={{ key: `feed:bus:${bus}`, name, feed: { bus } }} />
       {casting ? (
         <Button

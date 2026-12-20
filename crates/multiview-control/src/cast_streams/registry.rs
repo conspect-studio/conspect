@@ -29,6 +29,7 @@ pub(super) struct Entry {
     pub last_playlist_ms: Option<u64>,
     pub fetches: CastFetches,
     pub last_report: Option<ReceiverReport>,
+    pub report_peer: Option<std::net::IpAddr>,
     /// The owner as authenticated at creation (ABUSE-1): the fallback for an
     /// owner the API-key store does not hold (a JWT subject, the local
     /// admin); a store key is always re-resolved from the store.

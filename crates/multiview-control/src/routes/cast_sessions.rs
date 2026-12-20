@@ -72,6 +72,13 @@ pub struct StartCastSessionRequest {
     /// omitted (Cast **groups** advertise non-default ports — give the
     /// advertised one).
     pub address: String,
+    /// Existing stream owned by this sender. Set address to the empty string
+    /// to use the direct receiver report peer, or supply its known authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_stream: Option<String>,
+    /// Cast SDK session id. Required with `handoff_stream`; no feed or output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_session: Option<String>,
     /// An operator-facing name for the session (e.g. the room/TV name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -298,6 +305,9 @@ pub(crate) async fn start_cast_session(
     Json(request): Json<StartCastSessionRequest>,
 ) -> ControlResult<Response> {
     principal.role.require(Action::Write)?;
+    if request.handoff_stream.is_some() || request.receiver_session.is_some() {
+        return handoff(&state, &principal, request).await;
+    }
     // SSRF guard (SEC-04, CWE-918): the session actor dials this authority
     // (TCP+TLS). Parse it (a malformed `host[:port]` is a 422, never guessed
     // at), resolve the host, and screen the RESOLVED IP (defeats DNS-rebind)
@@ -451,9 +461,6 @@ async fn start_stream_session(
     origin: crate::cast_streams::AuthOrigin,
     request: &StartCastSessionRequest,
 ) -> ControlResult<Response> {
-    use crate::devices::cast::media::{CastMediaTarget, HlsSegmentFormat};
-    use crate::devices::cast::protocol::{CastAppId, DEFAULT_LOAD_TITLE};
-    use crate::devices::cast::store::{redact_cast_url, SessionLaunch};
     let base = match public_base(state) {
         Ok(base) => base,
         Err(refused) => return Ok(*refused),
@@ -467,15 +474,123 @@ async fn start_stream_session(
             Ok(minted) => minted,
             Err(refused) => return Ok(refused),
         };
-    let stream_id = minted.view.id.clone();
-    let url = format!("{base}/cast/{}/master.m3u8", minted.token);
-    let media_url = redact_cast_url(&url);
-    let app_id = state
+    register_stream_session(state, principal, request, &base, minted).await
+}
+
+async fn handoff(
+    state: &AppState,
+    principal: &Principal,
+    mut request: StartCastSessionRequest,
+) -> ControlResult<Response> {
+    let (Some(id), Some(session)) = (&request.handoff_stream, &request.receiver_session) else {
+        return Err(ControlError::Validation(
+            "Both stream and receiver session are required".into(),
+        ));
+    };
+    if session.trim().is_empty()
+        || session.len() > 256
+        || request.feed.is_some()
+        || request.output.is_some()
+    {
+        return Err(ControlError::Validation(
+            "Expected a receiver session, without feed or output".into(),
+        ));
+    }
+    let (view, token) = state
+        .cast_streams
+        .get(id)
+        .filter(|(v, _)| v.owner == principal.key_id)
+        .ok_or_else(|| ControlError::NotFound {
+            kind: "cast-stream",
+            id: id.clone(),
+        })?;
+    if crate::cast_streams::reauth::admit(state, &token).is_none() {
+        return Err(ControlError::Conflict(
+            "Cast stream is no longer active".into(),
+        ));
+    }
+    if request.address.is_empty() {
+        let peer = state.cast_streams.receiver_peer(&token).ok_or_else(|| {
+            ControlError::Conflict(
+                "No recent direct receiver report. Supply the receiver address or try again."
+                    .into(),
+            )
+        })?;
+        request.address = std::net::SocketAddr::new(peer, 8009).to_string();
+    }
+    screen_cast_dial_target(&request.address, &state.dial_policy).await?;
+    let base = match public_base(state) {
+        Ok(base) => base,
+        Err(response) => return Ok(*response),
+    };
+    register_stream_session(
+        state,
+        principal,
+        &request,
+        &base,
+        crate::routes::cast_streams::Minted { view, token },
+    )
+    .await
+}
+
+async fn confirm_handoff(state: &AppState, id: &str) -> ControlResult<()> {
+    // Run cleanup even if the sender closes the HTTP connection mid-join.
+    let task_state = state.clone();
+    let pending = id.to_owned();
+    let verified = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            if task_state.cast_sessions.get(&pending).is_some() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        task_state.device_pollers.stop(&pending).await;
+        task_state.device_pollers.clear_tombstone(&pending);
+        task_state.cast_sessions.remove(&pending);
+        task_state.device_status.forget(&pending);
+        task_state.device_drivers.forget(&pending);
+        false
+    })
+    .await
+    .unwrap_or(false);
+    if !verified {
+        return Err(ControlError::Conflict(
+            "The engine could not verify this receiver and stream. The sender retains control."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn receiver_id(state: &AppState) -> crate::devices::cast::protocol::CastAppId {
+    use crate::devices::cast::protocol::CastAppId;
+    state
         .cast_streams
         .receiver_app_id()
         .as_deref()
         .and_then(CastAppId::parse)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+async fn register_stream_session(
+    state: &AppState,
+    principal: &Principal,
+    request: &StartCastSessionRequest,
+    base: &str,
+    minted: crate::routes::cast_streams::Minted,
+) -> ControlResult<Response> {
+    use crate::devices::cast::media::{CastMediaTarget, HlsSegmentFormat};
+    use crate::devices::cast::protocol::DEFAULT_LOAD_TITLE;
+    use crate::devices::cast::store::{redact_cast_url, SessionLaunch};
+    let joining = request.receiver_session.is_some();
+    let stream_id = minted.view.id.clone();
+    let url = format!("{base}/cast/{}/master.m3u8", minted.token);
+    let media_url = redact_cast_url(&url);
+    let app_id = receiver_id(state);
     let id = format!("cast-session-{}", uuid::Uuid::new_v4());
     let device: Result<multiview_config::Device, _> = serde_json::from_value(serde_json::json!({
         "id": id,
@@ -485,7 +600,9 @@ async fn start_stream_session(
         "display": { "assign": { "output": minted.view.output } },
     }));
     let Ok(device) = device else {
-        revoke_stream(state, &stream_id);
+        if !joining {
+            revoke_stream(state, &stream_id);
+        }
         return Err(ControlError::Validation(
             "cast session document did not build".to_owned(),
         ));
@@ -505,6 +622,7 @@ async fn start_stream_session(
                 format: HlsSegmentFormat::Fmp4,
             },
             app_id,
+            handoff: request.receiver_session.clone(),
             title: request
                 .name
                 .clone()
@@ -513,17 +631,30 @@ async fn start_stream_session(
         player_state: Some("connecting".to_owned()),
         ..CastSessionRecord::default()
     };
-    state.cast_sessions.insert(record.clone());
+    if !state.cast_sessions.reserve(record.clone()) {
+        state.device_status.forget(&id);
+        if !joining {
+            revoke_stream(state, &stream_id);
+        }
+        return Err(ControlError::Conflict(
+            "The receiver or stream already has an engine session".into(),
+        ));
+    }
     let wiring = state.poller_wiring();
     if !state.device_pollers.start(&device, &wiring) {
         state.cast_sessions.remove(&id);
         state.device_status.forget(&id);
-        revoke_stream(state, &stream_id);
+        if !joining {
+            revoke_stream(state, &stream_id);
+        }
         return Err(ControlError::Conflict(
             "no live cast driver in this build (the `cast` feature is off) — cannot start a \
              session"
                 .to_owned(),
         ));
+    }
+    if joining {
+        confirm_handoff(state, &id).await?;
     }
     let _seq = wiring.broadcaster.cast_session_started(
         &id,

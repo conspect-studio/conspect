@@ -1,3 +1,4 @@
+import type { StartCastSessionRequest, CastSession as EngineSession } from '../api/cast-sessions';
 // The browser-cast state machine (framework-agnostic — no React here). One
 // instance lives for the app's lifetime (see `CastProvider.tsx`) so a cast
 // survives page navigation, matching the Cast SDK's own one-session-per-tab
@@ -283,6 +284,7 @@ export class CastController {
   private readonly listeners = new Set<() => void>();
   private receiver: CastReceiverConfig | null = null;
   private watch: SessionWatch | null = null;
+  private joining = false;
   /** Bumped by every start/stop/dispose: a stale async step never overwrites newer state. */
   private generation = 0;
   private disposed = false;
@@ -321,7 +323,7 @@ export class CastController {
   /** Whether a start or stop is in flight (a new start is ignored then). */
   get busy(): boolean {
     const s = this.snapshot.status;
-    return s === 'preparing' || s === 'connecting' || s === 'loading' || s === 'stopping';
+    return this.joining || s === 'preparing' || s === 'connecting' || s === 'loading' || s === 'stopping';
   }
 
   /**
@@ -750,6 +752,30 @@ export class CastController {
     if (endSession) watch.session.endSession(true);
     writeStored(null);
     this.emit(errorText === null ? IDLE_SNAPSHOT : { ...IDLE_SNAPSHOT, status: 'error', targetKey: this.snapshot.targetKey, targetName: this.snapshot.targetName, errorText });
+  }
+
+  /** Leave only after the engine has joined this exact media session. */
+  async handoff(
+    join: (request: StartCastSessionRequest) => Promise<Pick<EngineSession, 'stream_id'>>,
+    address: string,
+  ): Promise<void> {
+    const watch = this.watch;
+    const session = watch?.session.getSessionId?.() ?? watch?.session.sessionId;
+    if (this.busy || watch === null || !session) throw new Error(t`No active Cast session to transfer.`);
+    this.joining = true;
+    try {
+      const result = await join({ address: address.trim(), handoff_stream: watch.streamId, receiver_session: session,
+        ...(this.snapshot.deviceName ? { name: this.snapshot.deviceName } : {}) });
+      if (this.watch !== watch || result.stream_id !== watch.streamId) throw new Error(t`The Cast session changed during transfer.`);
+      ++this.generation;
+      watch.detach();
+      this.watch = null;
+      writeStored(null);
+      this.emit(IDLE_SNAPSHOT);
+      watch.session.endSession(false);
+    } finally {
+      this.joining = false;
+    }
   }
 
   /** Operator Stop: end the Cast session (the TV stops) and delete the stream. */

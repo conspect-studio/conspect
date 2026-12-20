@@ -244,6 +244,7 @@ impl CastStreams {
             last_playlist_ms: None,
             fetches: CastFetches::default(),
             last_report: None,
+            report_peer: None,
             principal: None,
             origin: None,
             generation: None,
@@ -870,6 +871,24 @@ impl CastStreams {
     /// # Errors
     /// [`ReportError`].
     pub fn report(&self, token: &str, report: serde_json::Value) -> Result<(), ReportError> {
+        self.report_from(token, report, None)
+    }
+
+    pub(crate) fn receiver_peer(&self, token: &str) -> Option<std::net::IpAddr> {
+        let now = self.now_ms();
+        let inner = self.lock();
+        let entry = inner.entries.get(inner.find(token, now)?)?;
+        (now.saturating_sub(entry.last_report.as_ref()?.received_unix_ms) < 30_000)
+            .then_some(entry.report_peer)
+            .flatten()
+    }
+
+    pub(crate) fn report_from(
+        &self,
+        token: &str,
+        report: serde_json::Value,
+        peer: Option<std::net::IpAddr>,
+    ) -> Result<(), ReportError> {
         if !token::well_formed(token) {
             return Err(ReportError::Unknown);
         }
@@ -893,6 +912,7 @@ impl CastStreams {
             if let Some(transport) = super::ladder::parse_transport_report(&report) {
                 entry.ladder.reported(transport, now);
             }
+            entry.report_peer = peer;
             entry.last_report = Some(ReceiverReport {
                 received_unix_ms: now,
                 report,

@@ -681,3 +681,129 @@ fn the_session_token_never_reaches_an_answer_a_list_the_audit_an_event_or_a_log(
         assert!(!logs.contains(&token), "token in a log line");
     });
 }
+
+#[tokio::test]
+async fn two_receivers_share_one_picture_but_stop_independently() {
+    let rig = rig();
+    let body = start_body(Some(serde_json::json!({"bus":"program"})));
+    let (status, first) = start(&rig, OPERATOR_TOKEN, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = start(&rig, OPERATOR_TOKEN, body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let mut other = body;
+    other["address"] = serde_json::json!("[2001:db8::21]:8009");
+    let (status, second) = start(&rig, OPERATOR_TOKEN, other).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    assert_ne!(first["stream_id"], second["stream_id"]);
+    for (doc, remaining) in [(&first, 1), (&second, 0)] {
+        let path = format!("/api/v1/cast/sessions/{}", doc["id"].as_str().unwrap());
+        assert_eq!(
+            send(&rig.router, delete(&path, OPERATOR_TOKEN))
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(rig.state.cast_sessions.list().len(), remaining);
+        assert_eq!(rig.state.cast_streams.list().len(), remaining);
+    }
+}
+
+#[tokio::test]
+async fn handoff_requires_the_stream_owner_and_never_revokes_on_failure() {
+    let rig = rig();
+    let response = send(
+        &rig.router,
+        support::post_json(
+            "/api/v1/cast/streams",
+            OPERATOR_TOKEN,
+            &serde_json::json!({"feed":{"bus":"program"}}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let stream = body_json(response).await;
+    let body =
+        serde_json::json!({"address":"", "handoff_stream":stream["id"], "receiver_session":"s-1"});
+    assert_eq!(
+        start(&rig, NO_PROGRAM, body.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        start(&rig, OPERATOR_TOKEN, body).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(rig.state.cast_sessions.list().len(), 0);
+    assert_eq!(rig.state.cast_streams.list().len(), 1);
+    assert_eq!(sent_payloads(&rig.sent).len(), 0);
+}
+
+#[tokio::test]
+async fn direct_report_handoff_keeps_the_existing_stream_until_engine_stop() {
+    let mut rig = rig();
+    let response = send(
+        &rig.router,
+        support::post_json(
+            "/api/v1/cast/streams",
+            OPERATOR_TOKEN,
+            &serde_json::json!({"feed":{"bus":"program"}}),
+        ),
+    )
+    .await;
+    let stream = body_json(response).await;
+    let path = stream["path"].as_str().unwrap();
+    let report = Request::post(path.replace("master.m3u8", "report"))
+        .extension(axum::extract::ConnectInfo(
+            "[2001:db8::22]:40000"
+                .parse::<std::net::SocketAddr>()
+                .unwrap(),
+        ))
+        .header("x-forwarded-for", "192.0.2.4")
+        .body(Body::from(r#"{"state":"playing"}"#))
+        .unwrap();
+    assert_eq!(
+        send(&rig.router, report).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let mut script = device_script(APP, "PLAYING", None);
+    let mut status = from_device(
+        NS_MEDIA,
+        serde_json::json!({"type":"MEDIA_STATUS","requestId":2,"status":[{
+            "mediaSessionId":17,"playerState":"PLAYING","media":{"contentId":format!("{BASE}{path}")}
+        }]}),
+    );
+    status.source = "t-1".into();
+    script[1] = ScriptedInbound::Frame(status);
+    let (channel, sent) = ScriptedChannel::new(script);
+    let factory = CastSessionFactory::new(
+        Arc::new(ScriptedConnector::new(vec![channel])),
+        Arc::new(CastDelivery::new()),
+        CastSessionConfig::default(),
+    );
+    rig.state = rig
+        .state
+        .with_device_pollers(Arc::new(DevicePollerRegistry::with_factory(Arc::new(
+            factory,
+        ))));
+    rig.router = multiview_control::router(rig.state.clone());
+    let body =
+        serde_json::json!({"address":"", "handoff_stream":stream["id"], "receiver_session":"s-1"});
+    let (status, result) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    assert_eq!(result["address"], "[2001:db8::22]:8009");
+    assert_eq!(result["stream_id"], stream["id"]);
+    assert_eq!(result["player_state"], "playing");
+    assert!(!result.to_string().contains(path));
+    assert_eq!(rig.state.cast_streams.list().len(), 1);
+    assert!(sent_payloads(&sent)
+        .iter()
+        .all(|(_, v)| v["type"] == "CONNECT" || v["type"] == "GET_STATUS"));
+    let stop = format!("/api/v1/cast/sessions/{}", result["id"].as_str().unwrap());
+    assert_eq!(
+        send(&rig.router, delete(&stop, OPERATOR_TOKEN))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(rig.state.cast_streams.list().is_empty());
+    assert_eq!(wait_for_frame(&sent, "STOP").await["sessionId"], "s-1");
+}

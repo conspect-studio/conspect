@@ -47,10 +47,12 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    Until that application is published, register each test device's serial number in the Google Cast SDK
    Developer Console (https://cast.google.com/publish) under that application and reboot the device afterwards.
    Air-gapped or own registration: register a Custom Receiver with URL `https://<host>/cast/receiver/` (the engine
-   serves the same files) and configure that id instead. Without an id the web UI uses Google's Default Media
-   Receiver: the stream plays, with Google's buffering defaults, no Conspect screen and no receiver diagnostics.
-4. Engine-side casting ("Cast from the engine", ADR-M011) also needs `[control] cast_media_base` set to the
-   engine's public `https://` base, and the `devices-net` + `discovery` features (in the shipped presets).
+   serves the same files) and configure that id instead. The web sender requires the registered id.
+4. Build with `devices-net` + `discovery`. Direct HTTPS uses `network.public_host` and the effective TCP
+   port. Set `[control] cast_media_base` to the public HTTPS origin to override it or behind a proxy.
+   The receiver must reach that origin. The engine needs `_googlecast._tcp.local.` DNS-SD (UDP 5353 on
+   the LAN or a scoped mDNS gateway) and a permitted TCP route to the advertised port (normally 8009).
+   Discovery alone does not prove that either direction works.
 5a. Fast HLS preset: `[cast] segment_ms = 1000` (default 2000; only 1000 and 2000 are accepted) cuts 1 s segments on the
    1 s GOP and keeps the 10-segment window. The hosted receiver detects it from the EXTINF values in `video.m3u8` and
    switches to 3 s presentation delay, 1.5 s rebuffering goal and 6 s buffering goal: about 3.8 s behind live in the
@@ -83,10 +85,20 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
 
 ## 2. Cast
 
-Web UI, Cast page (Chrome or Edge): choose what to show, press Cast, choose the device. The page shows the
-receiver's state (Connecting, Buffering, Playing with resolution and seconds behind live, or an error sentence).
-"Show something else" changes the picture without a new cast. Stop ends the cast and revokes its link.
-When the engine is on the same network as the device, "Cast from the engine" lists the devices it discovered.
+On **Cast**, select the engine feed and one or more receivers. Start the sessions. Check **Live sessions**
+for playback on each TV. Closing the tab does not stop them. Stop one TV and verify the others still play;
+stop the last to release its stream. Each receiver owns a separate token, not a separate encoder for the same feed.
+Use **Start cast** with a known address if DNS-SD cannot cross the network boundary.
+
+For a TV only visible to a sender, start **Cast from this browser**, then **Transfer control to the engine**.
+The app equivalent is `POST /api/v1/cast/sessions` as the stream owner with
+`{"address":"","handoff_stream":"<stream id>","receiver_session":"<Cast SDK session id>"}`.
+An empty address uses the last accepted receiver report's transport peer (less than 30 s old), port 8009.
+For a proxy, NAT or nonstandard port, supply the reachable receiver authority instead. The engine checks
+its dial policy, joins the matching app session and verifies the current media content ID against the stream URL.
+No LAUNCH or LOAD is sent to prove ownership. Wait for 201 with the same stream id before disconnecting the
+sender **without stopping playback**. On a refusal, keep the sender connected; verify the route and retry.
+A different public URL or missing media identity fails closed. Stop the engine session to revoke the stream.
 
 ## 3. When it does not play
 

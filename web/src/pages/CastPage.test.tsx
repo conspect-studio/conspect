@@ -191,6 +191,21 @@ describe('CastPage — from the engine', () => {
     });
   });
 
+  it('rescans on demand and casts the same feed independently to selected receivers', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${BASE}/api/v1/discovery/devices`, () => HttpResponse.json([
+      { key: 'svc-1', name: 'Receiver One', host: 'one.local.', driver_kind: 'cast', service_type: '_googlecast._tcp', port: 8009, primary_address: '[2001:db8::9]:8009', endpoints: [], last_seen_unix_ns: 1, txt: [{ key: 'fn', value: 'Living Room' }] },
+      { key: 'svc-3', name: 'Receiver Three', host: 'three.local.', driver_kind: 'cast', service_type: '_googlecast._tcp', port: 8009, primary_address: '[2001:db8::10]:8009', endpoints: [], last_seen_unix_ns: 1, txt: [{ key: 'fn', value: 'Kitchen' }] },
+    ])));
+    renderWithProviders(<CastPage />);
+    await user.click(await screen.findByRole('checkbox', { name: 'Select receiver: Living Room' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Select receiver: Kitchen' }));
+    await user.click(screen.getByRole('button', { name: 'Cast Program to 2 selected' }));
+    await waitFor(() => { expect(lastStartBody).toEqual({ address: '[2001:db8::10]:8009', name: 'Kitchen', feed: { bus: 'program' } }); });
+    await user.click(screen.getByRole('button', { name: 'Rescan' }));
+    await waitFor(() => { expect(scans).toBe(2); });
+  });
+
   it('shows the live session with its player state and receiver report', async () => {
     renderWithProviders(<CastPage />);
     expect(await screen.findByText('Lobby TV')).toBeInTheDocument();
