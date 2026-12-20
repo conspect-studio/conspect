@@ -54,6 +54,7 @@ class IsoControllerTest {
     private lateinit var captureAllowed: () -> Boolean
     private var handoff: ((BothResult) -> Unit)? = null
     private var canDetach = true
+    private var retireDeniedMic: () -> Boolean = { false }
     private var cameraClosed = false
     private lateinit var inputs: IsoClipStore.SharedTake
     private var joins = 0
@@ -69,6 +70,7 @@ class IsoControllerTest {
             started()
             object : IsoStop {
                 override fun cameraClosedCleanly() = cameraClosed
+                override fun stopDeniedMicKeepingVideo() = retireDeniedMic()
                 override fun request(reason: IsoReason) { stops.add(reason) }
                 override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
                     if (!canDetach) return false
@@ -164,6 +166,40 @@ class IsoControllerTest {
         finishBoth(ready = false, partial = true); finishBoth(); drain()
         assertEquals(IsoOutcome.FAILED, controller.state.outcome)
         assertFalse(controller.busy)
+    }
+
+    @Test fun confirmedMicCutoffDuringRecordingRequiresFailedFileHandoffAndNeverRestartsAudio() {
+        both(); drain()
+        var revoked = false
+        retireDeniedMic = { revoked = true; true }
+        audioAllowed = false
+        controller.permissionsChanged()
+        assertTrue(revoked && stops.isEmpty() && !controller.state.recording)
+        assertFalse(captureAllowed()) // combined predicate stays denied until actual release
+        micReleased()
+        assertTrue(captureAllowed() && !controller.state.microphone)
+        audioAllowed = true; controller.permissionsChanged()
+        assertFalse(controller.state.microphone)
+        finishBoth(partial = true); drain()
+        assertEquals(0, joins)
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertTrue(controller.state.active && stops.isEmpty())
+        allowed = false; controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(); drain(); assertFalse(controller.busy)
+    }
+
+    @Test fun deniedMicrophoneNeverOverridesCameraLossOrRejectedHandoff() {
+        both(); drain()
+        retireDeniedMic = { fail("camera already denied"); false }
+        allowed = false; audioAllowed = false; controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(ready = false); drain()
+        allowed = true; audioAllowed = true; both(); drain()
+        retireDeniedMic = { true }
+        canDetach = false; audioAllowed = false; controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST, IsoReason.PERMISSION_LOST), stops)
+        finishBoth(); drain(); assertEquals(0, joins)
     }
 
     @Test fun confirmedAudioReleaseBeforePublicationLeavesOnlyVideoPermissionRequired() {
