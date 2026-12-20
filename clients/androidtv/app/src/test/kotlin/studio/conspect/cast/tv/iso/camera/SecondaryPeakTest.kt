@@ -5,7 +5,7 @@ import org.junit.Test
 
 class SecondaryPeakTest {
     @Test fun liveOnlyHasMeasuredSilenceAndPeakWithoutIsoOrConsumingPcm() {
-        val buffer = MicBuffer { null }
+        val buffer = MicBuffer(elapsed = { 11L }) { null }
         assertTrue(buffer.start())
         assertNull(buffer.livePeak(1))
         assertTrue(buffer.offer(shortArrayOf(0, Short.MIN_VALUE), 1, 10))

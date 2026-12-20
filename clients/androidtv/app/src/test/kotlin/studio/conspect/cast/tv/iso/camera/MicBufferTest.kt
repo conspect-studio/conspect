@@ -9,7 +9,7 @@ class MicBufferTest {
     private val out = ShortArray(960)
 
     @Test fun isoPeakUsesOnlyAdmittedPrefixAndNeverConsumesEitherRoute() {
-        val shared = MicBuffer(true) { denied }
+        val shared = MicBuffer(true, elapsed = { 10L }) { denied }
         assertTrue(shared.start())
         assertNull(shared.isoPeak(10))
         shared.offer(shortArrayOf(-250, 15, 32000), 2, 10)
@@ -31,7 +31,7 @@ class MicBufferTest {
         assertTrue(buffer.start())
         buffer.offer(shortArrayOf(99), 1, 10)
         assertNull(buffer.isoPeak(10))
-        val shared = MicBuffer(true) { denied }
+        val shared = MicBuffer(true, elapsed = { 11L }) { denied }
         assertTrue(shared.start())
         shared.offer(shortArrayOf(-77), 1, 10)
         assertEquals(77, shared.isoPeak(10))
@@ -56,6 +56,41 @@ class MicBufferTest {
             assertNull(shared.isoPeak(11))
             assertEquals(overflow, shared.liveAllowed())
         }
+    }
+
+    @Test fun stalledLiveSlotExpiresWithoutDroppingOrRenumberingRecordingSamples() {
+        var now = 10L
+        val shared = MicBuffer(withIso = true, elapsed = { now }) { null }
+        assertTrue(shared.start())
+        shared.offer(shortArrayOf(11), 1)
+        now += 1000
+        assertEquals(MicChunk(0, 1), shared.poll(out))
+        shared.offer(shortArrayOf(12, 13), 2)
+        now += 1001
+        assertNull(shared.poll(out))
+        assertEquals(11, out.first().toInt())
+        now -= 1
+        assertNull(shared.poll(out))
+        assertTrue(shared.liveAllowed())
+        shared.offer(shortArrayOf(14), 1)
+        assertEquals(MicChunk(3, 1), shared.poll(out))
+        assertEquals(14, out.first().toInt())
+        assertEquals(MicChunk(0, 1), shared.pollIso(out))
+        assertEquals(MicChunk(1, 2), shared.pollIso(out))
+        assertEquals(12, out[0].toInt())
+        assertEquals(13, out[1].toInt())
+        assertEquals(MicChunk(3, 1), shared.pollIso(out))
+    }
+
+    @Test fun clockRegressionPurgesLiveSlotAndDoesNotReplayOnRecovery() {
+        var now = 99L
+        val live = MicBuffer(elapsed = { now }) { null }
+        assertTrue(live.start())
+        live.offer(shortArrayOf(22), 1)
+        now--
+        assertNull(live.poll(out))
+        now++
+        assertNull(live.poll(out))
     }
 
     @Test fun defaultClosedAndLatestOnlyWithDiscontinuityVisible() {

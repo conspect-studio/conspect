@@ -55,7 +55,8 @@ private class IsoPcmQueue {
 
 /** Latest live chunk and optional ordered ISO queue, mono signed PCM16 at 48 kHz.
  * No downstream callbacks or waiting for queue space on the audio thread. */
-internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, private val denied: () -> IsoReason?) {
+internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true,
+    private val elapsed: () -> Long = { System.nanoTime() / 1_000_000L }, private val denied: () -> IsoReason?) {
     init { require(withIso || withLive) }
     private var iso = if (withIso) IsoPcmQueue() else null
     private var live = withLive
@@ -63,6 +64,7 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, pri
         private set
     private val latest = ShortArray(960)
     private var filled = 0
+    private var offeredAt = 0L
     private var total = 0L
     private var sealedAt: Long? = null
     // Read each admitted chunk once, but retire destination levels independently.
@@ -163,7 +165,7 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, pri
     fun isoPeak(now: Long) = if (allowed()) synchronized(this) { recordingLevel.read(now) } else null
     fun livePeak(now: Long) = if (allowed()) synchronized(this) { secondaryLevel.read(now) } else null
 
-    fun offer(input: ShortArray, count: Int, now: Long = 0L): Boolean {
+    fun offer(input: ShortArray, count: Int, now: Long = elapsed()): Boolean {
         if (!allowed()) return false
         return synchronized(this) {
             if (!started || reason != null) return false
@@ -182,6 +184,7 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, pri
                 }
             }
             if (live) {
+                offeredAt = now
                 secondaryLevel.add(level, now)
                 input.copyInto(latest, endIndex = count)
                 latest.fill(0, count)
@@ -197,6 +200,14 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, pri
         if (!allowed()) return null
         return synchronized(this) {
             if (!live || filled == 0 || reason != null) return null
+            // A stalled producer can leave one old chunk even after the meter expires.
+            // Drop only that slot. Preserve the ISO queue and the live sample-index gap.
+            if (elapsed() - offeredAt !in 0..1000L) {
+                latest.fill(0)
+                filled = 0
+                secondaryLevel.clear()
+                return null
+            }
             latest.copyInto(out)
             val chunk = MicChunk(total - filled, filled)
             latest.fill(0)
@@ -212,7 +223,7 @@ internal class LocalMicSource private constructor(
     private val context: Context, foreground: () -> Boolean, withIso: Boolean, withLive: Boolean,
     private val finished: (IsoReason, Boolean) -> Unit,
 ) {
-    private val buffer = MicBuffer(withIso, withLive) {
+    private val buffer = MicBuffer(withIso, withLive, SystemClock::elapsedRealtime) {
         when {
             !foreground() || context.getSystemService(PowerManager::class.java)?.isInteractive != true ||
                 context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false -> IsoReason.FOREGROUND_LOST
