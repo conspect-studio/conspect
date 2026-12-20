@@ -51,8 +51,36 @@ pub fn arm(path: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn take_marker(path: &Path, boot: &str) -> Result<Option<MultiviewConfig>, String> {
+// Claim *before* reading. On macOS two racing remove_file calls on the
+// same name both reported success in CI. Only one distinct destination can
+// actually receive the marker. A crash leaves an inert, never-read claim.
+fn claim(path: &Path) -> Result<Option<PathBuf>, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let marker = marker_path(path);
+    // No write operation at all for ordinary starts (read-only boot media).
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_dir() => return Err("restart marker is a directory".into()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot inspect restart marker: {e}")),
+    }
+    let target = marker.with_extension(format!(
+        "claim-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    match std::fs::rename(&marker, &target) {
+        Ok(()) => Ok(Some(target)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot claim restart marker: {e}")),
+    }
+}
+
+pub(crate) fn take_marker(path: &Path, boot: &str) -> Result<Option<MultiviewConfig>, String> {
+    let Some(marker) = claim(path)? else {
+        return Ok(None);
+    };
     let meta = match std::fs::symlink_metadata(&marker) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -63,7 +91,7 @@ pub(crate) fn take_marker(path: &Path, boot: &str) -> Result<Option<MultiviewCon
     } else {
         None
     };
-    // Only the successful unlinker gets a vote; never resume on read alone.
+    // Require durable removal as well as exclusive ownership.
     if let Err(e) = std::fs::remove_file(&marker) {
         if e.kind() == std::io::ErrorKind::NotFound {
             return Ok(None);
