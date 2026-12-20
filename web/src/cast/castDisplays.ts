@@ -16,11 +16,11 @@ export function unescapeDnsName(raw: string): string {
   return raw
     .replace(/&quot;/g, '"')
     .replace(/&amp;/g, '&')
-    .replace(/\\(\d{3})/g, (whole, code: string) => {
+    .replace(/\\(\d{3}|.)/g, (whole, code: string) => {
+      if (code.length !== 3) return code;
       const n = Number.parseInt(code, 10);
       return n < 256 ? String.fromCharCode(n) : whole;
-    })
-    .replace(/\\(.)/g, '$1');
+    });
 }
 
 export type DisplayStatus = 'playing' | 'starting' | 'retrying' | 'busy' | 'paused' | 'problem' | 'stopped';

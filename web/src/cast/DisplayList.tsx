@@ -45,8 +45,9 @@ function useTicker(active: boolean): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!active) return undefined;
+    const first = setTimeout(() => { setNow(Date.now()); }, 0);
     const timer = setInterval(() => { setNow(Date.now()); }, 1000);
-    return (): void => { clearInterval(timer); };
+    return (): void => { clearTimeout(first); clearInterval(timer); };
   }, [active]);
   return now;
 }
@@ -74,7 +75,7 @@ export function DisplayList({ sessions, feedOptions, stopping, onSettings, onSto
             <div className="flex min-w-0 items-start gap-3">
               <Monitor aria-hidden="true" className="mt-1 size-6 shrink-0 text-muted-foreground" />
               <div className="min-w-0">
-                <p lang="" dir="auto" className="truncate text-start font-semibold">{name}</p>
+                <p lang="" dir="auto" className="truncate text-start font-semibold [text-align:start]">{name}</p>
                 {feed !== null ? <p className="text-sm text-muted-foreground" lang="" dir="auto">{feed}</p> : null}
                 {session.maintain === true ? (
                   <span className="mt-1 inline-block rounded-full border px-2 py-0.5 text-xs"><Trans>Auto-reconnect on</Trans></span>

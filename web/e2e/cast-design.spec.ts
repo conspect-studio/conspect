@@ -6,7 +6,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 // data (no real devices). One test per viewport × theme × locale; each walks
 // every Cast state, writes <OUT>/<locale>/<theme>/<viewport>/<state>.png and
 // soft-asserts there is no horizontal page overflow. Overflow is also written
-// to <OUT>/overflow.json. Run: ../.worktrees/.scratch/cast-584b/run-captures.sh
+// to <OUT>/overflow-*.json. Run from web with CAST_DESIGN_OUT set:
+// npx playwright test e2e/cast-design.spec.ts --project=chromium
 const NS = 'urn:x-cast:studio.conspect.cast';
 const OUT = process.env.CAST_DESIGN_OUT ?? 'test-results/cast-design';
 const VIEWPORTS = [{ name: 'desktop-1280', width: 1280, height: 900 }, { name: 'mobile-390', width: 390, height: 844 }] as const;
@@ -109,7 +110,7 @@ const SCENARIOS: readonly Scenario[] = [
   { name: '13-browser-sender', mode: 'populated', url: '/cast', act: async (p) => { await p.getByRole('button', { name: /Cast from this browser|البث من هذا المتصفح/ }).click(); await expect(p.getByTestId('transport-ladder')).toBeVisible({ timeout: 15000 }); await p.evaluate(() => { (window as unknown as { __emit: (m: unknown) => void }).__emit({ v: 1, state: 'playing', stats: { width: 1920, height: 1080, latency_s: 0.41 } }); }); }, ready: async (p) => { await expect(p.getByTestId('live-badge')).toBeVisible(); } },
 ];
 
-for (const vp of VIEWPORTS) for (const theme of THEMES) for (const locale of LOCALES) {
+if (process.env.CAST_DESIGN_OUT) for (const vp of VIEWPORTS) for (const theme of THEMES) for (const locale of LOCALES) {
   test(`cast design captures ${locale}/${theme}/${vp.name}`, async ({ page }) => {
     test.setTimeout(240_000);
     const combo = `${locale}/${theme}/${vp.name}`;

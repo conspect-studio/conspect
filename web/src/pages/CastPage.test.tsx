@@ -8,6 +8,9 @@ import { http, HttpResponse } from 'msw';
 import type { JsonBodyType } from 'msw';
 import { createStrictServer } from '../test/strictServer';
 
+import { MemoryRouter, Link } from 'react-router-dom';
+import { render } from '@testing-library/react';
+import { TestProviders } from '../test/render';
 import { CastPage } from './CastPage';
 import { renderWithProviders } from '../test/render';
 import { resetCastSdkLoaderForTests } from '../cast/sdkLoader';
@@ -20,6 +23,7 @@ const starts: unknown[] = [];
 let lastVolumeBody: unknown = null;
 let deletes: string[] = [];
 let scans = 0;
+let saves: unknown[] = [];
 const takes: { body: unknown; key: string | null }[] = [];
 
 async function openBrowser(user: ReturnType<typeof userEvent.setup>): Promise<void> {
@@ -76,6 +80,10 @@ const server = createStrictServer(
     lastVolumeBody = await request.json();
     return HttpResponse.json({ kind: 'cast-volume', operation_id: 'op-vol-1' }, { status: 202 });
   }),
+  http.post(`${BASE}/api/v1/cast/sessions/:id/save`, async ({ request }) => {
+    saves.push(await request.json());
+    return HttpResponse.json({ id: 'cast-lobby' }, { status: 201 });
+  }),
   http.post(`${BASE}/api/v1/discovery/devices/scan`, () => {
     scans += 1;
     return HttpResponse.json({ operation_id: 'op-scan', budget_ms: 500, note: '', service_types: [] }, { status: 202 });
@@ -125,6 +133,7 @@ afterEach(() => {
   lastVolumeBody = null;
   deletes = [];
   scans = 0;
+  saves = [];
   takes.length = 0;
   delete window.cast;
   delete window.chrome;
@@ -134,7 +143,7 @@ afterEach(() => {
 describe('CastPage — from this browser', () => {
   it('offers Program and every readable source (no Preview/Clean without a switcher)', async () => {
     const user = userEvent.setup();
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await openBrowser(user);
     const select = await screen.findByLabelText('What to cast');
     await within(select).findByRole('option', { name: 'Studio camera' });
@@ -148,7 +157,7 @@ describe('CastPage — from this browser', () => {
   it('shows an error (no silent Default Media Receiver) when no receiver app id is configured', async () => {
     server.use(http.get(`${BASE}/api/v1/cast/config`, () => HttpResponse.json(config(null))));
     const user = userEvent.setup();
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await openBrowser(user);
     expect(await screen.findByText(/never falls back to Google's Default Media Receiver/)).toBeInTheDocument();
   });
@@ -156,7 +165,7 @@ describe('CastPage — from this browser', () => {
   it('explains how to add a cast output when none is configured', async () => {
     server.use(http.get(`${BASE}/api/v1/cast/config`, () => HttpResponse.json(config('8E05190C', []))));
     const user = userEvent.setup();
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await openBrowser(user);
     expect(await screen.findByText(/No cast output is configured/)).toBeInTheDocument();
     expect(screen.getByLabelText('Configuration snippet')).toHaveTextContent('kind = "cast"');
@@ -166,7 +175,7 @@ describe('CastPage — from this browser', () => {
   it('says Cast needs Chrome or Edge on an unsupported browser', async () => {
     delete window.chrome;
     const user = userEvent.setup();
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await openBrowser(user);
     expect(await screen.findByText('Cast needs Chrome or Edge on a computer or Android.')).toBeInTheDocument();
   });
@@ -185,7 +194,7 @@ describe('CastPage — from this browser', () => {
         ),
       ),
     );
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await openBrowser(user);
     const cast = await screen.findByRole('button', { name: 'Cast: Program' });
     await waitFor(() => {
@@ -204,7 +213,7 @@ describe('CastPage — from this browser', () => {
 
 describe('CastPage — from the engine', () => {
   it('lists live displays by plain status, never an internal id', async () => {
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     expect(await screen.findByText('Lobby TV')).toBeInTheDocument();
     expect(screen.getByText('Playing')).toBeInTheDocument();
     expect(screen.getByText('No auto-reconnect')).toBeInTheDocument();
@@ -213,13 +222,13 @@ describe('CastPage — from the engine', () => {
 
   it('shows the empty state with a start action', async () => {
     server.use(http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([])));
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     expect(await screen.findByText('No displays yet')).toBeInTheDocument();
   });
 
   it('shows a retryable error when sessions fail to load', async () => {
     server.use(http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json({ title: 'Boom', status: 500 }, { status: 500 })));
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     expect(await screen.findByText('We couldn’t load your displays.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
   });
@@ -229,7 +238,7 @@ describe('CastPage — from the engine', () => {
       { ...session, name: 'Studio TV', player_state: 'idle', maintain: true, feed: { bus: 'program' },
         retry: { attempt: 2, delay_seconds: 30, next_retry_unix_ms: Date.now() + 24_000, reason: 'network' } },
     ])));
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     expect(await screen.findByText(/Retry in 2\ds/)).toBeInTheDocument();
     expect(screen.getByText('Network unavailable')).toBeInTheDocument();
     expect(screen.getByText('Auto-reconnect on')).toBeInTheDocument();
@@ -242,14 +251,14 @@ describe('CastPage — from the engine', () => {
       { ...session, id: 's-a', name: 'Kitchen', player_state: 'idle', last_report: null, feed: { bus: 'preview' } },
       { ...session, id: 's-b', name: 'Hall', player_state: 'idle', last_report: null },
     ])));
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await screen.findByText('Kitchen');
     expect(screen.getAllByRole('button', { name: /^Cast again/ })).toHaveLength(1);
   });
 
   it('asks for confirmation before stopping, then deletes the session', async () => {
     const user = userEvent.setup();
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await user.click(await screen.findByRole('button', { name: 'Stop: Lobby TV' }));
     const dialog = await screen.findByRole('dialog', { name: /Stop casting to/ });
     expect(deletes).toEqual([]);
@@ -265,7 +274,7 @@ describe('CastPage — from the engine', () => {
     server.use(http.get(`${BASE}/api/v1/discovery/devices`, () => HttpResponse.json([
       { key: 'svc-1', name: 'Chromecast', host: 'a.local.', driver_kind: 'cast', service_type: '_googlecast._tcp', port: 8009, primary_address: '[2001:db8::9]:8009', endpoints: [], last_seen_unix_ns: 1, txt: [{ key: 'fn', value: 'Living\\032Room' }] },
     ])));
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await user.click(await screen.findByRole('button', { name: 'Start a cast' }));
     await user.click(await screen.findByRole('checkbox', { name: 'Living Room' }));
     await user.click(screen.getByRole('button', { name: /^Cast Program to 1 display/ }));
@@ -278,7 +287,7 @@ describe('CastPage — from the engine', () => {
       { key: 'svc-1', name: 'One', host: 'one.local.', driver_kind: 'cast', service_type: '_googlecast._tcp', port: 8009, primary_address: '[2001:db8::9]:8009', endpoints: [], last_seen_unix_ns: 1, txt: [{ key: 'fn', value: 'Living Room' }] },
       { key: 'svc-3', name: 'Three', host: 'three.local.', driver_kind: 'cast', service_type: '_googlecast._tcp', port: 8009, primary_address: '[2001:db8::10]:8009', endpoints: [], last_seen_unix_ns: 1, txt: [{ key: 'fn', value: 'Kitchen' }] },
     ])));
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await user.click(await screen.findByRole('button', { name: 'Start a cast' }));
     await user.click(await screen.findByRole('checkbox', { name: 'Living Room' }));
     await user.click(screen.getByRole('checkbox', { name: 'Kitchen' }));
@@ -295,7 +304,7 @@ describe('CastPage — from the engine', () => {
   it('keeps a failed display selected for retry', async () => {
     const user = userEvent.setup();
     server.use(http.post(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json({ title: 'Offline', status: 409 }, { status: 409 })));
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await user.click(await screen.findByRole('button', { name: 'Start a cast' }));
     const receiver = await screen.findByRole('checkbox', { name: 'Living Room' });
     await user.click(receiver);
@@ -306,7 +315,7 @@ describe('CastPage — from the engine', () => {
 
   it('adds a display by address', async () => {
     const user = userEvent.setup();
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await user.click(await screen.findByRole('button', { name: 'Start a cast' }));
     await user.click(screen.getByRole('button', { name: 'Add by address' }));
     await user.click(screen.getByLabelText('Display address'));
@@ -318,7 +327,7 @@ describe('CastPage — from the engine', () => {
 
   it('sets the volume from the display settings, with details one click away', async () => {
     const user = userEvent.setup();
-    renderWithProviders(<CastPage />);
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     await user.click(await screen.findByRole('button', { name: 'Cast settings: Lobby TV' }));
     const dialog = await screen.findByRole('dialog');
     fireEvent.change(within(dialog).getByRole('slider'), { target: { value: '35' } });
@@ -326,5 +335,69 @@ describe('CastPage — from the engine', () => {
     await waitFor(() => { expect(lastVolumeBody).toEqual({ level_percent: 35 }); });
     await user.click(within(dialog).getByText('Details'));
     expect(within(dialog).getByText('PLAYING · 1920×1080 · 7.5 s')).toBeInTheDocument();
+  });
+
+  it('rescans on demand', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Start a cast' }));
+    await waitFor(() => { expect(scans).toBe(1); });
+    const rescan = await screen.findByRole('button', { name: 'Rescan' }, { timeout: 3000 });
+    await waitFor(() => { expect(rescan).toBeEnabled(); }, { timeout: 3000 });
+    await user.click(rescan);
+    await waitFor(() => { expect(scans).toBe(2); });
+  });
+
+  it('saves a display as a device from its settings', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([session])));
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Cast settings: Lobby TV' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByText('Keep this display'));
+    await user.click(within(dialog).getByRole('button', { name: 'Save as device' }));
+    expect(saves).toEqual([]);
+    await user.click(within(dialog).getByLabelText('Device id'));
+    await user.paste('cast-lobby');
+    await user.click(within(dialog).getByRole('button', { name: 'Save as device' }));
+    await waitFor(() => { expect(saves).toEqual([{ device_id: 'cast-lobby', display_name: 'Lobby TV' }]); });
+  });
+
+  it('cast again stops the old session, then starts the new one', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([
+      { ...session, player_state: 'idle', last_report: null, feed: { bus: 'preview' } },
+    ])));
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Cast again: Lobby TV' }));
+    await user.click(await screen.findByRole('button', { name: /^Cast .* to 1 display/ }));
+    await waitFor(() => { expect(starts).toHaveLength(1); });
+    expect(deletes).toEqual(['cast-session-1']);
+  });
+
+  it('a same-page navigation to ?feed= or ?view=browser re-targets the page, and bare /cast is the overview', async () => {
+    const user = userEvent.setup();
+    render(
+      <TestProviders>
+        <MemoryRouter initialEntries={['/cast']}>
+          <Link to="/cast?feed=bus%3Aprogram">go-program</Link>
+          <Link to="/cast?view=browser">go-browser</Link>
+          <Link to="/cast">go-overview</Link>
+          <CastPage />
+        </MemoryRouter>
+      </TestProviders>,
+    );
+    expect(await screen.findByText('Your displays')).toBeInTheDocument();
+    await user.click(screen.getByText('go-program'));
+    expect(await screen.findByRole('heading', { name: 'Start a cast' })).toBeInTheDocument();
+    await user.click(screen.getByText('go-overview'));
+    expect(await screen.findByText('Your displays')).toBeInTheDocument();
+    await user.click(screen.getByText('go-browser'));
+    expect((await screen.findAllByRole('heading', { name: 'Cast from this browser' })).length).toBeGreaterThan(0);
+  });
+
+  it('opens the browser view directly from ?view=browser', async () => {
+    render(<TestProviders><MemoryRouter initialEntries={['/cast?view=browser']}><CastPage /></MemoryRouter></TestProviders>);
+    expect(await screen.findByRole('button', { name: 'Back to Cast' })).toBeInTheDocument();
   });
 });

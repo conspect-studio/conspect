@@ -175,6 +175,9 @@ pub(crate) async fn reconcile(state: &AppState) {
         return;
     }
     let store = &state.cast_sessions.maintenance;
+    // Bounded by the journal cap. Do not put every healthy display behind
+    // an unrelated receiver’s DNS timeout during engine restart.
+    let mut checks = tokio::task::JoinSet::new();
     for intent in store.all() {
         let id = &intent.id;
         if state.cast_sessions.get(id).is_some()
@@ -184,11 +187,22 @@ pub(crate) async fn reconcile(state: &AppState) {
         {
             continue;
         }
-        let screened = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            screen_cast_dial_target(&intent.address, &state.dial_policy),
-        )
-        .await;
+        let policy = state.dial_policy.clone();
+        checks.spawn(async move {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                screen_cast_dial_target(&intent.address, &policy),
+            )
+            .await;
+            (intent, matches!(result, Ok(Ok(()))))
+        });
+    }
+    while let Some(check) = checks.join_next().await {
+        let Ok((intent, screened)) = check else {
+            tracing::warn!("Cast target check interrupted; retrying next cycle");
+            continue;
+        };
+        let id = &intent.id;
         let _guard = state.cast_sessions.transitions.lock().await;
         if store.get(id).is_none()
             || state.cast_sessions.get(id).is_some()
@@ -196,7 +210,7 @@ pub(crate) async fn reconcile(state: &AppState) {
         {
             continue;
         }
-        let reason = if matches!(screened, Ok(Ok(()))) {
+        let reason = if screened {
             if matches!(activate(state,&intent).await, Ok(response) if response.status().is_success())
             {
                 continue;

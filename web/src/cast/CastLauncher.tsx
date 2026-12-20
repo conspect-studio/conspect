@@ -36,7 +36,7 @@ function LauncherInner({ className, labelled }: { readonly className?: string; r
     const device = cast.deviceName ?? t`display`;
     return (
       <Button asChild variant="default" className={cn('min-h-11', className)}>
-        <Link to="/cast" aria-label={t`Casting to ${device}: open the Cast page`} data-testid="cast-launcher-live">
+        <Link to="/cast?view=browser" aria-label={t`Casting to ${device}: open the Cast page`} data-testid="cast-launcher-live">
           <span aria-hidden="true" className="text-status-live motion-safe:animate-pulse">●</span>
           <Cast aria-hidden="true" />
           <span className={labelled ? 'max-w-40 truncate' : 'hidden max-w-28 truncate min-[1700px]:inline'} lang="" dir="auto">{device}</span>
@@ -67,7 +67,7 @@ function LauncherInner({ className, labelled }: { readonly className?: string; r
           <DialogDescription><Trans>Choose a feed, then pick one or more displays on the Cast page.</Trans></DialogDescription>
         </DialogHeader>
         <CastFeedPicker options={options} value={option?.key ?? 'bus:program'} label={t`What to cast`} onChange={(k): void => { setKey(k); }} />
-        <Button asChild><Link to={key === 'bus:program' ? '/cast' : `/cast?feed=${encodeURIComponent(key)}`} onClick={(): void => { setOpen(false); }}><Trans>Open the Cast page</Trans></Link></Button>
+        <Button asChild><Link to={`/cast?feed=${encodeURIComponent(key)}`} onClick={(): void => { setOpen(false); }}><Trans>Open the Cast page</Trans></Link></Button>
         <div className="border-t pt-3 text-sm text-muted-foreground"><Trans>Optional: use this browser instead</Trans></div>
         {unsupported ? (
           <p role="status" className="text-sm"><Trans>Browser Cast needs Chrome or Edge. Engine Cast works in any browser.</Trans></p>

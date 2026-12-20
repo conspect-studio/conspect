@@ -11,6 +11,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { JSX } from 'react';
 import { Plural, Trans, useLingui } from '@lingui/react/macro';
 import { useQueryClient } from '@tanstack/react-query';
+import { useLocation } from 'react-router-dom';
 
 import {
   useCastSessions,
@@ -45,10 +46,24 @@ interface Candidate {
 }
 
 export function CastPage(): JSX.Element {
-  const initialFeed = new URLSearchParams(window.location.search).get('feed');
-  const [view, setView] = useState<View>(initialFeed === null ? 'overview' : 'start');
-  const [feedKeyState, setFeedKey] = useState(initialFeed ?? 'bus:program');
+  const location = useLocation();
   const [castAgain, setCastAgain] = useState<CastSession | null>(null);
+  const initial = new URLSearchParams(location.search);
+  const initialFeed = initial.get('feed');
+  const [view, setView] = useState<View>(initialFeed !== null ? 'start' : initial.get('view') === 'browser' ? 'browser' : 'overview');
+  const [feedKeyState, setFeedKey] = useState(initialFeed ?? 'bus:program');
+  // Same-page navigation (the launcher while already on /cast): every
+  // navigation re-applies an explicit ?feed= or ?view=browser; a bare /cast
+  // is the overview.
+  const [handledNav, setHandledNav] = useState(location.key);
+  if (handledNav !== location.key) {
+    setHandledNav(location.key);
+    const params = new URLSearchParams(location.search);
+    const feedParam = params.get('feed');
+    if (feedParam !== null) { setFeedKey(feedParam); setCastAgain(null); setView('start'); }
+    else if (params.get('view') === 'browser') setView('browser');
+    else setView('overview');
+  }
   const sessions = useCastSessions();
   const stop = useStopCastSession();
   const { t } = useLingui();
@@ -334,7 +349,7 @@ function StartView({
                   <label className="flex min-h-14 items-center gap-4 px-4 py-2">
                     <input
                       type="checkbox"
-                      className="size-5 accent-primary"
+                      className="size-5 shrink-0 accent-primary"
                       aria-labelledby={`${c.key}-name`}
                       checked={selected.includes(c.key) && !busy}
                       disabled={pending || busy}
