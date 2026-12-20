@@ -7151,7 +7151,7 @@ impl Pipeline {
                 }
             }
             #[cfg(feature = "overlay")]
-            let captions = subtitle_router.sample_selected(&frame.source_times);
+            let captions = subtitle_router.sample_frame(&frame.source_times);
             #[cfg(feature = "overlay")]
             let caption_bitmaps =
                 sample_caption_bitmaps(&caption_stores.load(), &frame.source_times);
@@ -7959,7 +7959,7 @@ impl StreamBaker {
         // Native cues were sampled per-tick into `item.captions` (the cue store is
         // a small live window); the in-memory sidecar track has no eviction, so it
         // is sampled here at `pts`. Native wins on overlap.
-        let mut captions: std::collections::HashMap<String, Vec<String>> = item.captions.clone();
+        let mut sidecars = std::collections::HashMap::new();
         let activity = self
             .meter
             .activity
@@ -8008,18 +8008,24 @@ impl StreamBaker {
                     tally: crate::overlays::TileTally::Off,
                 },
             );
-            if !captions.contains_key(&spec.source_id) {
+            if item.captions.lines(&spec.source_id).is_none()
+                && !sidecars.contains_key(&spec.source_id)
+            {
                 if let Some(lines) = self.meter.sidecar_caption_lines(&spec.source_id, pts) {
-                    captions.insert(spec.source_id.clone(), lines);
+                    sidecars.insert(spec.source_id.clone(), lines);
                 }
             }
         }
         let list = self
             .baker
-            .draw_list_with_events(
+            .draw_with_text_and_events(
                 pts,
                 &dynamics,
-                &captions,
+                |id| {
+                    item.captions
+                        .lines(id)
+                        .or_else(|| sidecars.get(id).map(Vec::as_slice))
+                },
                 &item.caption_bitmaps,
                 &item.events,
             )
@@ -8096,13 +8102,10 @@ struct StreamItem {
     /// Exact active placement snapshot from this frame's compositor boundary.
     #[cfg(feature = "overlay")]
     tile_specs: Arc<Vec<crate::overlays::TileSpec>>,
-    /// Per-source active caption lines sampled from the cue stores at THIS tick's
-    /// pts (`source_id -> on-screen lines`). Sampled on the hot loop because the
-    /// bounded drop-oldest cue store only holds a small live window — sampling it
-    /// later would miss cues evicted meanwhile. A source with no active cue is
-    /// absent.
+    /// Native text and explicit misses for this frame's burn routes. A delayed
+    /// slot consumer must not re-read the moving window for the same picture.
     #[cfg(feature = "overlay")]
-    captions: std::collections::HashMap<String, Vec<String>>,
+    captions: crate::captions::CaptionFrame,
     /// Per-source active **bitmap** caption cue sampled at THIS tick's pts. Same
     /// hot-loop sampling rationale as `captions`. A source with no active bitmap
     /// cue is absent.
@@ -10172,7 +10175,7 @@ mod switcher_shed_audio_tests {
             #[cfg(feature = "overlay")]
             tile_specs: Arc::new(Vec::new()),
             #[cfg(feature = "overlay")]
-            captions: HashMap::new(),
+            captions: crate::captions::CaptionFrame::default(),
             #[cfg(feature = "overlay")]
             caption_bitmaps: HashMap::new(),
             #[cfg(feature = "overlay")]
@@ -10981,9 +10984,14 @@ fn consumer_main<D: WindowDelivery>(
         // Use the shared absolute presentation window for subtitle intervals.
         // This stays on the bake consumer, never the output-clock thread.
         #[cfg(feature = "overlay")]
-        subtitles.tick_presented(window, &item.source_times, |id| {
-            item.source_states.contains_key(id)
-        });
+        let mut item = item;
+        #[cfg(feature = "overlay")]
+        subtitles.tick_observed(
+            window,
+            &item.source_times,
+            |id| item.source_states.contains_key(id),
+            std::mem::take(&mut item.captions.observed),
+        );
         #[cfg(not(feature = "overlay"))]
         subtitles.tick_window(window);
         // NO-FALTER: fill any ticks this consumer missed (a transient stall
@@ -27723,7 +27731,7 @@ mod live_overlay_bake_tests {
             #[cfg(feature = "overlay")]
             source_times: HashMap::new(),
             tile_specs: Arc::new(Vec::new()),
-            captions: HashMap::new(),
+            captions: crate::captions::CaptionFrame::default(),
             caption_bitmaps: HashMap::new(),
             faults: HashMap::new(),
         }

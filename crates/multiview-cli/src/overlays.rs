@@ -789,12 +789,27 @@ impl OverlayBaker {
     ///
     /// Returns the compositor [`CompositorError`] only if a glyph cannot fit the
     /// atlas (a degenerate font/size); text that simply does not ink is skipped.
-    #[allow(clippy::too_many_lines)] // Overlay draw list also owns caption and clock chrome.
     pub fn draw_list(
         &mut self,
         pts: MediaTime,
         dynamics: &HashMap<String, TileDynamics>,
         captions: &HashMap<String, Vec<String>>,
+        bitmaps: &HashMap<String, multiview_ffmpeg::caption::CueBitmap>,
+    ) -> Result<OverlayDrawList, CompositorError> {
+        self.draw_with_text(
+            pts,
+            dynamics,
+            |id| captions.get(id).map(Vec::as_slice),
+            bitmaps,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)] // Overlay draw list also owns caption and clock chrome.
+    fn draw_with_text<'a>(
+        &mut self,
+        pts: MediaTime,
+        dynamics: &HashMap<String, TileDynamics>,
+        captions: impl Fn(&str) -> Option<&'a [String]>,
         bitmaps: &HashMap<String, multiview_ffmpeg::caption::CueBitmap>,
     ) -> Result<OverlayDrawList, CompositorError> {
         let mut list = OverlayDrawList::new();
@@ -878,7 +893,7 @@ impl OverlayBaker {
             // already-bounded native path, the guard for any other producer),
             // and the shaped block is cached per tile so a held cue is never
             // re-shaped per tick.
-            match captions.get(&source_id) {
+            match captions(&source_id) {
                 Some(lines) if !lines.is_empty() => {
                     self.draw_tile_caption_cached(&mut list, i, rect, lines)?;
                 }
@@ -1009,7 +1024,24 @@ impl OverlayBaker {
         bitmaps: &HashMap<String, multiview_ffmpeg::caption::CueBitmap>,
         events: &HashMap<String, multiview_core::event_overlay::EventOverlay>,
     ) -> Result<OverlayDrawList, CompositorError> {
-        let mut list = self.draw_list(pts, dynamics, captions, bitmaps)?;
+        self.draw_with_text_and_events(
+            pts,
+            dynamics,
+            |id| captions.get(id).map(Vec::as_slice),
+            bitmaps,
+            events,
+        )
+    }
+
+    pub(crate) fn draw_with_text_and_events<'a>(
+        &mut self,
+        pts: MediaTime,
+        dynamics: &HashMap<String, TileDynamics>,
+        captions: impl Fn(&str) -> Option<&'a [String]>,
+        bitmaps: &HashMap<String, multiview_ffmpeg::caption::CueBitmap>,
+        events: &HashMap<String, multiview_core::event_overlay::EventOverlay>,
+    ) -> Result<OverlayDrawList, CompositorError> {
+        let mut list = self.draw_with_text(pts, dynamics, &captions, bitmaps)?;
         for index in 0..self.tiles.len() {
             let Some(tile) = self.tiles.get(index) else {
                 continue;
@@ -1030,7 +1062,7 @@ impl OverlayBaker {
             let top = geom.chip_height().saturating_add(geom.pad());
             let bottom_inset = geom.chip_height().saturating_add(geom.pad());
             let mut bottom = geom.height.saturating_sub(bottom_inset);
-            if let Some(lines) = captions.get(&tile.source_id) {
+            if let Some(lines) = captions(&tile.source_id) {
                 let size = f32_dim((geom.height / 16).clamp(12, 36));
                 let height =
                     u32_from_usize(lines.len()).saturating_mul(round_dim(size * 1.2).max(1));
