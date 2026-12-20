@@ -560,6 +560,16 @@ def port_free(port: int) -> bool:
     return True
 
 
+def apk_target(badging: str) -> int:
+    """Read the packaged app's target, not the compile SDK or AVD image API."""
+    packages = [line for line in badging.splitlines() if line.startswith("package:")]
+    targets = [line for line in badging.splitlines() if line.startswith("targetSdkVersion:")]
+    match = re.fullmatch(r"targetSdkVersion:'([1-9][0-9]{0,2})'", targets[0]) if len(targets) == 1 else None
+    if len(packages) != 1 or not packages[0].startswith(f"package: name='{es.APP_ID}' ") or not match:
+        raise cc.fail("expected one numeric target SDK for the Conspect APK")
+    return int(match.group(1))
+
+
 def release_is_fixture_free(apk: pathlib.Path) -> None:
     """The release APK must hold no fixture class in any dex and no fixture activity in its manifest."""
     with zipfile.ZipFile(apk) as archive:
@@ -1623,6 +1633,11 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
     signed, release = cc.sign_release(sdk, work)
     release_is_fixture_free(signed)
     debug_sha = hashlib.sha256(DEBUG_APK.read_bytes()).hexdigest()
+    aapt = str(sdk / "build-tools" / cc.BUILD_TOOLS / "aapt2")
+    release_target = apk_target(cc.tool(aapt, "dump", "badging", str(signed)))
+    debug_target = apk_target(cc.tool(aapt, "dump", "badging", str(DEBUG_APK)))
+    if release_target != debug_target:
+        raise cc.fail("release and debug APK targets differ")
     os.environ["ANDROID_AVD_HOME"] = str(work / "avd")
     (work / "avd").mkdir()
     subprocess.run([str(sdk / "cmdline-tools/latest/bin/avdmanager"), "create", "avd", "-n", f"conspect-{form}-ci",
@@ -1670,8 +1685,9 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
             return ({"accept_input_instrumentation": instrumented} if instrumented else {}) | {
                 "head_sha": head, "run_url": os.environ.get("RUN_URL", ""), "form_factor": form,
                 "observed_device": observed | {"form_matches_app_rule": True}, "launcher": launcher,
-                "release_build": release | {"fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": release_shots},
-                "debug_build": {"variant": DEBUG_VARIANT, "apk_sha256": debug_sha},
+                "release_build": release | {"fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": release_shots,
+                                            "target_sdk": release_target},
+                "debug_build": {"variant": DEBUG_VARIANT, "apk_sha256": debug_sha, "target_sdk": debug_target},
                 "system_image": {"package": profile["image"], "revision": image.get("Pkg.Revision", "")},
                 "emulator_revision": cc.properties(sdk / "emulator/source.properties").get("Pkg.Revision", ""),
                 "device": {"avd_profile": profile["device"], "api": device.shell("getprop", "ro.build.version.sdk"),
@@ -1803,8 +1819,10 @@ def require_builds(record: dict, form: str, shots: dict) -> None:
     """The release claim must be what it says (a fixture-free, non-Play, test-signed release) and the images must match it:
     only the release path shows real activities; every other shot shows the debug-only fixture activity."""
     release, debug = record["release_build"], record["debug_build"]
-    require_typed(release, RELEASE_KEYS, "release_build")
-    require_typed(debug, {"variant": str, "apk_sha256": str}, "debug_build")
+    require_typed(release, RELEASE_KEYS | {"target_sdk": int}, "release_build")
+    require_typed(debug, {"variant": str, "apk_sha256": str, "target_sdk": int}, "debug_build")
+    if not 1 <= release["target_sdk"] == debug["target_sdk"] <= 999:
+        raise cc.fail("missing or inconsistent APK target SDK")
     hashes = [release["test_certificate_sha256"], release["unsigned_apk_sha256"], release["signed_apk_sha256"], debug["apk_sha256"]]
     if (release["variant"] != "release" or release["debuggable"] or release["play_build"] or release["signer"] != TEST_SIGNER
             or release["fixture_in_dex_or_manifest"] or debug["variant"] != DEBUG_VARIANT
