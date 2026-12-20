@@ -38,9 +38,16 @@ def check_privacy(root, app):
             'backup or cleartext opt-out missing')
     for provider in app.findall('provider'):
         require(provider.get(A+'exported') == 'false', 'provider not explicitly private')
+    iso_prefixes = ('.iso.', APP+'.iso.')
+    for component in app:
+        if component.tag not in ('activity', 'activity-alias', 'service', 'receiver'):
+            continue
+        if component.get(A+'name', '').startswith(iso_prefixes):
+            require(component.get(A+'exported') == 'false' and not component.findall('intent-filter'),
+                    'unexpected ISO entry point')
     for alias in app.findall('activity-alias'):
         target = alias.get(A+'targetActivity', '')
-        require(not target.startswith(('.iso.', APP+'.iso.')), 'unexpected ISO alias')
+        require(not target.startswith(iso_prefixes), 'unexpected ISO alias')
 
 
 def check_manifest(data):
