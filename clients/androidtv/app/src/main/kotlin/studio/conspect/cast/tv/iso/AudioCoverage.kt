@@ -31,6 +31,7 @@ internal class AudioCoverage {
 
     fun audio(pts: Long) {
         packets++
+        val prior = previous
         if (pts <= previous || pts < 0) valid = false
         previous = pts
         if (!valid || pts >= last) return
@@ -41,7 +42,16 @@ internal class AudioCoverage {
         // Clip both edges before adding it to the sample budget. Scale only bounded
         // packet offsets, never absolute timestamps or the whole picture span.
         val inside = minOf(64_000L, (next - pts) * 3) - (first - pts).coerceAtLeast(0L) * 3
-        val thirds = inside + remainingThirds
+        // Equal-duration packets can extend the previous interval by at most their
+        // start delta. Preserve the normal 21,333/21,334 us timestamp alternation,
+        // but never let a larger overlap replenish the sample budget elsewhere.
+        val delta = if (prior < 0) 21_334L else pts - prior
+        val added = if (delta < 21_333L) {
+            // A second packet clipped at the last picture may add nothing at all.
+            val extension = minOf(64_000L, (next - pts) * 3) - (64_000L - delta * 3)
+            minOf(inside, extension.coerceAtLeast(0L))
+        } else inside
+        val thirds = added + remainingThirds
         budgetUs += minOf(thirds / 3, last - first - budgetUs)
         remainingThirds = thirds % 3
         supplied += (next - maxOf(first, end, pts)).coerceAtLeast(0L)
