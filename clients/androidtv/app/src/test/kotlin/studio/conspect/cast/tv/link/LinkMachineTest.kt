@@ -140,6 +140,30 @@ class LinkMachineTest {
         for (t in all) { assertNull(t.state.active); assertTrue(t.effects.none { it is LinkEffect.StartCapture }) }
     }
 
+    @Test fun bootDropsPendingApprovalAndItsReadingEvidence() {
+        val boot = step(LinkFixtures.reviewedAll(), LinkEvent.Booted)
+        assertTrue(boot.effects.isEmpty())
+        assertNull(boot.state.offer)
+        assertTrue(boot.state.reviewed.isEmpty())
+        assertFalse(boot.state.canAccept)
+        val accept = step(boot.state, LinkEvent.Accept)
+        assertTrue(accept.effects.isEmpty())
+        assertNull(accept.state.grant)
+    }
+
+    @Test fun bootClearsSelectionsAndPresenceButKeepsDenialsAndRevocations() {
+        val live = step(selectedBoth(), LinkEvent.Start("inst-a", true)).state
+        val denied = step(live, LinkEvent.PermissionResult(mic, false)).state
+        for (before in listOf(live, denied)) {
+            val boot = step(before.copy(revokedApprovals = setOf("old")), LinkEvent.Booted)
+            assertTrue(boot.effects.isEmpty())
+            assertEquals(LinkState(grant = before.grant, denied = before.denied, revokedApprovals = setOf("old")), boot.state)
+            val fresh = step(boot.state, LinkEvent.InventoryChanged(LinkFixtures.inventory)).state
+            assertEquals(listOf<LinkEffect>(LinkEffect.Refused(Refusal.NOTHING_SELECTED)),
+                step(fresh, LinkEvent.Start("inst-a", true)).effects)
+        }
+    }
+
     private fun selectedBoth(): LinkState {
         var s = LinkFixtures.linked()
         s = step(s, LinkEvent.Select(camera, true)).state
