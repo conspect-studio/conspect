@@ -80,6 +80,8 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 scenario.onActivity {
                     if (silent) check(!controller.state.microphone && controller.latestPeak() == null)
                     else check(checkNotNull(controller.latestPeak()) in 0..32768)
+                    if (recordOnly || survivor == Survivor.SILENT) check(capture.livePeak() == null)
+                    else check(checkNotNull(capture.livePeak()) in 0..32768)
                 }
                 val evidence: String
                 if (isoFirst) {
@@ -110,7 +112,9 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                         SystemClock.sleep(3)
                     }
                     if (survivor == null) {
+                        check(checkNotNull(capture.livePeak()) in 0..32768)
                         capture.stopLiveMic()
+                        check(capture.livePeak() == null)
                         check(videoWithoutMic.await(5, SECONDS))
                         val videoOnly = sink.decodedCount()
                         while (sink.decodedCount() - videoOnly < 5) {
@@ -121,10 +125,11 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                         evidence = "$live,$frozen,$after,${videoOnly - initial},${sink.decodedCount() - videoOnly}"
                     } else {
                         val frames = if (micSurvives) {
+                            check(checkNotNull(capture.livePeak()) in 0..32768)
                             sink.sourceCounters() // Require the previously detached video route to remain quiet.
                             0
                         } else {
-                            check(!capture.micAllowed() && capture.poll(pcm) == null && after == 0L)
+                            check(!capture.micAllowed() && capture.poll(pcm) == null && capture.livePeak() == null && after == 0L)
                             sink.decodedCount() - initial
                         }
                         evidence = "$live,$frozen,$after,$frames"
@@ -155,6 +160,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 }
                 check(closed.await(60, SECONDS))
                 check(!capture.micAllowed() && capture.poll(pcm) == null)
+                check(capture.livePeak() == null)
                 sink.assertGate(false)
                 val result = checkNotNull(saved)
                 check(result.outcome == IsoOutcome.SAVED)

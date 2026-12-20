@@ -27,6 +27,8 @@ internal interface SecondaryAudio {
     val orderedSamples: Long
     fun stopLiveMic()
     fun micAllowed(): Boolean
+    /** Local source level only. A reading is not evidence of network delivery. */
+    fun livePeak(): Int?
     fun poll(out: ShortArray): MicChunk?
 }
 

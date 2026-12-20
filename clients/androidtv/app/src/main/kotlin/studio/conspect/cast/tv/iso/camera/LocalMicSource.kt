@@ -65,10 +65,23 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, pri
     private var filled = 0
     private var total = 0L
     private var sealedAt: Long? = null
-    // Aggregate only admitted ISO samples. No additional PCM storage or UI-side reads.
-    private var windowStart = 0L
-    private var peakAt = 0L
-    private var peak = -1
+    // Read each admitted chunk once, but retire destination levels independently.
+    private class Meter {
+        private var windowStart = 0L
+        private var peakAt = 0L
+        private var peak = -1
+        fun clear() { peak = -1 }
+        fun read(now: Long) = peak.takeIf { it >= 0 && now - peakAt in 0..1000L }
+        fun add(value: Int, now: Long) {
+            if (peak < 0 || now - windowStart !in 0 until 200L) {
+                windowStart = now
+                peak = value
+            } else peak = maxOf(peak, value)
+            peakAt = now
+        }
+    }
+    private val recordingLevel = Meter()
+    private val secondaryLevel = Meter()
     private var started = false
     @Volatile var reason: IsoReason? = null
         private set
@@ -95,13 +108,14 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, pri
 
     private fun clearLive() {
         live = false
+        secondaryLevel.clear()
         latest.fill(0)
         filled = 0
     }
 
     private fun clearIso(cause: IsoReason) {
         val queue = iso ?: return
-        peak = -1
+        recordingLevel.clear()
         queue.clear()
         iso = null
         isoReason = cause
@@ -118,7 +132,7 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, pri
     @Synchronized fun sealIso(): Long? {
         if (iso == null || !started) return null
         if (sealedAt == null) sealedAt = total
-        peak = -1
+        recordingLevel.clear()
         if (!live && reason == null) reason = IsoReason.STOPPED
         return sealedAt
     }
@@ -146,30 +160,19 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, pri
         return synchronized(this) { iso?.poll(out) }
     }
 
-    fun isoPeak(now: Long): Int? {
-        if (!allowed()) return null
-        return synchronized(this) {
-            if (peak < 0 || now - peakAt !in 0..1000L) null else peak
-        }
-    }
-
-    private fun updatePeak(input: ShortArray, count: Int, now: Long) {
-        if (peak < 0 || now - windowStart !in 0 until 200L) {
-            windowStart = now
-            peak = 0
-        }
-        for (index in 0 until count) peak = maxOf(peak, kotlin.math.abs(input[index].toInt()))
-        peakAt = now
-    }
+    fun isoPeak(now: Long) = if (allowed()) synchronized(this) { recordingLevel.read(now) } else null
+    fun livePeak(now: Long) = if (allowed()) synchronized(this) { secondaryLevel.read(now) } else null
 
     fun offer(input: ShortArray, count: Int, now: Long = 0L): Boolean {
         if (!allowed()) return false
         return synchronized(this) {
             if (!started || reason != null) return false
             require(count in 1..latest.size)
+            var level = 0
+            for (index in 0 until count) level = maxOf(level, kotlin.math.abs(input[index].toInt()))
             val queue = iso
             if (sealedAt == null && queue != null) {
-                if (queue.append(input, count)) updatePeak(input, count, now)
+                if (queue.append(input, count)) recordingLevel.add(level, now)
                 else {
                     clearIso(IsoReason.ERROR)
                     if (!live) {
@@ -179,6 +182,7 @@ internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, pri
                 }
             }
             if (live) {
+                secondaryLevel.add(level, now)
                 input.copyInto(latest, endIndex = count)
                 latest.fill(0, count)
                 filled = count
@@ -245,6 +249,7 @@ internal class LocalMicSource private constructor(
     fun stopLive() = buffer.stopLive()
     fun pollIso(out: ShortArray) = buffer.pollIso(out)
     fun isoPeak() = buffer.isoPeak(SystemClock.elapsedRealtime())
+    fun livePeak() = buffer.livePeak(SystemClock.elapsedRealtime())
     fun isoAllowed() = buffer.isoAllowed()
     val isoReason get() = buffer.isoReason
     fun sealIso() = buffer.sealIso()

@@ -54,6 +54,7 @@ internal class SilentVideoCapture(context: Context, private val video: LocalLive
     override val orderedSamples get() = 0L
     override fun stopLiveMic() { revoked.set(true); source?.stopLive() }
     override fun micAllowed() = !revoked.get() && source?.allowed() == true
+    override fun livePeak() = if (revoked.get()) null else source?.livePeak()
     override fun poll(out: ShortArray) = if (micAllowed()) source?.poll(out) else null
 
     fun open(options: IsoStart, started: () -> Unit, finished: (IsoResult) -> Unit): IsoStop {
@@ -126,6 +127,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         source?.stopLive()
     }
     override fun micAllowed() = !micRevoked.get() && source?.allowed() == true
+    override fun livePeak() = if (micRevoked.get()) null else source?.livePeak()
     override fun poll(out: ShortArray) = if (micAllowed()) source?.poll(out) else null
 
     override fun open(cameraId: String, take: IsoClipStore.SharedTake, foreground: () -> Boolean,
