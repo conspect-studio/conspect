@@ -13,6 +13,7 @@ internal class AudioCoverage {
     private var previous = -1L
     private var end = -1L
     private var supplied = 0L
+    private var packetsInSpan = 0L
     private var valid = true
 
     fun video(pts: Long) {
@@ -27,6 +28,7 @@ internal class AudioCoverage {
         if (!valid || pts >= last) return
         // This recorder uses AAC-LC at 48 kHz: ceil(1024 * 1e6 / 48000) microseconds.
         val next = pts + minOf(21_334L, last - pts)
+        if (next > first) packetsInSpan++
         supplied += (next - maxOf(first, end, pts)).coerceAtLeast(0L)
         end = next
     }
@@ -35,7 +37,12 @@ internal class AudioCoverage {
         if (!valid || first >= last || supplied <= 0) return false
         val span = last - first
         // Flag gross omissions, not timing jitter. Short clips must still cover at least half.
-        return span - supplied <= minOf(500_000L, span / 2)
+        val required = span - minOf(500_000L, span / 2)
+        // Keep the rounded union for timestamp jitter, but never credit more samples
+        // than the overlapping packets contain. Three AAC packets span exactly 64 ms.
+        // Divide first so even a malformed near-Long.MAX_VALUE span cannot overflow.
+        val neededPackets = required / 64_000L * 3 + (required % 64_000L * 3 + 63_999L) / 64_000L
+        return supplied >= required && packetsInSpan >= neededPackets
     }
 }
 
