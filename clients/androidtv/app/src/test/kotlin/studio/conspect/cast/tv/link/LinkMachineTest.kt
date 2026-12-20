@@ -351,6 +351,25 @@ class LinkMachineTest {
         assertEquals(Refusal.REVOKED, (rev.effects.single() as LinkEffect.Refused).why)
     }
 
+    @Test fun delayedStartCannotShareBehindPendingExpansionOrBackCard() {
+        val pending = step(selectedBoth(), LinkEvent.OfferReceived(more)).state
+        val read = step(pending, LinkEvent.ItemsRevealed(more.reviewItems().toSet())).state
+        val start = LinkEvent.Start("inst-a", true)
+        for (state in listOf(pending, read, step(read, LinkEvent.Back(BackKind.TV)).state,
+            step(read, LinkEvent.Back(BackKind.PHONE)).state)) {
+            val blocked = step(state, start)
+            assertEquals(listOf<LinkEffect>(LinkEffect.Refused(Refusal.BUSY)), blocked.effects)
+            assertEquals(state, blocked.state)
+            assertNull(blocked.state.active)
+        }
+        for (decision in listOf(LinkEvent.Accept, LinkEvent.Reject)) {
+            val resolved = step(read, decision)
+            assertNull(resolved.state.active)
+            assertTrue(resolved.effects.none { it is LinkEffect.StartCapture })
+            assertEquals("inst-a", step(resolved.state, start).state.active?.instanceId)
+        }
+    }
+
     @Test fun backFromThatOfferDoesNotRestartSharing() {
         val pending = step(sharing(), LinkEvent.OfferReceived(more)).state
         val t = step(pending, LinkEvent.Back(BackKind.PHONE))
