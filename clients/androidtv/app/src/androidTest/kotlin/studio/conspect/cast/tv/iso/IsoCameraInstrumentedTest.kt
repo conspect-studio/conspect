@@ -155,7 +155,7 @@ class IsoCameraInstrumentedTest {
             dir.walkTopDown().none { it.extension == "mp4" }
         }
         check(noMedia())
-        val counters = IsoDualSink(videoOnly = true).use { sink ->
+        fun run(pause: Boolean): String = IsoDualSink(videoOnly = true).use { sink ->
             ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
                 val resumed = AtomicBoolean(false)
                 val started = CountDownLatch(1)
@@ -171,17 +171,28 @@ class IsoCameraInstrumentedTest {
                 }
                 monitor.addLifecycleCallback(callback)
                 try {
-                    scenario.onActivity {
+                    scenario.reviewOnlyCamera {
                         check(monitor.getLifecycleStageOf(it) == Stage.RESUMED)
+                        check(context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED)
                         resumed.set(true)
                         source = LocalVideoSource.startFromLocalAction(context, camera, resumed::get, sink.begin(),
                             started::countDown) { result -> reason.set(result); closed.countDown() }
                     }
                     check(started.await(30, SECONDS))
                     sink.awaitFrames()
-                    check(noMedia() && reason.get() == null)
-                    sink.detach()
-                    check(closed.await(10, SECONDS) && reason.get() == IsoReason.STOPPED)
+                    check(noMedia() && reason.get() == null && context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED)
+                    if (pause) {
+                        scenario.moveToState(Lifecycle.State.CREATED)
+                        check(!resumed.get())
+                        sink.awaitDetached()
+                    } else sink.detach()
+                    check(closed.await(10, SECONDS))
+                    check(reason.get() == if (pause) IsoReason.FOREGROUND_LOST else IsoReason.STOPPED)
+                    if (pause) {
+                        scenario.moveToState(Lifecycle.State.RESUMED)
+                        android.os.SystemClock.sleep(500)
+                        sink.assertGate(false)
+                    }
                     check(noMedia() && context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED)
                     sink.sourceCounters()
                 } finally {
@@ -190,7 +201,12 @@ class IsoCameraInstrumentedTest {
                 }
             }
         }
-        instrumentation.sendStatus(2, Bundle().apply { putString("iso_source", "$counters,no-file,no-mic,closed") })
+        val stopped = run(false)
+        val paused = run(true)
+        instrumentation.sendStatus(2, Bundle().apply {
+            putString("iso_source", "$stopped,no-file,no-mic,closed")
+            putString("iso_source_pause", "$paused,no-file,no-mic,resumed-idle")
+        })
     }
 
     private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(

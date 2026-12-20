@@ -135,6 +135,11 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
             stage("dual-detach")
             instrumentation.runOnMainSync { revoke() }
         }
+        awaitDetached()
+    }
+
+    /** A lifecycle stop must retire the source by itself. Do not inject a second stop. */
+    fun awaitDetached() {
         check(!live.acceptingFrames && detached.await(15, SECONDS) && confirmed.get())
         // The first MP4 frame cannot predate begin(). This overestimates the detach offset on the clip timeline.
         detachUs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1000

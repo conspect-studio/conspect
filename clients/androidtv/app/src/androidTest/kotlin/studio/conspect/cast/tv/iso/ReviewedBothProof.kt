@@ -15,25 +15,25 @@ import studio.conspect.cast.tv.link.ShellActivity
  * not from a saved selection or the instrumentation thread. */
 internal fun ActivityScenario<ShellActivity>.reviewBoth(record: Boolean, share: Boolean,
     submit: (ShellActivity, CaptureChoice.Selection) -> Unit) {
-    reviewSensors(both = true, record, share, submit)
+    reviewSensors(CaptureChoice.Selection(true, share, true, record), submit)
 }
 
 internal fun ActivityScenario<ShellActivity>.reviewOnlyMic(submit: (ShellActivity) -> Unit) {
-    reviewSensors(both = false, record = false, share = true) { host, selection ->
-        check(selection == CaptureChoice.Selection(shareMic = true))
-        submit(host)
-    }
+    reviewSensors(CaptureChoice.Selection(shareMic = true)) { host, _ -> submit(host) }
 }
 
-private fun ActivityScenario<ShellActivity>.reviewSensors(both: Boolean, record: Boolean, share: Boolean,
+internal fun ActivityScenario<ShellActivity>.reviewOnlyCamera(submit: (ShellActivity) -> Unit) {
+    reviewSensors(CaptureChoice.Selection(shareCamera = true)) { host, _ -> submit(host) }
+}
+
+private fun ActivityScenario<ShellActivity>.reviewSensors(expected: CaptureChoice.Selection,
     submit: (ShellActivity, CaptureChoice.Selection) -> Unit) {
     val ins = InstrumentationRegistry.getInstrumentation()
     var submitted = false
     onActivity { host ->
-        val camera = if (both) "rear camera" else ""
-        CaptureChoiceView(host, both, camera, "Test only · Local sink", "Synthetic AVD") { selection ->
-            check(!submitted && selection.shareCamera == both && selection.saveCamera == both)
-            check(selection.shareMic == share && selection.recordMic == record)
+        val camera = if (expected.shareCamera) "rear camera" else ""
+        CaptureChoiceView(host, expected.saveCamera, camera, "Test only · Local sink", "Synthetic AVD") { selection ->
+            check(!submitted && selection == expected)
             submitted = true
             submit(host, selection)
         }.show()
@@ -64,12 +64,14 @@ private fun ActivityScenario<ShellActivity>.reviewSensors(both: Boolean, record:
             if (!clicked) SystemClock.sleep(50)
         }
     }
-    if (both) {
-        focusedClick("Share rear camera · Off", true)
-        focusedClick("Save rear camera here · Off", true)
-    }
-    if (share) focusedClick("Share microphone · Off", true)
-    if (record) focusedClick("Record microphone · Off", true)
-    focusedClick(if (both) "Start sharing and recording" else "Share microphone", false)
+    if (expected.shareCamera) focusedClick("Share rear camera · Off", true)
+    if (expected.saveCamera) focusedClick("Save rear camera here · Off", true)
+    if (expected.shareMic) focusedClick("Share microphone · Off", true)
+    if (expected.recordMic) focusedClick("Record microphone · Off", true)
+    focusedClick(when {
+        expected.saveCamera -> "Start sharing and recording"
+        expected.shareCamera -> "Share camera"
+        else -> "Share microphone"
+    }, false)
     check(submitted)
 }

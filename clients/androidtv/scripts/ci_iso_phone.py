@@ -406,14 +406,18 @@ def instrument_video_only(device: cs.OwnedDevice) -> dict:
                           '-e', 'isoDual', 'video-only', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
                           timeout=180)
     parse_takes(output, False, [], extra_statuses=1)
-    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_source=([^\r\n]*)', output, re.M)
-    if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,10},){4}no-file,no-mic,closed', rows[0]):
-        raise cc.fail('invalid local video-only result')
-    accepted, encoded, decoded, span = map(int, rows[0].split(',')[:4])
-    if not (accepted >= 10 and 3 <= decoded <= encoded <= accepted and encoded >= 5 and span >= 100_000):
-        raise cc.fail('insufficient local video-only decode')
-    return dict(accepted=accepted, encoded=encoded, decoded=decoded, span_us=span, private_mp4=False,
-                microphone_granted=False, closed=True)
+
+    def counters(key, terminal):
+        rows = re.findall(r'^INSTRUMENTATION_STATUS: ' + key + r'=([^\r\n]*)', output, re.M)
+        if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,10},){4}no-file,no-mic,' + terminal, rows[0]):
+            raise cc.fail('invalid local video-only result')
+        accepted, encoded, decoded, span = map(int, rows[0].split(',')[:4])
+        if not (accepted >= 10 and 3 <= decoded <= encoded <= accepted and encoded >= 5 and span >= 100_000):
+            raise cc.fail('insufficient local video-only decode')
+        return dict(accepted=accepted, encoded=encoded, decoded=decoded, span_us=span)
+
+    return dict(**counters('iso_source', 'closed'), private_mp4=False, microphone_granted=False, closed=True,
+                paused=counters('iso_source_pause', 'resumed-idle'), resumed_idle_ms=500)
 
 
 def instrument_dual(device: cs.OwnedDevice, *, loss: bool = False) -> dict:
