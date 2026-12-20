@@ -30,6 +30,22 @@ microphone level when enabled, and separate stop controls on the **actual** buil
 Record missing controls as failures of the relevant product check. Do not use an
 instrumentation command, a fixture or a remote event to start a physical take.
 
+### Distinguish two and three camera outputs
+
+For each Both run, record whether a live camera preview was requested during
+capture, not just shown before Start. Record the actual Camera2 output count and
+whether the moving target advances in the preview, the decoded local file and
+the authorized receiver. A two-output run (recording and sharing) cannot qualify
+a third preview output. A local encoder test cannot establish receiver delivery.
+
+The current direct-surface path requires API 29 or later and an affirmative
+`isSessionConfigurationSupported` result for three outputs. Record a negative
+answer, exception or missing query separately from a session that configured but
+failed to deliver frames. Do not silently drop an output to obtain a pass. If
+the configuration cannot be observed, leave that profile **not tested**. After
+each independent Stop, verify fresh motion on the surviving destination and
+note whether an active preview continued. Do not count a frozen frame as motion.
+
 ## Plan space before capture
 
 The requested local profile is 1280×720 AVC, nominal 30 fps, 5,000,000 bit/s,
