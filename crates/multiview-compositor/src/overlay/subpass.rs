@@ -1346,7 +1346,30 @@ pub fn apply_overlays_to_nv12(
     list: &OverlayDrawList,
     canvas: CanvasColor,
 ) -> Result<Nv12Image> {
-    apply_overlays_with_limit(image, list, canvas, 1024)
+    apply_overlays_with_limit(image, list, canvas, 1024, None)
+}
+
+/// Per-stream output storage. A held output is never recycled or waited on.
+#[derive(Default)]
+pub struct OverlayOutputPool(crate::pipeline::ScratchPool);
+
+impl OverlayOutputPool {
+    /// Share only an exact opaque no-op; otherwise return a private output.
+    ///
+    /// # Errors
+    /// Propagates blend and geometry errors as in [`apply_overlays_to_nv12`].
+    pub fn bake(
+        &self,
+        image: &std::sync::Arc<Nv12Image>,
+        list: &OverlayDrawList,
+        canvas: CanvasColor,
+    ) -> Result<std::sync::Arc<Nv12Image>> {
+        if list.is_empty() && image.color() == canvas.output_tag() && image.alpha_plane().is_none()
+        {
+            return Ok(std::sync::Arc::clone(image));
+        }
+        apply_overlays_with_limit(image, list, canvas, 1024, Some(&self.0)).map(std::sync::Arc::new)
+    }
 }
 
 #[allow(clippy::too_many_lines)] // Shared production and small-budget test path.
@@ -1355,6 +1378,7 @@ fn apply_overlays_with_limit(
     list: &OverlayDrawList,
     canvas: CanvasColor,
     max_primitives: usize,
+    pool: Option<&crate::pipeline::ScratchPool>,
 ) -> Result<Nv12Image> {
     const COALESCE_LIMIT: usize = 64;
     let width = image.width();
@@ -1389,11 +1413,6 @@ fn apply_overlays_with_limit(
             canvas_pixels,
         );
     }
-
-    // Start from the input planes verbatim (exact passthrough); only the dirty
-    // region is overwritten below.
-    let mut y_plane = image.y_plane().to_vec();
-    let mut uv_plane = image.uv_plane().to_vec();
 
     // Coalesce intersecting, even-aligned primitive footprints only when their
     // bounding rectangle adds little area. Distant labels and meters retain
@@ -1431,10 +1450,23 @@ fn apply_overlays_with_limit(
             canvas_pixels,
         );
     }
+    // Lease only after all full-reference exits. Untouched pixels pass through
+    // verbatim, even if the previous tenant had completely different ink.
+    let mut output = match pool {
+        Some(pool) => pool.copy_for_bake(image)?,
+        None => Nv12Image::new(
+            width,
+            height,
+            image.y_plane().to_vec(),
+            image.uv_plane().to_vec(),
+            color,
+        )?,
+    };
     if rects.is_empty() {
         // Nothing lands on the canvas: the bake is a no-op (planes unchanged).
-        return Nv12Image::new(width, height, y_plane, uv_plane, canvas.output_tag());
+        return Ok(output);
     }
+    let (y_plane, uv_plane) = output.planes_mut();
 
     // Seed a linear accumulator over the dirty rects only, decoding with the SAME
     // transcendental oracle the reference uses (no LUT: the overlay footprint is
@@ -1478,12 +1510,12 @@ fn apply_overlays_with_limit(
             canvas,
             w,
             workers,
-            &mut y_plane,
-            &mut uv_plane,
+            y_plane,
+            uv_plane,
         )?;
     }
 
-    Nv12Image::new(width, height, y_plane, uv_plane, canvas.output_tag())
+    Ok(output)
 }
 
 /// Below this many pixels a rect's thread-spawn overhead outweighs the win, so
@@ -2071,10 +2103,63 @@ mod dirty_rects_tests {
                 color: OverlayColor::new(0.3, 0.7, 0.2, 0.25),
             });
         }
-        let actual = apply_overlays_with_limit(&image, &list, canvas, 4).expect("fallback");
+        let actual = apply_overlays_with_limit(&image, &list, canvas, 4, None).expect("fallback");
         let reference = apply_overlays_to_nv12_reference(&image, &list, canvas).expect("oracle");
         assert_eq!(actual.y_plane(), reference.y_plane());
         assert_eq!(actual.uv_plane(), reference.uv_plane());
+    }
+
+    #[test]
+    fn pooled_frames_reseed_every_byte_without_rewriting_retained_outputs() {
+        use std::sync::Arc;
+        let canvas = CanvasColor::default();
+        let pool = super::OverlayOutputPool::default();
+        let mut held = Vec::new();
+        for tick in 0_u8..=255 {
+            let image = Arc::new(
+                Nv12Image::solid(48, 32, tick, 255 - tick, tick, canvas.output_tag()).unwrap(),
+            );
+            let mut list = OverlayDrawList::new();
+            list.push(rect(i32::from(tick % 32), 4, 12, 12));
+            if tick % 16 == 0 {
+                for _ in 0..5 {
+                    list.push(rect(0, 0, 48, 32));
+                }
+            }
+            let expected = super::apply_overlays_to_nv12(&image, &list, canvas).unwrap();
+            let out = pool.bake(&image, &list, canvas).unwrap();
+            assert_eq!(out.y_plane(), expected.y_plane());
+            assert_eq!(out.uv_plane(), expected.uv_plane());
+            assert_ne!(out.publication_id(), image.publication_id());
+            if tick % 32 == 1 {
+                held.push((out, expected));
+            }
+        }
+        assert_eq!(held.len(), 8);
+        assert_eq!(
+            pool.0.alloc_count(),
+            18,
+            "eight retained pairs and one spare"
+        );
+        for (out, expected) in held {
+            assert_eq!(out.y_plane(), expected.y_plane());
+            assert_eq!(out.uv_plane(), expected.uv_plane());
+        }
+    }
+
+    #[test]
+    fn empty_alpha_input_still_produces_opaque_output() {
+        use std::sync::Arc;
+        let canvas = CanvasColor::default();
+        let image = Nv12Image::solid(4, 2, 50, 120, 140, canvas.output_tag()).unwrap();
+        let alpha = Arc::new(crate::pipeline::AlphaPlanePool::default());
+        let image = Arc::new(alpha.attach(image, &[32; 8]).unwrap());
+        let output = super::OverlayOutputPool::default()
+            .bake(&image, &OverlayDrawList::new(), canvas)
+            .unwrap();
+        assert!(output.alpha_plane().is_none());
+        assert_eq!(output.y_plane(), image.y_plane());
+        assert_eq!(output.uv_plane(), image.uv_plane());
     }
 
     fn green() -> OverlayColor {

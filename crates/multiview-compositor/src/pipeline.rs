@@ -519,7 +519,7 @@ impl Nv12Image {
 
     /// Build an NV12 image whose output planes return to `plane_return` on drop.
     /// Geometry validation is identical to [`Nv12Image::new`]; this private
-    /// constructor is used only by the persistent CPU compositor's plane lease.
+    /// constructor is used by the CPU compositor and overlay plane leases.
     fn new_pooled(
         width: u32,
         height: u32,
@@ -1033,6 +1033,26 @@ pub(crate) struct ScratchPool {
 }
 
 impl ScratchPool {
+    /// Start an opaque overlay output with independent, fully overwritten
+    /// planes. Reuse storage, never publication identity or history charges.
+    #[cfg(feature = "overlay")]
+    pub(crate) fn copy_for_bake(&self, image: &Nv12Image) -> Result<Nv12Image> {
+        let copy = |slot, source: &[u8]| {
+            let mut plane = Self::take_spare(&self.planes, slot, source.len(), &self.alloc_count);
+            plane.clear();
+            plane.extend_from_slice(source);
+            plane
+        };
+        Nv12Image::new_pooled(
+            image.width(),
+            image.height(),
+            copy(&self.planes.y, image.y_plane()),
+            copy(&self.planes.uv, image.uv_plane()),
+            image.color(),
+            Arc::clone(&self.planes),
+        )
+    }
+
     /// The number of scratch (re)allocations made since construction. Steady-
     /// state ticks must not increase this.
     #[must_use]
@@ -1081,13 +1101,26 @@ impl ScratchPool {
         len: usize,
         counter: &AtomicU64,
     ) -> Vec<u8> {
+        let mut plane = Self::take_spare(planes, slot, len, counter);
+        plane.resize(len, 0);
+        plane.fill(0);
+        plane
+    }
+
+    // Contents and length are unspecified. Caller must initialize every byte.
+    fn take_spare(
+        planes: &PlaneReturn,
+        slot: &std::sync::Mutex<Vec<Vec<u8>>>,
+        len: usize,
+        counter: &AtomicU64,
+    ) -> Vec<u8> {
         let mut guard = match slot.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 planes.contended_leases.fetch_add(1, Ordering::Relaxed);
                 counter.fetch_add(1, Ordering::Relaxed);
-                return vec![0; len];
+                return Vec::new();
             }
         };
         // Keep the spare list's own capacity for PLANE_SPARES entries so a
@@ -1097,12 +1130,10 @@ impl ScratchPool {
         }
         let taken = guard.pop();
         drop(guard);
-        let mut plane = taken.unwrap_or_default();
+        let plane = taken.unwrap_or_default();
         if plane.capacity() < len {
             counter.fetch_add(1, Ordering::Relaxed);
         }
-        plane.resize(len, 0);
-        plane.fill(0);
         plane
     }
 }

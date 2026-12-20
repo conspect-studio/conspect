@@ -7809,6 +7809,7 @@ fn tile_activity(
 /// this is a zero-field identity baker (the canvas passes through unchanged).
 #[cfg(feature = "overlay")]
 struct StreamBaker {
+    outputs: multiview_compositor::overlay::subpass::OverlayOutputPool,
     baker: crate::overlays::OverlayBaker,
     canvas_color: CanvasColor,
     cadence: Rational,
@@ -7864,6 +7865,7 @@ impl StreamBaker {
         }
         let tile_snapshot = ctx.tile_spec_apply.load();
         Ok(Self {
+            outputs: multiview_compositor::overlay::subpass::OverlayOutputPool::default(),
             baker,
             tile_snapshot,
             live_meter_db: std::collections::HashMap::new(),
@@ -7943,8 +7945,6 @@ impl StreamBaker {
     /// # Errors
     /// Returns [`PipelineError::Engine`] if the baker/sub-pass rejects the canvas.
     fn bake(&mut self, item: &StreamItem) -> Result<Arc<Nv12Image>, PipelineError> {
-        use multiview_compositor::overlay::apply_overlays_to_nv12;
-
         // ADR-W022: pick up a live overlay-set change before drawing, so this
         // frame is baked entirely from one set (frame-boundary apply).
         self.refresh_overlays(item.canvas.width(), item.canvas.height());
@@ -8030,10 +8030,12 @@ impl StreamBaker {
                 &item.events,
             )
             .map_err(|e| PipelineError::Engine(format!("overlay draw: {e}")))?;
-        let overlaid = apply_overlays_to_nv12(&item.canvas, &list, self.canvas_color)
+        let overlaid = self
+            .outputs
+            .bake(&item.canvas, &list, self.canvas_color)
             .map_err(|e| PipelineError::Engine(format!("overlay blend: {e}")))?;
         self.publish_aux_signals(item);
-        Ok(Arc::new(overlaid))
+        Ok(overlaid)
     }
 
     /// Hand routed layouts the per-source signals this frame carries (live
@@ -28131,6 +28133,161 @@ mod live_overlay_bake_tests {
     /// An analog wall-clock overlay document centred in [`FACE`].
     fn analog_clock_doc() -> multiview_config::Overlay {
         analog_clock_at("clk", 200, 120, 40)
+    }
+
+    #[test]
+    fn empty_bake_shares_planes_and_keeps_aux_current_through_live_edits() {
+        use crate::aux_overlays::{AuxSignalsPublisher, AuxSignalsSlot};
+        use crate::overlays::TileFault;
+        use multiview_framestore::SwapCell;
+        use std::sync::atomic::AtomicBool;
+        let slot = crate::live_overlays::overlay_apply_slot(Vec::new());
+        let mut ctx = bake_context(&slot);
+        let signals: AuxSignalsSlot = Arc::new(SwapCell::new(Arc::default()));
+        ctx.aux_signals = Some(AuxSignalsPublisher::new(
+            Arc::clone(&signals),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(SwapCell::new(Arc::new(std::collections::HashSet::from([
+                "cam".into(),
+            ])))),
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let mut baker = StreamBaker::new(ctx).unwrap();
+        baker.baker = baker.baker.with_clock(None);
+        let mut input = item(0);
+        let clean = Arc::clone(&input.canvas);
+        let mut held = Vec::new();
+        for tick in 0..2048 {
+            input.tick_index = tick;
+            let fault = if tick % 2 == 0 {
+                TileFault::Frozen
+            } else {
+                TileFault::Black
+            };
+            input.faults.insert("cam".into(), fault);
+            let ink = tick % 128 == 63;
+            if ink || tick % 128 == 64 {
+                let _ = crate::live_overlays::publish_set(
+                    &slot,
+                    if ink {
+                        vec![analog_clock_doc()]
+                    } else {
+                        Vec::new()
+                    },
+                );
+            }
+            let out = baker.bake(&input).unwrap();
+            let aux = signals.load();
+            assert_eq!(aux.faults["cam"], fault);
+            assert_eq!(Arc::ptr_eq(&clean, &out), !ink);
+            if ink {
+                assert!(region_diff(&clean, &out, FACE) > 50);
+                held.push((out, aux));
+            } else {
+                assert_eq!(out.y_plane().as_ptr(), clean.y_plane().as_ptr());
+                assert_eq!(out.uv_plane().as_ptr(), clean.uv_plane().as_ptr());
+            }
+        }
+        assert!(clean.y_plane().iter().all(|&v| v == 16));
+        assert!(clean.uv_plane().iter().all(|&v| v == 128));
+        assert_eq!(held.len(), 16);
+        for (out, aux) in held {
+            assert!(region_diff(&clean, &out, FACE) > 50);
+            assert_eq!(aux.faults["cam"], TileFault::Black);
+        }
+    }
+
+    #[test]
+    fn empty_bake_still_converts_mismatched_range() {
+        use multiview_compositor::overlay::subpass::{
+            apply_overlays_to_nv12_reference, OverlayDrawList,
+        };
+        use multiview_core::color::ColorRange;
+        let slot = crate::live_overlays::overlay_apply_slot(Vec::new());
+        let mut baker = StreamBaker::new(bake_context(&slot)).unwrap();
+        baker.baker = baker.baker.with_clock(None);
+        let mut input = item(0);
+        let mut tag = input.canvas.color();
+        tag.range = ColorRange::Full;
+        input.canvas = Arc::new(Nv12Image::solid(320, 180, 0, 128, 128, tag).unwrap());
+        let expected = apply_overlays_to_nv12_reference(
+            &input.canvas,
+            &OverlayDrawList::new(),
+            CanvasColor::default(),
+        )
+        .unwrap();
+        let out = baker.bake(&input).unwrap();
+        assert!(!Arc::ptr_eq(&out, &input.canvas));
+        assert_ne!(out.y_plane(), input.canvas.y_plane());
+        assert_eq!(out.color(), expected.color());
+        assert_eq!(out.y_plane(), expected.y_plane());
+        assert_eq!(out.uv_plane(), expected.uv_plane());
+    }
+
+    #[test]
+    fn empty_bake_plane_cost_at_hd() {
+        hd_plane_cost(false);
+    }
+
+    #[test]
+    fn default_clock_bake_plane_cost_at_hd() {
+        hd_plane_cost(true);
+    }
+
+    fn hd_plane_cost(clock: bool) {
+        use std::io::Write as _;
+        let slot = crate::live_overlays::overlay_apply_slot(Vec::new());
+        let mut ctx = bake_context(&slot);
+        ctx.canvas_width = 1920;
+        ctx.canvas_height = 1080;
+        let mut input = item(0);
+        input.canvas = Arc::new(
+            Nv12Image::solid(1920, 1080, 36, 128, 128, ctx.canvas_color.output_tag()).unwrap(),
+        );
+        let mut baker = StreamBaker::new(ctx).unwrap();
+        if !clock {
+            baker.baker = baker.baker.with_clock(None);
+        }
+        let samples = if clock { 128 } else { 1024 };
+        let mut ns = Vec::with_capacity(1024);
+        let (mut bytes, mut count, mut reused) = (0, 0, 0);
+        for tick in 0..samples {
+            input.tick_index = tick;
+            let used = allocation_counter::measure(|| {
+                let start = std::time::Instant::now();
+                let output = std::hint::black_box(baker.bake(&input).unwrap());
+                ns.push(start.elapsed().as_nanos());
+                reused += usize::from(Arc::ptr_eq(&input.canvas, &output));
+            });
+            bytes += used.bytes_total;
+            count += used.count_total;
+        }
+        ns.sort_unstable();
+        let percentile = |q: usize| {
+            ns.get((q * ns.len()).div_ceil(1000) - 1)
+                .expect("nonempty timing sample")
+        };
+        writeln!(
+            std::io::stderr().lock(),
+            "hd clock={clock} reused={reused} count={count} bytes={bytes} p50={} p99={} p999={}",
+            percentile(500),
+            percentile(990),
+            percentile(999)
+        )
+        .unwrap();
+        if clock {
+            assert_eq!(reused, 0);
+            assert!(
+                bytes < 1920 * 1080 * 32,
+                "steady clock must not allocate two full planes per tick"
+            );
+        } else {
+            assert_eq!(reused, 1024);
+            assert!(
+                bytes < 1920 * 1080,
+                "even one luma plane exceeds the entire run budget"
+            );
+        }
     }
 
     /// A frame baked from an EMPTY overlay set (the bare-canvas reference).
