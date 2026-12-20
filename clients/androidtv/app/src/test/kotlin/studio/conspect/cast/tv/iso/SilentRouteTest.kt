@@ -11,6 +11,28 @@ class SilentRouteTest {
     private val result = IsoResult(File("silent"), IsoReason.STOPPED, true)
     private val route = SilentRoute({ events.add("stopMic") }, { events.add("closed") })
 
+    @Test fun terminalMicLossRetiresItsControlAndDoesNotStrandRecordingStop() {
+        for (videoFirst in listOf(false, true)) {
+            events.clear()
+            var sharingStopped = false
+            val take = TakeStops({ sharingStopped }, { sharingStopped = true; events.add("last") }, { fail() })
+            val controls = BothControls(take, { events.add("video") }, { events.add("mic") }, true)
+            val silent = SilentRoute({}, { events.add("closed") }, controls::stopMic)
+            silent.micStarted()
+            if (videoFirst) controls.stopVideo()
+            silent.micClosed()
+            silent.micClosed()
+            assertFalse(controls.micRequested)
+            assertEquals(!videoFirst, controls.videoRequested)
+            assertEquals(videoFirst, sharingStopped)
+            controls.stopVideo()
+            assertTrue(controls.stopRecording())
+            assertEquals(if (videoFirst) listOf("video", "mic", "last") else listOf("mic", "video", "last"), events)
+            silent.cameraClosed(result)
+            assertEquals("closed", events.last())
+        }
+    }
+
     @Test fun noAudioConsentHasNoMicrophoneDependency() {
         route.cameraClosed(result)
         assertEquals(listOf("closed"), events)
