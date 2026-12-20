@@ -29,7 +29,7 @@ internal fun accountsForVideo(indexed: String?, written: Long) =
 
 /** MediaRecorder does not expose a packet counter. Compare against the private
  * AVC track's index when available, never sensor callbacks or nominal fps. */
-private fun indexedPictures(video: File): String? {
+internal fun indexedPictures(video: File): String? {
     if (Build.VERSION.SDK_INT < 28) return null
     val reader = MediaMetadataRetriever()
     try {
