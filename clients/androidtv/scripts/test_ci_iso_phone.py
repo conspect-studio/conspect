@@ -237,6 +237,18 @@ class IsoPhoneTests(unittest.TestCase):
             with self.assertRaises(es.Fail):
                 iso.instrument_mic_only(device)
 
+    def test_controller_requires_secondary_media_continuation_and_saved_picture(self):
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=BOTH_SAVED,true,4600000,720x1280\n'
+                'INSTRUMENTATION_STATUS: iso_both=30,25,22,500000,48000,198000,96000\n'
+                'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(iso.instrument_controller(device)['ordered_samples'], 198000)
+        for token in ['true', '720x1280', '22', '48000', '96000', '198000', 'BOTH_SAVED']:
+            device.shell.return_value = good.replace(token, '0')
+            with self.assertRaises(es.Fail):
+                iso.instrument_controller(device)
+
     def test_mux_needs_both_secondary_consumers_and_a_decoded_clip(self):
         steps = ''.join(f'INSTRUMENTATION_STATUS: iso_mux_stage={s}\nINSTRUMENTATION_STATUS_CODE: 2\n'
                         for s in ['open', 'camera', 'both', 'continued', 'released', 'muxed'])

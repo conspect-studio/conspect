@@ -62,6 +62,18 @@ class IsoClipStore(
 
     internal data class SharedTake(val id: String, val video: File, val audio: File)
 
+    /** Before handoff only. Never infer a silent clip from a failed mic recording. */
+    internal fun abandonShared(take: SharedTake, discard: Boolean) {
+        val dir = directory(take.id)
+        require(take.video == File(dir, VIDEO) && take.audio == File(dir, AUDIO))
+        check(File(dir, SHARED).regular() && dir.publishedNames().isEmpty() &&
+            listOf(MIC, SILENT, INCOMPLETE).none { File(dir, it).exists() })
+        if (discard) {
+            dir.clearStaging()
+            dir.delete()
+        } else check(File(dir, INCOMPLETE).createNewFile())
+    }
+
     /** Explicit mic opt-in only. Budget for combined inputs and a second copy during mux. */
     internal fun reserveShared(expectedBytes: Long): SharedTake {
         val dir = claim(expectedBytes, 2)

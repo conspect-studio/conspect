@@ -46,6 +46,106 @@ class IsoControllerTest {
     }
     private fun start() = controller.start("0", true, { visible })
 
+    private var stops = mutableListOf<IsoReason>()
+    private var sharedDone: ((BothResult) -> Unit)? = null
+    private lateinit var inputs: IsoClipStore.SharedTake
+    private var joins = 0
+    private fun both() {
+        controller.startBoth("0", { visible }, BothCapture { camera, take, enabled, started, done ->
+            check(camera == "0")
+            check(enabled())
+            inputs = take
+            sharedDone = done
+            started()
+            IsoStop { stops.add(it) }
+        })
+    }
+
+    private fun finishBoth(released: Boolean = true, ready: Boolean = true) {
+        inputs.video.writeText("picture")
+        inputs.audio.writeText("sound")
+        val video = IsoResult(inputs.video, IsoReason.STOPPED, true, released)
+        sharedDone!!(BothResult(video, ready) { v, a, out ->
+            joins++
+            out.writeText(v.readText() + a.readText())
+        })
+    }
+
+    @Test fun bothOwnsLibraryThroughReleaseAndPublishesOnlyCombinedBytes() {
+        both(); drain()
+        assertTrue(controller.state.recording && controller.state.microphone)
+        start(); drain()
+        assertTrue(sessions.isEmpty())
+        controller.stop()
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        finishBoth(); finishBoth()
+        assertTrue(controller.busy)
+        assertEquals(0, joins)
+        drain()
+        assertEquals(1, joins)
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+        assertEquals("picturesound", store.playbackFile(inputs.id).readText())
+        assertFalse(inputs.video.exists() || inputs.audio.exists())
+    }
+
+    @Test fun bothWatchReservesGrowingCopyAndFinalizesLowSpace() {
+        both(); drain()
+        java.io.RandomAccessFile(inputs.video, "rw").use { it.setLength(20L * 1024 * 1024) }
+        free = IsoCapacity.RESERVE + 30L * 1024 * 1024
+        timers.remove().run(); drain()
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        finishBoth(); drain()
+        assertEquals(IsoClipStore.Status.LOW_SPACE, store.list().single().status)
+    }
+
+    @Test fun bothCancellationBeforeAndAfterOpeningNeverRecoversBytes() {
+        both(); controller.cancel(); drain()
+        assertNull(sharedDone)
+        assertEquals(IsoOutcome.CANCELLED, controller.state.outcome)
+        both(); drain(); controller.cancel(); finishBoth(); drain()
+        assertEquals(listOf(IsoReason.CANCELLED), stops)
+        assertEquals(IsoOutcome.CANCELLED, controller.state.outcome)
+        assertFalse(inputs.video.parentFile!!.exists())
+        assertTrue(store.recover().isEmpty() && store.incompleteIds().isEmpty())
+        assertEquals(0, joins)
+    }
+
+    @Test fun bothReleaseOrAudioFailureNeverPublishesSilentFallback() {
+        both(); drain(); controller.stop(); finishBoth(released = false); drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        both(); drain(); controller.foregroundLost(); finishBoth(ready = false); drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertEquals(listOf(IsoReason.STOPPED, IsoReason.FOREGROUND_LOST), stops)
+        assertTrue(store.list().isEmpty())
+        assertEquals(0, joins)
+        assertTrue(store.recover().isEmpty())
+        assertEquals(2, store.incompleteIds().size)
+    }
+
+    @Test fun bothLatePermissionDenialCannotOpenOrPublish() {
+        both(); allowed = false; drain()
+        assertNull(sharedDone)
+        assertFalse(controller.busy)
+        assertTrue(store.recover().isEmpty() && store.incompleteIds().isEmpty())
+    }
+
+    @Test fun bothFailedMuxRetainsInputsForExplicitDeletion() {
+        both(); drain(); controller.stop()
+        inputs.video.writeText("video")
+        inputs.audio.writeText("mic")
+        sharedDone!!(BothResult(IsoResult(inputs.video, IsoReason.STOPPED, true), true) { _, _, out ->
+            out.writeText("partial")
+            error("encoder failed")
+        })
+        drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertTrue(store.list().isEmpty())
+        assertEquals(listOf(inputs.id), store.incompleteIds())
+        assertTrue(inputs.audio.exists() && inputs.video.exists())
+        assertTrue(store.delete(inputs.id))
+        assertFalse(inputs.video.parentFile!!.exists())
+    }
+
     @Test fun liveTelemetryIsScopedToTakeAndExpiresWithoutWatchUpdates() {
         start()
         drain()
