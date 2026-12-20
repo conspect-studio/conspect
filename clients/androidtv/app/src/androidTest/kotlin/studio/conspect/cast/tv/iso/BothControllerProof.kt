@@ -7,6 +7,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleCallback
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import studio.conspect.cast.tv.iso.library.exportVerified
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.ui.ActiveCapture
 import studio.conspect.cast.tv.iso.ui.ActiveCaptureView
@@ -249,9 +250,21 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                         val clip = store.list().single { it.id == id }
                         check(clip.microphone == !silent && clip.status == IsoClipStore.Status.COMPLETE)
                         check(store.timing(id) != null)
-                        val picture = decode(store.playbackFile(id))
-                        check(store.delete(id))
-                        picture
+                        val original = store.playbackFile(id)
+                        val picture = decode(original)
+                        val expected = copyDigest(original)
+                        // Private disposable test sink, not a picker or provider claim.
+                        val copy = File.createTempFile("both-copy-", ".mp4", context.noBackupFilesDir)
+                        try {
+                            store.exportVerified(clip, !silent) { copy.outputStream() }
+                            check(copy.length() == clip.bytes && expected.contentEquals(copyDigest(copy)))
+                            check(store.delete(id))
+                            check(!original.exists() && store.timing(id) == null)
+                            check(expected.contentEquals(copyDigest(copy)) && decode(copy) == picture)
+                            picture
+                        } finally {
+                            check(copy.delete())
+                        }
                     }) { decoded = it.getOrNull(); verified.countDown() }
                 }
                 check(verified.await(30, SECONDS))
