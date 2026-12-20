@@ -13,7 +13,8 @@ internal class AudioCoverage {
     private var previous = -1L
     private var end = -1L
     private var supplied = 0L
-    private var packetsInSpan = 0L
+    private var budgetUs = 0L
+    private var remainingThirds = 0L
     private var valid = true
 
     fun video(pts: Long) {
@@ -28,7 +29,14 @@ internal class AudioCoverage {
         if (!valid || pts >= last) return
         // This recorder uses AAC-LC at 48 kHz: ceil(1024 * 1e6 / 48000) microseconds.
         val next = pts + minOf(21_334L, last - pts)
-        if (next > first) packetsInSpan++
+        if (next <= first) return
+        // One 1024-sample packet lasts exactly 64,000 thirds of a microsecond.
+        // Clip both edges before adding it to the sample budget. Scale only bounded
+        // packet offsets, never absolute timestamps or the whole picture span.
+        val inside = minOf(64_000L, (next - pts) * 3) - (first - pts).coerceAtLeast(0L) * 3
+        val thirds = inside + remainingThirds
+        budgetUs += minOf(thirds / 3, last - first - budgetUs)
+        remainingThirds = thirds % 3
         supplied += (next - maxOf(first, end, pts)).coerceAtLeast(0L)
         end = next
     }
@@ -38,11 +46,8 @@ internal class AudioCoverage {
         val span = last - first
         // Flag gross omissions, not timing jitter. Short clips must still cover at least half.
         val required = span - minOf(500_000L, span / 2)
-        // Keep the rounded union for timestamp jitter, but never credit more samples
-        // than the overlapping packets contain. Three AAC packets span exactly 64 ms.
-        // Divide first so even a malformed near-Long.MAX_VALUE span cannot overflow.
-        val neededPackets = required / 64_000L * 3 + (required % 64_000L * 3 + 63_999L) / 64_000L
-        return supplied >= required && packetsInSpan >= neededPackets
+        // The rounded union accounts for overlap; the separate budget caps rounding drift.
+        return supplied >= required && budgetUs >= required
     }
 }
 
