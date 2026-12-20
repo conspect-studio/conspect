@@ -348,6 +348,19 @@ class LinkMachineTest {
         assertEquals(setOf(SourceKind.CAMERA, SourceKind.MICROPHONE), step(both, LinkEvent.Start("inst-a", true)).state.active?.sources)
     }
 
+    @Test fun staleMicSelectionCannotStartEitherTrackOrSilentlyFallBackToCamera() {
+        val chosen = LinkFixtures.linked().copy(selected = setOf(LinkFixtures.camera, mic))
+        val denied = chosen.copy(denied = setOf(mic))
+        val missing = chosen.copy(inventory = chosen.inventory.copy(sources = setOf(SourceKind.CAMERA)))
+        for ((before, reason) in listOf(denied to Refusal.DENIED, missing to Refusal.UNAVAILABLE)) {
+            val result = step(before, LinkEvent.Start("inst-a", true))
+            assertEquals(listOf<LinkEffect>(LinkEffect.Refused(reason)), result.effects)
+            assertEquals(before, result.state)
+            val cameraOnly = step(before, LinkEvent.Select(mic, false)).state
+            assertEquals(setOf(SourceKind.CAMERA), step(cameraOnly, LinkEvent.Start("inst-a", true)).state.active?.sources)
+        }
+    }
+
     @Test fun startIsRefusedWhenTheCameraIsBlockedOrAbsentEvenWithMicSelected() {
         val cam = LinkFixtures.camera
         val blocked = LinkFixtures.linked().copy(selected = setOf(cam, mic), denied = setOf(cam))
