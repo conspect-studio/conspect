@@ -99,6 +99,15 @@ or half the span uncovered, whichever is smaller, fails. Inspect even smaller
 gaps. Silent samples still count as covered. Check intended duration, orientation,
 actual sound, synchronization, recovery and receiver output independently.
 
+For a microphone trial with a deliberate, clearly audible marker, add
+`--require-signal` to the command above. This optional screen requires at least
+one decoded audio peak at or above −40 dBFS within the picture span. A tone
+before the first picture or after the last does not count. `signal_detected`
+is `null` without the option; `false` causes exit 1. A silent profile with the
+option is an invalid request (exit 2). The threshold is a diagnostic, not an
+audio quality target. Noise or a single click can pass it. Listen for the
+specific marker and compare its timing independently.
+
 ## Exercise failure boundaries
 
 Run one fault per fresh take. Observe at least 10 seconds before and after each

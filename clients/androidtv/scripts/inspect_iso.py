@@ -106,7 +106,34 @@ def _lines(command):
                 proc.kill()
 
 
-def inspect(path, mic, minimum_span=None):
+def _signal(source, pictures):
+    # Preserve the original MP4 timeline, including nonzero stream starts. Keep
+    # only complete 48 kHz samples between the first and last picture PTS.
+    first = math.ceil(pictures.first * pictures.scale * 48000)
+    last = math.floor(pictures.last * pictures.scale * 48000)
+    if first >= last:
+        return False
+    key = 'lavfi.astats.Overall.Peak_level'
+    filters = (f'atrim=start_pts={first}:end_pts={last},'
+               'astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,'
+               f'ametadata=mode=print:key={key}:file=-')
+    detected = False
+    for line in _lines(['ffmpeg', '-nostdin', '-xerror', '-copyts', *source, '-map', '0:a:0',
+                        '-af', filters, '-f', 'null', '-']):
+        if line.startswith('frame:'):
+            continue
+        if not line.startswith(key + '='):
+            raise ValueError('invalid level output')
+        peak = float(line.split('=', 1)[1])
+        if peak != -math.inf and not math.isfinite(peak):
+            raise ValueError('invalid audio level')
+        detected |= peak >= -40
+    return detected
+
+
+def inspect(path, mic, minimum_span=None, *, require_signal=False):
+    if require_signal and not mic:
+        raise ValueError('signal check requires microphone audio')
     if minimum_span is not None and (type(minimum_span) is not int or minimum_span <= 0):
         raise ValueError('expected positive whole seconds')
     path = path.resolve(strict=True)
@@ -129,7 +156,7 @@ def inspect(path, mic, minimum_span=None):
         frame = dict(field.split('=', 1) for field in line.split('|') if field)
         pictures.add(int(frame.get('pts', '')))
     result = pictures.summary(minimum_span)
-    result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None)
+    result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None, signal_detected=None)
     if mic:
         audio = AudioStats(audio_scale, pictures)
         for line in _lines(probe + ['frame=pts,nb_samples:frame_side_data=', '-select_streams', 'a:0']):
@@ -145,23 +172,26 @@ def inspect(path, mic, minimum_span=None):
     decode = ['ffmpeg', '-nostdin', '-xerror', *source, '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-']
     for _ in _lines(decode):
         raise ValueError('decoder reported an error')
+    if require_signal:
+        result['signal_detected'] = _signal(source, pictures)
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--audio', required=True, choices=('silent', 'mic'))
+    parser.add_argument('--require-signal', action='store_true', help='require a decoded peak of at least -40 dBFS during the picture span')
     parser.add_argument('--min-span-seconds', type=int, help='minimum first-to-last decoded picture span, whole seconds')
     parser.add_argument('clip', type=Path)
     args = parser.parse_args()
     try:
-        result = inspect(args.clip, args.audio == 'mic', args.min_span_seconds)
+        result = inspect(args.clip, args.audio == 'mic', args.min_span_seconds, require_signal=args.require_signal)
     except (OSError, ValueError, RuntimeError, KeyError, ZeroDivisionError):
         print('Inspection failed: check the local export, expected profile and FFmpeg tools.', file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))
     return 0 if (result['cadence_in_target'] and result['audio_coverage_ok'] is not False
-                 and result['minimum_span_met'] is not False) else 1
+                 and result['minimum_span_met'] is not False and result['signal_detected'] is not False) else 1
 
 
 if __name__ == '__main__':

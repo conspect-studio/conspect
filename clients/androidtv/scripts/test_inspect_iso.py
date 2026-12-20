@@ -86,6 +86,28 @@ class TimingTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('ffprobe') and shutil.which('ffmpeg'), 'requires local FFmpeg tools')
 class ExportTests(unittest.TestCase):
+    def test_signal_check_excludes_silence_and_tone_outside_pictures(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'private signal.mp4'
+            for start, amplitude, expected in [(0.1, 0.1, False), (1.3, 0.1, True), (1.3, 0.001, False),
+                                               (2.3, 0.1, False), (4, 0.1, False)]:
+                subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-itsoffset', '1', '-f', 'lavfi',
+                                '-i', 'color=size=1280x720:rate=30:duration=1', '-f', 'lavfi', '-i',
+                                f"aevalsrc='if(between(t,{start},{start + 0.2}),{amplitude}*sin(2*PI*440*t),0)':s=48000:d=3",
+                                '-fps_mode', 'passthrough', '-threads', '1', '-c:v', 'libx264', '-c:a', 'aac',
+                                str(path)], check=True)
+                output = io.StringIO()
+                with patch.object(sys, 'argv', ['inspect_iso', '--audio', 'mic', '--require-signal', str(path)]), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    self.assertEqual(iso.main(), 0 if expected else 1)
+                report = json.loads(output.getvalue())
+                self.assertTrue(report['audio_coverage_ok'])
+                self.assertEqual(report['signal_detected'], expected)
+                self.assertNotIn('private', output.getvalue())
+            self.assertIsNone(iso.inspect(path, True)['signal_detected'])
+            with self.assertRaises(ValueError):
+                iso.inspect(path, False, require_signal=True)
+
     def test_short_playable_export_fails_requested_span_even_with_good_cadence(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'private take.mp4'
