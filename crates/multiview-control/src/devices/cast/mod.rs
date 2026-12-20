@@ -27,6 +27,7 @@
 //! implemented from the BSD-3-Clause Chromium Open Screen sources and
 //! community documentation — no proprietary SDK.
 
+pub mod maintenance;
 pub mod media;
 #[cfg(feature = "cast")]
 pub mod net;

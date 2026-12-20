@@ -14,6 +14,7 @@ import { feedFromKey } from '../api/outputRouting';
 import { ActiveCastCard } from './ActiveCastCard';
 import { CastButton } from './CastButton';
 import { formatAgo, readRecents } from './castFormat';
+import { unescapeDnsName } from './castDisplays';
 import { CastFeedPicker, useFeedOptions } from './CastFeedPicker';
 import { useCastController, useCastReceiver, useCastSnapshot } from './CastProvider';
 import type { CastTarget } from './castController';
@@ -43,14 +44,14 @@ export function BrowserCastSection(): JSX.Element {
   const insecure = window.location.protocol !== 'https:';
 
   return (
-    <section aria-labelledby="cast-browser" className="mb-8 grid gap-3">
-      <h2 id="cast-browser" className="text-sm font-semibold">
+    <section aria-labelledby="cast-browser" className="mb-8 grid min-w-0 max-w-full grid-cols-1 gap-3 [overflow-wrap:anywhere]">
+      <h2 id="cast-browser" className="sr-only">
         <Trans>Cast from this browser</Trans>
       </h2>
       <p className="text-sm text-muted-foreground">
         <Trans>
-          This browser is the Cast sender; the TV fetches the stream straight from this server over HTTPS. Works
-          wherever the engine runs, as long as the TV can reach this address.
+          This browser sends the video; the display fetches it from this server over HTTPS, so the display must be
+          able to reach this address.
         </Trans>
       </p>
       <p className="sr-only" data-testid="cast-desk-hint">
@@ -116,19 +117,20 @@ export function BrowserCastSection(): JSX.Element {
           {recents.length > 0 ? (
             <p className="text-xs text-muted-foreground" data-testid="cast-recents">
               <Trans>Recent:</Trans>{' '}
-              {recents.slice(0, 3).map((r) => `${r.device === '' ? t`TV` : r.device} (${r.target}, ${formatAgo(r.atMs, nowMs, i18n.locale)})`).join(' · ')}
+              {recents.slice(0, 3).map((r) => `${r.device === '' ? t`TV` : unescapeDnsName(r.device)} (${r.target}, ${formatAgo(r.atMs, nowMs, i18n.locale)})`).join(' · ')}
             </p>
           ) : null}
           {status === 'playing' || status === 'buffering' ? (
-            <div className="grid gap-2 rounded-md border p-3">
-              <p className="text-sm"><Trans>The engine can take control if it can reach this TV. Leave the address blank to use the TV’s last report.</Trans></p>
-              <Input aria-label={t`Receiver address for transfer`} placeholder={t`Optional receiver address`} value={address} onChange={(event) => { setAddress(event.target.value); }} />
+            <div className="grid min-w-0 grid-cols-1 gap-2 rounded-md border p-3">
+              <p className="font-semibold"><Trans>Let the engine take control</Trans></p>
+              <p className="text-sm text-muted-foreground"><Trans>The engine checks the display first. If it cannot connect, this browser stays in control. Leave the address blank to use the display’s last report.</Trans></p>
+              <Input aria-label={t`Display address for the engine`} placeholder={t`Optional display address`} value={address} onChange={(event) => { setAddress(event.target.value); }} />
               <Button variant="outline" disabled={join.isPending} onClick={() => {
                 setMessage(null);
                 void controller.handoff(join.mutateAsync, address).then(() => {
-                  setMessage(t`The engine now controls this TV. See Live sessions.`);
+                  setMessage(t`The engine now controls this display. See Your displays.`);
                 }).catch((error: unknown) => { setMessage(error instanceof Error ? error.message : t`Could not transfer control.`); });
-              }}>{join.isPending ? <Trans>Checking the receiver…</Trans> : <Trans>Transfer control to the engine</Trans>}</Button>
+              }}>{join.isPending ? <Trans>Checking the receiver…</Trans> : <Trans>Continue after I close this page</Trans>}</Button>
             </div>
           ) : null}
           {message !== null ? <p role="status">{message}</p> : null}

@@ -28,7 +28,11 @@ import type { components } from './schema';
  * One live cast session, exactly as the control plane returns it (`media_url`
  * is redacted, `…/cast/<redacted>/master.m3u8`, for a token stream).
  */
-export type CastSession = components['schemas']['CastSessionDoc'];
+export type CastSession = Omit<components['schemas']['CastSessionDoc'], 'feed'> & {
+  readonly feed?: OutputVideoFeed | null;
+};
+export type CastRetry = components['schemas']['Retry'];
+export type CastRetryReason = CastRetry['reason'];
 
 /** The body of a start-cast-session request (`feed`: what to show, as a cast stream takes it). */
 export type StartCastSessionRequest = Omit<components['schemas']['StartCastSessionRequest'], 'feed'> & {

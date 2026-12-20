@@ -281,13 +281,21 @@ pub(crate) fn spawn_sweeper(state: &AppState) {
     };
     let weak = std::sync::Arc::downgrade(&state.cast_streams);
     let state = state.clone();
+    let restore_state = state.clone();
+    let restore_weak = weak.clone();
+    runtime.spawn(async move {
+        while restore_weak.strong_count() > 2 {
+            crate::routes::cast_sessions::maintain::reconcile(&restore_state).await;
+            tokio::time::sleep(super::SWEEP_PERIOD).await;
+        }
+    });
     runtime.spawn(async move {
         let mut tick = tokio::time::interval(super::SWEEP_PERIOD);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut minted = MintedState::default();
         loop {
             tick.tick().await;
-            if weak.strong_count() <= 1 {
+            if weak.strong_count() <= 2 {
                 // Only this task's own state clone holds the registry.
                 return;
             }

@@ -1,5 +1,5 @@
 // Audio and subtitle pickers as radio lists: track name, language (with its
-// own name and a decorative flag), and — for audio — a live level meter when
+// own name and a language label), and — for audio — a live level meter when
 // the receiver reports levels. Arrow keys move the choice (roving radios).
 import type { JSX, KeyboardEvent } from 'react';
 import { useLingui } from '@lingui/react/macro';
@@ -7,7 +7,7 @@ import { useLingui } from '@lingui/react/macro';
 import { cn } from '../lib/utils';
 import { SUBTITLE_STYLES } from './castController';
 import type { SubtitleStyle } from './castController';
-import { flagFor, languageLabel } from './castFormat';
+import { languageLabel } from './castFormat';
 import type { NerdLevel } from './castNerd';
 import { LevelMeter } from './LevelMeter';
 import type { CastTrackOption } from './castTracks';
@@ -50,7 +50,6 @@ function TrackRadio({
         const checked = row.id === active;
         const track = row.track;
         const lang = track === null ? null : languageLabel(track.language, i18n.locale);
-        const flag = track === null ? null : flagFor(track.language);
         const name = track === null ? t`Off` : track.name;
         const level = levels?.find((l) => l.id === row.id);
         return (
@@ -70,7 +69,6 @@ function TrackRadio({
             <span aria-hidden="true" className="text-sm font-bold">{checked ? '✓' : ''}</span>
             <span className="min-w-0">
               <span className="flex flex-wrap items-baseline gap-x-2" lang="" dir="auto">
-                {flag !== null ? <span aria-hidden="true">{flag}</span> : null}
                 <span>{name}</span>
                 {lang !== null && lang !== name ? <span className="text-xs text-muted-foreground">{lang}</span> : null}
               </span>

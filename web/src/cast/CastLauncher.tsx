@@ -33,10 +33,10 @@ function LauncherInner({ className, labelled }: { readonly className?: string; r
   const casting = cast.status !== 'idle' && !(cast.status === 'error' && cast.streamId === null);
 
   if (casting) {
-    const device = cast.deviceName ?? t`TV`;
+    const device = cast.deviceName ?? t`display`;
     return (
       <Button asChild variant="default" className={cn('min-h-11', className)}>
-        <Link to="/cast" aria-label={t`Casting to ${device}: open the Cast page`} data-testid="cast-launcher-live">
+        <Link to="/cast?view=browser" aria-label={t`Casting to ${device}: open the Cast page`} data-testid="cast-launcher-live">
           <span aria-hidden="true" className="text-status-live motion-safe:animate-pulse">●</span>
           <Cast aria-hidden="true" />
           <span className={labelled ? 'max-w-40 truncate' : 'hidden max-w-28 truncate min-[1700px]:inline'} lang="" dir="auto">{device}</span>
@@ -56,18 +56,18 @@ function LauncherInner({ className, labelled }: { readonly className?: string; r
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button className={cn('min-h-11', className)} data-testid="cast-launcher" aria-label={t`Cast to a TV`}>
+        <Button className={cn('min-h-11', className)} data-testid="cast-launcher" aria-label={t`Cast to a display`}>
           <Cast aria-hidden="true" />
           <span className={labelled ? undefined : 'hidden min-[1500px]:inline'}><Trans>Cast</Trans></span>
         </Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle><Trans>Cast to a TV</Trans></DialogTitle>
-          <DialogDescription><Trans>Choose a feed, then select one or more receivers on the Cast page.</Trans></DialogDescription>
+          <DialogTitle><Trans>Cast to a display</Trans></DialogTitle>
+          <DialogDescription><Trans>Choose a feed, then pick one or more displays on the Cast page.</Trans></DialogDescription>
         </DialogHeader>
         <CastFeedPicker options={options} value={option?.key ?? 'bus:program'} label={t`What to cast`} onChange={(k): void => { setKey(k); }} />
-        <Button asChild><Link to={key === 'bus:program' ? '/cast' : `/cast?feed=${encodeURIComponent(key)}`} onClick={(): void => { setOpen(false); }}><Trans>Open the Cast page</Trans></Link></Button>
+        <Button asChild><Link to={`/cast?feed=${encodeURIComponent(key)}`} onClick={(): void => { setOpen(false); }}><Trans>Open the Cast page</Trans></Link></Button>
         <div className="border-t pt-3 text-sm text-muted-foreground"><Trans>Optional: use this browser instead</Trans></div>
         {unsupported ? (
           <p role="status" className="text-sm"><Trans>Browser Cast needs Chrome or Edge. Engine Cast works in any browser.</Trans></p>
@@ -77,7 +77,7 @@ function LauncherInner({ className, labelled }: { readonly className?: string; r
         <div className="flex flex-wrap justify-between gap-2">
           <Button variant="outline" onClick={start} disabled={unsupported || !receiver.ready || feed === undefined}>
             <Cast aria-hidden="true" />
-            <Trans>Choose a TV in this browser…</Trans>
+            <Trans>Choose a display in this browser…</Trans>
           </Button>
         </div>
       </DialogContent>

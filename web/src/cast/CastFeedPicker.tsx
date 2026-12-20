@@ -68,7 +68,7 @@ export function CastFeedPicker({ options, value, onChange, label, disabled = fal
     ['sources', t`Sources`],
   ];
   return (
-    <div className="grid gap-1.5">
+    <div className="grid min-w-0 grid-cols-1 gap-1.5">
       <Label htmlFor={`${id}-select`}>{label}</Label>
       {searchable ? (
         <Input
@@ -84,7 +84,7 @@ export function CastFeedPicker({ options, value, onChange, label, disabled = fal
       ) : null}
       <select
         id={`${id}-select`}
-        className="h-11 rounded-md border bg-background px-3 text-sm"
+        className="h-11 min-w-0 w-full max-w-full rounded-md border bg-background px-3 text-sm"
         value={value}
         disabled={disabled}
         onChange={(e): void => {

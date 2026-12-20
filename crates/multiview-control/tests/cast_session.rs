@@ -1243,3 +1243,232 @@ async fn receiver_ladder_replacement_requires_same_transport_and_exact_content()
         drop(handle);
     }
 }
+
+fn reply(mut frame: CastFrame, id: u32) -> CastFrame {
+    let mut body: serde_json::Value = serde_json::from_str(&frame.payload).unwrap();
+    body["requestId"] = id.into();
+    frame.payload = body.to_string();
+    frame
+}
+
+fn confirmed_playback(url: &str) -> CastFrame {
+    let mut frame = from_device(
+        NS_MEDIA,
+        serde_json::json!({"type":"MEDIA_STATUS","status":[{"mediaSessionId":7,"playerState":"PLAYING","media":{"contentId":url}}]}),
+    );
+    frame.source = "t-1".into();
+    frame
+}
+
+type Seen = Arc<std::sync::Mutex<Vec<(u32, u64, String)>>>;
+
+fn maint_hook() -> (
+    multiview_control::devices::cast::session::MaintenanceHook,
+    Seen,
+) {
+    let seen: Seen = Arc::default();
+    let sink = Arc::clone(&seen);
+    (
+        Arc::new(move |n, d, r| sink.lock().expect("lock").push((n, d, r.to_owned()))),
+        seen,
+    )
+}
+
+fn maintained(
+    channels: Vec<ScriptedChannel>,
+    hook: multiview_control::devices::cast::session::MaintenanceHook,
+    b: DeviceBroadcaster,
+) -> (
+    multiview_control::devices::PollerHandle,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let connector = ScriptedConnector::new(channels);
+    let connects = connector.connect_count();
+    let actor = CastSessionActor::new(
+        "cast-1",
+        connector,
+        "192.0.2.20:8009",
+        media(),
+        b,
+        CastSessionConfig::default(),
+    )
+    .with_maintenance(hook);
+    (actor.spawn(), connects)
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintained_network_loss_backs_off_5_10_20_40_60_60_and_resets() {
+    let (_engine, b) = broadcaster();
+    let (hook, seen) = maint_hook();
+    // No channels at all: every connect is refused.
+    let (handle, connects) = maintained(vec![], hook, b);
+    tokio::time::sleep(Duration::from_secs(190)).await;
+    let delays: Vec<u64> = seen.lock().unwrap().iter().map(|e| e.1).collect();
+    assert_eq!(delays, vec![5, 10, 20, 40, 60, 60]);
+    let first = seen.lock().unwrap()[0].clone();
+    assert_eq!((first.0, first.2.as_str()), (1, "network"));
+    assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 6);
+    drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintained_first_start_asks_status_first_and_never_launches_over_any_app() {
+    let (_engine, b) = broadcaster();
+    let (hook, seen) = maint_hook();
+    // Same app id, different session: still busy.
+    let (ch1, sent1) = ScriptedChannel::new(vec![
+        ScriptedInbound::Frame(reply(receiver_status_with_app(), 1)),
+        ScriptedInbound::Hang,
+    ]);
+    let (ch2, sent2) = ScriptedChannel::new(vec![
+        ScriptedInbound::Frame(reply(receiver_status_with("YouTube", "x", "tx"), 2)),
+        ScriptedInbound::Hang,
+    ]);
+    let (ch3, sent3) = ScriptedChannel::new(vec![
+        ScriptedInbound::Frame(reply(receiver_status_idle_screen_only(), 3)),
+        ScriptedInbound::Frame(reply(receiver_status_with_app(), 4)),
+        ScriptedInbound::Frame(confirmed_playback(&media().url)),
+        ScriptedInbound::Hang,
+    ]);
+    let (handle, connects) = maintained(vec![ch1, ch2, ch3], hook, b);
+    tokio::time::sleep(Duration::from_secs(5 + 10 + 1)).await;
+    assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 3);
+    for sent in [&sent1, &sent2] {
+        assert_eq!(count_sent(sent, "GET_STATUS"), 1);
+        assert_eq!(count_sent(sent, "LAUNCH"), 0, "never launch over an app");
+        assert_eq!(count_sent(sent, "STOP"), 0, "never stop a foreign app");
+    }
+    assert_eq!(count_sent(&sent3, "LAUNCH"), 1);
+    assert_eq!(count_sent(&sent3, "LOAD"), 1);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![(1, 5, "busy".to_owned()), (2, 10, "busy".to_owned())]
+    );
+    drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintained_receiver_stop_retries_and_healthy_playback_resets_backoff() {
+    let (_engine, b) = broadcaster();
+    let (hook, seen) = maint_hook();
+    let (ch1, _s1) = ScriptedChannel::new(vec![
+        ScriptedInbound::Frame(reply(receiver_status_without_app(), 1)),
+        ScriptedInbound::Frame(reply(receiver_status_with_app(), 2)),
+        ScriptedInbound::Frame(confirmed_playback(&media().url)),
+        ScriptedInbound::Wait(Duration::from_secs(1)),
+        // Local receiver stop.
+        ScriptedInbound::Frame(reply(receiver_status_without_app(), 0)),
+        ScriptedInbound::Hang,
+    ]);
+    let (ch2, _s2) = ScriptedChannel::new(vec![
+        ScriptedInbound::Frame(reply(receiver_status_without_app(), 4)),
+        ScriptedInbound::Frame(reply(receiver_status_with_app(), 5)),
+        ScriptedInbound::Frame(confirmed_playback(&media().url)),
+        ScriptedInbound::Wait(Duration::from_secs(1)),
+        ScriptedInbound::Drop,
+    ]);
+    let (handle, _c) = maintained(vec![ch1, ch2], hook, b);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0], (1, 5, "receiver".to_owned()));
+    // Playing in between reset the counter: the next failure is #1 again.
+    assert_eq!(seen[1], (1, 5, "network".to_owned()));
+    drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintained_preemption_retries_busy_and_stop_stays_responsive() {
+    let (_engine, b) = broadcaster();
+    let (hook, seen) = maint_hook();
+    let (ch1, _s1) = ScriptedChannel::new(vec![
+        ScriptedInbound::Frame(reply(receiver_status_without_app(), 1)),
+        ScriptedInbound::Frame(reply(receiver_status_with_app(), 2)),
+        ScriptedInbound::Frame(confirmed_playback(&media().url)),
+        ScriptedInbound::Wait(Duration::from_secs(1)),
+        ScriptedInbound::Frame(reply(receiver_status_with("CC1AD845", "other", "t-2"), 0)),
+        ScriptedInbound::Hang,
+    ]);
+    let (ch2, s2) = ScriptedChannel::new(vec![
+        ScriptedInbound::Frame(reply(receiver_status_with("CC1AD845", "other", "t-2"), 4)),
+        ScriptedInbound::Hang,
+    ]);
+    let (handle, _c) = maintained(vec![ch1, ch2], hook, b);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(seen.lock().unwrap()[0], (1, 5, "busy".to_owned()));
+    assert_eq!(count_sent(&s2, "LAUNCH"), 0);
+    // STOP while waiting in the busy backoff exits promptly.
+    assert!(handle.try_dispatch(PollerControl::StopCast));
+    let task = handle.into_join_handle();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("STOP is answered promptly during the busy backoff")
+        .expect("clean exit");
+    assert_eq!(count_sent(&s2, "STOP"), 0, "no foreign STOP");
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintained_does_not_adopt_racing_foreign_first_status() {
+    let (_engine, b) = broadcaster();
+    let (hook, seen) = maint_hook();
+    let (channel, sent) = ScriptedChannel::new(vec![
+        ScriptedInbound::Frame(reply(receiver_status_without_app(), 1)),
+        ScriptedInbound::Frame(reply(receiver_status_with_app(), 2)),
+        ScriptedInbound::Frame(confirmed_playback("https://unrelated.invalid/show")),
+        ScriptedInbound::Hang,
+    ]);
+    let (handle, _) = maintained(vec![channel], hook, b);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(seen.lock().unwrap()[0].2, "busy");
+    assert!(handle.try_dispatch(PollerControl::StopCast));
+    handle.into_join_handle().await.unwrap();
+    assert_eq!(count_sent(&sent, "STOP"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintained_ignores_unsolicited_same_app_during_launch() {
+    let (_engine, b) = broadcaster();
+    let (hook, _) = maint_hook();
+    let (channel, sent) = ScriptedChannel::new(vec![
+        ScriptedInbound::Frame(reply(receiver_status_without_app(), 1)),
+        ScriptedInbound::Frame(receiver_status_with_app()),
+        ScriptedInbound::Hang,
+    ]);
+    let (handle, _) = maintained(vec![channel], hook, b);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(count_sent(&sent, "LAUNCH"), 1);
+    assert_eq!(count_sent(&sent, "LOAD"), 0);
+    drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_reloads_only_the_prior_accepted_url_and_never_a_foreign_show() {
+    use sha2::{Digest, Sha256};
+    let prior = "https://previous.invalid/cast/expired/master.m3u8";
+    for (url, expected) in [(prior, 1), ("https://another.invalid/different", 0)] {
+        let (_engine, b) = broadcaster();
+        let (hook, _) = maint_hook();
+        let (channel, sent) = ScriptedChannel::new(vec![
+            ScriptedInbound::Frame(reply(receiver_status_with_app(), 1)),
+            ScriptedInbound::Frame(reply(confirmed_playback(url), 2)),
+            ScriptedInbound::Hang,
+        ]);
+        let actor = CastSessionActor::new(
+            "cast-1",
+            ScriptedConnector::new(vec![channel]),
+            "192.0.2.20:8009",
+            media(),
+            b,
+            CastSessionConfig::default(),
+        )
+        .with_maintenance(hook)
+        .with_prior_media(Some(Sha256::digest(prior.as_bytes()).into()));
+        let handle = actor.spawn();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(count_sent(&sent, "LAUNCH"), 0);
+        assert_eq!(count_sent(&sent, "LOAD"), expected);
+        assert!(handle.try_dispatch(PollerControl::StopCast));
+        handle.into_join_handle().await.unwrap();
+        assert_eq!(count_sent(&sent, "STOP"), 0);
+    }
+}

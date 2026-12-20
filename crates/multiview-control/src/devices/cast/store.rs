@@ -96,6 +96,10 @@ fn visible(record: &CastSessionRecord) -> bool {
 /// The `Mutex`-guarded map of live ephemeral sessions, id-sorted.
 #[derive(Debug, Default)]
 pub struct CastSessionStore {
+    /// Desired receiver assignments survive transient stream grants.
+    pub maintenance: super::maintenance::Maintenance,
+    retiring: Mutex<std::collections::BTreeSet<String>>,
+    pub(crate) transitions: tokio::sync::Mutex<()>,
     inner: Mutex<BTreeMap<String, CastSessionRecord>>,
 }
 
@@ -150,6 +154,34 @@ impl CastSessionStore {
         self.lock().get(id).filter(|r| visible(r)).cloned()
     }
 
+    // A stable assignment id must not be re-used until its old actor has
+    // joined and the registry tombstone has been cleared. Compare the grant
+    // under the record lock: lazy and periodic sweep snapshots can overlap.
+    pub(crate) fn retire(&self, id: &str, stream: &str) -> bool {
+        let mut rows = self.lock();
+        if rows.get(id).and_then(|r| r.stream_id.as_deref()) != Some(stream) {
+            return false;
+        }
+        self.retiring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_owned());
+        rows.remove(id);
+        true
+    }
+    pub(crate) fn retiring(&self, id: &str) -> bool {
+        self.retiring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(id)
+    }
+    pub(crate) fn retired(&self, id: &str) {
+        self.retiring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+    }
+
     /// Remove (and return) the record for `id`.
     pub fn remove(&self, id: &str) -> Option<CastSessionRecord> {
         self.lock().remove(id)
@@ -195,5 +227,28 @@ impl CastSessionStore {
             .filter(|r| visible(r))
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::{CastSessionRecord, CastSessionStore};
+
+    #[test]
+    fn stale_sweep_cannot_retire_a_replacement_grant() {
+        let store = CastSessionStore::new();
+        let row = |grant: &str| CastSessionRecord {
+            id: "cast-session-stable".into(),
+            stream_id: Some(grant.into()),
+            ..CastSessionRecord::default()
+        };
+        store.insert(row("old"));
+        assert!(store.retire("cast-session-stable", "old"));
+        assert!(store.retiring("cast-session-stable"));
+        store.retired("cast-session-stable");
+        store.insert(row("new"));
+        assert!(!store.retire("cast-session-stable", "old"));
+        assert!(!store.retiring("cast-session-stable"));
+        assert!(store.get("cast-session-stable").is_some());
     }
 }
