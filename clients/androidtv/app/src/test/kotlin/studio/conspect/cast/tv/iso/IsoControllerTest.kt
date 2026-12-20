@@ -48,6 +48,8 @@ class IsoControllerTest {
 
     private var stops = mutableListOf<IsoReason>()
     private var sharedDone: ((BothResult) -> Unit)? = null
+    private var handoff: ((BothResult) -> Unit)? = null
+    private var canDetach = true
     private lateinit var inputs: IsoClipStore.SharedTake
     private var joins = 0
     private fun both() {
@@ -57,18 +59,85 @@ class IsoControllerTest {
             inputs = take
             sharedDone = done
             started()
-            IsoStop { stops.add(it) }
+            object : IsoStop {
+                override fun request(reason: IsoReason) { stops.add(reason) }
+                override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
+                    if (!canDetach) return false
+                    handoff = saved
+                    return true
+                }
+            }
         })
     }
 
-    private fun finishBoth(released: Boolean = true, ready: Boolean = true) {
+    private fun finishBoth(released: Boolean = true, ready: Boolean = true, partial: Boolean = false) {
         inputs.video.writeText("picture")
         inputs.audio.writeText("sound")
         val video = IsoResult(inputs.video, IsoReason.STOPPED, true, released)
-        sharedDone!!(BothResult(video, ready) { v, a, out ->
+        val callback = if (partial) handoff else sharedDone
+        callback!!(BothResult(video, ready) { v, a, out ->
             joins++
             out.writeText(v.readText() + a.readText())
         })
+    }
+
+    @Test fun isoFirstPublishesOnceAndKeepsControllerUntilLiveEnds() {
+        both(); drain()
+        assertTrue(controller.stopIsoKeepingLive())
+        assertFalse(controller.stopIsoKeepingLive())
+        assertFalse(controller.state.recording)
+        timers.remove().run(); drain()
+        assertTrue(stops.isEmpty())
+        finishBoth(partial = true); drain()
+        val clip = store.list().single()
+        assertEquals(IsoClipStore.Status.COMPLETE, clip.status)
+        assertEquals(clip.id, controller.state.clipId)
+        assertTrue(controller.busy && controller.state.active && !controller.state.stopping)
+        start(); drain(); assertTrue(sessions.isEmpty())
+        controller.foregroundLost()
+        assertEquals(listOf(IsoReason.FOREGROUND_LOST), stops)
+        sharedDone!!(BothResult(IsoResult(inputs.video, IsoReason.ERROR, false), false) { _, _, _ -> fail() })
+        drain()
+        assertFalse(controller.busy)
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+        assertEquals(1, joins)
+        assertEquals(clip, store.list().single())
+    }
+
+    @Test fun stopAllWhileHandoffIsPublishingDoesNotDiscardOrRaceTheMux() {
+        both(); drain()
+        assertTrue(controller.stopIsoKeepingLive())
+        finishBoth(partial = true)
+        controller.cancel()
+        finishBoth()
+        assertTrue(controller.busy)
+        drain()
+        assertFalse(controller.busy)
+        assertEquals(1, joins)
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+        assertEquals(listOf(IsoReason.CANCELLED), stops)
+    }
+
+    @Test fun rejectedHandoffLeavesBothActiveAndOrdinaryStopAvailable() {
+        assertFalse(controller.stopIsoKeepingLive())
+        both(); drain(); canDetach = false
+        assertFalse(controller.stopIsoKeepingLive())
+        assertTrue(controller.state.recording)
+        controller.stop(); finishBoth(); drain()
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+    }
+
+    @Test fun terminalClosureBeforeHandoffCannotLeaveControllerBusyOrResurrectIt() {
+        both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        controller.permissionsChanged()
+        allowed = false; controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(ready = false); drain()
+        assertFalse(controller.busy)
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        finishBoth(partial = true); drain()
+        assertEquals(0, joins)
+        assertTrue(store.list().isEmpty())
     }
 
     @Test fun bothOwnsLibraryThroughReleaseAndPublishesOnlyCombinedBytes() {

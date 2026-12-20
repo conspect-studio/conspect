@@ -298,6 +298,22 @@ def instrument_mic_only(device: cs.OwnedDevice) -> dict:
     return dict(stopped_samples=stopped, paused_samples=paused, camera_granted=False, idle=True, **shared)
 
 
+def instrument_handoff(device: cs.OwnedDevice) -> dict:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
+                          '-e', 'sharedMux', 'handoff', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                          timeout=240)
+    take, = parse_takes(output, True, ['BOTH_ISO_FIRST'])
+    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_handoff=([^\r\n]*)', output, re.M)
+    if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){4}[0-9]{1,9}', rows[0]):
+        raise cc.fail('missing ISO-first controller evidence')
+    live, frozen, after, frames, video_only = map(int, rows[0].split(','))
+    if not (48000 <= live <= frozen and after >= 48000 and frames >= 5 and video_only >= 5):
+        raise cc.fail('insufficient ISO-first controller continuation')
+    return dict(take=take, live_before_stop=live, ordered_samples=frozen, live_after_save=after,
+                decoded_after_save=frames, decoded_after_mic_stop=video_only)
+
+
 def instrument_controller(device: cs.OwnedDevice) -> dict:
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
@@ -487,6 +503,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             result['mic_iso_first'] = instrument_reverse(device, iso_mic=True)
             result['shared_mux'] = instrument_mux(device)
             result['both_controller'] = instrument_controller(device)
+            result['both_iso_first'] = instrument_handoff(device)
         # Last on this disposable AVD. Never restore the revoked permission.
         result['permission_loss'] = instrument_active_restart(device, revoke='mic' if audio else 'camera')
         return result

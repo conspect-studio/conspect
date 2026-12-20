@@ -43,6 +43,7 @@ internal class IsoStart(
 internal fun interface IsoStop {
     fun request(reason: IsoReason)
     fun latestPeak(): Int? = null
+    fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean = false
 }
 
 /** One local action with both camera and mic opted into each route. Callbacks on main;
@@ -115,6 +116,9 @@ internal class IsoController(
     private val observers = mutableSetOf<(IsoState) -> Unit>()
     private class Session(val take: TakeGate.Take) {
         var shared: IsoClipStore.SharedTake? = null
+        var isoFirst = false
+        var liveClosed = false
+        var disposition: IsoState? = null
         var recorder: IsoStop? = null
         var requested: IsoReason? = null
         var lowSpace = false
@@ -244,14 +248,32 @@ internal class IsoController(
         }
     }
 
-    private fun disposeBoth(current: Session, result: BothResult?) {
-        if (session !== current || current.disposing) return
+    /** Main-thread, one way. A later stop or cancel targets only the remaining consumers.
+     * Keep the session until both file disposition and terminal source release. */
+    fun stopIsoKeepingLive(): Boolean {
+        val current = session ?: return false
+        if (!state.recording || current.shared == null || current.isoFirst || !current.take.enabled()) return false
+        val handle = current.recorder ?: return false
+        if (!handle.stopIsoKeepingLive { disposeBoth(current, it, terminal = false) }) return false
+        current.isoFirst = true
+        state = state.copy(recording = false, message = "Finalizing…")
+        return true
+    }
+
+    private fun disposeBoth(current: Session, result: BothResult?, terminal: Boolean = true) {
+        if (session !== current) return
+        if (terminal) {
+            current.liveClosed = true
+            current.recorder = null
+            gate.stop()
+            current.disposition?.let { complete(current, it); return }
+        }
+        if (current.disposing) return
         current.disposing = true
-        current.recorder = null
-        gate.stop()
-        state = state.copy(stopping = true, recording = false, message = "Finalizing…")
+        state = state.copy(stopping = terminal || state.stopping, recording = false, message = "Finalizing…")
         val inputs = checkNotNull(current.shared)
-        val cancelled = current.requested == IsoReason.CANCELLED || result?.video?.reason == IsoReason.CANCELLED
+        val cancelled = !current.isoFirst && (current.requested == IsoReason.CANCELLED || result?.video?.reason == IsoReason.CANCELLED)
+        val stopped = current.isoFirst || current.requested == IsoReason.STOPPED
         io({ clips ->
             if (cancelled || result == null) {
                 clips.abandonShared(inputs, discard = true)
@@ -271,12 +293,16 @@ internal class IsoController(
             }
             val status = when {
                 current.lowSpace -> IsoClipStore.Status.LOW_SPACE
-                !current.storageUnavailable && video.finalized && video.reason == IsoReason.STOPPED &&
-                    current.requested == IsoReason.STOPPED -> IsoClipStore.Status.COMPLETE
+                !current.storageUnavailable && video.finalized && video.reason == IsoReason.STOPPED && stopped -> IsoClipStore.Status.COMPLETE
                 else -> IsoClipStore.Status.INTERRUPTED
             }
             publish(clips, inputs.id, status, video, current)
-        }) { complete(current, it.getOrElse { failure("Could not finalize local recording") }) }
+        }) { outcome ->
+            val next = outcome.getOrElse { failure("Could not finalize local recording") }
+            current.disposition = next
+            if (current.liveClosed) complete(current, next)
+            else state = next.copy(busy = true, active = true, microphone = true, stopping = state.stopping)
+        }
     }
 
     fun stop() = request(IsoReason.STOPPED)
@@ -307,7 +333,7 @@ internal class IsoController(
 
     private fun watch(current: Session) {
         later.execute {
-            if (!current.take.enabled()) return@execute
+            if (!current.take.enabled() || current.isoFirst) return@execute
             val observedAt = now()
             if (!storageFresh(current, observedAt)) {
                 storageUnavailable(current)
@@ -328,7 +354,7 @@ internal class IsoController(
                     IsoCapacity.STOP_AT + extra / 2
                 }
             }) { result ->
-                if (!current.take.enabled()) return@io
+                if (!current.take.enabled() || current.isoFirst) return@io
                 current.checking = false
                 val available = result.getOrNull()
                 if (available == null || !storageFresh(current, now())) {

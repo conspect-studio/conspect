@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Disposable synthetic backend run. Never activate sharing from a release screen. */
-internal fun bothControllerProof(camera: String, decode: (File) -> String) {
+internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, decode: (File) -> String) {
     val ins = InstrumentationRegistry.getInstrumentation()
     val context = ins.targetContext
     val controller = IsoController.get(context)
@@ -23,6 +23,8 @@ internal fun bothControllerProof(camera: String, decode: (File) -> String) {
     val foreground = AtomicBoolean()
     val recording = CountDownLatch(1)
     val closed = CountDownLatch(1)
+    val published = CountDownLatch(1)
+    var publishedId: String? = null
     var saved: IsoState? = null
     val callback = ActivityLifecycleCallback { activity, stage ->
         if (activity is ShellActivity && stage == Stage.PAUSED) {
@@ -42,6 +44,10 @@ internal fun bothControllerProof(camera: String, decode: (File) -> String) {
                     controller.startBoth(camera, foreground::get, capture)
                     remove = controller.observe { state ->
                         if (state.recording) recording.countDown()
+                        if (state.busy && state.active && state.outcome == IsoOutcome.SAVED) {
+                            publishedId = state.clipId
+                            published.countDown()
+                        }
                         if (!state.busy) { saved = state; closed.countDown() }
                     }
                 }
@@ -56,22 +62,53 @@ internal fun bothControllerProof(camera: String, decode: (File) -> String) {
                     SystemClock.sleep(3)
                 }
                 sink.awaitFrames()
-                capture.stopLiveMic()
-                sink.detach()
-                val boundary = capture.orderedSamples
-                val timeout = SystemClock.elapsedRealtime() + 15_000
-                while (capture.orderedSamples - boundary < 96_000) {
-                    check(!capture.micAllowed() && capture.poll(pcm) == null)
-                    check(closed.count > 0 && SystemClock.elapsedRealtime() < timeout)
-                    SystemClock.sleep(5)
+                val evidence: String
+                if (isoFirst) {
+                    scenario.onActivity { check(controller.stopIsoKeepingLive()) }
+                    check(published.await(60, SECONDS) && publishedId != null)
+                    val frozen = capture.orderedSamples
+                    val initial = sink.decodedCount()
+                    var after = 0L
+                    val timeout = SystemClock.elapsedRealtime() + 15_000
+                    while (after < 48_000 || sink.decodedCount() - initial < 5) {
+                        check(closed.count > 0 && SystemClock.elapsedRealtime() < timeout)
+                        after += capture.poll(pcm)?.count ?: 0
+                        pcm.fill(0)
+                        SystemClock.sleep(3)
+                    }
+                    capture.stopLiveMic()
+                    val videoOnly = sink.decodedCount()
+                    while (sink.decodedCount() - videoOnly < 5) {
+                        check(!capture.micAllowed() && capture.poll(pcm) == null)
+                        check(SystemClock.elapsedRealtime() < timeout)
+                        SystemClock.sleep(5)
+                    }
+                    check(capture.orderedSamples == frozen)
+                    evidence = "$live,$frozen,$after,${videoOnly - initial},${sink.decodedCount() - videoOnly}"
+                    scenario.onActivity { controller.stop() }
+                } else {
+                    capture.stopLiveMic()
+                    sink.detach()
+                    val boundary = capture.orderedSamples
+                    val timeout = SystemClock.elapsedRealtime() + 15_000
+                    while (capture.orderedSamples - boundary < 96_000) {
+                        check(!capture.micAllowed() && capture.poll(pcm) == null)
+                        check(closed.count > 0 && SystemClock.elapsedRealtime() < timeout)
+                        SystemClock.sleep(5)
+                    }
+                    sink.beforeStop()
+                    val counters = sink.sourceCounters()
+                    scenario.onActivity { check(controller.freshFreeBytes() != null); controller.stop() }
+                    check(closed.await(60, SECONDS))
+                    val total = capture.orderedSamples
+                    evidence = "$counters,$live,$total,${total - boundary}"
                 }
-                sink.beforeStop()
-                val counters = sink.sourceCounters()
-                scenario.onActivity { check(controller.freshFreeBytes() != null); controller.stop() }
                 check(closed.await(60, SECONDS))
+                sink.assertGate(false)
                 val result = checkNotNull(saved)
                 check(result.outcome == IsoOutcome.SAVED)
                 val id = checkNotNull(result.clipId)
+                if (isoFirst) check(id == publishedId)
                 val verified = CountDownLatch(1)
                 var decoded: String? = null
                 scenario.onActivity {
@@ -85,10 +122,10 @@ internal fun bothControllerProof(camera: String, decode: (File) -> String) {
                     }) { decoded = it.getOrNull(); verified.countDown() }
                 }
                 check(verified.await(30, SECONDS))
-                val total = capture.orderedSamples
                 ins.sendStatus(2, Bundle().apply {
-                    putString("iso_result", "BOTH_SAVED,true,${checkNotNull(decoded)}")
-                    putString("iso_both", "$counters,$live,$total,${total - boundary}")
+                    val tag = if (isoFirst) "BOTH_ISO_FIRST" else "BOTH_SAVED"
+                    putString("iso_result", "$tag,true,${checkNotNull(decoded)}")
+                    putString(if (isoFirst) "iso_handoff" else "iso_both", evidence)
                 })
             } finally {
                 foreground.set(false)
