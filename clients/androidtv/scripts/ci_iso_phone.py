@@ -315,19 +315,22 @@ def instrument_handoff(device: cs.OwnedDevice) -> dict:
 
 
 def instrument_survivor(device: cs.OwnedDevice, mode: str) -> dict:
-    if mode not in ('mic', 'video', 'record_only'):
+    if mode not in ('mic', 'video', 'record_only', 'silent'):
         raise cc.fail('unknown remaining track')
+    silent = mode == 'silent'
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
-                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off' if silent else 'virtual-mic',
                           '-e', 'sharedMux', f'keep-{mode}', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
                           timeout=240)
-    take, = parse_takes(output, True, [f'KEEP_{mode.upper()}'])
+    take, = parse_takes(output, not silent, [f'KEEP_{mode.upper()}'])
     rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_survivor=([^\r\n]*)', output, re.M)
     if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){3}[0-9]{1,9}', rows[0]):
         raise cc.fail('missing remaining track evidence')
     live, frozen, audio, video = map(int, rows[0].split(','))
     continued = (audio >= 48000 and video == 0) if mode == 'mic' else (audio == 0 and video >= 5)
     initial = (live == 0 and frozen >= 48000) if mode == 'record_only' else 48000 <= live <= frozen
+    if silent:
+        initial = live == frozen == 0
     if not (initial and continued):
         raise cc.fail('unexpected remaining track activity')
     return dict(take=take, live_before_stop=live, ordered_samples=frozen,
@@ -513,6 +516,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
                              'sensors, audible sound, permission prompts, live sharing or full clip decode.')
         if not audio:
             result['offline_key'] = key
+            result['silent_both'] = instrument_survivor(device, 'silent')
             result['restart_recovery'] = instrument_recovery(device)
             result['active_restart'] = instrument_active_restart(device)
             result['injected_capacity'] = instrument_capacity(device)

@@ -8,6 +8,30 @@ import studio.conspect.cast.tv.iso.camera.*
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** The ordinary silent MP4 writer also feeds an independently revocable video surface.
+ * No audio gate, track, staging copy or mux worker is involved. */
+internal class SilentVideoCapture(context: Context, private val video: LocalLiveVideo) {
+    private val app = context.applicationContext
+
+    fun open(options: IsoStart, started: () -> Unit, finished: (IsoResult) -> Unit): IsoStop {
+        require(!options.microphone)
+        val recorder = LocalIsoRecorder.startFromLocalAction(app, options.cameraId, options.output,
+            options.isForeground, video, microphone = false, onStarted = started, onFinished = finished)
+        return object : IsoStop {
+            override fun request(reason: IsoReason) = when (reason) {
+                IsoReason.STOPPED -> recorder.stop()
+                IsoReason.CANCELLED -> recorder.cancel()
+                IsoReason.PERMISSION_LOST -> recorder.permissionsChanged()
+                else -> recorder.foregroundLost()
+            }
+
+            override fun stopIsoKeepingLive(saved: (BothResult) -> Unit) = recorder.stopIsoKeepingLive {
+                saved(BothResult(it, false) { _, _, _ -> error("silent take has no audio inputs") })
+            }
+        }
+    }
+}
+
 /** Do not replace a rejected video handoff with a whole-camera stop. Only close
  * the camera here if its secondary consumer has already been revoked. */
 internal fun beginIsoHandoff(videoActive: Boolean, micActive: Boolean,

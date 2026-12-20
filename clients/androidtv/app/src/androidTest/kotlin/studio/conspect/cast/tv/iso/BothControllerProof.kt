@@ -14,7 +14,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal enum class Survivor { MIC, VIDEO, RECORD_ONLY }
+internal enum class Survivor { MIC, VIDEO, RECORD_ONLY, SILENT }
 
 /** Disposable synthetic backend run. Never activate sharing from a release screen. */
 internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, survivor: Survivor? = null, decode: (File) -> String) {
@@ -38,14 +38,17 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
     IsoDualSink(videoOnly = true).use { sink ->
         ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
             val recordOnly = survivor == Survivor.RECORD_ONLY
-            val capture = LocalBothCapture(context, sink.begin(), shareMicrophone = !recordOnly)
+            val silent = survivor == Survivor.SILENT
+            val video = sink.begin()
+            val capture = if (silent) null else LocalBothCapture(context, video, shareMicrophone = !recordOnly)
             monitor.addLifecycleCallback(callback)
             var remove: (() -> Unit)? = null
             try {
                 scenario.onActivity {
                     check(!controller.busy && monitor.getLifecycleStageOf(it) == Stage.RESUMED)
                     foreground.set(true)
-                    controller.startBoth(camera, foreground::get, capture)
+                    if (capture == null) controller.startSilentBoth(camera, foreground::get, SilentVideoCapture(context, video)::open)
+                    else controller.startBoth(camera, foreground::get, capture)
                     remove = controller.observe { state ->
                         if (state.recording) recording.countDown()
                         if (state.busy && state.active && state.outcome == IsoOutcome.SAVED) {
@@ -59,7 +62,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 var live = 0L
                 val pcm = ShortArray(960)
                 val deadline = SystemClock.elapsedRealtime() + 15_000
-                while ((if (recordOnly) capture.orderedSamples else live) < 48_000) {
+                while (capture != null && (if (recordOnly) capture.orderedSamples else live) < 48_000) {
                     check(closed.count > 0 && SystemClock.elapsedRealtime() < deadline)
                     if (recordOnly) check(!capture.micAllowed() && capture.poll(pcm) == null)
                     live += capture.poll(pcm)?.count ?: 0
@@ -68,13 +71,17 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 }
                 sink.awaitFrames()
                 // A virtual microphone may be silent; absence and a measured zero differ.
-                scenario.onActivity { check(checkNotNull(controller.latestPeak()) in 0..32768) }
+                scenario.onActivity {
+                    if (silent) check(!controller.state.microphone && controller.latestPeak() == null)
+                    else check(checkNotNull(controller.latestPeak()) in 0..32768)
+                }
                 val evidence: String
                 if (isoFirst) {
                     when (survivor) {
                         Survivor.MIC -> sink.detach()
-                        Survivor.VIDEO -> capture.stopLiveMic()
-                        Survivor.RECORD_ONLY -> check(!capture.micAllowed() && capture.poll(pcm) == null && live == 0L)
+                        Survivor.VIDEO -> checkNotNull(capture).stopLiveMic()
+                        Survivor.RECORD_ONLY -> check(!checkNotNull(capture).micAllowed() && capture.poll(pcm) == null && live == 0L)
+                        Survivor.SILENT -> SystemClock.sleep(1500)
                         null -> Unit
                     }
                     scenario.onActivity {
@@ -82,21 +89,21 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                         check(controller.latestPeak() == null)
                     }
                     check(published.await(60, SECONDS) && publishedId != null)
-                    val frozen = capture.orderedSamples
+                    val frozen = capture?.orderedSamples ?: 0L
                     val initial = if (survivor == Survivor.MIC) 0 else sink.decodedCount()
                     var after = 0L
                     val timeout = SystemClock.elapsedRealtime() + 15_000
-                    while ((survivor != Survivor.VIDEO && !recordOnly && after < 48_000) ||
+                    while (((survivor == null || survivor == Survivor.MIC) && after < 48_000) ||
                         (survivor != Survivor.MIC && sink.decodedCount() - initial < 5)) {
                         check(closed.count > 0 && SystemClock.elapsedRealtime() < timeout)
                         sink.assertGate(survivor != Survivor.MIC)
-                        if (survivor == Survivor.VIDEO || recordOnly) check(!capture.micAllowed())
-                        after += capture.poll(pcm)?.count ?: 0
+                        if (survivor == Survivor.VIDEO || recordOnly) check(!checkNotNull(capture).micAllowed())
+                        after += capture?.poll(pcm)?.count ?: 0
                         pcm.fill(0)
                         SystemClock.sleep(3)
                     }
                     if (survivor == null) {
-                        capture.stopLiveMic()
+                        checkNotNull(capture).stopLiveMic()
                         val videoOnly = sink.decodedCount()
                         while (sink.decodedCount() - videoOnly < 5) {
                             check(!capture.micAllowed() && capture.poll(pcm) == null)
@@ -109,15 +116,15 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                             sink.sourceCounters() // Require the previously detached video route to remain quiet.
                             0
                         } else {
-                            check(!capture.micAllowed() && capture.poll(pcm) == null && after == 0L)
+                            check(capture?.micAllowed() != true && capture?.poll(pcm) == null && after == 0L)
                             sink.decodedCount() - initial
                         }
                         evidence = "$live,$frozen,$after,$frames"
                     }
-                    check(capture.orderedSamples == frozen)
+                    check((capture?.orderedSamples ?: 0L) == frozen)
                     scenario.onActivity { controller.stop() }
                 } else {
-                    capture.stopLiveMic()
+                    checkNotNull(capture).stopLiveMic()
                     sink.detach()
                     val boundary = capture.orderedSamples
                     val timeout = SystemClock.elapsedRealtime() + 15_000
@@ -149,7 +156,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 scenario.onActivity {
                     controller.library({ store ->
                         val clip = store.list().single { it.id == id }
-                        check(clip.microphone == true && clip.status == IsoClipStore.Status.COMPLETE)
+                        check(clip.microphone == !silent && clip.status == IsoClipStore.Status.COMPLETE)
                         check(store.timing(id) != null)
                         val picture = decode(store.playbackFile(id))
                         check(store.delete(id))
@@ -159,7 +166,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 check(verified.await(30, SECONDS))
                 ins.sendStatus(2, Bundle().apply {
                     val tag = survivor?.let { "KEEP_${it.name}" } ?: if (isoFirst) "BOTH_ISO_FIRST" else "BOTH_SAVED"
-                    putString("iso_result", "$tag,true,${checkNotNull(decoded)}")
+                    putString("iso_result", "$tag,${!silent},${checkNotNull(decoded)}")
                     putString(if (survivor != null) "iso_survivor" else if (isoFirst) "iso_handoff" else "iso_both", evidence)
                 })
             } finally {

@@ -46,7 +46,7 @@ internal fun interface IsoStop {
     fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean = false
 }
 
-/** One local action with both camera and mic opted into each route. Callbacks on main;
+/** One local action with camera on both routes and microphone on the recording. Callbacks on main;
  * finished is terminal and must await all writers. No attach to a running ISO. */
 internal fun interface BothCapture {
     fun open(cameraId: String, take: IsoClipStore.SharedTake, foreground: () -> Boolean, started: () -> Unit,
@@ -115,6 +115,7 @@ internal class IsoController(
     private val gate = TakeGate()
     private val observers = mutableSetOf<(IsoState) -> Unit>()
     private class Session(val take: TakeGate.Take) {
+        var silentBoth: IsoClipStore.Reservation? = null
         var shared: IsoClipStore.SharedTake? = null
         var isoFirst = false
         var liveClosed = false
@@ -170,6 +171,17 @@ internal class IsoController(
 
     /** Only from a local Record action. isForeground must be safe to read on the camera thread. */
     fun start(cameraId: String, microphone: Boolean, isForeground: () -> Boolean, preview: Surface? = null) {
+        startSingleFile(cameraId, microphone, isForeground, preview, null)
+    }
+
+    /** No microphone at either destination. A secondary video surface is required at start. */
+    fun startSilentBoth(cameraId: String, isForeground: () -> Boolean,
+        capture: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop) {
+        startSingleFile(cameraId, false, isForeground, null, capture)
+    }
+
+    private fun startSingleFile(cameraId: String, microphone: Boolean, isForeground: () -> Boolean,
+        preview: Surface?, secondary: ((IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop)?) {
         if (busy) return
         if (!isForeground() || !permitted(microphone) || cameraId.isBlank()) {
             state = failure("Check camera selection, permissions and foreground access")
@@ -197,12 +209,17 @@ internal class IsoController(
             val options = IsoStart(cameraId, microphone, reservation.file,
                 { take.enabled() && isForeground() }, preview)
             try {
-                current.recorder = record(options, {
+                if (secondary != null) current.silentBoth = reservation
+                val handle = (secondary ?: record)(options, {
                     if (gate.started(take)) {
                         state = state.copy(recording = true, startedAtMillis = now(), message = "Recording")
                     }
                 }, { dispose(current, reservation, it) })
-                watch(current)
+                if (!current.disposing) {
+                    current.recorder = handle
+                    current.requested?.let(handle::request)
+                    watch(current)
+                }
             } catch (_: Exception) {
                 dispose(current, reservation, null)
             }
@@ -252,25 +269,40 @@ internal class IsoController(
      * Keep the session until both file disposition and terminal source release. */
     fun stopIsoKeepingLive(): Boolean {
         val current = session ?: return false
-        if (!state.recording || current.shared == null || current.isoFirst || !current.take.enabled()) return false
+        val silent = current.silentBoth
+        if (!state.recording || (current.shared == null && silent == null) || current.isoFirst || !current.take.enabled()) return false
         val handle = current.recorder ?: return false
-        if (!handle.stopIsoKeepingLive { disposeBoth(current, it, terminal = false) }) return false
+        if (!handle.stopIsoKeepingLive {
+                if (silent == null) disposeBoth(current, it, terminal = false)
+                else dispose(current, silent, it.video, terminal = false)
+            }) return false
         current.isoFirst = true
         state = state.copy(recording = false, message = "Finalizing…")
         return true
     }
 
-    private fun disposeBoth(current: Session, result: BothResult?, terminal: Boolean = true) {
-        if (session !== current) return
+    private fun beginDisposition(current: Session, terminal: Boolean): Boolean {
+        if (session !== current) return false
         if (terminal) {
             current.liveClosed = true
             current.recorder = null
             gate.stop()
-            current.disposition?.let { complete(current, it); return }
+            current.disposition?.let { complete(current, it); return false }
         }
-        if (current.disposing) return
+        if (current.disposing) return false
         current.disposing = true
         state = state.copy(stopping = terminal || state.stopping, recording = false, message = "Finalizing…")
+        return true
+    }
+
+    private fun finishDisposition(current: Session, next: IsoState) {
+        current.disposition = next
+        if (current.liveClosed) complete(current, next)
+        else state = next.copy(busy = true, active = true, microphone = current.shared != null, stopping = state.stopping)
+    }
+
+    private fun disposeBoth(current: Session, result: BothResult?, terminal: Boolean = true) {
+        if (!beginDisposition(current, terminal)) return
         val inputs = checkNotNull(current.shared)
         val cancelled = !current.isoFirst && (current.requested == IsoReason.CANCELLED || result?.video?.reason == IsoReason.CANCELLED)
         val stopped = current.isoFirst || current.requested == IsoReason.STOPPED
@@ -299,9 +331,7 @@ internal class IsoController(
             publish(clips, inputs.id, status, video, current)
         }) { outcome ->
             val next = outcome.getOrElse { failure("Could not finalize local recording") }
-            current.disposition = next
-            if (current.liveClosed) complete(current, next)
-            else state = next.copy(busy = true, active = true, microphone = true, stopping = state.stopping)
+            finishDisposition(current, next)
         }
     }
 
@@ -371,15 +401,12 @@ internal class IsoController(
         }
     }
 
-    private fun dispose(current: Session, reservation: IsoClipStore.Reservation, result: IsoResult?) {
-        if (session !== current || current.disposing) return
-        current.disposing = true
-        current.recorder = null
-        gate.stop()
-        state = state.copy(stopping = true, recording = false, message = "Finalizing…")
-        val cancelled = current.requested == IsoReason.CANCELLED || result?.reason == IsoReason.CANCELLED
+    private fun dispose(current: Session, reservation: IsoClipStore.Reservation, result: IsoResult?, terminal: Boolean = true) {
+        if (!beginDisposition(current, terminal)) return
+        val cancelled = !current.isoFirst && (current.requested == IsoReason.CANCELLED || result?.reason == IsoReason.CANCELLED)
         io({ clips ->
             val file = reservation.file
+            if (result != null && result.output != file) return@io failure("Could not finalize local recording")
             // Stop success does not establish descriptor release. Leave the pending file
             // untouched for next-process recovery, unless the user explicitly discarded it.
             if (!cancelled && result?.releaseConfirmed == false) {
@@ -398,13 +425,13 @@ internal class IsoController(
                     current.lowSpace -> IsoClipStore.Status.LOW_SPACE
                     current.storageUnavailable -> IsoClipStore.Status.INTERRUPTED
                     !result.finalized || result.reason != IsoReason.STOPPED ||
-                        (current.requested != null && current.requested != IsoReason.STOPPED) -> IsoClipStore.Status.INTERRUPTED
+                        (!current.isoFirst && current.requested != null && current.requested != IsoReason.STOPPED) -> IsoClipStore.Status.INTERRUPTED
                     reservation.microphone && !hasCoverage(file) -> IsoClipStore.Status.INTERRUPTED
                     else -> IsoClipStore.Status.COMPLETE
                 }
                 publish(clips, reservation.id, status, result, current)
             }
-        }) { complete(current, it.getOrElse { failure("Could not finalize local recording") }) }
+        }) { finishDisposition(current, it.getOrElse { failure("Could not finalize local recording") }) }
     }
 
     private fun publish(clips: IsoClipStore, id: String, status: IsoClipStore.Status, result: IsoResult,

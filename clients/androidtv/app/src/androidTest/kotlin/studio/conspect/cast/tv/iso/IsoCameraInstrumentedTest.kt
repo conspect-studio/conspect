@@ -100,6 +100,10 @@ class IsoCameraInstrumentedTest {
             }
             return
         }
+        if (args.getString("sharedMux") == "keep-silent") {
+            check(!audio && manager.cameraIdList.size == 1)
+            return bothControllerProof(camera, true, Survivor.SILENT) { decode(it, false) }
+        }
         if (args.containsKey("sharedMux")) {
             check(audio && manager.cameraIdList.size == 1)
             check(!args.containsKey("isoReverse") && !args.containsKey("isoDual") && !args.containsKey("isoUi"))
