@@ -355,7 +355,8 @@ class IsoPhoneTests(unittest.TestCase):
                 iso.instrument_mux(device)
 
     def test_video_only_requires_clean_detach_and_no_file_or_audio(self):
-        good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_source=15,12,6,200000,no-file,no-mic,closed\n'
+        review = 'INSTRUMENTATION_STATUS: iso_source_pause=14,10,5,170000,no-file,no-mic,resumed-idle\n'
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_source=15,12,6,200000,no-file,no-mic,closed\n' + review +
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         device = Mock()
         device.shell.return_value = good
@@ -363,6 +364,11 @@ class IsoPhoneTests(unittest.TestCase):
         args = device.shell.call_args.args
         self.assertEqual(args[args.index('isoDual') + 1], 'video-only')
         self.assertEqual(args[args.index('isoAudio') + 1], 'off')
+        for altered in ['', review * 2, review.replace('resumed-idle', 'closed'), review.replace('14,10,5', '14,10,11'),
+                        review.replace('170000', '99999'), review.replace('no-mic', 'mic'), review.replace('no-file', 'saved')]:
+            device.shell.return_value = good.replace(review, altered)
+            with self.assertRaises(es.Fail):
+                iso.instrument_video_only(device)
         for bad in ('1,12,6', '15,12,13', '15,12,0', '15,2,2'):
             device.shell.return_value = good.replace('15,12,6', bad)
             with self.assertRaises(es.Fail):
