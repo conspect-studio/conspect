@@ -90,6 +90,31 @@ class SharedStorageTest {
         assertEquals("joined", reopened.playbackFile(t.id).readText())
     }
 
+    @Test fun failedMediaSyncPreservesMuxAndBothInputsUntilRecovery() {
+        val t = take()
+        store.joinShared(t, 1) { _, _, out -> out.writeText("joined") }
+        val pending = File(t.video.parentFile, "pending-mic.mp4")
+        var attempts = 0
+        val blocked = IsoClipStore(temp.root, syncMedia = { file ->
+            assertEquals(pending, file)
+            assertTrue(t.video.exists() && t.audio.exists())
+            attempts++
+            throw IOException("injected media sync failure")
+        }) { _, _ -> true }
+        assertThrows(IOException::class.java) { blocked.publish(t.id) }
+        assertTrue(blocked.recover().isEmpty())
+        assertEquals(2, attempts)
+        assertTrue(blocked.list().isEmpty() && blocked.incompleteIds().isEmpty())
+        assertThrows(IOException::class.java) { blocked.playbackFile(t.id) }
+        assertEquals("joined", pending.readText())
+        assertEquals("video", t.video.readText())
+        assertEquals("audio", t.audio.readText())
+        val clip = open().recover().single()
+        assertEquals(IsoClipStore.Status.RECOVERED, clip.status)
+        assertEquals(true, clip.microphone)
+        assertFalse(t.video.exists() || t.audio.exists())
+    }
+
     @Test fun failedReadLeavesStagedInputsForRetry() {
         val t = take()
         store.joinShared(t, 1) { _, _, out -> out.writeText("joined") }

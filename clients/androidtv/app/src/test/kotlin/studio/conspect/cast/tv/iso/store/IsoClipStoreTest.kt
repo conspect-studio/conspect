@@ -89,6 +89,23 @@ class IsoClipStoreTest {
         assertEquals(IsoClipStore.Status.RECOVERED, retried.status)
     }
 
+    @Test fun oneFailedSyncDoesNotBlockOtherTakesOrPromoteInvalidMedia() {
+        val library = store()
+        val stalled = library.reserve(false, 1).also { it.file.writeText("silent") }
+        val good = library.reserve(true, 1).also { it.file.writeText("audio") }
+        val bad = library.reserve(true, 1).also { it.file.writeText("bad") }
+        val synced = mutableSetOf<java.io.File>()
+        val recovering = IsoClipStore(temp.root, syncMedia = { file ->
+            synced.add(file)
+            if (file == stalled.file) throw IOException("delayed write failure")
+        }) { file, mic -> file.readText() == if (mic) "audio" else "silent" }
+        assertEquals(good.id, recovering.recover().single().id)
+        assertEquals(setOf(stalled.file, good.file), synced)
+        assertEquals(listOf(bad.id), recovering.incompleteIds())
+        assertEquals("silent", stalled.file.readText())
+        assertEquals(stalled.id, store().recover().single().id)
+    }
+
     @Test fun interruptedTakesRetainStatusAndMediaAcrossRestarts() {
         val old = store()
         for (status in IsoClipStore.Status.values()) {

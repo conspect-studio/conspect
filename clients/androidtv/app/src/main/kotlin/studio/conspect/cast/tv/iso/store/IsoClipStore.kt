@@ -15,6 +15,7 @@ class IsoClipStore(
     noBackupFilesDir: File,
     private val reserveBytes: Long = 64L * 1024 * 1024,
     private val usableBytes: (File) -> Long = { it.usableSpace },
+    private val syncMedia: (File) -> Unit = { file -> file.inputStream().use { it.fd.sync() } },
     private val validator: (File, Boolean) -> Boolean,
 ) {
     constructor(noBackupFilesDir: File, validator: (File, Boolean) -> Boolean) :
@@ -134,6 +135,10 @@ class IsoClipStore(
             else -> return null
         }
         val valid = source.length() > 0 && validator(source, source == mic)
+        // Flush valid media on the I/O worker before making it playable or reclaiming inputs.
+        // A reported sync error leaves the pending name for recovery, not an invalid clip.
+        // This is a file barrier, not a guarantee that the directory rename survives power loss.
+        if (valid) syncMedia(source)
         val final = File(dir, publishedName(status, source == mic))
         val target = if (valid) final else incomplete
         if (target.exists() || !source.renameTo(target)) throw IOException("Cannot finalize ISO take")
