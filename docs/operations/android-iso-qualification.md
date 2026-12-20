@@ -79,13 +79,20 @@ expected **recording** microphone choice before inspecting a finished, unchanged
 test export. Use `silent` instead of `mic` for a video-only recording:
 
 ```sh
-python3 -B clients/androidtv/scripts/inspect_iso.py --audio mic "${clip:?}"
+python3 -B clients/androidtv/scripts/inspect_iso.py --audio mic --min-span-seconds 1800 "${clip:?}"
 ```
+
+Use `60` for the short trials. Record a few extra seconds: the span runs from
+the first decoded picture PTS to the last, without assuming a final frame duration.
+The check compares exact time-base ticks, not the rounded container duration.
+`picture_span_us_floor` reports whole microseconds. Omitting the minimum leaves
+`minimum_span_met` null, not passed. A long span alone cannot establish continuous
+capture, real elapsed time or synchronization.
 
 The checker expects encoded 1280×720 AVC and optionally 48 kHz AAC. It decodes
 through EOF and reports aggregate picture cadence, intervals and decoded audio
 coverage without printing the path, media or timestamps. Exit 2 means inspection
-failed (including an unexpected profile); 1 means cadence or coverage missed its
+failed (including an unexpected profile); 1 means cadence, requested span or coverage missed its
 target; 0 means **only these checks** succeeded. Coverage counts the union of
 decoded audio intervals within the first-to-last picture span. More than 500 ms
 or half the span uncovered, whichever is smaller, fails. Inspect even smaller

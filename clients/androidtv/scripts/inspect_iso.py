@@ -32,12 +32,15 @@ class PictureStats:
         self.count += 1
         self.last = pts
 
-    def summary(self):
+    def summary(self, minimum_span=None):
         if self.count < 2 or self.last <= self.first:
             raise ValueError('no usable picture span')
-        rate = (self.count - 1) / ((self.last - self.first) * self.scale)
+        span = (self.last - self.first) * self.scale
+        rate = (self.count - 1) / span
         interval = self.maximum * self.scale * 1_000_000
         return dict(pictures=self.count, fps=f'{rate.numerator}/{rate.denominator}',
+                    picture_span_us_floor=math.floor(span * 1_000_000), minimum_span_seconds=minimum_span,
+                    minimum_span_met=None if minimum_span is None else span >= minimum_span,
                     max_interval_us_ceil=-(-interval.numerator // interval.denominator),
                     gaps_over_100ms=self.gaps, repeats=self.repeats, regressions=self.regressions,
                     cadence_in_target=29 <= rate <= 31 and not (self.gaps or self.repeats or self.regressions))
@@ -103,7 +106,9 @@ def _lines(command):
                 proc.kill()
 
 
-def inspect(path, mic):
+def inspect(path, mic, minimum_span=None):
+    if minimum_span is not None and (type(minimum_span) is not int or minimum_span <= 0):
+        raise ValueError('expected positive whole seconds')
     path = path.resolve(strict=True)
     if not path.is_file():
         raise ValueError('not a local file')
@@ -123,7 +128,7 @@ def inspect(path, mic):
             continue
         frame = dict(field.split('=', 1) for field in line.split('|') if field)
         pictures.add(int(frame.get('pts', '')))
-    result = pictures.summary()
+    result = pictures.summary(minimum_span)
     result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None)
     if mic:
         audio = AudioStats(audio_scale, pictures)
@@ -146,15 +151,17 @@ def inspect(path, mic):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--audio', required=True, choices=('silent', 'mic'))
+    parser.add_argument('--min-span-seconds', type=int, help='minimum first-to-last decoded picture span, whole seconds')
     parser.add_argument('clip', type=Path)
     args = parser.parse_args()
     try:
-        result = inspect(args.clip, args.audio == 'mic')
+        result = inspect(args.clip, args.audio == 'mic', args.min_span_seconds)
     except (OSError, ValueError, RuntimeError, KeyError, ZeroDivisionError):
         print('Inspection failed: check the local export, expected profile and FFmpeg tools.', file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))
-    return 0 if result['cadence_in_target'] and result['audio_coverage_ok'] is not False else 1
+    return 0 if (result['cadence_in_target'] and result['audio_coverage_ok'] is not False
+                 and result['minimum_span_met'] is not False) else 1
 
 
 if __name__ == '__main__':

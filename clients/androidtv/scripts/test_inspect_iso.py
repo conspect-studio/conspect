@@ -13,6 +13,24 @@ import inspect_iso as iso
 
 
 class TimingTests(unittest.TestCase):
+    def test_nonpositive_or_fractional_minimum_rejected_before_open(self):
+        for seconds in (0, -1, 0.5, True):
+            with self.assertRaises(ValueError):
+                iso.inspect(None, False, seconds)
+
+    def test_span_check_does_not_round_up_or_credit_a_final_frame(self):
+        origin = 9_000_000_000_000_000
+        for delta, expected in [(-1, False), (0, True), (1, True)]:
+            stats = iso.PictureStats('1/90000')
+            for index in range(54000):
+                stats.add(origin + 3000 * index)
+            stats.add(origin + 162_000_000 + delta)
+            report = stats.summary(1800)
+            self.assertTrue(report['cadence_in_target'])
+            self.assertEqual(report['minimum_span_met'], expected)
+            self.assertEqual(report['picture_span_us_floor'], 1_800_000_000 + (delta * 1_000_000 // 90000))
+            self.assertIsNone(stats.summary()['minimum_span_met'])
+
     def test_full_sample_count_cannot_mask_an_audio_hole(self):
         pictures = iso.PictureStats('1/30')
         for pts in range(61):
@@ -68,6 +86,23 @@ class TimingTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('ffprobe') and shutil.which('ffmpeg'), 'requires local FFmpeg tools')
 class ExportTests(unittest.TestCase):
+    def test_short_playable_export_fails_requested_span_even_with_good_cadence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'private take.mp4'
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                            'color=size=1280x720:rate=30:duration=2', '-threads', '1', '-c:v', 'libx264',
+                            str(path)], check=True)
+            for seconds, code in [(1, 0), (2, 1), (1800, 1)]:
+                output = io.StringIO()
+                with patch.object(sys, 'argv', ['inspect_iso', '--audio', 'silent', '--min-span-seconds',
+                                                str(seconds), str(path)]), contextlib.redirect_stdout(output):
+                    self.assertEqual(iso.main(), code)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result['picture_span_us_floor'], 1_966_666)
+                self.assertEqual(result['minimum_span_seconds'], seconds)
+                self.assertEqual(result['minimum_span_met'], code == 0)
+                self.assertNotIn('private', output.getvalue())
+
     @classmethod
     def setUpClass(cls):
         encoders = subprocess.check_output(['ffmpeg', '-v', 'error', '-encoders'], text=True)
