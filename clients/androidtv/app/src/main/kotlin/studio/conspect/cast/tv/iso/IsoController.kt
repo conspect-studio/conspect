@@ -45,6 +45,15 @@ internal fun interface IsoStop {
     fun latestPeak(): Int? = null
 }
 
+/** One local action with both camera and mic opted into each route. Callbacks on main;
+ * finished is terminal and must await all writers. No attach to a running ISO. */
+internal fun interface BothCapture {
+    fun open(cameraId: String, take: IsoClipStore.SharedTake, foreground: () -> Boolean, started: () -> Unit,
+        finished: (BothResult) -> Unit): IsoStop
+}
+
+internal class BothResult(val video: IsoResult, val ready: Boolean, val mux: (File, File, File) -> Unit)
+
 /** Main-thread API. The process owns the disk queue and recorder, never an Activity. */
 internal class IsoController(
     openStore: () -> IsoClipStore,
@@ -105,6 +114,7 @@ internal class IsoController(
     private val gate = TakeGate()
     private val observers = mutableSetOf<(IsoState) -> Unit>()
     private class Session(val take: TakeGate.Take) {
+        var shared: IsoClipStore.SharedTake? = null
         var recorder: IsoStop? = null
         var requested: IsoReason? = null
         var lowSpace = false
@@ -195,6 +205,80 @@ internal class IsoController(
         }
     }
 
+    /** Separate local action, never a promotion of an existing take. The live adapter owns
+     * its own revocation; losing that route must not invalidate the foreground ISO grant. */
+    fun startBoth(cameraId: String, isForeground: () -> Boolean, capture: BothCapture) {
+        if (busy) return
+        if (cameraId.isBlank() || !isForeground() || !permitted(true)) {
+            state = failure("Check camera selection, permissions and foreground access")
+            return
+        }
+        val take = gate.begin(cameraId, true) ?: return
+        val current = Session(take)
+        session = current
+        state = IsoState(busy = true, active = true, microphone = true, message = "Starting…")
+        io({ now() to it.reserveShared(IsoCapacity.HEADROOM * 2) }) { result ->
+            val reservation = result.getOrNull()
+            if (reservation == null) {
+                complete(current, failure("Cannot start: check free space and local storage"))
+                return@io
+            }
+            val (checkedAt, inputs) = reservation
+            current.shared = inputs
+            current.observedAt = checkedAt
+            if (!take.enabled() || !isForeground() || !permitted(true) || !storageFresh(current, now())) {
+                disposeBoth(current, null)
+                return@io
+            }
+            try {
+                // A clean stop invalidates the take, not actual access to pre-stop queued audio.
+                val handle = capture.open(cameraId, inputs, { isForeground() && permitted(true) }, {
+                    if (gate.started(take)) state = state.copy(recording = true, startedAtMillis = now(), message = "Recording")
+                }, { disposeBoth(current, it) })
+                if (!current.disposing) {
+                    current.recorder = handle
+                    current.requested?.let(handle::request)
+                    watch(current)
+                }
+            } catch (_: Exception) { disposeBoth(current, null) }
+        }
+    }
+
+    private fun disposeBoth(current: Session, result: BothResult?) {
+        if (session !== current || current.disposing) return
+        current.disposing = true
+        current.recorder = null
+        gate.stop()
+        state = state.copy(stopping = true, recording = false, message = "Finalizing…")
+        val inputs = checkNotNull(current.shared)
+        val cancelled = current.requested == IsoReason.CANCELLED || result?.video?.reason == IsoReason.CANCELLED
+        io({ clips ->
+            if (cancelled || result == null) {
+                clips.abandonShared(inputs, discard = true)
+                return@io if (cancelled) IsoState(message = "Cancelled", outcome = IsoOutcome.CANCELLED)
+                    else failure("No clip recorded")
+            }
+            val video = result.video
+            if (!video.releaseConfirmed || video.output != inputs.video) return@io failure("Could not finalize local recording")
+            if (!result.ready) {
+                clips.abandonShared(inputs, discard = false)
+                return@io failure("Could not finalize local recording")
+            }
+            try { clips.joinShared(inputs, IsoCapacity.HEADROOM, result.mux) }
+            catch (failure: Exception) {
+                clips.abandonShared(inputs, discard = false)
+                throw failure
+            }
+            val status = when {
+                current.lowSpace -> IsoClipStore.Status.LOW_SPACE
+                !current.storageUnavailable && video.finalized && video.reason == IsoReason.STOPPED &&
+                    current.requested == IsoReason.STOPPED -> IsoClipStore.Status.COMPLETE
+                else -> IsoClipStore.Status.INTERRUPTED
+            }
+            publish(clips, inputs.id, status, video, current)
+        }) { complete(current, it.getOrElse { failure("Could not finalize local recording") }) }
+    }
+
     fun stop() = request(IsoReason.STOPPED)
     fun cancel() = request(IsoReason.CANCELLED)
     fun foregroundLost() = request(IsoReason.FOREGROUND_LOST)
@@ -232,7 +316,18 @@ internal class IsoController(
             watch(current)
             if (current.checking) return@execute
             current.checking = true
-            io({ usableBytes() }) { result ->
+            io({ clips ->
+                val free = usableBytes()
+                val inputs = current.shared
+                if (inputs == null) free else if (!clips.hasMuxRoom(inputs, 2 * IsoCapacity.HEADROOM)) 0L
+                else {
+                    // Each new byte also needs space in the final copy. Report an equivalent
+                    // single-file budget to the existing countdown, never the raw free space.
+                    val remaining = (free.coerceAtLeast(0) - inputs.video.length()).coerceAtLeast(0)
+                    val extra = (remaining - inputs.audio.length()).coerceAtLeast(0) - IsoCapacity.STOP_AT
+                    IsoCapacity.STOP_AT + extra / 2
+                }
+            }) { result ->
                 if (!current.take.enabled()) return@io
                 current.checking = false
                 val available = result.getOrNull()
@@ -281,27 +376,32 @@ internal class IsoController(
                     reservation.microphone && !hasCoverage(file) -> IsoClipStore.Status.INTERRUPTED
                     else -> IsoClipStore.Status.COMPLETE
                 }
-                val clip = clips.publish(reservation.id, status) ?: return@io failure("Clip failed validation")
-                // Timing is supplemental. A failed scan, storage exhaustion or crash must not
-                // hide an already published original, nor invent clock data during recovery.
-                result.clock?.let { sensor ->
-                    try {
-                        val media = IsoTiming.scan(clips.playbackFile(clip.id))
-                        clips.saveTiming(clip, IsoTiming(clip.id, current.take.cameraId, 30, sensor.summary(), media))
-                    } catch (_: Exception) {
-                        // Missing sidecar means no timing evidence. The MP4 remains unsynchronised.
-                    }
-                }
-                when (status) {
-                    IsoClipStore.Status.LOW_SPACE -> IsoState(message = "Low space: partial clip available",
-                        outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
-                    IsoClipStore.Status.COMPLETE ->
-                        IsoState(message = "Saved locally", outcome = IsoOutcome.SAVED, clipId = clip.id)
-                    else -> IsoState(message = "Interrupted: partial clip available",
-                        outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
-                }
+                publish(clips, reservation.id, status, result, current)
             }
         }) { complete(current, it.getOrElse { failure("Could not finalize local recording") }) }
+    }
+
+    private fun publish(clips: IsoClipStore, id: String, status: IsoClipStore.Status, result: IsoResult,
+        current: Session): IsoState {
+        val clip = clips.publish(id, status) ?: return failure("Clip failed validation")
+        // Timing is supplemental. A failed scan, storage exhaustion or crash must not
+        // hide an already published original, nor invent clock data during recovery.
+        result.clock?.let { sensor ->
+            try {
+                val media = IsoTiming.scan(clips.playbackFile(clip.id))
+                clips.saveTiming(clip, IsoTiming(clip.id, current.take.cameraId, 30, sensor.summary(), media))
+            } catch (_: Exception) {
+                // Missing sidecar means no timing evidence. The MP4 remains unsynchronised.
+            }
+        }
+        return when (status) {
+            IsoClipStore.Status.LOW_SPACE -> IsoState(message = "Low space: partial clip available",
+                outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
+            IsoClipStore.Status.COMPLETE ->
+                IsoState(message = "Saved locally", outcome = IsoOutcome.SAVED, clipId = clip.id)
+            else -> IsoState(message = "Interrupted: partial clip available",
+                outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
+        }
     }
 
     // Keep playable bytes on uncertain coverage. The store still validates structure and consent.
