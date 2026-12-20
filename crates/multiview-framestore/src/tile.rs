@@ -118,8 +118,15 @@ pub struct EventClockContext {
     pub mapping_generation: u64,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ENTRY_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<T> Clone for RingEntry<T> {
     fn clone(&self) -> Self {
+        #[cfg(test)]
+        ENTRY_CLONES.set(ENTRY_CLONES.get() + 1);
         Self {
             timeline: self.timeline,
             at: self.at,
@@ -382,7 +389,7 @@ impl<T> TileStore<T> {
         // needs no special-casing here: the re-anchored generation's frames carry
         // strictly higher `seq`s than anything an old snapshot holds, so a stale
         // cross-generation `fetch_max` can only leave the watermark *below* them
-        // and the `retain` keeps them (see the `latch_watermark_seq` field).
+        // and the filter keeps them (see the `latch_watermark_seq` field).
         let watermark_seq = self.latch_watermark_seq.load(Ordering::Relaxed);
         let entry = RingEntry {
             timeline: self.timeline.load(Ordering::Acquire),
@@ -392,21 +399,27 @@ impl<T> TileStore<T> {
             source_time,
         };
         self.ring.rcu(|current| {
-            let mut next: Vec<RingEntry<T>> = if current.last().is_some_and(|tail| at < tail.at) {
-                // Backwards stamp: discard the now-superseded future and restart
-                // the ring on the re-anchored frame, so selection cannot stay
-                // stuck pointing past the fresh content.
-                Vec::with_capacity(1)
+            // Retain the latched boundary itself. Count before cloning so even
+            // a full snapshot has space for the incoming picture without
+            // cloning the evictee or growing beyond the hard ceiling.
+            let history = if current.last().is_some_and(|tail| at < tail.at) {
+                &[][..] // Reanchor: discard the superseded future.
             } else {
-                let mut kept = Vec::clone(current);
-                // Keep every entry whose `seq` is at-or-after the watermark; drop
-                // ONLY those strictly before it. The latched frame sits exactly at
-                // the watermark (a reader `fetch_max`'d it to its own `seq`), so
-                // `>=` retains it — the boundary frame the compositor is still
-                // showing is never pruned, only strictly-consumed past frames.
-                kept.retain(|e| e.seq >= watermark_seq);
-                kept
+                current.as_slice()
             };
+            let retained = history.iter().filter(|e| e.seq >= watermark_seq);
+            let count = if watermark_seq == 0 {
+                history.len()
+            } else {
+                retained.clone().count()
+            };
+            let keep = count.min(Self::RING_CAPACITY - 1);
+            let mut next = Vec::with_capacity(keep + 1);
+            if count == history.len() {
+                next.extend_from_slice(history.get(count - keep..).unwrap_or_default());
+            } else {
+                next.extend(retained.skip(count - keep).cloned());
+            }
             let mut new_entry = entry.clone();
             if current.last().is_some_and(|tail| {
                 tail.timeline == entry.timeline
@@ -425,12 +438,6 @@ impl<T> TileStore<T> {
                 new_entry.timeline = self.timeline.load(Ordering::Acquire);
             }
             next.push(new_entry);
-            // Hard ceiling (drop-oldest) bounds the worst case: a stalled output
-            // clock that stops advancing the watermark while the producer runs on.
-            let overflow = next.len().saturating_sub(Self::RING_CAPACITY);
-            if overflow > 0 {
-                next.drain(0..overflow);
-            }
             next
         });
         // Record the arrival instant after the frame is visible in the slot, so
@@ -786,6 +793,129 @@ impl<T> TileStore<T> {
     #[must_use]
     pub fn retained_frames(&self) -> usize {
         self.ring.load().len()
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn retained_history_matches_clone_then_prune_across_reconnects() {
+        let store = TileStore::with_defaults("camera");
+        let mut model = Vec::<(u64, i64, MediaTime, SourceFrameTime)>::new();
+        let mut watermark = 0;
+        let mut held = Vec::new();
+        for i in 0..4096_i64 {
+            let pos = i % 512;
+            let at = MediaTime::from_nanos(pos / 2 * 2);
+            let source = SourceFrameTime {
+                pts: MediaTime::from_nanos(pos % 379),
+                generation: i.unsigned_abs() / 512,
+                event_clock: None,
+            };
+            let seq = store.publish_arc_with_source_time(Arc::new(i), at, Some(source));
+            if model.last().is_some_and(|tail| at < tail.2) {
+                model.clear();
+            }
+            model.retain(|e| e.0 >= watermark);
+            model.push((seq, i, at, source));
+            model.drain(..model.len().saturating_sub(TileStore::<i64>::RING_CAPACITY));
+            let ring = store.ring.load();
+            assert!(ring.capacity() <= TileStore::<i64>::RING_CAPACITY);
+            assert!(ring
+                .iter()
+                .map(|e| (e.seq, *e.frame, e.at, e.source_time))
+                .eq(model.iter().map(|e| (e.0, e.1, e.2, Some(e.3)))));
+            if pos == 290 {
+                held.push((ring, model.clone()));
+            }
+            let now = MediaTime::from_nanos(if pos < 300 { 0 } else { pos - 7 });
+            let expected = model
+                .iter()
+                .rev()
+                .find(|e| e.2 <= now)
+                .or_else(|| model.first())
+                .expect("just published");
+            watermark = watermark.max(expected.0);
+            let (read, stamp) = store.read_at_with_source_time(now);
+            assert_eq!(read.frame().map(|f| **f), Some(expected.1));
+            assert_eq!(stamp, Some(expected.3));
+            assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), watermark);
+        }
+        assert_eq!(held.len(), 8);
+        for (ring, old) in held {
+            assert_eq!(ring.len(), TileStore::<i64>::RING_CAPACITY);
+            assert!(ring
+                .iter()
+                .map(|e| (e.seq, *e.frame, e.at, e.source_time))
+                .eq(old.iter().map(|e| (e.0, e.1, e.2, Some(e.3)))));
+        }
+    }
+
+    #[test]
+    fn publication_cost_across_64_sources() {
+        let cap = TileStore::<i64>::RING_CAPACITY;
+        let mut excess = 0;
+        for (name, depth, keep, rounds) in [
+            ("empty", 0, 0, 64),
+            ("paced", 2, 1, 64),
+            ("full", cap, cap - 1, 64),
+            ("catchup", cap, 1, 1),
+        ] {
+            let stores: Vec<_> = (0..64)
+                .map(|_| TileStore::with_defaults("camera"))
+                .collect();
+            let start = i64::try_from(depth).expect("small ring");
+            for s in &stores {
+                for i in 0..start {
+                    s.publish(i, MediaTime::from_nanos(i));
+                }
+            }
+            let mut ns = Vec::with_capacity(stores.len() * rounds);
+            let mut count = 0;
+            let mut bytes = 0;
+            ENTRY_CLONES.set(0);
+            for i in 0..rounds {
+                let tick = start + i64::try_from(i).expect("small sample");
+                let at = MediaTime::from_nanos(tick);
+                for s in &stores {
+                    if depth == 0 {
+                        s.clear();
+                    }
+                    if keep == 1 {
+                        let _ = s.read_at(MediaTime::from_nanos(tick - 1));
+                    }
+                    assert_eq!(s.retained_frames(), depth);
+                }
+                let frame = Arc::new(tick);
+                let used = allocation_counter::measure(|| {
+                    for s in &stores {
+                        let now = std::time::Instant::now();
+                        s.publish_arc(Arc::clone(&frame), at);
+                        ns.push(now.elapsed().as_nanos());
+                    }
+                });
+                count += used.count_total;
+                bytes += used.bytes_total;
+                for s in &stores {
+                    assert_eq!(s.retained_frames(), keep + 1);
+                    assert_eq!(s.ring.load().last().map(|e| *e.frame), Some(tick));
+                }
+            }
+            ns.sort_unstable();
+            let q = |p: usize| {
+                ns.get((p * ns.len()).div_ceil(1000) - 1)
+                    .expect("nonempty sample")
+            };
+            let clones = ENTRY_CLONES.get();
+            writeln!(std::io::stderr().lock(),"history {name} n={} count={count} bytes={bytes} clones={clones} p50={} p99={} p999={}",ns.len(),q(500),q(990),q(999)).expect("report");
+            let expected = ns.len() * (keep + 1);
+            assert!(clones >= expected);
+            excess += clones - expected;
+        }
+        assert_eq!(excess, 0, "only clone surviving references");
     }
 }
 

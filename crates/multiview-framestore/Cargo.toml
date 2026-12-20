@@ -19,5 +19,6 @@ thiserror = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+allocation-counter = "0.8"
 proptest = "1.11.0"
 proptest-state-machine = "0.9.0"
