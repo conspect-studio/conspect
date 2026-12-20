@@ -63,20 +63,20 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
                             check(monitor.getLifecycleStageOf(it) == Stage.RESUMED)
                             active.set(true)
                             recorder = LocalIsoRecorder.startFromLocalAction(context, camera, video, active::get, adapter,
-                                onStarted = { ready.countDown() }) { final = it; closed.countDown() }
+                                onStartRequested = {
+                                    if (active.get()) {
+                                        mic = LocalMicSource.startBothFromLocalAction(context, active::get) { reason, released ->
+                                            micReleased = released && reason == IsoReason.STOPPED
+                                            idle.countDown()
+                                        }
+                                        writer = SharedWriter.start(checkNotNull(mic), audio) { written = it; encoded.countDown() }
+                                    }
+                                }, onStarted = { ready.countDown() }) { final = it; closed.countDown(); ready.countDown() }
                         }
                         check(ready.await(30, SECONDS))
                         stage("camera")
-                        scenario.onActivity {
-                            check(active.get())
-                            mic = LocalMicSource.startBothFromLocalAction(context, active::get) { reason, released ->
-                                micReleased = released && reason == IsoReason.STOPPED
-                                idle.countDown()
-                            }
-                        }
                         val source = checkNotNull(mic)
-                        val activeWriter = SharedWriter.start(source, audio) { written = it; encoded.countDown() }
-                        writer = activeWriter
+                        val activeWriter = checkNotNull(writer)
                         val pcm = ShortArray(960)
                         val deadline = SystemClock.elapsedRealtime() + 15_000
                         while (liveSamples < 48_000 || activeWriter.packets < 30) {

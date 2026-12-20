@@ -48,7 +48,8 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
 
         fun begin(cameraId: String) {
             recorder = LocalIsoRecorder.startFromLocalAction(app, cameraId, take.video, foreground, video,
-                onStarted = ::beginAudio, preview = preview) {
+                onStartRequested = ::beginAudio, preview = preview,
+                onStarted = { if (reason == null && writer != null) started() }) {
                 camera = it
                 if (reason == null) request(IsoReason.ERROR)
                 join()
@@ -74,7 +75,6 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
                         join()
                     }
                 }
-                started()
             } catch (_: Exception) { request(IsoReason.ERROR) }
         }
 

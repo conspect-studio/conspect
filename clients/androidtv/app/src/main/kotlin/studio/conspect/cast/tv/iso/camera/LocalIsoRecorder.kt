@@ -128,11 +128,13 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             microphone: Boolean = false,
             onStarted: () -> Unit = {},
             preview: Surface? = null,
+            onStartRequested: (() -> Unit)? = null,
             onFinished: (IsoResult) -> Unit,
         ): LocalIsoRecorder {
+            require(!microphone || onStartRequested == null)
             live.claim()
             return LocalIsoRecorder(
-                CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, live, onStarted) {
+                CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, live, onStarted, onStartRequested) {
                     reason, finalized, timing, released -> onFinished(IsoResult(output, reason, finalized, released).apply { clock = timing })
                 }.apply { begin() },
             )
@@ -191,6 +193,7 @@ private class CameraRun(
     private val preview: Surface?,
     private val live: LocalLiveVideo?,
     onStarted: () -> Unit,
+    private val onStartRequested: (() -> Unit)? = null,
     onFinished: (IsoReason, Boolean, SensorClock?, Boolean) -> Unit,
 ) {
     fun begin() {
@@ -473,6 +476,9 @@ private class CameraRun(
             if (route == null) repeatTo(targets) else route.start()
             check(denied() == null)
             if (output != null) {
+                // Shared audio was approved in the same local action. Dispatch alongside
+                // the video request, not after potentially blocking MediaRecorder.start().
+                onStartRequested?.let { start -> main.post { if (requested.get() == null) start() } }
                 val startNs = SystemClock.elapsedRealtimeNanos()
                 checkNotNull(recorder).start()
                 samples.start(realtime, startNs)
