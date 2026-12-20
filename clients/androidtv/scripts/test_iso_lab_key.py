@@ -16,6 +16,15 @@ class LabResultTests(unittest.TestCase):
         self.assertEqual(level(self.output), 'tee')
         self.assertEqual(level(self.output.replace('tee', 'strongbox').replace('\n', '\r\n')), 'strongbox')
 
+    def test_androidx_stream_continuation_belongs_to_start_only(self):
+        stream = 'INSTRUMENTATION_STATUS: stream=\nstudio.conspect.cast.tv.link.LabKeyProof:\n'
+        end = 'INSTRUMENTATION_STATUS: stream=.\n'
+        text = stream + self.output.replace('INSTRUMENTATION_STATUS_CODE: 0', end + 'INSTRUMENTATION_STATUS_CODE: 0')
+        self.assertEqual(level(text), 'tee')
+        for bad in (text.replace('Proof:', 'Other:'), text.replace(end, stream), text.replace(end, end+'failure\n')):
+            with self.assertRaises(ValueError):
+                level(bad)
+
     def test_no_row_only_avd_or_ambiguous_results(self):
         for wrong in (self.event, self.output * 2, self.output.replace(self.event, self.event * 2),
                       self.output.replace(self.event, ''), self.output.replace('lab_key', 'offline_key'),
