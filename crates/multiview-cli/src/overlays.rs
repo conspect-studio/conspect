@@ -3360,6 +3360,20 @@ mod tests {
     }
 
     #[test]
+    fn draw_list_shares_bitmap_pixels_without_a_decoder() {
+        let mut baker = OverlayBaker::new(quad_tiles(), epoch_clock()).unwrap();
+        let dyns = dynamics(&[("in_a", -3.0, SourceState::Live)]);
+        let cues = bitmaps(&[("in_a", 512, 128)]);
+        let pixels = &cues["in_a"].rgba;
+        let list = baker
+            .draw_list(MediaTime::from_nanos(0), &dyns, &no_captions(), &cues)
+            .unwrap();
+        assert!(list.primitives.iter().any(|p| matches!(p, OverlayPrimitive::Image {rgba,..} if std::sync::Arc::ptr_eq(rgba,pixels))));
+    }
+
+    // The live CueStore and pipeline sampler exist only with FFmpeg.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
     fn bitmap_payload_is_shared_through_sampling_and_retained_draw_lists() {
         use multiview_ffmpeg::caption::{CaptionCue, CueRect};
         use multiview_framestore::tile::SourceFrameTime;
