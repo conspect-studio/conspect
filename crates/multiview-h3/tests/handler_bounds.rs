@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use common::*;
+use http_body_util::BodyExt as _;
 use multiview_h3::capsule::{Capsule, CapsuleParser};
 use multiview_h3::{
     AdmitToken, BoxFuture, Counters, H3Limits, RequestBody, ResponseBody, Site, WtHandler,
@@ -37,6 +38,10 @@ impl Site for SlowSite {
     ) -> BoxFuture<'static, http::Response<ResponseBody>> {
         let path = req.uri().path().to_owned();
         Box::pin(async move {
+            // These GETs have no body. Observe the client's FIN before
+            // stalling or answering: dropping an unread request here can
+            // race finish() with a clean STOP_SENDING (H3_NO_ERROR).
+            assert!(req.into_body().frame().await.is_none());
             match path.as_str() {
                 "/never" => std::future::pending().await,
                 "/big" => http::Response::new(full_body(vec![7u8; 8 << 20])),
