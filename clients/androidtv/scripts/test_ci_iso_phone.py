@@ -335,7 +335,7 @@ class IsoPhoneTests(unittest.TestCase):
             iso.instrument_survivor(device, 'silent')
 
     def test_controller_requires_secondary_media_continuation_and_saved_picture(self):
-        stall = 'INSTRUMENTATION_STATUS: iso_pcm_stall=2100,51000,50000,147000,147200,148160\n'
+        stall = 'INSTRUMENTATION_STATUS: iso_pcm_stall=2100,51000,50000,147960,147200,148160\n'
         good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=BOTH_SAVED,true,5600000,720x1280\n'
                 'INSTRUMENTATION_STATUS: iso_both=30,25,22,500000,48000,258000,96000\n' + stall +
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
@@ -343,15 +343,20 @@ class IsoPhoneTests(unittest.TestCase):
         device.shell.return_value = good
         result = iso.instrument_controller(device)
         self.assertEqual(result['ordered_samples'], 258000)
-        self.assertEqual(result['stall'], dict(elapsed_ms=2100, ordered_growth=97000, skipped_live=96200))
+        self.assertEqual(result['stall'], dict(elapsed_ms=2100, ordered_growth=97960, skipped_live=96200))
+        # Either cursor can lead. Require two seconds plus one full PCM buffer past both.
+        device.shell.return_value = good.replace('51000,50000', '50000,51000')
+        self.assertEqual(iso.instrument_controller(device)['stall']['ordered_growth'], 96960)
         for token in ['true', '720x1280', '22', '48000', '96000', '258000', 'BOTH_SAVED']:
             device.shell.return_value = good.replace(token, '0')
             with self.assertRaises(es.Fail):
                 iso.instrument_controller(device)
         for row in ['', stall * 2, stall.replace('2100', '1999'), stall.replace('51000', '47000'),
                     stall.replace('50000', '51001'), stall.replace('51000', '51201'),
-                    stall.replace('147000', '148161'), stall.replace('147000', '146999'),
-                    stall.replace('147000,147200,148160', '162001,162001,162961'),
+                    stall.replace('147960', '148161'), stall.replace('147960', '146999'),
+                    stall.replace('147960', '147000'), stall.replace('147960', '147959'),
+                    stall.replace('51000,50000,147960', '50000,51000,147959'),
+                    stall.replace('147960,147200,148160', '162001,162001,162961'),
                     stall.replace('148160', '148161'), stall.replace('148160', '147200'),
                     stall.replace('147200,148160', '257041,258001'), stall.replace('50000', 'nan')]:
             device.shell.return_value = good.replace(stall, row)
