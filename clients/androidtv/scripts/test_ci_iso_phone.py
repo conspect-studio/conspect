@@ -476,20 +476,32 @@ class IsoPhoneTests(unittest.TestCase):
 
     def test_ui_is_a_separate_silent_invocation_with_all_guards(self):
         device = Mock()
-        with patch.object(iso, 'parse_ui_results'):
+        device.shell.side_effect = ['', '1', 'proof']
+        with patch.object(iso, 'parse_ui_results') as parse:
             iso.instrument_ui(device)
+        parse.assert_called_once_with('proof')
+        self.assertEqual([c.args for c in device.shell.call_args_list[:-1]], [
+            ('am', 'force-stop', es.APP_ID), ('settings', 'get', 'global', 'airplane_mode_on')])
         args = device.shell.call_args.args
         for key, value in [('isoCamera', 'synthetic-ci-avd'), ('isoAudio', 'off'), ('isoUi', 'record-play-delete')]:
             self.assertEqual(args[args.index(key) + 1], value)
         self.assertNotIn('android.permission.RECORD_AUDIO', args)
 
+    def test_cold_ui_refuses_missing_airplane_mode_before_launch(self):
+        for value in ('0', 'null', '', '1\n0'):
+            device = Mock()
+            device.shell.side_effect = ['', value]
+            with self.assertRaises(es.Fail):
+                iso.instrument_ui(device)
+            self.assertEqual(device.shell.call_count, 2)
+
     def test_requires_silent_ui_decode_and_delete_and_reports_only_safe_stage(self):
         start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
         def event(field, value):
             return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
-        stages = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'timing', 'library', 'detail', 'play', 'render',
+        stages = ['offline-start', 'shell', 'setup', 'preview', 'record', 'offline-record', 'save', 'decode', 'timing', 'library', 'detail', 'play', 'render',
                   'progress', 'pause', 'destination', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
-                  'decode-copy', 'delete', 'confirm', 'empty', 'timing-deleted', 'retained-copy']
+                  'decode-copy', 'delete', 'confirm', 'empty', 'timing-deleted', 'retained-copy', 'offline-result']
         body = ''.join(event('iso_stage', stage) for stage in stages)
         result = event('iso_result', 'UI_DELETED,false,3456000,720x1280')
         end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
@@ -516,7 +528,7 @@ class IsoPhoneTests(unittest.TestCase):
             with self.assertRaises(es.Fail) as failure:
                 iso.parse_ui_results(bad)
             self.assertNotIn('sensitive', str(failure.exception))
-        for name in ('timing', 'timing-deleted', 'detail', 'play', 'render', 'progress', 'pause', 'picker', 'cancel', 'save-copy',
+        for name in ('offline-start', 'offline-record', 'offline-result', 'timing', 'timing-deleted', 'detail', 'play', 'render', 'progress', 'pause', 'picker', 'cancel', 'save-copy',
                      'verify-copy', 'decode-copy', 'delete', 'confirm', 'retained-copy'):
             with self.assertRaises(es.Fail):
                 iso.parse_ui_results(good.replace(event('iso_stage', name), ''))
