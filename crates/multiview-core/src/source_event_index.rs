@@ -163,6 +163,12 @@ impl SourceEventIndex {
         Some(EventSelection { event })
     }
 
+    /// Borrow the key-ordered evidence backing this generation for off-clock readers.
+    #[must_use]
+    pub fn events(&self) -> &[SourceEvent] {
+        &self.events
+    }
+
     /// Number of retained events in this generation.
     #[must_use]
     pub fn event_count(&self) -> usize {
