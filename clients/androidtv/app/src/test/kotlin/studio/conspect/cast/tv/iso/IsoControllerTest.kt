@@ -159,12 +159,64 @@ class IsoControllerTest {
 
     @Test fun bothWatchReservesGrowingCopyAndFinalizesLowSpace() {
         both(); drain()
+        canDetach = false // No live consumer left: the ordinary Stop is still mandatory.
         java.io.RandomAccessFile(inputs.video, "rw").use { it.setLength(20L * 1024 * 1024) }
         free = IsoCapacity.RESERVE + 30L * 1024 * 1024
         timers.remove().run(); drain()
         assertEquals(listOf(IsoReason.STOPPED), stops)
         finishBoth(); drain()
         assertEquals(IsoClipStore.Status.LOW_SPACE, store.list().single().status)
+    }
+
+    @Test fun lowSpaceSealsRecordingButKeepsApprovedLiveConsumers() {
+        both(); drain()
+        java.io.RandomAccessFile(inputs.video, "rw").use { it.setLength(20L * 1024 * 1024) }
+        free = IsoCapacity.RESERVE + 30L * 1024 * 1024
+        timers.remove().run(); drain()
+        assertTrue(stops.isEmpty())
+        assertFalse(controller.state.recording)
+        assertNotNull(handoff)
+        finishBoth(partial = true); drain()
+        assertEquals(IsoClipStore.Status.LOW_SPACE, store.list().single().status)
+        assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
+        assertTrue(controller.state.active && controller.busy)
+        controller.stop(); finishBoth(); drain()
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        assertEquals(1, joins)
+        assertFalse(controller.busy)
+    }
+
+    @Test fun stalledDiskStopsIsoWithoutWaitingOrStoppingLiveAndIgnoresLateCapacity() {
+        both(); drain()
+        timers.remove().run()
+        assertEquals(1, disk.size)
+        clock += 3001
+        timers.remove().run()
+        assertNotNull(handoff)
+        assertFalse(controller.state.recording)
+        assertTrue(stops.isEmpty())
+        finishBoth(partial = true); drain()
+        assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
+        assertTrue(controller.state.active && controller.busy)
+        controller.foregroundLost(); finishBoth(); drain()
+        assertEquals(listOf(IsoReason.FOREGROUND_LOST), stops)
+        assertFalse(controller.busy)
+        assertEquals(1, joins)
+    }
+
+    @Test fun unreadableDiskAndFailedMuxDoNotInvalidateLiveStop() {
+        both(); drain(); readFails = true
+        timers.remove().run(); drain()
+        assertTrue(stops.isEmpty())
+        assertNotNull(handoff)
+        finishBoth(ready = false, partial = true); drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertTrue(controller.state.active && controller.busy)
+        allowed = false; controller.permissionsChanged()
+        finishBoth(ready = false); drain()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        assertEquals(0, joins)
+        assertFalse(controller.busy)
     }
 
     @Test fun bothCancellationBeforeAndAfterOpeningNeverRecoversBytes() {
