@@ -179,7 +179,8 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
         if with_optional and (tag == "200" or (tag == "100" and form == "tv")):
             mid = [f"{tag}-{RIGHTS_SHOT}", *mid]
         focus = [f"{tag}-focus-reject", f"{tag}-focus-accept"] if form == "tv" else []
-        return [f"{tag}-pending-card", f"{tag}-approval-initial", *mid, f"{tag}-approval-final", *focus, f"{tag}-after-back-pending"]
+        return [f"{tag}-pending-card", f"{tag}-approval-initial", *mid, f"{tag}-approval-final", *focus,
+                f"{tag}-after-back-pending", f"{tag}-reopened-unread"]
 
     names = approval("100")
     if PROFILES[form]["large_text"]:
@@ -1151,6 +1152,16 @@ def approval_ok(width: int, height: int):
     return check
 
 
+def reopened_ok(width: int, height: int):
+    """Only for the long approval fixtures: the first screen cannot earn full credit."""
+    def check(nodes: list[dict]) -> bool:
+        accept, reject = button(nodes, TEXT["accept"]), button(nodes, TEXT["reject"])
+        return bool(accept and reject and not accept["enabled"] and reject["enabled"] and on_screen(accept, width, height)
+                    and on_screen(reject, width, height) and not is_linked(nodes)
+                    and TEXT["approve_title"] in body_texts(nodes) and has_text(nodes, HINT) and not has_text(nodes, TEXT["ready"]))
+    return check
+
+
 def pending_ok(nodes: list[dict]) -> bool:
     return (has_text(nodes, TEXT["pending_title"]) and has_text(nodes, TEXT["pending_status"])
             and button(nodes, TEXT["review"]) is not None and not has_text(nodes, TEXT["approve_title"])
@@ -1337,8 +1348,13 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
         drv.tap(button(nodes, TEXT["review"]))
         drv.read_approval(FIXTURE, tag, scale, rights_frame=rights_frame)
         drv.back()  # Back must leave the approval with the link still pending: never approve
-        drv.shot(f"{tag}-after-back-pending", FIXTURE,
-                 "Back from the approval: pending card, not linked, Accept never pressed", pending_ok)
+        pending = drv.shot(f"{tag}-after-back-pending", FIXTURE,
+                           "Back from the approval: pending card, not linked, Accept never pressed", pending_ok)
+        drv.tap(button(pending, TEXT["review"]))
+        drv.shot(f"{tag}-reopened-unread", FIXTURE,
+                 "Same pending request reopened after Back: read hint visible, Accept disabled", reopened_ok(width, height))
+        drv.back()
+        drv.wait(FIXTURE, pending_ok, "Back from the reopened review should leave the request pending")
 
     cc.set_font_scale(drv.device, "1.0")
     approval_flow(f"{drv.form}-100", "1.0", rights_frame=drv.form == "tv")
