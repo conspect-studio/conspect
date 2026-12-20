@@ -274,7 +274,11 @@ class IsoPhoneTests(unittest.TestCase):
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         device = Mock()
         device.shell.return_value = good
-        self.assertEqual(iso.instrument_handoff(device)['live_after_save'], 48000)
+        result = iso.instrument_handoff(device)
+        self.assertEqual(result['live_after_save'], 48000)
+        self.assertEqual(result['pcm_after_save'], dict(discarded_end=110000, last_end=158000))
+        self.assertEqual(result['video_after_save'], dict(submitted=60, decoded=72))
+        self.assertEqual(result['video_after_mic_stop'], dict(submitted=75, decoded=80))
         for row in ['', video * 2, video.replace('72', '71'), video.replace('75,80', '71,76'),
                     video.replace('80', '79'), video.replace(',75,80', ''), video.replace('60,72', '0,12')]:
             device.shell.return_value = good.replace(video, row)
@@ -299,7 +303,10 @@ class IsoPhoneTests(unittest.TestCase):
                     'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
             device = Mock()
             device.shell.return_value = good
-            self.assertEqual(iso.instrument_survivor(device, mode)['ordered_samples'], 106000)
+            result = iso.instrument_survivor(device, mode)
+            self.assertEqual(result['ordered_samples'], 106000)
+            self.assertEqual(result['pcm_after_save'], dict(discarded_end=110000, last_end=159000) if mode == 'mic' else None)
+            self.assertEqual(result['video_after_save'], dict(submitted=60, decoded=68) if mode == 'video' else None)
             device.shell.return_value = good.replace(video, '') if mode == 'video' else video + good
             with self.assertRaises(es.Fail):
                 iso.instrument_survivor(device, mode)

@@ -304,31 +304,35 @@ def instrument_mic_only(device: cs.OwnedDevice) -> dict:
                 native_mic_reviews=['stop', 'pause'], private_library_empty_at_checks=True, **shared)
 
 
-def require_after_pcm(output: str, live: int, frozen: int, after: int) -> None:
+def require_after_pcm(output: str, live: int, frozen: int, after: int) -> dict | None:
     rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_after_pcm=([^\r\n]*)', output, re.M)
     if not after and not rows:
-        return
+        return None
     if not after or len(rows) != 1 or not re.fullmatch(r'[0-9]{1,9},[0-9]{1,9}', rows[0]):
         raise cc.fail('missing or unexpected post-save PCM boundary')
     boundary, end = map(int, rows[0].split(','))
     if boundary <= live or boundary < frozen or end - boundary < after:
         raise cc.fail('post-save PCM includes stale or overlapping samples')
+    return dict(discarded_end=boundary, last_end=end)
 
 
-def require_after_video(output: str, *counts: int) -> None:
+def require_after_video(output: str, *counts: int) -> list[dict | None]:
     rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_after_video=([^\r\n]*)', output, re.M)
     if counts == (0,) and not rows:
-        return
+        return [None]
     if len(rows) != 1 or not re.fullmatch(r'[0-9]{1,9}(?:,[0-9]{1,9}){1,3}', rows[0]):
         raise cc.fail('missing post-save video boundaries')
     values = list(map(int, rows[0].split(',')))
     if len(values) != 2 * len(counts):
         raise cc.fail('unexpected post-save video boundaries')
     previous = 5  # awaitFrames requires at least five encoded frames before saving.
+    boundaries = []
     for submitted, decoded, count in zip(values[::2], values[1::2], counts):
         if submitted < previous or count < 5 or decoded - submitted != count:
             raise cc.fail('inconsistent post-save video continuation')
         previous = decoded
+        boundaries.append(dict(submitted=submitted, decoded=decoded))
+    return boundaries
 
 
 def instrument_handoff(device: cs.OwnedDevice) -> dict:
@@ -343,9 +347,10 @@ def instrument_handoff(device: cs.OwnedDevice) -> dict:
     live, frozen, after, frames, video_only = map(int, rows[0].split(','))
     if not (48000 <= live <= frozen and after >= 48000 and frames >= 5 and video_only >= 5):
         raise cc.fail('insufficient ISO-first controller continuation')
-    require_after_pcm(output, live, frozen, after)
-    require_after_video(output, frames, video_only)
+    pcm = require_after_pcm(output, live, frozen, after)
+    saved, stopped = require_after_video(output, frames, video_only)
     return dict(take=take, live_before_stop=live, ordered_samples=frozen, live_after_save=after,
+                pcm_after_save=pcm, video_after_save=saved, video_after_mic_stop=stopped,
                 decoded_after_save=frames, decoded_after_mic_stop=video_only)
 
 
@@ -370,9 +375,10 @@ def instrument_survivor(device: cs.OwnedDevice, mode: str) -> dict:
         initial = live >= 48000 and frozen == 0
     if not (initial and continued):
         raise cc.fail('unexpected remaining track activity')
-    require_after_pcm(output, live, frozen, audio)
-    require_after_video(output, video)
+    pcm = require_after_pcm(output, live, frozen, audio)
+    saved, = require_after_video(output, video)
     return dict(take=take, live_before_stop=live, ordered_samples=frozen,
+                pcm_after_save=pcm, video_after_save=saved,
                 live_after_save=audio, decoded_after_save=video)
 
 
