@@ -131,7 +131,9 @@ object LinkMachine {
         val g = s.grant
         val chosen = s.selected.filter { it.instanceId == e.instanceId }.map { it.kind }.toSet()
         return when {
-            s.active != null -> refuse(s, Refusal.BUSY)
+            // An expansion hides the live controls even on the pending card after Back.
+            // Do not honor a delayed Start against the previous grant during review.
+            s.active != null || (g != null && s.offer != null) -> refuse(s, Refusal.BUSY)
             !e.foreground -> refuse(s, Refusal.NOT_FOREGROUND)
             g == null -> refuse(s, Refusal.NOT_GRANTED)
             chosen.isEmpty() -> refuse(s, Refusal.NOTHING_SELECTED)
