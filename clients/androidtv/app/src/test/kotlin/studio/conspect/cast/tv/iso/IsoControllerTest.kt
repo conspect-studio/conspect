@@ -106,6 +106,29 @@ class IsoControllerTest {
         assertFalse(controller.busy)
     }
 
+    @Test fun stopRecordingAfterExplicitSharingStopSavesWithoutAReplacementRoute() {
+        canDetach = false
+        val controls = BothControls(checkNotNull(both()), {}, {}, shareMic = true)
+        drain()
+        controls.stopMic()
+        assertFalse(controls.stopRecording()) // A rejected handoff must not cut surviving video.
+        assertTrue(stops.isEmpty() && controller.state.recording)
+        controls.stopVideo()
+        assertTrue(stops.isEmpty() && controller.state.recording)
+        assertTrue(controls.stopRecording())
+        assertFalse(controls.stopRecording())
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        assertNull(handoff)
+        finishBoth(); drain()
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+        assertEquals(IsoClipStore.Status.COMPLETE, store.list().single().status)
+        assertFalse(controls.stopRecording())
+        both(); drain()
+        assertFalse(controls.stopRecording())
+        assertTrue(controller.state.recording)
+        controller.stop(); finishBoth(); drain()
+    }
+
     @Test fun lastSecondaryLeavesRecordingAloneButClosesAfterAutomaticHandoff() {
         val controls = checkNotNull(both()); drain()
         controls.lastSecondary()

@@ -235,11 +235,25 @@ internal class IsoController(
         return if (secondary != null) stopsFor(current) else null
     }
 
-    private fun stopsFor(current: Session) = TakeStops(
-        recording = { session === current && stopIsoKeepingLive() },
-        lastSecondary = { if (session === current && current.isoFirst) stop() },
-        all = { if (session === current) stop() },
-    )
+    private fun stopsFor(current: Session): TakeStops {
+        var sharingStopped = false
+        return TakeStops(
+            recording = {
+                when {
+                    session !== current || !state.recording || !current.take.enabled() -> false
+                    !sharingStopped -> stopIsoKeepingLive()
+                    // Only explicit revocation of every selected secondary authorizes this path.
+                    // A rejected handoff alone must never stop a surviving track.
+                    else -> { stop(); true }
+                }
+            },
+            lastSecondary = {
+                sharingStopped = true
+                if (session === current && current.isoFirst) stop()
+            },
+            all = { if (session === current) stop() },
+        )
+    }
 
     /** Separate local action, never a promotion of an existing take. The live adapter owns
      * its own revocation; losing that route must not invalidate the foreground ISO grant. */

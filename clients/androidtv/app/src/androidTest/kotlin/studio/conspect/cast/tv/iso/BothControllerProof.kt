@@ -178,7 +178,8 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     scenario.onActivity {
                         check(controller.freshFreeBytes() != null)
                         check(checkNotNull(controller.latestPeak()) in 0..32768)
-                        controls.stopAll()
+                        check(controls.stopRecording())
+                        check(!controls.stopRecording())
                         check(controller.latestPeak() == null)
                     }
                     check(closed.await(60, SECONDS))
