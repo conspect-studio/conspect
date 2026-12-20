@@ -95,7 +95,7 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
             setStroke(dp(width), stroke)
         }
 
-    private fun states(fill: Int, border: Int, radius: Int) = StateListDrawable().apply {
+    internal fun states(fill: Int, border: Int, radius: Int) = StateListDrawable().apply {
         addState(intArrayOf(android.R.attr.state_focused), shape(fill, Color.WHITE, radius, 3))
         addState(intArrayOf(android.R.attr.state_pressed), shape(EDGE, BLUE, radius, 2))
         addState(intArrayOf(), shape(fill, border, radius))
@@ -166,12 +166,12 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
     }
 
     private var primaryButton: Button? = null
-    fun primary(label: String, enabled: Boolean = true, color: Int = BLUE, action: () -> Unit): Button {
+    fun primary(label: String, enabled: Boolean = true, color: Int = BLUE, focus: Boolean = true, action: () -> Unit): Button {
         primaryButton?.let(actions::removeView)
         val button = button(actions, label, color, enabled, 0, action = action)
         primaryButton = button
         (button.layoutParams as LayoutParams).setMargins(dp(20), dp(6), dp(20), dp(16))
-        if (enabled && !root.isInTouchMode) button.requestFocus()
+        if (enabled && focus && !root.isInTouchMode) button.requestFocus()
         return button
     }
 
