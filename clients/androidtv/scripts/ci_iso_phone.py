@@ -286,6 +286,9 @@ def instrument_mic_only(device: cs.OwnedDevice) -> dict:
     stopped, paused = map(int, rows[0].split(',')[:2])
     if not all(48000 <= n < 48960 for n in (stopped, paused)):
         raise cc.fail('invalid local mic-only sample counts')
+    reviews = re.findall(r'^INSTRUMENTATION_STATUS: iso_mic_review=([^\r\n]*)', output, re.M)
+    if reviews != ['stop,pause,no-file']:
+        raise cc.fail('missing independent mic-only reviews or empty private library checks')
     rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_shared=([^\r\n]*)', output, re.M)
     if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,7},){7}[0-9]{1,7}', rows[0]):
         raise cc.fail('missing shared mic counters')
@@ -296,7 +299,8 @@ def instrument_mic_only(device: cs.OwnedDevice) -> dict:
                 and (ordered >= 96000 and packets >= before + 40 if name == 'live_first' else live >= 72000)):
             raise cc.fail('insufficient shared mic continuation')
         shared[name] = dict(iso_samples=ordered, live_samples=live, aac_before=before, aac_total=packets)
-    return dict(stopped_samples=stopped, paused_samples=paused, camera_granted=False, idle=True, **shared)
+    return dict(stopped_samples=stopped, paused_samples=paused, camera_granted=False, idle=True,
+                native_mic_reviews=['stop', 'pause'], private_library_empty_at_checks=True, **shared)
 
 
 def instrument_handoff(device: cs.OwnedDevice) -> dict:
@@ -526,7 +530,8 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         result = dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
                       profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                       limits='Debug app, synthetic emulator camera, host audio disabled. Silent UI uses button listeners '
-                             'and pre-granted camera permission; mic mode is backend only. Not touch delivery, physical '
+                              'and pre-granted camera permission. Mic-only and Both exercise native review clicks with '
+                              'a test destination and pre-granted permissions; other mic tests use the backend. Not touch delivery, physical '
                              'sensors, audible sound, permission prompts, live sharing or full clip decode.')
         if not audio:
             result['offline_key'] = key

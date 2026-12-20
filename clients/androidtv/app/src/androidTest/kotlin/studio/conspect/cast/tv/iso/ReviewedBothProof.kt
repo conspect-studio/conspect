@@ -11,15 +11,28 @@ import studio.conspect.cast.tv.iso.ui.CaptureChoice
 import studio.conspect.cast.tv.iso.ui.CaptureChoiceView
 import studio.conspect.cast.tv.link.ShellActivity
 
-/** For the synthetic-camera journey only. Submit synchronously inside the native click,
+/** For the synthetic sensor journeys only. Submit synchronously inside the native click,
  * not from a saved selection or the instrumentation thread. */
 internal fun ActivityScenario<ShellActivity>.reviewBoth(record: Boolean, share: Boolean,
+    submit: (ShellActivity, CaptureChoice.Selection) -> Unit) {
+    reviewSensors(both = true, record, share, submit)
+}
+
+internal fun ActivityScenario<ShellActivity>.reviewOnlyMic(submit: (ShellActivity) -> Unit) {
+    reviewSensors(both = false, record = false, share = true) { host, selection ->
+        check(selection == CaptureChoice.Selection(shareMic = true))
+        submit(host)
+    }
+}
+
+private fun ActivityScenario<ShellActivity>.reviewSensors(both: Boolean, record: Boolean, share: Boolean,
     submit: (ShellActivity, CaptureChoice.Selection) -> Unit) {
     val ins = InstrumentationRegistry.getInstrumentation()
     var submitted = false
     onActivity { host ->
-        CaptureChoiceView(host, true, "rear camera", "Test only · Local sink", "Synthetic AVD") { selection ->
-            check(!submitted && selection.shareCamera && selection.saveCamera)
+        val camera = if (both) "rear camera" else ""
+        CaptureChoiceView(host, both, camera, "Test only · Local sink", "Synthetic AVD") { selection ->
+            check(!submitted && selection.shareCamera == both && selection.saveCamera == both)
             check(selection.shareMic == share && selection.recordMic == record)
             submitted = true
             submit(host, selection)
@@ -51,10 +64,12 @@ internal fun ActivityScenario<ShellActivity>.reviewBoth(record: Boolean, share: 
             if (!clicked) SystemClock.sleep(50)
         }
     }
-    focusedClick("Share rear camera · Off", true)
-    focusedClick("Save rear camera here · Off", true)
+    if (both) {
+        focusedClick("Share rear camera · Off", true)
+        focusedClick("Save rear camera here · Off", true)
+    }
     if (share) focusedClick("Share microphone · Off", true)
     if (record) focusedClick("Record microphone · Off", true)
-    focusedClick("Start sharing and recording", false)
+    focusedClick(if (both) "Start sharing and recording" else "Share microphone", false)
     check(submitted)
 }
