@@ -33,6 +33,20 @@ class IsoLibraryTest {
         assertEquals(ready.id, store.libraryRows().single().id)
     }
 
+    @Test fun strayIncompleteMarkerCannotBorrowAPublishedPreviewById() {
+        val store = IsoClipStore(temp.root, reserveBytes = 0) { _, _ -> true }
+        val ready = store.reserve(false, 1)
+        ready.file.writeText("original")
+        val published = checkNotNull(store.publish(ready.id))
+        val marker = java.io.File(ready.file.parentFile, "incomplete.mp4")
+        marker.writeText("damaged")
+        val other = store.reserve(false, 1)
+        store.publish(other.id)
+        assertEquals(listOf(LibraryRow(ready.id, published), LibraryRow(other.id, null)), store.libraryRows())
+        assertEquals("damaged", marker.readText())
+        assertThrows(java.io.IOException::class.java) { store.delete(ready.id) }
+    }
+
     @Test fun focusMovesToNextThenPreviousThenCamera() {
         val rows = listOf("a", "b", "c").map { LibraryRow(it, null) }
         assertEquals("b", rows.focusAfterDelete("a"))
