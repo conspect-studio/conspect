@@ -220,13 +220,18 @@ class IsoPhoneTests(unittest.TestCase):
                     iso.instrument_active_restart(device, revoke=permission)
 
     def test_mic_only_never_grants_camera_and_checks_both_stops(self):
+        review = 'INSTRUMENTATION_STATUS: iso_mic_review=stop,pause,no-file\n'
         good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_mic=48000,48320,no-camera,idle\n'
-                'INSTRUMENTATION_STATUS: iso_shared=96800,34000,42,96,48120,74320,40,49\n'
+                'INSTRUMENTATION_STATUS: iso_shared=96800,34000,42,96,48120,74320,40,49\n' + review +
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         device = Mock()
         device.shell.return_value = good
         self.assertEqual(iso.instrument_mic_only(device)['paused_samples'], 48320)
         self.assertNotIn('android.permission.CAMERA', str(device.shell.call_args_list))
+        for replacement in ['', review * 2, review.replace('pause', 'stop'), review.replace('no-file', 'file')]:
+            device.shell.return_value = good.replace(review, replacement)
+            with self.assertRaises(es.Fail):
+                iso.instrument_mic_only(device)
         for old, bad in [('96800', '95000'), ('34000', '0'), ('42', '60'), ('96,48', '90,48'),
                          ('74320', '71000'), ('40,49', '40,41'), ('iso_shared', 'other')]:
             device.shell.return_value = good.replace(old, bad)
