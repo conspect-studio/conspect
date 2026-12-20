@@ -63,6 +63,7 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
     private val latest = ShortArray(960)
     private var filled = 0
     private var total = 0L
+    private var sealedAt: Long? = null
     private var started = false
     @Volatile var reason: IsoReason? = null
         private set
@@ -103,6 +104,21 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
     @Synchronized fun stopLive() {
         clearLive()
         if (iso == null) stop(IsoReason.STOPPED)
+        else if (sealedAt != null && reason == null) reason = IsoReason.STOPPED
+    }
+
+    /** Clean local ISO Stop: freeze admission, not the reader. The monitor orders this
+     * boundary against offer. Neither queue draining nor codec work delays sensor shutdown. */
+    @Synchronized fun sealIso(): Long? {
+        if (iso == null || !started) return null
+        if (sealedAt == null) sealedAt = total
+        if (!live && reason == null) reason = IsoReason.STOPPED
+        return sealedAt
+    }
+
+    @Synchronized fun captureEnded() {
+        // A clean seal may still have bounded, already admitted samples to encode.
+        if (reason == null) stop(IsoReason.ERROR)
     }
 
     @Synchronized fun stopIso() {
@@ -111,11 +127,15 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
     }
 
     fun liveAllowed() = allowed() && synchronized(this) { live }
-    fun isoAllowed() = allowed() && synchronized(this) { iso != null }
+    fun isoAllowed(): Boolean {
+        val failure = try { denied() } catch (_: Exception) { IsoReason.ERROR }
+        if (failure != null) stop(failure)
+        return synchronized(this) { iso != null && (reason == null || (reason == IsoReason.STOPPED && sealedAt != null)) }
+    }
 
     fun pollIso(out: ShortArray): MicChunk? {
         require(out.size == latest.size)
-        if (!allowed()) return null
+        if (!isoAllowed()) return null
         return synchronized(this) { iso?.poll(out) }
     }
 
@@ -124,7 +144,7 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
         return synchronized(this) {
             if (!started || reason != null) return false
             require(count in 1..latest.size)
-            if (iso?.append(input, count) == false) {
+            if (sealedAt == null && iso?.append(input, count) == false) {
                 clearIso(IsoReason.ERROR)
                 if (!live) {
                     stop(IsoReason.ERROR)
@@ -195,6 +215,7 @@ internal class LocalMicSource private constructor(
     fun pollIso(out: ShortArray) = buffer.pollIso(out)
     fun isoAllowed() = buffer.isoAllowed()
     val isoReason get() = buffer.isoReason
+    fun sealIso() = buffer.sealIso()
     fun stopIso() = buffer.stopIso()
     fun stop() = buffer.stop(IsoReason.STOPPED)
     fun foregroundLost() = buffer.stop(IsoReason.FOREGROUND_LOST)
@@ -236,7 +257,7 @@ internal class LocalMicSource private constructor(
         } catch (_: Exception) {
             buffer.stop(IsoReason.ERROR)
         } finally {
-            buffer.stop(IsoReason.ERROR)
+            buffer.captureEnded()
             samples.fill(0)
             recorder?.let { audio ->
                 runCatching { audio.stop() }

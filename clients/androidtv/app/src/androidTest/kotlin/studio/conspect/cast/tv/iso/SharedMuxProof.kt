@@ -14,7 +14,6 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.concurrent.thread
 
 internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
     val ins = InstrumentationRegistry.getInstrumentation()
@@ -34,21 +33,18 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
         val ready = CountDownLatch(1)
         val closed = CountDownLatch(1)
         val idle = CountDownLatch(1)
-        val end = AtomicBoolean()
+        val encoded = CountDownLatch(1)
         var recorder: LocalIsoRecorder? = null
         var mic: LocalMicSource? = null
         var final: IsoResult? = null
         var micReleased = false
-        var worker: Thread? = null
+        var writer: SharedWriter? = null
+        var written: SharedWriter.Result? = null
         var liveSamples = 0L
         var after = 0L
         var total = 0L
         var packets = 0
         var counters = ""
-        val enough = CountDownLatch(1)
-        val detached = AtomicBoolean()
-        val continued = CountDownLatch(1)
-        var error: Throwable? = null
         var timing = ""
         val callback = ActivityLifecycleCallback { activity, stage ->
             if (activity is ShellActivity && stage == Stage.PAUSED) {
@@ -62,7 +58,6 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
                 monitor.addLifecycleCallback(callback)
                 try {
                     val adapter = sink.begin()
-                    val encoder = SharedAac.open(audio)
                     try {
                         scenario.onActivity {
                             check(monitor.getLifecycleStageOf(it) == Stage.RESUMED)
@@ -80,54 +75,51 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
                             }
                         }
                         val source = checkNotNull(mic)
-                        worker = thread(name = "shared-proof") {
-                            val pcm = ShortArray(960)
-                            try {
-                                var boundary = -1L
-                                while (!end.get()) {
-                                    if (!encoder.feed(source)) SystemClock.sleep(3)
-                                    if (detached.get()) {
-                                        check(!source.allowed() && source.poll(pcm) == null)
-                                        if (boundary < 0) boundary = encoder.count
-                                        after = encoder.count - boundary
-                                        if (after >= 96_000) continued.countDown()
-                                    } else {
-                                        liveSamples += source.poll(pcm)?.count ?: 0
-                                        pcm.fill(0)
-                                        if (liveSamples >= 48_000 && encoder.packets >= 30) enough.countDown()
-                                    }
-                                }
-                                source.stopIso()
-                                check(source.isoReason == IsoReason.STOPPED)
-                                encoder.finish()
-                                packets = encoder.packets
-                                total = encoder.count
-                            } catch (failure: Throwable) { error = failure }
-                            finally { pcm.fill(0) }
+                        val activeWriter = SharedWriter.start(source, audio) { written = it; encoded.countDown() }
+                        writer = activeWriter
+                        val pcm = ShortArray(960)
+                        val deadline = SystemClock.elapsedRealtime() + 15_000
+                        while (liveSamples < 48_000 || activeWriter.packets < 30) {
+                            check(encoded.count > 0 && SystemClock.elapsedRealtime() < deadline)
+                            liveSamples += source.poll(pcm)?.count ?: 0
+                            pcm.fill(0)
+                            SystemClock.sleep(3)
                         }
                         sink.awaitFrames()
-                        check(enough.await(15, SECONDS))
                         stage("both")
                         source.stopLive()
                         sink.detach()
-                        detached.set(true)
-                        check(continued.await(15, SECONDS))
+                        val boundary = activeWriter.samples
+                        val timeout = SystemClock.elapsedRealtime() + 15_000
+                        while (after < 96_000) {
+                            check(encoded.count > 0 && SystemClock.elapsedRealtime() < timeout)
+                            check(!source.allowed() && source.poll(pcm) == null)
+                            after = activeWriter.samples - boundary
+                            SystemClock.sleep(3)
+                        }
                         stage("continued")
                         sink.beforeStop()
                         counters = sink.sourceCounters()
-                        end.set(true)
+                        val sealed = checkNotNull(activeWriter.stop())
                         checkNotNull(recorder).stop()
                         check(closed.await(30, SECONDS) && idle.await(10, SECONDS))
+                        check(encoded.await(15, SECONDS))
+                        val result = checkNotNull(written)
+                        timing = "${result.maxErrorUs},${result.gapsUs}"
+                        total = result.samples
+                        packets = result.packets
+                        check(result.complete && total == sealed && micReleased)
                     } finally {
-                        end.set(true)
-                        worker?.join(10_000)
-                        if (worker?.isAlive != true) {
-                            timing = "${encoder.maxErrorUs},${encoder.gapsUs}"
-                            encoder.close()
-                            if (error != null) ins.sendStatus(2, Bundle().apply { putString("iso_codec_clock", timing) })
+                        writer?.let {
+                            if (encoded.count != 0L) it.abort()
+                            check(encoded.await(15, SECONDS))
+                            written?.takeUnless { it.complete }?.let { failed ->
+                                ins.sendStatus(2, Bundle().apply {
+                                    putString("iso_codec_clock", "${failed.maxErrorUs},${failed.gapsUs}")
+                                })
+                            }
                         }
                     }
-                    check(worker?.isAlive == false && error == null && micReleased)
                 } finally {
                     monitor.removeLifecycleCallback(callback)
                     mic?.stop()
