@@ -239,6 +239,9 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 check(!capture.micAllowed() && capture.poll(pcm) == null)
                 check(capture.livePeak() == null)
                 sink.assertGate(false)
+                // A closed admission gate alone does not establish Camera2 sequence retirement.
+                // Keep earlier detach baselines intact for video-first and sharing-first stops.
+                if (isoFirst && !micSurvives) sink.awaitDetached()
                 val result = checkNotNull(saved)
                 check(result.outcome == IsoOutcome.SAVED)
                 val id = checkNotNull(result.clipId)
@@ -268,6 +271,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     }) { decoded = it.getOrNull(); verified.countDown() }
                 }
                 check(verified.await(30, SECONDS))
+                sink.sourceCounters() // No new raw or accepted frames through retained-copy verification.
                 ins.sendStatus(2, Bundle().apply {
                     val tag = survivor?.let { "KEEP_${it.name}" } ?: if (isoFirst) "BOTH_ISO_FIRST" else "BOTH_SAVED"
                     putString("iso_result", "$tag,${!silent},${checkNotNull(decoded)}")
