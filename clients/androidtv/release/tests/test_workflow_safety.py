@@ -12,6 +12,20 @@ WORKFLOW = ROOT / ".github/workflows/android-release.yml"
 
 
 class AndroidReleaseWorkflowSafetyTests(unittest.TestCase):
+    def test_android_builds_require_existing_sdk_approval(self):
+        for filename, job in (("ci.yml", "android-tv"), ("android-release.yml", "build")):
+            with self.subTest(workflow=filename, job=job):
+                steps = yaml.safe_load(WORKFLOW.with_name(filename).read_text(encoding="utf-8"))["jobs"][job]["steps"]
+                scripts = [step.get("run", "") for step in steps]
+                self.assertNotIn("--licenses", "\n".join(scripts))
+                install, = [script for script in scripts if "sdkmanager" in script]
+                self.assertNotRegex(install, r"\byes\s*\|")
+                self.assertRegex(install, r'"\$sdkm" --install [^\n]+< /dev/null')
+                for package in ("platforms/android-37.0", "build-tools/36.0.0"):
+                    self.assertIn(package, install)
+                self.assertIn('test -f "$ANDROID_HOME/$package/source.properties" ||', install)
+                self.assertIn("exit 1", install)
+
     def test_release_runs_share_one_concurrency_group(self):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         concurrency = workflow.get("concurrency")

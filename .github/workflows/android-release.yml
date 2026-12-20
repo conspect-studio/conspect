@@ -108,8 +108,14 @@ jobs:
         run: |
           sdkm="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$sdkm" ] || sdkm="$(find "$ANDROID_HOME"/cmdline-tools -path '*/bin/sdkmanager' | sort -V | tail -1)"
-          yes | "$sdkm" --licenses > /dev/null || true
-          "$sdkm" --install "platforms;android-37.0" "build-tools;36.0.0"
+          # Use only runner-approved SDK packages. A declined install can exit zero.
+          "$sdkm" --install "platforms;android-37.0" "build-tools;36.0.0" < /dev/null
+          for package in platforms/android-37.0 build-tools/36.0.0; do
+            test -f "$ANDROID_HOME/$package/source.properties" || {
+              echo "Required Android SDK package unavailable: $package" >&2
+              exit 1
+            }
+          done
       # No Gradle cache: each lane is a clean build, so the comparison means something.
       - name: bundleRelease (unsigned)
         run: |
