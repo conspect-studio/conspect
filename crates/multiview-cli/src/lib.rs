@@ -163,6 +163,8 @@ pub mod last_good;
 /// the startup gate (S1) consults. Always compiled — the entitlement *state model*
 /// renders consistently regardless of features (ADR-0050 §7).
 pub mod licence;
+/// Live segment delay estimation and source-side release scheduling.
+pub mod live_buffer;
 pub mod live_overlays;
 pub mod live_sources;
 /// Off-hot-path **program-bus loudness telemetry** (AUD-8): a read-only EBU R128
