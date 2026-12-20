@@ -197,6 +197,8 @@ class IsoClipStore(
         // this same ID, possibly with a different microphone choice. Preserve both on conflict.
         val names = dir.list() ?: throw IOException("Cannot inspect ISO directory")
         if (MIC in names || SILENT in names) throw IOException("Conflicting pending ISO take")
+        // The library confirms by ID, not filename. Never guess which terminal entry was selected.
+        if (INCOMPLETE in names && names.any { it in PROFILES }) throw IOException("Conflicting ISO entries")
         dir.clearStaging()
         for (name in listOf(TimingRecord.NAME, TimingRecord.TEMP)) {
             val record = File(dir, name)
