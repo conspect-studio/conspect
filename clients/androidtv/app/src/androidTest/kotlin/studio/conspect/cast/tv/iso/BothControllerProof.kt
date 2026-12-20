@@ -42,16 +42,17 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
             val micSurvives = survivor == Survivor.MIC || liveOnly
             val silent = survivor == Survivor.SILENT || liveOnly
             val video = sink.begin()
-            val silentCapture = if (silent) SilentVideoCapture(context, video, shareMicrophone = liveOnly) else null
-            val capture = if (silent) null else LocalBothCapture(context, video, shareMicrophone = !recordOnly)
+            val action = LocalBothAction(context, camera, video, recordMicrophone = !silent,
+                shareMicrophone = !recordOnly && survivor != Survivor.SILENT)
+            lateinit var capture: SecondaryAudio
             monitor.addLifecycleCallback(callback)
             var remove: (() -> Unit)? = null
             try {
                 scenario.onActivity {
                     check(!controller.busy && monitor.getLifecycleStageOf(it) == Stage.RESUMED)
                     foreground.set(true)
-                    if (capture == null) controller.startSilentBoth(camera, foreground::get, checkNotNull(silentCapture)::open)
-                    else controller.startBoth(camera, foreground::get, capture)
+                    capture = checkNotNull(action.submit(foreground::get))
+                    check(action.submit(foreground::get) == null)
                     remove = controller.observe { state ->
                         if (state.recording) recording.countDown()
                         if (state.busy && state.active && state.outcome == IsoOutcome.SAVED) {
@@ -65,10 +66,10 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 var live = 0L
                 val pcm = ShortArray(960)
                 val deadline = SystemClock.elapsedRealtime() + 15_000
-                while (survivor != Survivor.SILENT && (if (recordOnly) checkNotNull(capture).orderedSamples else live) < 48_000) {
+                while (survivor != Survivor.SILENT && (if (recordOnly) capture.orderedSamples else live) < 48_000) {
                     check(closed.count > 0 && SystemClock.elapsedRealtime() < deadline)
-                    if (recordOnly) check(!checkNotNull(capture).micAllowed() && capture.poll(pcm) == null)
-                    live += capture?.poll(pcm)?.count ?: silentCapture?.poll(pcm)?.count ?: 0
+                    if (recordOnly) check(!capture.micAllowed() && capture.poll(pcm) == null)
+                    live += capture.poll(pcm)?.count ?: 0
                     pcm.fill(0)
                     SystemClock.sleep(3)
                 }
@@ -82,8 +83,8 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 if (isoFirst) {
                     when (survivor) {
                         Survivor.MIC, Survivor.LIVE_ONLY -> sink.detach()
-                        Survivor.VIDEO -> checkNotNull(capture).stopLiveMic()
-                        Survivor.RECORD_ONLY -> check(!checkNotNull(capture).micAllowed() && capture.poll(pcm) == null && live == 0L)
+                        Survivor.VIDEO -> capture.stopLiveMic()
+                        Survivor.RECORD_ONLY -> check(!capture.micAllowed() && capture.poll(pcm) == null && live == 0L)
                         Survivor.SILENT -> SystemClock.sleep(1500)
                         null -> Unit
                     }
@@ -92,7 +93,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                         check(controller.latestPeak() == null)
                     }
                     check(published.await(60, SECONDS) && publishedId != null)
-                    val frozen = capture?.orderedSamples ?: 0L
+                    val frozen = capture.orderedSamples
                     val initial = if (micSurvives) 0 else sink.decodedCount()
                     var after = 0L
                     val timeout = SystemClock.elapsedRealtime() + 15_000
@@ -100,13 +101,13 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                         (!micSurvives && sink.decodedCount() - initial < 5)) {
                         check(closed.count > 0 && SystemClock.elapsedRealtime() < timeout)
                         sink.assertGate(!micSurvives)
-                        if (survivor == Survivor.VIDEO || recordOnly) check(!checkNotNull(capture).micAllowed())
-                        after += capture?.poll(pcm)?.count ?: silentCapture?.poll(pcm)?.count ?: 0
+                        if (survivor == Survivor.VIDEO || recordOnly) check(!capture.micAllowed())
+                        after += capture.poll(pcm)?.count ?: 0
                         pcm.fill(0)
                         SystemClock.sleep(3)
                     }
                     if (survivor == null) {
-                        checkNotNull(capture).stopLiveMic()
+                        capture.stopLiveMic()
                         val videoOnly = sink.decodedCount()
                         while (sink.decodedCount() - videoOnly < 5) {
                             check(!capture.micAllowed() && capture.poll(pcm) == null)
@@ -119,15 +120,15 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                             sink.sourceCounters() // Require the previously detached video route to remain quiet.
                             0
                         } else {
-                            check(capture?.micAllowed() != true && capture?.poll(pcm) == null && after == 0L)
+                            check(!capture.micAllowed() && capture.poll(pcm) == null && after == 0L)
                             sink.decodedCount() - initial
                         }
                         evidence = "$live,$frozen,$after,$frames"
                     }
-                    check((capture?.orderedSamples ?: 0L) == frozen)
+                    check(capture.orderedSamples == frozen)
                     scenario.onActivity { controller.stop() }
                 } else {
-                    checkNotNull(capture).stopLiveMic()
+                    capture.stopLiveMic()
                     sink.detach()
                     val boundary = capture.orderedSamples
                     val timeout = SystemClock.elapsedRealtime() + 15_000
@@ -149,7 +150,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     evidence = "$counters,$live,$total,${total - boundary}"
                 }
                 check(closed.await(60, SECONDS))
-                if (silentCapture != null) check(!silentCapture.micAllowed() && silentCapture.poll(pcm) == null)
+                check(!capture.micAllowed() && capture.poll(pcm) == null)
                 sink.assertGate(false)
                 val result = checkNotNull(saved)
                 check(result.outcome == IsoOutcome.SAVED)

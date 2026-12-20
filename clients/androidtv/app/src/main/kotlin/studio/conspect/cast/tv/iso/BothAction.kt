@@ -1,0 +1,68 @@
+package studio.conspect.cast.tv.iso
+
+import android.Manifest.permission.CAMERA
+import android.Manifest.permission.RECORD_AUDIO
+import android.content.Context
+import android.content.pm.PackageManager.PERMISSION_GRANTED
+import android.os.Looper
+import android.view.Surface
+import studio.conspect.cast.tv.iso.camera.LocalLiveVideo
+import studio.conspect.cast.tv.iso.camera.MicChunk
+
+/** Main-thread, single-use selection. A refused action never becomes a queued start. */
+internal class BothAction(private val recordMicrophone: Boolean, private val shareMicrophone: Boolean) {
+    private var consumed = false
+    fun consume(busy: Boolean, foreground: Boolean, cameraAllowed: Boolean, micAllowed: Boolean,
+        videoRevoked: Boolean, silent: (Boolean) -> Unit, audio: (Boolean) -> Unit): Boolean {
+        if (consumed) return false
+        consumed = true
+        if (busy || !foreground || !cameraAllowed || videoRevoked) return false
+        if ((recordMicrophone || shareMicrophone) && !micAllowed) return false
+        if (recordMicrophone) audio(shareMicrophone) else silent(shareMicrophone)
+        return true
+    }
+}
+
+internal interface SecondaryAudio {
+    val orderedSamples: Long
+    fun stopLiveMic()
+    fun micAllowed(): Boolean
+    fun poll(out: ShortArray): MicChunk?
+}
+
+/** A fresh, local camera action for an already approved secondary surface. Not a grant
+ * or a transport. The owner must keep draining until terminal closure and check both
+ * the destination authority and micAllowed again before using borrowed samples. */
+internal class LocalBothAction(context: Context, private val cameraId: String, private val video: LocalLiveVideo,
+    recordMicrophone: Boolean, shareMicrophone: Boolean, private val preview: Surface? = null) {
+    private val app = context.applicationContext
+    private val selection = BothAction(recordMicrophone, shareMicrophone)
+    private val needsMic = recordMicrophone || shareMicrophone
+
+    /** Non-null means submitted, not recording or delivering. Observe the controller for completion. */
+    fun submit(foreground: () -> Boolean): SecondaryAudio? {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val controller = IsoController.get(app)
+        var consumer: SecondaryAudio? = null
+        val visible = { try { foreground() } catch (_: Exception) { false } }
+        selection.consume(controller.busy, visible(),
+            cameraId.isNotBlank() && app.checkSelfPermission(CAMERA) == PERMISSION_GRANTED,
+            !needsMic || app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED,
+            video.revoked || !video.surface.isValid || preview === video.surface || preview?.isValid == false,
+            silent = { share ->
+                val capture = SilentVideoCapture(app, video, share)
+                controller.startSilentBoth(cameraId, visible, preview) { options, started, finished ->
+                    // Recheck the original choice after asynchronous disk reservation. Do
+                    // not make an already-running silent file depend on live audio access.
+                    check(!share || app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED)
+                    capture.open(options, started, finished)
+                }
+                if (controller.busy) consumer = capture
+            }, audio = { share ->
+                val capture = LocalBothCapture(app, video, share, preview)
+                controller.startBoth(cameraId, visible, capture)
+                if (controller.busy) consumer = capture
+            })
+        return consumer
+    }
+}

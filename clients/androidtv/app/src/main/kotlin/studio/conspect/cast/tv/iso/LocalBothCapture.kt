@@ -45,15 +45,16 @@ internal class SilentRoute(private val stopMic: () -> Unit, private val finished
 
 /** The MP4 writer never receives microphone data. A separately selected microphone
  * can only populate the revocable latest-chunk consumer, not an ordered queue. */
-internal class SilentVideoCapture(context: Context, private val video: LocalLiveVideo, shareMicrophone: Boolean) {
+internal class SilentVideoCapture(context: Context, private val video: LocalLiveVideo, shareMicrophone: Boolean) : SecondaryAudio {
     private val app = context.applicationContext
     private val revoked = AtomicBoolean(!shareMicrophone)
     @Volatile private var source: LocalMicSource? = null
     private var opened = false
 
-    fun stopLiveMic() { revoked.set(true); source?.stopLive() }
-    fun micAllowed() = !revoked.get() && source?.allowed() == true
-    fun poll(out: ShortArray) = if (micAllowed()) source?.poll(out) else null
+    override val orderedSamples get() = 0L
+    override fun stopLiveMic() { revoked.set(true); source?.stopLive() }
+    override fun micAllowed() = !revoked.get() && source?.allowed() == true
+    override fun poll(out: ShortArray) = if (micAllowed()) source?.poll(out) else null
 
     fun open(options: IsoStart, started: () -> Unit, finished: (IsoResult) -> Unit): IsoStop {
         require(!options.microphone)
@@ -61,7 +62,7 @@ internal class SilentVideoCapture(context: Context, private val video: LocalLive
         opened = true
         val route = SilentRoute(::stopLiveMic, finished)
         val recorder = LocalIsoRecorder.startFromLocalAction(app, options.cameraId, options.output,
-            options.isForeground, video, microphone = false, onStarted = started,
+            options.isForeground, video, microphone = false, onStarted = started, preview = options.preview,
             onStartRequested = {
                 if (!revoked.get() && options.isForeground()) {
                     try {
@@ -110,7 +111,7 @@ internal fun beginIsoHandoff(videoActive: Boolean, micActive: Boolean,
 /** Recording audio is required by this backend. The secondary microphone needs its
  * own local choice before capture, never a late attachment. No transport. */
 internal class LocalBothCapture(context: Context, private val video: LocalLiveVideo,
-    shareMicrophone: Boolean, private val preview: Surface? = null) : BothCapture {
+    shareMicrophone: Boolean, private val preview: Surface? = null) : BothCapture, SecondaryAudio {
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val micRevoked = AtomicBoolean(!shareMicrophone)
@@ -118,14 +119,14 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
     @Volatile private var writer: SharedWriter? = null
     private var opened = false
 
-    val orderedSamples get() = writer?.samples ?: 0L
+    override val orderedSamples get() = writer?.samples ?: 0L
     fun stopLiveVideo() = video.stop()
-    fun stopLiveMic() {
+    override fun stopLiveMic() {
         micRevoked.set(true)
         source?.stopLive()
     }
-    fun micAllowed() = !micRevoked.get() && source?.allowed() == true
-    fun poll(out: ShortArray) = if (micAllowed()) source?.poll(out) else null
+    override fun micAllowed() = !micRevoked.get() && source?.allowed() == true
+    override fun poll(out: ShortArray) = if (micAllowed()) source?.poll(out) else null
 
     override fun open(cameraId: String, take: IsoClipStore.SharedTake, foreground: () -> Boolean,
         started: () -> Unit, writerFailed: () -> Unit, finished: (BothResult) -> Unit): IsoStop {
