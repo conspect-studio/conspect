@@ -1570,7 +1570,15 @@ def require_input_case(case: dict) -> None:
     repeats = [e for e in events if e["repeat"] > 0]
     if repeats != (downs[1:] if name == "repeat" else []):
         raise cc.fail(f"{where}: delivered repeat flags do not fit the case")
-    if [e for e in events if e["canceled"]] != ([up] if name == "cancel" else []):
+    expected_canceled = [up] if name == "cancel" else []
+    if name == "back" and matched[2]["canceled"]:
+        # API 36 can dispatch a canceled BACK up after platform Back has already
+        # left Accept. Never credit a canceled CENTER up for this interruption.
+        if (events != matched or not same_focus(down, matched[1]) or down["device_id"] != matched[1]["device_id"]
+                or matched[2]["focus"] != "none" or up["focus"] != "none"):
+            raise cc.fail(f"{where}: ambiguous platform Back interruption")
+        expected_canceled = [matched[2]]
+    if [e for e in events if e["canceled"]] != expected_canceled:
         raise cc.fail(f"{where}: delivered cancel flag does not fit the case")
     if outcome is None:
         if case["outcome"] not in ("approval", "linked"):

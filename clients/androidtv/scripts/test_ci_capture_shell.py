@@ -877,6 +877,36 @@ def input_cases():
 
 
 class AcceptInputEvidenceTests(unittest.TestCase):
+    def test_platform_back_release_after_leaving_accept(self):
+        # API 36 TV run 50687608411: Back up alone canceled, both releases unfocused.
+        def platform_back():
+            case = input_case('back')
+            case['events'][2].update(canceled=True, focus='none')
+            case['events'][3].update(focus='none')
+            return case
+
+        cs.require_input_case(platform_back())
+        for index, fields in [(0, dict(canceled=True)), (1, dict(canceled=True)),
+                              (3, dict(canceled=True)), (2, dict(focus='Accept')),
+                              (3, dict(focus='Accept')), (1, dict(focus_from_ms=99))]:
+            case = platform_back()
+            case['events'][index].update(fields)
+            with self.assertRaises(cs.es.Fail):
+                cs.require_input_case(case)
+        for change in ('extra', 'device', 'linked', 'control'):
+            case = platform_back()
+            if change == 'extra':
+                case['events'].append(dict(case['events'][-1], key='KEYCODE_ENTER', seq=4))
+            elif change == 'device':
+                for e in case['events'][1:3]:
+                    e['device_id'] += 1
+            elif change == 'linked':
+                case['outcome'] = 'linked'
+            else:
+                del case['control']
+            with self.assertRaises(cs.es.Fail):
+                cs.require_input_case(case)
+
     def refused(self, name, change):
         case = input_case(name)
         change(case)
