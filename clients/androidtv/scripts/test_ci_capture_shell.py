@@ -219,11 +219,11 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.body_texts(nodes), ["A", "B"])
 
     def test_every_form_has_an_exact_shot_set(self):
-        self.assertEqual(len(cs.expected_shots("phone")), 28)
-        self.assertEqual(len(cs.expected_shots("tablet")), 24)
-        self.assertEqual(len(cs.expected_shots("tv")), 36)
-        self.assertEqual(len(cs.expected_shots("phone", True)), 31)
-        self.assertEqual(len(cs.expected_shots("tv", True)), 40)
+        self.assertEqual(len(cs.expected_shots("phone")), 30)
+        self.assertEqual(len(cs.expected_shots("tablet")), 25)
+        self.assertEqual(len(cs.expected_shots("tv")), 37)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 33)
+        self.assertEqual(len(cs.expected_shots("tv", True)), 41)
         self.assertTrue(all(any(k in n for n in cs.expected_shots("tv")) for k in ("focus-reject", "focus-accept", "will-share-to")))
         self.assertFalse(any("focus-" in n for n in cs.expected_shots("phone")))
         self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
@@ -1060,6 +1060,34 @@ class ReleaseNavigationTests(unittest.TestCase):
 
 class FlowOrderTests(unittest.TestCase):
     """The driven flow must produce exactly the attested shot set, and never confirm a Start."""
+
+    def test_reopened_long_review_must_show_disabled_accept_and_read_hint(self):
+        check = cs.reopened_ok(100, 200)
+        rows = [(cs.TEXT["approve_title"], "android.widget.TextView", True, "[0,0][9,9]"),
+                (cs.TEXT["reject"], "android.widget.Button", True, "[0,150][40,190]"),
+                (cs.HINT, "android.widget.TextView", True, "[0,140][9,149]"),
+                (cs.TEXT["accept"], "android.widget.Button", False, "[50,150][90,190]")]
+        self.assertTrue(check(cs.ui_nodes(dump(*rows))))
+        for i in range(len(rows)):
+            self.assertFalse(check(cs.ui_nodes(dump(*rows[:i], *rows[i + 1:]))))
+        for enabled, bounds in ((True, rows[-1][3]), (False, "[50,150][90,250]")):
+            self.assertFalse(check(cs.ui_nodes(dump(*rows[:-1], (*rows[-1][:2], enabled, bounds)))))
+        self.assertFalse(check(cs.ui_nodes(dump(*rows, (cs.TEXT["ready"], "android.widget.TextView", True, "[0,140][9,149]")))))
+
+    def test_reentry_is_required_after_back_without_relaunch(self):
+        for form in ("phone", "tablet", "tv"):
+            drv = mock.Mock(form=form)
+            drv.size.return_value = (100, 200)
+            with mock.patch.object(cs.cc, "set_font_scale"), mock.patch.object(cs, "button", return_value={}):
+                cs.run_fixture_states(drv, form == "phone")
+            for scale in (("100", "200") if form == "phone" else ("100",)):
+                tag = f"{form}-{scale}"
+                name = f"{tag}-reopened-unread"
+                shots = cs.expected_shots(form)
+                self.assertFalse(cs.any_optional_subset(form, [s for s in shots if s != name + ".png"]))
+                i = next(i for i, c in enumerate(drv.method_calls) if c[0] == "shot" and c.args[0] == tag + "-after-back-pending")
+                self.assertEqual([c[0] for c in drv.method_calls[i-1:i+5]], ["back", "shot", "tap", "shot", "back", "wait"])
+                self.assertEqual(drv.method_calls[i+2].args[0], name)
 
     def test_each_form_drives_its_exact_shot_set_and_cancels_every_start(self):
         for form, large in (("phone", True), ("tablet", False), ("tv", False)):
