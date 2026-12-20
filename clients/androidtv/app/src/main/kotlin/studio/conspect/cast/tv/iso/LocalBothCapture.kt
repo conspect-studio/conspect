@@ -304,7 +304,8 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
             val videoNs = result.clock?.startElapsedNs ?: 0L
             val audioNs = source?.startElapsedNs ?: 0L
             val ready = stopped && audio?.complete == true && boundary == audio?.samples && videoNs > 0 && audioNs > 0
-            return BothResult(result, ready) { v, a, out -> muxSharedTake(v, a, out, videoNs, audioNs) }
+            val encodedPackets = audio?.packets ?: 0
+            return BothResult(result, ready) { v, a, out -> muxSharedTake(v, a, out, videoNs, audioNs, encodedPackets) }
         }
     }
 }

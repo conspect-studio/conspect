@@ -17,9 +17,14 @@ internal class SharedMuxClock(videoNs: Long, audioNs: Long, private val duration
     }
 }
 
+/** The staging extractor must account for every packet submitted by SharedAac,
+ * not just the ones inside the video window. Never count an interleave peek twice. */
+internal fun accountsForAac(encoded: Int, written: Long, trimmed: Long) =
+    encoded > 0 && written > 0 && trimmed >= 0 && encoded.toLong() - trimmed == written
+
 /** Off-main, after both writers close. Only caller-owned private inputs from the same take.
  * Write a freshly reserved sibling; never overwrite or remove either original, even on low space. */
-internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long, audioNs: Long) {
+internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long, audioNs: Long, encodedPackets: Int) {
     val dir = requireNotNull(video.parentFile)
     require(audio.parentFile == dir && audio != video)
     require(output.parentFile == dir && output != video && output != audio && output.canonicalFile == output &&
@@ -28,6 +33,7 @@ internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long
     val clock = SharedMuxClock(videoNs, audioNs, clip.durationUs)
     var writtenPictures = 0L
     var writtenPackets = 0L
+    var trimmedPackets = 0L
     var success = false
     try {
         withTrack(video, MediaFormat.MIMETYPE_VIDEO_AVC) { picture, avc ->
@@ -46,6 +52,7 @@ internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long
                     while (picture.sampleTrackIndex >= 0 || sound.sampleTrackIndex >= 0) {
                         val pts = if (sound.sampleTrackIndex < 0) null else clock.audio(sound.sampleTime)
                         if (pts == null && sound.sampleTrackIndex >= 0) {
+                            trimmedPackets++
                             sound.advance()
                             continue
                         }
@@ -64,6 +71,7 @@ internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long
                         track.advance()
                     }
                     check(lastV > 0 && lastA > 0)
+                    check(accountsForAac(encodedPackets, writtenPackets, trimmedPackets))
                     mux.stop()
                 } finally { mux.release() }
             }

@@ -133,7 +133,7 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
         val audioNs = checkNotNull(mic).startElapsedNs
         stage("released")
         try {
-            store.joinShared(take, IsoCapacity.HEADROOM) { v, a, output -> muxSharedTake(v, a, output, videoNs, audioNs) }
+            store.joinShared(take, IsoCapacity.HEADROOM) { v, a, output -> muxSharedTake(v, a, output, videoNs, audioNs, packets) }
         } catch (failure: Exception) {
             val line = failure.stackTrace.firstOrNull { it.fileName == "SharedMux.kt" }?.lineNumber ?: 0
             val duration = IsoClipProbe.inspect(video, false)?.durationUs ?: 0
