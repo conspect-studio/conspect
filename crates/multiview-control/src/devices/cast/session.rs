@@ -276,6 +276,8 @@ pub struct CastSessionActor<C: CastConnector> {
     /// `session_id` against what actually runs to decide survived / gone /
     /// preempted.
     app: Option<LaunchedApp>,
+    handoff: Option<String>,
+    join_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Our media session within the app, once adopted from the first active
     /// `MEDIA_STATUS` after a LOAD (`None` = a LOAD answer is awaited).
     /// Statuses for other media sessions are never attributed to us.
@@ -326,6 +328,8 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             config,
             channel: None,
             app: None,
+            handoff: None,
+            join_guard: None,
             media_session_id: None,
             request_id: 0,
             last_inbound: Instant::now(),
@@ -343,6 +347,19 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     #[must_use]
     pub fn with_player_state_hook(mut self, hook: PlayerStateHook) -> Self {
         self.player_state = Some(hook);
+        self
+    }
+
+    /// Join an existing sender session. Never launch or send a token to an
+    /// unverified target, including after a failed attempt.
+    #[must_use]
+    pub fn with_handoff(mut self, session: &str) -> Self {
+        self.handoff = Some(session.to_owned());
+        self
+    }
+
+    pub(crate) fn with_join_guard(mut self, guard: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.join_guard = Some(guard);
         self
     }
 
@@ -485,6 +502,10 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             self.channel = Some(channel);
             let _ = self.drive(LifecycleEvent::Reconnect);
             return self.drive(LifecycleEvent::DeviceFault);
+        }
+
+        if self.handoff.is_some() {
+            return self.join_sender(channel).await;
         }
 
         // Reconnecting with a previously-established receiver session: ask
@@ -678,6 +699,94 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         self.app = None;
         self.media_session_id = None;
         ReconnectTriage::ReEstablish(channel)
+    }
+
+    async fn join_sender(&mut self, mut channel: C::Channel) -> PollerStep {
+        let request = self.next_request_id();
+        if channel
+            .send(protocol::get_status_frame(request))
+            .await
+            .is_err()
+        {
+            return self.channel_died();
+        }
+        let status = match self.pump_for_receiver_status(&mut channel).await {
+            Ok(status) => status,
+            Err(step) => return step,
+        };
+        let Some(app) = status.applications.into_iter().find(|a| {
+            a.app_id == self.config.app_id.as_str()
+                && Some(&a.session_id) == self.handoff.as_ref()
+                && !a.transport_id.is_empty()
+                && !a.is_idle_screen
+        }) else {
+            return self.channel_died();
+        };
+        let request = self.next_request_id();
+        let mut query = protocol::get_status_frame(request);
+        protocol::NS_MEDIA.clone_into(&mut query.namespace);
+        query.destination.clone_from(&app.transport_id);
+        if channel
+            .send(protocol::connect_frame(&app.transport_id))
+            .await
+            .is_err()
+            || channel.send(query).await.is_err()
+        {
+            return self.channel_died();
+        }
+        let deadline = Instant::now() + self.config.launch_timeout;
+        loop {
+            let Ok(Ok(frame)) = tokio::time::timeout_at(deadline, channel.recv()).await else {
+                return self.channel_died();
+            };
+            match protocol::decode(&frame) {
+                InboundMessage::Ping => {
+                    if channel.send(protocol::pong_frame()).await.is_err() {
+                        return self.channel_died();
+                    }
+                }
+                InboundMessage::MediaStatus(entries) if frame.source == app.transport_id => {
+                    let Ok(body) = serde_json::from_str::<serde_json::Value>(&frame.payload) else {
+                        return self.channel_died();
+                    };
+                    if body.get("requestId").and_then(serde_json::Value::as_u64)
+                        != Some(u64::from(request))
+                    {
+                        continue;
+                    }
+                    let [entry] = entries.as_slice() else {
+                        return self.channel_died();
+                    };
+                    if entry.media_session_id.is_none()
+                        || entry.player_state == PlayerState::Idle
+                        || body
+                            .pointer("/status/0/mediaSessionId")
+                            .and_then(serde_json::Value::as_i64)
+                            != entry.media_session_id
+                        || body
+                            .pointer("/status/0/media/contentId")
+                            .and_then(serde_json::Value::as_str)
+                            != Some(self.media.url.as_str())
+                    {
+                        return self.channel_died();
+                    }
+                    if self.join_guard.as_ref().is_some_and(|accept| !accept()) {
+                        return self.channel_died();
+                    }
+                    self.app = Some(LaunchedApp {
+                        session_id: app.session_id,
+                        transport_id: app.transport_id,
+                    });
+                    self.channel = Some(channel);
+                    self.handoff = None;
+                    self.last_inbound = Instant::now();
+                    let _ = self.drive(LifecycleEvent::ProbeOk);
+                    return self.handle_media_status(&entries);
+                }
+                InboundMessage::CloseConnection => return self.channel_died(),
+                _ => {}
+            }
+        }
     }
 
     /// The reconnect `GET_STATUS` pump: receive frames (answering

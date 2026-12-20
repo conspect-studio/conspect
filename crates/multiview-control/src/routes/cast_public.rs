@@ -268,12 +268,16 @@ async fn serve_media(
 
 async fn report(
     State(state): State<AppState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     path: Result<Path<(String, String)>, PathRejection>,
     body: Body,
 ) -> Response {
     let origin = headers.get(header::ORIGIN).cloned();
-    let response = no_store(take_report(&state, &headers, path, body).await);
+    // Only the transport peer, never a caller-supplied forwarding header.
+    let peer =
+        peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip().to_canonical());
+    let response = no_store(take_report(&state, &headers, path, body, peer).await);
     with_cors(response, origin.as_ref())
 }
 
@@ -282,6 +286,7 @@ async fn take_report(
     headers: &HeaderMap,
     path: Result<Path<(String, String)>, PathRejection>,
     body: Body,
+    peer: Option<std::net::IpAddr>,
 ) -> Response {
     let Ok(Path((token, file))) = path else {
         return not_found();
@@ -312,7 +317,7 @@ async fn take_report(
         Ok(value @ serde_json::Value::Object(_)) => value,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    match state.cast_streams.report(&token, value) {
+    match state.cast_streams.report_from(&token, value, peer) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(ReportError::TooSoon) => too_many(),
         Err(ReportError::Unknown) => not_found(),

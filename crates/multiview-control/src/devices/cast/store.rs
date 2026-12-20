@@ -28,6 +28,8 @@ pub struct SessionLaunch {
     pub app_id: CastAppId,
     /// The LOAD's `customData.title`.
     pub title: String,
+    /// Join this sender session without a LAUNCH or LOAD.
+    pub handoff: Option<String>,
 }
 
 impl std::fmt::Debug for SessionLaunch {
@@ -36,6 +38,7 @@ impl std::fmt::Debug for SessionLaunch {
             .field("media", &redact_cast_url(&self.media.url))
             .field("app_id", &self.app_id)
             .field("title", &self.title)
+            .field("handoff", &self.handoff.is_some())
             .finish()
     }
 }
@@ -86,6 +89,10 @@ pub struct CastSessionRecord {
     pub started_unix_ns: Option<i64>,
 }
 
+fn visible(record: &CastSessionRecord) -> bool {
+    record.started_unix_ns.is_some() || record.launch.as_ref().is_none_or(|l| l.handoff.is_none())
+}
+
 /// The `Mutex`-guarded map of live ephemeral sessions, id-sorted.
 #[derive(Debug, Default)]
 pub struct CastSessionStore {
@@ -108,6 +115,30 @@ impl CastSessionStore {
         }
     }
 
+    /// At most one manager for a stream or receiver, even for racing requests.
+    pub(crate) fn reserve(&self, record: CastSessionRecord) -> bool {
+        let mut rows = self.lock();
+        if rows.values().any(|r| {
+            (record.stream_id.is_some() && r.stream_id == record.stream_id)
+                || super::media::split_authority(&r.address)
+                    == super::media::split_authority(&record.address)
+        }) {
+            return false;
+        }
+        rows.insert(record.id.clone(), record);
+        true
+    }
+
+    /// Serialize a timeout with the actor's acceptance of the sender.
+    pub(crate) fn cancel_pending(&self, id: &str) -> bool {
+        let mut rows = self.lock();
+        if rows.get(id).is_some_and(visible) {
+            return false;
+        }
+        rows.remove(id);
+        true
+    }
+
     /// Insert (or replace) a session record.
     pub fn insert(&self, record: CastSessionRecord) {
         self.lock().insert(record.id.clone(), record);
@@ -116,7 +147,7 @@ impl CastSessionStore {
     /// The record for `id`, if the session is live.
     #[must_use]
     pub fn get(&self, id: &str) -> Option<CastSessionRecord> {
-        self.lock().get(id).cloned()
+        self.lock().get(id).filter(|r| visible(r)).cloned()
     }
 
     /// Remove (and return) the record for `id`.
@@ -159,6 +190,10 @@ impl CastSessionStore {
     /// All live session records, id-sorted.
     #[must_use]
     pub fn list(&self) -> Vec<CastSessionRecord> {
-        self.lock().values().cloned().collect()
+        self.lock()
+            .values()
+            .filter(|r| visible(r))
+            .cloned()
+            .collect()
     }
 }

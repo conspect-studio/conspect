@@ -65,6 +65,7 @@ impl<C: CastConnector + 'static> DevicePollerFactory for CastSessionFactory<C> {
         // An ephemeral session that plays a cast stream carries its own
         // target (the token URL) and receiver app: no rendition lookup.
         let launch = wiring.cast_sessions.launch_of(&device.id);
+        let handoff = launch.as_ref().and_then(|l| l.handoff.clone());
         let (target, config, title) = if let Some(launch) = launch {
             let mut config = self.config;
             config.app_id = launch.app_id;
@@ -98,6 +99,17 @@ impl<C: CastConnector + 'static> DevicePollerFactory for CastSessionFactory<C> {
             stamp_store.mark_started(&stamp_id, (stamp_clock)().as_nanos());
         }))
         .with_player_state_hook(player_state);
+        if let Some(session) = handoff {
+            let store = Arc::clone(&wiring.cast_sessions);
+            let clock = Arc::clone(&wiring.clock);
+            let id = device.id.clone();
+            actor = actor
+                .with_handoff(&session)
+                .with_join_guard(Arc::new(move || {
+                    store.mark_started(&id, (clock)().as_nanos());
+                    store.get(&id).is_some()
+                }));
+        }
         if let Some(title) = title {
             actor = actor.with_title(&title);
         }

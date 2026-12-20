@@ -64,19 +64,20 @@ function LauncherInner({ className, labelled }: { readonly className?: string; r
       <DialogContent>
         <DialogHeader>
           <DialogTitle><Trans>Cast to a TV</Trans></DialogTitle>
-          <DialogDescription><Trans>Pick what to show, then choose the TV in the browser&apos;s Cast picker.</Trans></DialogDescription>
+          <DialogDescription><Trans>Choose a feed, then select one or more receivers on the Cast page.</Trans></DialogDescription>
         </DialogHeader>
+        <CastFeedPicker options={options} value={option?.key ?? 'bus:program'} label={t`What to cast`} onChange={(k): void => { setKey(k); }} />
+        <Button asChild><Link to={key === 'bus:program' ? '/cast' : `/cast?feed=${encodeURIComponent(key)}`} onClick={(): void => { setOpen(false); }}><Trans>Open the Cast page</Trans></Link></Button>
+        <div className="border-t pt-3 text-sm text-muted-foreground"><Trans>Optional: use this browser instead</Trans></div>
         {unsupported ? (
-          <p role="status" className="text-sm"><Trans>Cast needs Chrome or Edge on a computer or Android. Open Conspect there, or cast from the engine on the Cast page.</Trans></p>
+          <p role="status" className="text-sm"><Trans>Browser Cast needs Chrome or Edge. Engine Cast works in any browser.</Trans></p>
         ) : !receiver.ready ? (
           <p role="status" className="text-sm text-muted-foreground"><Trans>Loading the cast settings… If this stays, the engine has no Cast output or receiver app id configured.</Trans></p>
         ) : null}
-        <CastFeedPicker options={options} value={option?.key ?? 'bus:program'} label={t`What to cast`} onChange={(k): void => { setKey(k); }} />
         <div className="flex flex-wrap justify-between gap-2">
-          <Button asChild variant="ghost"><Link to="/cast" onClick={(): void => { setOpen(false); }}><Trans>Open the Cast page</Trans></Link></Button>
-          <Button onClick={start} disabled={unsupported || !receiver.ready || feed === undefined}>
+          <Button variant="outline" onClick={start} disabled={unsupported || !receiver.ready || feed === undefined}>
             <Cast aria-hidden="true" />
-            <Trans>Choose a TV…</Trans>
+            <Trans>Choose a TV in this browser…</Trans>
           </Button>
         </div>
       </DialogContent>

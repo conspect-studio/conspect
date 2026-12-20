@@ -6,13 +6,16 @@ import { useState } from 'react';
 import type { JSX } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
 
+import { Button } from '../components/ui/button';
+import { Input } from '../components/ui/input';
+import { useStartCastSession } from '../api/cast-sessionsQueries';
 import { useCastConfig } from '../api/castStreamsQueries';
 import { feedFromKey } from '../api/outputRouting';
 import { ActiveCastCard } from './ActiveCastCard';
 import { CastButton } from './CastButton';
 import { formatAgo, readRecents } from './castFormat';
 import { CastFeedPicker, useFeedOptions } from './CastFeedPicker';
-import { useCastReceiver, useCastSnapshot } from './CastProvider';
+import { useCastController, useCastReceiver, useCastSnapshot } from './CastProvider';
 import type { CastTarget } from './castController';
 
 const CONFIG_SNIPPET = `[[outputs]]
@@ -31,7 +34,12 @@ export function BrowserCastSection(): JSX.Element {
   const feed = option === undefined ? undefined : feedFromKey(option.key);
   const target: CastTarget | null =
     option === undefined || feed === undefined ? null : { key: `feed:${option.key}`, name: option.label, feed };
-  const casting = useCastSnapshot().status !== 'idle';
+  const { status } = useCastSnapshot();
+  const casting = status !== 'idle';
+  const controller = useCastController();
+  const join = useStartCastSession();
+  const [address, setAddress] = useState('');
+  const [message, setMessage] = useState<string | null>(null);
   const insecure = window.location.protocol !== 'https:';
 
   return (
@@ -111,6 +119,19 @@ export function BrowserCastSection(): JSX.Element {
               {recents.slice(0, 3).map((r) => `${r.device === '' ? t`TV` : r.device} (${r.target}, ${formatAgo(r.atMs, nowMs, i18n.locale)})`).join(' · ')}
             </p>
           ) : null}
+          {status === 'playing' || status === 'buffering' ? (
+            <div className="grid gap-2 rounded-md border p-3">
+              <p className="text-sm"><Trans>The engine can take control if it can reach this TV. Leave the address blank to use the TV’s last report.</Trans></p>
+              <Input aria-label={t`Receiver address for transfer`} placeholder={t`Optional receiver address`} value={address} onChange={(event) => { setAddress(event.target.value); }} />
+              <Button variant="outline" disabled={join.isPending} onClick={() => {
+                setMessage(null);
+                void controller.handoff(join.mutateAsync, address).then(() => {
+                  setMessage(t`The engine now controls this TV. See Live sessions.`);
+                }).catch((error: unknown) => { setMessage(error instanceof Error ? error.message : t`Could not transfer control.`); });
+              }}>{join.isPending ? <Trans>Checking the receiver…</Trans> : <Trans>Transfer control to the engine</Trans>}</Button>
+            </div>
+          ) : null}
+          {message !== null ? <p role="status">{message}</p> : null}
           <ActiveCastCard options={options} outputs={config.data.outputs} shortcuts />
         </>
       )}

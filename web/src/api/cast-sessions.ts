@@ -22,7 +22,7 @@ import {
 } from './operations';
 import type { AcceptedBody, RequestOptions } from './operations';
 import type { OutputVideoFeed } from './outputRouting';
-import type { components } from './types';
+import type { components } from './schema';
 
 /**
  * One live cast session, exactly as the control plane returns it (`media_url`

@@ -107,6 +107,7 @@ export type CastMessageListener = (namespace: string, message: string) => void;
 
 export interface CastSession {
   readonly sessionId?: string;
+  getSessionId?: () => string;
   getCastDevice?: () => CastDevice | null | undefined;
   loadMedia: (request: ChromeCastLoadRequest) => Promise<void>;
   getMediaSession: () => ChromeCastMedia | null;
