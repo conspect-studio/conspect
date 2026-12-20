@@ -9,8 +9,8 @@ import emulator_smoke as es
 
 class IsoPhoneTests(unittest.TestCase):
     def test_share_only_requires_both_stop_orders_and_surviving_media(self):
-        first = 'INSTRUMENTATION_STATUS: share_video_first=48000,48001,22,18,12,500000,0,no-file,idle\n'
-        second = 'INSTRUMENTATION_STATUS: share_mic_first=48200,0,28,24,19,600000,7,no-file,idle\n'
+        first = 'INSTRUMENTATION_STATUS: share_video_first=48000,48001,22,18,12,500000,0,0,0,no-file,idle\n'
+        second = 'INSTRUMENTATION_STATUS: share_mic_first=48200,0,28,24,19,600000,7,11,18,no-file,idle\n'
         good = ('INSTRUMENTATION_STATUS_CODE: 1\n' + first + second +
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         device = Mock()
@@ -18,10 +18,15 @@ class IsoPhoneTests(unittest.TestCase):
         result = iso.instrument_share_only(device)
         self.assertEqual(result['video_first']['after_samples'], 48001)
         self.assertEqual(result['mic_first']['after_frames'], 7)
+        self.assertEqual(result['mic_first']['submitted_at_mic_stop'], 11)
+        self.assertEqual(result['mic_first']['decoded_before_video_stop'], 18)
         self.assertIn('share-only', device.shell.call_args.args)
         for original, altered in [(first, ''), (second, ''), (second, second * 2), ('48000', '47999'),
                                   ('48001', '47999'), ('48200,0', '48200,1'), ('500000,0', '500000,1'),
                                   ('600000,7', '600000,4'), ('600000,7', '600000,17'), ('22,18', '17,18'),
+                                  ('7,11,18,no-file', '7,11,17,no-file'), ('7,11,18,no-file', '7,13,20,no-file'),
+                                  ('7,11,18,no-file', '7,4,11,no-file'), ('7,11,18,no-file', '7,no-file'),
+                                  ('0,0,0,no-file', '0,5,5,no-file'),
                                   ('18,12', '18,19'), ('500000', '99999'), ('no-file', 'saved'), ('idle', 'busy')]:
             device.shell.return_value = good.replace(original, altered)
             with self.assertRaises(es.Fail, msg=altered):
