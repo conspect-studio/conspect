@@ -13,6 +13,26 @@ import inspect_iso as iso
 
 
 class TimingTests(unittest.TestCase):
+    def test_audio_edges_distinguish_late_start_early_stop_and_interior_loss(self):
+        video = 'codec_type=video|codec_name=h264|width=1280|height=720|time_base=1/30'
+        audio = 'codec_type=audio|codec_name=aac|sample_rate=48000|time_base=1/48000'
+        for frames, expected in [([(0, 1), (49024, 46976)], (21334, 0)),
+                                 ([(48000, 46976), (97000, 1)], (0, 21334)),
+                                 ([(48000, 24000), (73024, 22976)], (0, 0)),
+                                 ([(48001, 47998)], (21, 21)),
+                                 ([(47000, 50000)], (0, 0)),
+                                 ([(0, 1), (96000, 1)], (None, None)),
+                                 ([], (None, None))]:
+            outputs = [[video, audio] if frames else [video], ['pts=30', 'pts=60']]
+            if frames:
+                outputs.append([f'pts={pts}|nb_samples={count}' for pts, count in frames])
+            with patch.object(iso, '_lines', side_effect=outputs + [[]]):
+                report = iso.inspect(Path(__file__), bool(frames))
+            self.assertEqual((report['leading_audio_gap_us_ceil'], report['trailing_audio_gap_us_ceil']), expected)
+            if frames and expected[0] is None:
+                self.assertFalse(report['audio_coverage_ok'])
+                self.assertEqual(report['uncovered_audio_us'], 1000000)
+
     def test_picture_runs_are_adjacent_only_and_do_not_expose_hashes(self):
         rows = ['#hash: SHA256', '#codec_id 0: rawvideo'] + [
             f'0, {i}, {i}, 1, 1382400, {x * 64}' for i, x in enumerate('aaabbacccc')]

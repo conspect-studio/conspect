@@ -107,6 +107,14 @@ track. Compare them with `uncovered_audio_us` (total): one 500 ms gap and two
 threshold. Even a one-tick timestamp discrepancy can register as a gap; verify
 suspected dropouts against the original signal.
 
+Compare `leading_audio_gap_us_ceil` and `trailing_audio_gap_us_ceil` to distinguish
+late microphone onset from early cutoff. They measure uncovered time before the
+first and after the last decoded audio coverage within the picture span, rounded
+up separately. Both are `null` for silent profiles or no overlap; in the latter
+case `audio_coverage_ok` is false. A missing first packet is not evidence of a
+shift in subsequent content. These measures cannot detect recorded silence or
+establish lip sync. Use the calibrated markers for that comparison.
+
 `gaps_over_50ms` counts decoded picture intervals longer than 1.5 nominal frames
 at 30 fps. It includes all `gaps_over_100ms`. Only the latter count fails the
 interval target. Check both counts before estimating drift: a 66.7 ms gap can

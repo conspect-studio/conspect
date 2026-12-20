@@ -62,6 +62,7 @@ class AudioStats:
         self.first = pictures.first * pictures.scale
         self.last = pictures.last * pictures.scale
         self.end = self.first
+        self.first_covered = self.last_covered = None
         self.gaps = self.longest_gap = 0
 
     def add(self, pts, count):
@@ -76,7 +77,18 @@ class AudioStats:
             self.gaps += 1
             self.longest_gap = max(self.longest_gap, left - self.end)
         self.end = max(left, min(stop, self.last))
+        if self.end > left:
+            if self.first_covered is None:
+                self.first_covered = left
+            self.last_covered = self.end
         self.supplied += self.end - left
+
+    def edge_gaps(self):
+        # A packet after the picture span can advance the gap cursor, not coverage.
+        if self.first_covered is None:
+            return None, None
+        return (math.ceil((self.first_covered - self.first) * 1_000_000),
+                math.ceil((self.last - self.last_covered) * 1_000_000))
 
     def gap_summary(self):
         tail = self.last - self.end
@@ -194,7 +206,8 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
         pictures.add(int(frame.get('pts', '')))
     result = pictures.summary(minimum_span)
     result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None, signal_detected=None,
-                  audio_gap_count=None, max_audio_gap_us_ceil=None)
+                  audio_gap_count=None, max_audio_gap_us_ceil=None,
+                  leading_audio_gap_us_ceil=None, trailing_audio_gap_us_ceil=None)
     if mic:
         audio = AudioStats(audio_scale, pictures)
         for line in _lines(probe + ['frame=pts,nb_samples:frame_side_data=', '-select_streams', 'a:0']):
@@ -205,6 +218,7 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
             raise ValueError('no decoded audio')
         span = (pictures.last - pictures.first) * pictures.scale
         result['audio_gap_count'], result['max_audio_gap_us_ceil'] = audio.gap_summary()
+        result['leading_audio_gap_us_ceil'], result['trailing_audio_gap_us_ceil'] = audio.edge_gaps()
         result.update(audio_samples=audio.samples, uncovered_audio_us=audio.missing_us(),
                       audio_coverage_ok=span - audio.supplied <= min(Fraction(1, 2), span / 2))
     # ffprobe may recover from a damaged frame with a successful exit. Require strict decode too.
