@@ -111,7 +111,7 @@ impl<C: CastConnector + 'static> DevicePollerFactory for CastSessionFactory<C> {
                 }));
         }
         if let Some(title) = title {
-            actor = actor.with_title(&title);
+            actor = actor.with_title(&title).with_receiver_ladder();
         }
         // Spawn inside the ambient Tokio runtime when there is one — the
         // running control plane (axum handlers, boot seeding) always has one.

@@ -1187,3 +1187,59 @@ async fn handoff_only_joins_the_exact_app_session_and_stream_without_loading() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn receiver_ladder_replacement_requires_same_transport_and_exact_content() {
+    use multiview_control::devices::cast::protocol::CastAppId;
+    let mut target = media();
+    target.url = "https://studio.example.org/cast/test-token/master.m3u8".into();
+    for (source, content, expected) in [
+        ("t-1", target.url.clone(), "playing"),
+        ("t-1", "other".to_owned(), "preempted"),
+        ("foreign", target.url.clone(), "preempted"),
+    ] {
+        let (_, b) = broadcaster();
+        let mut swap = from_device(
+            NS_MEDIA,
+            serde_json::json!({
+                "type":"MEDIA_STATUS", "requestId":0, "status":[{"mediaSessionId":99,
+                "playerState":"BUFFERING", "media":{"contentId":content,"contentUrl":"blob:replacement"}}]
+            }),
+        );
+        swap.source = source.to_owned();
+        let (channel, sent) = ScriptedChannel::new(vec![
+            ScriptedInbound::Frame(receiver_status_with("8E05190C", "s-1", "t-1")),
+            ScriptedInbound::Frame(media_status("BUFFERING", None)),
+            ScriptedInbound::Frame(media_status("IDLE", Some("INTERRUPTED"))),
+            ScriptedInbound::Frame(swap),
+            ScriptedInbound::Frame(media_status_for(99, "PLAYING")),
+            ScriptedInbound::Hang,
+        ]);
+        let status = Arc::clone(b.registry());
+        let actor = CastSessionActor::new(
+            "cast-1",
+            ScriptedConnector::new(vec![channel]),
+            "192.0.2.20:8009",
+            target.clone(),
+            b,
+            CastSessionConfig {
+                app_id: CastAppId::parse("8E05190C").unwrap(),
+                ..CastSessionConfig::default()
+            },
+        );
+        let handle = actor.with_receiver_ladder().spawn();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            status.snapshot("cast-1").unwrap().mode.as_deref(),
+            Some(expected)
+        );
+        assert_eq!(count_sent(&sent, "LOAD"), 1);
+        assert!(handle.try_dispatch(PollerControl::StopCast));
+        tokio::task::yield_now().await;
+        assert_eq!(
+            count_sent(&sent, "STOP"),
+            usize::from(expected == "playing")
+        );
+        drop(handle);
+    }
+}
