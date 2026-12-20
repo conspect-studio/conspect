@@ -5,9 +5,11 @@ import android.graphics.Rect
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
@@ -46,6 +48,16 @@ internal class IsoUiJourney {
     enum class Mode { UI_DELETED, SCREEN_OFF, RECREATED }
 
     fun run(camera: String, mode: Mode, shell: (String) -> String, decode: (File) -> String): String {
+        if (mode == Mode.RECREATED) {
+            // Only after syntheticCamera verifies the marked disposable API 36 AVD.
+            // Airplane mode alone may leave Wi-Fi enabled. Do not restore connectivity.
+            shell("cmd connectivity airplane-mode enable")
+            shell("svc wifi disable")
+            val deadline = SystemClock.elapsedRealtime() + 15_000
+            while (!offline() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
+            check(offline())
+            stage("offline-start")
+        }
         stage("shell")
         val store = IsoClipStore(context.noBackupFilesDir) { file, mic -> IsoClipProbe.inspect(file, mic) != null }
         check(store.list().isEmpty() && store.incompleteIds().isEmpty())
@@ -210,8 +222,17 @@ internal class IsoUiJourney {
         }
     }
 
+    @Suppress("DEPRECATION") // Point-in-time check for non-default networks too; no identities retained.
+    private fun offline(): Boolean {
+        val network = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
+        return Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, -1) == 1 &&
+            network.activeNetwork == null && network.allNetworks.isEmpty()
+    }
+
     private fun interruptByRecreation(store: IsoClipStore, decode: (File) -> String): String {
         check(store.list().isEmpty())
+        check(offline())
+        stage("offline-record")
         val controller = IsoController.get(context.applicationContext)
         lateinit var original: Activity
         stage("recreate")
@@ -241,6 +262,8 @@ internal class IsoUiJourney {
         SystemClock.sleep(2000)
         stopped()
         check(store.list() == listOf(clip) && store.incompleteIds().isEmpty() && bytes.contentEquals(fingerprint(file)))
+        check(offline())
+        stage("offline-result")
         check(store.delete(clip.id))
         stage("unchanged")
         return decoded

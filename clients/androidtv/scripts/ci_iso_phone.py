@@ -136,7 +136,8 @@ def instrument_recreate(device: cs.OwnedDevice) -> dict:
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'recreate',
                           f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=240)
     stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_stage=([^\r\n]*)', output, re.M)
-    expected = ['shell', 'setup', 'preview', 'record', 'recreate', 'replaced', 'interrupted', 'unchanged']
+    expected = ['offline-start', 'shell', 'setup', 'preview', 'record', 'offline-record', 'recreate',
+                'replaced', 'interrupted', 'offline-result', 'unchanged']
     if stages != expected:
         raise cc.fail('ISO activity recreation proof incomplete')
     take, = parse_takes(output, False, ['RECREATED'], len(stages))
