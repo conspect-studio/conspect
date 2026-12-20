@@ -53,6 +53,31 @@ class CaptureChoiceViewTest {
         lifecycle.pause().stop().destroy()
     }
 
+    @Test fun namedControlsSubmitOnlyTheChosenDestinationsEvenAfterStaleClicks() {
+        val lifecycle = Robolectric.buildActivity(Activity::class.java).setup().windowFocusChanged(true)
+        val host = lifecycle.get()
+        val seen = mutableListOf<CaptureChoice.Selection>()
+        val views = host.window.decorView.tree()
+        fun toggle(label: String) = views.filterIsInstance<Switch>().single { it.text.toString() == "$label · Off" }.performClick()
+        fun start() = views.filterIsInstance<Button>().single { it.text.toString() == "Start sharing and recording" }
+        for (send in listOf(false, true)) for (record in listOf(false, true)) {
+            CaptureChoiceView(host, true, "rear camera", "Destination", "Test space") { seen.add(it) }.show()
+            toggle("Share rear camera")
+            assertFalse(start().isEnabled)
+            toggle("Save rear camera here")
+            val stale = start()
+            if (send) toggle("Share microphone")
+            if (record) toggle("Record microphone")
+            if (send || record) stale.performClick()
+            assertTrue(seen.isEmpty())
+            val submit = start()
+            submit.performClick(); submit.performClick()
+            assertEquals(listOf(CaptureChoice.Selection(true, send, true, record)), seen)
+            seen.clear()
+        }
+        lifecycle.pause().stop().destroy()
+    }
+
     @Test fun micOnlyWorksWithoutCameraAndCanSubmitExactlyOnce() {
         val lifecycle = Robolectric.buildActivity(Activity::class.java).setup().windowFocusChanged(true)
         val host = lifecycle.get()

@@ -43,14 +43,14 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
             val micSurvives = survivor == Survivor.MIC || liveOnly
             val silent = survivor == Survivor.SILENT || liveOnly
             val video = sink.begin()
-            val action = LocalBothAction(context, camera, video, recordMicrophone = !silent,
-                shareMicrophone = !recordOnly && survivor != Survivor.SILENT)
             lateinit var capture: SecondaryAudio
             monitor.addLifecycleCallback(callback)
             var remove: (() -> Unit)? = null
             try {
-                scenario.onActivity {
-                    check(!controller.busy && monitor.getLifecycleStageOf(it) == Stage.RESUMED)
+                scenario.reviewBoth(record = !silent, share = !recordOnly && survivor != Survivor.SILENT) { host, choice ->
+                    check(!controller.busy && monitor.getLifecycleStageOf(host) == Stage.RESUMED)
+                    val action = LocalBothAction(context, camera, video, recordMicrophone = choice.recordMic,
+                        shareMicrophone = choice.shareMic)
                     foreground.set(true)
                     capture = checkNotNull(action.submit(foreground::get))
                     check(action.submit(foreground::get) == null)
