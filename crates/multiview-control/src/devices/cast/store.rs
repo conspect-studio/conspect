@@ -119,13 +119,23 @@ impl CastSessionStore {
     pub(crate) fn reserve(&self, record: CastSessionRecord) -> bool {
         let mut rows = self.lock();
         if rows.values().any(|r| {
-            r.stream_id == record.stream_id
+            (record.stream_id.is_some() && r.stream_id == record.stream_id)
                 || super::media::split_authority(&r.address)
                     == super::media::split_authority(&record.address)
         }) {
             return false;
         }
         rows.insert(record.id.clone(), record);
+        true
+    }
+
+    /// Serialize a timeout with the actor's acceptance of the sender.
+    pub(crate) fn cancel_pending(&self, id: &str) -> bool {
+        let mut rows = self.lock();
+        if rows.get(id).is_some_and(visible) {
+            return false;
+        }
+        rows.remove(id);
         true
     }
 

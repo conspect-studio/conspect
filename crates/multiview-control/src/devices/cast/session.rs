@@ -277,6 +277,7 @@ pub struct CastSessionActor<C: CastConnector> {
     /// preempted.
     app: Option<LaunchedApp>,
     handoff: Option<String>,
+    join_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Our media session within the app, once adopted from the first active
     /// `MEDIA_STATUS` after a LOAD (`None` = a LOAD answer is awaited).
     /// Statuses for other media sessions are never attributed to us.
@@ -328,6 +329,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             channel: None,
             app: None,
             handoff: None,
+            join_guard: None,
             media_session_id: None,
             request_id: 0,
             last_inbound: Instant::now(),
@@ -353,6 +355,11 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     #[must_use]
     pub fn with_handoff(mut self, session: &str) -> Self {
         self.handoff = Some(session.to_owned());
+        self
+    }
+
+    pub(crate) fn with_join_guard(mut self, guard: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.join_guard = Some(guard);
         self
     }
 
@@ -761,6 +768,9 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                             .and_then(serde_json::Value::as_str)
                             != Some(self.media.url.as_str())
                     {
+                        return self.channel_died();
+                    }
+                    if self.join_guard.as_ref().is_some_and(|accept| !accept()) {
                         return self.channel_died();
                     }
                     self.app = Some(LaunchedApp {

@@ -2728,7 +2728,12 @@ msgid "Cast"
 msgstr "Cast"
 
 #. placeholder {0}: selectedFeed?.label
-#. placeholder {1}: selectedReceivers.length
+#: src/pages/CastPage.tsx
+msgid "Cast {0}"
+msgstr "Cast {0}"
+
+#. placeholder {0}: selectedFeed?.label
+#. placeholder {1}: targets.length
 #: src/pages/CastPage.tsx
 msgid "Cast {0} to {1} selected"
 msgstr "Cast {0} to {1} selected"
@@ -2785,10 +2790,6 @@ msgstr "Cast needs Chrome or Edge on a computer or Android."
 #: src/cast/StatsForNerds.tsx
 msgid "Cast output"
 msgstr "Cast output"
-
-#: src/pages/CastPage.tsx
-msgid "Cast Program"
-msgstr "Cast Program"
 
 #: src/pages/CastPage.tsx
 msgid "Cast receivers seen on the network (untrusted hints)."
@@ -14019,6 +14020,10 @@ msgstr "started by an operator"
 #: src/pages/approved/SourcesSurface.tsx
 msgid "Starting"
 msgstr "Starting"
+
+#: src/pages/CastPage.tsx
+msgid "Starting {progress}…"
+msgstr "Starting {progress}…"
 
 #: src/vision/VisualRouting.tsx
 msgid "Starting local OCR…"

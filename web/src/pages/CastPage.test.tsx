@@ -16,6 +16,7 @@ import { installMockCastSdk } from '../cast/testMocks';
 
 const BASE = 'http://localhost:3000';
 let lastStartBody: unknown = null;
+const starts: unknown[] = [];
 let lastVolumeBody: unknown = null;
 let scans = 0;
 const takes: { body: unknown; key: string | null }[] = [];
@@ -59,6 +60,7 @@ const server = createStrictServer(
   http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([session])),
   http.post(`${BASE}/api/v1/cast/sessions`, async ({ request }) => {
     lastStartBody = await request.json();
+    starts.push(lastStartBody);
     return HttpResponse.json(session, { status: 201 });
   }),
   http.post(`${BASE}/api/v1/cast/sessions/:id/volume`, async ({ request }) => {
@@ -110,6 +112,7 @@ beforeEach(() => {
 afterEach(() => {
   server.resetHandlers();
   lastStartBody = null;
+  starts.length = 0;
   lastVolumeBody = null;
   scans = 0;
   takes.length = 0;
@@ -202,8 +205,23 @@ describe('CastPage — from the engine', () => {
     await user.click(screen.getByRole('checkbox', { name: 'Select receiver: Kitchen' }));
     await user.click(screen.getByRole('button', { name: 'Cast Program to 2 selected' }));
     await waitFor(() => { expect(lastStartBody).toEqual({ address: '[2001:db8::10]:8009', name: 'Kitchen', feed: { bus: 'program' } }); });
-    await user.click(screen.getByRole('button', { name: 'Rescan' }));
+    expect(starts).toEqual([
+      { address: '[2001:db8::9]:8009', name: 'Living Room', feed: { bus: 'program' } },
+      { address: '[2001:db8::10]:8009', name: 'Kitchen', feed: { bus: 'program' } },
+    ]);
+    await user.click(await screen.findByRole('button', { name: 'Rescan' }));
     await waitFor(() => { expect(scans).toBe(2); });
+  });
+
+  it('keeps a failed receiver selected for retry', async () => {
+    const user = userEvent.setup();
+    server.use(http.post(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json({ title: 'Offline', status: 409 }, { status: 409 })));
+    renderWithProviders(<CastPage />);
+    const receiver = await screen.findByRole('checkbox', { name: 'Select receiver: Living Room' });
+    await user.click(receiver);
+    await user.click(screen.getByRole('button', { name: 'Cast Program to 1 selected' }));
+    expect(await screen.findByText(/Living Room: Offline/)).toBeInTheDocument();
+    expect(receiver).toBeChecked();
   });
 
   it('shows the live session with its player state and receiver report', async () => {

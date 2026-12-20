@@ -385,7 +385,12 @@ pub(crate) async fn start_cast_session(
         media_url: target.url.clone(),
         ..CastSessionRecord::default()
     };
-    state.cast_sessions.insert(record.clone());
+    if !state.cast_sessions.reserve(record.clone()) {
+        state.device_status.forget(&id);
+        return Err(ControlError::Conflict(
+            "The receiver already has an engine session".into(),
+        ));
+    }
     let wiring = state.poller_wiring();
     if !state.device_pollers.start(&device, &wiring) {
         // The factory does not manage cast devices: this build carries no
@@ -509,6 +514,16 @@ async fn handoff(
             "Cast stream is no longer active".into(),
         ));
     }
+    // A dropped 201 must not strand a sender: acknowledge the same transfer,
+    // never a different stream or a different receiver session.
+    if let Some(existing) = state.cast_sessions.list().into_iter().find(|r| {
+        r.stream_id.as_ref() == Some(id)
+            && r.launch.as_ref().and_then(|l| l.handoff.as_ref()) == Some(session)
+            && (request.address.is_empty() || request.address == r.address)
+    }) {
+        crate::auth::authorize_object(principal, &existing.id)?;
+        return Ok((StatusCode::CREATED, Json(doc(state, existing))).into_response());
+    }
     if request.address.is_empty() {
         let peer = state.cast_streams.receiver_peer(&token).ok_or_else(|| {
             ControlError::Conflict(
@@ -523,47 +538,45 @@ async fn handoff(
         Ok(base) => base,
         Err(response) => return Ok(*response),
     };
-    register_stream_session(
-        state,
-        principal,
-        &request,
-        &base,
-        crate::routes::cast_streams::Minted { view, token },
-    )
+    // Complete the audit, notification or rollback even on HTTP disconnect.
+    let state = state.clone();
+    let principal = principal.clone();
+    tokio::spawn(async move {
+        register_stream_session(
+            &state,
+            &principal,
+            &request,
+            &base,
+            crate::routes::cast_streams::Minted { view, token },
+        )
+        .await
+    })
     .await
+    .map_err(|_| ControlError::Conflict("Transfer interrupted; check live sessions".into()))?
 }
 
 async fn confirm_handoff(state: &AppState, id: &str) -> ControlResult<()> {
-    // Run cleanup even if the sender closes the HTTP connection mid-join.
-    let task_state = state.clone();
-    let pending = id.to_owned();
-    let verified = tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-        loop {
-            if task_state.cast_sessions.get(&pending).is_some() {
-                return true;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // Two ten-second status windows plus a bounded connection allowance.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    loop {
+        if state.cast_sessions.get(id).is_some() {
+            return Ok(());
         }
-        task_state.device_pollers.stop(&pending).await;
-        task_state.device_pollers.clear_tombstone(&pending);
-        task_state.cast_sessions.remove(&pending);
-        task_state.device_status.forget(&pending);
-        task_state.device_drivers.forget(&pending);
-        false
-    })
-    .await
-    .unwrap_or(false);
-    if !verified {
-        return Err(ControlError::Conflict(
-            "The engine could not verify this receiver and stream. The sender retains control."
-                .into(),
-        ));
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    Ok(())
+    if !state.cast_sessions.cancel_pending(id) {
+        return Ok(());
+    }
+    state.device_pollers.stop(id).await;
+    state.device_pollers.clear_tombstone(id);
+    state.device_status.forget(id);
+    state.device_drivers.forget(id);
+    Err(ControlError::Conflict(
+        "The engine could not verify this receiver and stream. The sender retains control.".into(),
+    ))
 }
 
 fn receiver_id(state: &AppState) -> crate::devices::cast::protocol::CastAppId {

@@ -787,8 +787,11 @@ async fn direct_report_handoff_keeps_the_existing_stream_until_engine_stop() {
     rig.router = multiview_control::router(rig.state.clone());
     let body =
         serde_json::json!({"address":"", "handoff_stream":stream["id"], "receiver_session":"s-1"});
-    let (status, result) = start(&rig, OPERATOR_TOKEN, body).await;
+    let (status, result) = start(&rig, OPERATOR_TOKEN, body.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{result}");
+    let (again, retry) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(again, StatusCode::CREATED);
+    assert_eq!(result["id"], retry["id"]);
     assert_eq!(result["address"], "[2001:db8::22]:8009");
     assert_eq!(result["stream_id"], stream["id"]);
     assert_eq!(result["player_state"], "playing");

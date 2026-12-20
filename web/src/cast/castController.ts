@@ -772,7 +772,9 @@ export class CastController {
       this.watch = null;
       writeStored(null);
       this.emit(IDLE_SNAPSHOT);
-      watch.session.endSession(false);
+      // Once verified the engine owns playback. A local SDK leave failure
+      // must never run the sender's STOP / stream deletion path.
+      try { watch.session.endSession(false); } catch { /* already disconnected */ }
     } finally {
       this.joining = false;
     }

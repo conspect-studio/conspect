@@ -107,7 +107,10 @@ export function CastPage(): JSX.Element {
   const [batchPending, setBatchPending] = useState(false);
   const [feedKey, setFeedKey] = useState(() => new URLSearchParams(window.location.search).get('feed') ?? 'bus:program');
   const selectedFeed = feedOptions.find((option) => option.key === feedKey) ?? feedOptions[0];
-  const [scanPending, setScanPending] = useState(false);
+  const [scanPending, setScanPending] = useState(true);
+  const [scan, setScan] = useState(0);
+  const [progress, setProgress] = useState('');
+  const [failures, setFailures] = useState<string[]>([]);
   const [scanError, setScanError] = useState<string | null>(null);
 
   // Ask the engine for a fresh mDNS browse when the page opens; the rows land
@@ -119,28 +122,25 @@ export function CastPage(): JSX.Element {
       .then((accepted) => {
         if (!live) return;
         timer = setTimeout(() => {
+          setScanPending(false);
           void queryClient.invalidateQueries({ queryKey: DISCOVERY_INVENTORY_QUERY_KEY });
         }, Math.min(Math.max(accepted.budget_ms, 500), 15_000) + 250);
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        if (!live) return;
+        setScanPending(false);
+        setScanError(error instanceof Error ? error.message : t`Could not start discovery scan`);
+      });
     return (): void => {
       live = false;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [queryClient]);
+  }, [queryClient, scan, t]);
 
   const refreshReceivers = (): void => {
     setScanPending(true);
     setScanError(null);
-    scanDevices().then((accepted) => {
-      window.setTimeout(() => {
-        void queryClient.invalidateQueries({ queryKey: DISCOVERY_INVENTORY_QUERY_KEY });
-        setScanPending(false);
-      }, Math.min(Math.max(accepted.budget_ms, 500), 15_000) + 250);
-    }).catch((error: unknown) => {
-      setScanPending(false);
-      setScanError(error instanceof Error ? error.message : t`Could not start discovery scan`);
-    });
+    setScan((count) => count + 1);
   };
 
   const liveSessions = useMemo<CastSession[]>(() => sessions.data ?? [], [sessions.data]);
@@ -154,30 +154,33 @@ export function CastPage(): JSX.Element {
     setStartDraft({ address, name, output: '', feed });
   };
 
+  const targets = castDevices.filter((service) => selectedReceivers.includes(service.key)
+    && !liveSessions.some((session) => session.address === service.primaryAddress));
   const castSelected = async (): Promise<void> => {
-    const targets = castDevices.filter((service) => selectedReceivers.includes(service.key));
-    if (batchPending || !selectedFeed) return;
+    if (batchPending || !selectedFeed || targets.length === 0) return;
     const feed = feedFromKey(selectedFeed.key);
     if (feed === undefined) return;
     setBatchPending(true);
-    const results: PromiseSettledResult<CastSession>[] = [];
-    // The first take must settle before other TVs can share the same encoder.
+    setFailures([]);
+    const retry: string[] = [];
+    const errors: string[] = [];
+    // Let the first take settle before other TVs share its encoder.
     for (const service of targets) {
-      const [result] = await Promise.allSettled([start.mutateAsync({
-      address: service.primaryAddress,
-      name: service.txt.fn ?? service.name,
-        feed,
-      })]);
-      results.push(result);
+      const name = service.txt.fn ?? service.name;
+      setProgress(name);
+      try {
+        await start.mutateAsync({ address: service.primaryAddress, name, feed });
+      } catch (error) {
+        retry.push(service.key);
+        errors.push(`${name}: ${error instanceof Error ? error.message : t`Could not start the cast session`}`);
+      }
     }
+    setProgress('');
     setBatchPending(false);
-    const successes = results.filter((result) => result.status === 'fulfilled').length;
-    const failures = results.length - successes;
-    toast({
-      title: t`Engine sessions requested: ${successes}`,
-      ...(failures > 0 ? { description: targets.filter((_, index) => results[index]?.status === 'rejected').map((service) => service.txt.fn ?? service.name).join(', '), variant: 'destructive' as const } : {}),
-    });
-    setSelectedReceivers([]);
+    setSelectedReceivers(retry);
+    setFailures(errors);
+    const successes = targets.length - retry.length;
+    toast({ title: t`Engine sessions requested: ${successes}` });
   };
 
   const submitStart = (): void => {
@@ -358,14 +361,16 @@ export function CastPage(): JSX.Element {
           <>
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <CastFeedPicker options={feedOptions} value={selectedFeed?.key ?? 'bus:program'} label={t`Engine feed`} onChange={setFeedKey} />
-            <Button size="sm" disabled={selectedReceivers.length === 0 || batchPending || start.isPending} onClick={() => { void castSelected(); }}>
+            <Button size="sm" disabled={targets.length === 0 || batchPending || start.isPending} onClick={() => { void castSelected(); }}>
               <Cast aria-hidden="true" />
-              <Trans>Cast {selectedFeed?.label} to {selectedReceivers.length} selected</Trans>
+              <Trans>Cast {selectedFeed?.label} to {targets.length} selected</Trans>
             </Button>
             <span className="text-xs text-muted-foreground"><Trans>Each receiver gets an independent session with the same feed.</Trans></span>
           </div>
           <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label={t`Cast receivers seen on the network (untrusted hints).`}>
-            {castDevices.map((service) => {
+            {progress !== '' && <p role="status"><Trans>Starting {progress}…</Trans></p>}
+          {failures.map((failure) => <p key={failure} role="alert">{failure}</p>)}
+          {castDevices.map((service) => {
               const friendly = service.txt.fn ?? service.name;
               const running = liveSessions.find((x) => x.address === service.primaryAddress);
               const seen = service.lastSeenUnixNs > 0 ? formatAgo(Math.round(service.lastSeenUnixNs / 1e6), nowMs, i18n.locale) : null;
@@ -401,7 +406,7 @@ export function CastPage(): JSX.Element {
                       onClick={(): void => { openStart(service.primaryAddress, friendly, selectedFeed?.key); }}
                     >
                       <Cast aria-hidden="true" />
-                      <Trans>Cast Program</Trans>
+                      <Trans>Cast {selectedFeed?.label}</Trans>
                     </Button>
                     <Button
                       variant="outline"

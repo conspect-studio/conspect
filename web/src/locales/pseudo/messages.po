@@ -2728,7 +2728,12 @@ msgid "Cast"
 msgstr ""
 
 #. placeholder {0}: selectedFeed?.label
-#. placeholder {1}: selectedReceivers.length
+#: src/pages/CastPage.tsx
+msgid "Cast {0}"
+msgstr ""
+
+#. placeholder {0}: selectedFeed?.label
+#. placeholder {1}: targets.length
 #: src/pages/CastPage.tsx
 msgid "Cast {0} to {1} selected"
 msgstr ""
@@ -2784,10 +2789,6 @@ msgstr ""
 
 #: src/cast/StatsForNerds.tsx
 msgid "Cast output"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Cast Program"
 msgstr ""
 
 #: src/pages/CastPage.tsx
@@ -14018,6 +14019,10 @@ msgstr ""
 #: src/components/SourceDemandBadge.tsx
 #: src/pages/approved/SourcesSurface.tsx
 msgid "Starting"
+msgstr ""
+
+#: src/pages/CastPage.tsx
+msgid "Starting {progress}…"
 msgstr ""
 
 #: src/vision/VisualRouting.tsx

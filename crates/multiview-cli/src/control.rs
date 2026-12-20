@@ -1617,6 +1617,13 @@ pub fn cast_delivery(
             return None;
         }
         let host = network.public_host.as_deref()?;
+        let literal;
+        let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+            literal = format!("[{ip}]");
+            &literal
+        } else {
+            host
+        };
         let port = network.effective_tcp_port()?;
         derived = if port == 443 {
             format!("https://{host}")
@@ -6100,6 +6107,18 @@ input_id = "in_a"
             .expect("output")
             .url
             .starts_with("https://studio.example.org:8443/"));
+        config.network = Some(
+            serde_json::from_value(serde_json::json!({
+                "mode":"direct", "public_host":"2001:db8::1", "https_port":443
+            }))
+            .expect("network"),
+        );
+        assert!(cast_delivery(&config)
+            .expect("IPv6")
+            .for_output("program")
+            .expect("output")
+            .url
+            .starts_with("https://[2001:db8::1]/"));
     }
 
     #[test]

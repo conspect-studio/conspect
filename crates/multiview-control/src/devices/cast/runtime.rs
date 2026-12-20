@@ -100,7 +100,15 @@ impl<C: CastConnector + 'static> DevicePollerFactory for CastSessionFactory<C> {
         }))
         .with_player_state_hook(player_state);
         if let Some(session) = handoff {
-            actor = actor.with_handoff(&session);
+            let store = Arc::clone(&wiring.cast_sessions);
+            let clock = Arc::clone(&wiring.clock);
+            let id = device.id.clone();
+            actor = actor
+                .with_handoff(&session)
+                .with_join_guard(Arc::new(move || {
+                    store.mark_started(&id, (clock)().as_nanos());
+                    store.get(&id).is_some()
+                }));
         }
         if let Some(title) = title {
             actor = actor.with_title(&title);
