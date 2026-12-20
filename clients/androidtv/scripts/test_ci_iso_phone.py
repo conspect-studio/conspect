@@ -61,7 +61,8 @@ class IsoPhoneTests(unittest.TestCase):
             self.assertNotIn('sensitive', str(failure.exception))
 
     def test_recreation_requires_new_activity_interrupted_file_and_no_restart(self):
-        stages = ['shell', 'setup', 'preview', 'record', 'recreate', 'replaced', 'interrupted', 'unchanged']
+        stages = ['offline-start', 'shell', 'setup', 'preview', 'record', 'offline-record', 'recreate',
+                  'replaced', 'interrupted', 'offline-result', 'unchanged']
         good = ('INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(
             f'INSTRUMENTATION_STATUS: iso_stage={s}\nINSTRUMENTATION_STATUS_CODE: 2\n' for s in stages)
             + 'INSTRUMENTATION_STATUS: iso_result=RECREATED,false,4123000,720x1280\n'
@@ -70,6 +71,11 @@ class IsoPhoneTests(unittest.TestCase):
         device.shell.return_value = good
         self.assertEqual(iso.instrument_recreate(device)['stages'], stages)
         self.assertIn('recreate', device.shell.call_args.args)
+        for checkpoint in ('offline-start', 'offline-record', 'offline-result'):
+            device.shell.return_value = good.replace(
+                f'INSTRUMENTATION_STATUS: iso_stage={checkpoint}\nINSTRUMENTATION_STATUS_CODE: 2\n', '')
+            with self.assertRaises(es.Fail):
+                iso.instrument_recreate(device)
         for old, new in [('replaced', 'recreate'), ('interrupted', 'saved'), ('unchanged', 'restarted'),
                          ('false', 'true'), ('RECREATED', 'SCREEN_OFF'), ('4123000', '0000001')]:
             device.shell.return_value = good.replace(old, new)
