@@ -1,0 +1,161 @@
+"""Local, aggregate-only inspection of a consented Android test export. No qualification verdict."""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+from fractions import Fraction
+from pathlib import Path
+
+
+class PictureStats:
+    def __init__(self, time_base):
+        try:
+            self.scale = Fraction(time_base)
+        except (ValueError, ZeroDivisionError, TypeError):
+            raise ValueError('invalid time base') from None
+        if self.scale <= 0:
+            raise ValueError('invalid time base')
+        self.count = self.maximum = self.gaps = self.repeats = self.regressions = 0
+        self.first = self.last = None
+
+    def add(self, pts):
+        if self.last is None:
+            self.first = pts
+        else:
+            delta = pts - self.last
+            self.regressions += delta < 0
+            self.repeats += delta == 0
+            self.maximum = max(self.maximum, delta)
+            self.gaps += delta * self.scale.numerator * 10 > self.scale.denominator
+        self.count += 1
+        self.last = pts
+
+    def summary(self):
+        if self.count < 2 or self.last <= self.first:
+            raise ValueError('no usable picture span')
+        rate = (self.count - 1) / ((self.last - self.first) * self.scale)
+        interval = self.maximum * self.scale * 1_000_000
+        return dict(pictures=self.count, fps=f'{rate.numerator}/{rate.denominator}',
+                    max_interval_us_ceil=-(-interval.numerator // interval.denominator),
+                    gaps_over_100ms=self.gaps, repeats=self.repeats, regressions=self.regressions,
+                    cadence_in_target=29 <= rate <= 31 and not (self.gaps or self.repeats or self.regressions))
+
+
+class AudioStats:
+    """Union of decoded sample intervals, clipped to the picture span as we go."""
+
+    def __init__(self, time_base, pictures):
+        self.scale = Fraction(time_base)
+        if self.scale <= 0:
+            raise ValueError('invalid audio clock')
+        self.previous = self.end = None
+        self.samples = self.supplied = 0
+        self.first = pictures.first * pictures.scale
+        self.last = pictures.last * pictures.scale
+
+    def add(self, pts, count):
+        if count <= 0 or (self.previous is not None and pts <= self.previous):
+            raise ValueError('invalid audio frame')
+        self.previous = pts
+        self.samples += count
+        start = pts * self.scale
+        stop = start + Fraction(count, 48000)
+        left = max(self.end, start) if self.end is not None else start
+        self.end = max(left, stop)
+        left = max(left, self.first)
+        stop = min(stop, self.last)
+        self.supplied += max(0, stop - left)
+
+    def missing_us(self):
+        return math.ceil((self.last - self.first - self.supplied) * 1_000_000)
+
+
+def profile(streams, mic):
+    video = [s for s in streams if s.get('codec_type') == 'video']
+    audio = [s for s in streams if s.get('codec_type') == 'audio']
+    if len(streams) != 1 + int(mic) or len(video) != 1 or len(audio) != int(mic):
+        raise ValueError('unexpected tracks')
+    v = video[0]
+    if v.get('codec_name') != 'h264' or (str(v.get('width')), str(v.get('height'))) != ('1280', '720'):
+        raise ValueError('unexpected picture profile')
+    if mic and (audio[0].get('codec_name') != 'aac' or audio[0].get('sample_rate') != '48000'):
+        raise ValueError('unexpected audio profile')
+    return PictureStats(v.get('time_base')), audio[0]['time_base'] if mic else None
+
+
+def _lines(command):
+    # Bound memory even for long takes. Never forward tool diagnostics, metadata or paths.
+    env = os.environ.copy()
+    env.pop('FFREPORT', None)
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, env=env) as proc:
+        try:
+            while line := proc.stdout.readline(4096):
+                if not line.endswith(b'\n'):
+                    raise ValueError('invalid inspection output')
+                yield line.decode('ascii').strip()
+            if proc.wait() != 0:
+                raise ValueError('media inspection failed')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def inspect(path, mic):
+    path = path.resolve(strict=True)
+    if not path.is_file():
+        raise ValueError('not a local file')
+    source = ['-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0',
+              '-use_absolute_path', '0', '-threads', '1', '-i', str(path)]
+    probe = ['ffprobe', *source, '-of', 'compact=p=0:nk=0', '-show_entries']
+    streams = []
+    for line in _lines(probe + ['stream=codec_type,codec_name,width,height,time_base,sample_rate:stream_side_data=']):
+        if not line:
+            continue
+        if len(streams) >= 2:
+            raise ValueError('unexpected stream count')
+        streams.append(dict(field.split('=', 1) for field in line.split('|') if field))
+    pictures, audio_scale = profile(streams, mic)
+    for line in _lines(probe + ['frame=pts:frame_side_data=', '-select_streams', 'v:0']):
+        if not line:
+            continue
+        frame = dict(field.split('=', 1) for field in line.split('|') if field)
+        pictures.add(int(frame.get('pts', '')))
+    result = pictures.summary()
+    result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None)
+    if mic:
+        audio = AudioStats(audio_scale, pictures)
+        for line in _lines(probe + ['frame=pts,nb_samples:frame_side_data=', '-select_streams', 'a:0']):
+            if line:
+                frame = dict(field.split('=', 1) for field in line.split('|') if field)
+                audio.add(int(frame.get('pts', '')), int(frame.get('nb_samples', '')))
+        if not audio.samples:
+            raise ValueError('no decoded audio')
+        span = (pictures.last - pictures.first) * pictures.scale
+        result.update(audio_samples=audio.samples, uncovered_audio_us=audio.missing_us(),
+                      audio_coverage_ok=span - audio.supplied <= min(Fraction(1, 2), span / 2))
+    # ffprobe may recover from a damaged frame with a successful exit. Require strict decode too.
+    decode = ['ffmpeg', '-nostdin', '-xerror', *source, '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-']
+    for _ in _lines(decode):
+        raise ValueError('decoder reported an error')
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--audio', required=True, choices=('silent', 'mic'))
+    parser.add_argument('clip', type=Path)
+    args = parser.parse_args()
+    try:
+        result = inspect(args.clip, args.audio == 'mic')
+    except (OSError, ValueError, RuntimeError, KeyError, ZeroDivisionError):
+        print('Inspection failed: check the local export, expected profile and FFmpeg tools.', file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result['cadence_in_target'] and result['audio_coverage_ok'] is not False else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
