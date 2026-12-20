@@ -12,6 +12,19 @@ WORKFLOW = ROOT / ".github/workflows/android-release.yml"
 
 
 class AndroidReleaseWorkflowSafetyTests(unittest.TestCase):
+    def test_android_ci_requires_iso_host_checks_without_skips(self):
+        job = yaml.safe_load(WORKFLOW.with_name('ci.yml').read_text(encoding='utf-8'))['jobs']['android-tv']
+        checks = [s for s in job['steps'] if 'test_*iso*.py' in s.get('run', '')]
+        self.assertEqual(len(checks), 1)
+        step = checks[0]
+        self.assertNotIn('if', step)
+        self.assertFalse(step.get('continue-on-error', False))
+        self.assertIn('apt-get install -y --no-install-recommends ffmpeg', step['run'])
+        self.assertIn("discover('scripts', 'test_*iso*.py')", step['run'])
+        self.assertIn('result.testsRun == 0', step['run'])
+        self.assertIn('result.skipped', step['run'])
+        self.assertIn('not result.wasSuccessful()', step['run'])
+
     def test_each_unsigned_build_checks_its_own_merged_manifest(self):
         guard = ('python3 -B scripts/inspect_iso_manifest.py < '
                  'app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml')
