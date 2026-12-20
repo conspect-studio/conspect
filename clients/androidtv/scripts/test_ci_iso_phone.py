@@ -311,15 +311,26 @@ class IsoPhoneTests(unittest.TestCase):
             iso.instrument_survivor(device, 'silent')
 
     def test_controller_requires_secondary_media_continuation_and_saved_picture(self):
-        good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=BOTH_SAVED,true,4600000,720x1280\n'
-                'INSTRUMENTATION_STATUS: iso_both=30,25,22,500000,48000,198000,96000\n'
+        stall = 'INSTRUMENTATION_STATUS: iso_pcm_stall=2100,51000,50000,147000,147200,148160\n'
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=BOTH_SAVED,true,5600000,720x1280\n'
+                'INSTRUMENTATION_STATUS: iso_both=30,25,22,500000,48000,258000,96000\n' + stall +
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         device = Mock()
         device.shell.return_value = good
-        self.assertEqual(iso.instrument_controller(device)['ordered_samples'], 198000)
-        for token in ['true', '720x1280', '22', '48000', '96000', '198000', 'BOTH_SAVED']:
+        result = iso.instrument_controller(device)
+        self.assertEqual(result['ordered_samples'], 258000)
+        self.assertEqual(result['stall'], dict(elapsed_ms=2100, ordered_growth=97000, skipped_live=96200))
+        for token in ['true', '720x1280', '22', '48000', '96000', '258000', 'BOTH_SAVED']:
             device.shell.return_value = good.replace(token, '0')
             with self.assertRaises(es.Fail):
+                iso.instrument_controller(device)
+        for row in ['', stall * 2, stall.replace('2100', '1999'), stall.replace('51000', '47000'),
+                    stall.replace('50000', '51001'), stall.replace('51000', '51201'),
+                    stall.replace('147200', '146039').replace('148160', '146999'),
+                    stall.replace('148160', '148161'), stall.replace('148160', '147200'),
+                    stall.replace('147200,148160', '257041,258001'), stall.replace('50000', 'nan')]:
+            device.shell.return_value = good.replace(stall, row)
+            with self.assertRaises(es.Fail, msg=row):
                 iso.instrument_controller(device)
 
     def test_mux_needs_both_secondary_consumers_and_a_decoded_clip(self):
