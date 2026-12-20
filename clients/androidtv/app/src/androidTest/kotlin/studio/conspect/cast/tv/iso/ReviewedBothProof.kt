@@ -26,6 +26,10 @@ internal fun ActivityScenario<ShellActivity>.reviewOnlyCamera(submit: (ShellActi
     reviewSensors(CaptureChoice.Selection(shareCamera = true)) { host, _ -> submit(host) }
 }
 
+internal fun ActivityScenario<ShellActivity>.reviewShareOnly(submit: (ShellActivity) -> Unit) {
+    reviewSensors(CaptureChoice.Selection(shareCamera = true, shareMic = true)) { host, _ -> submit(host) }
+}
+
 private fun ActivityScenario<ShellActivity>.reviewSensors(expected: CaptureChoice.Selection,
     submit: (ShellActivity, CaptureChoice.Selection) -> Unit) {
     val ins = InstrumentationRegistry.getInstrumentation()
@@ -70,6 +74,7 @@ private fun ActivityScenario<ShellActivity>.reviewSensors(expected: CaptureChoic
     if (expected.recordMic) focusedClick("Record microphone · Off", true)
     focusedClick(when {
         expected.saveCamera -> "Start sharing and recording"
+        expected.shareCamera && expected.shareMic -> "Share camera and microphone"
         expected.shareCamera -> "Share camera"
         else -> "Share microphone"
     }, false)

@@ -344,6 +344,28 @@ def instrument_survivor(device: cs.OwnedDevice, mode: str) -> dict:
                 live_after_save=audio, decoded_after_save=video)
 
 
+def instrument_share_only(device: cs.OwnedDevice) -> dict:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
+                          '-e', 'sharedMux', 'share-only', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                          timeout=240)
+    parse_takes(output, False, [], extra_statuses=1)
+    result = {}
+    for order in ('video_first', 'mic_first'):
+        rows = re.findall(r'^INSTRUMENTATION_STATUS: share_' + order + r'=([^\r\n]*)', output, re.M)
+        if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){7}no-file,idle', rows[0]):
+            raise cc.fail('missing local share-only result')
+        before, after, accepted, encoded, decoded, span, frames = map(int, rows[0].split(',')[:7])
+        if not (48000 <= before < 48960 and accepted >= 10 and 3 <= decoded <= encoded <= accepted
+                and encoded >= 5 and span >= 100_000 and
+                (48000 <= after < 48960 and frames == 0 if order == 'video_first'
+                 else after == 0 and 5 <= frames <= decoded - 3)):
+            raise cc.fail('insufficient local share-only continuation')
+        result[order] = dict(samples=before, after_samples=after, decoded=decoded, span_us=span,
+                             after_frames=frames, private_media_at_checks=False)
+    return result
+
+
 def instrument_controller(device: cs.OwnedDevice) -> dict:
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
@@ -534,7 +556,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         result = dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
                       profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                       limits='Debug app, synthetic emulator camera, host audio disabled. Silent UI uses button listeners '
-                              'and pre-granted camera permission. Mic-only and Both exercise native review clicks with '
+                              'and pre-granted camera permission. Mic-only, share-only and Both exercise native review clicks with '
                               'a test destination and pre-granted permissions; other mic tests use the backend. Not touch delivery, physical '
                              'sensors, audible sound, permission prompts, live sharing or full clip decode.')
         if not audio:
@@ -547,6 +569,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             result['screen_off'] = instrument_screen_off(device)
         else:
             result['mic_only'] = mic_only
+            result['share_only'] = instrument_share_only(device)
             result['mic_iso_first'] = instrument_reverse(device, iso_mic=True)
             result['shared_mux'] = instrument_mux(device)
             result['both_controller'] = instrument_controller(device)
