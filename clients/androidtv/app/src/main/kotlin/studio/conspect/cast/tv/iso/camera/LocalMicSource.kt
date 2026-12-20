@@ -55,9 +55,10 @@ private class IsoPcmQueue {
 
 /** Latest live chunk and optional ordered ISO queue, mono signed PCM16 at 48 kHz.
  * No downstream callbacks or waiting for queue space on the audio thread. */
-internal class MicBuffer(withIso: Boolean = false, private val denied: () -> IsoReason?) {
+internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true, private val denied: () -> IsoReason?) {
+    init { require(withIso || withLive) }
     private var iso = if (withIso) IsoPcmQueue() else null
-    private var live = true
+    private var live = withLive
     @Volatile var isoReason: IsoReason? = null
         private set
     private val latest = ShortArray(960)
@@ -191,7 +192,7 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
         require(out.size == latest.size)
         if (!allowed()) return null
         return synchronized(this) {
-            if (filled == 0 || reason != null) return null
+            if (!live || filled == 0 || reason != null) return null
             latest.copyInto(out)
             val chunk = MicChunk(total - filled, filled)
             latest.fill(0)
@@ -204,10 +205,10 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
 /** One explicit local foreground action. No camera, file, network, or automatic retry.
  * Caller signals pause/lock immediately, clears borrowed data and rechecks access before use. */
 internal class LocalMicSource private constructor(
-    private val context: Context, foreground: () -> Boolean, withIso: Boolean,
+    private val context: Context, foreground: () -> Boolean, withIso: Boolean, withLive: Boolean,
     private val finished: (IsoReason, Boolean) -> Unit,
 ) {
-    private val buffer = MicBuffer(withIso) {
+    private val buffer = MicBuffer(withIso, withLive) {
         when {
             !foreground() || context.getSystemService(PowerManager::class.java)?.isInteractive != true ||
                 context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false -> IsoReason.FOREGROUND_LOST
@@ -218,14 +219,18 @@ internal class LocalMicSource private constructor(
 
     companion object {
         fun startFromLocalAction(context: Context, foreground: () -> Boolean, finished: (IsoReason, Boolean) -> Unit) =
-            launch(context, foreground, false, finished)
+            launch(context, foreground, withIso = false, withLive = true, finished = finished)
 
         /** Only after two explicit microphone choices in the same local action. No late attachment. */
         fun startBothFromLocalAction(context: Context, foreground: () -> Boolean, finished: (IsoReason, Boolean) -> Unit) =
-            launch(context, foreground, true, finished)
+            launch(context, foreground, withIso = true, withLive = true, finished = finished)
 
-        private fun launch(context: Context, foreground: () -> Boolean, withIso: Boolean, finished: (IsoReason, Boolean) -> Unit): LocalMicSource {
-            val source = LocalMicSource(context.applicationContext, foreground, withIso, finished)
+        fun startRecordingFromLocalAction(context: Context, foreground: () -> Boolean, finished: (IsoReason, Boolean) -> Unit) =
+            launch(context, foreground, withIso = true, withLive = false, finished = finished)
+
+        private fun launch(context: Context, foreground: () -> Boolean, withIso: Boolean, withLive: Boolean,
+            finished: (IsoReason, Boolean) -> Unit): LocalMicSource {
+            val source = LocalMicSource(context.applicationContext, foreground, withIso, withLive, finished)
             source.buffer.allowed() // Latch denial even if access changes before worker dispatch.
             Thread(source::run, "local-mic").start()
             return source

@@ -14,7 +14,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal enum class Survivor { MIC, VIDEO }
+internal enum class Survivor { MIC, VIDEO, RECORD_ONLY }
 
 /** Disposable synthetic backend run. Never activate sharing from a release screen. */
 internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, survivor: Survivor? = null, decode: (File) -> String) {
@@ -37,7 +37,8 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
     }
     IsoDualSink(videoOnly = true).use { sink ->
         ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
-            val capture = LocalBothCapture(context, sink.begin())
+            val recordOnly = survivor == Survivor.RECORD_ONLY
+            val capture = LocalBothCapture(context, sink.begin(), shareMicrophone = !recordOnly)
             monitor.addLifecycleCallback(callback)
             var remove: (() -> Unit)? = null
             try {
@@ -58,8 +59,9 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 var live = 0L
                 val pcm = ShortArray(960)
                 val deadline = SystemClock.elapsedRealtime() + 15_000
-                while (live < 48_000) {
+                while ((if (recordOnly) capture.orderedSamples else live) < 48_000) {
                     check(closed.count > 0 && SystemClock.elapsedRealtime() < deadline)
+                    if (recordOnly) check(!capture.micAllowed() && capture.poll(pcm) == null)
                     live += capture.poll(pcm)?.count ?: 0
                     pcm.fill(0)
                     SystemClock.sleep(3)
@@ -72,6 +74,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     when (survivor) {
                         Survivor.MIC -> sink.detach()
                         Survivor.VIDEO -> capture.stopLiveMic()
+                        Survivor.RECORD_ONLY -> check(!capture.micAllowed() && capture.poll(pcm) == null && live == 0L)
                         null -> Unit
                     }
                     scenario.onActivity {
@@ -83,11 +86,11 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     val initial = if (survivor == Survivor.MIC) 0 else sink.decodedCount()
                     var after = 0L
                     val timeout = SystemClock.elapsedRealtime() + 15_000
-                    while ((survivor != Survivor.VIDEO && after < 48_000) ||
+                    while ((survivor != Survivor.VIDEO && !recordOnly && after < 48_000) ||
                         (survivor != Survivor.MIC && sink.decodedCount() - initial < 5)) {
                         check(closed.count > 0 && SystemClock.elapsedRealtime() < timeout)
                         sink.assertGate(survivor != Survivor.MIC)
-                        if (survivor == Survivor.VIDEO) check(!capture.micAllowed())
+                        if (survivor == Survivor.VIDEO || recordOnly) check(!capture.micAllowed())
                         after += capture.poll(pcm)?.count ?: 0
                         pcm.fill(0)
                         SystemClock.sleep(3)

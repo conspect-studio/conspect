@@ -263,6 +263,19 @@ class IsoPhoneTests(unittest.TestCase):
                 with self.assertRaises(es.Fail):
                     iso.instrument_survivor(device, mode)
 
+    def test_record_only_microphone_requires_no_live_audio_at_any_point(self):
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\n'
+                'INSTRUMENTATION_STATUS: iso_result=KEEP_RECORD_ONLY,true,2300000,720x1280\n'
+                'INSTRUMENTATION_STATUS: iso_survivor=0,106000,0,8\n'
+                'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(iso.instrument_survivor(device, 'record_only')['ordered_samples'], 106000)
+        for bad in ['1,106000,0,8', '0,106000,1,8', '0,47999,0,8', '0,106000,0,4']:
+            device.shell.return_value = good.replace('0,106000,0,8', bad)
+            with self.assertRaises(es.Fail):
+                iso.instrument_survivor(device, 'record_only')
+
     def test_controller_requires_secondary_media_continuation_and_saved_picture(self):
         good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=BOTH_SAVED,true,4600000,720x1280\n'
                 'INSTRUMENTATION_STATUS: iso_both=30,25,22,500000,48000,198000,96000\n'

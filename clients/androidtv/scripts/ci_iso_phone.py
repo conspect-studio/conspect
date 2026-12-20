@@ -315,7 +315,7 @@ def instrument_handoff(device: cs.OwnedDevice) -> dict:
 
 
 def instrument_survivor(device: cs.OwnedDevice, mode: str) -> dict:
-    if mode not in ('mic', 'video'):
+    if mode not in ('mic', 'video', 'record_only'):
         raise cc.fail('unknown remaining track')
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
@@ -327,7 +327,8 @@ def instrument_survivor(device: cs.OwnedDevice, mode: str) -> dict:
         raise cc.fail('missing remaining track evidence')
     live, frozen, audio, video = map(int, rows[0].split(','))
     continued = (audio >= 48000 and video == 0) if mode == 'mic' else (audio == 0 and video >= 5)
-    if not (48000 <= live <= frozen and continued):
+    initial = (live == 0 and frozen >= 48000) if mode == 'record_only' else 48000 <= live <= frozen
+    if not (initial and continued):
         raise cc.fail('unexpected remaining track activity')
     return dict(take=take, live_before_stop=live, ordered_samples=frozen,
                 live_after_save=audio, decoded_after_save=video)
@@ -525,6 +526,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             result['both_iso_first'] = instrument_handoff(device)
             result['keep_mic'] = instrument_survivor(device, 'mic')
             result['keep_video'] = instrument_survivor(device, 'video')
+            result['record_only_mic'] = instrument_survivor(device, 'record_only')
         # Last on this disposable AVD. Never restore the revoked permission.
         result['permission_loss'] = instrument_active_restart(device, revoke='mic' if audio else 'camera')
         return result

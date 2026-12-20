@@ -18,13 +18,13 @@ internal fun beginIsoHandoff(videoActive: Boolean, micActive: Boolean,
     return true
 }
 
-/** One explicitly selected camera + mic for ISO and two local, independently revocable
- * consumers. The surface owner keeps draining until terminal closure. No transport. */
+/** Recording audio is required by this backend. The secondary microphone needs its
+ * own local choice before capture, never a late attachment. No transport. */
 internal class LocalBothCapture(context: Context, private val video: LocalLiveVideo,
-    private val preview: Surface? = null) : BothCapture {
+    shareMicrophone: Boolean, private val preview: Surface? = null) : BothCapture {
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val micRevoked = AtomicBoolean()
+    private val micRevoked = AtomicBoolean(!shareMicrophone)
     @Volatile private var source: LocalMicSource? = null
     @Volatile private var writer: SharedWriter? = null
     private var opened = false
@@ -79,12 +79,14 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
             if (reason != null || done) return
             try {
                 check(foreground())
-                val mic = LocalMicSource.startBothFromLocalAction(app, foreground) { cause, released ->
+                val closed: (IsoReason, Boolean) -> Unit = { cause, released ->
                     micClosed = true
                     micClean = released && cause == IsoReason.STOPPED
                     if (reason == null && (handoff == null || !micClean)) request(IsoReason.ERROR)
                     join()
                 }
+                val mic = if (micRevoked.get()) LocalMicSource.startRecordingFromLocalAction(app, foreground, closed)
+                    else LocalMicSource.startBothFromLocalAction(app, foreground, closed)
                 source = mic
                 if (micRevoked.get()) mic.stopLive()
                 writer = SharedWriter.start(mic, take.audio) { result ->

@@ -107,6 +107,7 @@ class IsoCameraInstrumentedTest {
             if (args.getString("sharedMux") == "handoff") return bothControllerProof(camera, true) { decode(it, true) }
             if (args.getString("sharedMux") == "keep-mic") return bothControllerProof(camera, true, Survivor.MIC) { decode(it, true) }
             if (args.getString("sharedMux") == "keep-video") return bothControllerProof(camera, true, Survivor.VIDEO) { decode(it, true) }
+            if (args.getString("sharedMux") == "keep-record_only") return bothControllerProof(camera, true, Survivor.RECORD_ONLY) { decode(it, true) }
             check(args.getString("sharedMux") == "local-both")
             return sharedMuxProof(camera) { decode(it, true) }
         }
