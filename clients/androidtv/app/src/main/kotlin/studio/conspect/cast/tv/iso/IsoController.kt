@@ -103,7 +103,7 @@ internal class IsoController(
                     override fun request(reason: IsoReason) = when (reason) {
                         IsoReason.STOPPED -> recorder.stop()
                         IsoReason.CANCELLED -> recorder.cancel()
-                        IsoReason.PERMISSION_LOST -> recorder.permissionsChanged()
+                        IsoReason.PERMISSION_LOST -> recorder.permissionLost()
                         IsoReason.FOREGROUND_LOST, IsoReason.ERROR -> recorder.foregroundLost()
                     }
                 }

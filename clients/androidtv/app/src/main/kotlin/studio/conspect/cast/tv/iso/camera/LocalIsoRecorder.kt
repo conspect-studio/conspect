@@ -145,6 +145,8 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
     fun cancel() = camera.cancel()
     fun foregroundLost() = camera.foregroundLost()
     fun permissionsChanged() = camera.permissionsChanged()
+    // The controller already observed a denial. A new grant cannot revive this take.
+    internal fun permissionLost() = camera.permissionLost()
     internal fun latestPeak() = camera.latestPeak()
 
     /** Only during Both. True accepts one asynchronous stop; callback on main after recorder
@@ -270,6 +272,7 @@ private class CameraRun(
     fun cancel() = request(IsoReason.CANCELLED)
     fun foregroundLost() = request(IsoReason.FOREGROUND_LOST)
     fun permissionsChanged() { denied()?.let(::request) }
+    fun permissionLost() = request(IsoReason.PERMISSION_LOST)
 
     private fun request(reason: IsoReason) {
         live?.retire()

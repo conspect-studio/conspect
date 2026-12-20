@@ -89,7 +89,7 @@ internal class SilentVideoCapture(context: Context, private val video: LocalLive
                 when (reason) {
                     IsoReason.STOPPED -> recorder.stop()
                     IsoReason.CANCELLED -> recorder.cancel()
-                    IsoReason.PERMISSION_LOST -> recorder.permissionsChanged()
+                    IsoReason.PERMISSION_LOST -> recorder.permissionLost()
                     else -> recorder.foregroundLost()
                 }
             }

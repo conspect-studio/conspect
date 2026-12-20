@@ -48,7 +48,7 @@ def verify_device(device: cs.OwnedDevice, form: str = 'phone') -> None:
 
 
 def parse_results(output: str, audio: bool) -> list[dict]:
-    reasons = ['STOPPED'] if audio else ['STOPPED', 'FOREGROUND_LOST']
+    reasons = ['STOPPED'] if audio else ['STOPPED', 'FOREGROUND_LOST', 'LATCHED_DENIAL']
     return parse_takes(output, audio, reasons)
 
 
