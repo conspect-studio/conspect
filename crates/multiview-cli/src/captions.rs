@@ -119,7 +119,12 @@ thread_local! { static BURN_READS: std::cell::Cell<usize> = const { std::cell::C
 #[cfg(feature = "overlay")]
 impl multiview_overlay::CueSource for CueStoreSource {
     fn active_at(&self, now: MediaTime) -> Option<multiview_overlay::subtitle::Cue> {
-        self.at_generation(now, self.store.generation())
+        let (start, end, bounded) = self.at_generation(now, self.store.generation())?;
+        Some(multiview_overlay::subtitle::Cue {
+            start,
+            end,
+            lines: bounded.into_lines(),
+        })
     }
 }
 
@@ -129,7 +134,7 @@ impl CueStoreSource {
         &self,
         now: MediaTime,
         generation: u64,
-    ) -> Option<multiview_overlay::subtitle::Cue> {
+    ) -> Option<(MediaTime, MediaTime, multiview_output::hls::BoundedLines)> {
         #[cfg(test)]
         BURN_READS.set(BURN_READS.get() + 1);
         let (seq, start, end, bounded) = self
@@ -148,11 +153,7 @@ impl CueStoreSource {
             .flatten()?;
         self.truncated.observe(seq, bounded.truncated());
         // An empty-line text cue renders nothing.
-        (!bounded.is_empty()).then(|| multiview_overlay::subtitle::Cue {
-            start,
-            end,
-            lines: bounded.into_lines(),
-        })
+        (!bounded.is_empty()).then_some((start, end, bounded))
     }
 }
 
@@ -215,6 +216,29 @@ impl SubtitleRouteHandle {
     }
 }
 
+/// A frame owns the bounded text, not the live window. Layer names are
+/// resolved only for burn; output slots address the underlying source.
+#[cfg(feature = "overlay")]
+#[derive(Default)]
+pub(crate) struct CaptionFrame {
+    routes: Arc<std::collections::HashMap<String, String>>,
+    pub(crate) observed:
+        std::collections::HashMap<String, Option<crate::subtitle_slots::CueSample>>,
+}
+
+#[cfg(feature = "overlay")]
+impl CaptionFrame {
+    pub(crate) fn lines(&self, target: &str) -> Option<&[String]> {
+        Some(
+            self.observed
+                .get(self.routes.get(target)?)?
+                .as_ref()?
+                .lines
+                .lines(),
+        )
+    }
+}
+
 /// RT-10b: the per-layer subtitle crosspoint for the run.
 ///
 /// A target owns a route name, never a second reference to the bound store.
@@ -225,7 +249,7 @@ impl SubtitleRouteHandle {
 pub struct SubtitleRouter {
     registry: LiveCaptionStores,
     /// Current cue source of each tile; breakaway may differ from its video source.
-    routes: std::collections::HashMap<String, String>,
+    routes: Arc<std::collections::HashMap<String, String>>,
     /// One bounded projection and truncation tally per live source track.
     stores: std::collections::HashMap<String, CueStoreSource>,
     /// The wait-free pending re-point slot the [`SubtitleRouteHandle`] publishes to
@@ -250,7 +274,7 @@ impl SubtitleRouter {
             .collect();
         Self {
             registry,
-            routes,
+            routes: Arc::new(routes),
             stores,
             pending: Arc::new(multiview_framestore::SwapCell::from_pointee(Vec::new())),
         }
@@ -309,6 +333,18 @@ impl SubtitleRouter {
         &mut self,
         times: &std::collections::HashMap<String, multiview_framestore::tile::SourceFrameTime>,
     ) -> std::collections::HashMap<String, Vec<String>> {
+        let frame = self.sample_frame(times);
+        frame
+            .routes
+            .keys()
+            .filter_map(|id| Some((id.clone(), frame.lines(id)?.to_vec())))
+            .collect()
+    }
+
+    pub(crate) fn sample_frame(
+        &mut self,
+        times: &std::collections::HashMap<String, multiview_framestore::tile::SourceFrameTime>,
+    ) -> CaptionFrame {
         let latest = self.registry.load();
         for (id, store) in latest.iter() {
             if self
@@ -318,45 +354,48 @@ impl SubtitleRouter {
             {
                 self.stores
                     .insert(id.clone(), CueStoreSource::new(Arc::clone(store)));
-                self.routes.insert(id.clone(), id.clone());
+                Arc::make_mut(&mut self.routes).insert(id.clone(), id.clone());
             }
         }
-        self.stores.retain(|id, _| latest.contains_key(id));
-        self.routes
-            .retain(|id, source| latest.contains_key(id) && latest.contains_key(source));
+        if self.stores.len() != latest.len() {
+            self.stores.retain(|id, _| latest.contains_key(id));
+            Arc::make_mut(&mut self.routes)
+                .retain(|id, source| latest.contains_key(id) && latest.contains_key(source));
+        }
         let pending = self.pending.swap(Arc::new(Vec::new()));
         for rp in pending.iter() {
             self.repoint(&rp.layer_id, &rp.source_id);
         }
-        let mut out = std::collections::HashMap::new();
-        // Each source has exactly one adapter, selected picture and projection
-        // in this call. Cache misses too, but never retain them across ticks.
-        let identity = self.routes.iter().all(|(id, source)| id == source);
-        let mut resolved = std::collections::HashMap::new();
-        for (id, source_id) in &self.routes {
+        let mut observed = std::collections::HashMap::new();
+        for source_id in self.routes.values() {
             let Some(selected) = times.get(source_id) else {
                 continue;
             };
+            if observed.contains_key(source_id) {
+                continue;
+            }
             let Some(source) = self.stores.get(source_id) else {
                 continue;
             };
-            if source.store.generation() != selected.generation {
-                continue;
-            }
-            if identity {
-                if let Some(cue) = source.at_generation(selected.pts, selected.generation) {
-                    out.insert(id.clone(), cue.lines);
-                }
-                continue;
-            }
-            let cue = resolved
-                .entry(source_id.as_str())
-                .or_insert_with(|| source.at_generation(selected.pts, selected.generation));
-            if let Some(cue) = cue {
-                out.insert(id.clone(), cue.lines.clone());
-            }
+            let sample = if source.store.generation() == selected.generation {
+                source
+                    .at_generation(selected.pts, selected.generation)
+                    .map(|(_, _, lines)| {
+                        crate::subtitle_slots::CueSample::projected(
+                            &source.store,
+                            selected.generation,
+                            lines,
+                        )
+                    })
+            } else {
+                None
+            };
+            observed.insert(source_id.clone(), sample);
         }
-        out
+        CaptionFrame {
+            routes: Arc::clone(&self.routes),
+            observed,
+        }
     }
 
     /// Re-point the layer rendered into `layer_id` to the cues of source
@@ -380,8 +419,7 @@ impl SubtitleRouter {
             );
             return;
         }
-        self.routes
-            .insert(layer_id.to_owned(), source_id.to_owned());
+        Arc::make_mut(&mut self.routes).insert(layer_id.to_owned(), source_id.to_owned());
     }
 }
 

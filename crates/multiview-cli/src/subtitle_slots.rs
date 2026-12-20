@@ -105,7 +105,7 @@ impl PartialEq for CueEpoch {
 impl Eq for CueEpoch {}
 
 pub(crate) struct CueSample {
-    lines: BoundedLines,
+    pub(crate) lines: BoundedLines,
     epoch: Option<CueEpoch>,
 }
 
@@ -117,6 +117,23 @@ impl From<BoundedLines> for CueSample {
 
 pub(crate) type SampleResolver =
     Box<dyn FnMut(&str, MediaTime, Option<SourceFrameTime>) -> Option<CueSample> + Send>;
+
+#[cfg(feature = "overlay")]
+impl CueSample {
+    pub(crate) fn projected(
+        store: &Arc<CaptionCueStore<CaptionCue>>,
+        generation: u64,
+        lines: BoundedLines,
+    ) -> Self {
+        Self {
+            lines,
+            epoch: Some(CueEpoch {
+                store: Arc::downgrade(store),
+                generation,
+            }),
+        }
+    }
+}
 
 #[cfg(any(all(feature = "ffmpeg", feature = "overlay"), test))]
 pub(crate) fn text_cue_sample(
@@ -591,6 +608,16 @@ impl SubtitleRun {
         times: &std::collections::HashMap<String, SourceFrameTime>,
         on_canvas: impl Fn(&str) -> bool,
     ) {
+        self.tick_observed(window, times, on_canvas, std::collections::HashMap::new());
+    }
+
+    pub(crate) fn tick_observed(
+        &mut self,
+        window: PresentationWindow,
+        times: &std::collections::HashMap<String, SourceFrameTime>,
+        on_canvas: impl Fn(&str) -> bool,
+        mut observed: std::collections::HashMap<String, Option<CueSample>>,
+    ) {
         // A source may seek backwards; the output epoch never does. Reject
         // late delivery before it can close a cue or regress the patch clock.
         if self.outputs.is_empty()
@@ -612,6 +639,13 @@ impl SubtitleRun {
                 let selected = times.get(id).copied();
                 if selected.is_none() && on_canvas(id) {
                     return None;
+                }
+                // A captured absence is final too. The shared plan visits each
+                // source only once, so it can take ownership without cloning.
+                if selected.is_some() {
+                    if let Some(sample) = observed.remove(id) {
+                        return sample;
+                    }
                 }
                 (self.resolve)(id, now, selected)
             });
@@ -1153,6 +1187,86 @@ mod tests {
             (closed[0].slot, closed[0].start, closed[0].end),
             (0, window(20).start, window(22).start)
         );
+    }
+
+    #[cfg(all(feature = "overlay", feature = "ffmpeg"))]
+    #[test]
+    fn thirty_two_slots_follow_burn_observation_despite_late_cue_changes() {
+        let cam = Arc::new(CaptionCueStore::<CaptionCue>::new());
+        let other = Arc::new(CaptionCueStore::<CaptionCue>::new());
+        let mut burn = crate::captions::SubtitleRouter::from_stores([
+            ("cam".into(), Arc::clone(&cam)),
+            ("tile".into(), other),
+        ]);
+        let slots = subtitle_routes(vec![Some("cam".into()); 8]);
+        let mut outputs = Vec::new();
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let (feed, rx) = subtitle_feed_with_capacity(16);
+            outputs.push(SubtitleOutputSampler::new(Arc::clone(&slots), feed, 8));
+            readers.push(rx);
+        }
+        let fps = Rational::new(30000, 1001);
+        let mut run = SubtitleRun::with_samples(
+            outputs,
+            Box::new(|_, _, _| panic!("second resolution")),
+            fps,
+        );
+        let publish = || {
+            cam.publish(
+                at(0),
+                at(10),
+                CaptionCue::try_text(at(0), at(10), vec!["shown".into()], None).unwrap(),
+            );
+        };
+        let window = |t| PresentationWindow::new(t, fps, 0).unwrap();
+        for n in 0..1024 {
+            let generation = 2 * n + 1;
+            cam.begin_generation(generation);
+            if n % 2 == 0 {
+                publish();
+            }
+            let times = std::collections::HashMap::from([(
+                "cam".into(),
+                SourceFrameTime {
+                    pts: at(1),
+                    generation,
+                    event_clock: None,
+                },
+            )]);
+            burn.repoint("tile", "cam");
+            let frame = burn.sample_frame(&times);
+            burn.repoint("tile", "tile");
+            assert_eq!(
+                frame.lines("tile").map(|v| v[0].as_str()),
+                (n % 2 == 0).then_some("shown")
+            );
+            if n % 2 == 0 {
+                cam.begin_generation(generation + 1);
+            } else {
+                publish();
+            }
+            let current = window(n * 3);
+            run.tick_observed(current, &times, |_| true, frame.observed);
+            for rx in &readers {
+                let batch = rx.drain_confirmed();
+                assert_eq!(batch.confirmed_through, Some(current.start));
+                assert_eq!(batch.cues.len(), 8);
+                for (slot, cue) in batch.cues.iter().enumerate() {
+                    assert_eq!(usize::from(cue.slot), slot);
+                    assert_eq!(cue.lines, ["shown"]);
+                    if n % 2 == 0 {
+                        assert!(cue.is_open());
+                        assert_eq!(cue.start, current.start);
+                    } else {
+                        assert_eq!(
+                            (cue.start, cue.end),
+                            (window((n - 1) * 3).start, current.start)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
