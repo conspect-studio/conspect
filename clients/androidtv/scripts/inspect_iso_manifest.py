@@ -1,0 +1,73 @@
+"""Check trusted merged release XML or `bundletool dump manifest --bundle=... --module=base` on stdin.
+
+Structural checks only. The caller must verify artifact identity, build type and signing separately.
+"""
+import re
+import sys
+from xml.etree import ElementTree as ET
+
+
+APP = 'studio.conspect.cast.tv'
+A = '{http://schemas.android.com/apk/res/android}'
+OPTIONAL = {'android.' + name for name in (
+    'software.leanback', 'hardware.touchscreen', 'hardware.camera', 'hardware.camera.any',
+    'hardware.camera.autofocus', 'hardware.microphone')}
+LIMIT = 2 * 1024 * 1024
+
+
+def require(ok, problem):
+    if not ok:
+        raise ValueError(problem)
+
+
+def check_manifest(data):
+    require(len(data) <= LIMIT, 'manifest too large')
+    root = ET.fromstring(data)
+    require(root.tag == 'manifest' and root.get('package') == APP, 'unexpected application ID')
+    sdk, = root.findall('uses-sdk')
+    target = sdk.get(A+'targetSdkVersion', '')
+    require(sdk.get(A+'minSdkVersion') == '23' and re.fullmatch('[1-9][0-9]{1,2}', target)
+            and int(target) >= 36, 'unexpected SDK levels')
+    optional = set()
+    for feature in root.findall('uses-feature'):
+        name = feature.get(A+'name', '')
+        if name in OPTIONAL or name.startswith(('android.hardware.camera.', 'android.hardware.touchscreen.')):
+            require(feature.get(A+'required') == 'false', 'required sensor or device feature')
+            optional.add(name)
+    require(OPTIONAL <= optional, 'missing optional feature declaration')
+    app, = root.findall('application')
+    require(app.get(A+'debuggable', 'false') == 'false' and app.get(A+'enabled', 'true') == 'true',
+            'debuggable or disabled application')
+    activities = {}
+    for activity in app.findall('activity'):
+        name = activity.get(A+'name', '')
+        if name.startswith('.'):
+            name = APP + name
+        require(name and name not in activities, 'ambiguous activity')
+        activities[name] = activity
+    for suffix, category in (('.iso.ui.IsoActivity', None), ('.iso.library.IsoLibraryActivity', None),
+                             ('.link.ShellActivity', 'LAUNCHER'), ('.MainActivity', 'LEANBACK_LAUNCHER')):
+        activity = activities.get(APP+suffix)
+        require(activity is not None and activity.get(A+'enabled', 'true') == 'true', 'missing or disabled route')
+        if category is None:
+            require(activity.get(A+'exported') == 'false', 'private ISO activity')
+            continue
+        require(activity.get(A+'exported') == 'true', 'missing exported launcher')
+        require(any(any(a.get(A+'name') == 'android.intent.action.MAIN' for a in group.findall('action'))
+                    and any(c.get(A+'name') == 'android.intent.category.'+category for c in group.findall('category'))
+                    for group in activity.findall('intent-filter')), 'missing launcher filter')
+    return int(target)
+
+
+def main():
+    try:
+        target = check_manifest(sys.stdin.buffer.read(LIMIT + 1))
+    except (ET.ParseError, ValueError, LookupError, OSError):
+        print('Manifest check failed: expected unified merged release XML.', file=sys.stderr)
+        return 1
+    print(f'{APP}: min SDK 23, target SDK {target}; optional features, launchers and ISO exports checked.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
