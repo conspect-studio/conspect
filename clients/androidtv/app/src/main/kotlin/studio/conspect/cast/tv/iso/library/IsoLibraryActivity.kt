@@ -51,6 +51,9 @@ class IsoLibraryActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         if (Build.VERSION.SDK_INT >= 33) {
+            // Keep private posters and playback out of system task snapshots, including
+            // after picker recreation. This does not restrict user-initiated screenshots.
+            setRecentsScreenshotEnabled(false)
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::back)
         }
         pendingExport = state?.getString("picker")
