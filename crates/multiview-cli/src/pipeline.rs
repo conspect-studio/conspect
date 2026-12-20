@@ -23973,14 +23973,11 @@ fn anchor_due(
     raw_ns: Option<i64>,
     at: MediaTime,
 ) -> bool {
-    const TOLERANCE_NS: i64 = 1_000_000;
-    if reanchored {
-        return true;
-    }
-    match (last_offset, raw_ns) {
-        (Some(prev), Some(raw)) => (at.as_nanos().saturating_sub(raw) - prev).abs() > TOLERANCE_NS,
-        _ => false,
-    }
+    reanchored
+        || crate::live_buffer::mapping_moved(
+            last_offset,
+            raw_ns.map(|raw| crate::live_buffer::raw_to_output_offset(raw, at.as_nanos())),
+        )
 }
 
 /// Publish only when this producer still owns the source lifecycle. The lock
