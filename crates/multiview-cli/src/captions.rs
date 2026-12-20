@@ -113,11 +113,28 @@ impl Clone for CueStoreSource {
 }
 
 #[cfg(feature = "overlay")]
+#[cfg(test)]
+thread_local! { static BURN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(feature = "overlay")]
 impl multiview_overlay::CueSource for CueStoreSource {
     fn active_at(&self, now: MediaTime) -> Option<multiview_overlay::subtitle::Cue> {
+        self.at_generation(now, self.store.generation())
+    }
+}
+
+#[cfg(feature = "overlay")]
+impl CueStoreSource {
+    fn at_generation(
+        &self,
+        now: MediaTime,
+        generation: u64,
+    ) -> Option<multiview_overlay::subtitle::Cue> {
+        #[cfg(test)]
+        BURN_READS.set(BURN_READS.get() + 1);
         let (seq, start, end, bounded) = self
             .store
-            .with_active_entry_at_generation(now, self.store.generation(), |seq, cue| match cue {
+            .with_active_entry_at_generation(now, generation, |seq, cue| match cue {
                 CaptionCue::Text { start, end, text } => Some((
                     seq,
                     *start,
@@ -200,36 +217,17 @@ impl SubtitleRouteHandle {
 
 /// RT-10b: the per-layer subtitle crosspoint for the run.
 ///
-/// Today's caption rendering samples one cue per **source** each output tick
-/// (`source_id -> on-screen lines`) and burns it into that source's tile. This
-/// router lifts that to a **per-layer** [`SubtitleLayer`](multiview_overlay::SubtitleLayer):
-/// one layer per source-bound caption store, each initially pointing at its own
-/// source's cues, sampled per output tick by
-/// [`SubtitleLayer::sample`](multiview_overlay::SubtitleLayer::sample) (`active_at(now)`).
-/// Because each layer holds an atomically-swappable
-/// [`CueSource`](multiview_overlay::CueSource), a [`repoint`](Self::repoint) makes a
-/// subtitle breakaway effective — the layer renders **another** source's cues on
-/// the next tick (CLEAR-on-switch at the seam) — while a layer that is never
-/// re-pointed samples its own source exactly as before (byte-identical steady
-/// behaviour).
-///
-/// The full source registry is retained so a re-point can target any source's
-/// cues by id. The router is sampled on the bake consumer (the same off-hot-path
-/// place the old `sample_caption_stores` ran), so it never paces or stalls the
-/// engine (invariants #1/#10). Re-points reach it wait-free via a
-/// [`SubtitleRouteHandle`], drained at the start of each [`sample`](Self::sample).
+/// A target owns a route name, never a second reference to the bound store.
+/// The complete display map is regenerated at each selected-picture boundary,
+/// so a re-point clears the old text even when the new source has no cue.
+/// Patches arrive through the bounded [`SubtitleRouteHandle`] mailbox.
 #[cfg(feature = "overlay")]
 pub struct SubtitleRouter {
-    /// Live source map published off-clock by the source spawner.
     registry: LiveCaptionStores,
-    /// One re-pointable subtitle layer per source-bound caption store, keyed by the
-    /// source id it renders into (the tile target). Sampled (`&mut`) each tick.
-    layers: std::collections::HashMap<String, multiview_overlay::SubtitleLayer>,
     /// Current cue source of each tile; breakaway may differ from its video source.
     routes: std::collections::HashMap<String, String>,
-    /// The per-source cue stores, so a re-point can resolve a target source id to
-    /// its [`CueSource`]. Shared by `Arc` with the readers; a lock-free read only.
-    stores: std::collections::HashMap<String, Arc<CueStore>>,
+    /// One bounded projection and truncation tally per live source track.
+    stores: std::collections::HashMap<String, CueStoreSource>,
     /// The wait-free pending re-point slot the [`SubtitleRouteHandle`] publishes to
     /// and `sample` drains. Shared by `Arc` with every handle clone.
     pending: Arc<multiview_framestore::SwapCell<Arc<Vec<SubtitleRePoint>>>>,
@@ -244,19 +242,14 @@ impl SubtitleRouter {
         I: IntoIterator<Item = (String, Arc<CueStore>)>,
     {
         let stores: std::collections::HashMap<String, Arc<CueStore>> = stores.into_iter().collect();
-        let layers = stores
-            .iter()
-            .map(|(id, store)| {
-                let source: Arc<dyn multiview_overlay::CueSource> =
-                    Arc::new(CueStoreSource::new(Arc::clone(store)));
-                (id.clone(), multiview_overlay::SubtitleLayer::new(source))
-            })
-            .collect();
         let routes = stores.keys().map(|id| (id.clone(), id.clone())).collect();
         let registry = Arc::new(multiview_framestore::SwapCell::from_pointee(stores.clone()));
+        let stores = stores
+            .into_iter()
+            .map(|(id, store)| (id, CueStoreSource::new(store)))
+            .collect();
         Self {
             registry,
-            layers,
             routes,
             stores,
             pending: Arc::new(multiview_framestore::SwapCell::from_pointee(Vec::new())),
@@ -283,7 +276,7 @@ impl SubtitleRouter {
     /// Whether the router has any layers (i.e. any source-bound caption store).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.layers.is_empty()
+        self.stores.is_empty()
     }
 
     /// Drain and apply every pending re-point published since the last sample, then
@@ -291,8 +284,7 @@ impl SubtitleRouter {
     /// **text** lines per layer (`source_id -> on-screen lines`). A layer whose
     /// active cue is empty/bitmap/absent is omitted — exactly the shape
     /// `sample_caption_stores` produced, so the steady (un-re-pointed) path is
-    /// unchanged. Called once per output tick on the bake consumer (off the hot
-    /// loop): a non-blocking RCU drain + lock-free `active_at` reads.
+    /// unchanged. Uses a non-blocking RCU drain and lock-free cue reads.
     pub fn sample(&mut self, now: MediaTime) -> std::collections::HashMap<String, Vec<String>> {
         let times = self
             .stores
@@ -302,7 +294,7 @@ impl SubtitleRouter {
                     id.clone(),
                     multiview_framestore::tile::SourceFrameTime {
                         pts: now,
-                        generation: store.generation(),
+                        generation: store.store.generation(),
                         event_clock: None,
                     },
                 )
@@ -317,26 +309,18 @@ impl SubtitleRouter {
         &mut self,
         times: &std::collections::HashMap<String, multiview_framestore::tile::SourceFrameTime>,
     ) -> std::collections::HashMap<String, Vec<String>> {
-        // Sample-boundary apply: take the pending re-points (publish an empty vec in
-        // their place) and apply each. Re-pointing is `&self` on the layer, so this
-        // is sound while we hold `&mut self`. Empty (the common case) is a cheap
-        // pointer load + `is_empty` check — no allocation, no work.
         let latest = self.registry.load();
         for (id, store) in latest.iter() {
-            let replaced = self
+            if self
                 .stores
                 .get(id)
-                .is_none_or(|old| !Arc::ptr_eq(old, store));
-            if replaced {
-                self.stores.insert(id.clone(), Arc::clone(store));
-                let source: Arc<dyn multiview_overlay::CueSource> =
-                    Arc::new(CueStoreSource::new(Arc::clone(store)));
-                self.layers
-                    .insert(id.clone(), multiview_overlay::SubtitleLayer::new(source));
+                .is_none_or(|old| !Arc::ptr_eq(&old.store, store))
+            {
+                self.stores
+                    .insert(id.clone(), CueStoreSource::new(Arc::clone(store)));
                 self.routes.insert(id.clone(), id.clone());
             }
         }
-        self.layers.retain(|id, _| latest.contains_key(id));
         self.stores.retain(|id, _| latest.contains_key(id));
         self.routes
             .retain(|id, source| latest.contains_key(id) && latest.contains_key(source));
@@ -345,23 +329,31 @@ impl SubtitleRouter {
             self.repoint(&rp.layer_id, &rp.source_id);
         }
         let mut out = std::collections::HashMap::new();
-        for (id, layer) in &mut self.layers {
-            let Some(source_id) = self.routes.get(id) else {
-                continue;
-            };
+        // Each source has exactly one adapter, selected picture and projection
+        // in this call. Cache misses too, but never retain them across ticks.
+        let identity = self.routes.iter().all(|(id, source)| id == source);
+        let mut resolved = std::collections::HashMap::new();
+        for (id, source_id) in &self.routes {
             let Some(selected) = times.get(source_id) else {
                 continue;
             };
-            let Some(store) = self.stores.get(source_id) else {
+            let Some(source) = self.stores.get(source_id) else {
                 continue;
             };
-            if store.generation() != selected.generation {
+            if source.store.generation() != selected.generation {
                 continue;
             }
-            if let Some(cue) = layer.sample(selected.pts) {
-                if !cue.lines.is_empty() {
+            if identity {
+                if let Some(cue) = source.at_generation(selected.pts, selected.generation) {
                     out.insert(id.clone(), cue.lines);
                 }
+                continue;
+            }
+            let cue = resolved
+                .entry(source_id.as_str())
+                .or_insert_with(|| source.at_generation(selected.pts, selected.generation));
+            if let Some(cue) = cue {
+                out.insert(id.clone(), cue.lines.clone());
             }
         }
         out
@@ -373,24 +365,21 @@ impl SubtitleRouter {
     /// `layer_id` or `source_id` is a logged no-op (never a panic), so a stale
     /// route can never break the run.
     pub fn repoint(&mut self, layer_id: &str, source_id: &str) {
-        let Some(layer) = self.layers.get(layer_id) else {
+        if !self.stores.contains_key(layer_id) {
             tracing::warn!(
                 layer = %layer_id,
                 "subtitle re-point held: unknown layer id"
             );
             return;
-        };
-        let Some(store) = self.stores.get(source_id) else {
+        }
+        if !self.stores.contains_key(source_id) {
             tracing::warn!(
                 layer = %layer_id,
                 source = %source_id,
                 "subtitle re-point held: unknown source id"
             );
             return;
-        };
-        let source: Arc<dyn multiview_overlay::CueSource> =
-            Arc::new(CueStoreSource::new(Arc::clone(store)));
-        layer.repoint(source);
+        }
         self.routes
             .insert(layer_id.to_owned(), source_id.to_owned());
     }
@@ -3458,6 +3447,72 @@ input_id = "cam_b"
         .unwrap();
         store.publish_for_generation(1, stale.start(), stale.end(), stale);
         assert!(router.sample_selected(&selected(2_000, 2)).is_empty());
+    }
+
+    #[cfg(feature = "overlay")]
+    #[test]
+    fn breakaway_never_keeps_a_retired_store_under_the_same_name() {
+        let old = text_store(0, 100, "retired");
+        let weak = Arc::downgrade(&old);
+        let mut entries = std::collections::HashMap::from([
+            ("a".to_owned(), text_store(0, 100, "own")),
+            ("b".to_owned(), old),
+        ]);
+        let mut router = SubtitleRouter::from_stores(entries.clone());
+        router.repoint("a", "b");
+        let at = MediaTime::from_nanos(1);
+        assert_eq!(router.sample(at)["a"], ["retired"]);
+        entries.insert("b".to_owned(), text_store(0, 100, "new"));
+        router.registry.store(Arc::new(entries.clone()));
+        assert_eq!(router.sample(at)["a"], ["new"]);
+        // Only SwapCell's previous registry snapshot can still own the old
+        // store. Advance it once without sampling again to isolate the router.
+        assert_eq!(weak.strong_count(), 1);
+        router.registry.store(Arc::new(entries.clone()));
+        assert!(weak.upgrade().is_none());
+        entries.remove("b");
+        router.registry.store(Arc::new(entries.clone()));
+        assert!(router.sample(at).is_empty());
+        entries.insert("b".to_owned(), text_store(0, 100, "back"));
+        router.registry.store(Arc::new(entries));
+        assert!(!router.sample(at).contains_key("a"));
+    }
+
+    #[cfg(feature = "overlay")]
+    #[test]
+    fn compatible_burn_layers_resolve_once_including_empty_windows() {
+        use multiview_framestore::tile::SourceFrameTime;
+        let mut entries: std::collections::HashMap<_, _> = (0..32)
+            .map(|n| (n.to_string(), text_store(0, 100, "initial")))
+            .collect();
+        let mut router = SubtitleRouter::from_stores(entries.clone());
+        for n in 1..32 {
+            router.repoint(&n.to_string(), "0");
+        }
+        BURN_READS.set(0);
+        for n in 0..1024 {
+            let line = format!("revision-{}", n / 8);
+            if n % 8 == 0 {
+                entries.insert("0".to_owned(), text_store(0, 100, &line));
+                router.registry.store(Arc::new(entries.clone()));
+            }
+            let selected = |pts, generation| {
+                std::collections::HashMap::from([(
+                    "0".to_owned(),
+                    SourceFrameTime {
+                        pts: MediaTime::from_nanos(pts),
+                        generation,
+                        event_clock: None,
+                    },
+                )])
+            };
+            let visible = router.sample_selected(&selected(50, 1));
+            assert_eq!(visible.len(), 32);
+            assert!(visible.values().all(|v| v == std::slice::from_ref(&line)));
+            assert!(router.sample_selected(&selected(100, 1)).is_empty());
+            assert!(router.sample_selected(&selected(50, 2)).is_empty());
+        }
+        assert_eq!(BURN_READS.get(), 2048);
     }
 
     /// RT-10b: with one layer per source bound to its OWN store and no re-point,
