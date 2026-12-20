@@ -51,6 +51,69 @@ class SourceCutoffTest {
 
     private val cutoff = ComparisonCutoff(key, scope, controls)
 
+    // A successful poll transfers samples to caller-owned memory. Purging the
+    // latest slot cannot recall them. Model the final check at local admission.
+    private fun borrowPcm(interleave: () -> Unit): List<Int> {
+        val out = ShortArray(960)
+        val accepted = mutableListOf<Int>()
+        try {
+            assertEquals(MicChunk(0, 1), audio.poll(out))
+            assertEquals(11, out[0].toInt())
+            interleave()
+            assertEquals(11, out[0].toInt())
+            if (scope.callback(key, MIC, yes) == ACCEPTED && audio.liveAllowed()) accepted.add(out[0].toInt())
+        } finally {
+            out.fill(0)
+        }
+        return accepted
+    }
+
+    @Test fun cameraOnlyCutoffStillAdmitsBorrowedMic() {
+        start()
+        assertEquals(listOf(11), borrowPcm { assertEquals(STOPPED, cutoff.stop(key, CAMERA)) })
+        assertEquals(listOf("video"), cuts)
+        assertEquals(STOPPED, cutoff.stop(key, MIC))
+        checkPrivateContinuation()
+    }
+
+    @Test fun localMicCutoffBlocksBorrowedPcmEvenBeforeAuthorityChanges() {
+        start()
+        assertTrue(borrowPcm {
+            controls.stopMic()
+            assertEquals(ACCEPTED, scope.callback(key, MIC, yes))
+        }.isEmpty())
+        assertEquals(listOf("mic"), cuts)
+        assertTrue(video.acceptingFrames)
+        checkPrivateContinuation()
+    }
+
+    @Test fun authorityDenialBlocksBorrowedPcmEvenBeforeLocalCutoff() {
+        start()
+        assertTrue(borrowPcm {
+            assertEquals(DENIED, scope.callback(key, MIC, TrackChoice(false, true)))
+            assertTrue(audio.liveAllowed())
+        }.isEmpty())
+        assertEquals(DENIED, scope.startLocal(key, MIC, yes))
+        assertEquals(ACCEPTED, scope.callback(key, CAMERA, yes))
+        controls.stopMic()
+        checkPrivateContinuation()
+    }
+
+    @Test fun replacementMicApprovalCannotAdmitPcmBorrowedByOldGeneration() {
+        start()
+        val fresh = key.copy(session = "s2", revokeGeneration = "gen_2")
+        assertTrue(borrowPcm {
+            // Delay local cutoff to isolate the original binding check.
+            assertEquals(STOPPED, scope.advance(2, trusted = true))
+            assertEquals(ACCEPTED, scope.approveLocal(fresh, yes, yes))
+            assertEquals(ACCEPTED, scope.startLocal(fresh, MIC, yes))
+            assertTrue(audio.liveAllowed())
+        }.isEmpty())
+        controls.stopSharing()
+        assertEquals(ACCEPTED, scope.callback(fresh, MIC, yes))
+        checkPrivateContinuation()
+    }
+
     // Feed decisions belong to the lineage, not to a per-submission command handler.
     // A feed gap is not a stale session command. Denial here retires both tracks.
     private fun advance(next: Long) = scope.advance(next, trusted = true).also { controls.stopSharing() }
