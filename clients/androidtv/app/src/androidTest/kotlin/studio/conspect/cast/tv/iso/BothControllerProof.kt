@@ -44,6 +44,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
             val silent = survivor == Survivor.SILENT || liveOnly
             val video = sink.begin()
             lateinit var capture: SecondaryAudio
+            lateinit var controls: BothControls
             monitor.addLifecycleCallback(callback)
             var remove: (() -> Unit)? = null
             try {
@@ -52,7 +53,9 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     val action = LocalBothAction(context, camera, video, recordMicrophone = choice.recordMic,
                         shareMicrophone = choice.shareMic)
                     foreground.set(true)
-                    capture = checkNotNull(action.submit(foreground::get))
+                    val submission = checkNotNull(action.submit(foreground::get))
+                    capture = submission.audio
+                    controls = submission.controls
                     check(action.submit(foreground::get) == null)
                     remove = controller.observe { state ->
                         if (state.recording) recording.countDown()
@@ -87,14 +90,14 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 var stall: String? = null
                 if (isoFirst) {
                     when (survivor) {
-                        Survivor.MIC, Survivor.LIVE_ONLY -> sink.detach()
-                        Survivor.VIDEO -> capture.stopLiveMic()
+                        Survivor.MIC, Survivor.LIVE_ONLY -> sink.detach { controls.stopVideo() }
+                        Survivor.VIDEO -> scenario.onActivity { controls.stopMic() }
                         Survivor.RECORD_ONLY -> check(!capture.micAllowed() && capture.poll(pcm) == null && live == 0L)
                         Survivor.SILENT -> SystemClock.sleep(1500)
                         null -> Unit
                     }
                     scenario.onActivity {
-                        check(controller.stopIsoKeepingLive())
+                        check(controls.stopRecording())
                         check(controller.latestPeak() == null)
                     }
                     check(published.await(60, SECONDS) && publishedId != null)
@@ -114,7 +117,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     }
                     if (survivor == null) {
                         check(checkNotNull(capture.livePeak()) in 0..32768)
-                        capture.stopLiveMic()
+                        scenario.onActivity { controls.stopMic() }
                         check(capture.livePeak() == null)
                         check(videoWithoutMic.await(5, SECONDS))
                         val videoOnly = sink.decodedCount()
@@ -136,7 +139,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                         evidence = "$live,$frozen,$after,$frames"
                     }
                     check(capture.orderedSamples == frozen)
-                    scenario.onActivity { controller.stop() }
+                    scenario.onActivity { controls.stopAll() }
                 } else {
                     // Leave the secondary PCM slot unread while the ordered AAC writer advances.
                     // Compare absolute sample indexes, not just wall time or a nonempty buffer.
@@ -162,8 +165,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     val end = resumed.first + resumed.count
                     check(resumed.first - previous >= 96_000 && end >= advanced)
                     stall = "$elapsed,$previous,$before,$advanced,${resumed.first},$end"
-                    capture.stopLiveMic()
-                    sink.detach()
+                    sink.detach { controls.stopSharing() }
                     val boundary = capture.orderedSamples
                     val timeout = SystemClock.elapsedRealtime() + 15_000
                     while (capture.orderedSamples - boundary < 96_000) {
@@ -176,7 +178,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     scenario.onActivity {
                         check(controller.freshFreeBytes() != null)
                         check(checkNotNull(controller.latestPeak()) in 0..32768)
-                        controller.stop()
+                        controls.stopAll()
                         check(controller.latestPeak() == null)
                     }
                     check(closed.await(60, SECONDS))

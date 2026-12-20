@@ -125,7 +125,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
         }
     }
 
-    fun detach() {
+    fun detach(revoke: () -> Unit = { live.stop() }) {
         check(detached.count == 1L)
         if (consumerLoss) {
             stage("dual-consumer-loss")
@@ -133,7 +133,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
             check(detached.await(15, SECONDS) && lostAt.get() >= 10)
         } else {
             stage("dual-detach")
-            instrumentation.runOnMainSync { live.stop() }
+            instrumentation.runOnMainSync { revoke() }
         }
         check(!live.acceptingFrames && detached.await(15, SECONDS) && confirmed.get())
         // The first MP4 frame cannot predate begin(). This overestimates the detach offset on the clip timeline.

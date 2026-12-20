@@ -184,18 +184,18 @@ internal class IsoController(
 
     /** No recording microphone. The secondary consumer enforces its own independent audio choice. */
     fun startSilentBoth(cameraId: String, isForeground: () -> Boolean, preview: Surface? = null,
-        capture: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop) {
-        startSingleFile(cameraId, false, isForeground, preview, capture)
+        capture: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop): TakeStops? {
+        return startSingleFile(cameraId, false, isForeground, preview, capture)
     }
 
     private fun startSingleFile(cameraId: String, microphone: Boolean, isForeground: () -> Boolean,
-        preview: Surface?, secondary: ((IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop)?) {
-        if (busy) return
+        preview: Surface?, secondary: ((IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop)?): TakeStops? {
+        if (busy) return null
         if (!isForeground() || !permitted(microphone) || cameraId.isBlank()) {
             state = failure("Check camera selection, permissions and foreground access")
-            return
+            return null
         }
-        val take = gate.begin(cameraId, microphone) ?: return
+        val take = gate.begin(cameraId, microphone) ?: return null
         val current = Session(take)
         session = current
         state = IsoState(busy = true, active = true, microphone = microphone, message = "Starting…")
@@ -232,17 +232,24 @@ internal class IsoController(
                 dispose(current, reservation, null)
             }
         }
+        return if (secondary != null) stopsFor(current) else null
     }
+
+    private fun stopsFor(current: Session) = TakeStops(
+        recording = { session === current && stopIsoKeepingLive() },
+        lastSecondary = { if (session === current && current.isoFirst) stop() },
+        all = { if (session === current) stop() },
+    )
 
     /** Separate local action, never a promotion of an existing take. The live adapter owns
      * its own revocation; losing that route must not invalidate the foreground ISO grant. */
-    fun startBoth(cameraId: String, isForeground: () -> Boolean, capture: BothCapture) {
-        if (busy) return
+    fun startBoth(cameraId: String, isForeground: () -> Boolean, capture: BothCapture): TakeStops? {
+        if (busy) return null
         if (cameraId.isBlank() || !isForeground() || !permitted(true)) {
             state = failure("Check camera selection, permissions and foreground access")
-            return
+            return null
         }
-        val take = gate.begin(cameraId, true) ?: return
+        val take = gate.begin(cameraId, true) ?: return null
         val current = Session(take)
         session = current
         state = IsoState(busy = true, active = true, microphone = true, message = "Starting…")
@@ -271,6 +278,7 @@ internal class IsoController(
                 }
             } catch (_: Exception) { disposeBoth(current, null) }
         }
+        return stopsFor(current)
     }
 
     private fun microphoneReleased(current: Session) {

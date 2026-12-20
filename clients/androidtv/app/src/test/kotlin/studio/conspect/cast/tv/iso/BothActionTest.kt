@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BothActionTest {
+    @Test fun revokeOnlySelectedTracksOnceAndNotifyAfterLastLocalCutoff() {
+        for (share in listOf(true, false)) for (micFirst in listOf(true, false)) {
+            val calls = mutableListOf<String>()
+            val take = TakeStops({ false }, { calls.add("last") }, { calls.add("all") })
+            val buttons = BothControls(take, { calls.add("video") }, { calls.add("mic") }, share)
+            assertFalse(buttons.stopRecording())
+            assertTrue(calls.isEmpty())
+            if (micFirst) buttons.stopMic() else buttons.stopVideo()
+            if (share) assertEquals(listOf(if (micFirst) "mic" else "video"), calls)
+            buttons.stopSharing(); buttons.stopSharing(); buttons.stopAll()
+            val order = if (!share) listOf("video") else if (micFirst) listOf("mic", "video") else listOf("video", "mic")
+            assertEquals(order + listOf("last", "all"), calls)
+        }
+    }
+
     @Test fun everyChoiceDispatchesExactlyOneWriterWithIndependentLiveConsent() {
         for (record in listOf(false, true)) for (live in listOf(false, true)) {
             val action = BothAction(record, live)

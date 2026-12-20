@@ -56,8 +56,8 @@ class IsoControllerTest {
     private var canDetach = true
     private lateinit var inputs: IsoClipStore.SharedTake
     private var joins = 0
-    private fun both() {
-        controller.startBoth("0", { visible }, BothCapture { camera, take, enabled, started, failed, released, done ->
+    private fun both(): TakeStops? {
+        return controller.startBoth("0", { visible }, BothCapture { camera, take, enabled, started, failed, released, done ->
             check(camera == "0")
             check(enabled())
             inputs = take
@@ -86,6 +86,37 @@ class IsoControllerTest {
             joins++
             out.writeText(v.readText() + a.readText())
         })
+    }
+
+    @Test fun outdatedStopsCannotAffectAnotherTakeOrBindToBusyRecorder() {
+        val old = checkNotNull(both())
+        assertNull(both()); drain()
+        old.all(); finishBoth(); drain()
+        val next = checkNotNull(both()); drain()
+        assertFalse(old.recording())
+        old.lastSecondary(); old.all()
+        assertTrue(controller.state.recording)
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        assertTrue(next.recording())
+        old.lastSecondary(); old.all()
+        assertEquals(1, stops.size)
+        next.lastSecondary(); next.lastSecondary()
+        assertEquals(2, stops.size)
+        finishBoth(partial = true); finishBoth(); drain()
+        assertFalse(controller.busy)
+    }
+
+    @Test fun lastSecondaryLeavesRecordingAloneButClosesAfterAutomaticHandoff() {
+        val controls = checkNotNull(both()); drain()
+        controls.lastSecondary()
+        assertTrue(stops.isEmpty() && controller.state.recording)
+        writerFailed()
+        assertFalse(controller.state.recording)
+        controls.lastSecondary()
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        finishBoth(ready = false, partial = true); finishBoth(); drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertFalse(controller.busy)
     }
 
     @Test fun confirmedAudioReleaseBeforePublicationLeavesOnlyVideoPermissionRequired() {

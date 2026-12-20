@@ -23,6 +23,9 @@ internal class BothAction(private val recordMicrophone: Boolean, private val sha
     }
 }
 
+/** Main-thread controls scoped to the original submission, not the currently visible screen. */
+internal class TakeStops(val recording: () -> Boolean, val lastSecondary: () -> Unit, val all: () -> Unit)
+
 internal interface SecondaryAudio {
     val orderedSamples: Long
     fun stopLiveMic()
@@ -31,6 +34,32 @@ internal interface SecondaryAudio {
     fun livePeak(): Int?
     fun poll(out: ShortArray): MicChunk?
 }
+
+/** Main-thread local stops. Never infer that a route is authorized or delivering from these flags.
+ * A secondary can be starting, so absence of a sample is not a reason to stop its sibling. */
+internal class BothControls(private val take: TakeStops, private val revokeVideo: () -> Unit,
+    private val revokeMic: () -> Unit, shareMic: Boolean) {
+    private var video = true
+    private var mic = shareMic
+
+    fun stopRecording() = take.recording()
+    fun stopVideo() {
+        if (!video) return
+        video = false
+        revokeVideo()
+        if (!mic) take.lastSecondary()
+    }
+    fun stopMic() {
+        if (!mic) return
+        mic = false
+        revokeMic()
+        if (!video) take.lastSecondary()
+    }
+    fun stopSharing() { stopVideo(); stopMic() }
+    fun stopAll() { stopSharing(); take.all() }
+}
+
+internal class BothSubmission(val audio: SecondaryAudio, val controls: BothControls)
 
 /** A fresh, local camera action for an already approved secondary surface. Not a grant
  * or a transport. The owner must keep draining until terminal closure and check both
@@ -42,10 +71,10 @@ internal class LocalBothAction(context: Context, private val cameraId: String, p
     private val needsMic = recordMicrophone || shareMicrophone
 
     /** Non-null means submitted, not recording or delivering. Observe the controller for completion. */
-    fun submit(foreground: () -> Boolean): SecondaryAudio? {
+    fun submit(foreground: () -> Boolean): BothSubmission? {
         check(Looper.myLooper() == Looper.getMainLooper())
         val controller = IsoController.get(app)
-        var consumer: SecondaryAudio? = null
+        var consumer: BothSubmission? = null
         val visible = { try { foreground() } catch (_: Exception) { false } }
         selection.consume(controller.busy, visible(),
             cameraId.isNotBlank() && app.checkSelfPermission(CAMERA) == PERMISSION_GRANTED,
@@ -53,17 +82,17 @@ internal class LocalBothAction(context: Context, private val cameraId: String, p
             video.revoked || !video.surface.isValid || preview === video.surface || preview?.isValid == false,
             silent = { share ->
                 val capture = SilentVideoCapture(app, video, share)
-                controller.startSilentBoth(cameraId, visible, preview) { options, started, finished ->
+                val stops = controller.startSilentBoth(cameraId, visible, preview) { options, started, finished ->
                     // Recheck the original choice after asynchronous disk reservation. Do
                     // not make an already-running silent file depend on live audio access.
                     check(!share || app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED)
                     capture.open(options, started, finished)
                 }
-                if (controller.busy) consumer = capture
+                if (stops != null) consumer = BothSubmission(capture, BothControls(stops, video::stop, capture::stopLiveMic, share))
             }, audio = { share ->
                 val capture = LocalBothCapture(app, video, share, preview)
-                controller.startBoth(cameraId, visible, capture)
-                if (controller.busy) consumer = capture
+                val stops = controller.startBoth(cameraId, visible, capture)
+                if (stops != null) consumer = BothSubmission(capture, BothControls(stops, video::stop, capture::stopLiveMic, share))
             })
         return consumer
     }
