@@ -13,6 +13,25 @@ import inspect_iso as iso
 
 
 class TimingTests(unittest.TestCase):
+    def test_optional_packet_order_is_separate_from_display_cadence(self):
+        video = 'codec_type=video|codec_name=h264|width=1280|height=720|time_base=1/30'
+        frames = [f'pts={i}' for i in range(90)]
+        for prefix, expected in [(None, None), ([0, 1, 2], 0), ([0, 2, 1], 1),
+                                 ([0, 1, 1], 1), ([-1, 0, 1], 1), ([2, 1, 0], 2)]:
+            args = ['inspect_iso.py', '--audio', 'silent', __file__]
+            probes = [[video], frames, []]
+            if prefix is not None:
+                args.append('--require-ordered-video')
+                probes.append([f'pts={i}' for i in prefix] + frames[3:])
+            with self.subTest(prefix=prefix), patch.object(iso, '_lines', side_effect=probes) as run, \
+                    patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(iso.main(), int(bool(expected)))
+                report = json.loads(output.getvalue())
+                self.assertTrue(report['cadence_in_target'])
+                self.assertEqual(report['video_packet_order_violations'], expected)
+                if prefix is not None:
+                    self.assertIn('packet=pts', ' '.join(run.call_args.args[0]))
+
     def test_clean_decoded_prefix_does_not_hide_index_disagreement(self):
         video = 'codec_type=video|codec_name=h264|width=1280|height=720|time_base=1/30'
         frames = [f'pts={i}' for i in range(89)]
