@@ -8,15 +8,23 @@
 - Start with neither `studio.conspect.cast.tv` nor `studio.conspect.cast.tv.test` installed. If either is present, stop. Use a reviewed source SHA and matching debug and debug-instrumentation APKs built together (`:app:assembleDebug :app:assembleDebugAndroidTest` under `clients/androidtv`). Record SHA-256 of both APKs. Do not use a release key.
 - Put the device in airplane mode, disable Wi-Fi, Bluetooth and tethering, disconnect Ethernet, and keep it isolated for the entire test. The test checks network state before and after, not continuously. No account, camera or microphone access. Do not grant runtime permissions. Use only the two test APKs on that device, and only the class below. Never run the camera suite on the physical device.
 
-With the operator-selected USB serial set locally as `ANDROID_SERIAL`, install the fresh pair without `-r` or `-g` and run the single test:
+From `clients/androidtv`, set `ANDROID_SERIAL` locally to the operator-selected USB serial. Check both package names before either install, including packages retained for other users. Use `-R` on **each** install: [Android 16 permits replacement by default](https://android.googlesource.com/platform/frameworks/base/+/android16-release/services/core/java/com/android/server/pm/PackageManagerShellCommand.java#3429). Omitting `-r` is not a safeguard. Never add `-g`.
 
 ```sh
-adb -s "${ANDROID_SERIAL:?}" install -t app/build/outputs/apk/debug/app-debug.apk
-adb -s "${ANDROID_SERIAL:?}" install -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+(
+set -eu
+packages=$(adb -s "${ANDROID_SERIAL:?}" shell pm list packages -u studio.conspect.cast.tv)
+if [ -n "$packages" ]; then
+  echo 'Stop: existing package or unexpected package query output.' >&2
+  exit 1
+fi
+adb -s "$ANDROID_SERIAL" install -R -t app/build/outputs/apk/debug/app-debug.apk
+adb -s "$ANDROID_SERIAL" install -R -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb -s "${ANDROID_SERIAL:?}" shell am instrument -w -r \
   -e class studio.conspect.cast.tv.link.LabKeyProof \
   -e labKey disposable-offline-b721d8a9 \
   studio.conspect.cast.tv.test/androidx.test.runner.AndroidJUnitRunner
+)
 ```
 
 Stop on any install failure. No retry with broader permissions. Afterward follow the lab owner's disposal procedure for this dedicated device. If the process was interrupted, assume a test alias may remain until the lab profile is retired.
