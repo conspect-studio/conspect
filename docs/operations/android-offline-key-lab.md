@@ -10,9 +10,13 @@
 
 From `clients/androidtv`, set `ANDROID_SERIAL` locally to the operator-selected USB serial. Check both package names before either install, including packages retained for other users. Use `-R` on **each** install: [Android 16 permits replacement by default](https://android.googlesource.com/platform/frameworks/base/+/android16-release/services/core/java/com/android/server/pm/PackageManagerShellCommand.java#3429). Omitting `-r` is not a safeguard. Never add `-g`.
 
-```sh
+Run in Bash with Python 3.11+; require the entire subshell to exit zero. The local
+parser consumes raw instrumentation stdout without saving it. A broken pipe,
+nonzero adb exit, unfamiliar runner output or missing aggregate is not evidence.
+
+```bash
 (
-set -eu
+set -euo pipefail
 packages=$(adb -s "${ANDROID_SERIAL:?}" shell pm list packages -u studio.conspect.cast.tv)
 if [ -n "$packages" ]; then
   echo 'Stop: existing package or unexpected package query output.' >&2
@@ -23,7 +27,7 @@ adb -s "$ANDROID_SERIAL" install -R -t app/build/outputs/apk/androidTest/debug/a
 adb -s "${ANDROID_SERIAL:?}" shell am instrument -w -r \
   -e class studio.conspect.cast.tv.link.LabKeyProof \
   -e labKey disposable-offline-b721d8a9 \
-  studio.conspect.cast.tv.test/androidx.test.runner.AndroidJUnitRunner
+  studio.conspect.cast.tv.test/androidx.test.runner.AndroidJUnitRunner | python3 -B scripts/inspect_iso_lab_key.py
 )
 ```
 
