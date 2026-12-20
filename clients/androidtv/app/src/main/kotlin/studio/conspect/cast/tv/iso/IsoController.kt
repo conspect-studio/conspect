@@ -322,9 +322,12 @@ internal class IsoController(
         state = state.copy(stopping = true, recording = false, message = "Stopping…")
     }
 
-    private fun storageUnavailable(current: Session) {
-        current.storageUnavailable = true
-        stop()
+    // A disk fault withdraws the recording branch, not independent live consent. Never
+    // leave an unsafe writer running when a source cannot hand off or is still starting.
+    private fun stopForStorage(current: Session, lowSpace: Boolean = false) {
+        current.lowSpace = lowSpace
+        current.storageUnavailable = !lowSpace
+        if (!stopIsoKeepingLive()) stop()
     }
 
     // A queued probe isn't a fresh observation. Include the gap before it and main-thread
@@ -336,7 +339,7 @@ internal class IsoController(
             if (!current.take.enabled() || current.isoFirst) return@execute
             val observedAt = now()
             if (!storageFresh(current, observedAt)) {
-                storageUnavailable(current)
+                stopForStorage(current)
                 return@execute
             }
             watch(current)
@@ -358,15 +361,12 @@ internal class IsoController(
                 current.checking = false
                 val available = result.getOrNull()
                 if (available == null || !storageFresh(current, now())) {
-                    storageUnavailable(current)
+                    stopForStorage(current)
                     return@io
                 }
                 current.observedAt = observedAt
                 current.freeBytes = available
-                if (available <= IsoCapacity.STOP_AT) {
-                    current.lowSpace = true
-                    stop()
-                }
+                if (available <= IsoCapacity.STOP_AT) stopForStorage(current, lowSpace = true)
             }
         }
     }
