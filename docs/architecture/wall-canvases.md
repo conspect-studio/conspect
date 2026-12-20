@@ -45,3 +45,46 @@ iterations. Existing native two-subscriber registration/retirement test and
 wedged/panicking worker clock checks pass. No viewer-count performance or
 join-time inference: zero/one/many subscriber measurements and production
 output continuity remain outstanding.
+
+## Warm join follow-up (#799, R3)
+
+The late-join probe failed before implementation: after draining startup,
+the first registry lease was not an H.264 IDR. A newly attached queue has
+not lost anything, so ordinary recovery-after-loss does not protect this
+boundary. Do not rely on downstream players discarding deltas.
+
+Design: arm one bit per new wall peer only (reserved range + output and
+bus identities). Skip pre-IDR packets before cloning or queue admission,
+using the native Annex B parser once per offered window when needed. No
+synthetic losses or viewer-triggered keyframes. Let the normal queue handle
+errors and losses thereafter. No locks, sleeps, new queues or changes to
+existing subscribers, Program or Clean. Compare late joins at capacity
+with an idle wall and one subscriber, including retirement. Rollback by
+removing the peer-start gate.
+
+### Local viewer trials
+
+Run the `monitor_wall::tests::viewer_load` cases separately in the native
+debug library test binary (`moq-output,gpl-codecs`). Twelve alternating
+fresh/reuse process pairs per row, same join gate on both sides to isolate
+canvas cost. Actual x264 320×90 static two-cell wall, 25 fps media time,
+startup pumped before attaching, 50 further offers, no wall-clock pacing.
+Medians; CPU by `wait4` includes process startup; Rust allocations count
+only the 50-iteration render/encode/pump/drain loop, excluding native malloc.
+
+| Viewers | CPU ms | Allocations | Requested bytes | Ready ms | Last viewer first IDR ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 257.69 → 147.67 | 404 → 257 | 2220218 → 96754 | 11.51 → 12.97 | n/a |
+| 1 | 244.26 → 141.54 | 498 → 351 | 2231671 → 108207 | 12.21 → 9.99 | 60.37 → 12.86 |
+| 16 | 242.18 → 151.26 | 1895 → 1748 | 2381002 → 257538 | 14.68 → 12.99 | 58.81 → 13.09 |
+
+Ready includes first compose, encoder opening and verified startup RAP.
+Idle readiness regressed. Peak PSS medians sampled every 4 ms (KiB):
+81267 → 80800, 80722.5 → 83851.5, 80848.5 → 81191. No uniform memory win.
+Exactly one registration and encoder session per scenario, even idle.
+Every joining peer first received a parsed IDR at tick 25, then contiguous
+PTS through 50, and observed producer end on retirement. Join milliseconds
+are compute time from attachment start, **not** playback latency: the wait
+spans one second of media here. A separate stalled viewer plus 16 staggered
+rejoins preserved all 401 established-peer PTS. These local subscriptions
+do not measure network playback or production clock continuity.

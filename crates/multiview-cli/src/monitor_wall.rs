@@ -741,6 +741,9 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "gpl-codecs")]
+    mod viewer_load;
+
+    #[cfg(feature = "gpl-codecs")]
     #[test]
     fn wall_run_fences_open_and_midstream_faults_until_factory_replacement() {
         use crate::output_window_registry::OutputWindowRegistry;
