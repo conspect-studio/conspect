@@ -249,6 +249,20 @@ class IsoPhoneTests(unittest.TestCase):
             with self.assertRaises(es.Fail):
                 iso.instrument_handoff(device)
 
+    def test_single_survivor_requires_matching_track_and_no_revoked_media(self):
+        for mode, counts in [('mic', '48000,0'), ('video', '0,8')]:
+            good = ('INSTRUMENTATION_STATUS_CODE: 1\n'
+                    f'INSTRUMENTATION_STATUS: iso_result=KEEP_{mode.upper()},true,2300000,720x1280\n'
+                    f'INSTRUMENTATION_STATUS: iso_survivor=48100,106000,{counts}\n'
+                    'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+            device = Mock()
+            device.shell.return_value = good
+            self.assertEqual(iso.instrument_survivor(device, mode)['ordered_samples'], 106000)
+            for bad in ['0,0', '48000,8', '47999,0', '0,4', '48000,0,0']:
+                device.shell.return_value = good.replace(counts + '\n', bad + '\n')
+                with self.assertRaises(es.Fail):
+                    iso.instrument_survivor(device, mode)
+
     def test_controller_requires_secondary_media_continuation_and_saved_picture(self):
         good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=BOTH_SAVED,true,4600000,720x1280\n'
                 'INSTRUMENTATION_STATUS: iso_both=30,25,22,500000,48000,198000,96000\n'

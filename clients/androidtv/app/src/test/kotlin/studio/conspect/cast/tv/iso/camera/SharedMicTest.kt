@@ -2,11 +2,40 @@ package studio.conspect.cast.tv.iso.camera
 
 import org.junit.Assert.*
 import org.junit.Test
+import studio.conspect.cast.tv.iso.beginIsoHandoff
 
 class SharedMicTest {
     private var denied: IsoReason? = null
     private val mic = MicBuffer(withIso = true) { denied }.apply { check(start()) }
     private val out = ShortArray(960)
+
+    @Test fun handoffAfterMicRevocationSealsOnlyRecordingAndKeepsVideo() {
+        mic.offer(shortArrayOf(12), 1)
+        mic.stopLive()
+        var replacements = 0
+        assertTrue(beginIsoHandoff(true, mic.liveAllowed(), { replacements++; true }, { error("video still needed") }))
+        assertEquals(1, replacements)
+        assertEquals(1L, mic.sealIso())
+        assertEquals(MicChunk(0, 1), mic.pollIso(out))
+        assertNull(mic.poll(out))
+        assertEquals(IsoReason.STOPPED, mic.reason)
+    }
+
+    @Test fun handoffAfterVideoLossClosesCameraWithoutRestartingItOrStoppingMic() {
+        mic.offer(shortArrayOf(3), 1)
+        var closes = 0
+        assertTrue(beginIsoHandoff(false, mic.liveAllowed(), { error("no active video") }, { closes++ }))
+        assertEquals(1, closes)
+        assertEquals(1L, mic.sealIso())
+        mic.stopIso()
+        assertTrue(mic.offer(shortArrayOf(4), 1))
+        assertEquals(MicChunk(1, 1), mic.poll(out))
+    }
+
+    @Test fun rejectedReplacementAndNoRemainingConsumerNeverImplicitlyCloseCamera() {
+        assertFalse(beginIsoHandoff(true, true, { false }, { error("no fallback") }))
+        assertFalse(beginIsoHandoff(false, false, { error("not active") }, { error("ordinary stop required") }))
+    }
 
     @Test fun noImplicitIsoOrLaterAttachment() {
         val single = MicBuffer { null }

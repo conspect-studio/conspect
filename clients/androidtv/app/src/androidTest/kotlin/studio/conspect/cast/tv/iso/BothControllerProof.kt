@@ -14,8 +14,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal enum class Survivor { MIC, VIDEO }
+
 /** Disposable synthetic backend run. Never activate sharing from a release screen. */
-internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, decode: (File) -> String) {
+internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, survivor: Survivor? = null, decode: (File) -> String) {
+    require(isoFirst || survivor == null)
     val ins = InstrumentationRegistry.getInstrumentation()
     val context = ins.targetContext
     val controller = IsoController.get(context)
@@ -66,30 +69,49 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, deco
                 scenario.onActivity { check(checkNotNull(controller.latestPeak()) in 0..32768) }
                 val evidence: String
                 if (isoFirst) {
+                    when (survivor) {
+                        Survivor.MIC -> sink.detach()
+                        Survivor.VIDEO -> capture.stopLiveMic()
+                        null -> Unit
+                    }
                     scenario.onActivity {
                         check(controller.stopIsoKeepingLive())
                         check(controller.latestPeak() == null)
                     }
                     check(published.await(60, SECONDS) && publishedId != null)
                     val frozen = capture.orderedSamples
-                    val initial = sink.decodedCount()
+                    val initial = if (survivor == Survivor.MIC) 0 else sink.decodedCount()
                     var after = 0L
                     val timeout = SystemClock.elapsedRealtime() + 15_000
-                    while (after < 48_000 || sink.decodedCount() - initial < 5) {
+                    while ((survivor != Survivor.VIDEO && after < 48_000) ||
+                        (survivor != Survivor.MIC && sink.decodedCount() - initial < 5)) {
                         check(closed.count > 0 && SystemClock.elapsedRealtime() < timeout)
+                        sink.assertGate(survivor != Survivor.MIC)
+                        if (survivor == Survivor.VIDEO) check(!capture.micAllowed())
                         after += capture.poll(pcm)?.count ?: 0
                         pcm.fill(0)
                         SystemClock.sleep(3)
                     }
-                    capture.stopLiveMic()
-                    val videoOnly = sink.decodedCount()
-                    while (sink.decodedCount() - videoOnly < 5) {
-                        check(!capture.micAllowed() && capture.poll(pcm) == null)
-                        check(SystemClock.elapsedRealtime() < timeout)
-                        SystemClock.sleep(5)
+                    if (survivor == null) {
+                        capture.stopLiveMic()
+                        val videoOnly = sink.decodedCount()
+                        while (sink.decodedCount() - videoOnly < 5) {
+                            check(!capture.micAllowed() && capture.poll(pcm) == null)
+                            check(SystemClock.elapsedRealtime() < timeout)
+                            SystemClock.sleep(5)
+                        }
+                        evidence = "$live,$frozen,$after,${videoOnly - initial},${sink.decodedCount() - videoOnly}"
+                    } else {
+                        val frames = if (survivor == Survivor.MIC) {
+                            sink.sourceCounters() // Require the previously detached video route to remain quiet.
+                            0
+                        } else {
+                            check(!capture.micAllowed() && capture.poll(pcm) == null && after == 0L)
+                            sink.decodedCount() - initial
+                        }
+                        evidence = "$live,$frozen,$after,$frames"
                     }
                     check(capture.orderedSamples == frozen)
-                    evidence = "$live,$frozen,$after,${videoOnly - initial},${sink.decodedCount() - videoOnly}"
                     scenario.onActivity { controller.stop() }
                 } else {
                     capture.stopLiveMic()
@@ -133,9 +155,9 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, deco
                 }
                 check(verified.await(30, SECONDS))
                 ins.sendStatus(2, Bundle().apply {
-                    val tag = if (isoFirst) "BOTH_ISO_FIRST" else "BOTH_SAVED"
+                    val tag = survivor?.let { "KEEP_${it.name}" } ?: if (isoFirst) "BOTH_ISO_FIRST" else "BOTH_SAVED"
                     putString("iso_result", "$tag,true,${checkNotNull(decoded)}")
-                    putString(if (isoFirst) "iso_handoff" else "iso_both", evidence)
+                    putString(if (survivor != null) "iso_survivor" else if (isoFirst) "iso_handoff" else "iso_both", evidence)
                 })
             } finally {
                 foreground.set(false)

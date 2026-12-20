@@ -8,6 +8,16 @@ import studio.conspect.cast.tv.iso.camera.*
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Do not replace a rejected video handoff with a whole-camera stop. Only close
+ * the camera here if its secondary consumer has already been revoked. */
+internal fun beginIsoHandoff(videoActive: Boolean, micActive: Boolean,
+    replaceVideo: () -> Boolean, closeCamera: () -> Unit): Boolean {
+    if (videoActive) return replaceVideo()
+    if (!micActive) return false
+    closeCamera()
+    return true
+}
+
 /** One explicitly selected camera + mic for ISO and two local, independently revocable
  * consumers. The surface owner keeps draining until terminal closure. No transport. */
 internal class LocalBothCapture(context: Context, private val video: LocalLiveVideo,
@@ -48,6 +58,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         private var detached: IsoResult? = null
         private var handoff: ((BothResult) -> Unit)? = null
         private var reported = false
+        private var closingCameraForIso = false
 
         override fun latestPeak() = if (reason == null && handoff == null) source?.isoPeak() else null
 
@@ -56,6 +67,9 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
                 onStartRequested = ::beginAudio, preview = preview,
                 onStarted = { if (reason == null && writer != null) started() }) {
                 camera = it
+                // Mic-only continuation has no replacement camera sequence. The file is
+                // ready only when the ordinary camera close reports recorder release.
+                if (closingCameraForIso) detached = it
                 if (reason == null && (handoff == null || it.reason != IsoReason.STOPPED)) request(IsoReason.ERROR)
                 join()
             }
@@ -85,8 +99,10 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
 
         override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
             val encoder = writer ?: return false
-            if (done || reason != null || handoff != null || !micAllowed() || !video.acceptingFrames) return false
-            if (!recorder.stopIsoKeepingLive { detached = it; join() }) return false
+            if (done || reason != null || handoff != null || !foreground() || source?.isoAllowed() != true) return false
+            if (!beginIsoHandoff(video.acceptingFrames, micAllowed(),
+                    replaceVideo = { recorder.stopIsoKeepingLive { detached = it; join() } },
+                    closeCamera = { closingCameraForIso = true; recorder.stop() })) return false
             handoff = saved
             boundary = encoder.stop()
             if (boundary == null) request(IsoReason.ERROR)

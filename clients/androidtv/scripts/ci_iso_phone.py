@@ -314,6 +314,25 @@ def instrument_handoff(device: cs.OwnedDevice) -> dict:
                 decoded_after_save=frames, decoded_after_mic_stop=video_only)
 
 
+def instrument_survivor(device: cs.OwnedDevice, mode: str) -> dict:
+    if mode not in ('mic', 'video'):
+        raise cc.fail('unknown remaining track')
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
+                          '-e', 'sharedMux', f'keep-{mode}', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                          timeout=240)
+    take, = parse_takes(output, True, [f'KEEP_{mode.upper()}'])
+    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_survivor=([^\r\n]*)', output, re.M)
+    if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){3}[0-9]{1,9}', rows[0]):
+        raise cc.fail('missing remaining track evidence')
+    live, frozen, audio, video = map(int, rows[0].split(','))
+    continued = (audio >= 48000 and video == 0) if mode == 'mic' else (audio == 0 and video >= 5)
+    if not (48000 <= live <= frozen and continued):
+        raise cc.fail('unexpected remaining track activity')
+    return dict(take=take, live_before_stop=live, ordered_samples=frozen,
+                live_after_save=audio, decoded_after_save=video)
+
+
 def instrument_controller(device: cs.OwnedDevice) -> dict:
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
@@ -504,6 +523,8 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             result['shared_mux'] = instrument_mux(device)
             result['both_controller'] = instrument_controller(device)
             result['both_iso_first'] = instrument_handoff(device)
+            result['keep_mic'] = instrument_survivor(device, 'mic')
+            result['keep_video'] = instrument_survivor(device, 'video')
         # Last on this disposable AVD. Never restore the revoked permission.
         result['permission_loss'] = instrument_active_restart(device, revoke='mic' if audio else 'camera')
         return result
