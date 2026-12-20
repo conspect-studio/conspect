@@ -54,6 +54,17 @@ private fun ActivityScenario<ShellActivity>.reviewSensors(expected: CaptureChoic
     check(submitted)
 }
 
+// CompoundButton toggles before dispatching a click. Without an OnClickListener the
+// return value can be false even though the checked-change callback already ran.
+internal fun Switch.clickChoiceOnce() {
+    check(isEnabled && isClickable && isShown)
+    val before = isChecked
+    val label = text.toString().removeSuffix(if (before) " · On" else " · Off")
+    check(label != text.toString())
+    performClick()
+    check(isChecked != before && text.toString() == label + (if (before) " · Off" else " · On"))
+}
+
 internal fun ActivityScenario<ShellActivity>.clickVisible(label: String, toggle: Boolean = false) {
     val ins = InstrumentationRegistry.getInstrumentation()
     fun View.controls(): List<View> = buildList {
@@ -76,7 +87,7 @@ internal fun ActivityScenario<ShellActivity>.clickVisible(label: String, toggle:
                 val bounds = android.graphics.Rect(0, 0, control.width, control.height)
                 if (control.requestRectangleOnScreen(bounds, true)) return@onActivity
                 check(control.getGlobalVisibleRect(bounds) && bounds.height() == control.height && bounds.width() == control.width)
-                check(control.performClick())
+                if (control is Switch) control.clickChoiceOnce() else check(control.performClick())
                 clicked = true
             }
             if (!clicked) SystemClock.sleep(50)

@@ -294,7 +294,10 @@ class IsoLibraryReviewTest {
     private fun View.click(): Boolean {
         if (!isLaidOut || !isEnabled) return false
         if (requestRectangleOnScreen(Rect(0, 0, width, height), true)) return false
-        return fullyVisible() && performClick()
+        if (!fullyVisible()) return false
+        if (this !is Switch) return performClick()
+        clickChoiceOnce()
+        return true
     }
 
     private fun await(root: View, dialog: Boolean = false, action: (List<View>) -> Boolean) {
