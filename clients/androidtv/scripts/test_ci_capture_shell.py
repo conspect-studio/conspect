@@ -1309,11 +1309,11 @@ def full_record(form: str, staged: pathlib.Path) -> dict:
     observed = {"ui_mode_type": 4 if tv else 1, "smallest_width_dp": 800 if form == "tablet" else 411}
     extra = {"accept_input_instrumentation": cs.input_evidence(input_cases(), "b" * 64)} if form == "tv" else {}
     return extra | {"head_sha": "a" * 40, "run_url": "u", "form_factor": form, "observed_device": observed, "launcher": cs.launcher_evidence(form),
-            "release_build": {"version_code": "1", "version_name": "0.1.0", "variant": "release", "debuggable": False, "target_sdk": 35,
+            "release_build": {"version_code": "1", "version_name": "0.1.0", "variant": "release", "debuggable": False, "target_sdk": 36,
                               "signer": cs.TEST_SIGNER, "play_build": False, "test_certificate_sha256": "1" * 64,
                               "unsigned_apk_sha256": "2" * 64, "signed_apk_sha256": "3" * 64,
                               "fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": 1},
-            "debug_build": {"variant": cs.DEBUG_VARIANT, "apk_sha256": "4" * 64, "target_sdk": 35},
+            "debug_build": {"variant": cs.DEBUG_VARIANT, "apk_sha256": "4" * 64, "target_sdk": 36},
             "system_image": {"a": "b"}, "emulator_revision": "1", "device": {"a": "b"}, "screenshots": shots,
             "not_claimed": ["x"]}
 
@@ -1330,13 +1330,24 @@ class TargetSdkTests(unittest.TestCase):
         with self.assertRaises(cs.es.Fail):
             cs.apk_target(header.replace(cs.es.APP_ID, "other.app") + "targetSdkVersion:'36'")
 
+    def test_unified_mobile_floor_includes_tv(self):
+        for form in ("phone", "tablet", "tv"):
+            with mock.patch.object(pathlib.Path, "write_bytes"):
+                record = full_record(form, pathlib.Path("unused"))
+            shots = {s["file"]: s for s in record["screenshots"]}
+            cs.require_builds(record, form, shots)
+            for key in ("release_build", "debug_build"):
+                record[key]["target_sdk"] = 35
+            with self.assertRaises(cs.es.Fail, msg=form):
+                cs.require_builds(record, form, shots)
+
     def test_both_variants_must_report_the_same_positive_target(self):
         with mock.patch.object(pathlib.Path, "write_bytes"):
             record = full_record("phone", pathlib.Path("unused"))
         shots = {s["file"]: s for s in record["screenshots"]}
         cs.require_builds(record, "phone", shots)
         for variant in ("release_build", "debug_build"):
-            for target in (None, True, 36, "35", 0):
+            for target in (None, True, 35, 37, "36", 0):
                 build = record[variant].copy()
                 if target is None:
                     del build["target_sdk"]
