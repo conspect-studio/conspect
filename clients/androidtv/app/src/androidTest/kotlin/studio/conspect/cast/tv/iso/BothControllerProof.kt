@@ -113,6 +113,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 }
                 val evidence: String
                 var stall: String? = null
+                var afterPcm: String? = null
                 if (isoFirst) {
                     when (survivor) {
                         Survivor.MIC, Survivor.LIVE_ONLY -> { stop(Stop.VIDEO); sink.awaitDetached() }
@@ -130,15 +131,27 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     val frozen = capture.orderedSamples
                     val initial = if (micSurvives) 0 else sink.decodedCount()
                     var after = 0L
+                    var boundary = -1L
+                    var lastEnd = -1L
                     val timeout = SystemClock.elapsedRealtime() + 15_000
                     while (((survivor == null || micSurvives) && after < 48_000) ||
                         (!micSurvives && sink.decodedCount() - initial < 5)) {
                         check(closed.count > 0 && SystemClock.elapsedRealtime() < timeout)
                         sink.assertGate(!micSurvives)
                         if (survivor == Survivor.VIDEO || recordOnly) check(!capture.micAllowed())
-                        after += capture.poll(pcm)?.count ?: 0
+                        capture.poll(pcm)?.let { chunk ->
+                            check(survivor == null || micSurvives)
+                            check(chunk.first >= lastEnd && chunk.count in 1..pcm.size)
+                            lastEnd = chunk.first + chunk.count
+                            // The latest slot may predate publication. Discard it and count only later offers.
+                            if (boundary < 0) boundary = lastEnd else after += chunk.count
+                        }
                         pcm.fill(0)
                         SystemClock.sleep(3)
+                    }
+                    if (survivor == null || micSurvives) {
+                        check(boundary > live && boundary >= frozen && lastEnd - boundary >= after)
+                        afterPcm = "$boundary,$lastEnd"
                     }
                     if (survivor == null) {
                         check(checkNotNull(capture.livePeak()) in 0..32768)
@@ -239,6 +252,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     val tag = survivor?.let { "KEEP_${it.name}" } ?: if (isoFirst) "BOTH_ISO_FIRST" else "BOTH_SAVED"
                     putString("iso_result", "$tag,${!silent},${checkNotNull(decoded)}")
                     stall?.let { putString("iso_pcm_stall", it) }
+                    afterPcm?.let { putString("iso_after_pcm", it) }
                     putString(if (survivor != null) "iso_survivor" else if (isoFirst) "iso_handoff" else "iso_both", evidence)
                 })
             } finally {
