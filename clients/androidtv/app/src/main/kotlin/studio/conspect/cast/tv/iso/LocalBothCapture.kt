@@ -12,11 +12,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class SilentRoute(private val stopMic: () -> Unit, private val finished: (IsoResult) -> Unit) {
     private var micOpen = false
     private var stopping = false
-    private var camera: IsoResult? = null
+    @Volatile private var camera: IsoResult? = null
     private var saved: ((BothResult) -> Unit)? = null
     private var reported = false
     private var done = false
 
+    fun cameraClosedCleanly() = camera.cleanStop()
     fun micStarted() { check(!stopping && camera == null); micOpen = true }
     fun micClosed() { micOpen = false; join() }
     fun stop() {
@@ -42,6 +43,9 @@ internal class SilentRoute(private val stopMic: () -> Unit, private val finished
         finished(result)
     }
 }
+
+// Only apply to the terminal CameraRun result. A close timeout reports ERROR.
+private fun IsoResult?.cleanStop() = this != null && reason == IsoReason.STOPPED && releaseConfirmed
 
 /** The MP4 writer never receives microphone data. A separately selected microphone
  * can only populate the revocable latest-chunk consumer, not an ordered queue. */
@@ -78,6 +82,7 @@ internal class SilentVideoCapture(context: Context, private val video: LocalLive
                 }
             }, onFinished = route::cameraClosed)
         return object : IsoStop {
+            override fun cameraClosedCleanly() = route.cameraClosedCleanly()
             override fun request(reason: IsoReason) {
                 stopLiveMic()
                 route.stop()
@@ -143,7 +148,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         val finished: (BothResult) -> Unit) : IsoStop {
         private lateinit var recorder: LocalIsoRecorder
         private var reason: IsoReason? = null
-        private var camera: IsoResult? = null
+        @Volatile private var camera: IsoResult? = null
         private var audio: SharedWriter.Result? = null
         private var micClosed = false
         private var micClean = false
@@ -155,6 +160,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         private var reported = false
         private var closingCameraForIso = false
 
+        override fun cameraClosedCleanly() = camera.cleanStop()
         override fun latestPeak() = if (reason == null && handoff == null) source?.isoPeak() else null
 
         fun begin(cameraId: String) {

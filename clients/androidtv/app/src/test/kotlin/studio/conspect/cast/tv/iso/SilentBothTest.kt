@@ -15,11 +15,14 @@ class SilentBothTest {
     private val timers = ArrayDeque<Runnable>()
     private var free = 200L * 1024 * 1024
     private var camera = true
+    private var cameraClosed = false
+    private var micAllowed = true
     private var visible = true
     private val store by lazy { IsoClipStore(folder.root, usableBytes = { free }) { _, mic -> !mic } }
     private val controller by lazy {
         IsoController({ store }, { free }, { mic -> camera && !mic }, { 40L },
-            { jobs.add(it) }, { jobs.add(it) }, { timers.add(it) }, audioCovered = { error("unexpected AAC") }) {
+            { jobs.add(it) }, { jobs.add(it) }, { timers.add(it) }, audioCovered = { error("unexpected AAC") },
+            micOnlyPermitted = { micAllowed }) {
             _, _, _ -> error("never fall back to ISO alone")
         }
     }
@@ -37,6 +40,7 @@ class SilentBothTest {
         closed = finished
         started()
         object : IsoStop {
+            override fun cameraClosedCleanly() = cameraClosed
             override fun request(reason: IsoReason) { stops.add(reason) }
             override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
                 detached = saved
@@ -46,6 +50,29 @@ class SilentBothTest {
     }
     private fun result() = IsoResult(output, IsoReason.STOPPED, true, true)
     private fun save() = detached(BothResult(result(), true) { _, _, _ -> error("no mux") })
+
+    @Test fun fileCallbackAndUncertainCameraCloseCannotReleaseCameraRequirement() {
+        for ((reason, released) in listOf(IsoReason.STOPPED to true, IsoReason.STOPPED to false, IsoReason.ERROR to true)) {
+            val route = SilentRoute({}, {})
+            route.micStarted()
+            route.handoff {}
+            val file = folder.newFile()
+            route.fileClosed(IsoResult(file, IsoReason.STOPPED, true, true))
+            assertFalse(route.cameraClosedCleanly())
+            route.cameraClosed(IsoResult(file, reason, true, released))
+            assertEquals(reason == IsoReason.STOPPED && released, route.cameraClosedCleanly())
+        }
+    }
+
+    @Test fun silentRecordingLeavesOnlyLiveMicGrantAfterCameraClosure() {
+        start(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        cameraClosed = true; camera = false; save(); drain()
+        controller.permissionsChanged(); assertTrue(stops.isEmpty())
+        micAllowed = false; controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        closed(result()); drain(); assertFalse(controller.busy)
+        assertEquals(false, store.list().single().microphone)
+    }
 
     @Test fun noMicPermissionOrAudioWriterAndOnePublication() {
         start(); drain()

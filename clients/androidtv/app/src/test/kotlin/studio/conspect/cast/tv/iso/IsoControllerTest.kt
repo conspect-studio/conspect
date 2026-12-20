@@ -33,7 +33,7 @@ class IsoControllerTest {
     }
     private val controller by lazy {
         IsoController({ store }, { check(!readFails); free }, { allowed && (!it || audioAllowed) }, { clock }, { disk.add(it) }, { main.add(it) },
-            { timers.add(it) }, audioCovered = { covered() }) { options, started, finished ->
+            { timers.add(it) }, audioCovered = { covered() }, micOnlyPermitted = { audioAllowed }) { options, started, finished ->
             val session = Session(options, started, finished)
             sessions.add(session)
             object : IsoStop {
@@ -54,6 +54,7 @@ class IsoControllerTest {
     private lateinit var captureAllowed: () -> Boolean
     private var handoff: ((BothResult) -> Unit)? = null
     private var canDetach = true
+    private var cameraClosed = false
     private lateinit var inputs: IsoClipStore.SharedTake
     private var joins = 0
     private fun both(): TakeStops? {
@@ -67,6 +68,7 @@ class IsoControllerTest {
             captureAllowed = enabled
             started()
             object : IsoStop {
+                override fun cameraClosedCleanly() = cameraClosed
                 override fun request(reason: IsoReason) { stops.add(reason) }
                 override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
                     if (!canDetach) return false
@@ -86,6 +88,28 @@ class IsoControllerTest {
             joins++
             out.writeText(v.readText() + a.readText())
         })
+    }
+
+    @Test fun cameraGrantNoLongerNeededOnlyAfterCleanCameraCloseDuringHandoff() {
+        both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        allowed = false
+        assertFalse(captureAllowed())
+        cameraClosed = true
+        controller.permissionsChanged()
+        assertTrue(stops.isEmpty() && captureAllowed())
+        visible = false; assertFalse(captureAllowed()); visible = true
+        finishBoth(partial = true); drain()
+        assertTrue(captureAllowed())
+        audioAllowed = false; controller.permissionsChanged()
+        assertFalse(captureAllowed())
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(); drain(); assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+    }
+
+    @Test fun cameraCloseWithoutHandoffDoesNotRelaxCaptureChecks() {
+        both(); drain(); cameraClosed = true; allowed = false
+        assertFalse(captureAllowed()); controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
     }
 
     @Test fun outdatedStopsCannotAffectAnotherTakeOrBindToBusyRecorder() {
