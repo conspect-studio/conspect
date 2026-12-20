@@ -3292,6 +3292,30 @@ mod tests {
         assert_eq!(a.slot.work().unwrap().published, 3);
     }
 
+    fn first_me_frame_ready(store: &TileStore<Nv12Image>) -> bool {
+        // Single offered tick, no replacement or clear. Observe the ring we
+        // will assert against, without advancing its latch while waiting.
+        store.sequence() > 0 && store.peek_picture(tick(0).pts).is_some()
+    }
+
+    #[test]
+    fn latest_slot_alone_does_not_complete_me_ring_publication() {
+        let store = TileStore::<Nv12Image>::with_defaults("layout:wall");
+        let frame = Arc::new(gradient(32, 32, canvas().color));
+        // Reproduce the intermediate state of publish_arc_with_source_time:
+        // the slot has advanced but the media-time ring is still empty.
+        store.slot().publish_arc(Arc::clone(&frame));
+        assert_eq!(store.sequence(), 1);
+        assert!(store.read_at(tick(0).pts).frame().is_none());
+        assert!(!first_me_frame_ready(&store));
+        store.publish_arc(Arc::clone(&frame), tick(0).pts);
+        assert!(first_me_frame_ready(&store));
+        assert!(Arc::ptr_eq(
+            &frame,
+            store.read_at(tick(0).pts).frame().unwrap()
+        ));
+    }
+
     #[test]
     fn equal_render_body_shares_across_independent_revisions_and_arcs() {
         let body = wall_body(7, vec![cell(0., 0., 0.5, 0.5, "cam")]);
@@ -3320,7 +3344,7 @@ mod tests {
         cam.publish(source, tick(0).pts);
         tx.offer(tick(0));
         assert!(wait_for(
-            || first_slot.latest.load().is_some() && layout_store.sequence() > 0
+            || first_slot.latest.load().is_some() && first_me_frame_ready(&layout_store)
         ));
         let output = first_slot.latest.load().unwrap();
         let me_read = layout_store.read_at(tick(0).pts);
