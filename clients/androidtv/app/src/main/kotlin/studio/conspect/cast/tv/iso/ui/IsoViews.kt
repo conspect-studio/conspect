@@ -88,6 +88,11 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
     }
     fun top() { scroll.post { scroll.scrollTo(0, 0) } }
 
+    fun pinnedStatus() = box().also {
+        it.setPadding(dp(20), dp(8), dp(20), dp(8))
+        actions.addView(it, 0, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+    }
+
     private fun shape(fill: Int, stroke: Int = EDGE, radius: Int = 14, width: Int = 1) =
         GradientDrawable().apply {
             setColor(fill)

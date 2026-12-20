@@ -32,7 +32,6 @@ internal fun ActivityScenario<ShellActivity>.reviewShareOnly(submit: (ShellActiv
 
 private fun ActivityScenario<ShellActivity>.reviewSensors(expected: CaptureChoice.Selection,
     submit: (ShellActivity, CaptureChoice.Selection) -> Unit) {
-    val ins = InstrumentationRegistry.getInstrumentation()
     var submitted = false
     onActivity { host ->
         val camera = if (expected.shareCamera) "rear camera" else ""
@@ -42,11 +41,26 @@ private fun ActivityScenario<ShellActivity>.reviewSensors(expected: CaptureChoic
             submit(host, selection)
         }.show()
     }
+    if (expected.shareCamera) clickVisible("Share rear camera · Off", true)
+    if (expected.saveCamera) clickVisible("Save rear camera here · Off", true)
+    if (expected.shareMic) clickVisible("Share microphone · Off", true)
+    if (expected.recordMic) clickVisible("Record microphone · Off", true)
+    clickVisible(when {
+        expected.saveCamera -> "Start sharing and recording"
+        expected.shareCamera && expected.shareMic -> "Share camera and microphone"
+        expected.shareCamera -> "Share camera"
+        else -> "Share microphone"
+    }, false)
+    check(submitted)
+}
+
+internal fun ActivityScenario<ShellActivity>.clickVisible(label: String, toggle: Boolean = false) {
+    val ins = InstrumentationRegistry.getInstrumentation()
     fun View.controls(): List<View> = buildList {
         add(this@controls)
         if (this@controls is ViewGroup) repeat(childCount) { addAll(getChildAt(it).controls()) }
     }
-    fun focusedClick(label: String, toggle: Boolean) {
+    run {
         val deadline = SystemClock.elapsedRealtime() + 8_000
         var clicked = false
         while (!clicked) {
@@ -62,21 +76,10 @@ private fun ActivityScenario<ShellActivity>.reviewSensors(expected: CaptureChoic
                 val bounds = android.graphics.Rect(0, 0, control.width, control.height)
                 if (control.requestRectangleOnScreen(bounds, true)) return@onActivity
                 check(control.getGlobalVisibleRect(bounds) && bounds.height() == control.height && bounds.width() == control.width)
-                control.performClick()
+                check(control.performClick())
                 clicked = true
             }
             if (!clicked) SystemClock.sleep(50)
         }
     }
-    if (expected.shareCamera) focusedClick("Share rear camera · Off", true)
-    if (expected.saveCamera) focusedClick("Save rear camera here · Off", true)
-    if (expected.shareMic) focusedClick("Share microphone · Off", true)
-    if (expected.recordMic) focusedClick("Record microphone · Off", true)
-    focusedClick(when {
-        expected.saveCamera -> "Start sharing and recording"
-        expected.shareCamera && expected.shareMic -> "Share camera and microphone"
-        expected.shareCamera -> "Share camera"
-        else -> "Share microphone"
-    }, false)
-    check(submitted)
 }
