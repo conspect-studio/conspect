@@ -16,7 +16,7 @@ android {
     defaultConfig {
         applicationId = "studio.conspect.cast.tv"
         minSdk = 23
-        targetSdk = 35
+        targetSdk = 36
         versionCode = releaseVersionCode.get()
         versionName = releaseVersionName.get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

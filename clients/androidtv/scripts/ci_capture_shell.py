@@ -1837,8 +1837,8 @@ def require_builds(record: dict, form: str, shots: dict) -> None:
     release, debug = record["release_build"], record["debug_build"]
     require_typed(release, RELEASE_KEYS | {"target_sdk": int}, "release_build")
     require_typed(debug, {"variant": str, "apk_sha256": str, "target_sdk": int}, "debug_build")
-    if not 1 <= release["target_sdk"] == debug["target_sdk"] <= 999:
-        raise cc.fail("missing or inconsistent APK target SDK")
+    if not 36 <= release["target_sdk"] == debug["target_sdk"] <= 999:
+        raise cc.fail("APK targets must match and meet the unified mobile floor (36)")
     hashes = [release["test_certificate_sha256"], release["unsigned_apk_sha256"], release["signed_apk_sha256"], debug["apk_sha256"]]
     if (release["variant"] != "release" or release["debuggable"] or release["play_build"] or release["signer"] != TEST_SIGNER
             or release["fixture_in_dex_or_manifest"] or debug["variant"] != DEBUG_VARIANT
