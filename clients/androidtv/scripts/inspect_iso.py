@@ -180,7 +180,7 @@ def _picture_runs(source, expected):
     return dict(identical_adjacent_pairs=pairs, longest_identical_run_frames=longest)
 
 
-def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictures=False):
+def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictures=False, require_ordered_video=False):
     if require_signal and not mic:
         raise ValueError('signal check requires microphone audio')
     if minimum_span is not None and (type(minimum_span) is not int or minimum_span <= 0):
@@ -236,6 +236,22 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
     result.update(identical_adjacent_pairs=None, longest_identical_run_frames=None)
     if compare_pictures:
         result.update(_picture_runs(source, pictures.count))
+    result['video_packet_order_violations'] = None
+    if require_ordered_video:
+        # SharedMux checks extractor presentation timestamps in packet order,
+        # not the potentially reordered frames returned by a decoder.
+        previous = -1
+        packets = violations = 0
+        for line in _lines(probe + ['packet=pts:packet_side_data=', '-select_streams', 'v:0']):
+            if not line:
+                continue
+            pts = int(dict(field.split('=', 1) for field in line.split('|') if field)['pts'])
+            violations += pts < 0 or pts <= previous
+            previous = pts
+            packets += 1
+        if packets != pictures.count:
+            raise ValueError('cannot compare packet and picture sequences')
+        result['video_packet_order_violations'] = violations
     return result
 
 
@@ -244,18 +260,20 @@ def main():
     parser.add_argument('--audio', required=True, choices=('silent', 'mic'))
     parser.add_argument('--require-signal', action='store_true', help='require a decoded peak of at least -40 dBFS during the picture span')
     parser.add_argument('--compare-pictures', action='store_true', help='count adjacent identical decoded pictures (extra decode)')
+    parser.add_argument('--require-ordered-video', action='store_true', help='require nonnegative strictly increasing video packet PTS')
     parser.add_argument('--min-span-seconds', type=int, help='minimum first-to-last decoded picture span, whole seconds')
     parser.add_argument('clip', type=Path)
     args = parser.parse_args()
     try:
         result = inspect(args.clip, args.audio == 'mic', args.min_span_seconds, require_signal=args.require_signal,
-                         compare_pictures=args.compare_pictures)
+                         compare_pictures=args.compare_pictures, require_ordered_video=args.require_ordered_video)
     except (OSError, ValueError, RuntimeError, KeyError, ZeroDivisionError):
         print('Inspection failed: check the local export, expected profile and FFmpeg tools.', file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))
     return 0 if (result['cadence_in_target'] and result['audio_coverage_ok'] is not False
                  and result['indexed_pictures'] in (None, result['pictures'])
+                 and result['video_packet_order_violations'] in (None, 0)
                  and result['minimum_span_met'] is not False and result['signal_detected'] is not False) else 1
 
 

@@ -103,6 +103,18 @@ or half the span uncovered, whichever is smaller, fails. Inspect even smaller
 gaps. Silent samples still count as covered. Check intended duration, orientation,
 actual sound, synchronization, recovery and receiver output independently.
 
+For a silent offline export from the same camera profile, optionally add
+`--require-ordered-video` to screen for incompatibility with the shared AAC
+remux path. `video_packet_order_violations` counts video packets with negative
+PTS or PTS no greater than the preceding packet's (one count per packet).
+It is `null` without the flag. A nonzero count returns 1; missing PTS or a
+packet count unequal to the decoded picture count returns 2. Reordered AVC
+(for example B pictures) can play perfectly yet fail this check. Do not
+disqualify offline playback on that basis. The current shared mux requires
+increasing input PTS; investigate that profile before qualifying Both. Neither
+FFmpeg packet order nor an offline take proves Android extractor behavior or
+the encoder configuration during simultaneous capture.
+
 For mic takes, `audio_gap_count` counts distinct uncovered intervals, including
 leading and trailing gaps. `max_audio_gap_us_ceil` rounds the longest up to whole
 microseconds. Both are zero for complete coverage and `null` without an audio
