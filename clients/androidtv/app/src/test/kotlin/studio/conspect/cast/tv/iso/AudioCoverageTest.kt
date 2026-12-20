@@ -43,6 +43,18 @@ class AudioCoverageTest {
         assertFalse(coverage.covered())
     }
 
+    @Test fun overlappingPacketsCannotPayForRoundingAcrossThirtyMinutes() {
+        val coverage = AudioCoverage()
+        coverage.video(0)
+        coverage.video(1_800_000_000L)
+        repeat(84_350) { coverage.audio(450_000L + it * 21_334L) }
+        val tail = 450_000L + 84_349L * 21_334L
+        // Distinct PTS but only two microseconds of new sound, not two full AAC packets.
+        coverage.audio(tail + 1)
+        coverage.audio(tail + 2)
+        assertFalse(coverage.covered())
+    }
+
     @Test fun packetBarelyInsideEitherPictureBoundaryCannotSupplyAWholePacket() {
         for (leading in listOf(true, false)) {
             val coverage = AudioCoverage()
