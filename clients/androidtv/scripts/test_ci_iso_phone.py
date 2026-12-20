@@ -276,6 +276,23 @@ class IsoPhoneTests(unittest.TestCase):
             with self.assertRaises(es.Fail):
                 iso.instrument_survivor(device, 'record_only')
 
+    def test_live_only_microphone_never_enters_the_silent_file(self):
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\n'
+                'INSTRUMENTATION_STATUS: iso_result=KEEP_LIVE_ONLY,false,2300000,720x1280\n'
+                'INSTRUMENTATION_STATUS: iso_survivor=48000,0,48600,0\n'
+                'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(iso.instrument_survivor(device, 'live_only')['live_after_save'], 48600)
+        self.assertIn('virtual-mic', device.shell.call_args.args)
+        for bad in ['47999,0,48600,0', '48000,1,48600,0', '48000,0,47999,0', '48000,0,48600,1']:
+            device.shell.return_value = good.replace('48000,0,48600,0', bad)
+            with self.assertRaises(es.Fail):
+                iso.instrument_survivor(device, 'live_only')
+        device.shell.return_value = good.replace('false', 'true')
+        with self.assertRaises(es.Fail):
+            iso.instrument_survivor(device, 'live_only')
+
     def test_silent_both_requires_no_permission_audio_or_ordered_samples(self):
         good = ('INSTRUMENTATION_STATUS_CODE: 1\n'
                 'INSTRUMENTATION_STATUS: iso_result=KEEP_SILENT,false,2300000,720x1280\n'

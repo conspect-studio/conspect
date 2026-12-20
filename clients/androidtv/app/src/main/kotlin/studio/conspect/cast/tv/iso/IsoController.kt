@@ -174,7 +174,7 @@ internal class IsoController(
         startSingleFile(cameraId, microphone, isForeground, preview, null)
     }
 
-    /** No microphone at either destination. A secondary video surface is required at start. */
+    /** No recording microphone. The secondary consumer enforces its own independent audio choice. */
     fun startSilentBoth(cameraId: String, isForeground: () -> Boolean,
         capture: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop) {
         startSingleFile(cameraId, false, isForeground, null, capture)

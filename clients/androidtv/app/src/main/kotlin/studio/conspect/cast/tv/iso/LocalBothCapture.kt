@@ -8,25 +8,90 @@ import studio.conspect.cast.tv.iso.camera.*
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** The ordinary silent MP4 writer also feeds an independently revocable video surface.
- * No audio gate, track, staging copy or mux worker is involved. */
-internal class SilentVideoCapture(context: Context, private val video: LocalLiveVideo) {
+/** Main-thread join. A secondary microphone never writes the file or delays its handoff. */
+internal class SilentRoute(private val stopMic: () -> Unit, private val finished: (IsoResult) -> Unit) {
+    private var micOpen = false
+    private var stopping = false
+    private var camera: IsoResult? = null
+    private var saved: ((BothResult) -> Unit)? = null
+    private var reported = false
+    private var done = false
+
+    fun micStarted() { check(!stopping && camera == null); micOpen = true }
+    fun micClosed() { micOpen = false; join() }
+    fun stop() {
+        if (!stopping && micOpen) stopMic()
+        stopping = true
+    }
+    fun handoff(callback: (BothResult) -> Unit) { saved = callback }
+    fun fileClosed(result: IsoResult) {
+        if (reported || saved == null) return
+        reported = true
+        saved!!(BothResult(result, false) { _, _, _ -> error("silent take has no audio inputs") })
+    }
+    fun cameraClosed(result: IsoResult) {
+        camera = result
+        fileClosed(result)
+        if (saved == null || result.reason != IsoReason.STOPPED) stop()
+        join()
+    }
+    private fun join() {
+        val result = camera ?: return
+        if (micOpen || done) return
+        done = true
+        finished(result)
+    }
+}
+
+/** The MP4 writer never receives microphone data. A separately selected microphone
+ * can only populate the revocable latest-chunk consumer, not an ordered queue. */
+internal class SilentVideoCapture(context: Context, private val video: LocalLiveVideo, shareMicrophone: Boolean) {
     private val app = context.applicationContext
+    private val revoked = AtomicBoolean(!shareMicrophone)
+    @Volatile private var source: LocalMicSource? = null
+    private var opened = false
+
+    fun stopLiveMic() { revoked.set(true); source?.stopLive() }
+    fun micAllowed() = !revoked.get() && source?.allowed() == true
+    fun poll(out: ShortArray) = if (micAllowed()) source?.poll(out) else null
 
     fun open(options: IsoStart, started: () -> Unit, finished: (IsoResult) -> Unit): IsoStop {
         require(!options.microphone)
+        check(!opened && Looper.myLooper() == Looper.getMainLooper())
+        opened = true
+        val route = SilentRoute(::stopLiveMic, finished)
         val recorder = LocalIsoRecorder.startFromLocalAction(app, options.cameraId, options.output,
-            options.isForeground, video, microphone = false, onStarted = started, onFinished = finished)
+            options.isForeground, video, microphone = false, onStarted = started,
+            onStartRequested = {
+                if (!revoked.get() && options.isForeground()) {
+                    try {
+                        val mic = LocalMicSource.startFromLocalAction(app, options.isForeground) { _, _ ->
+                            revoked.set(true)
+                            route.micClosed()
+                        }
+                        route.micStarted()
+                        source = mic
+                        if (revoked.get()) mic.stopLive()
+                    } catch (_: Exception) { stopLiveMic() }
+                }
+            }, onFinished = route::cameraClosed)
         return object : IsoStop {
-            override fun request(reason: IsoReason) = when (reason) {
-                IsoReason.STOPPED -> recorder.stop()
-                IsoReason.CANCELLED -> recorder.cancel()
-                IsoReason.PERMISSION_LOST -> recorder.permissionsChanged()
-                else -> recorder.foregroundLost()
+            override fun request(reason: IsoReason) {
+                stopLiveMic()
+                route.stop()
+                when (reason) {
+                    IsoReason.STOPPED -> recorder.stop()
+                    IsoReason.CANCELLED -> recorder.cancel()
+                    IsoReason.PERMISSION_LOST -> recorder.permissionsChanged()
+                    else -> recorder.foregroundLost()
+                }
             }
 
-            override fun stopIsoKeepingLive(saved: (BothResult) -> Unit) = recorder.stopIsoKeepingLive {
-                saved(BothResult(it, false) { _, _, _ -> error("silent take has no audio inputs") })
+            override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
+                if (!options.isForeground() || !beginIsoHandoff(video.acceptingFrames, micAllowed(),
+                        replaceVideo = { recorder.stopIsoKeepingLive(route::fileClosed) }, closeCamera = recorder::stop)) return false
+                route.handoff(saved)
+                return true
             }
         }
     }
