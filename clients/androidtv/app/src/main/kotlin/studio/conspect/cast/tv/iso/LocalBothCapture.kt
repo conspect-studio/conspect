@@ -49,6 +49,8 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         private var handoff: ((BothResult) -> Unit)? = null
         private var reported = false
 
+        override fun latestPeak() = if (reason == null && handoff == null) source?.isoPeak() else null
+
         fun begin(cameraId: String) {
             recorder = LocalIsoRecorder.startFromLocalAction(app, cameraId, take.video, foreground, video,
                 onStartRequested = ::beginAudio, preview = preview,

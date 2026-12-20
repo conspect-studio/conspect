@@ -64,6 +64,10 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
     private var filled = 0
     private var total = 0L
     private var sealedAt: Long? = null
+    // Aggregate only admitted ISO samples. No additional PCM storage or UI-side reads.
+    private var windowStart = 0L
+    private var peakAt = 0L
+    private var peak = -1
     private var started = false
     @Volatile var reason: IsoReason? = null
         private set
@@ -96,6 +100,7 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
 
     private fun clearIso(cause: IsoReason) {
         val queue = iso ?: return
+        peak = -1
         queue.clear()
         iso = null
         isoReason = cause
@@ -112,6 +117,7 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
     @Synchronized fun sealIso(): Long? {
         if (iso == null || !started) return null
         if (sealedAt == null) sealedAt = total
+        peak = -1
         if (!live && reason == null) reason = IsoReason.STOPPED
         return sealedAt
     }
@@ -139,16 +145,36 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
         return synchronized(this) { iso?.poll(out) }
     }
 
-    fun offer(input: ShortArray, count: Int): Boolean {
+    fun isoPeak(now: Long): Int? {
+        if (!allowed()) return null
+        return synchronized(this) {
+            if (peak < 0 || now - peakAt !in 0..1000L) null else peak
+        }
+    }
+
+    private fun updatePeak(input: ShortArray, count: Int, now: Long) {
+        if (peak < 0 || now - windowStart !in 0 until 200L) {
+            windowStart = now
+            peak = 0
+        }
+        for (index in 0 until count) peak = maxOf(peak, kotlin.math.abs(input[index].toInt()))
+        peakAt = now
+    }
+
+    fun offer(input: ShortArray, count: Int, now: Long = 0L): Boolean {
         if (!allowed()) return false
         return synchronized(this) {
             if (!started || reason != null) return false
             require(count in 1..latest.size)
-            if (sealedAt == null && iso?.append(input, count) == false) {
-                clearIso(IsoReason.ERROR)
-                if (!live) {
-                    stop(IsoReason.ERROR)
-                    return false
+            val queue = iso
+            if (sealedAt == null && queue != null) {
+                if (queue.append(input, count)) updatePeak(input, count, now)
+                else {
+                    clearIso(IsoReason.ERROR)
+                    if (!live) {
+                        stop(IsoReason.ERROR)
+                        return false
+                    }
                 }
             }
             if (live) {
@@ -213,6 +239,7 @@ internal class LocalMicSource private constructor(
     fun allowed() = buffer.liveAllowed()
     fun stopLive() = buffer.stopLive()
     fun pollIso(out: ShortArray) = buffer.pollIso(out)
+    fun isoPeak() = buffer.isoPeak(SystemClock.elapsedRealtime())
     fun isoAllowed() = buffer.isoAllowed()
     val isoReason get() = buffer.isoReason
     fun sealIso() = buffer.sealIso()
@@ -247,7 +274,7 @@ internal class LocalMicSource private constructor(
                 if (count == 0) {
                     SystemClock.sleep(10)
                 } else {
-                    if (!buffer.offer(samples, count)) break
+                    if (!buffer.offer(samples, count, now)) break
                     samples.fill(0)
                     last = now
                 }

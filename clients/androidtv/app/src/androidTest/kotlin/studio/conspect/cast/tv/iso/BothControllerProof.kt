@@ -62,9 +62,14 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, deco
                     SystemClock.sleep(3)
                 }
                 sink.awaitFrames()
+                // A virtual microphone may be silent; absence and a measured zero differ.
+                scenario.onActivity { check(checkNotNull(controller.latestPeak()) in 0..32768) }
                 val evidence: String
                 if (isoFirst) {
-                    scenario.onActivity { check(controller.stopIsoKeepingLive()) }
+                    scenario.onActivity {
+                        check(controller.stopIsoKeepingLive())
+                        check(controller.latestPeak() == null)
+                    }
                     check(published.await(60, SECONDS) && publishedId != null)
                     val frozen = capture.orderedSamples
                     val initial = sink.decodedCount()
@@ -98,7 +103,12 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, deco
                     }
                     sink.beforeStop()
                     val counters = sink.sourceCounters()
-                    scenario.onActivity { check(controller.freshFreeBytes() != null); controller.stop() }
+                    scenario.onActivity {
+                        check(controller.freshFreeBytes() != null)
+                        check(checkNotNull(controller.latestPeak()) in 0..32768)
+                        controller.stop()
+                        check(controller.latestPeak() == null)
+                    }
                     check(closed.await(60, SECONDS))
                     val total = capture.orderedSamples
                     evidence = "$counters,$live,$total,${total - boundary}"

@@ -8,6 +8,56 @@ class MicBufferTest {
     private val buffer = MicBuffer { denied }
     private val out = ShortArray(960)
 
+    @Test fun isoPeakUsesOnlyAdmittedPrefixAndNeverConsumesEitherRoute() {
+        val shared = MicBuffer(true) { denied }
+        assertTrue(shared.start())
+        assertNull(shared.isoPeak(10))
+        shared.offer(shortArrayOf(-250, 15, 32000), 2, 10)
+        assertEquals(250, shared.isoPeak(10))
+        assertEquals(MicChunk(0, 2), shared.poll(out))
+        assertEquals(MicChunk(0, 2), shared.pollIso(out))
+        shared.stopLive()
+        shared.offer(shortArrayOf(Short.MIN_VALUE), 1, 50)
+        assertEquals(32768, shared.isoPeak(50))
+        shared.offer(shortArrayOf(0), 1, 60)
+        assertEquals(32768, shared.isoPeak(60))
+        shared.offer(shortArrayOf(0), 1, 260)
+        assertEquals(0, shared.isoPeak(260))
+        assertNull(shared.isoPeak(259))
+        assertNull(shared.isoPeak(1261))
+    }
+
+    @Test fun isoPeakCannotLeakLiveOnlyOrPostSealSamples() {
+        assertTrue(buffer.start())
+        buffer.offer(shortArrayOf(99), 1, 10)
+        assertNull(buffer.isoPeak(10))
+        val shared = MicBuffer(true) { denied }
+        assertTrue(shared.start())
+        shared.offer(shortArrayOf(-77), 1, 10)
+        assertEquals(77, shared.isoPeak(10))
+        assertEquals(1L, shared.sealIso())
+        assertNull(shared.isoPeak(10))
+        shared.offer(shortArrayOf(300), 1, 11)
+        assertNull(shared.isoPeak(11))
+        assertEquals(MicChunk(0, 1), shared.pollIso(out))
+        assertEquals(MicChunk(1, 1), shared.poll(out))
+    }
+
+    @Test fun isoPeakIsPurgedOnOverflowOrAccessLoss() {
+        for (overflow in listOf(false, true)) {
+            val shared = MicBuffer(true) { denied }
+            assertTrue(shared.start())
+            shared.offer(shortArrayOf(42), 1, 10)
+            assertEquals(42, shared.isoPeak(10))
+            if (overflow) repeat(64) { shared.offer(shortArrayOf(43), 1, 11) }
+            else denied = IsoReason.FOREGROUND_LOST
+            assertNull(shared.isoPeak(11))
+            denied = null
+            assertNull(shared.isoPeak(11))
+            assertEquals(overflow, shared.liveAllowed())
+        }
+    }
+
     @Test fun defaultClosedAndLatestOnlyWithDiscontinuityVisible() {
         assertNull(buffer.poll(out))
         assertTrue(buffer.start())
