@@ -1019,6 +1019,9 @@ pub(crate) struct BandScratch {
 /// monotonically; steady-state ticks perform no allocation.
 #[derive(Debug, Default)]
 pub(crate) struct ScratchPool {
+    team: Option<rayon_core::ThreadPool>,
+    #[cfg(test)]
+    worker_starts: std::sync::Arc<AtomicU64>,
     /// One [`BandScratch`] per parallel worker band (index-stable across ticks).
     bands: Vec<BandScratch>,
     /// Shared return path for completed output-plane leases. Kept in an `Arc`
@@ -1289,6 +1292,107 @@ fn auto_thread_count_for(available: usize) -> usize {
 #[cfg(test)]
 mod cpu_budget_tests {
     use super::auto_thread_count_for;
+    use super::{composite_core, CanvasColor, LinearRgba, ScratchPool};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn persistent_team_starts_only_at_warmup() -> crate::Result<()> {
+        let mut pool = ScratchPool::default();
+        let frame = |pool: &mut ScratchPool, workers, height| {
+            composite_core(
+                256,
+                height,
+                CanvasColor::default(),
+                LinearRgba::opaque(0.2, 0.1, 0.7),
+                &[],
+                None,
+                pool,
+                workers,
+            )
+        };
+        let held = frame(&mut pool, 1, 258)?;
+        assert_eq!(pool.worker_starts.load(Ordering::Relaxed), 0);
+        let warm = frame(&mut pool, 4, 258)?;
+        assert_eq!(pool.worker_starts.load(Ordering::Relaxed), 4);
+        for i in 0..256 {
+            let workers = match i % 4 {
+                0 => 3,
+                1 => 4,
+                2 => 7,
+                _ => 1,
+            };
+            let height = if i % 5 == 0 { 256 } else { 258 };
+            let current = frame(&mut pool, workers, height)?;
+            assert_eq!(
+                Some(current.y_plane()),
+                held.y_plane().get(..current.y_plane().len())
+            );
+            assert_eq!(
+                Some(current.uv_plane()),
+                held.uv_plane().get(..current.uv_plane().len())
+            );
+        }
+        assert_eq!(held.y_plane(), warm.y_plane());
+        assert_eq!(held.uv_plane(), warm.uv_plane());
+        assert_eq!(pool.worker_starts.load(Ordering::Relaxed), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_failure_joins_peers_and_team_recovers() -> crate::Result<()> {
+        use super::{join_bands, Error};
+        use std::sync::atomic::AtomicUsize;
+        let mut pool = ScratchPool::default();
+        let frame = |scratch: &mut ScratchPool| {
+            composite_core(
+                256,
+                258,
+                CanvasColor::default(),
+                LinearRgba::TRANSPARENT,
+                &[],
+                None,
+                scratch,
+                4,
+            )
+        };
+        let before = frame(&mut pool)?;
+        let Some(team) = pool.team.as_ref() else {
+            return Err(Error::Geometry("missing team".into()));
+        };
+        for earlier_error in [false, true] {
+            let completed = AtomicUsize::new(0);
+            let result = team.install(|| {
+                join_bands(
+                    0,
+                    4,
+                    2,
+                    &mut [0; 14],
+                    &mut [0; 7],
+                    &mut pool.bands,
+                    &|index, _, _, _| {
+                        completed.fetch_add(1, Ordering::Relaxed);
+                        assert_ne!(index, 2, "injected worker panic");
+                        if index == 0 && earlier_error {
+                            return Err(Error::Geometry("first band".into()));
+                        }
+                        Ok(())
+                    },
+                )
+            });
+            let expected = if earlier_error {
+                "first band"
+            } else {
+                "composite worker thread panicked"
+            };
+            assert!(matches!(result,Err(Error::Geometry(message)) if message==expected));
+            assert_eq!(completed.load(Ordering::Relaxed), 4);
+        }
+        let after = frame(&mut pool)?;
+        assert_eq!(before.y_plane(), after.y_plane());
+        assert_eq!(before.uv_plane(), after.uv_plane());
+        assert_eq!(pool.worker_starts.load(Ordering::Relaxed), 4);
+        Ok(())
+    }
 
     #[test]
     fn automatic_worker_count_clamps_to_supported_range() {
@@ -1311,7 +1415,7 @@ mod cpu_budget_tests {
     }
 }
 
-/// Below this many canvas pixels the thread-spawn overhead outweighs the win,
+/// Below this many canvas pixels the parallel dispatch overhead outweighs the win,
 /// so the composite runs serially (also covers tiny placeholder/test canvases).
 const PARALLEL_PIXEL_THRESHOLD: usize = 256 * 256;
 
@@ -1525,7 +1629,7 @@ pub fn composite_reference(
     Nv12Image::new(canvas_w, canvas_h, y_plane, uv_plane, canvas.output_tag())
 }
 
-/// Fan the composite across `workers` scoped threads over even-row-aligned
+/// Fan the composite across up to `workers` jobs over even-row-aligned
 /// bands. `total_pairs` is `canvas_h / 2`; each band owns `pairs_per_band`
 /// chroma row-pairs (= `2 * pairs_per_band` luma rows) of a **disjoint** `&mut`
 /// slice of the Y and UV planes, so there is no shared mutable state and the
@@ -1554,31 +1658,55 @@ fn composite_parallel(
     let y_band_len = pairs_per_band * 2 * w; // 2 luma rows per chroma pair
     let uv_band_len = pairs_per_band * w; // 1 interleaved UV row per chroma pair
 
-    let y_bands = y_plane.chunks_mut(y_band_len);
-    let uv_bands = uv_plane.chunks_mut(uv_band_len);
-
-    // One reusable scratch slot per possible worker band. Split `bands` and the
-    // atomic counter into disjoint borrows before entering the scope: each worker
-    // gets a distinct `&mut BandScratch`; only the lock-free counter is shared.
+    // Fix the team at first parallel warmup. Changes in requested band
+    // count repartition jobs, not the team. No process-global workers.
+    if pool.team.is_none() {
+        let builder = rayon_core::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|index| format!("cpu-band-{index}"));
+        #[cfg(test)]
+        let builder = {
+            let starts = Arc::clone(&pool.worker_starts);
+            builder.spawn_handler(move |thread| {
+                std::thread::Builder::new().spawn(move || thread.run())?;
+                starts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+        };
+        pool.team = Some(
+            builder
+                .build()
+                .map_err(|e| Error::Geometry(format!("composite worker startup: {e}")))?,
+        );
+    }
     pool.ensure_bands(workers);
     let ScratchPool {
-        bands, alloc_count, ..
-    } = pool;
+        team: Some(team),
+        bands,
+        alloc_count,
+        ..
+    } = pool
+    else {
+        return Err(Error::Geometry("missing composite team".to_owned()));
+    };
     // Reborrow the counter immutably so the shared reference is `Copy` into every
     // worker closure; only atomic increments occur concurrently.
     let alloc_count: &AtomicU64 = alloc_count;
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for (band_index, ((band_y, band_uv), scratch)) in
-            y_bands.zip(uv_bands).zip(bands.iter_mut()).enumerate()
-        {
-            // Global top row of this band (luma rows): band_index * band height.
-            // `pairs_per_band * 2` luma rows per band; the band's own height is
-            // derived from its (possibly shorter, final) slice length.
-            let py_start = u32::try_from(band_index * pairs_per_band * 2).unwrap_or(u32::MAX);
-            let band_h = u32::try_from(band_y.len() / w.max(1)).unwrap_or(0);
-            let handle = scope.spawn(move || {
+    team.install(|| {
+        join_bands(
+            0,
+            y_band_len,
+            uv_band_len,
+            y_plane,
+            uv_plane,
+            bands,
+            &|band_index, band_y, band_uv, scratch| {
+                // Global top row of this band (luma rows): band_index * band height.
+                // `pairs_per_band * 2` luma rows per band; the band's own height is
+                // derived from its (possibly shorter, final) slice length.
+                let py_start = u32::try_from(band_index * pairs_per_band * 2).unwrap_or(u32::MAX);
+                let band_h = u32::try_from(band_y.len() / w.max(1)).unwrap_or(0);
                 composite_band(
                     band_y,
                     band_uv,
@@ -1593,33 +1721,42 @@ fn composite_parallel(
                     scratch,
                     alloc_count,
                 )
-            });
-            handles.push(handle);
-        }
-        // Join in spawn (row) order and return the first error encountered.
-        let mut first_err: Option<Error> = None;
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(Error::Geometry(
-                            "composite worker thread panicked".to_owned(),
-                        ));
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+            },
+        )
     })
+}
+
+/// Split only at whole chroma bands. A short final band and surplus scratch
+/// slots are both valid. Always finish both sides before returning errors.
+fn join_bands(
+    first: usize,
+    y_len: usize,
+    uv_len: usize,
+    y: &mut [u8],
+    uv: &mut [u8],
+    scratch: &mut [BandScratch],
+    draw: &(impl Fn(usize, &mut [u8], &mut [u8], &mut BandScratch) -> Result<()> + Sync),
+) -> Result<()> {
+    let mid = y.len().div_ceil(y_len) / 2;
+    if mid == 0 {
+        let slot = scratch
+            .first_mut()
+            .ok_or_else(|| Error::Geometry("missing band scratch".to_owned()))?;
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(first, y, uv, slot)))
+            .unwrap_or_else(|_| {
+                Err(Error::Geometry(
+                    "composite worker thread panicked".to_owned(),
+                ))
+            });
+    }
+    let (ya, yb) = y.split_at_mut(mid * y_len);
+    let (ua, ub) = uv.split_at_mut(mid * uv_len);
+    let (sa, sb) = scratch.split_at_mut(mid);
+    let (left, right) = rayon_core::join(
+        || join_bands(first, y_len, uv_len, ya, ua, sa, draw),
+        || join_bands(first + mid, y_len, uv_len, yb, ub, sb, draw),
+    );
+    left.and(right)
 }
 
 /// Render the canvas rows `[py_start, py_start + band_h)` into band-local Y/UV
