@@ -115,6 +115,15 @@ Android timing record uses the 50 ms threshold in extractor order, not decoded
 picture order. Reordering and time-base rounding can make the counts differ;
 neither count alone proves camera frame loss.
 
+For a moving or numbered target, `--compare-pictures` adds a decode pass to
+count `identical_adjacent_pairs` and `longest_identical_run_frames`. Three
+identical consecutive pictures count as two pairs and a run of three. Both
+fields are `null` without this option. Frame hashes stay in memory and are
+not reported. A static scene can repeat; compression or noise can also make
+a frozen scene differ pixel by pixel. Inspect the target independently.
+These counts do not change cadence acceptance. A comparison that cannot
+account for every decoded picture is an inspection error (exit 2).
+
 For a microphone trial with a deliberate, clearly audible marker, add
 `--require-signal` to the command above. This optional screen requires at least
 one decoded audio peak at or above −40 dBFS within the picture span. A tone

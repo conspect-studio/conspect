@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from fractions import Fraction
@@ -141,7 +142,33 @@ def _signal(source, pictures):
     return detected
 
 
-def inspect(path, mic, minimum_span=None, *, require_signal=False):
+def _picture_runs(source, expected):
+    # Compare adjacent decoded pictures without retaining a frame list or reporting fingerprints.
+    previous = None
+    count = pairs = run = longest = 0
+    sha256 = raw = False
+    for line in _lines(['ffmpeg', '-nostdin', '-xerror', *source, '-map', '0:v:0', '-threads:v', '1',
+                        '-fps_mode', 'passthrough', '-f', 'framehash', '-hash', 'sha256', '-']):
+        if line.startswith('#'):
+            sha256 |= line == '#hash: SHA256'
+            raw |= line == '#codec_id 0: rawvideo'
+            continue
+        fields = [part.strip() for part in line.split(',')]
+        if not (sha256 and raw and len(fields) == 6 and fields[0] == '0'
+                and re.fullmatch('[0-9a-f]{64}', fields[-1]) and int(fields[4]) > 0):
+            raise ValueError('invalid picture comparison')
+        count += 1
+        same = fields[-1] == previous
+        pairs += same
+        run = run + 1 if same else 1
+        longest = max(longest, run)
+        previous = fields[-1]
+    if count != expected:
+        raise ValueError('picture comparison count mismatch')
+    return dict(identical_adjacent_pairs=pairs, longest_identical_run_frames=longest)
+
+
+def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictures=False):
     if require_signal and not mic:
         raise ValueError('signal check requires microphone audio')
     if minimum_span is not None and (type(minimum_span) is not int or minimum_span <= 0):
@@ -186,6 +213,9 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False):
         raise ValueError('decoder reported an error')
     if require_signal:
         result['signal_detected'] = _signal(source, pictures)
+    result.update(identical_adjacent_pairs=None, longest_identical_run_frames=None)
+    if compare_pictures:
+        result.update(_picture_runs(source, pictures.count))
     return result
 
 
@@ -193,11 +223,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--audio', required=True, choices=('silent', 'mic'))
     parser.add_argument('--require-signal', action='store_true', help='require a decoded peak of at least -40 dBFS during the picture span')
+    parser.add_argument('--compare-pictures', action='store_true', help='count adjacent identical decoded pictures (extra decode)')
     parser.add_argument('--min-span-seconds', type=int, help='minimum first-to-last decoded picture span, whole seconds')
     parser.add_argument('clip', type=Path)
     args = parser.parse_args()
     try:
-        result = inspect(args.clip, args.audio == 'mic', args.min_span_seconds, require_signal=args.require_signal)
+        result = inspect(args.clip, args.audio == 'mic', args.min_span_seconds, require_signal=args.require_signal,
+                         compare_pictures=args.compare_pictures)
     except (OSError, ValueError, RuntimeError, KeyError, ZeroDivisionError):
         print('Inspection failed: check the local export, expected profile and FFmpeg tools.', file=sys.stderr)
         return 2

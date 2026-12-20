@@ -13,6 +13,31 @@ import inspect_iso as iso
 
 
 class TimingTests(unittest.TestCase):
+    def test_picture_runs_are_adjacent_only_and_do_not_expose_hashes(self):
+        rows = ['#hash: SHA256', '#codec_id 0: rawvideo'] + [
+            f'0, {i}, {i}, 1, 1382400, {x * 64}' for i, x in enumerate('aaabbacccc')]
+        with patch.object(iso, '_lines', return_value=rows) as run:
+            report = iso._picture_runs([], 10)
+        self.assertEqual(report, dict(identical_adjacent_pairs=6, longest_identical_run_frames=4))
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index('-fps_mode') + 1], 'passthrough')
+        for bad in (rows[:-1], rows + rows[-1:], rows[:-1] + ['decoder failure'],
+                    rows[:-1] + [rows[-1][:-1]], rows[1:]):
+            with patch.object(iso, '_lines', return_value=bad), self.assertRaises(ValueError):
+                iso._picture_runs([], 10)
+
+    def test_picture_comparison_is_optional_and_separate_from_cadence(self):
+        streams = ['codec_type=video|codec_name=h264|width=1280|height=720|time_base=1/30']
+        for compare in (False, True):
+            with patch.object(iso, '_lines', side_effect=[streams, ['pts=0', 'pts=1'], []]), \
+                    patch.object(iso, '_picture_runs', return_value={'identical_adjacent_pairs': 1,
+                                                                   'longest_identical_run_frames': 2}) as run:
+                report = iso.inspect(Path(__file__), False, compare_pictures=compare)
+            self.assertTrue(report['cadence_in_target'])
+            self.assertEqual(run.call_count, int(compare))
+            self.assertEqual(report['identical_adjacent_pairs'], 1 if compare else None)
+            self.assertEqual(report['longest_identical_run_frames'], 2 if compare else None)
+
     def test_equal_uncovered_totals_can_hide_different_longest_gaps(self):
         pictures = iso.PictureStats('1/48000')
         pictures.add(48000)
