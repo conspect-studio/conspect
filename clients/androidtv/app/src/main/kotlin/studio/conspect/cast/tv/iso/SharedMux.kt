@@ -26,6 +26,8 @@ internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long
         output.isFile && output.length() == 0L)
     val clip = requireNotNull(IsoClipProbe.inspect(video, false))
     val clock = SharedMuxClock(videoNs, audioNs, clip.durationUs)
+    var writtenPictures = 0L
+    var writtenPackets = 0L
     var success = false
     try {
         withTrack(video, MediaFormat.MIMETYPE_VIDEO_AVC) { picture, avc ->
@@ -58,6 +60,7 @@ internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long
                         check(size in 1..bytes.capacity())
                         info.set(0, size, time, if (sync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
                         mux.writeSampleData(if (isVideo) v else a, bytes, info)
+                        if (isVideo) writtenPictures++ else writtenPackets++
                         track.advance()
                     }
                     check(lastV > 0 && lastA > 0)
@@ -66,7 +69,9 @@ internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long
             }
         }
         check(IsoClipProbe.inspect(output, true) != null)
-        check(audioCovered(output))
+        // A jointly shortened file can still have excellent A/V coverage. Reconcile
+        // against actual submissions, excluding AAC intentionally trimmed above.
+        check(inspectCoverage(output) { it.matchesMux(writtenPictures, writtenPackets) })
         success = true
     } finally {
         if (!success) output.delete()

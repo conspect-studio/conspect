@@ -16,14 +16,21 @@ internal class AudioCoverage {
     private var budgetUs = 0L
     private var remainingThirds = 0L
     private var valid = true
+    private var pictures = 0L
+    private var packets = 0L
+
+    fun matchesMux(writtenPictures: Long, writtenPackets: Long) =
+        pictures == writtenPictures && packets == writtenPackets && covered()
 
     fun video(pts: Long) {
         check(pts >= 0 && previous < 0)
+        pictures++
         first = minOf(first, pts)
         last = maxOf(last, pts)
     }
 
     fun audio(pts: Long) {
+        packets++
         if (pts <= previous || pts < 0) valid = false
         previous = pts
         if (!valid || pts >= last) return
@@ -52,7 +59,9 @@ internal class AudioCoverage {
 }
 
 /** Private finalized descriptor, store worker only. No audio payload or device clock is retained. */
-internal fun audioCovered(file: File): Boolean {
+internal fun audioCovered(file: File) = inspectCoverage(file) { it.covered() }
+
+internal fun inspectCoverage(file: File, accept: (AudioCoverage) -> Boolean): Boolean {
     if (!file.inputStream().use { completeIsoContainer(it.channel) }) return false
     val reader = MediaExtractor()
     try {
@@ -74,7 +83,7 @@ internal fun audioCovered(file: File): Boolean {
         }
         scan(MediaFormat.MIMETYPE_VIDEO_AVC, coverage::video)
         scan(MediaFormat.MIMETYPE_AUDIO_AAC, coverage::audio)
-        return coverage.covered()
+        return accept(coverage)
     } finally {
         reader.release()
     }
