@@ -38,7 +38,7 @@ internal interface SecondaryAudio {
 /** Main-thread local stops. Never infer that a route is authorized or delivering from these flags.
  * A secondary can be starting, so absence of a sample is not a reason to stop its sibling. */
 internal class BothControls(private val take: TakeStops, private val revokeVideo: () -> Unit,
-    private val revokeMic: () -> Unit, shareMic: Boolean) {
+    private val revokeMic: () -> Unit, shareMic: Boolean, private val videoRevoked: () -> Boolean = { false }) {
     var videoRequested = true
         private set
     var micRequested = shareMic
@@ -52,7 +52,12 @@ internal class BothControls(private val take: TakeStops, private val revokeVideo
         if (--pendingCutoffs == 0) take.lastSecondary()
     }
 
-    fun stopRecording() = take.recording()
+    fun stopRecording(): Boolean {
+        // Camera2 can retire forwarding without a Stop video tap. Reconcile only
+        // its one-way cutoff, never an unstarted route or a rejected handoff.
+        if (videoRequested && videoRevoked()) stopVideo()
+        return take.recording()
+    }
     fun stopVideo() {
         if (!videoRequested) return
         videoRequested = false
@@ -101,11 +106,13 @@ internal class LocalBothAction(context: Context, private val cameraId: String, p
                     check(!share || app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED)
                     capture.open(options, started, finished)
                 }
-                if (stops != null) consumer = BothSubmission(capture, BothControls(stops, video::stop, capture::stopLiveMic, share))
+                if (stops != null) consumer = BothSubmission(capture,
+                    BothControls(stops, video::stop, capture::stopLiveMic, share) { video.revoked })
             }, audio = { share ->
                 val capture = LocalBothCapture(app, video, share, preview, visible) { consumer?.controls?.stopMic() }
                 val stops = controller.startBoth(cameraId, visible, capture)
-                if (stops != null) consumer = BothSubmission(capture, BothControls(stops, video::stop, capture::stopLiveMic, share))
+                if (stops != null) consumer = BothSubmission(capture,
+                    BothControls(stops, video::stop, capture::stopLiveMic, share) { video.revoked })
             })
         return consumer
     }
