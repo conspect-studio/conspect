@@ -99,6 +99,14 @@ or half the span uncovered, whichever is smaller, fails. Inspect even smaller
 gaps. Silent samples still count as covered. Check intended duration, orientation,
 actual sound, synchronization, recovery and receiver output independently.
 
+For mic takes, `audio_gap_count` counts distinct uncovered intervals, including
+leading and trailing gaps. `max_audio_gap_us_ceil` rounds the longest up to whole
+microseconds. Both are zero for complete coverage and `null` without an audio
+track. Compare them with `uncovered_audio_us` (total): one 500 ms gap and two
+250 ms gaps have the same total. These diagnostics do not change the coverage
+threshold. Even a one-tick timestamp discrepancy can register as a gap; verify
+suspected dropouts against the original signal.
+
 `gaps_over_50ms` counts decoded picture intervals longer than 1.5 nominal frames
 at 30 fps. It includes all `gaps_over_100ms`. Only the latter count fails the
 interval target. Check both counts before estimating drift: a 66.7 ms gap can

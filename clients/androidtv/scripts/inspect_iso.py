@@ -56,10 +56,12 @@ class AudioStats:
         self.scale = Fraction(time_base)
         if self.scale <= 0:
             raise ValueError('invalid audio clock')
-        self.previous = self.end = None
+        self.previous = None
         self.samples = self.supplied = 0
         self.first = pictures.first * pictures.scale
         self.last = pictures.last * pictures.scale
+        self.end = self.first
+        self.gaps = self.longest_gap = 0
 
     def add(self, pts, count):
         if count <= 0 or (self.previous is not None and pts <= self.previous):
@@ -68,11 +70,16 @@ class AudioStats:
         self.samples += count
         start = pts * self.scale
         stop = start + Fraction(count, 48000)
-        left = max(self.end, start) if self.end is not None else start
-        self.end = max(left, stop)
-        left = max(left, self.first)
-        stop = min(stop, self.last)
-        self.supplied += max(0, stop - left)
+        left = min(self.last, max(self.end, start))
+        if left > self.end:
+            self.gaps += 1
+            self.longest_gap = max(self.longest_gap, left - self.end)
+        self.end = max(left, min(stop, self.last))
+        self.supplied += self.end - left
+
+    def gap_summary(self):
+        tail = self.last - self.end
+        return self.gaps + (tail > 0), math.ceil(max(self.longest_gap, tail) * 1_000_000)
 
     def missing_us(self):
         return math.ceil((self.last - self.first - self.supplied) * 1_000_000)
@@ -159,7 +166,8 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False):
         frame = dict(field.split('=', 1) for field in line.split('|') if field)
         pictures.add(int(frame.get('pts', '')))
     result = pictures.summary(minimum_span)
-    result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None, signal_detected=None)
+    result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None, signal_detected=None,
+                  audio_gap_count=None, max_audio_gap_us_ceil=None)
     if mic:
         audio = AudioStats(audio_scale, pictures)
         for line in _lines(probe + ['frame=pts,nb_samples:frame_side_data=', '-select_streams', 'a:0']):
@@ -169,6 +177,7 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False):
         if not audio.samples:
             raise ValueError('no decoded audio')
         span = (pictures.last - pictures.first) * pictures.scale
+        result['audio_gap_count'], result['max_audio_gap_us_ceil'] = audio.gap_summary()
         result.update(audio_samples=audio.samples, uncovered_audio_us=audio.missing_us(),
                       audio_coverage_ok=span - audio.supplied <= min(Fraction(1, 2), span / 2))
     # ffprobe may recover from a damaged frame with a successful exit. Require strict decode too.

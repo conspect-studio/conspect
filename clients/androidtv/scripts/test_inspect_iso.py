@@ -13,6 +13,34 @@ import inspect_iso as iso
 
 
 class TimingTests(unittest.TestCase):
+    def test_equal_uncovered_totals_can_hide_different_longest_gaps(self):
+        pictures = iso.PictureStats('1/48000')
+        pictures.add(48000)
+        pictures.add(96000)
+        for frames, expected in [([(48000, 12000), (84000, 12000)], (1, 500000)),
+                                 ([(60000, 24000), (60100, 100)], (2, 250000)),
+                                 ([(0, 1), (96000, 10), (97000, 10)], (1, 1000000)),
+                                 ([(47999, 24001), (72000, 24000)], (0, 0)),
+                                 ([(48000, 47999)], (1, 21))]:
+            audio = iso.AudioStats('1/48000', pictures)
+            for pts, count in frames:
+                audio.add(pts, count)
+            self.assertEqual(audio.gap_summary(), expected)
+            self.assertEqual(audio.gap_summary(), expected)  # querying cannot consume the tail
+
+    def test_inspector_reports_audio_gaps_only_for_selected_audio(self):
+        video = 'codec_type=video|codec_name=h264|width=1280|height=720|time_base=1/30'
+        audio = 'codec_type=audio|codec_name=aac|sample_rate=48000|time_base=1/48000'
+        for mic in (True, False):
+            outputs = [[video, audio] if mic else [video], ['pts=0', 'pts=30']]
+            if mic:
+                outputs.append(['pts=12000|nb_samples=24000'])
+            with patch.object(iso, '_lines', side_effect=outputs + [[]]):
+                report = iso.inspect(Path(__file__), mic)
+            self.assertEqual(report['audio_gap_count'], 2 if mic else None)
+            self.assertEqual(report['max_audio_gap_us_ceil'], 250000 if mic else None)
+            self.assertIs(report['audio_coverage_ok'], True if mic else None)
+
     def test_single_frame_loss_visible_even_at_acceptable_average_rate(self):
         stats = iso.PictureStats('1/90000')
         for index in range(61):
