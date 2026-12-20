@@ -12,6 +12,22 @@ WORKFLOW = ROOT / ".github/workflows/android-release.yml"
 
 
 class AndroidReleaseWorkflowSafetyTests(unittest.TestCase):
+    def test_each_unsigned_build_checks_its_own_merged_manifest(self):
+        guard = ('python3 -B scripts/inspect_iso_manifest.py < '
+                 'app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml')
+        for filename, job, count in (("ci.yml", "android-tv", 2), ("android-release.yml", "build", 1)):
+            with self.subTest(workflow=filename):
+                config = yaml.safe_load(WORKFLOW.with_name(filename).read_text(encoding="utf-8"))["jobs"][job]
+                self.assertEqual(config["defaults"]["run"]["working-directory"], "clients/androidtv")
+                builds = 0
+                for step in config["steps"]:
+                    lines = step.get("run", "").splitlines()
+                    for index, line in enumerate(lines):
+                        if line.strip().endswith("bundleRelease"):
+                            builds += 1
+                            self.assertEqual(lines[index + 1].strip(), guard)
+                self.assertEqual(builds, count)
+
     def test_android_builds_require_existing_sdk_approval(self):
         for filename, job in (("ci.yml", "android-tv"), ("android-release.yml", "build")):
             with self.subTest(workflow=filename, job=job):
