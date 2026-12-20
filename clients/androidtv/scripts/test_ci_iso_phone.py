@@ -263,12 +263,18 @@ class IsoPhoneTests(unittest.TestCase):
 
     def test_handoff_requires_both_tracks_after_save_and_video_after_mic_stop(self):
         cursor = 'INSTRUMENTATION_STATUS: iso_after_pcm=110000,158000\n'
+        video = 'INSTRUMENTATION_STATUS: iso_after_video=60,72,75,80\n'
         good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=BOTH_ISO_FIRST,true,2300000,720x1280\n'
-                'INSTRUMENTATION_STATUS: iso_handoff=48100,106000,48000,12,5\n' + cursor +
+                'INSTRUMENTATION_STATUS: iso_handoff=48100,106000,48000,12,5\n' + cursor + video +
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         device = Mock()
         device.shell.return_value = good
         self.assertEqual(iso.instrument_handoff(device)['live_after_save'], 48000)
+        for row in ['', video * 2, video.replace('72', '71'), video.replace('75,80', '71,76'),
+                    video.replace('80', '79'), video.replace(',75,80', ''), video.replace('60,72', '0,12')]:
+            device.shell.return_value = good.replace(video, row)
+            with self.assertRaises(es.Fail):
+                iso.instrument_handoff(device)
         for row in ['', cursor * 2, cursor.replace('158000', '157999'), cursor.replace('110000', '105999')]:
             device.shell.return_value = good.replace(cursor, row)
             with self.assertRaises(es.Fail):
@@ -281,13 +287,17 @@ class IsoPhoneTests(unittest.TestCase):
     def test_single_survivor_requires_matching_track_and_no_revoked_media(self):
         for mode, counts in [('mic', '48000,0'), ('video', '0,8')]:
             cursor = 'INSTRUMENTATION_STATUS: iso_after_pcm=110000,159000\n'
+            video = 'INSTRUMENTATION_STATUS: iso_after_video=60,68\n'
             good = ('INSTRUMENTATION_STATUS_CODE: 1\n'
                     f'INSTRUMENTATION_STATUS: iso_result=KEEP_{mode.upper()},true,2300000,720x1280\n'
-                    f'INSTRUMENTATION_STATUS: iso_survivor=48100,106000,{counts}\n' + (cursor if mode == 'mic' else '') +
+                    f'INSTRUMENTATION_STATUS: iso_survivor=48100,106000,{counts}\n' + (cursor if mode == 'mic' else video) +
                     'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
             device = Mock()
             device.shell.return_value = good
             self.assertEqual(iso.instrument_survivor(device, mode)['ordered_samples'], 106000)
+            device.shell.return_value = good.replace(video, '') if mode == 'video' else video + good
+            with self.assertRaises(es.Fail):
+                iso.instrument_survivor(device, mode)
             device.shell.return_value = good.replace(cursor, '') if mode == 'mic' else cursor + good
             with self.assertRaises(es.Fail):
                 iso.instrument_survivor(device, mode)
@@ -300,6 +310,7 @@ class IsoPhoneTests(unittest.TestCase):
         good = ('INSTRUMENTATION_STATUS_CODE: 1\n'
                 'INSTRUMENTATION_STATUS: iso_result=KEEP_RECORD_ONLY,true,2300000,720x1280\n'
                 'INSTRUMENTATION_STATUS: iso_survivor=0,106000,0,8\n'
+                'INSTRUMENTATION_STATUS: iso_after_video=60,68\n'
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         device = Mock()
         device.shell.return_value = good
@@ -334,6 +345,7 @@ class IsoPhoneTests(unittest.TestCase):
         good = ('INSTRUMENTATION_STATUS_CODE: 1\n'
                 'INSTRUMENTATION_STATUS: iso_result=KEEP_SILENT,false,2300000,720x1280\n'
                 'INSTRUMENTATION_STATUS: iso_survivor=0,0,0,8\n'
+                'INSTRUMENTATION_STATUS: iso_after_video=60,68\n'
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         device = Mock()
         device.shell.return_value = good
