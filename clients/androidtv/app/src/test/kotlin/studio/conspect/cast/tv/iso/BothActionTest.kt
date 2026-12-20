@@ -4,6 +4,41 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BothActionTest {
+    @Test fun nestedSourceStopsNotifyOnceAfterBothCallbacksReturn() {
+        for (videoFirst in listOf(true, false)) {
+            val calls = mutableListOf<String>()
+            val take = TakeStops({ false }, { calls.add("last") }, { error("Keep recording") })
+            lateinit var controls: BothControls
+            controls = BothControls(take, {
+                if (videoFirst) controls.stopMic()
+                calls.add("video")
+            }, {
+                if (!videoFirst) controls.stopVideo()
+                calls.add("mic")
+            }, true)
+            if (videoFirst) controls.stopVideo() else controls.stopMic()
+            controls.stopSharing()
+            val expected = if (videoFirst) listOf("mic", "video") else listOf("video", "mic")
+            assertEquals(expected + "last", calls)
+        }
+    }
+
+    @Test fun stopAllStillCutsOffSiblingAndTakeWhenOneCallbackThrows() {
+        for (failVideo in listOf(true, false)) {
+            val calls = mutableListOf<String>()
+            val take = TakeStops({ false }, { calls.add("unconfirmed") }, { calls.add("all") })
+            val controls = BothControls(take, {
+                calls.add("video")
+                if (failVideo) error("video")
+            }, {
+                calls.add("mic")
+                if (!failVideo) error("mic")
+            }, true)
+            assertThrows(IllegalStateException::class.java) { controls.stopAll() }
+            assertEquals(listOf("video", "mic", "all"), calls)
+        }
+    }
+
     @Test fun revokeOnlySelectedTracksOnceAndNotifyAfterLastLocalCutoff() {
         for (share in listOf(true, false)) for (micFirst in listOf(true, false)) {
             val calls = mutableListOf<String>()

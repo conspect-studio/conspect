@@ -43,22 +43,32 @@ internal class BothControls(private val take: TakeStops, private val revokeVideo
         private set
     var micRequested = shareMic
         private set
+    // Intent changes before a callback can re-enter. Count only normal returns:
+    // a failed cutoff must not authorize the recording-only stop shortcut.
+    private var pendingCutoffs = if (shareMic) 2 else 1
+
+    private fun cutOff(revoke: () -> Unit) {
+        revoke()
+        if (--pendingCutoffs == 0) take.lastSecondary()
+    }
 
     fun stopRecording() = take.recording()
     fun stopVideo() {
         if (!videoRequested) return
         videoRequested = false
-        revokeVideo()
-        if (!micRequested) take.lastSecondary()
+        cutOff(revokeVideo)
     }
     fun stopMic() {
         if (!micRequested) return
         micRequested = false
-        revokeMic()
-        if (!videoRequested) take.lastSecondary()
+        cutOff(revokeMic)
     }
-    fun stopSharing() { stopVideo(); stopMic() }
-    fun stopAll() { stopSharing(); take.all() }
+    fun stopSharing() {
+        try { stopVideo() } finally { stopMic() }
+    }
+    fun stopAll() {
+        try { stopSharing() } finally { take.all() }
+    }
 }
 
 internal class BothSubmission(val audio: SecondaryAudio, val controls: BothControls)
