@@ -385,6 +385,8 @@ struct Attach {
     external: ExternalCancellation,
 }
 struct Peer {
+    #[cfg(feature = "moq-output")]
+    awaiting_wall_idr: bool,
     binding: EffectiveBinding,
     audio_selection: AudioSelection,
     output_index: usize,
@@ -966,6 +968,11 @@ impl OutputWindowRegistry {
             }
             debug_assert!(self.peers.len() < MAX_PEERS);
             self.peers.push(Peer {
+                #[cfg(feature = "moq-output")]
+                awaiting_wall_idr: attach.binding.output_index
+                    >= crate::monitor_wall::WALL_INDEX_BASE
+                    && attach.binding.output_id == crate::monitor_wall::WALL_OUTPUT_ID
+                    && attach.binding.bus_id == crate::monitor_wall::WALL_BUS_ID,
                 binding: attach.binding.clone(),
                 audio_selection: attach.audio_selection,
                 output_index: attach.binding.output_index,
@@ -1021,10 +1028,28 @@ impl OutputWindowRegistry {
         {
             return;
         }
+        #[cfg(feature = "moq-output")]
+        let mut wall_idr = None;
         for peer in &mut self.peers {
             if peer.output_index != output_index
                 || peer.generation != generation
                 || !peer.enqueueable()
+            {
+                continue;
+            }
+            // A warm video-only wall may already be mid-GOP. A clean peer
+            // queue has no loss to recover from, but no decoder history either.
+            #[cfg(feature = "moq-output")]
+            if peer.awaiting_wall_idr
+                && !*wall_idr.get_or_insert_with(|| {
+                    window
+                        .first()
+                        .filter(|p| p.kind() == StreamKind::Video)
+                        .and_then(EncodedPacket::payload)
+                        .is_some_and(|au| {
+                            multiview_ffmpeg::is_idr(au, CodecKind::H264, NalFraming::AnnexB)
+                        })
+                })
             {
                 continue;
             }
@@ -1054,6 +1079,11 @@ impl OutputWindowRegistry {
             if peer.queue.offer_emitted(owned, media_span, now).is_err() {
                 peer.rejected = peer.rejected.saturating_add(1);
                 self.rejected_windows = self.rejected_windows.saturating_add(1);
+            } else {
+                #[cfg(feature = "moq-output")]
+                {
+                    peer.awaiting_wall_idr = false;
+                }
             }
         }
         // Hand every already-admitted window to its transport. This is repeated
