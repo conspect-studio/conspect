@@ -385,16 +385,17 @@ def instrument_share_only(device: cs.OwnedDevice) -> dict:
     result = {}
     for order in ('video_first', 'mic_first'):
         rows = re.findall(r'^INSTRUMENTATION_STATUS: share_' + order + r'=([^\r\n]*)', output, re.M)
-        if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){7}no-file,idle', rows[0]):
+        if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){9}no-file,idle', rows[0]):
             raise cc.fail('missing local share-only result')
-        before, after, accepted, encoded, decoded, span, frames = map(int, rows[0].split(',')[:7])
+        before, after, accepted, encoded, decoded, span, frames, submitted, observed = map(int, rows[0].split(',')[:9])
         if not (48000 <= before < 48960 and accepted >= 10 and 3 <= decoded <= encoded <= accepted
                 and encoded >= 5 and span >= 100_000 and
-                (48000 <= after < 48960 and frames == 0 if order == 'video_first'
-                 else after == 0 and 5 <= frames <= decoded - 3)):
+                (48000 <= after < 48960 and frames == submitted == observed == 0 if order == 'video_first'
+                 else after == 0 and submitted >= 5 and observed <= decoded and observed - submitted == frames >= 5)):
             raise cc.fail('insufficient local share-only continuation')
         result[order] = dict(samples=before, after_samples=after, decoded=decoded, span_us=span,
-                             after_frames=frames, private_media_at_checks=False)
+                              after_frames=frames, submitted_at_mic_stop=submitted, decoded_before_video_stop=observed,
+                              private_media_at_checks=False)
     return result
 
 

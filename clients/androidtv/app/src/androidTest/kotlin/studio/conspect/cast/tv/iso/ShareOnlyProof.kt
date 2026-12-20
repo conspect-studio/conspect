@@ -98,6 +98,8 @@ internal fun shareOnlyProof(camera: String) {
                 noFile()
                 var after = 0L
                 var frames = 0
+                var submitted = 0
+                var decoded = 0
                 if (videoFirst) {
                     stopVideo()
                     // Discard the single slot that could predate confirmed camera closure.
@@ -107,18 +109,20 @@ internal fun shareOnlyProof(camera: String) {
                     stopMic()
                 } else {
                     stopMic()
-                    val baseline = sink.decodedCount()
+                    // A decoder may still have output pending from before confirmed mic shutdown.
+                    submitted = sink.submittedCount()
                     val until = SystemClock.elapsedRealtime() + 15_000
-                    while (sink.decodedCount() - baseline < 5) {
+                    while (sink.decodedCount() - submitted < 5) {
                         check(SystemClock.elapsedRealtime() < until && mic.poll(pcm) == null)
                         SystemClock.sleep(5)
                     }
-                    frames = sink.decodedCount() - baseline
+                    decoded = sink.decodedCount()
+                    frames = decoded - submitted
                     stopVideo()
                 }
                 noFile()
                 check(manager.activeRecordingConfigurations.isEmpty() && mic.poll(pcm) == null)
-                "$before,$after,${sink.sourceCounters()},$frames,no-file,idle"
+                "$before,$after,${sink.sourceCounters()},$frames,$submitted,$decoded,no-file,idle"
             } finally {
                 visible.set(false)
                 monitor.removeLifecycleCallback(callback)
