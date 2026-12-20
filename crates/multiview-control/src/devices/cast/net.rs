@@ -306,7 +306,7 @@ async fn resolve_screened_addrs(
             .collect();
         net_guard::screen_resolved(resolved.iter().map(SocketAddr::ip), policy)
             .map_err(CastChannelError::new)?;
-        resolved
+        ipv6_first(resolved)
     };
     if addrs.is_empty() {
         return Err(CastChannelError {
@@ -314,6 +314,13 @@ async fn resolve_screened_addrs(
         });
     }
     Ok(addrs)
+}
+
+// Discovery already prefers AAAA. Apply the same rule to manually supplied
+// hostnames, preserving resolver preference within each family (ADR-0042).
+fn ipv6_first(mut vetted: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    vetted.sort_by_key(SocketAddr::is_ipv4);
+    vetted
 }
 
 impl CastConnector for TlsCastConnector {
@@ -349,5 +356,24 @@ impl CastConnector for TlsCastConnector {
                 message: format!("cast connect to {authority} timed out"),
             })??;
         Ok(TlsCastChannel { stream })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cast_dial_prefers_ipv6_and_preserves_fallback_order() {
+        let [a, b, c, d] = [
+            "192.0.2.2:8009",
+            "[2001:db8::2]:8009",
+            "192.0.2.1:8009",
+            "[2001:db8::1]:8009",
+        ]
+        .map(|s| s.parse::<SocketAddr>().expect("fixture socket address"));
+        assert_eq!(ipv6_first(vec![a, b, c, d]), [b, d, a, c]);
+        assert_eq!(ipv6_first(vec![a, c]), [a, c]);
+        assert_eq!(ipv6_first(vec![b]), [b]);
     }
 }
