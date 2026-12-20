@@ -14,8 +14,8 @@ internal class ActiveCapture(private val choice: CaptureChoice.Selection, privat
     class Display internal constructor(val file: String, val destination: String, val sources: String,
         val recordPeak: Int?, val localPeak: Int?, val stops: Set<Stop>, internal val binding: Any)
 
-    private var video = true
-    private var mic = choice.shareMic
+    private val video get() = controls.videoRequested
+    private val mic get() = choice.shareMic && controls.micRequested
     private var saving = false
     private var stopping = false
     private var terminal: Display? = null
@@ -66,11 +66,13 @@ internal class ActiveCapture(private val choice: CaptureChoice.Selection, privat
     fun press(display: Display, stop: Stop): Boolean {
         val shown = current ?: return false
         if (shown.binding !== display.binding || stop !in shown.stops) return false
+        // The owner can withdraw either source between a render and a queued click.
+        if ((Stop.VIDEO in shown.stops) != video || (Stop.MIC in shown.stops) != mic) return false
         current = null // Callbacks can synchronously publish a new controller state.
         when (stop) {
-            Stop.VIDEO -> { video = false; controls.stopVideo() }
-            Stop.MIC -> { mic = false; controls.stopMic() }
-            Stop.SHARING -> { video = false; mic = false; controls.stopSharing() }
+            Stop.VIDEO -> controls.stopVideo()
+            Stop.MIC -> controls.stopMic()
+            Stop.SHARING -> controls.stopSharing()
             Stop.ALL -> { stopping = true; controls.stopAll() }
             Stop.RECORDING -> {
                 if (!controls.stopRecording()) return false

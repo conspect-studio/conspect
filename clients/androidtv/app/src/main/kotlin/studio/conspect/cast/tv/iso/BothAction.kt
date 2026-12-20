@@ -39,21 +39,23 @@ internal interface SecondaryAudio {
  * A secondary can be starting, so absence of a sample is not a reason to stop its sibling. */
 internal class BothControls(private val take: TakeStops, private val revokeVideo: () -> Unit,
     private val revokeMic: () -> Unit, shareMic: Boolean) {
-    private var video = true
-    private var mic = shareMic
+    var videoRequested = true
+        private set
+    var micRequested = shareMic
+        private set
 
     fun stopRecording() = take.recording()
     fun stopVideo() {
-        if (!video) return
-        video = false
+        if (!videoRequested) return
+        videoRequested = false
         revokeVideo()
-        if (!mic) take.lastSecondary()
+        if (!micRequested) take.lastSecondary()
     }
     fun stopMic() {
-        if (!mic) return
-        mic = false
+        if (!micRequested) return
+        micRequested = false
         revokeMic()
-        if (!video) take.lastSecondary()
+        if (!videoRequested) take.lastSecondary()
     }
     fun stopSharing() { stopVideo(); stopMic() }
     fun stopAll() { stopSharing(); take.all() }

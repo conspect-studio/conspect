@@ -9,6 +9,29 @@ import studio.conspect.cast.tv.iso.TakeStops
 import studio.conspect.cast.tv.iso.ui.ActiveCapture.Stop
 
 class ActiveCaptureTest {
+    @Test fun ownerStopsRetireStalePanelActionsWithoutStoppingTheFile() {
+        for (first in listOf(Stop.MIC, Stop.VIDEO)) {
+            val take = TakeStops({ error("Stale save action") }, { events.add("last") }, { error("Stale stop all") })
+            val controls = BothControls(take, { events.add("video") }, { events.add("mic") }, true)
+            val panel = ActiveCapture(CaptureChoice.Selection(true, true, true, true), "Local", controls)
+            val old = panel.update(recording, 10, 20)
+            if (first == Stop.MIC) controls.stopMic() else controls.stopVideo()
+            assertFalse(panel.press(old, Stop.ALL))
+            val remaining = panel.update(recording, 10, 20)
+            assertFalse(first in remaining.stops)
+            assertEquals(if (first == Stop.MIC) null else 20, remaining.localPeak)
+            assertEquals(if (first == Stop.MIC) "Local only · Camera only" else "Local only · Mic only", remaining.sources)
+            controls.stopSharing()
+            assertFalse(panel.press(remaining, Stop.RECORDING))
+            val file = panel.update(recording, 10, 20)
+            assertEquals(setOf(Stop.RECORDING), file.stops)
+            assertEquals(10, file.recordPeak)
+            assertNull(file.localPeak)
+            assertEquals("Sharing stopped", file.sources)
+        }
+        assertEquals(listOf("mic", "video", "last", "video", "mic", "last"), events)
+    }
+
     private val events = mutableListOf<String>()
     private var accepts = true
     private val recording = IsoState(busy = true, active = true, recording = true, startedAtMillis = 100)
