@@ -103,7 +103,7 @@ internal class LocalBothAction(context: Context, private val cameraId: String, p
                 }
                 if (stops != null) consumer = BothSubmission(capture, BothControls(stops, video::stop, capture::stopLiveMic, share))
             }, audio = { share ->
-                val capture = LocalBothCapture(app, video, share, preview)
+                val capture = LocalBothCapture(app, video, share, preview, visible) { consumer?.controls?.stopMic() }
                 val stops = controller.startBoth(cameraId, visible, capture)
                 if (stops != null) consumer = BothSubmission(capture, BothControls(stops, video::stop, capture::stopLiveMic, share))
             })

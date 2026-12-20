@@ -1,6 +1,8 @@
 package studio.conspect.cast.tv.iso
 
+import android.Manifest.permission.CAMERA
 import android.content.Context
+import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
@@ -128,7 +130,8 @@ internal fun beginIsoHandoff(videoActive: Boolean, micActive: Boolean,
 /** Recording audio is required by this backend. The secondary microphone needs its
  * own local choice before capture, never a late attachment. No transport. */
 internal class LocalBothCapture(context: Context, private val video: LocalLiveVideo,
-    shareMicrophone: Boolean, private val preview: Surface? = null) : BothCapture, SecondaryAudio {
+    shareMicrophone: Boolean, private val preview: Surface?, private val visible: () -> Boolean,
+    private val retireMic: () -> Unit) : BothCapture, SecondaryAudio {
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val micRevoked = AtomicBoolean(!shareMicrophone)
@@ -164,6 +167,9 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         private var micClosed = false
         private var micClean = false
         private var overflowReleased = false
+        private var deniedMic = false
+        private var deniedReleased = false
+        @Volatile private var recordingStarted = false
         private var releaseReported = false
         private var boundary: Long? = null
         private var done = false
@@ -175,10 +181,31 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
         override fun cameraClosedCleanly() = camera.cleanStop()
         override fun latestPeak() = if (reason == null && handoff == null) source?.isoPeak() else null
 
+        override fun stopDeniedMicKeepingVideo(): Boolean {
+            val mic = source ?: return false
+            if (!recordingStarted || done || reason != null || camera != null || !video.acceptingFrames ||
+                !visible() || app.checkSelfPermission(CAMERA) != PERMISSION_GRANTED) return false
+            if (!deniedMic) {
+                deniedMic = true
+                mic.permissionLost() // purge both queues before retiring controls or requesting handoff
+                stopLiveMic()
+                retireMic()
+            }
+            return video.acceptingFrames && reason == null
+        }
+
         fun begin(cameraId: String) {
-            recorder = LocalIsoRecorder.startFromLocalAction(app, cameraId, take.video, foreground, video,
+            // CameraRun checks CAMERA, lock and interactivity independently. The audio
+            // writer still uses the full combined permission predicate below.
+            recorder = LocalIsoRecorder.startFromLocalAction(app, cameraId, take.video,
+                { if (recordingStarted) visible() else foreground() }, video,
                 onStartRequested = ::beginAudio, preview = preview,
-                onStarted = { if (reason == null && writer != null) started() }) {
+                onStarted = {
+                    if (reason == null && writer != null) {
+                        recordingStarted = true
+                        started()
+                    }
+                }) {
                 camera = it
                 // Mic-only continuation has no replacement camera sequence. The file is
                 // ready only when the ordinary camera close reports recorder release.
@@ -196,10 +223,12 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
                     micClosed = true
                     micClean = released && cause == IsoReason.STOPPED
                     overflowReleased = source?.releasedAfterOverflow(cause, released) == true
+                    deniedReleased = released && cause == IsoReason.PERMISSION_LOST && stopDeniedMicKeepingVideo()
+                    if (deniedReleased && handoff == null) writerFailed()
                     // The writer may close the last ISO-only microphone before its own
                     // completion reaches main. A full private queue also fails the
                     // writer, but confirmed sensor release need not revoke live video.
-                    if (reason == null && !micClean && !overflowReleased) request(IsoReason.ERROR)
+                    if (reason == null && !micClean && !overflowReleased && !deniedReleased) request(IsoReason.ERROR)
                     join()
                 }
                 val mic = if (micRevoked.get()) LocalMicSource.startRecordingFromLocalAction(app, foreground, closed)
@@ -209,6 +238,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
                 writer = SharedWriter.start(mic, take.audio) { result ->
                     main.post {
                         audio = result
+                        if (!result.complete && mic.isoReason == IsoReason.PERMISSION_LOST) stopDeniedMicKeepingVideo()
                         if (reason == null && !result.complete) writerFailed()
                         if (reason == null && handoff == null) request(IsoReason.ERROR)
                         join()
@@ -219,8 +249,11 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
 
         override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
             val encoder = writer ?: return false
-            val failed = audio?.complete == false
-            if (done || reason != null || handoff != null || !foreground()) return false
+            val failed = deniedMic || audio?.complete == false
+            if (done || reason != null || handoff != null) return false
+            if (deniedMic) {
+                if (!visible() || !video.acceptingFrames || app.checkSelfPermission(CAMERA) != PERMISSION_GRANTED) return false
+            } else if (!foreground()) return false
             if (!failed && source?.isoAllowed() != true) return false
             if (!beginIsoHandoff(video.acceptingFrames, micAllowed(),
                     replaceVideo = { recorder.stopIsoKeepingLive { detached = it; join() } },
@@ -252,7 +285,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
 
         private fun join() {
             // A writer fault can initiate the handoff after the mic already closed.
-            if (!releaseReported && handoff != null && (micClean || overflowReleased) && audio != null && reason == null) {
+            if (!releaseReported && handoff != null && (micClean || overflowReleased || deniedReleased) && audio != null && reason == null) {
                 releaseReported = true
                 microphoneReleased()
             }

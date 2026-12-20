@@ -233,9 +233,10 @@ internal class LocalMicSource private constructor(
 ) {
     private val buffer = MicBuffer(withIso, withLive, SystemClock::elapsedRealtime) {
         when {
+            // The combined owner may include audio access in its foreground predicate.
+            context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED -> IsoReason.PERMISSION_LOST
             !foreground() || context.getSystemService(PowerManager::class.java)?.isInteractive != true ||
                 context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false -> IsoReason.FOREGROUND_LOST
-            context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED -> IsoReason.PERMISSION_LOST
             else -> null
         }
     }
@@ -275,6 +276,7 @@ internal class LocalMicSource private constructor(
     fun sealIso() = buffer.sealIso()
     fun stopIso() = buffer.stopIso()
     fun stop() = buffer.stop(IsoReason.STOPPED)
+    fun permissionLost() = buffer.stop(IsoReason.PERMISSION_LOST)
     fun foregroundLost() = buffer.stop(IsoReason.FOREGROUND_LOST)
 
     @SuppressLint("MissingPermission") // MicBuffer checks the live grant before construction, start and reads.

@@ -44,6 +44,9 @@ internal fun interface IsoStop {
     fun request(reason: IsoReason)
     /** Worker-safe; never true for file detachment alone or an uncertain camera close. */
     fun cameraClosedCleanly(): Boolean = false
+    /** True only after latching both mic cutoffs with a surviving video consumer.
+     * This does not establish physical sensor release or a successful file save. */
+    fun stopDeniedMicKeepingVideo(): Boolean = false
     fun latestPeak(): Int? = null
     fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean = false
 }
@@ -397,7 +400,14 @@ internal class IsoController(
 
     fun permissionsChanged() {
         val current = session ?: return
-        if (state.active && !access(current, state.microphone)) request(IsoReason.PERMISSION_LOST)
+        if (!state.active || access(current, state.microphone) || !current.take.enabled()) return
+        if (current.shared != null && state.microphone && (state.recording || current.isoFirst) &&
+            permitted(false) && current.recorder?.stopDeniedMicKeepingVideo() == true) {
+            if (current.isoFirst) return // Never retroactively fail an already detached file.
+            current.writerFailed = true
+            if (stopIsoKeepingLive()) return
+        }
+        request(IsoReason.PERMISSION_LOST)
     }
 
     private fun request(reason: IsoReason) {
