@@ -538,6 +538,8 @@ pub struct OverlayBaker {
     /// primitives instead of re-shaping, so per-tick caption cost is a bounded
     /// copy, independent of how often the cue is sampled.
     caption_cache: Vec<Option<CaptionRaster>>,
+    /// Clipped chip + text by immutable tile index, never by source id.
+    label_cache: Vec<Option<OverlayDrawList>>,
     /// Caption blocks this baker shaped + rasterized (cache misses).
     caption_rasters: u64,
 }
@@ -645,6 +647,7 @@ impl OverlayBaker {
             },
             watermark: None,
             caption_cache: Vec::new(),
+            label_cache: Vec::new(),
             caption_rasters: 0,
         })
     }
@@ -757,6 +760,7 @@ impl OverlayBaker {
         self.meters = meters;
         // Tile indexes may now name other cells: drop every cached caption.
         self.caption_cache.clear();
+        self.label_cache.clear();
     }
 
     /// Caption blocks this baker has shaped + rasterized: one per cue change
@@ -819,8 +823,8 @@ impl OverlayBaker {
         // meter state (a mutable borrow) does not alias the immutable tile spec.
         for i in 0..self.tiles.len() {
             // Resolve this tile's live dynamics (default: NO_SIGNAL at floor).
-            let (label, rect, source_id) = match self.tiles.get(i) {
-                Some(spec) => (spec.label.clone(), spec.rect, spec.source_id.clone()),
+            let (rect, source_id) = match self.tiles.get(i) {
+                Some(spec) => (spec.rect, spec.source_id.clone()),
                 None => continue,
             };
             let dyn_ = dynamics.get(&source_id).copied().unwrap_or(TileDynamics {
@@ -875,7 +879,7 @@ impl OverlayBaker {
 
             self.draw_tile(
                 &mut list,
-                &label,
+                i,
                 rect,
                 ChipState {
                     signal: dyn_.state,
@@ -1218,7 +1222,7 @@ impl OverlayBaker {
     fn draw_tile(
         &mut self,
         list: &mut OverlayDrawList,
-        label: &str,
+        index: usize,
         rect: PixelRect,
         state: ChipState,
         fault: TileFault,
@@ -1427,7 +1431,7 @@ impl OverlayBaker {
         }
 
         if layers.labels {
-            self.draw_label(list, geom, label)?;
+            self.draw_label_cached(list, geom, index)?;
         }
 
         // The tally border, drawn last so it stays visible over the chrome:
@@ -1482,6 +1486,42 @@ impl OverlayBaker {
                     },
                     OverlayRect::new(badge_x, geom.y, badge_w, badge_h),
                 )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Font, backing and tint are fixed; geometry and label change only via
+    /// `set_tiles`. Keep the layer switch outside this cache so hiding a
+    /// label never hides any of the surrounding dynamic layers.
+    fn draw_label_cached(
+        &mut self,
+        list: &mut OverlayDrawList,
+        geom: TileGeometry,
+        index: usize,
+    ) -> Result<(), CompositorError> {
+        const MAX_CELLS: usize = 64;
+        if let Some(Some(hit)) = self.label_cache.get(index) {
+            list.primitives.extend_from_slice(&hit.primitives);
+            return Ok(());
+        }
+        let Some(tile) = self.tiles.get(index) else {
+            return Ok(());
+        };
+        let label = tile.label.clone();
+        let first = list.len();
+        self.draw_label(list, geom, &label)?;
+        if index < MAX_CELLS {
+            let chip = list.primitives.get(first..).unwrap_or_default();
+            if cacheable_label(chip) {
+                if self.label_cache.len() <= index {
+                    self.label_cache.resize_with(index + 1, || None);
+                }
+                if let Some(slot) = self.label_cache.get_mut(index) {
+                    *slot = Some(OverlayDrawList {
+                        primitives: chip.to_vec(),
+                    });
+                }
             }
         }
         Ok(())
@@ -1673,6 +1713,21 @@ impl OverlayBaker {
         }
         Ok(())
     }
+}
+
+// Bound retained data, not rendered content. Reject any future primitive
+// with an unaccounted payload until its retention cost is known.
+fn cacheable_label(chip: &[OverlayPrimitive]) -> bool {
+    let mut remaining = 16 * 1024_usize;
+    chip.len() <= 128
+        && chip.iter().all(|primitive| match primitive {
+            OverlayPrimitive::FilledRect { .. } => true,
+            OverlayPrimitive::Glyph { coverage, .. } if coverage.len() <= remaining => {
+                remaining -= coverage.len();
+                true
+            }
+            _ => false,
+        })
 }
 
 /// Combine a precomputed marker descriptor's name and detail into one short
@@ -4628,6 +4683,141 @@ mod tests {
                 .unwrap();
         }
         (list, TileGeometry::resolve(rect))
+    }
+
+    #[test]
+    fn stable_tile_label_work_is_bounded_after_warmup() {
+        let layers = LayoutOverlays {
+            labels: true,
+            ..LayoutOverlays::none()
+        };
+        let mut baker = OverlayBaker::new(quad_tiles(), epoch_clock())
+            .unwrap()
+            .with_layers(layers);
+        let mut draw = |tick: i64| {
+            baker
+                .draw_list(
+                    MediaTime::from_nanos(tick * 40_000_000),
+                    &HashMap::new(),
+                    &no_captions(),
+                    &no_bitmaps(),
+                )
+                .unwrap()
+        };
+        let original = draw(0);
+        assert!(original.len() > 24);
+        let mut samples = Vec::with_capacity(1024);
+        let used = allocation_counter::measure(|| {
+            for tick in 1..=1024 {
+                let start = std::time::Instant::now();
+                let list = draw(tick);
+                samples.push(start.elapsed().as_nanos());
+                assert_eq!(list, original);
+            }
+        });
+        samples.sort_unstable();
+        eprintln!(
+            "stable_labels count={} bytes={} p50={} p99={} p999={}",
+            used.count_total, used.bytes_total, samples[511], samples[1013], samples[1022]
+        );
+        assert!(
+            used.count_total < 1024 * 80,
+            "stable labels should only copy the finished draw data: {used:?}"
+        );
+    }
+
+    #[test]
+    fn label_cache_caps_retention_not_draws() {
+        let glyph = |height| OverlayPrimitive::Glyph {
+            dest_x: 0,
+            dest_y: 0,
+            width: 128,
+            height,
+            coverage: vec![255; 128 * usize::try_from(height).unwrap()],
+            color: WHITE,
+        };
+        assert!(cacheable_label(&[glyph(64), glyph(64)]));
+        assert!(!cacheable_label(&[glyph(64), glyph(65)]));
+        assert!(cacheable_label(&vec![glyph(1); 128]));
+        assert!(!cacheable_label(&vec![glyph(1); 129]));
+
+        // Duplicate bindings must not alias labels. Cell 65 still renders.
+        let tile = quad_tiles().remove(0);
+        let mut tiles = vec![tile; 65];
+        tiles[64].label = "OVERFLOW".into();
+        let mut baker = OverlayBaker::new(tiles, epoch_clock())
+            .unwrap()
+            .with_layers(LayoutOverlays {
+                labels: true,
+                ..LayoutOverlays::none()
+            });
+        let draw = |b: &mut OverlayBaker| {
+            b.draw_list(
+                MediaTime::ZERO,
+                &HashMap::new(),
+                &no_captions(),
+                &no_bitmaps(),
+            )
+            .unwrap()
+        };
+        let first = draw(&mut baker);
+        assert_eq!(baker.label_cache.len(), 64);
+        assert_eq!(
+            first
+                .primitives
+                .iter()
+                .filter(|p| matches!(p, OverlayPrimitive::FilledRect { .. }))
+                .count(),
+            65
+        );
+        assert_eq!(draw(&mut baker), first);
+        assert_eq!(baker.label_cache.len(), 64);
+    }
+
+    #[test]
+    fn retained_labels_match_forced_rebuilds_through_edits_and_meter_changes() {
+        let mut tiles = quad_tiles();
+        let mut cached = OverlayBaker::new(tiles.clone(), epoch_clock()).unwrap();
+        let mut reference = OverlayBaker::new(tiles.clone(), epoch_clock()).unwrap();
+        let mut held = Vec::new();
+        for tick in 0..512 {
+            if tick % 32 == 0 {
+                tiles.rotate_left(1);
+                tiles[0].label = format!("LIVE · {}", tick / 32);
+                tiles[0].rect.width = if tick % 64 == 0 { 160. } else { 384. };
+                cached.set_tiles(tiles.clone());
+            }
+            reference.set_tiles(tiles.clone());
+            let layers = LayoutOverlays {
+                labels: tick % 7 != 0,
+                ..LayoutOverlays::default()
+            };
+            let live = dynamics(&[(
+                "in_a",
+                if tick % 2 == 0 { -3. } else { -40. },
+                SourceState::Live,
+            )]);
+            let draw = |b: &mut OverlayBaker| {
+                b.set_layers(layers);
+                b.draw_list(
+                    MediaTime::from_nanos(tick * 40_000_000),
+                    &live,
+                    &no_captions(),
+                    &no_bitmaps(),
+                )
+                .unwrap()
+            };
+            let output = draw(&mut cached);
+            let expected = draw(&mut reference);
+            assert_eq!(output, expected, "tick {tick}");
+            if tick % 32 == 1 {
+                held.push((output, expected));
+            }
+        }
+        assert_eq!(held.len(), 16);
+        for (output, expected) in held {
+            assert_eq!(output, expected);
+        }
     }
 
     fn label_band(geom: TileGeometry) -> OverlayRect {
