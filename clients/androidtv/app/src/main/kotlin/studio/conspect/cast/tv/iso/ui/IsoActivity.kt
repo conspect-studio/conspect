@@ -289,11 +289,13 @@ class IsoActivity : Activity() {
             preview = null
             val surface = texture.output
             val before = controller.state
-            if (reason == IsoReason.STOPPED && surface?.isValid == true &&
+            // Snapshot the attached preview's display before asynchronous storage and camera work.
+            val rotation = texture.display?.rotation
+            if (reason == IsoReason.STOPPED && surface?.isValid == true && rotation != null &&
                 gate.handoff(foreground(), missing() == null, controller.busy)) {
                 // start() publishes synchronously on main, or returns unchanged if declined.
                 // Ignore its initial observer callback until we know this Surface has an owner.
-                controller.start(lens.id, audio, { gate.enabled && unlocked() }, surface)
+                controller.start(lens.id, audio, { gate.enabled && unlocked() }, surface, rotation)
                 val after = controller.state
                 if (after !== before) {
                     sent = after.active

@@ -78,6 +78,7 @@ internal class SilentVideoCapture(context: Context, private val video: LocalLive
         val route = SilentRoute(::stopLiveMic, finished, retireMic)
         val recorder = LocalIsoRecorder.startFromLocalAction(app, options.cameraId, options.output,
             options.isForeground, video, microphone = false, onStarted = started, preview = options.preview,
+            displayRotation = options.displayRotation,
             onStartRequested = {
                 if (!revoked.get() && options.isForeground()) {
                     try {
@@ -131,6 +132,7 @@ internal fun beginIsoHandoff(videoActive: Boolean, micActive: Boolean,
  * own local choice before capture, never a late attachment. No transport. */
 internal class LocalBothCapture(context: Context, private val video: LocalLiveVideo,
     shareMicrophone: Boolean, private val preview: Surface?, private val visible: () -> Boolean,
+    private val displayRotation: Int,
     private val retireMic: () -> Unit) : BothCapture, SecondaryAudio {
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -199,7 +201,7 @@ internal class LocalBothCapture(context: Context, private val video: LocalLiveVi
             // writer still uses the full combined permission predicate below.
             recorder = LocalIsoRecorder.startFromLocalAction(app, cameraId, take.video,
                 { if (recordingStarted) visible() else foreground() }, video,
-                onStartRequested = ::beginAudio, preview = preview,
+                onStartRequested = ::beginAudio, preview = preview, displayRotation = displayRotation,
                 onStarted = {
                     if (reason == null && writer != null) {
                         recordingStarted = true

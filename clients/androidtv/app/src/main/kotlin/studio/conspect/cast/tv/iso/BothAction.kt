@@ -82,7 +82,8 @@ internal class BothSubmission(val audio: SecondaryAudio, val controls: BothContr
  * or a transport. The owner must keep draining until terminal closure and check both
  * the destination authority and micAllowed again before using borrowed samples. */
 internal class LocalBothAction(context: Context, private val cameraId: String, private val video: LocalLiveVideo,
-    recordMicrophone: Boolean, shareMicrophone: Boolean, private val preview: Surface? = null) {
+    recordMicrophone: Boolean, shareMicrophone: Boolean, private val preview: Surface? = null,
+    private val displayRotation: Int = Surface.ROTATION_0) {
     private val app = context.applicationContext
     private val selection = BothAction(recordMicrophone, shareMicrophone)
     private val needsMic = recordMicrophone || shareMicrophone
@@ -100,7 +101,7 @@ internal class LocalBothAction(context: Context, private val cameraId: String, p
             silent = { share ->
                 // Mic start and terminal notifications are posted to main after submit.
                 val capture = SilentVideoCapture(app, video, share) { consumer?.controls?.stopMic() }
-                val stops = controller.startSilentBoth(cameraId, visible, preview) { options, started, finished ->
+                val stops = controller.startSilentBoth(cameraId, visible, preview, displayRotation) { options, started, finished ->
                     // Recheck the original choice after asynchronous disk reservation. Do
                     // not make an already-running silent file depend on live audio access.
                     check(!share || app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED)
@@ -109,7 +110,7 @@ internal class LocalBothAction(context: Context, private val cameraId: String, p
                 if (stops != null) consumer = BothSubmission(capture,
                     BothControls(stops, video::stop, capture::stopLiveMic, share) { video.revoked })
             }, audio = { share ->
-                val capture = LocalBothCapture(app, video, share, preview, visible) { consumer?.controls?.stopMic() }
+                val capture = LocalBothCapture(app, video, share, preview, visible, displayRotation) { consumer?.controls?.stopMic() }
                 val stops = controller.startBoth(cameraId, visible, capture)
                 if (stops != null) consumer = BothSubmission(capture,
                     BothControls(stops, video::stop, capture::stopLiveMic, share) { video.revoked })

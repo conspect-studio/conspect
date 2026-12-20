@@ -38,6 +38,7 @@ internal class IsoStart(
     val output: File,
     val isForeground: () -> Boolean,
     val preview: Surface?,
+    val displayRotation: Int = 0,
 )
 
 internal fun interface IsoStop {
@@ -97,9 +98,9 @@ internal class IsoController(
                 main = Executor { handler.post(it) },
                 later = Executor { handler.postDelayed(it, 1000) },
             ) { options, started, finished ->
-                val recorder = LocalIsoRecorder.startFromLocalAction(
+                val recorder = LocalIsoRecorder.startForDisplay(
                     app, options.cameraId, options.output, options.isForeground, options.microphone,
-                    onStarted = started, preview = options.preview, onFinished = finished,
+                    onStarted = started, preview = options.preview, displayRotation = options.displayRotation, onFinished = finished,
                 )
                 object : IsoStop {
                     override fun latestPeak() = recorder.latestPeak()
@@ -185,18 +186,20 @@ internal class IsoController(
     }
 
     /** Only from a local Record action. isForeground must be safe to read on the camera thread. */
-    fun start(cameraId: String, microphone: Boolean, isForeground: () -> Boolean, preview: Surface? = null) {
-        startSingleFile(cameraId, microphone, isForeground, preview, null)
+    fun start(cameraId: String, microphone: Boolean, isForeground: () -> Boolean, preview: Surface? = null,
+        displayRotation: Int = 0) {
+        startSingleFile(cameraId, microphone, isForeground, preview, displayRotation, null)
     }
 
     /** No recording microphone. The secondary consumer enforces its own independent audio choice. */
     fun startSilentBoth(cameraId: String, isForeground: () -> Boolean, preview: Surface? = null,
+        displayRotation: Int = 0,
         capture: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop): TakeStops? {
-        return startSingleFile(cameraId, false, isForeground, preview, capture)
+        return startSingleFile(cameraId, false, isForeground, preview, displayRotation, capture)
     }
 
     private fun startSingleFile(cameraId: String, microphone: Boolean, isForeground: () -> Boolean,
-        preview: Surface?, secondary: ((IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop)?): TakeStops? {
+        preview: Surface?, displayRotation: Int, secondary: ((IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop)?): TakeStops? {
         if (busy) return null
         if (!isForeground() || !permitted(microphone) || cameraId.isBlank()) {
             state = failure("Check camera selection, permissions and foreground access")
@@ -222,7 +225,7 @@ internal class IsoController(
                 return@io
             }
             val options = IsoStart(cameraId, microphone, reservation.file,
-                { take.enabled() && isForeground() }, preview)
+                { take.enabled() && isForeground() }, preview, displayRotation)
             try {
                 if (secondary != null) current.silentBoth = reservation
                 val handle = (secondary ?: record)(options, {
