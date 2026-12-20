@@ -62,6 +62,25 @@ class ManifestTest(unittest.TestCase):
                 self.reject()
                 app.remove(alias)
 
+    def test_additional_iso_components_cannot_create_public_entry_points(self):
+        app = self.root.find('application')
+        for tag in ('activity', 'service', 'receiver', 'activity-alias'):
+            for prefix in ('.iso.', 'studio.conspect.cast.tv.iso.'):
+                with self.subTest(tag=tag, prefix=prefix):
+                    component = ET.SubElement(app, tag, {self.a+'name': prefix+'Review'})
+                    try:
+                        if tag == 'activity-alias':
+                            component.set(self.a+'targetActivity', '.MainActivity')
+                        self.reject()
+                        component.set(self.a+'exported', 'true')
+                        self.reject()
+                        component.set(self.a+'exported', 'false')
+                        self.assertEqual(check_manifest(ET.tostring(self.root)), 36)
+                        ET.SubElement(component, 'intent-filter')
+                        self.reject()
+                    finally:
+                        app.remove(component)
+
     def test_provider_must_be_explicitly_private(self):
         provider = ET.SubElement(self.root.find('application'), 'provider')
         self.reject()
