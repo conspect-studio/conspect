@@ -1,0 +1,126 @@
+# Qualifying Android camera recording and concurrent sharing
+
+**No physical profile is qualified by this document.** Use this procedure for
+[Android #860](https://github.com/conspect-studio/conspect/issues/860) before
+claiming support for a device. A local-only result does not pass the first-release
+requirement for simultaneous live delivery. Keep the [interop proposal](../architecture/android-iso-live-capture-interop-proposal.md)
+separate from accepted authorization and transport decisions. If a required control,
+receiver or measurement is unavailable, record **not tested**, not a pass.
+
+## Define one profile per result
+
+Keep the exact hardware/OS build, camera selection, orientation, encoder, storage
+class, app revision and build type in the restricted test record. Publish a profile
+alias, form factor, Android API, app revision and aggregate results only. Repeat
+after changing any of those inputs. Test a phone and tablet separately. A TV or
+other device without a suitable camera must still support playback without sensor
+permission; it is not a successful recording profile.
+
+| Candidate | Required observations |
+|---|---|
+| Offline, silent | Camera only; no microphone access or audio track. No account, pairing, network or receiver. |
+| Offline, audio | Same camera, explicit local microphone choice; audible test signal and AAC, no live source. |
+| Both | One selected camera feeding local MP4 and an independently authorized test receiver. Run all four local/live microphone combinations. Verify actual receiver media, not just a connected socket. |
+| Share only | No new local clip. Verify camera alone, microphone alone with camera denied, then both tracks. |
+
+Use a consented test scene with a moving numbered target and a synchronized light
+and sound marker. Do not use customer media. Start each run with all choices off.
+Verify the selected camera, destination, recording state, duration, space estimate,
+microphone level when enabled, and separate stop controls on the **actual** build.
+Record missing controls as failures of the relevant product check. Do not use an
+instrumentation command, a fixture or a remote event to start a physical take.
+
+## Plan space before capture
+
+The requested local profile is 1280×720 AVC, nominal 30 fps, 5,000,000 bit/s,
+with optional 48 kHz AAC at 128,000 bit/s. These are requests, not measurements.
+For 30 minutes with audio, budget at least 1,269,180,000 bytes per copy
+(`1,800 × 5,128,000 × 1.1 / 8`). Allow for inputs plus final mux, a separate
+export, existing clips, OS reserve and any receiver copy on its own volume.
+For this example start with at least 5 GiB free on the handset, more if the
+platform requires it. Recheck between runs; actual variable-rate files can exceed
+the estimate. Never fill a host or device to induce a fault. Use a bounded test
+quota or an injected storage failure in a separate diagnostic run and label it.
+Do not remove earlier takes to make a check pass. Delete only the test copies
+after verifying results and retention instructions.
+
+## Collect the baseline
+
+1. In airplane mode with Wi-Fi and mobile data off, record offline from a cold
+   launch. Test 60 seconds three times and at least 30 minutes once per recording
+   profile. For Both, use an isolated authorized network instead, after the
+   receiver and grant path are approved. Repeat with a warm device. Record thermal
+   warnings, stop reason and peak space used; do not suppress a warning.
+2. Play the private clip, seek near the start, middle and end, restart the app,
+   and play again. Cancel one export, then explicitly export a copy to an empty
+   local folder. Confirm no timing sidecar or automatic upload. Delete the private
+   test clip and verify the chosen export survives. Verify unrelated clips remain.
+3. With the export on a restricted analysis machine, set `clip` to its absolute
+   path. Record the tool version. Inspect streams and decode **all** media through
+   EOF, not just a thumbnail. These commands do not write another media file:
+
+   ```sh
+   ffprobe -v error -count_frames -show_entries \
+     stream=index,codec_type,codec_name,width,height,sample_rate,channels,time_base,duration,nb_read_frames \
+     -of json "${clip:?set the local export path}"
+   ffmpeg -nostdin -v error -xerror -i "${clip:?}" -map 0:v:0 -map '0:a?' -f null -
+   ```
+
+4. Check both exit codes and the actual stream count. Require exactly one AVC
+   video and exactly the selected audio count (zero or one AAC). Check displayed
+   rotation against the target. Confirm a real marker is audible when requested;
+   silent AAC is not proof. Compare the receiver independently with the selected
+   live tracks. Store only aggregate statistics outside the test environment.
+
+## Exercise failure boundaries
+
+Run one fault per fresh take. Observe at least 10 seconds before and after each
+event where a consumer should survive. Use a new local action and authorization
+for any later live session. No restart on resume, connectivity or permission return.
+
+| Event | Evidence required |
+|---|---|
+| Stop live, network outage, denied ingest, receiver stall, grant loss | Affected forwarding stops; the same ISO continues across the marker, with no new take, missing selected track or hidden timeline reset. Check receiver teardown and unrelated routes. |
+| Stop ISO with both, only video or only mic still shared | Clip becomes playable and stops growing. Verify new decoded pictures and/or usable audio after save on each remaining track, nothing on a revoked track. No second camera open. |
+| Stop all, lock, background, camera permission loss | Check OS sensor activity, last accepted media, final state and absence of restart. A platform kill requires a recovery check, not a clean-stop claim. |
+| Microphone permission loss | No further mic delivery. An audio-required recording must not silently become silent video. Repeat with both microphone choices off; distinguish process death from an app stop. |
+| Low quota, stalled storage, failed mux, abrupt process death | Measure detection, writer stop and file disposition separately. Check retained live consumers where safe. Reopen twice: no duplicate, no false complete or silent fallback. A playable interrupted clip stays identifiable; an unusable tail is not a successful take. Check earlier clip integrity. |
+
+## Evaluate the evidence
+
+These are **proposed qualification targets**, not measured results or changes to
+runtime thresholds. Record worst cases, not just averages. Keep profiles on hold
+where a target is missed, unsupported or unmeasurable until owners review it.
+
+- **Picture and audio:** zero decode errors or unexpected streams on clean takes.
+  From decoded presentation times in the stream time base compute `(N−1)/span`
+  for N pictures and positive first-to-last span in seconds. Target 29–31 fps
+  over a full baseline, no repeated/regressing presentation time and no interval
+  over 100 ms. Report every gap count and maximum separately for ISO and receiver.
+  Check the numbered target for duplicated content. Measure light/sound offset at
+  start and end, correcting for the known marker and propagation delay; propose
+  absolute offset plus measurement uncertainty ≤ 80 ms at each. The app's coarse
+  audio-coverage check is not a lip-sync test.
+- **Stop and recovery:** no new admission to a revoked consumer after the local
+  revocation boundary. Distinguish queued receiver data from new capture. Measure
+  stop-to-sensor-idle for the last consumer (target ≤ 3 s), clean stop-to-playable
+  and relaunch-to-disposition (proposed ≤ 30 s each for 60 s clips). For longer
+  clips report actual mux and recovery time separately; do not extrapolate. Require
+  zero previously saved clips lost, zero cancelled clips recovered and zero
+  duplicate or mislabelled takes. Report unrecoverable tails explicitly.
+- **Multicamera:** capture a calibrated common optical/electrical reference on two
+  physical devices at start and 30 minutes. Require defensible frame association.
+  Report signed pairwise offsets, change in offset, elapsed reference interval and
+  uncertainty at both endpoints. For an uninterrupted interval, divide offset
+  change by elapsed time in the same units and multiply by one million for ppm;
+  bound the difference with both endpoint uncertainties and include reference
+  error. Never fit across a gap or reopen. Apply the proposal's separate ≤ 20 ms
+  error and ≤ 20 ms uncertainty targets at each endpoint. Without a validated
+  mapping retain `DEVICE_UNSYNCHRONISED`; arrival time, nominal cadence and matching
+  wall clocks are not proof.
+
+For each row attach the profile alias, revision, mode, chosen tracks, run count,
+fault, measured values and units, uncertainty, pass/fail/not-tested, reviewer and
+blocking issue. Keep raw timing, media, hardware identifiers and connection details
+private. Link the reviewed summary to #860 and the release review. A successful
+emulator run, app signing or upload cannot substitute for this record.
