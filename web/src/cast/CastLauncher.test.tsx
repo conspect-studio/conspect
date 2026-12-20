@@ -12,6 +12,6 @@ describe('CastLauncher', () => {
     expect(button).toHaveAccessibleName('Cast to a display');
     button.click();
     expect(await screen.findByRole('dialog', { name: 'Cast to a display' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Open the Cast page' })).toHaveAttribute('href', '/cast');
+    expect(screen.getByRole('link', { name: 'Open the Cast page' })).toHaveAttribute('href', '/cast?feed=bus%3Aprogram');
   });
 });
