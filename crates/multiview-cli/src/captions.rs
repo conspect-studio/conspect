@@ -3518,6 +3518,103 @@ input_id = "cam_b"
 
     #[cfg(feature = "overlay")]
     #[test]
+    fn caption_frame_resource_probe() {
+        use crate::subtitle_slots::{
+            subtitle_routes, text_cue_sample, SubtitleOutputSampler, SubtitleRun,
+        };
+        use multiview_core::{presentation::PresentationWindow, time::Rational};
+        use multiview_framestore::tile::SourceFrameTime;
+        use multiview_output::hls::subtitle::subtitle_feed;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let text = "caption ".repeat(63) + "end";
+        let cam = text_store(0, 100, &text);
+        let mut burn = SubtitleRouter::from_stores([("cam".into(), Arc::clone(&cam))]);
+        let routes = subtitle_routes(vec![Some("cam".into()); 8]);
+        let mut outputs = Vec::new();
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let (feed, rx) = subtitle_feed();
+            outputs.push(SubtitleOutputSampler::new(Arc::clone(&routes), feed, 8));
+            readers.push(rx);
+        }
+        let fps = Rational::new(30000, 1001);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let mut run = SubtitleRun::with_samples(
+            outputs,
+            Box::new(move |_, _, picture| {
+                count.fetch_add(1, Ordering::Relaxed);
+                let picture = picture.unwrap();
+                text_cue_sample(&cam, picture.pts, picture.generation)
+            }),
+            fps,
+        );
+        let selected = |pts| {
+            std::collections::HashMap::from([(
+                "cam".into(),
+                SourceFrameTime {
+                    pts: MediaTime::from_nanos(pts),
+                    generation: 1,
+                    event_clock: None,
+                },
+            )])
+        };
+        let (visible, absent) = (selected(50), selected(100));
+        let mut ns = Vec::with_capacity(4096);
+        let mut allocations = 0;
+        let mut bytes = 0;
+        let mut edits = 0;
+        BURN_READS.set(0);
+        for tick in 0..4096 {
+            let window = PresentationWindow::new(tick, fps, 0).unwrap();
+            let on = tick % 64 < 48;
+            let times = if on { &visible } else { &absent };
+            let mut elapsed = 0;
+            let used = allocation_counter::measure(|| {
+                let start = std::time::Instant::now();
+                let frame = burn.sample_frame(times);
+                let baked = std::hint::black_box(frame.lines("cam"));
+                assert_eq!(baked.map(|v| v[0].as_str()), on.then_some(text.as_str()));
+                run.tick_observed(window, times, |_| true, frame.observed);
+                drop(frame.routes);
+                elapsed = start.elapsed().as_nanos();
+            });
+            allocations += used.count_total;
+            bytes += used.bytes_total;
+            ns.push(elapsed);
+            for rx in &readers {
+                let batch = rx.drain_confirmed();
+                assert_eq!(batch.confirmed_through, Some(window.start));
+                assert_eq!(
+                    batch.cues.len(),
+                    if matches!(tick % 64, 0 | 48) { 8 } else { 0 }
+                );
+                for (slot, cue) in batch.cues.iter().enumerate() {
+                    assert_eq!(usize::from(cue.slot), slot);
+                    assert_eq!(cue.lines, std::slice::from_ref(&text));
+                    assert_eq!(cue.is_open(), on);
+                    assert_eq!(
+                        cue.start,
+                        PresentationWindow::new(tick - tick % 64, fps, 0)
+                            .unwrap()
+                            .start
+                    );
+                    if !on {
+                        assert_eq!(cue.end, window.start);
+                    }
+                    edits += 1;
+                }
+            }
+        }
+        ns.sort_unstable();
+        assert_eq!(edits, 4096);
+        assert_eq!(BURN_READS.get(), 4096);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        eprintln!("frame_probe reads={} edits={edits} allocations={allocations} bytes={bytes} p50={} p99={} p999={}",BURN_READS.get()+calls.load(Ordering::Relaxed),ns[2047],ns[4055],ns[4091]);
+    }
+
+    #[cfg(feature = "overlay")]
+    #[test]
     fn compatible_burn_layers_resolve_once_including_empty_windows() {
         use multiview_framestore::tile::SourceFrameTime;
         let mut entries: std::collections::HashMap<_, _> = (0..32)

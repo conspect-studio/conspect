@@ -734,7 +734,10 @@ mod tests {
         );
         for tick in 0..10 {
             stages.offer(tick, &picture(192, 108));
-            assert!(wait_for(|| a.latest().is_some_and(|c| c.tick == tick)));
+            // publish stores the picture before incrementing the counter.
+            // Do not sample the final count in that intermediate state.
+            assert!(wait_for(|| a.latest().is_some_and(|c| c.tick == tick)
+                && a.published.load(Ordering::Relaxed) == tick + 1));
         }
         assert_eq!(
             a.published.load(Ordering::Relaxed),
