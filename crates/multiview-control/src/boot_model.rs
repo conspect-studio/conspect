@@ -3126,8 +3126,39 @@ pub async fn write_boot_file(model: Arc<BootModel>, toml: String) -> std::io::Re
 /// it, or [`ControlError::Repository`] for an I/O failure. Callers on the
 /// persist task treat every error as fail-soft (warn + skip).
 pub async fn persist_running_now(state: &AppState) -> ControlResult<()> {
+    persist_running_snapshot(state).await.map(drop)
+}
+
+/// Proof that this invocation wrote the adopted state. Contains unredacted
+/// configuration; intentionally not printable, cloneable or serializable.
+pub struct RunningSave {
+    boot_path: PathBuf,
+    contents: String,
+}
+
+impl RunningSave {
+    /// Consume the receipt once. Neither value is for logging.
+    #[must_use]
+    pub fn into_parts(self) -> (PathBuf, String) {
+        (self.boot_path, self.contents)
+    }
+
+    /// Boot path owning this persisted snapshot.
+    #[must_use]
+    pub fn boot_path(&self) -> &Path {
+        &self.boot_path
+    }
+
+    /// Exact TOML written. Sensitive: never log or serve it.
+    #[must_use]
+    pub fn contents(&self) -> &str {
+        &self.contents
+    }
+}
+
+async fn persist_running_snapshot(state: &AppState) -> ControlResult<Option<RunningSave>> {
     let Some(model) = state.boot_model.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     // MAJOR-B (round 4): acquire the SAME mutation lock every live-apply path
     // holds, so this can never compose mid-mutation (the happens-before the
@@ -3171,17 +3202,38 @@ pub async fn persist_running_now(state: &AppState) -> ControlResult<()> {
     // freshness: a slower, older composition loses to a newer one.
     let ticket = model.next_write_ticket();
     let task_model = Arc::clone(model);
-    let written =
-        tokio::task::spawn_blocking(move || write_active_serialized(&task_model, ticket, &toml))
-            .await
-            .map_err(|e| ControlError::Repository(format!("the persist write task failed: {e}")))?
-            .map_err(|e| {
-                ControlError::Repository(format!("writing {}: {e}", model.active_path().display()))
-            })?;
-    if written {
+    let written = tokio::task::spawn_blocking(move || {
+        write_active_serialized(&task_model, ticket, &toml).map(|written| {
+            written.then(|| RunningSave {
+                boot_path: task_model.boot_path().to_owned(),
+                contents: toml,
+            })
+        })
+    })
+    .await
+    .map_err(|e| ControlError::Repository(format!("the persist write task failed: {e}")))?
+    .map_err(|e| {
+        ControlError::Repository(format!("writing {}: {e}", model.active_path().display()))
+    })?;
+    if written.is_some() {
         model.record_active_written(state.ack_now().as_nanos().div_euclid(1_000_000));
     }
-    Ok(())
+    Ok(written)
+}
+
+/// Stop the debouncer and require a fresh, committed shutdown snapshot.
+/// Unlike [`finish_running_persist`], a no-op cannot authorize a restart.
+/// # Errors
+/// Fails on missing boot model, superseded ticket, composition or write error.
+pub async fn finish_running_persist_checked(
+    task: tokio::task::JoinHandle<()>,
+    state: &AppState,
+) -> ControlResult<RunningSave> {
+    task.abort();
+    let _ = task.await;
+    persist_running_snapshot(state).await?.ok_or_else(|| {
+        ControlError::Repository("shutdown did not commit a fresh Running snapshot".into())
+    })
 }
 
 /// Stop the debounced Running persister at run teardown (review M2): abort

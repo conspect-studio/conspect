@@ -4,9 +4,105 @@ use multiview_control::boot_model::{state_dir_for, write_atomic_checked};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
+
+/// `EX_TEMPFAIL`: ask an opted-in supervisor to start the engine again.
+pub const RESTART_EXIT_CODE: u8 = 75;
+
+/// One decision per run. An external stop can cancel a pending request.
+#[derive(Clone, Default)]
+pub struct Intent(Arc<AtomicU8>);
+
+impl Intent {
+    /// Bind only when the operator explicitly configured a restart supervisor.
+    #[must_use]
+    pub fn install(
+        &self,
+        caps: multiview_control::LiveApplyCaps,
+        stop: &multiview_engine::StopSignal,
+    ) -> multiview_control::LiveApplyCaps {
+        if std::env::var("MULTIVIEW_SUPERVISED_RESTART").as_deref() != Ok("1") {
+            return caps;
+        }
+        let intent = self.clone();
+        let stop = stop.clone();
+        caps.with_restart(move || {
+            if stop.is_stopped() || crate::exit_watchdog::armed().is_some() || !intent.request() {
+                return false;
+            }
+            crate::exit_watchdog::arm(crate::exit_watchdog::ExitCause::Stop);
+            stop.stop();
+            true
+        })
+    }
+
+    fn request(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// A signal or failure wins over pending restart intent.
+    pub fn cancel(&self) {
+        self.0.store(2, Ordering::Release);
+    }
+
+    /// Whether this run should demand a checked shutdown save.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 1
+    }
+
+    /// Consume a single request only once the run and tenant teardown succeeded.
+    /// # Errors
+    /// Missing or replaced save, failed marker commit or failed blocking task.
+    pub async fn finish(
+        &self,
+        saved: Option<multiview_control::boot_model::RunningSave>,
+        faltered: bool,
+    ) -> anyhow::Result<bool> {
+        if self
+            .0
+            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+            || faltered
+            || crate::exit_watchdog::armed() == Some(crate::exit_watchdog::ExitCause::Fatal)
+        {
+            return Ok(false);
+        }
+        let saved =
+            saved.ok_or_else(|| anyhow::anyhow!("restart requires a fresh shutdown save"))?;
+        tokio::task::spawn_blocking(move || commit(saved))
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        Ok(true)
+    }
+}
 
 fn marker_path(path: &Path) -> PathBuf {
     state_dir_for(path).join("restart-resume-v1")
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancellation_falter_and_missing_save_never_commit() {
+    let cancelled = Intent::default();
+    assert!(cancelled.request());
+    assert!(!cancelled.request());
+    cancelled.cancel();
+    assert!(matches!(cancelled.finish(None, false).await, Ok(false)));
+    assert!(!cancelled.request());
+    let failed = Intent::default();
+    assert!(failed.request());
+    assert!(matches!(failed.finish(None, true).await, Ok(false)));
+    assert!(!failed.pending());
+    let missing = Intent::default();
+    assert!(missing.request());
+    assert!(missing.finish(None, false).await.is_err());
+    assert!(!missing.pending());
 }
 
 // Fixed-size, domain-separated record. No configuration secrets in the marker.
@@ -39,13 +135,31 @@ fn candidate(text: &str) -> Option<MultiviewConfig> {
     Some(config)
 }
 
+/// Consume a successful final persistence receipt on the blocking pool.
+/// # Errors
+/// Refuses any snapshot other than the one actually saved at teardown.
+fn commit(saved: multiview_control::boot_model::RunningSave) -> Result<(), String> {
+    let (path, text) = saved.into_parts();
+    arm_exact(&path, &text)
+}
+
+#[cfg(test)]
+pub(crate) fn arm(path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(state_dir_for(path).join("active.toml"))
+        .map_err(|e| e.to_string())?;
+    arm_exact(path, &text)
+}
+
 /// Commit one operator restart **only after** successful final Running persistence.
 /// # Errors
 /// Refuses a missing, invalid or local-capture snapshot or a failed durable write.
-pub fn arm(path: &Path) -> Result<(), String> {
+fn arm_exact(path: &Path, expected: &str) -> Result<(), String> {
     let boot = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let active = std::fs::read_to_string(state_dir_for(path).join("active.toml"))
         .map_err(|e| e.to_string())?;
+    if expected != active {
+        return Err("Running snapshot changed after shutdown save".into());
+    }
     candidate(&active).ok_or("running snapshot is not eligible for restart")?;
     write_atomic_checked(&marker_path(path), &record(path, &boot, &active))
         .map_err(|e| e.to_string())
@@ -55,7 +169,7 @@ pub fn arm(path: &Path) -> Result<(), String> {
 // same name both reported success in CI. Only one distinct destination can
 // actually receive the marker. A crash leaves an inert, never-read claim.
 fn claim(path: &Path) -> Result<Option<PathBuf>, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let marker = marker_path(path);
     // No write operation at all for ordinary starts (read-only boot media).

@@ -28,9 +28,18 @@ pub struct LiveApplyCaps {
     /// The audio-routing live-apply capability. [`None`] ⇒ no running program
     /// bus on this run path: a routing PUT is stored and declares `restart`.
     pub audio_routing: Option<AudioRoutingLiveCapability>,
+    /// Run-local supervisor handoff. Never present on a standalone router.
+    pub(crate) restart: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl LiveApplyCaps {
+    /// Install a nonblocking one-shot stop request. False means already exiting.
+    #[must_use]
+    pub fn with_restart(mut self, request: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.restart = Some(Arc::new(request));
+        self
+    }
+
     /// Declare the overlay live-apply capability (builder-style).
     #[must_use]
     pub fn with_overlays(mut self, capability: OverlayLiveCapability) -> Self {
@@ -49,6 +58,7 @@ impl LiveApplyCaps {
 impl fmt::Debug for LiveApplyCaps {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LiveApplyCaps")
+            .field("restart", &self.restart.is_some())
             .field("overlays", &self.overlays.as_ref().map(|_| "live"))
             .field(
                 "audio_routing",

@@ -167,9 +167,31 @@ impl RunningPersist {
     /// deterministic `.tmp` single-writer guarantee; fail-soft on error).
     /// Returns the front door so the caller drops it **after** the control
     /// server has drained (review PR 315: sessions are cut last, not first).
-    async fn finish(self) -> Option<multiview_cli::frontdoor::FrontDoorRun> {
-        multiview_control::boot_model::finish_running_persist(self.task, &self.state).await;
-        self.front_door
+    async fn finish(
+        self,
+        restart: bool,
+    ) -> (
+        Option<multiview_cli::frontdoor::FrontDoorRun>,
+        Option<multiview_control::boot_model::RunningSave>,
+    ) {
+        let saved = if restart {
+            match multiview_control::boot_model::finish_running_persist_checked(
+                self.task,
+                &self.state,
+            )
+            .await
+            {
+                Ok(saved) => Some(saved),
+                Err(error) => {
+                    tracing::warn!(%error,"restart shutdown save failed");
+                    None
+                }
+            }
+        } else {
+            multiview_control::boot_model::finish_running_persist(self.task, &self.state).await;
+            None
+        };
+        (self.front_door, saved)
     }
 }
 
@@ -457,6 +479,7 @@ async fn run_software(
         multiview_cli::boot::commit_fallback(start, &args.config).map_err(anyhow::Error::msg)?;
     let start = &start;
     let cadence = engine.cadence();
+    let mut restarted = false;
     let report = if let Some(ticks) = args.tick_budget(cadence) {
         tracing::info!(ticks, "software run: bounded");
         multiview_cli::run::warn_if_control_plane_configured_on_bounded_run(&start.running, ticks);
@@ -472,12 +495,16 @@ async fn run_software(
                 // #309: a failed run is an exit decision.
                 multiview_cli::exit_watchdog::arm(multiview_cli::exit_watchdog::ExitCause::Fatal);
             }
-            run?
+            let (report, restart) = run?;
+            restarted = restart;
+            report
         }
     };
 
     println!("{}", report.render());
-    Ok(if report.faltered {
+    Ok(if restarted {
+        ExitCode::from(multiview_cli::restart::RESTART_EXIT_CODE)
+    } else if report.faltered {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -559,6 +586,7 @@ async fn run_pipeline(
         "pipeline built"
     );
 
+    let mut restarted = false;
     let report = if let Some(ticks) = args.tick_budget(cadence) {
         tracing::info!(ticks, "pipeline run: bounded");
         multiview_cli::run::warn_if_control_plane_configured_on_bounded_run(&start.running, ticks);
@@ -587,11 +615,15 @@ async fn run_pipeline(
             // the runtime drop that follows `main`.
             multiview_cli::exit_watchdog::arm(multiview_cli::exit_watchdog::ExitCause::Fatal);
         }
-        run?
+        let (report, restart) = run?;
+        restarted = restart;
+        report
     };
 
     println!("{}", report.render());
-    Ok(if report.faltered {
+    Ok(if restarted {
+        ExitCode::from(multiview_cli::restart::RESTART_EXIT_CODE)
+    } else if report.faltered {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -1118,7 +1150,7 @@ async fn run_pipeline_until_ctrl_c(
     config_path: &Path,
     #[cfg(feature = "moq-output")]
     preview_budget: &multiview_cli::preview_vertical::PreviewAdmissionBudget,
-) -> anyhow::Result<multiview_cli::pipeline::PipelineReport> {
+) -> anyhow::Result<(multiview_cli::pipeline::PipelineReport, bool)> {
     // The Running document seeds the stores/drain; the boot file (config_path)
     // stays the watch + promote target (ADR-W024).
     let config = &start.running;
@@ -1131,6 +1163,7 @@ async fn run_pipeline_until_ctrl_c(
         },
     );
     let stop = StopSignal::new();
+    let restart = multiview_cli::restart::Intent::default();
     let publisher = Arc::new(EnginePublisher::<EngineStateSnapshot, Event>::new(64));
     let preview_slot = multiview_cli::preview::program_slot();
     // First-slice M/E wiring is installed once this run's demand provider exists
@@ -1291,7 +1324,7 @@ async fn run_pipeline_until_ctrl_c(
                 // network/file sources live-apply through the SAME
                 // supervised ingest_loop the startup path builds.
                 ingest: Some(pipeline.live_ingest_spawner()),
-                live_apply,
+                live_apply: restart.install(live_apply, &stop),
                 licence: Some(
                     multiview_control::LicenceState::new(
                         Arc::clone(&plane.store),
@@ -1369,6 +1402,7 @@ async fn run_pipeline_until_ctrl_c(
     }
 
     let stop_for_signal = stop.clone();
+    let restart_for_signal = restart.clone();
     // #367: the config-file watcher stops committing the moment an exit is
     // decided, not at the late tenant teardown: a boot-file edit seen during
     // shutdown must never be written over the accepted state.
@@ -1378,6 +1412,7 @@ async fn run_pipeline_until_ctrl_c(
     );
     let signal = tokio::spawn(async move {
         let which = await_shutdown_signal().await;
+        restart_for_signal.cancel();
         // #309: decide first, log second.
         stop_for_signal.stop();
         freeze_for_signal.freeze();
@@ -1581,19 +1616,22 @@ async fn run_pipeline_until_ctrl_c(
     }
 
     // The pipeline loop returned; tear down every run tenant in one call.
-    shutdown_run_tenants(RunTenants {
-        metrics_task,
-        placement_task,
-        timing_task,
-        retention_task,
-        retention_store,
-        config_watch,
-        running_persist,
-        live_hub,
-        server,
-        shutdown_tx,
-        signal,
-    })
+    let saved = shutdown_run_tenants(
+        RunTenants {
+            metrics_task,
+            placement_task,
+            timing_task,
+            retention_task,
+            retention_store,
+            config_watch,
+            running_persist,
+            live_hub,
+            server,
+            shutdown_tx,
+            signal,
+        },
+        restart.pending(),
+    )
     .await;
     tracing::info!(
         stage = "run-tenants",
@@ -1606,7 +1644,8 @@ async fn run_pipeline_until_ctrl_c(
     // A clean, undecided finish: let the durable thread end (it never armed).
     decided_stop.store(true, std::sync::atomic::Ordering::Release);
     drop(decided);
-    Ok(report)
+    let restarted = restart.finish(saved, report.faltered).await?;
+    Ok((report, restarted))
 }
 
 /// #317: record the started accepted state as last-good after the first tick
@@ -1790,11 +1829,12 @@ async fn run_software_until_ctrl_c(
     start: &multiview_cli::boot::StartConfig,
     plane: &multiview_cli::licence::EntitlementPlane,
     config_path: &Path,
-) -> anyhow::Result<RunReport> {
+) -> anyhow::Result<(RunReport, bool)> {
     // The Running document seeds the stores/drain; the boot file (config_path)
     // stays the watch + promote target (ADR-W024).
     let config = &start.running;
     let stop = StopSignal::new();
+    let restart = multiview_cli::restart::Intent::default();
 
     // The engine's outbound publisher, shared read-only with the control plane
     // when it is enabled: the API/WebUI observe live engine state through the
@@ -1847,7 +1887,7 @@ async fn run_software_until_ctrl_c(
                 // The software engine has no bake stage: no overlay
                 // document renders on this path, so the honest default
                 // (everything `restart`) is the truth (ADR-W022).
-                live_apply: multiview_control::LiveApplyCaps::default(),
+                live_apply: restart.install(multiview_control::LiveApplyCaps::default(), &stop),
                 licence: Some(
                     multiview_control::LicenceState::new(
                         Arc::clone(&plane.store),
@@ -1901,6 +1941,7 @@ async fn run_software_until_ctrl_c(
     };
 
     let stop_for_signal = stop.clone();
+    let restart_for_signal = restart.clone();
     // #367: the config-file watcher stops committing the moment an exit is
     // decided, not at the late tenant teardown: a boot-file edit seen during
     // shutdown must never be written over the accepted state.
@@ -1910,6 +1951,7 @@ async fn run_software_until_ctrl_c(
     );
     let signal = tokio::spawn(async move {
         let which = await_shutdown_signal().await;
+        restart_for_signal.cancel();
         // #309: decide first, log second.
         stop_for_signal.stop();
         freeze_for_signal.freeze();
@@ -1998,23 +2040,27 @@ async fn run_software_until_ctrl_c(
     let report = report.context("headless run until Ctrl-C")?;
 
     // The engine loop returned; tear down every run tenant in one call.
-    shutdown_run_tenants(RunTenants {
-        metrics_task,
-        // The software (FFmpeg-free) run drives no GPU pipeline, so there is no
-        // adaptive placement to execute.
-        placement_task: None,
-        timing_task,
-        retention_task,
-        retention_store,
-        config_watch,
-        running_persist,
-        live_hub,
-        server,
-        shutdown_tx,
-        signal,
-    })
+    let saved = shutdown_run_tenants(
+        RunTenants {
+            metrics_task,
+            // The software (FFmpeg-free) run drives no GPU pipeline, so there is no
+            // adaptive placement to execute.
+            placement_task: None,
+            timing_task,
+            retention_task,
+            retention_store,
+            config_watch,
+            running_persist,
+            live_hub,
+            server,
+            shutdown_tx,
+            signal,
+        },
+        restart.pending(),
+    )
     .await;
-    Ok(report)
+    let restarted = restart.finish(saved, report.faltered).await?;
+    Ok((report, restarted))
 }
 
 /// Parse an external SRT/`WebVTT` subtitle file into a [`CueTrack`]. The format
@@ -2097,7 +2143,10 @@ struct RunTenants {
 /// `StopSignal`), log the retained-metrics summary, stop the config-file
 /// watcher, shut the live-source hub down, then signal + join the control
 /// server. Order matters only for the graceful server join (signal → await).
-async fn shutdown_run_tenants(tenants: RunTenants) {
+async fn shutdown_run_tenants(
+    tenants: RunTenants,
+    restart: bool,
+) -> Option<multiview_control::boot_model::RunningSave> {
     let RunTenants {
         metrics_task,
         placement_task,
@@ -2122,9 +2171,9 @@ async fn shutdown_run_tenants(tenants: RunTenants) {
     // abort → await → one final best-effort `active.toml` write capturing
     // changes younger than the debounce, so a resume after this shutdown sees
     // the latest Running state. Fail-soft.
-    let front_door = match running_persist {
-        Some(persist) => persist.finish().await,
-        None => None,
+    let (front_door, mut saved) = match running_persist {
+        Some(persist) => persist.finish(restart).await,
+        None => (None, None),
     };
     if let Some(watch) = config_watch {
         watch.stop();
@@ -2136,8 +2185,14 @@ async fn shutdown_run_tenants(tenants: RunTenants) {
     if let Some(handle) = server {
         match handle.await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, "control server I/O error at shutdown"),
-            Err(e) => tracing::warn!(error = %e, "control server task join error"),
+            Ok(Err(e)) => {
+                saved = None;
+                tracing::warn!(error = %e, "control server I/O error at shutdown");
+            }
+            Err(e) => {
+                saved = None;
+                tracing::warn!(error = %e, "control server task join error");
+            }
         }
     }
     // Last: the front door's sessions outlive the control-plane drain. Its
@@ -2151,6 +2206,8 @@ async fn shutdown_run_tenants(tenants: RunTenants) {
         door.shutdown().await;
     }
     signal.abort();
+    let _ = signal.await;
+    saved
 }
 
 /// Spawn the CONSPECT engine-seam S5 (ADR-0052 §3) consent-independent
