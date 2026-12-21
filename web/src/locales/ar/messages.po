@@ -8211,6 +8211,14 @@ msgid "Live input preview is busy. Another viewer has the session."
 msgstr ""
 
 #: src/preview/PreviewSurface.tsx
+msgid "Live preview configuration failed."
+msgstr ""
+
+#: src/preview/ConfiguredWhepPlayer.tsx
+msgid "Live preview configuration failed. Close and reopen the preview to retry."
+msgstr ""
+
+#: src/preview/PreviewSurface.tsx
 msgid "Live preview is busy. Another viewer has the session."
 msgstr ""
 
@@ -8390,6 +8398,10 @@ msgstr ""
 
 #: src/pages/LicencePage.tsx
 msgid "Loading licensing contact…"
+msgstr ""
+
+#: src/preview/ConfiguredWhepPlayer.tsx
+msgid "Loading live preview configuration…"
 msgstr ""
 
 #: src/pages/LogsPage.tsx

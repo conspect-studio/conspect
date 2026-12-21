@@ -1,7 +1,8 @@
+import { AuthRequired } from '../auth/authRequired';
 // Component tests for the WHEP→JPEG fallback ladder (ADR-W023 §2): probe-gated
 // transport selection, the honest fallback badge, and the retry affordance.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, waitFor } from '@testing-library/react';
 
 import { renderWithProviders } from '../test/render';
 import { PreviewSurface } from './PreviewSurface';
@@ -97,11 +98,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
-describe('<PreviewSurface>', () => {
+const issuer = vi.hoisted(() => vi.fn<() => Promise<unknown>>(() => Promise.resolve({
+  iceServers: [], expires_at: new Date(Date.now() + 300_000).toISOString(),
+})));
+vi.mock('./loadIceConfiguration', () => ({ loadIceConfiguration: issuer }));
+
+describe('<PreviewSurface>',  () => {
   it('renders the JPEG rung with NO badge when the build has no WebRTC (honest primary)', () => {
     const { getByTestId, queryByTestId } = renderWithProviders(
       <PreviewSurface
@@ -142,7 +149,7 @@ describe('<PreviewSurface>', () => {
     expect(queryByTestId('fallback-badge')).toBeNull();
   });
 
-  it('mounts the WHEP player when the scope advertises whep', () => {
+  it('mounts the WHEP player when the scope advertises whep', async () => {
     const { getByTestId, queryByTestId } = renderWithProviders(
       <PreviewSurface
         scope="program"
@@ -154,7 +161,7 @@ describe('<PreviewSurface>', () => {
         fetchImpl={(): Promise<Response> => Promise.resolve(okSdp())}
       />,
     );
-    expect(getByTestId('whep-player')).toBeInTheDocument();
+    await waitFor(() => { expect(getByTestId('whep-player')).toBeInTheDocument(); });
     expect(queryByTestId('jpeg-rung')).toBeNull();
   });
 
@@ -199,6 +206,7 @@ describe('<PreviewSurface>', () => {
   });
 
   it('degrades WHEP→JPEG WITH the honest badge on a fatal session error, and retries', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(rejectSdp());
     const { getByTestId, queryByTestId, getByRole } = renderWithProviders(
       <PreviewSurface
         scope="program"
@@ -207,7 +215,7 @@ describe('<PreviewSurface>', () => {
         label="Program"
         capabilities={caps()}
         pcFactory={() => new IdlePeerConnection() as unknown as RTCPeerConnection}
-        fetchImpl={(): Promise<Response> => Promise.resolve(rejectSdp())}
+        fetchImpl={fetchImpl}
       />,
     );
     // The WHEP POST is rejected ⇒ the surface degrades to JPEG with the badge.
@@ -218,10 +226,11 @@ describe('<PreviewSurface>', () => {
 
     // Wait for the rejected POST and player cleanup before retrying.
     await waitFor(() => { expect(getByRole('button', { name: /retry live preview/i })).toBeInTheDocument(); });
+    fetchImpl.mockResolvedValue(okSdp());
     act(() => {
       fireEvent.click(getByRole('button', { name: /retry live preview/i }));
     });
-    expect(getByTestId('whep-player')).toBeInTheDocument();
+    await waitFor(() => { expect(getByTestId('whep-player')).toBeInTheDocument(); });
     expect(queryByTestId('fallback-badge')).toBeNull();
   });
 
@@ -279,4 +288,35 @@ describe('<PreviewSurface>', () => {
     expect(capacityRetryDelayMs(1)).toBe(15_000);
     expect(capacityRetryDelayMs(20)).toBe(30_000);
   });
+});
+
+it('keeps local no-auth previews working without requesting TURN', async () => {
+  issuer.mockClear();
+  const view = renderWithProviders(<AuthRequired value={false}>
+    <PreviewSurface scope="program" whepEndpoint="/api/v1/preview/program/whep" jpegPath="/still.jpg" label="Local"
+      capabilities={caps()} pcFactory={() => new IdlePeerConnection() as unknown as RTCPeerConnection}
+      fetchImpl={() => Promise.resolve(okSdp())} />
+  </AuthRequired>);
+  expect(await view.findByTestId('whep-player')).toBeInTheDocument();
+  expect(issuer).not.toHaveBeenCalled();
+});
+
+it('reports stills on issuer failure and retries with fresh relay credentials before constructing the peer', async () => {
+  const pcFactory = vi.fn(() => new IdlePeerConnection() as unknown as RTCPeerConnection);
+  const server = { urls: ['turns:relay.example:443?transport=tcp'], username: 'fixture', credential: 'temporary' };
+  issuer.mockClear().mockRejectedValueOnce(new Error('not-for-display')).mockResolvedValueOnce({
+    iceServers: [server], expires_at: new Date(Date.now() + 300_000).toISOString(),
+  });
+  const onTransport = vi.fn();
+  const view = renderWithProviders(<PreviewSurface scope="input" whepEndpoint="/api/v1/preview/inputs/cam/whep"
+    jpegPath="/still.jpg" label="Remote" capabilities={caps()} pcFactory={pcFactory} onTransport={onTransport}
+    rtcConfig={{ iceTransportPolicy: 'relay' }} fetchImpl={() => Promise.resolve(okSdp())} />);
+  expect(await view.findByRole('alert')).toHaveTextContent('configuration failed');
+  expect(view.container.textContent).not.toContain('not-for-display');
+  expect(await view.findByTestId('jpeg-rung')).toBeInTheDocument();
+  expect(onTransport.mock.calls.at(-1)?.[0]).toBe('jpeg');
+  expect(pcFactory).not.toHaveBeenCalled();
+  fireEvent.click(view.getByRole('button', { name: /retry live preview/i }));
+  await waitFor(() => { expect(pcFactory).toHaveBeenCalledWith({ iceServers: [server], iceTransportPolicy: 'relay' }); });
+  expect(issuer).toHaveBeenCalledTimes(2);
 });

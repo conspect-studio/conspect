@@ -3,7 +3,7 @@ import {fireEvent} from '@testing-library/react';
 import {renderWithProviders} from '../test/render';
 const REASONS=['unsupported','moq-unavailable','moq-capacity','moq-codec','forbidden','session-failed','release-unacknowledged'];
 vi.mock('./MoqPlayer',()=>({MoqPlayer:({onUnavailable}:{onUnavailable:(reason:string)=>void})=><div data-testid="moq">{REASONS.map((reason)=><button key={reason} onClick={()=>{onUnavailable(reason);}}>{reason}</button>)}</div>}));
-vi.mock('./WhepPlayer',()=>({WhepPlayer:()=> <div data-testid="whep"/>}));
+vi.mock('./ConfiguredWhepPlayer',()=>({ConfiguredWhepPlayer:()=> <div data-testid="whep"/>}));
 vi.mock('./useJpegPreview',()=>({useJpegStill:()=>({src:undefined,state:'loading'}),useJpegPreview:()=>undefined}));
 import {PreviewSurface} from './PreviewSurface';
 const both={moq:true,webrtc:true,fallback:'jpeg',scopes:{program:{whep:true},inputs:{whep:true},outputs:{whep:true}}};

@@ -14,7 +14,7 @@ vi.mock('./moqPlayback', () => ({
   startMoqPlaybackWithRefresh: mocks.start,
 }));
 const whep = vi.hoisted(() => ({ release: undefined as undefined | (() => void) }));
-vi.mock('./WhepPlayer', () => ({ WhepPlayer: ({ onLeaseState, onSessionReleased }: {
+vi.mock('./ConfiguredWhepPlayer', () => ({ ConfiguredWhepPlayer: ({ onLeaseState, onSessionReleased }: {
   onLeaseState?: (state: 'negotiating' | 'active' | 'released') => void; onSessionReleased?: () => void;
 }) => {
   const callbacks = useRef({ onLeaseState, onSessionReleased });

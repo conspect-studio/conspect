@@ -11,6 +11,7 @@ import { Trans } from "@lingui/react/macro";
 
 import { getStoredToken } from "../api/token";
 import { fetchAuthStatus } from "./authStatus";
+import { AuthRequired } from "./authRequired";
 import { LoginPage } from "./LoginPage";
 
 /** Props for [`RequireAuth`]. */
@@ -49,7 +50,7 @@ export function RequireAuth({ children }: RequireAuthProps): JSX.Element {
   const authenticated = data?.authenticated ?? false;
 
   if (!isError && (!required || authenticated)) {
-    return <>{children}</>;
+    return <AuthRequired value={required}>{children}</AuthRequired>;
   }
 
   return (
