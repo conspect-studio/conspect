@@ -9,7 +9,8 @@
 //     (non-2xx POST incl. 503 capacity, connectionState=failed, or the stats
 //     stall watchdog) with a VISIBLE "Fallback — still preview" badge and a
 //     "retry live preview" affordance (a fresh WHEP attempt), never a hot loop.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { AuthRequired } from '../auth/authRequired';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { MoqPlayer } from './MoqPlayer';
 import { createMoqLeaseApi } from './moqLeaseApi';
@@ -24,6 +25,8 @@ import { capacityRetryDelayMs } from './capacityBackoff';
 import { useJpegPreview } from './useJpegPreview';
 import { PreviewDiagnostics } from './PreviewDiagnostics';
 import type { PreviewDiagnostics as Diagnostics } from './diagnostics';
+import { ConfiguredWhepPlayer } from './ConfiguredWhepPlayer';
+import { loadIceConfiguration } from './loadIceConfiguration';
 import { WhepPlayer } from './WhepPlayer';
 import type { PeerConnectionFactory } from './pcFactory';
 
@@ -175,6 +178,8 @@ export function PreviewSurface({
   // A monotonically-increasing attempt id: bumping it remounts <WhepPlayer> for
   // a fresh negotiation (the "retry live preview" affordance). `degraded` flips
   // to JPEG-with-badge on a fatal error and clears on a retry.
+  const authRequired = useContext(AuthRequired);
+  const [configurationFailed, setConfigurationFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [degraded, setDegraded] = useState(false);
   const [diagnostics, setDiagnostics] = useState<Diagnostics>();
@@ -224,6 +229,7 @@ export function PreviewSurface({
   const retryNow = (): void => {
     setBusy(false);
     setCapacity(false);
+    setConfigurationFailed(false);
     setDegraded(false);
     setAttempt((n) => n + 1);
   };
@@ -325,6 +331,12 @@ export function PreviewSurface({
   // WHEP was attempted and failed: degrade to JPEG with the honest badge + a
   // retry that re-arms a fresh WHEP attempt.
   if (degraded) {
+    if (configurationFailed) {
+      return withNote(<>
+        <JpegRung jpegPath={jpegPath} label={label} degraded className={className} onRetry={retryNow} />
+        <div role="alert"><Trans>Live preview configuration failed.</Trans></div>
+      </>);
+    }
     if (scope === 'input') {
       return withNote(
         <>
@@ -365,9 +377,16 @@ export function PreviewSurface({
     );
   }
 
+  // Output uses a separate token contract, not management-plane credentials.
+  const Player = scope === 'output' || !authRequired ? WhepPlayer : ConfiguredWhepPlayer;
   return withNote(
-    <WhepPlayer
-      key={attempt}
+    <Player
+      key={`${whepEndpoint}:${String(attempt)}`}
+      loadIceConfiguration={loadIceConfiguration}
+      onConfigurationFailure={(): void => {
+        setConfigurationFailed(true);
+        setDegraded(true);
+      }}
       endpoint={whepEndpoint}
       label={label}
       audio={audio}

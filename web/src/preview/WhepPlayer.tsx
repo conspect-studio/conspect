@@ -11,7 +11,7 @@
 //     audio-less scopes).
 //   - `muted` + `playsInline` set before play() — required by autoplay policies
 //     (Safari rejects unmuted autoplay). Audio is opt-in via an unmute control.
-//   - POST on ICE-gathering-complete OR a 2 s timeout, whichever first
+//   - POST only a complete offer; bound cold relay gathering
 //     (vanilla-ICE endpoint: the client must send a COMPLETE offer).
 //   - A getStats() watchdog: inbound-rtp bytesReceived unchanged for ~6 s after
 //     connect ⇒ a media-path stall that connectionState never reports.
@@ -25,15 +25,13 @@ import { safeStats, safeStates, failureStage, pairLabel } from './diagnostics';
 import type { FailureStage, PreviewDiagnostics } from './diagnostics';
 
 import { Button } from '../components/ui/button';
+import { awaitIceGathering } from './awaitIceGathering';
 import { defaultPcFactory } from './pcFactory';
 import type { PeerConnectionFactory } from './pcFactory';
 import { WhepSignalingError, postWhepOffer, releaseWhepSession } from './whepSession';
 
 /** The player's connection lifecycle, surfaced for the surrounding surface. */
 export type WhepPlayerStatus = 'connecting' | 'playing' | 'failed';
-
-/** How long to wait for ICE gathering to complete before POSTing anyway. */
-const GATHER_TIMEOUT_MS = 2000;
 
 /** Max wait for an earlier session's DELETE before offering anyway. */
 const RELEASE_WAIT_MS = 5000;
@@ -51,30 +49,6 @@ const STATS_POLL_MS = 1000;
  * remount / strict-mode double effect otherwise gets a 503 from itself).
  */
 const pendingReleases = new Set<Promise<void>>();
-
-/**
- * Wait for ICE gathering to complete, or `GATHER_TIMEOUT_MS`, whichever first —
- * the endpoint is vanilla-ICE (no trickle), so the offer must be complete.
- */
-function awaitIceGathering(pc: RTCPeerConnection): Promise<void> {
-  if (pc.iceGatheringState === 'complete') {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve) => {
-    const done = (): void => {
-      pc.removeEventListener('icegatheringstatechange', onChange);
-      window.clearTimeout(timer);
-      resolve();
-    };
-    const onChange = (): void => {
-      if (pc.iceGatheringState === 'complete') {
-        done();
-      }
-    };
-    const timer = window.setTimeout(done, GATHER_TIMEOUT_MS);
-    pc.addEventListener('icegatheringstatechange', onChange);
-  });
-}
 
 /**
  * The WHEP player. Renders a muted, inline `<video>` and drives the full
@@ -169,7 +143,24 @@ export function WhepPlayer({
     // Only releases begun BEFORE this player existed (never a later one: that
     // would deadlock against its own wait on us).
     const earlierReleases = [...pendingReleases];
-    const pc = pcFactory(rtcConfig ?? {});
+    let pc: RTCPeerConnection;
+    try {
+      pc = pcFactory(rtcConfig ?? {});
+    } catch {
+      // Browser exceptions can quote relay credentials. Report only the stage.
+      queueMicrotask(() => {
+        if (aborted()) return;
+        setStatus('failed');
+        onStatusRef.current?.('failed');
+        onFatalRef.current?.({ stage: 'signaling', httpStatus: null, elapsedMs: 0,
+          signalingMs: null, connectedMs: null, ice: 'new', peer: 'new', media });
+      });
+      return (): void => {
+        abort.abort();
+        onLeaseState?.('released');
+        onSessionReleased?.();
+      };
+    }
     onLeaseState?.('negotiating');
     let releaseStarted: Promise<void> | undefined;
     const release = (): Promise<void> => {
@@ -303,7 +294,7 @@ export function WhepPlayer({
     const negotiate = async (): Promise<void> => {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await awaitIceGathering(pc);
+      await awaitIceGathering(pc, abort.signal);
       // Serialise: wait for any earlier session's DELETE (not our own).
       // Bounded: a wedged earlier release must not block live video forever.
       await Promise.race([

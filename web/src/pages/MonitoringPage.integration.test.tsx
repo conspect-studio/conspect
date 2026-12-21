@@ -47,6 +47,9 @@ const fetchMock = vi.fn<typeof fetch>(async (path, options) => {
     return busy ? response(503) : response(201, `/lease/${String(posts.length)}`);
   }
   if (options?.method === 'DELETE') return new Promise<Response>((resolve) => { deletes.push(() => { resolve(response(204)); }); });
+  if (url.endsWith('/ice-config')) return Response.json({
+    iceServers: [], expires_at: new Date(Date.now() + 300_000).toISOString(), ttl_seconds: 300,
+  });
   if (url.includes('/preview/inputs') && !url.endsWith('.jpg')) return Response.json(inputIds);
   if (url.includes('/preview/capabilities')) return Response.json({ webrtc: true, scopes: { program: { whep: programAvailable }, inputs: { whep: true } } });
   if (url.includes('/api/v1/outputs')) return Response.json(hls ? [{ id: 'hls', name: 'HLS', body: { kind: 'hls', path: '/out.m3u8' } }] : []);

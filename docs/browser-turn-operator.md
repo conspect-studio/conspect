@@ -29,4 +29,6 @@ These credentials are bearer access to TURN, **not source-scoped credentials at 
 
 The external secure-infrastructure owner must provide TLS certificates, DNS A/AAAA, TCP/TLS 443 availability, shared-secret injection/rotation, restrictive peer ACLs (including private/metadata/loopback destinations), global allocation/bandwidth quotas, abuse controls, and monitoring. This backend patch does not provision or validate that infrastructure. External Edge connectivity remains unresolved until independently demonstrated.
 
-Scope is browser **program and input preview only**. Output WHEP already exists but is deliberately excluded from this issuer contract. Native clients, UI integration and infrastructure are unchanged.
+Scope is browser **program and input preview only**. Output WHEP retains its separate token contract. When the login gate explicitly reports authentication disabled, local WHEP continues without requesting managed credentials. Native clients and infrastructure are unchanged.
+
+The authenticated player requests configuration per attempt (10-second deadline), then gathers candidates for up to 15 seconds before sending a complete offer. A failed issuer request or insufficient remaining lifetime leads to a labeled still preview with manual retry, not an unconfigured peer. Normal playback allows both direct and relay candidates. A successful preview alone does not prove TURN connectivity: verify the selected relay candidate pair and advancing media in an authorized relay-only environment without recording credentials or SDP.
