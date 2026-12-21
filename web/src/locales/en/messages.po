@@ -2003,6 +2003,10 @@ msgstr "Audio slot 0: program mix"
 msgid "Audio slots"
 msgstr "Audio slots"
 
+#: src/pages/RoutingPage.tsx
+msgid "Audio take submitted"
+msgstr "Audio take submitted"
+
 #: src/app/navigation.tsx
 #: src/pages/AuditPage.tsx
 msgid "Audit"
@@ -10618,6 +10622,10 @@ msgstr "Operation {0}; the outcome arrives on the realtime stream."
 #: src/pages/DeviceDetailPage.tsx
 msgid "Operation {0}; the result arrives on the realtime stream."
 msgstr "Operation {0}; the result arrives on the realtime stream."
+
+#: src/pages/RoutingPage.tsx
+msgid "Operation {operation}. Playback has not been confirmed."
+msgstr "Operation {operation}. Playback has not been confirmed."
 
 #: src/api/operationStatus.ts
 #: src/pages/LayoutEditorPage.tsx

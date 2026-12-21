@@ -1,7 +1,7 @@
 // RoutingPage: a focused render test over MSW. Verifies that Plan POSTs the
 // composed crosspoint to /routing/plan and shows the returned class banner, and
 // that Take POSTs to /routing/{kind}/take and surfaces a hot vs migration result.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -10,6 +10,9 @@ import { MemoryRouter } from 'react-router-dom';
 
 import { RoutingPage } from './RoutingPage';
 import { renderWithProviders } from '../test/render';
+
+import { toast } from '../components/ui/use-toast';
+vi.mock('../components/ui/use-toast', () => ({ toast: vi.fn() }));
 
 let lastPlanBody: unknown = null;
 let lastTakePath = '';
@@ -161,6 +164,30 @@ describe('RoutingPage', () => {
     await user.click(screen.getByRole('button', { name: /Plan/i }));
     await screen.findByText('class2');
     expect(lastPlanBody).toMatchObject({ target: { kind: 'audio_program_bus', channel: 'main-L' } });
+  });
+
+  it.each([200, 202])('reports audio admission without claiming playback for HTTP %i', async (status) => {
+    server.use(
+      http.get('*/api/v1/audio-routing', () => HttpResponse.json(
+        { configured: true, routing: null, selectable_tracks: ['prog', 'trk-1'] },
+        { headers: { ETag: 'W/"1"' } },
+      )),
+      http.post('*/api/v1/routing/audio/take', () => HttpResponse.json(
+        status === 202 ? { kind: 'route_audio', operation_id: 'op-audio' }
+          : { applied: true, class: 'class1', coerced: false, operation_id: 'op-audio' },
+        { status },
+      )),
+    );
+    vi.mocked(toast).mockClear();
+    const user = userEvent.setup();
+    renderWithProviders(<MemoryRouter><RoutingPage /></MemoryRouter>);
+    await user.click(await screen.findByTestId('route-dest-trk-1'));
+    await user.type(screen.getByLabelText('Source input id'), 'cam-a');
+    await user.click(screen.getByRole('button', { name: 'Take' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm take' }));
+    await waitFor(() => { expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Audio take submitted', description: 'Operation op-audio. Playback has not been confirmed.',
+    })); });
   });
 
   it('sizes Plan and Take to the 48px floor', () => {

@@ -208,6 +208,9 @@ pub const MAX_IDEMPOTENCY_RESERVATIONS: usize = 4096;
 /// The control-only mutex cannot back-pressure the engine.
 #[derive(Debug, Default)]
 pub struct IdempotencyStore {
+    /// Keep a simultaneous audio retry from observing a transient reservation
+    /// before a full bake backlog rolls it back. Control only, never across await.
+    pub(crate) audio_submission: Mutex<()>,
     seen: Mutex<HashMap<String, OperationId>>,
 }
 

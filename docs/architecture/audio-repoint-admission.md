@@ -12,8 +12,10 @@ command or operation id). Move it into the resolved request until bake attempts
 application. A held/unresolvable command, aborted batch or teardown must release
 its credit. Release once explicitly after bake as well as on final drop because
 immutable snapshots may outlive the batch. Other command classes need no credit.
-No waiter or wakeup: one atomic admission decision, immediate typed Full/503,
+No engine waiter or wakeup: one atomic admission decision, immediate typed Full/503,
 no routing generation change, same idempotency key retryable after refusal.
+Keyed audio HTTP submissions serialize the synchronous dedupe/submit/rollback
+section on control alone so a concurrent retry cannot replay a refused take.
 
 Use conditional RCU append against the actual replaced batch and reject at the
 unchanged bound, never remove an accepted request. Atomic batch swap remains

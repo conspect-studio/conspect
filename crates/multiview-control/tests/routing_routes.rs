@@ -272,3 +272,63 @@ async fn take_allowed_when_destination_and_source_are_both_in_scope() {
         "an in-scope take reaches the engine"
     );
 }
+
+#[tokio::test]
+async fn audio_admission_never_claims_bake_and_refuses_exhausted_credit() {
+    let mut h = harness();
+    let request = |key: &str| {
+        let mut req = post_json(
+            "/api/v1/routing/audio/take",
+            OPERATOR_TOKEN,
+            &json!({
+                "target":{"kind":"audio_program_bus","channel":"main"},
+                "source":{"input_id":"cam-b","kind":{"kind":"audio"},"selector":{"by":"best"}}
+            }),
+        );
+        req.headers_mut()
+            .insert("idempotency-key", key.parse().unwrap());
+        req
+    };
+    let first = send(&h.router, request("first")).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let receipt = body_json(first).await;
+    assert!(receipt.get("applied").is_none());
+    assert!(receipt["operation_id"].is_string());
+    let mut held = h.commands.try_drain_with_audio();
+    for n in 1..multiview_control::command::AUDIO_REPOINT_CAPACITY {
+        let response = send(&h.router, request(&format!("take-{n}"))).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        held.extend(h.commands.try_drain_with_audio());
+    }
+    let replay = send(&h.router, request("first")).await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        body_json(replay).await["operation_id"],
+        receipt["operation_id"]
+    );
+    let refused = send(&h.router, request("overflow")).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(h.commands.try_drain().len(), 0);
+    let video = send(
+        &h.router,
+        post_json(
+            "/api/v1/routing/video/take",
+            OPERATOR_TOKEN,
+            &video_route_body(),
+        ),
+    )
+    .await;
+    assert_eq!(video.status(), StatusCode::OK);
+    assert_eq!(h.commands.try_drain().len(), 1);
+    held[0].1.as_ref().unwrap().finish();
+    held[0].1.as_ref().unwrap().finish();
+    let retry = send(&h.router, request("overflow")).await;
+    assert_eq!(retry.status(), StatusCode::ACCEPTED);
+    assert_ne!(body_json(retry).await["kind"], "replay");
+    held.extend(h.commands.try_drain_with_audio());
+    assert_eq!(held.len(), 257);
+    assert_eq!(
+        send(&h.router, request("still-full")).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}

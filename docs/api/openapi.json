@@ -11790,7 +11790,7 @@
         "tags": [
           "routing"
         ],
-        "summary": "`POST /api/v1/routing/{kind}/take` — take (apply) a crosspoint (role: write;\nper-destination authz; Idempotency-Key). `200 {class, applied}` for a hot\nClass-1/Reset-lite re-point; `202 {operation_id}` for a Class-2 migration.",
+        "summary": "`POST /api/v1/routing/{kind}/take` — take (apply) a crosspoint (role: write;\nper-destination authz; Idempotency-Key). `200 {class, applied}` for a hot\nnon-audio re-point; `202 {operation_id}` for audio admission or Class-2.",
         "operationId": "take_route",
         "parameters": [
           {
@@ -11815,7 +11815,7 @@
         },
         "responses": {
           "200": {
-            "description": "A hot Class-1/Reset-lite re-point was submitted.",
+            "description": "A hot non-audio Class-1/Reset-lite re-point was submitted.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11825,7 +11825,7 @@
             }
           },
           "202": {
-            "description": "A Class-2 migration was accepted; outcome on the realtime stream.",
+            "description": "Audio take queued (not confirmed by bake), or Class-2 migration accepted.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11885,7 +11885,7 @@
             }
           },
           "503": {
-            "description": "Engine command bus at capacity; shed.",
+            "description": "Engine command bus or audio repoint backlog at capacity; shed.",
             "content": {
               "application/json": {
                 "schema": {
