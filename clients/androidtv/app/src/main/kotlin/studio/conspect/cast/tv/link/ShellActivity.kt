@@ -83,6 +83,8 @@ open class ShellActivity : Activity() {
     }
 
     /** Back never approves: on the approval screen it leaves with the link pending (TV) or the rights unchanged (phone). */
+    // API 23–32 fallback. draw() registers the platform callback only during review on API 33+.
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (inApproval) leaveApproval() else super.onBackPressed()

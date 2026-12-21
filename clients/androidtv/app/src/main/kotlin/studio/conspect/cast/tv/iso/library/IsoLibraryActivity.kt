@@ -415,6 +415,8 @@ class IsoLibraryActivity : Activity() {
         return super.onKeyUp(keyCode, event)
     }
 
+    // API 23–32 fallback. onCreate registers ::back with the platform dispatcher on API 33+.
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Deprecated("Native Activity navigation")
     override fun onBackPressed() = back()
 
