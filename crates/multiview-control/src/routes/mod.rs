@@ -1243,7 +1243,7 @@ pub(crate) async fn cmd_apply_layout(
     };
     let corr_key = crate::realtime::CorrKey::for_command(&command);
     state.commands.observe(&command);
-    permit.send(command);
+    permit.send((command, None));
     if let Some(key) = corr_key {
         state.corr.record(key, op.clone());
     }

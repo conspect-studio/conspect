@@ -593,6 +593,35 @@ pub enum SubmitError {
     Closed,
 }
 
+/// Total admitted audio operations across command drain and bake (#588).
+pub const AUDIO_REPOINT_CAPACITY: usize = 256;
+
+/// A single admission, transferred through the drain into bake. Last drop
+/// cancels unresolvable/abandoned work. Never stored in cloneable commands.
+#[derive(Debug)]
+pub struct AudioCredit {
+    used: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    returned: std::sync::atomic::AtomicBool,
+}
+
+impl AudioCredit {
+    /// Return capacity after bake even if an obsolete snapshot is still held.
+    pub fn finish(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.returned.swap(true, Ordering::Relaxed) {
+            self.used.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for AudioCredit {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+type Envelope = (Command, Option<AudioCredit>);
+
 /// The control-side producer half of the command bus.
 ///
 /// Cloneable so every request handler shares one bus. Submission is **always
@@ -601,7 +630,8 @@ pub enum SubmitError {
 /// the engine can never make control wait.
 #[derive(Debug, Clone)]
 pub struct CommandSender {
-    tx: tokio::sync::mpsc::Sender<Command>,
+    tx: tokio::sync::mpsc::Sender<Envelope>,
+    audio_used: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     capacity: usize,
     ledger: std::sync::Arc<RoutingLedger>,
 }
@@ -737,7 +767,7 @@ impl RoutingLedger {
 /// cannot block the engine's drain and the engine's drain cannot block control.
 #[derive(Debug)]
 pub struct CommandReceiver {
-    rx: tokio::sync::mpsc::Receiver<Command>,
+    rx: tokio::sync::mpsc::Receiver<Envelope>,
 }
 
 /// Create a bounded command bus with room for `capacity` queued commands,
@@ -752,6 +782,7 @@ pub fn command_bus(capacity: usize) -> (CommandSender, CommandReceiver) {
     (
         CommandSender {
             tx,
+            audio_used: std::sync::Arc::default(),
             capacity,
             ledger: std::sync::Arc::new(RoutingLedger::default()),
         },
@@ -774,15 +805,24 @@ impl CommandSender {
         let op = command.operation_id().clone();
         // Reserve first, then record in the routing ledger BEFORE the engine
         // can drain it, so a shed command never bumps a generation.
-        let permit = match self.tx.try_reserve() {
-            Ok(permit) => permit,
-            Err(tokio::sync::mpsc::error::TrySendError::Full(())) => return Err(SubmitError::Full),
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
-                return Err(SubmitError::Closed)
-            }
+        let permit = self.try_reserve()?;
+        let audio = if matches!(&command, Command::RouteAudio { .. }) {
+            use std::sync::atomic::Ordering;
+            #[allow(deprecated, reason = "try_update is newer than the workspace MSRV")]
+            self.audio_used
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < AUDIO_REPOINT_CAPACITY).then_some(n + 1)
+                })
+                .map_err(|_| SubmitError::Full)?;
+            Some(AudioCredit {
+                used: std::sync::Arc::clone(&self.audio_used),
+                returned: false.into(),
+            })
+        } else {
+            None
         };
         self.ledger.observe(&command);
-        permit.send(command);
+        permit.send((command, audio));
         Ok(op)
     }
 
@@ -791,7 +831,9 @@ impl CommandSender {
     ///
     /// # Errors
     /// A full or closed bus rejects the reservation without enqueueing.
-    pub fn try_reserve(&self) -> Result<tokio::sync::mpsc::Permit<'_, Command>, SubmitError> {
+    pub(crate) fn try_reserve(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Permit<'_, Envelope>, SubmitError> {
         match self.tx.try_reserve() {
             Ok(permit) => Ok(permit),
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => Err(SubmitError::Full),
@@ -814,7 +856,7 @@ impl CommandSender {
         &self.ledger
     }
 
-    /// Record a command sent through a [`Self::try_reserve`] permit.
+    /// Record a command sent through a reserved layout permit.
     pub fn observe(&self, command: &Command) {
         self.ledger.observe(command);
     }
@@ -838,6 +880,16 @@ impl CommandReceiver {
     #[must_use]
     pub fn try_drain(&mut self) -> Vec<Command> {
         let bound = self.rx.max_capacity();
+        drain_bounded(bound, || {
+            self.rx.try_recv().ok().map(|(command, _)| command)
+        })
+    }
+
+    /// Drain for a pipeline with a second-stage audio mailbox. Forward each
+    /// audio credit into bake; plain drains terminate admission at dequeue.
+    #[must_use]
+    pub fn try_drain_with_audio(&mut self) -> Vec<(Command, Option<AudioCredit>)> {
+        let bound = self.rx.max_capacity();
         drain_bounded(bound, || self.rx.try_recv().ok())
     }
 
@@ -845,7 +897,7 @@ impl CommandReceiver {
     ///
     /// Returns [`None`] once every [`CommandSender`] has been dropped.
     pub async fn recv(&mut self) -> Option<Command> {
-        self.rx.recv().await
+        self.rx.recv().await.map(|(command, _)| command)
     }
 }
 

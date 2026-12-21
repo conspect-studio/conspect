@@ -2788,7 +2788,7 @@ impl CommandDrain {
         #[cfg(all(feature = "ffmpeg", feature = "overlay"))]
         let mut tile_binding_changed = false;
         let mut layout_applied = false;
-        for command in self.commands.try_drain() {
+        for (command, credit) in self.commands.try_drain_with_audio() {
             layout_applied |= matches!(&command, Command::ApplyLayout { .. });
             #[cfg(all(feature = "ffmpeg", feature = "overlay"))]
             {
@@ -2799,7 +2799,7 @@ impl CommandDrain {
                         | Command::RemoveSource { .. }
                 );
             }
-            self.route_command(command, drive);
+            self.route_command(command, drive, credit);
         }
 
         // Take at most the per-tick cap of pending VIDEO route intents off the
@@ -3077,7 +3077,12 @@ impl CommandDrain {
     // path): inherently long and clearer kept whole than split — each arm is a
     // thin delegate to a focused handler. The media-player arms tipped it over.
     #[allow(clippy::too_many_lines)]
-    fn route_command(&mut self, command: Command, drive: &mut CompositorDrive<Nv12Image>) {
+    fn route_command(
+        &mut self,
+        command: Command,
+        drive: &mut CompositorDrive<Nv12Image>,
+        credit: Option<multiview_control::command::AudioCredit>,
+    ) {
         match command {
             Command::Start { .. } => {
                 self.state.running = true;
@@ -3094,7 +3099,13 @@ impl CommandDrain {
                 ref target,
                 ref source,
                 ..
-            } => self.route_audio(target, source),
+            } => {
+                if let Some(credit) = credit {
+                    self.route_audio(target, source, credit);
+                } else {
+                    tracing::warn!(target, "route_audio held: missing admission");
+                }
+            }
             Command::RouteSubtitle {
                 ref layer,
                 ref source,
@@ -4209,7 +4220,12 @@ impl CommandDrain {
     /// Publish a resolved audio re-point without borrowing the consumer-owned bus.
     /// The one-store-per-source run supports Best (not arbitrary alternate tracks).
     #[cfg(feature = "ffmpeg")]
-    fn route_audio(&self, target: &str, source: &multiview_config::routing::StreamRef) {
+    fn route_audio(
+        &self,
+        target: &str,
+        source: &multiview_config::routing::StreamRef,
+        credit: multiview_control::command::AudioCredit,
+    ) {
         let Some(handle) = self.audio_route.as_ref().and_then(|slot| slot.load()) else {
             tracing::warn!(target, "route_audio held: program audio is not running");
             return;
@@ -4218,7 +4234,7 @@ impl CommandDrain {
             source.selector,
             multiview_config::routing::StreamSelector::Best
         ) || source.kind != multiview_core::stream::StreamKind::Audio
-            || !handle.request_route(target, &source.input_id, 480)
+            || !handle.request_route(target, &source.input_id, 480, credit)
         {
             tracing::warn!(target, source = ?source, "route_audio held: unknown channel, source or track");
         }
@@ -4226,7 +4242,12 @@ impl CommandDrain {
 
     #[cfg(not(feature = "ffmpeg"))]
     #[allow(clippy::unused_self)]
-    fn route_audio(&self, target: &str, _source: &multiview_config::routing::StreamRef) {
+    fn route_audio(
+        &self,
+        target: &str,
+        _source: &multiview_config::routing::StreamRef,
+        _credit: multiview_control::command::AudioCredit,
+    ) {
         tracing::warn!(target, "route_audio held: this build has no program audio");
     }
 
@@ -4907,6 +4928,28 @@ input_id = "in_b"
             .iter()
             .skip(480 * 2)
             .all(|sample| (*sample - 0.75).abs() < 0.001));
+        let submit = || {
+            sender.try_submit(Command::RouteAudio {
+                op: OperationId::new(),
+                target: "in_a".into(),
+                source: StreamRef::best("in_b", StreamKind::Audio),
+                gain_db: 0.0,
+                mute: false,
+            })
+        };
+        for _ in 0..crate::audio::MAX_AUDIO_REPOINT_BACKLOG {
+            submit().unwrap();
+            drain.apply(&mut drive);
+        }
+        let key = multiview_control::command::RoutingLedger::audio_key("in_a");
+        let generation = sender.ledger().generation(&key);
+        assert_eq!(submit(), Err(multiview_control::command::SubmitError::Full));
+        assert_eq!(sender.ledger().generation(&key), generation);
+        assert_eq!(
+            handle.apply_pending(&mut bus),
+            crate::audio::MAX_AUDIO_REPOINT_BACKLOG
+        );
+        submit().expect("bake releases capacity");
     }
 
     /// ADR-W019: an `ApplyLayout` carrying a stored, route-solved document swaps

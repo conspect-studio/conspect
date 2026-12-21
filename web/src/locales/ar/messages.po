@@ -2003,6 +2003,10 @@ msgstr ""
 msgid "Audio slots"
 msgstr ""
 
+#: src/pages/RoutingPage.tsx
+msgid "Audio take submitted"
+msgstr ""
+
 #: src/app/navigation.tsx
 #: src/pages/AuditPage.tsx
 msgid "Audit"
@@ -10617,6 +10621,10 @@ msgstr ""
 #. placeholder {0}: accepted.operation_id
 #: src/pages/DeviceDetailPage.tsx
 msgid "Operation {0}; the result arrives on the realtime stream."
+msgstr ""
+
+#: src/pages/RoutingPage.tsx
+msgid "Operation {operation}. Playback has not been confirmed."
 msgstr ""
 
 #: src/api/operationStatus.ts

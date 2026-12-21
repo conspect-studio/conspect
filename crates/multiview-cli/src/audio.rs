@@ -131,10 +131,12 @@ pub(crate) fn test_video_anchor(
 }
 
 /// Maximum unresolved operator re-points retained while the bake consumer is slow.
-pub(crate) const MAX_AUDIO_REPOINT_BACKLOG: usize = 256;
+pub(crate) const MAX_AUDIO_REPOINT_BACKLOG: usize =
+    multiview_control::command::AUDIO_REPOINT_CAPACITY;
 
 #[derive(Clone)]
 struct AudioRepoint {
+    credit: Option<Arc<multiview_control::command::AudioCredit>>,
     point: multiview_audio::RoutePoint,
     store: Arc<AudioStore>,
     ramp_frames: usize,
@@ -679,37 +681,54 @@ impl AudioControlHandle {
             .unwrap_or(0.0)
     }
 
-    /// Resolve a command against the run's actual channels and per-source stores.
-    /// A missing target/source stays held, never silently binds a wrong source.
-    #[must_use]
-    pub fn request_route(&self, target: &str, source_id: &str, ramp_frames: usize) -> bool {
+    /// Only the command drain can submit a production repoint. Its credit
+    /// spans both queues; an unresolved target returns it on drop.
+    pub(crate) fn request_route(
+        &self,
+        target: &str,
+        source_id: &str,
+        ramp_frames: usize,
+        credit: multiview_control::command::AudioCredit,
+    ) -> bool {
         let channels = self.channels.load();
         let sources = self.sources.load();
         let (Some(&point), Some(store)) = (channels.get(target), sources.get(source_id)) else {
             return false;
         };
-        self.request_repoint(point, Arc::clone(store), ramp_frames);
-        true
+        self.append_repoint(&AudioRepoint {
+            point,
+            store: Arc::clone(store),
+            ramp_frames,
+            credit: Some(Arc::new(credit)),
+        })
     }
 
-    /// Publish a resolved re-point; a wedged consumer cannot block the producer.
-    pub fn request_repoint(
+    // RCU retries against a concurrent bake swap. A blind store could
+    // resurrect the drained prefix. Decide from the batch actually replaced.
+    fn append_repoint(&self, request: &AudioRepoint) -> bool {
+        let replaced = self.pending.rcu(|current| {
+            let mut next = current.as_ref().clone();
+            if next.len() < MAX_AUDIO_REPOINT_BACKLOG {
+                next.push(request.clone());
+            }
+            next
+        });
+        replaced.len() < MAX_AUDIO_REPOINT_BACKLOG
+    }
+
+    #[cfg(test)]
+    fn request_repoint(
         &self,
         point: multiview_audio::RoutePoint,
         store: Arc<AudioStore>,
         ramp_frames: usize,
-    ) {
-        let current = self.pending.load();
-        let mut next = current.as_ref().clone();
-        if next.len() >= MAX_AUDIO_REPOINT_BACKLOG {
-            next.remove(0);
-        }
-        next.push(AudioRepoint {
+    ) -> bool {
+        self.append_repoint(&AudioRepoint {
             point,
             store,
             ramp_frames,
-        });
-        self.pending.store(Arc::new(next));
+            credit: None,
+        })
     }
 
     /// The single bake writer publishes at most one map for a batch of
@@ -787,6 +806,9 @@ impl AudioControlHandle {
                 tracing::warn!(%error, "audio route held: unknown program channel");
             } else {
                 applied += 1;
+            }
+            if let Some(credit) = &request.credit {
+                credit.finish();
             }
         }
         let mut gains = self.pending_gains.swap(None);
@@ -1560,15 +1582,49 @@ mod route_seam_tests {
     }
 
     #[test]
+    fn racing_bake_never_replays_or_loses_an_accepted_prefix() {
+        let handle = AudioControlHandle::new();
+        let store = new_store();
+        let mut bus = ProgramBus::new(canonical_format(), Rational::new(25, 1));
+        let point = bus.add_source("source", Arc::clone(&store), 1.0);
+        let producer = handle.clone();
+        let writer = std::thread::spawn(move || {
+            (0..10_000)
+                .filter(|&n| producer.request_repoint(point, Arc::clone(&store), n))
+                .collect::<Vec<_>>()
+        });
+        let mut seen = Vec::new();
+        loop {
+            let finished = writer.is_finished();
+            let batch = handle.pending.swap(Arc::new(Vec::new()));
+            seen.extend(batch.iter().map(|r| r.ramp_frames));
+            if finished {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(seen, writer.join().unwrap());
+    }
+
+    #[test]
     fn audio_control_backlog_is_bounded_when_consumer_is_wedged() {
         let handle = AudioControlHandle::new();
         let store = new_store();
         let mut bus = ProgramBus::new(canonical_format(), Rational::new(25, 1));
         let point = bus.add_source("source", Arc::clone(&store), 1.0);
-        for _ in 0..1024 {
-            handle.request_repoint(point, Arc::clone(&store), 480);
+        for n in 0..1024 {
+            assert_eq!(
+                handle.request_repoint(point, Arc::clone(&store), n),
+                n < MAX_AUDIO_REPOINT_BACKLOG
+            );
         }
         assert!(handle.pending_len() <= MAX_AUDIO_REPOINT_BACKLOG);
+        assert!(handle
+            .pending
+            .load()
+            .iter()
+            .map(|r| r.ramp_frames)
+            .eq(0..MAX_AUDIO_REPOINT_BACKLOG));
         // Simulate a permanently wedged consumer: publishing 1024 commands
         // above did not await it, and the independent output tick clock still
         // advances its exact rational sample budget without applying commands.

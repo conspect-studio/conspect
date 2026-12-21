@@ -7,9 +7,8 @@
 //!   take).
 //! * `POST /api/v1/routing/{video|audio|subtitle}/take` — resolve the class,
 //!   submit the matching `Command::Route*` on the engine command bus, and return
-//!   **`200 {class, applied}`** for a hot Class-1 (or Reset-lite) re-point vs
-//!   **`202 {operation_id}`** for a Class-2 migration (the engine drives the
-//!   make-before-break asynchronously; the outcome rides the realtime stream).
+//!   **`200 {class, applied}`** for a hot non-audio re-point vs
+//!   **`202 {operation_id}`** for audio admission or a Class-2 migration.
 //!
 //! Reuses [`submit_accepted`](crate::routes::submit_accepted) so every take
 //! inherits the `Idempotency-Key` dedupe, the RFC 9457 `problem+json` errors, the
@@ -136,7 +135,7 @@ pub(crate) async fn plan_route(
 
 /// `POST /api/v1/routing/{kind}/take` — take (apply) a crosspoint (role: write;
 /// per-destination authz; Idempotency-Key). `200 {class, applied}` for a hot
-/// Class-1/Reset-lite re-point; `202 {operation_id}` for a Class-2 migration.
+/// non-audio re-point; `202 {operation_id}` for audio admission or Class-2.
 #[cfg_attr(
     feature = "openapi",
     utoipa::path(
@@ -146,14 +145,14 @@ pub(crate) async fn plan_route(
         params(("kind" = String, Path, description = "Crosspoint kind: video | audio | subtitle.")),
         request_body = RouteTakeRequest,
         responses(
-            (status = 200, description = "A hot Class-1/Reset-lite re-point was submitted.", body = TakeApplied),
-            (status = 202, description = "A Class-2 migration was accepted; outcome on the realtime stream.", body = crate::routes::AcceptedBody),
+            (status = 200, description = "A hot non-audio Class-1/Reset-lite re-point was submitted.", body = TakeApplied),
+            (status = 202, description = "Audio take queued (not confirmed by bake), or Class-2 migration accepted.", body = crate::routes::AcceptedBody),
             (status = 400, description = "The path kind does not match the target kind.", body = crate::problem::Problem),
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not authorized to take this crosspoint.", body = crate::problem::Problem),
             (status = 404, description = "Unknown crosspoint kind.", body = crate::problem::Problem),
             (status = 422, description = "`switcher-owns-program`: a video→cell take while a switcher M/E is declared (Program is the M/E bus and the take would not change the stored layout; edit the stored layout with `PUT /api/v1/layouts/{id}` or use a switcher select). Refused before the Idempotency-Key is reserved.", body = crate::problem::Problem),
-            (status = 503, description = "Engine command bus at capacity; shed.", body = crate::problem::Problem),
+            (status = 503, description = "Engine command bus or audio repoint backlog at capacity; shed.", body = crate::problem::Problem),
         ),
     )
 )]
@@ -199,9 +198,24 @@ pub(crate) async fn take_route(
     // non-blocking (idempotency + shed-503 via `submit_accepted`).
     let source = req.source.clone();
     let target = req.target.clone();
-    let response = submit_accepted(&state, &idem, |op| {
-        build_route_command(op, &target, &source)
-    })?;
+    let audio = matches!(
+        target,
+        RouteTarget::AudioProgramBus { .. } | RouteTarget::AudioDiscreteTrack { .. }
+    );
+    let response = {
+        // An overlapping same-key retry must not replay a reservation still
+        // subject to rollback on Full. No await or engine-side lock here.
+        let _submission = (audio && idem.0.is_some()).then(|| {
+            state
+                .idempotency
+                .audio_submission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        submit_accepted(&state, &idem, |op| {
+            build_route_command(op, &target, &source)
+        })?
+    };
     state.audit(
         &principal.key_id,
         AuditAction::Command,
@@ -218,7 +232,8 @@ pub(crate) async fn take_route(
     // `submit_accepted` produced (carrying the operation id). A hot Class-1 /
     // Reset-lite re-point applies at the next frame boundary: surface `200`
     // with the class + applied flag, reusing the same submitted operation id.
-    if plan.class == RouteClass::Class2 {
+    // Audio is admission only, even when classified hot (#588).
+    if audio || plan.class == RouteClass::Class2 {
         return Ok(response);
     }
     let operation_id = accepted_operation_id(response).await?;

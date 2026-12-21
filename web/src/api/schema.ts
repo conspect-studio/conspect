@@ -3108,7 +3108,7 @@ export interface paths {
         /**
          * `POST /api/v1/routing/{kind}/take` — take (apply) a crosspoint (role: write;
          *     per-destination authz; Idempotency-Key). `200 {class, applied}` for a hot
-         *     Class-1/Reset-lite re-point; `202 {operation_id}` for a Class-2 migration.
+         *     non-audio re-point; `202 {operation_id}` for audio admission or Class-2.
          */
         post: operations["take_route"];
         delete?: never;
@@ -21482,7 +21482,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description A hot Class-1/Reset-lite re-point was submitted. */
+            /** @description A hot non-audio Class-1/Reset-lite re-point was submitted. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -21491,7 +21491,7 @@ export interface operations {
                     "application/json": components["schemas"]["TakeApplied"];
                 };
             };
-            /** @description A Class-2 migration was accepted; outcome on the realtime stream. */
+            /** @description Audio take queued (not confirmed by bake), or Class-2 migration accepted. */
             202: {
                 headers: {
                     [name: string]: unknown;
@@ -21545,7 +21545,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Engine command bus at capacity; shed. */
+            /** @description Engine command bus or audio repoint backlog at capacity; shed. */
             503: {
                 headers: {
                     [name: string]: unknown;

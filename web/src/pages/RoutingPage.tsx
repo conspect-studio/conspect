@@ -319,8 +319,17 @@ export function RoutingPage(): JSX.Element {
         onSettled: (): void => {
           takeLock.current = false;
         },
-        onSuccess: (outcome): void => {
-          if (outcome.status === "applied") {
+        onSuccess: (outcome, submitted): void => {
+          if (submitted.kind === "audio") {
+            // Older engines also answered 200 on submission, before bake.
+            const operation = outcome.status === "applied"
+              ? outcome.applied.operation_id
+              : outcome.accepted.operation_id;
+            toast({
+              title: t`Audio take submitted`,
+              description: t`Operation ${operation}. Playback has not been confirmed.`,
+            });
+          } else if (outcome.status === "applied") {
             toast({
               title: t`Take applied`,
               description: t`Applied as ${outcome.applied.class}. Operation ${outcome.applied.operation_id}.`,
