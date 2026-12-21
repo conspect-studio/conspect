@@ -2229,6 +2229,67 @@
         }
       }
     },
+    "/api/v1/commands/restart": {
+      "post": {
+        "tags": [
+          "commands"
+        ],
+        "summary": "Class 2: request a supervised, tick-boundary engine restart.",
+        "operationId": "cmd_restart",
+        "responses": {
+          "202": {
+            "description": "Restart accepted; engine output will be interrupted. Reconnect after supervisor restart.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptedBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Credentials required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Unscoped administrator required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Exit underway, capture active or new starts blocked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No supervised restart capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/config/boot-model": {
       "get": {
         "tags": [
