@@ -16920,6 +16920,13 @@
           "object_kind": {
             "type": "string",
             "description": "The resource collection the object belongs to (e.g. `layout`)."
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Server-issued X-Request-Id for the originating API write, when known.\nAbsent for background work without an HTTP request context."
           }
         }
       },
