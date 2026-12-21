@@ -487,6 +487,26 @@ where
     if let Some(reader) = crate::event_journal::reader() {
         state = state.with_event_journal(reader);
     }
+    #[cfg(unix)]
+    let audit_drain = if let Some(model) = boot_model.as_ref() {
+        let dir = model.state_dir();
+        if let Ok(Ok((log, drain))) = tokio::task::spawn_blocking(move || {
+            multiview_control::InMemoryAuditLog::persistent(&dir)
+        })
+        .await
+        {
+            state = state.with_audit_log(Arc::new(log));
+            Some(drain)
+        } else {
+            tracing::warn!(
+                audit_open_failures = 1,
+                "change audit storage unavailable; retaining in memory only"
+            );
+            None
+        }
+    } else {
+        None
+    };
     // Stored layouts persist across restarts (#176): seeding installs a fresh
     // in-memory store holding the config's working layout; move that layout into
     // the persistent store (if any) and serve from it.
@@ -870,17 +890,30 @@ where
         move |app, watch| multiview_control::ConnectionServer::new(app, &site_options, watch),
         shutdown,
     )?;
+    // Keep cancellation semantics: wrap the actual serve future, not its JoinHandle.
+    let serve = |server: std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+    >| {
+        tokio::spawn(async move {
+            let result = server.await;
+            #[cfg(unix)]
+            if let Some(drain) = audit_drain {
+                drain.shutdown().await;
+            }
+            result
+        })
+    };
     let handle = match config
         .control
         .as_ref()
         .and_then(|control| control.tls.as_ref())
     {
-        None => tokio::spawn(multiview_control::serve_router_with(
+        None => serve(Box::pin(multiview_control::serve_router_with(
             listener,
             app,
             serve_options,
             shutdown,
-        )),
+        ))),
         #[cfg(feature = "tls")]
         Some(tls) => {
             #[cfg(unix)]
@@ -896,13 +929,13 @@ where
             let material = multiview_control::load_tls_material(tls);
             let material = material
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-            tokio::spawn(multiview_control::serve_router_tls_with(
+            serve(Box::pin(multiview_control::serve_router_tls_with(
                 listener,
                 app,
                 material,
                 serve_options,
                 shutdown,
-            ))
+            )))
         }
         #[cfg(not(feature = "tls"))]
         Some(_tls) => {
@@ -6119,8 +6152,31 @@ input_id = "in_b"
         let overlay = state.overlays.get("ov_clock").expect("restored overlay");
         assert_eq!(overlay.version.get(), 7);
         assert_eq!(overlay.resource.name, "Studio clock");
+        #[cfg(unix)]
+        state.audit(
+            "operator",
+            multiview_control::AuditAction::Delete,
+            "source",
+            "removed",
+            None,
+        );
         shutdown_tx.send(()).unwrap();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let history: Vec<multiview_control::AuditEntry> = serde_json::from_slice(
+                &std::fs::read(state_dir.join("audit/history.json"))
+                    .expect("listener drained audit"),
+            )
+            .unwrap();
+            assert!(history
+                .iter()
+                .any(|e| e.actor == "operator" && e.object_id == "removed"));
+        }
     }
 
     /// Build a config carrying one HLS output per `(id, path)` pair (the rest of

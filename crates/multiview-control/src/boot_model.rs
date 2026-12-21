@@ -3045,7 +3045,7 @@ fn set_owner_only_mode(_file: &std::fs::File, _mode: u32) -> std::io::Result<()>
 /// [`std::io::ErrorKind::PermissionDenied`] when an existing state dir is
 /// group/world-writable or not owned by this process; any I/O error from the
 /// create/stat.
-fn create_state_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_state_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};

@@ -10,6 +10,11 @@
 //! Like every store in this crate, the audit log holds control-plane state only
 //! and is never on the engine's data plane, so however it synchronizes
 //! internally it cannot back-pressure the engine (invariant #10).
+#[cfg(unix)]
+mod store;
+#[cfg(unix)]
+pub use store::AuditDrain;
+
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -103,8 +108,7 @@ pub trait AuditLog: Send + Sync + 'static {
     ///
     /// `at` is the media-timeline timestamp (the control plane injects its
     /// clock, off the engine). Recording is infallible at the trait surface for
-    /// the in-memory store; a persistent backend would surface I/O faults via
-    /// [`AuditLog::list`].
+    /// the live store; persistence faults never disable live reads.
     fn record(
         &self,
         actor: &str,
@@ -136,6 +140,8 @@ pub use AuditLog as AuditRepository;
 pub struct InMemoryAuditLog {
     capacity: usize,
     entries: Mutex<VecDeque<AuditEntry>>,
+    #[cfg(unix)]
+    writer: Option<store::Writer>,
 }
 
 impl Default for InMemoryAuditLog {
@@ -157,6 +163,8 @@ impl InMemoryAuditLog {
         Self {
             capacity: capacity.max(1),
             entries: Mutex::new(VecDeque::new()),
+            #[cfg(unix)]
+            writer: None,
         }
     }
 
@@ -190,10 +198,18 @@ impl AuditLog for InMemoryAuditLog {
             detail,
         };
         let mut guard = self.lock();
+        // Linearize FIFO admission with the read model, never with disk I/O.
+        #[cfg(unix)]
+        let loss = self.writer.as_ref().and_then(|writer| writer.offer(&entry));
         // Newest at the front so `list` is already reverse-chronological.
         guard.push_front(entry);
         while guard.len() > self.capacity {
             guard.pop_back();
+        }
+        drop(guard);
+        #[cfg(unix)]
+        if let Some(total) = loss {
+            store::warn_loss(total);
         }
     }
 
