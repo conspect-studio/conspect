@@ -1048,9 +1048,18 @@ mod middleware_tests {
 
     #[tokio::test]
     async fn per_ip_limit_is_independent_across_ips() {
-        // Pin the clock: no refill can land between the drain and the IP B request,
-        // so the assertions are deterministic under any CI load.
+        // Freeze refill AND check placement (#219). The production table is
+        // randomly seeded; two different peers can share a cell by design.
+        // Select the fixture before making any requests, never retry a 429.
         let limiters = Arc::new(Limiters::from_config(&cfg(256, 1, 1)).with_clock(|| 0));
+        let table = limiters.per_ip.as_ref().expect("enabled IP limiter");
+        let peer = |n| std::net::IpAddr::from([198, 51, 100, n]);
+        let a = peer(1);
+        let b = (2..=254)
+            .map(peer)
+            .find(|ip| table.cell_of(ip) != table.cell_of(&a))
+            .expect("test subnet must span multiple cells");
+        assert_ne!(table.cell_of(&a), table.cell_of(&b));
         let app = Router::new().route("/x", get(|| async { "ok" })).layer(
             axum::middleware::from_fn_with_state(limiters, per_ip_rate_limit),
         );
@@ -1058,7 +1067,7 @@ mod middleware_tests {
         // Drain IP A.
         assert_eq!(
             app.clone()
-                .oneshot(get_ip("/x", "198.51.100.1"))
+                .oneshot(get_ip("/x", &a.to_string()))
                 .await
                 .unwrap()
                 .status(),
@@ -1066,7 +1075,7 @@ mod middleware_tests {
         );
         assert_eq!(
             app.clone()
-                .oneshot(get_ip("/x", "198.51.100.1"))
+                .oneshot(get_ip("/x", &a.to_string()))
                 .await
                 .unwrap()
                 .status(),
@@ -1075,12 +1084,36 @@ mod middleware_tests {
         // IP B is unaffected.
         assert_eq!(
             app.clone()
-                .oneshot(get_ip("/x", "198.51.100.2"))
+                .oneshot(get_ip("/x", &b.to_string()))
                 .await
                 .unwrap()
                 .status(),
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn per_ip_limit_shares_the_burst_when_peer_cells_collide() {
+        let mut limiters = Limiters::from_config(&cfg(256, 1, 1)).with_clock(|| 0);
+        limiters.per_ip = Some(super::RateLimiter::new(
+            1,
+            super::Rate {
+                capacity: 1,
+                refill_per_sec: 1,
+            },
+        ));
+        let app = Router::new().route("/x", get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(Arc::new(limiters), per_ip_rate_limit),
+        );
+        let first = app
+            .clone()
+            .oneshot(get_ip("/x", "198.51.100.1"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = app.oneshot(get_ip("/x", "198.51.100.2")).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(second.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[tokio::test]
