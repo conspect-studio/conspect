@@ -937,6 +937,47 @@ impl AudioStore {
                 .store(start.saturating_add(want), Ordering::Relaxed);
         }
 
+        self.copy_span(start, frames)
+    }
+
+    /// Copy `frames` frames from absolute frame `start` **without moving the read
+    /// cursor**, for a second reader beside the program bus ([`read`](Self::read)
+    /// has one consumer). Wait-free; anything not retained reads as silence.
+    #[must_use]
+    pub fn peek(&self, start: i64, frames: usize) -> AudioBlock {
+        if self.line_up_tone {
+            let mut generator = crate::tone::ToneGenerator::line_up(self.format);
+            generator.seek_to_frame(u64::try_from(start).unwrap_or(0));
+            return generator
+                .next_block(frames)
+                .unwrap_or_else(|_| AudioBlock::silence(self.format, frames));
+        }
+        self.copy_span(start, frames)
+    }
+
+    /// Where a new [`peek`](Self::peek) reader should start: the program's
+    /// position, moved into the retained window if the program is not reading.
+    #[must_use]
+    pub fn peek_position(&self) -> i64 {
+        self.clamp_to_window(self.read_frame.load(Ordering::Relaxed))
+    }
+
+    /// Move `position` into the retained window. A generated tone retains
+    /// everything, so it is returned unchanged.
+    #[must_use]
+    pub fn clamp_to_window(&self, position: i64) -> i64 {
+        if self.line_up_tone {
+            return position;
+        }
+        let snapshot = self.window.load();
+        let head = snapshot.head_frame(self.format.channel_count().max(1));
+        position.clamp(snapshot.base_frame, head.max(snapshot.base_frame))
+    }
+
+    /// The span `[start, start + frames)` of the live window, silence elsewhere.
+    fn copy_span(&self, start: i64, frames: usize) -> AudioBlock {
+        let channels = self.format.channel_count();
+        let want = i64::try_from(frames).unwrap_or(i64::MAX);
         // Start fully silent, then overlay whatever the live window provides.
         let mut out = vec![0.0f32; frames.saturating_mul(channels)];
         if channels == 0 || frames == 0 {
@@ -2353,6 +2394,56 @@ mod resync_tests {
         assert_eq!(store.read_cursor(), 0);
         store.publish_window(210_000, &[]).unwrap();
         assert!(store.latest_pcm(10, 1).is_none());
+    }
+
+    #[test]
+    fn session_peek_pads_eviction_and_does_not_drain_the_bus() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::new(format, 4);
+        store.publish_window(100, &[0.5; 8]).unwrap();
+        assert_eq!(store.peek_position(), 100);
+        assert_eq!(store.clamp_to_window(200), 104);
+        assert_eq!(
+            store.peek(99, 3).interleaved(),
+            &[0., 0., 0.5, 0.5, 0.5, 0.5]
+        );
+        assert_eq!(store.peek(103, 2).interleaved(), &[0.5, 0.5, 0., 0.]);
+        assert_eq!(store.read_cursor(), 0);
+        let generated = AudioStore::line_up_tone(format);
+        let block = generated.peek(32, 128);
+        assert_eq!(generated.read_cursor(), 0);
+        let _ = generated.read(32);
+        assert_eq!(generated.read(128).interleaved(), block.interleaved());
+    }
+
+    #[test]
+    fn session_peek_chaos_keeps_program_cushion_and_exact_samples() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::live(format, 256, 128);
+        let reference = AudioStore::live(format, 256, 128);
+        std::thread::scope(|scope| {
+            for offset in [0, 7, 19, 63] {
+                let store = &store;
+                scope.spawn(move || {
+                    for _ in 0..10_000 {
+                        let start = store.peek_position().saturating_sub(offset);
+                        assert_eq!(store.peek(start, 32).interleaved().len(), 64);
+                    }
+                });
+            }
+            for tick in 0..10_000_u16 {
+                if tick % 11 != 0 {
+                    let pcm = [f32::from(tick) / 10000.; 64];
+                    store.publish_samples(&pcm).unwrap();
+                    reference.publish_samples(&pcm).unwrap();
+                }
+                assert_eq!(
+                    store.read(32).interleaved(),
+                    reference.read(32).interleaved()
+                );
+                assert_eq!(store.read_cursor(), reference.read_cursor());
+            }
+        });
     }
 
     fn live_store() -> (AudioFormat, AudioStore) {

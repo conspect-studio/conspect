@@ -44,8 +44,9 @@ closed GOP boundaries and mark actual discontinuities.
 
 ## Reserve and failure tests
 
-Before hardware open, charge the larger of host usage and local holdings plus
-planned Program sessions, then one new session and the configured reserve.
+Before hardware open, charge measured host usage (when available), local
+holdings, planned Program use, one new session and the configured reserve.
+This may double count local use but preserves room while opens are pending.
 Serialize local admission, count pending opens, fail closed on arithmetic
 overflow. External driver measurements are snapshots, not a host-wide lock.
 A lease belongs to the actual worker through encoder destruction. No hardware
