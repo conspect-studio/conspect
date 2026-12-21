@@ -538,6 +538,7 @@ describe("AudioPage", () => {
     await waitFor(() => {
       expect(status).toHaveTextContent(/stored, not applied live: this change needs a restart/i);
     });
+    expect(screen.getByRole('button', { name: 'Restart engine' })).toBeEnabled();
     expect(lastPut).toBeDefined();
     expect(lastPut?.ifMatch).toBe('W/"7"');
     expect(lastPut?.body).toMatchObject({

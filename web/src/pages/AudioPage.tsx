@@ -92,6 +92,7 @@ import {
 import { useAudioLoudness } from '../realtime/useAudioLoudness';
 import { Fader } from './approved/Fader';
 import { TapButton } from './approved/TapButton';
+import { RestartEngineButton } from '../components/RestartEngineButton';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 
@@ -1605,6 +1606,7 @@ export function AudioPage(): JSX.Element {
                 </span>
               ) : null}
             </p>
+            {status === 'saved' && !save.isPending ? <RestartEngineButton /> : null}
           </div>
           {/* Secondary context follows the operating surface, not the fader. */}
           <div data-testid="audio-page-context" className="flex min-w-0 flex-col gap-3 text-sm text-muted-foreground">
