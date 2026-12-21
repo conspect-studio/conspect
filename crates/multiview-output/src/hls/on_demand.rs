@@ -291,7 +291,13 @@ mod tests {
         }));
         let budget = HardwareBudget::new(true);
         assert!(budget.acquire(8, 5, 1, || Some(3)).is_none());
-        assert!(budget.acquire(0, 5, 1, || unreachable!()).is_none());
+        let mut probed = false;
+        let disabled = budget.acquire(0, 5, 1, || {
+            probed = true;
+            Some(0)
+        });
+        assert!(disabled.is_none());
+        assert!(!probed);
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             for _ in 0..16 {
