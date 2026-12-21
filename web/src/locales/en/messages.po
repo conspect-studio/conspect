@@ -3169,6 +3169,10 @@ msgstr "Choose an uncompressed mono or stereo PCM WAV, 5–15 seconds, up to 12 
 msgid "Choose at most eight short class names, up to 48 bytes each."
 msgstr "Choose at most eight short class names, up to 48 bytes each."
 
+#: src/pages/IptvPage.tsx
+msgid "Choose how to publish this source"
+msgstr "Choose how to publish this source"
+
 #: src/pages/SettingsPage.tsx
 msgid "Choose light, dark, or follow the system."
 msgstr "Choose light, dark, or follow the system."
@@ -5776,6 +5780,10 @@ msgstr "Enable Premium or select a shorter history before capturing."
 #: src/pages/RelayConfigurationControls.tsx
 msgid "Enable requested upstreams"
 msgstr "Enable requested upstreams"
+
+#: src/pages/IptvPage.tsx
+msgid "Encode on demand (HLS). Keep the upstream URL private."
+msgstr "Encode on demand (HLS). Keep the upstream URL private."
 
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/CodecsPage.tsx
@@ -11234,6 +11242,10 @@ msgstr "Player resets"
 msgid "Players"
 msgstr "Players"
 
+#: src/pages/IptvPage.tsx
+msgid "Players see this channel only when the server supports on-demand delivery."
+msgstr "Players see this channel only when the server supports on-demand delivery."
+
 #: src/cast/castDisplays.ts
 #: src/cast/castLabels.ts
 #: src/pages/MediaPlayersPage.tsx
@@ -11709,12 +11721,12 @@ msgid "Publication"
 msgstr "Publication"
 
 #: src/pages/IptvPage.tsx
-msgid "Publish this server's own M3U playlist with an XMLTV guide for IPTV players. The playlist and guide are public files (like HLS output files) — publish only what viewers may see."
-msgstr "Publish this server's own M3U playlist with an XMLTV guide for IPTV players. The playlist and guide are public files (like HLS output files) — publish only what viewers may see."
+msgid "Publish the upstream URL directly. Query parameters are visible to viewers."
+msgstr "Publish the upstream URL directly. Query parameters are visible to viewers."
 
 #: src/pages/IptvPage.tsx
-msgid "Publish this source's upstream URL directly (credentials are always removed)"
-msgstr "Publish this source's upstream URL directly (credentials are always removed)"
+msgid "Publish this server's own M3U playlist with an XMLTV guide for IPTV players. The playlist and guide are public files (like HLS output files) — publish only what viewers may see."
+msgstr "Publish this server's own M3U playlist with an XMLTV guide for IPTV players. The playlist and guide are public files (like HLS output files) — publish only what viewers may see."
 
 #: src/pages/SourcesPage.tsx
 msgid "Publisher token (optional)"

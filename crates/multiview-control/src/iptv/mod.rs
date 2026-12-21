@@ -295,16 +295,33 @@ pub fn accepted_inputs(state: &AppState) -> ControlResult<AcceptedInputs> {
 /// A corrupt accepted record or store failure.
 pub fn publication(state: &AppState) -> ControlResult<Publication> {
     let (config, sources, outputs) = accepted_inputs(state)?;
-    Ok(resolve(config.unwrap_or_default(), &sources, &outputs))
+    Ok(resolve_with_runtime(
+        config.unwrap_or_default(),
+        &sources,
+        &outputs,
+        state
+            .iptv
+            .source_hls_available
+            .load(std::sync::atomic::Ordering::Acquire),
+    ))
 }
 
 /// Resolve entries and the guide plan (pure).
 #[must_use]
-#[allow(clippy::too_many_lines)] // a flat per-kind resolution
 pub fn resolve(
     config: IptvConfig,
     sources: &[Source],
     outputs: &[(String, Output)],
+) -> Publication {
+    resolve_with_runtime(config, sources, outputs, false)
+}
+
+#[allow(clippy::too_many_lines)] // a flat per-kind resolution
+fn resolve_with_runtime(
+    config: IptvConfig,
+    sources: &[Source],
+    outputs: &[(String, Output)],
+    source_hls_available: bool,
 ) -> Publication {
     let hls = hls_paths(outputs);
     let mut entries = Vec::with_capacity(config.entries.len());
@@ -377,7 +394,18 @@ pub fn resolve(
                         .and_then(|m| m.group.clone())
                         .unwrap_or_else(|| "Sources".into());
                 }
-                if !entry.allow_direct_source_url {
+                if entry.allow_on_demand_hls {
+                    // Never fall back to an upstream URL, even for malformed dual grants.
+                    if !config.publishes_on_demand(&entry.reference) {
+                        resolved.unavailable =
+                            Some("on-demand source publication is disabled".into());
+                    } else if !source_hls_available {
+                        resolved.unavailable =
+                            Some("on-demand HLS is unavailable on this instance".into());
+                    } else {
+                        resolved.url = Some(format!("/hls/source/{}/index.m3u8", entry.reference));
+                    }
+                } else if !entry.allow_direct_source_url {
                     resolved.unavailable =
                         Some("direct source URL publication is not allowed for this entry".into());
                 } else if let Some(url) = source_url(&source.kind) {
@@ -530,6 +558,7 @@ enum Fallback {
 
 /// The per-process IPTV runtime: fetch seam, feed cache, snapshot, wake signal.
 pub struct IptvService {
+    source_hls_available: std::sync::atomic::AtomicBool,
     fetcher: Arc<dyn Fetcher>,
     feeds: Mutex<HashMap<String, FeedCache>>,
     snapshot: RwLock<Option<Arc<GuideSnapshot>>>,
@@ -579,12 +608,21 @@ impl IptvService {
     pub fn new(fetcher: Arc<dyn Fetcher>) -> Self {
         Self {
             fetcher,
+            source_hls_available: std::sync::atomic::AtomicBool::new(false),
             feeds: Mutex::new(HashMap::new()),
             snapshot: RwLock::new(None),
             wake: tokio::sync::Notify::new(),
             fallback: RwLock::new(Fallback::Unset),
             assemble_lock: Mutex::new(()),
         }
+    }
+
+    /// Advertise local source playlists only while a delivery runtime is mounted.
+    /// This is not a permission: each request must independently check accepted intent.
+    pub fn set_source_hls_available(&self, available: bool) {
+        self.source_hls_available
+            .store(available, std::sync::atomic::Ordering::Release);
+        self.wake();
     }
 
     /// The fetch seam (shared with M3U import).

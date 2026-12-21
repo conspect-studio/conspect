@@ -3169,6 +3169,10 @@ msgstr ""
 msgid "Choose at most eight short class names, up to 48 bytes each."
 msgstr ""
 
+#: src/pages/IptvPage.tsx
+msgid "Choose how to publish this source"
+msgstr ""
+
 #: src/pages/SettingsPage.tsx
 msgid "Choose light, dark, or follow the system."
 msgstr ""
@@ -5775,6 +5779,10 @@ msgstr ""
 
 #: src/pages/RelayConfigurationControls.tsx
 msgid "Enable requested upstreams"
+msgstr ""
+
+#: src/pages/IptvPage.tsx
+msgid "Encode on demand (HLS). Keep the upstream URL private."
 msgstr ""
 
 #: src/docs/registry.ts
@@ -11234,6 +11242,10 @@ msgstr ""
 msgid "Players"
 msgstr ""
 
+#: src/pages/IptvPage.tsx
+msgid "Players see this channel only when the server supports on-demand delivery."
+msgstr ""
+
 #: src/cast/castDisplays.ts
 #: src/cast/castLabels.ts
 #: src/pages/MediaPlayersPage.tsx
@@ -11709,11 +11721,11 @@ msgid "Publication"
 msgstr ""
 
 #: src/pages/IptvPage.tsx
-msgid "Publish this server's own M3U playlist with an XMLTV guide for IPTV players. The playlist and guide are public files (like HLS output files) — publish only what viewers may see."
+msgid "Publish the upstream URL directly. Query parameters are visible to viewers."
 msgstr ""
 
 #: src/pages/IptvPage.tsx
-msgid "Publish this source's upstream URL directly (credentials are always removed)"
+msgid "Publish this server's own M3U playlist with an XMLTV guide for IPTV players. The playlist and guide are public files (like HLS output files) — publish only what viewers may see."
 msgstr ""
 
 #: src/pages/SourcesPage.tsx

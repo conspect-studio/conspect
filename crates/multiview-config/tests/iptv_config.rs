@@ -98,3 +98,36 @@ fn reference_resolution_is_caller_driven() {
     assert!(config.validate(Some(&["cnn"]), None).is_err());
     assert!(config.validate(None, Some(&[("rtmp", false)])).is_err());
 }
+
+#[test]
+fn source_delivery_requires_one_explicit_grant_and_a_safe_path() {
+    let doc = |kind: &str, id: &str, direct: bool, local: bool| {
+        serde_json::from_value::<IptvConfig>(serde_json::json!({"enabled":true,"entries":[{
+            "kind":kind,"ref":id,"allow_direct_source_url":direct,"allow_on_demand_hls":local
+        }]}))
+        .unwrap()
+    };
+    for (direct, local) in [(false, false), (true, true), (true, false), (false, true)] {
+        let config = doc("source", "studio-1.main", direct, local);
+        assert_eq!(config.validate(None, None).is_ok(), direct != local);
+        assert_eq!(
+            config.publishes_on_demand("studio-1.main"),
+            local && !direct
+        );
+        assert!(!config.publishes_on_demand("other"));
+    }
+    let mut disabled = doc("source", "a", false, true);
+    disabled.enabled = false;
+    assert!(!disabled.publishes_on_demand("a"));
+    assert!(doc("output", "a", false, true)
+        .validate(None, None)
+        .is_err());
+    for bad in [".", "..", "a/b", "a%2fb", "x?b", "a#b", "a b", "a\\b"] {
+        assert!(
+            doc("source", bad, false, true)
+                .validate(None, None)
+                .is_err(),
+            "{bad}"
+        );
+    }
+}

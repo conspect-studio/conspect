@@ -1,6 +1,6 @@
 // IPTV playlist (epg-playlist): enable the server's own managed M3U playlist,
 // choose and order what appears in it (HLS outputs — program, preview, aux —
-// and directly-published sources), copy its URL, and watch the upstream
+// and explicitly published sources), copy its URL, and watch the upstream
 // XMLTV guide feeds passed through at /iptv/guide.xml.
 import { useState } from 'react';
 import type { JSX } from 'react';
@@ -72,21 +72,25 @@ function IptvEditor({ data }: { readonly data: IptvWithEtag }): JSX.Element {
     const [kind, ...rest] = pick.split(':');
     const ref = rest.join(':');
     if ((kind !== 'output' && kind !== 'source') || ref === '') return;
-    setEntries([...draft.entries, { kind, ref, allow_direct_source_url: kind === 'source' }]);
+    setEntries([...draft.entries, { kind, ref, allow_direct_source_url: false }]);
     setPick('');
   };
   const refresh = draft.guide_refresh_minutes;
   const refreshInvalid =
     refresh !== null &&
     (!Number.isInteger(refresh) || refresh < GUIDE_REFRESH_MIN || refresh > GUIDE_REFRESH_MAX);
+  const deliveryInvalid = draft.entries.some(
+    (entry) => entry.kind === 'source' && Boolean(entry.allow_direct_source_url) === Boolean(entry.allow_on_demand_hls),
+  );
   const submit = (): void => {
-    if (refreshInvalid) return;
+    if (refreshInvalid || deliveryInvalid) return;
     const { guide_refresh_minutes: refreshMinutes, ...rest } = draft;
     const clean: IptvConfig = {
       ...rest,
       ...(refreshMinutes === null ? {} : { guide_refresh_minutes: refreshMinutes }),
       entries: draft.entries.map((e) => {
         const entry: IptvEntry = { kind: e.kind, ref: e.ref, allow_direct_source_url: e.allow_direct_source_url ?? false };
+        if (e.allow_on_demand_hls) entry.allow_on_demand_hls = true;
         for (const key of ['tvg_id', 'name', 'logo', 'group'] as const) {
           const value = e[key]?.trim();
           if (value) entry[key] = value;
@@ -121,7 +125,7 @@ function IptvEditor({ data }: { readonly data: IptvWithEtag }): JSX.Element {
           </Trans>
         }
         actions={
-          <Button disabled={!dirty || save.isPending || refreshInvalid} onClick={submit}>
+          <Button disabled={!dirty || save.isPending || refreshInvalid || deliveryInvalid} onClick={submit}>
             <Trans>Save</Trans>
           </Button>
         }
@@ -259,16 +263,34 @@ function IptvEditor({ data }: { readonly data: IptvWithEtag }): JSX.Element {
                     ))}
                   </div>
                   {entry.kind === 'source' ? (
-                    <label className="flex items-center gap-2 text-xs">
-                      <input
-                        type="checkbox"
-                        checked={entry.allow_direct_source_url ?? false}
-                        onChange={(event): void => {
-                          updateEntry(index, { allow_direct_source_url: event.target.checked });
-                        }}
-                      />
-                      <Trans>Publish this source's upstream URL directly (credentials are always removed)</Trans>
-                    </label>
+                    <fieldset className="space-y-1 text-sm">
+                      <legend className="font-medium"><Trans>Choose how to publish this source</Trans></legend>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="radio"
+                          name={`delivery-${entry.ref}`}
+                          checked={entry.allow_on_demand_hls ?? false}
+                          onChange={(): void => {
+                            updateEntry(index, { allow_on_demand_hls: true, allow_direct_source_url: false });
+                          }}
+                        />
+                        <Trans>Encode on demand (HLS). Keep the upstream URL private.</Trans>
+                      </label>
+                      <p className="text-xs text-muted-foreground">
+                        <Trans>Players see this channel only when the server supports on-demand delivery.</Trans>
+                      </p>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="radio"
+                          name={`delivery-${entry.ref}`}
+                          checked={entry.allow_direct_source_url ?? false}
+                          onChange={(): void => {
+                            updateEntry(index, { allow_direct_source_url: true, allow_on_demand_hls: false });
+                          }}
+                        />
+                        <Trans>Publish the upstream URL directly. Query parameters are visible to viewers.</Trans>
+                      </label>
+                    </fieldset>
                   ) : null}
                 </li>
               );
