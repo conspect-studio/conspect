@@ -2532,6 +2532,7 @@ msgstr ""
 
 #: src/components/broadcast/BroadcastShell.tsx
 #: src/components/broadcast/ProductionDesk.tsx
+#: src/components/RestartEngineButton.tsx
 #: src/components/switcher/KeyerPanel.tsx
 #: src/components/switcher/MixerInputBank.tsx
 #: src/events/AutomationPanel.tsx
@@ -3877,6 +3878,10 @@ msgstr ""
 
 #: src/components/broadcast/BroadcastShell.tsx
 msgid "Control"
+msgstr ""
+
+#: src/components/RestartEngineButton.tsx
+msgid "Control connection restored. Reload and verify program output and audio settings."
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
@@ -12501,12 +12506,36 @@ msgstr ""
 msgid "REST conventions"
 msgstr ""
 
+#: src/components/RestartEngineButton.tsx
+msgid "Restart accepted. Waiting for the control connection to return…"
+msgstr ""
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart blocked. Check the engine status and configuration."
+msgstr ""
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart engine"
+msgstr ""
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart now"
+msgstr ""
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart outcome unknown. Check the engine before another request."
+msgstr ""
+
 #: src/pages/SettingsPage.tsx
 msgid "Restart pending:"
 msgstr ""
 
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Restart state: Unknown — the API exposes no per-output restart readback."
+msgstr ""
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart the engine?"
 msgstr ""
 
 #: src/pages/OutputsPage.tsx
@@ -13521,6 +13550,10 @@ msgstr ""
 msgid "Sending {0}…"
 msgstr ""
 
+#: src/components/RestartEngineButton.tsx
+msgid "Sending restart request…"
+msgstr ""
+
 #: src/pages/SourcesPage.tsx
 msgid "Sent on every HLS request. Not a secret; exported with the config."
 msgstr ""
@@ -13732,6 +13765,10 @@ msgstr ""
 
 #: src/auth/LoginPage.tsx
 msgid "Sign in"
+msgstr ""
+
+#: src/components/RestartEngineButton.tsx
+msgid "Sign in as an unrestricted administrator to restart the engine."
 msgstr ""
 
 #: src/pages/approved/SourcesSurface.tsx
@@ -14569,6 +14606,10 @@ msgstr ""
 
 #: src/events/SourceEventsButton.tsx
 msgid "Superseded"
+msgstr ""
+
+#: src/components/RestartEngineButton.tsx
+msgid "Supervised restart is unavailable on this engine."
 msgstr ""
 
 #: src/app/navigation.tsx
@@ -15910,6 +15951,10 @@ msgstr ""
 
 #: src/pages/LayoutEditorPage.tsx
 msgid "This grid layout's body could not be parsed (its track or area lists are malformed). Fix the stored document via the API."
+msgstr ""
+
+#: src/components/RestartEngineButton.tsx
+msgid "This interrupts program output for everyone. An unrestricted administrator must confirm. The supervisor must restart the engine. Live sources may take longer to reconnect."
 msgstr ""
 
 #: src/components/account/enforcement-copy.ts

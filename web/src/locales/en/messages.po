@@ -2532,6 +2532,7 @@ msgstr "Can take."
 
 #: src/components/broadcast/BroadcastShell.tsx
 #: src/components/broadcast/ProductionDesk.tsx
+#: src/components/RestartEngineButton.tsx
 #: src/components/switcher/KeyerPanel.tsx
 #: src/components/switcher/MixerInputBank.tsx
 #: src/events/AutomationPanel.tsx
@@ -3878,6 +3879,10 @@ msgstr "Continuous output and fault isolation are design objectives, not warrant
 #: src/components/broadcast/BroadcastShell.tsx
 msgid "Control"
 msgstr "Control"
+
+#: src/components/RestartEngineButton.tsx
+msgid "Control connection restored. Reload and verify program output and audio settings."
+msgstr "Control connection restored. Reload and verify program output and audio settings."
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Controls disabled"
@@ -12501,6 +12506,26 @@ msgstr "Resource kind"
 msgid "REST conventions"
 msgstr "REST conventions"
 
+#: src/components/RestartEngineButton.tsx
+msgid "Restart accepted. Waiting for the control connection to return…"
+msgstr "Restart accepted. Waiting for the control connection to return…"
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart blocked. Check the engine status and configuration."
+msgstr "Restart blocked. Check the engine status and configuration."
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart engine"
+msgstr "Restart engine"
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart now"
+msgstr "Restart now"
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart outcome unknown. Check the engine before another request."
+msgstr "Restart outcome unknown. Check the engine before another request."
+
 #: src/pages/SettingsPage.tsx
 msgid "Restart pending:"
 msgstr "Restart pending:"
@@ -12508,6 +12533,10 @@ msgstr "Restart pending:"
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Restart state: Unknown — the API exposes no per-output restart readback."
 msgstr "Restart state: Unknown — the API exposes no per-output restart readback."
+
+#: src/components/RestartEngineButton.tsx
+msgid "Restart the engine?"
+msgstr "Restart the engine?"
 
 #: src/pages/OutputsPage.tsx
 msgid "Restart: Unknown"
@@ -13521,6 +13550,10 @@ msgstr "Send to"
 msgid "Sending {0}…"
 msgstr "Sending {0}…"
 
+#: src/components/RestartEngineButton.tsx
+msgid "Sending restart request…"
+msgstr "Sending restart request…"
+
 #: src/pages/SourcesPage.tsx
 msgid "Sent on every HLS request. Not a secret; exported with the config."
 msgstr "Sent on every HLS request. Not a secret; exported with the config."
@@ -13733,6 +13766,10 @@ msgstr "Sidecar file path"
 #: src/auth/LoginPage.tsx
 msgid "Sign in"
 msgstr "Sign in"
+
+#: src/components/RestartEngineButton.tsx
+msgid "Sign in as an unrestricted administrator to restart the engine."
+msgstr "Sign in as an unrestricted administrator to restart the engine."
 
 #: src/pages/approved/SourcesSurface.tsx
 msgid "Signal"
@@ -14570,6 +14607,10 @@ msgstr "Summary"
 #: src/events/SourceEventsButton.tsx
 msgid "Superseded"
 msgstr "Superseded"
+
+#: src/components/RestartEngineButton.tsx
+msgid "Supervised restart is unavailable on this engine."
+msgstr "Supervised restart is unavailable on this engine."
 
 #: src/app/navigation.tsx
 #: src/pages/SupportPage.tsx
@@ -15911,6 +15952,10 @@ msgstr "This frame is no longer available. No metadata was saved."
 #: src/pages/LayoutEditorPage.tsx
 msgid "This grid layout's body could not be parsed (its track or area lists are malformed). Fix the stored document via the API."
 msgstr "This grid layout's body could not be parsed (its track or area lists are malformed). Fix the stored document via the API."
+
+#: src/components/RestartEngineButton.tsx
+msgid "This interrupts program output for everyone. An unrestricted administrator must confirm. The supervisor must restart the engine. Live sources may take longer to reconnect."
+msgstr "This interrupts program output for everyone. An unrestricted administrator must confirm. The supervisor must restart the engine. Live sources may take longer to reconnect."
 
 #: src/components/account/enforcement-copy.ts
 msgid "This is a source build with the licensing client compiled out, reported honestly; the program stays on air."
