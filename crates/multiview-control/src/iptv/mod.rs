@@ -295,14 +295,17 @@ pub fn accepted_inputs(state: &AppState) -> ControlResult<AcceptedInputs> {
 /// A corrupt accepted record or store failure.
 pub fn publication(state: &AppState) -> ControlResult<Publication> {
     let (config, sources, outputs) = accepted_inputs(state)?;
+    let available = state
+        .iptv
+        .source_hls_available
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone());
     Ok(resolve_with_runtime(
         config.unwrap_or_default(),
         &sources,
         &outputs,
-        state
-            .iptv
-            .source_hls_available
-            .load(std::sync::atomic::Ordering::Acquire),
+        available.as_deref(),
     ))
 }
 
@@ -313,7 +316,7 @@ pub fn resolve(
     sources: &[Source],
     outputs: &[(String, Output)],
 ) -> Publication {
-    resolve_with_runtime(config, sources, outputs, false)
+    resolve_with_runtime(config, sources, outputs, None)
 }
 
 #[allow(clippy::too_many_lines)] // a flat per-kind resolution
@@ -321,7 +324,7 @@ fn resolve_with_runtime(
     config: IptvConfig,
     sources: &[Source],
     outputs: &[(String, Output)],
-    source_hls_available: bool,
+    source_hls_available: Option<&SourceHlsAvailability>,
 ) -> Publication {
     let hls = hls_paths(outputs);
     let mut entries = Vec::with_capacity(config.entries.len());
@@ -399,9 +402,11 @@ fn resolve_with_runtime(
                     if !config.publishes_on_demand(&entry.reference) {
                         resolved.unavailable =
                             Some("on-demand source publication is disabled".into());
-                    } else if !source_hls_available {
+                    } else if source_hls_available.is_none() {
                         resolved.unavailable =
                             Some("on-demand HLS is unavailable on this instance".into());
+                    } else if !source_hls_available.is_some_and(|check| check(&entry.reference)) {
+                        resolved.unavailable = Some("source changed or unavailable; check the running source before restarting".into());
                     } else {
                         resolved.url = Some(format!("/hls/source/{}/index.m3u8", entry.reference));
                     }
@@ -556,9 +561,12 @@ enum Fallback {
     Set(Option<IptvConfig>),
 }
 
+/// Cheap, synchronous per-source eligibility for playlist discovery only.
+pub type SourceHlsAvailability = dyn Fn(&str) -> bool + Send + Sync;
+
 /// The per-process IPTV runtime: fetch seam, feed cache, snapshot, wake signal.
 pub struct IptvService {
-    source_hls_available: std::sync::atomic::AtomicBool,
+    source_hls_available: RwLock<Option<Arc<SourceHlsAvailability>>>,
     fetcher: Arc<dyn Fetcher>,
     feeds: Mutex<HashMap<String, FeedCache>>,
     snapshot: RwLock<Option<Arc<GuideSnapshot>>>,
@@ -608,7 +616,7 @@ impl IptvService {
     pub fn new(fetcher: Arc<dyn Fetcher>) -> Self {
         Self {
             fetcher,
-            source_hls_available: std::sync::atomic::AtomicBool::new(false),
+            source_hls_available: RwLock::new(None),
             feeds: Mutex::new(HashMap::new()),
             snapshot: RwLock::new(None),
             wake: tokio::sync::Notify::new(),
@@ -619,9 +627,11 @@ impl IptvService {
 
     /// Advertise local source playlists only while a delivery runtime is mounted.
     /// This is not a permission: each request must independently check accepted intent.
-    pub fn set_source_hls_available(&self, available: bool) {
-        self.source_hls_available
-            .store(available, std::sync::atomic::Ordering::Release);
+    pub fn set_source_hls_available(&self, available: Option<Arc<SourceHlsAvailability>>) {
+        *self
+            .source_hls_available
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = available;
         self.wake();
     }
 

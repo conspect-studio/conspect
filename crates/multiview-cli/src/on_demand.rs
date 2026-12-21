@@ -1,4 +1,6 @@
 //! One independent session worker, with no program clock or consuming reads.
+pub(crate) mod delivery;
+pub use delivery::SourceHlsRun;
 use multiview_output::hls::on_demand::{HardwareBudget, HardwareLease, TickClock, TickStep};
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};

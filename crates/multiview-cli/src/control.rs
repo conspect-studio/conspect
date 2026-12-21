@@ -153,6 +153,8 @@ where
         boot_model,
         source_events,
         None,
+        #[cfg(feature = "ffmpeg")]
+        None,
         #[cfg(feature = "moq-output")]
         None,
         #[cfg(feature = "moq-output")]
@@ -203,6 +205,7 @@ pub async fn bind_and_serve_with_moq<F>(
     // the default unavailable provider for run paths without an event runtime.
     source_events: Option<crate::source_event_runtime::RuntimeReader>,
     speech_audio: Option<Arc<dyn multiview_control::speech::SpeechAudio>>,
+    #[cfg(feature = "ffmpeg")] source_hls: Option<crate::on_demand::SourceHlsRun>,
     #[cfg(feature = "moq-output")] moq: Option<Arc<multiview_control::moq::MoqRegistry>>,
     #[cfg(feature = "moq-output")] moq_slot: Option<
         crate::output_window_registry::WindowSubscriptionSlot,
@@ -747,19 +750,35 @@ where
     ));
     // Keep the abort guard inside the server's shutdown future. It also runs if
     // the server future is dropped, so no management task survives the server.
+    #[cfg(feature = "ffmpeg")]
+    let delivery = source_hls.and_then(|run| run.install(&state, config));
+    #[cfg(feature = "ffmpeg")]
+    let source_routes = delivery
+        .as_ref()
+        .map(crate::on_demand::delivery::Delivery::routes);
+    #[cfg(not(feature = "ffmpeg"))]
+    let source_routes = None;
     let shutdown = async move {
         let _reconciler = reconciler;
         let _fill_refresh = fill_refresh;
         #[cfg(feature = "moq-output")]
         let outgoing = outgoing;
         shutdown.await;
+        #[cfg(feature = "ffmpeg")]
+        if let Some(service) = delivery {
+            service.shutdown().await;
+        }
         #[cfg(feature = "moq-output")]
         if let Some(outgoing) = outgoing {
             outgoing.shutdown().await;
         }
     };
     install_ui_dir(config)?;
-    let app = mount_hls(multiview_control::router(state.clone()), config);
+    let app = mount_hls(
+        multiview_control::router(state.clone()),
+        config,
+        source_routes.clone(),
+    );
     // TLS-0 (ADR-W029): serve over rustls when `[control.tls]` is configured, else
     // plain HTTP. The TLS material is loaded HERE (startup), so a missing/garbage
     // certificate aborts `multiview run` loudly rather than failing inside the
@@ -801,7 +820,7 @@ where
     // resolves (or dropped with the server task). With `[network.tls]` (slice
     // 5) the door serves the gated front-door router instead: in `setup` only
     // the certificate setup surface answers. This listener stays ungated.
-    let site_app = door_site_app(&state, config, &app);
+    let site_app = door_site_app(&state, config, &app, source_routes);
     let site_options = serve_options.clone();
     // One static certificate source for both listeners, reloaded when certbot
     // renews the files in place (slice 6, #292): no restart for a renewal.
@@ -901,7 +920,11 @@ where
 fn mount_hls(
     mut router: multiview_control::ControlRouter,
     config: &MultiviewConfig,
+    source_routes: Option<multiview_control::ControlRouter>,
 ) -> multiview_control::ControlRouter {
+    if let Some(routes) = source_routes {
+        router = router.nest("/hls/source", routes);
+    }
     for mount in hls_mounts(config) {
         router = router.nest(
             &mount.route,
@@ -920,14 +943,15 @@ fn door_site_app(
     state: &multiview_control::AppState,
     config: &MultiviewConfig,
     app: &multiview_control::ControlRouter,
+    source_routes: Option<multiview_control::ControlRouter>,
 ) -> multiview_control::ControlRouter {
     #[cfg(all(feature = "acme", unix))]
     if state.tls.is_some() {
         return multiview_control::tls_setup::front_door_router_with(state.clone(), |router| {
-            mount_hls(router, config)
+            mount_hls(router, config, source_routes)
         });
     }
-    let _ = (state, config);
+    let _ = (state, config, source_routes);
     app.clone()
 }
 

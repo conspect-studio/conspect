@@ -61,3 +61,30 @@ TTL churn and lease cleanup, gate revocation during startup, isolation from
 output mounts, real encoded playback, continuous Program ticks and bounded
 retention. Thread isolation does not contain a native crash or guarantee host
 CPU/GPU headroom; measure contention separately on qualified hardware.
+
+
+## Native daemon activation and retirement
+
+In a native FFmpeg pipeline run with a boot model, choose **Encode on demand**
+for an IPTV source and enable the playlist. This is a Class-1 publication edit:
+the first anonymous playlist GET can wake ingest and start a public rendition;
+no encoder is started just by saving. No call to Program is involved. Remove the
+entry or disable IPTV to revoke. A direct URL grant never opens this route.
+The same manager serves the control listener and the gated TLS site. A software
+run, a conflicting `source` output mount, or an unverifiable or overlapping HLS
+output directory leaves local source delivery unavailable. Create the public
+output directory separately from the boot file's `.multiview` state directory
+before startup. Private session trees belong to one run; a hard crash can leave
+an orphan for operator inspection. Startup never sweeps previous trees.
+
+The gate uses the accepted IPTV singleton version, not wall time or a cached
+allow-list. The native hub intentionally reuses last-good pixels across live
+edits. Therefore only the original non-alias catalogue entries with matching
+store identity, media and accepted source version qualify. New or edited sources
+(including a same-id re-catalogue) require a controlled restart for this delivery
+path; Program and preview retain their existing live-edit policies. Replacing or
+deleting media retires its inherited local entry in the durable transaction.
+Explicitly publish the new definition before expecting playback. No restart is
+triggered automatically. Any IPTV document version change can retire sessions,
+even for an unaffected entry. A worker losing authorization cannot serve retired
+segments; previously downloaded media cannot be recalled.

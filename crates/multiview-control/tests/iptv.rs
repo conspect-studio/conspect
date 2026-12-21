@@ -420,14 +420,14 @@ async fn on_demand_publication_is_scoped_durable_and_never_falls_back_upstream()
             .unwrap()
     };
     assert!(!playlist().await.contains("#EXTINF"));
-    service.set_source_hls_available(true);
+    service.set_source_hls_available(Some(Arc::new(|id| id == "cnn")));
     let text = playlist().await;
     assert!(
         text.contains("http://mv.example.test:8080/hls/source/cnn/index.m3u8"),
         "{text}"
     );
     assert!(!text.contains("cdn.example.test"));
-    service.set_source_hls_available(false);
+    service.set_source_hls_available(None);
     assert!(!playlist().await.contains("#EXTINF"));
     let clear = json!({"enabled":false,"entries":[]});
     assert_eq!(
