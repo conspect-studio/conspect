@@ -62,7 +62,7 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       # 'true' when a file the cast playback proof covers changed (job cast-proof).
       cast: ${{ steps.filter.outputs.cast }}
-      # 'true' when monitor-wall worker inputs changed (job monitor-wall).
+      # 'true' when monitor-wall or WHEP receiver inputs changed (job monitor-wall).
       monitorwall: ${{ steps.filter.outputs.monitorwall }}
       # 'true' when the Android TV receiver app changed (job android-tv).
       androidtv: ${{ steps.filter.outputs.androidtv }}
@@ -140,7 +140,7 @@ jobs:
             cast:
               - '{crates/multiview-output/src/hls/**,crates/multiview-output/examples/cast_*,crates/multiview-cli/src/cast_output*,crates/multiview-cli/src/cast_output/**,crates/multiview-control/src/cast*,crates/multiview-control/src/cast*/**,crates/multiview-control/src/routes/cast*,tools/cast-proof/**,web/src/cast/**,.github/workflows/ci.yml}'
             monitorwall:
-              - '{crates/multiview-cli/src/monitor_wall.rs,crates/multiview-cli/src/output_window_registry.rs,.github/workflows/ci.yml}'
+              - '{crates/multiview-cli/src/monitor_wall.rs,crates/multiview-cli/src/output_window_registry.rs,crates/multiview-cli/src/whep.rs,crates/multiview-webrtc/src/whep_egress.rs,crates/multiview-webrtc/src/transport/**,.github/workflows/ci.yml}'
             androidtv:
               - '{clients/androidtv/**,docs/contracts/android-app/**,.github/workflows/ci.yml,.github/workflows/android-release.yml}'
 
@@ -839,7 +839,7 @@ jobs:
           trap 'docker rm "${cid}" >/dev/null' EXIT
           sudo mkdir -p "$(dirname "${FFMPEG_PREFIX}")"
           sudo docker cp "${cid}:${FFMPEG_PREFIX}" "${FFMPEG_PREFIX}"
-      - name: Test monitor-wall worker in the matching Trixie runtime
+      - name: Test monitor-wall worker and WHEP receiver in the matching Trixie runtime
         run: |
           set -euo pipefail
           toolchain_bin="$(dirname "$(rustup which cargo)")"
@@ -865,6 +865,10 @@ jobs:
           case "${version}" in 63.*) ;; *) echo "::error::Expected pinned libavcodec 63.x (FFmpeg 9.0.2), got ${version}"; exit 1 ;; esac
           cargo test --locked -p multiview-cli --features gpl-codecs,moq-output --lib monitor_wall:: 2>&1 | tee monitor-wall-tests.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' monitor-wall-tests.log
+          # WHEP needs the same pinned software H.264 encoder. Require the actual
+          # peer test by name so a missing feature or filter cannot pass silently.
+          cargo test --locked -p multiview-cli --features gpl-codecs,webrtc-native --lib whep::tests:: -- --color never 2>&1 | tee whep-tests.log
+          grep -Fq 'test whep::tests::receiver::native_peer_receives_one_second_per_second_on_both_rtp_clocks ... ok' whep-tests.log
           TRIXIE
 
   # Cast playback proof (ADR-0111, tools/cast-proof/README.md): the REAL engine
