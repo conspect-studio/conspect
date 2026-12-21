@@ -2056,7 +2056,7 @@ mod tests {
         .unwrap();
         let mut sent = 0usize;
         for _ in 0..flood {
-            if sender.send_to(b"flood", local_addr).is_ok() {
+            if sender.send_to(&flood_packet(sent), local_addr).is_ok() {
                 sent += 1;
             }
         }
@@ -2079,26 +2079,52 @@ mod tests {
         .expect("more than one receive budget must be queued before draining");
         // Register Tokio's readiness before try_io; counting with the raw socket
         // alone does not arm its reactor. Non-Linux retains the old precondition.
-        recv.readable().await.unwrap();
+        // A synchronous drain cannot be timed out by its own executor. Keep
+        // the reactor free and use wall time only as a hang watchdog.
+        tokio::time::timeout(Duration::from_secs(30), async move {
+            recv.readable().await.unwrap();
+            let (done, completion) = tokio::sync::oneshot::channel();
+            let worker = std::thread::spawn(move || {
+                assert_flood_handoff(&recv, local_addr);
+                let _ = done.send(());
+            });
+            // On panic the channel closes too; join propagates the assertion.
+            let _ = completion.await;
+            worker.join().unwrap();
+        })
+        .await
+        .expect("flood drain did not complete");
+    }
 
+    // Keep the five-byte payload used by the Linux peek cursor. Number
+    // successful sends so the first deferred packet has a unique identity.
+    fn flood_packet(index: usize) -> [u8; 5] {
+        let [a, b, c, d] = u32::try_from(index).unwrap().to_be_bytes();
+        [b'F', a, b, c, d]
+    }
+
+    fn assert_flood_handoff(recv: &tokio::net::UdpSocket, local_addr: SocketAddr) {
         let mut buf = vec![0u8; RECV_BUFFER];
         let concrete = [local_addr];
 
         // ONE wake. A bounded drain returns promptly; an unbounded one would keep
         // reading every queued datagram (and spin forever on a live flood).
         let mut routed = 0usize;
-        let started = Instant::now();
         let outcome = UnifiedEndpoint::drain_inbound_budgeted_with(
-            &recv,
+            recv,
             &mut buf,
             local_addr,
             &concrete,
-            Duration::from_secs(10), // isolate the count cap from host scheduling
-            |_src, _dst, _payload| {
+            Duration::MAX, // isolate the count cap from host scheduling
+            |_src, _dst, payload| {
+                assert_eq!(
+                    payload,
+                    flood_packet(routed),
+                    "unexpected first-wake packet"
+                );
                 routed += 1;
             },
         );
-        let elapsed = started.elapsed();
 
         // The drain stopped at the budget, NOT at the socket draining.
         assert!(
@@ -2114,25 +2140,31 @@ mod tests {
             routed, MAX_DATAGRAMS_PER_WAKE,
             "every budgeted datagram was routed (none dropped beyond the cap)"
         );
-        // Bounded work => fast; never the unbounded spin the panel flagged. Very
-        // generous ceiling to stay non-flaky on a loaded CI box.
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "one budgeted wake must be bounded/fast, took {elapsed:?}"
-        );
-
-        // The deferred datagrams are NOT lost — a second wake drains more,
-        // proving the budget defers rather than drops (the OS buffer held them).
+        // A descheduled driver is not a runaway drain. Confirm progress by
+        // observing the precise handoff instead of sampling host wall time:
+        // no read-ahead, loss or duplication at the wake boundary.
         let mut routed2 = 0usize;
-        let outcome2 = UnifiedEndpoint::drain_inbound_budgeted(
-            &recv,
+        let outcome2 = UnifiedEndpoint::drain_inbound_budgeted_with(
+            recv,
             &mut buf,
             local_addr,
             &concrete,
-            |_src, _dst, _payload| {
+            Duration::MAX,
+            |_src, _dst, payload| {
+                // Only the first deferred datagram is part of the queue
+                // precondition. The kernel may drop later sends under load.
+                if routed2 == 0 {
+                    assert_eq!(
+                        payload,
+                        flood_packet(MAX_DATAGRAMS_PER_WAKE),
+                        "first deferred packet"
+                    );
+                }
                 routed2 += 1;
             },
         );
+        assert_eq!(routed2, outcome2.read_count);
+        assert!(routed2 <= MAX_DATAGRAMS_PER_WAKE);
         assert!(
             routed2 > 0 && outcome2.read_count > 0,
             "the next wake drains the datagrams deferred by the budget: {outcome2:?}"
