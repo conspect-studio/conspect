@@ -40,6 +40,7 @@ fn audit_log_records_and_lists_in_reverse_chronological_order() {
 
     let all = log.list(None).unwrap();
     assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|entry| entry.request_id.is_none()));
     // Newest first.
     assert_eq!(all[0].actor, "operator-key");
     assert_eq!(all[0].action, AuditAction::Update);
@@ -57,17 +58,19 @@ fn audit_log_records_and_lists_in_reverse_chronological_order() {
 async fn mutation_through_the_router_is_audited() {
     let h = harness();
 
-    // A create mutation.
-    let resp = send(
-        &h.router,
-        post_json(
-            "/api/v1/layouts/wall-1",
-            ADMIN_TOKEN,
-            &json!({ "name": "Wall 1", "body": {} }),
-        ),
-    )
-    .await;
+    let mut create = post_json(
+        "/api/v1/layouts/wall-1",
+        ADMIN_TOKEN,
+        &json!({ "name": "Wall 1", "body": {} }),
+    );
+    create
+        .headers_mut()
+        .insert("x-request-id", "untrusted-caller-value".parse().unwrap());
+    let resp = send(&h.router, create).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
+    let receipt = resp.headers()["x-request-id"].to_str().unwrap().to_owned();
+    assert_ne!(receipt, "untrusted-caller-value");
+    assert!(uuid::Uuid::parse_str(&receipt).is_ok());
 
     // The audit route shows the create, attributed to the admin key.
     let resp = send(&h.router, get("/api/v1/audit", ADMIN_TOKEN)).await;
@@ -77,6 +80,7 @@ async fn mutation_through_the_router_is_audited() {
     assert!(!arr.is_empty(), "the create must be audited");
     let newest = &arr[0];
     assert_eq!(newest["actor"], "admin-key");
+    assert_eq!(newest["request_id"], receipt);
     assert_eq!(newest["action"], "create");
     assert_eq!(newest["object_kind"], "layout");
     assert_eq!(newest["object_id"], "wall-1");
@@ -96,6 +100,8 @@ async fn mutation_through_the_router_is_audited() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
 
+    let updated = resp.headers()["x-request-id"].to_str().unwrap().to_owned();
+    assert_ne!(updated, receipt);
     let resp = send(&h.router, get("/api/v1/audit", ADMIN_TOKEN)).await;
     let entries = body_json(resp).await;
     let arr = entries.as_array().unwrap();
@@ -105,6 +111,7 @@ async fn mutation_through_the_router_is_audited() {
         arr.len()
     );
     assert_eq!(arr[0]["action"], "update");
+    assert_eq!(arr[0]["request_id"], updated);
 }
 
 /// BOLA re-disclosure through the audit log (OWASP API1, ADR-W005/ADR-W025): the

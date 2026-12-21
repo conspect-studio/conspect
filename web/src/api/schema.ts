@@ -4598,6 +4598,11 @@ export interface components {
             object_id: string;
             /** @description The resource collection the object belongs to (e.g. `layout`). */
             object_kind: string;
+            /**
+             * @description Server-issued X-Request-Id for the originating API write, when known.
+             *     Absent for background work without an HTTP request context.
+             */
+            request_id?: string | null;
         };
         /** @description One action-log row. */
         AutomationLogEntry: {

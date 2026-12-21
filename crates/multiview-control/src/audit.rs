@@ -19,6 +19,28 @@ use multiview_core::time::MediaTime;
 
 use crate::error::ControlResult;
 
+tokio::task_local! {
+    // Scope follows the handler future across awaits, never a runtime thread.
+    static REQUEST_ID: String;
+}
+
+/// Issue a server-owned receipt for API writes. Never persist or reflect an
+/// arbitrary caller header: it can contain secrets or impersonate another write.
+pub(crate) async fn correlate(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method().is_safe() {
+        return next.run(request).await;
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut response = REQUEST_ID.scope(id.clone(), next.run(request)).await;
+    if let Ok(header) = axum::http::HeaderValue::from_str(&id) {
+        response.headers_mut().insert("x-request-id", header);
+    }
+    response
+}
+
 /// The resource collection name used in problem documents and routes.
 pub const AUDIT_KIND: &str = "audit";
 
@@ -62,6 +84,10 @@ pub struct AuditEntry {
     /// The media-timeline timestamp (nanoseconds) the mutation was recorded —
     /// the **when**.
     pub at_nanos: i64,
+    /// Server-issued X-Request-Id for the originating API write, when known.
+    /// Absent for background work without an HTTP request context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     /// An optional structured detail (e.g. the new resource body, or command
     /// parameters). Never contains secrets.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,6 +186,7 @@ impl AuditLog for InMemoryAuditLog {
             object_kind: object_kind.to_owned(),
             object_id: object_id.to_owned(),
             at_nanos: at.as_nanos(),
+            request_id: REQUEST_ID.try_with(Clone::clone).ok(),
             detail,
         };
         let mut guard = self.lock();
@@ -187,6 +214,40 @@ mod tests {
 
     use super::{AuditAction, AuditLog, InMemoryAuditLog};
     use multiview_core::time::MediaTime;
+
+    #[tokio::test]
+    async fn interleaved_mutations_keep_their_own_receipt_across_awaits() {
+        let log = InMemoryAuditLog::new();
+        let barrier = tokio::sync::Barrier::new(2);
+        let record = |id: &'static str| {
+            super::REQUEST_ID.scope(id.to_owned(), async {
+                log.record(
+                    "a",
+                    AuditAction::Create,
+                    "source",
+                    id,
+                    MediaTime::from_nanos(1),
+                    None,
+                );
+                barrier.wait().await;
+                log.record(
+                    "a",
+                    AuditAction::Delete,
+                    "source",
+                    id,
+                    MediaTime::from_nanos(2),
+                    None,
+                );
+            })
+        };
+        tokio::join!(record("first"), record("second"));
+        let entries = log.list(None).unwrap();
+        assert_eq!(entries.len(), 4);
+        for entry in entries {
+            assert_eq!(entry.request_id.as_deref(), Some(entry.object_id.as_str()));
+        }
+        assert!(super::REQUEST_ID.try_with(Clone::clone).is_err());
+    }
 
     #[test]
     fn bounded_eviction_keeps_newest() {

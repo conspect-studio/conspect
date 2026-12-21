@@ -315,6 +315,9 @@ async fn explicit_delete_is_audited_under_the_caller() {
         .collect();
     assert_eq!(deletes.len(), 1, "{entries:?}");
     assert_eq!(deletes[0]["actor"], "admin-key");
+    let request_id = resp.headers()["x-request-id"].to_str().unwrap();
+    assert!(uuid::Uuid::parse_str(request_id).is_ok());
+    assert_eq!(deletes[0]["request_id"], request_id);
     assert!(
         !entries.iter().any(|e| e["actor"] == IMPLICIT_REMOVAL_ACTOR),
         "an explicit delete is not reported as implicit: {entries:?}"
