@@ -2655,6 +2655,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/preview/inputs/{id}/ice-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Browser TURN credentials for one authorized input preview. */
+        get: operations["input_ice_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/preview/inputs/{id}/moq": {
         parameters: {
             query?: never;
@@ -2794,6 +2811,23 @@ export interface paths {
          *     focus session (role: write).
          */
         delete: operations["output_whep_close"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/preview/program/ice-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Browser TURN credentials for the program preview, with WHEP-equivalent authorization. */
+        get: operations["program_ice_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -6401,6 +6435,27 @@ export interface components {
              *     `"none"` when no lease is installed.
              */
             transport: string;
+        };
+        /** @description Obtain before constructing `RTCPeerConnection`. Never cache this response. */
+        IceConfig: {
+            /** @description RFC3339 credential expiry (also the refresh deadline for host-only mode). */
+            expires_at: string;
+            /** @description Empty explicitly means host-only ICE. */
+            iceServers: components["schemas"]["IceServer"][];
+            /**
+             * Format: int32
+             * @description Fixed, bounded credential lifetime in seconds.
+             */
+            ttl_seconds: number;
+        };
+        /** @description Browser-compatible ICE server with an ephemeral TURN REST password. */
+        IceServer: {
+            /** @description HMAC credential, never the shared key. */
+            credential: string;
+            /** @description Operator-allowlisted TURN URLs. */
+            urls: string[];
+            /** @description Expiry-prefixed TURN REST identity. */
+            username: string;
         };
         /** @description One incident marker in a bundle (a diagnostic event — never media). */
         Incident: {
@@ -19953,6 +20008,57 @@ export interface operations {
             };
         };
     };
+    input_ice_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Input source id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Short-lived browser ICE configuration; empty iceServers means host-only. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IceConfig"];
+                };
+            };
+            /** @description Missing credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Preview forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Credential request rate exceeded. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Relay configuration unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     input_open: {
         parameters: {
             query?: never;
@@ -20400,6 +20506,54 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Problem"];
                 };
+            };
+        };
+    };
+    program_ice_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Short-lived browser ICE configuration; empty iceServers means host-only. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IceConfig"];
+                };
+            };
+            /** @description Missing credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Preview forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Credential request rate exceeded. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Relay configuration unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

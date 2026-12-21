@@ -18,9 +18,150 @@ use crate::problem::{Problem, PROBLEM_JSON};
 use crate::source_demand::SourceDemandPhase;
 use crate::state::AppState;
 
+/// Applied at the route boundary, including extractor rejections.
+pub(crate) async fn ice_no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// Browser TURN credentials for the program preview, with WHEP-equivalent authorization.
+#[cfg_attr(feature = "openapi", utoipa::path(get, path = "/api/v1/preview/program/ice-config", tag = "preview", responses(
+    (status = 200, description = "Short-lived browser ICE configuration; empty iceServers means host-only.", body = crate::browser_ice::IceConfig),
+    (status = 401, description = "Missing credentials."), (status = 403, description = "Preview forbidden."),
+    (status = 429, description = "Credential request rate exceeded."), (status = 503, description = "Relay configuration unavailable.")
+)))]
+pub(crate) async fn program_ice_config(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> Response {
+    ice_config(&state, &principal, &WhepScope::Program)
+}
+
+/// Browser TURN credentials for one authorized input preview.
+#[cfg_attr(feature = "openapi", utoipa::path(get, path = "/api/v1/preview/inputs/{id}/ice-config", tag = "preview", params(("id" = String, Path, description = "Input source id")), responses(
+    (status = 200, description = "Short-lived browser ICE configuration; empty iceServers means host-only.", body = crate::browser_ice::IceConfig),
+    (status = 401, description = "Missing credentials."), (status = 403, description = "Preview forbidden."),
+    (status = 429, description = "Credential request rate exceeded."), (status = 503, description = "Relay configuration unavailable.")
+)))]
+pub(crate) async fn input_ice_config(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+) -> Response {
+    ice_config(&state, &principal, &WhepScope::Input(id))
+}
+
+fn ice_config(state: &AppState, principal: &Principal, scope: &WhepScope) -> Response {
+    // Auth-disabled local deployments must never become anonymous TURN minters.
+    if state.auth_disabled {
+        return crate::error::ControlError::Unauthenticated.into_response();
+    }
+    // Do not consult the provider or mint credentials until BOTH checks pass.
+    if let Err(err) = principal
+        .role
+        .require(Action::Write)
+        .and_then(|()| authorize_whep_scope(principal, scope))
+    {
+        return err.into_response();
+    }
+    if !state.browser_ice.admit(&principal.key_id, &scope.label()) {
+        return (
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::RETRY_AFTER, "1"),
+            ],
+            Problem::new(
+                429,
+                "ice-rate-limit",
+                "ICE credential request rate exceeded",
+            ),
+        )
+            .into_response();
+    }
+    let config = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ())
+        .and_then(|now| {
+            state
+                .browser_ice
+                .config_at(&principal.key_id, now.as_secs())
+        });
+    let response = match config {
+        Ok(config) => Json(config).into_response(),
+        Err(()) => Problem::new(
+            503,
+            "ice-unavailable",
+            "Browser relay configuration unavailable",
+        )
+        .into_response(),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
 /// The JPEG quality used for preview stills (1–100): low enough to be cheap,
 /// high enough to be useful for monitoring.
 const PREVIEW_QUALITY: u8 = 70;
+
+#[cfg(test)]
+mod ice_tests {
+    use super::*;
+    use std::sync::{atomic::Ordering, Arc};
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn unauthorized_requests_never_consult_provider() {
+        use tower::ServiceExt;
+        let (tx, _rx) = crate::command_bus(4);
+        let (keys, _) = crate::auth::provision_admin_keys(Some("fixture".into()));
+        let state = AppState::new(
+            Arc::new(multiview_engine::EnginePublisher::new(64)),
+            tx,
+            Arc::new(crate::InMemoryRepository::new()),
+            Arc::new(keys),
+        );
+        let provider = Arc::clone(&state.browser_ice);
+        let principal = Principal {
+            key_id: "scoped".into(),
+            role: crate::Role::Operator,
+            scoped_object_ids: Some(vec!["allowed".into()]),
+            scoped_output_ids: None,
+            scoped_discovery_domains: None,
+        };
+        assert_eq!(
+            ice_config(&state, &principal, &WhepScope::Input("denied".into())).status(),
+            403
+        );
+        assert_eq!(
+            ice_config(&state, &principal, &WhepScope::Program).status(),
+            403
+        );
+        let request = axum::http::Request::builder()
+            .uri("/api/v1/preview/program/ice-config")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        assert_eq!(
+            crate::router(state.clone())
+                .oneshot(request)
+                .await
+                .expect("response")
+                .status(),
+            401
+        );
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(provider.admissions.load(Ordering::Relaxed), 0);
+        let mut disabled = state;
+        disabled.auth_disabled = true;
+        assert_eq!(
+            ice_config(&disabled, &principal, &WhepScope::Input("allowed".into())).status(),
+            401
+        );
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(provider.admissions.load(Ordering::Relaxed), 0);
+    }
+}
 
 /// Longest source `detail` echoed in a still problem, in characters. The engine's
 /// reason is a short operator-safe sentence; the cap keeps this response bounded

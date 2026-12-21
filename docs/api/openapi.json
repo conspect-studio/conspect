@@ -10051,6 +10051,50 @@
         }
       }
     },
+    "/api/v1/preview/inputs/{id}/ice-config": {
+      "get": {
+        "tags": [
+          "preview"
+        ],
+        "summary": "Browser TURN credentials for one authorized input preview.",
+        "operationId": "input_ice_config",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Input source id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Short-lived browser ICE configuration; empty iceServers means host-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IceConfig"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing credentials."
+          },
+          "403": {
+            "description": "Preview forbidden."
+          },
+          "429": {
+            "description": "Credential request rate exceeded."
+          },
+          "503": {
+            "description": "Relay configuration unavailable."
+          }
+        }
+      }
+    },
     "/api/v1/preview/inputs/{id}/moq": {
       "post": {
         "tags": [
@@ -10631,6 +10675,39 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/preview/program/ice-config": {
+      "get": {
+        "tags": [
+          "preview"
+        ],
+        "summary": "Browser TURN credentials for the program preview, with WHEP-equivalent authorization.",
+        "operationId": "program_ice_config",
+        "responses": {
+          "200": {
+            "description": "Short-lived browser ICE configuration; empty iceServers means host-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IceConfig"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing credentials."
+          },
+          "403": {
+            "description": "Preview forbidden."
+          },
+          "429": {
+            "description": "Credential request rate exceeded."
+          },
+          "503": {
+            "description": "Relay configuration unavailable."
           }
         }
       }
@@ -20522,6 +20599,60 @@
           "transport": {
             "type": "string",
             "description": "The transport the active lease arrived over: `\"direct\"` (online server\ncontact), `\"relay\"` (mesh relay), or `\"file\"` (a dropped offline lease).\n`\"none\"` when no lease is installed."
+          }
+        }
+      },
+      "IceConfig": {
+        "type": "object",
+        "description": "Obtain before constructing `RTCPeerConnection`. Never cache this response.",
+        "required": [
+          "iceServers",
+          "expires_at",
+          "ttl_seconds"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "description": "RFC3339 credential expiry (also the refresh deadline for host-only mode)."
+          },
+          "iceServers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IceServer"
+            },
+            "description": "Empty explicitly means host-only ICE."
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Fixed, bounded credential lifetime in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "IceServer": {
+        "type": "object",
+        "description": "Browser-compatible ICE server with an ephemeral TURN REST password.",
+        "required": [
+          "urls",
+          "username",
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "type": "string",
+            "description": "HMAC credential, never the shared key."
+          },
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Operator-allowlisted TURN URLs."
+          },
+          "username": {
+            "type": "string",
+            "description": "Expiry-prefixed TURN REST identity."
           }
         }
       },

@@ -1940,6 +1940,8 @@ pub fn signalling_router() -> Router<AppState> {
         .route("/preview/wall/whep", post(preview::wall_whep_open))
         .route("/preview/wall/whep/{session_id}", axum::routing::delete(preview::wall_whep_close))
         .route("/preview/program/whep", post(preview::program_whep_open))
+        .route("/preview/program/ice-config", get(preview::program_ice_config).layer(axum::middleware::map_response(preview::ice_no_store)))
+        .route("/preview/inputs/{id}/ice-config", get(preview::input_ice_config).layer(axum::middleware::map_response(preview::ice_no_store)))
         .route(
             "/preview/program/whep/{session_id}",
             axum::routing::delete(preview::program_whep_close),
