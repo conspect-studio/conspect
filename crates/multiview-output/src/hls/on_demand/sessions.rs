@@ -1767,6 +1767,40 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    #[tokio::test]
+    async fn public_mount_refuses_randomized_session_trees_and_resolved_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, _) = manager(
+            dir.path(),
+            Fake::new(Behaviour::Healthy),
+            Gate::with(&[], limits()),
+        );
+        let private = manager.inner.root.path();
+        let name = private.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(".on-demand-"));
+        std::fs::write(private.join("g7-1.ts"), b"private").unwrap();
+        std::fs::write(dir.path().join("g7-1.ts"), b"public").unwrap();
+        let mount = crate::hls::http::hls_router(dir.path());
+        assert_eq!(get(&mount, "/g7-1.ts").await.status(), StatusCode::OK);
+        assert_eq!(
+            get(&mount, &format!("/{name}/g7-1.ts")).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(private, dir.path().join("alias")).unwrap();
+            std::os::unix::fs::symlink(private.join("g7-1.ts"), dir.path().join("alias.ts"))
+                .unwrap();
+            for path in ["/alias/g7-1.ts", "/alias.ts"] {
+                assert_eq!(
+                    get(&mount, path).await.status(),
+                    StatusCode::NOT_FOUND,
+                    "{path}"
+                );
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_thread_outlives_the_last_session() {
         let dir = tempfile::tempdir().unwrap();
