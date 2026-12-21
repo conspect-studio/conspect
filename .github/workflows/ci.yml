@@ -869,6 +869,7 @@ jobs:
           # peer test by name so a missing feature or filter cannot pass silently.
           cargo test --locked -p multiview-cli --features gpl-codecs,webrtc-native --lib whep::tests:: -- --color never 2>&1 | tee whep-tests.log
           grep -Fq 'test whep::tests::receiver::native_peer_receives_one_second_per_second_on_both_rtp_clocks ... ok' whep-tests.log
+          grep -Fq 'test whep::tests::receiver::shared_focus_late_join_and_pli_are_receiver_local ... ok' whep-tests.log
           TRIXIE
 
   # Cast playback proof (ADR-0111, tools/cast-proof/README.md): the REAL engine

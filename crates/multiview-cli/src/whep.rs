@@ -117,7 +117,7 @@ struct PreviewEncodeState {
 /// * Otherwise one libswscale NV12→NV12 context is built per source geometry and
 ///   reused across frames; it is rebuilt only when the source or target geometry
 ///   changes (e.g. a layout change). Bilinear (not Lanczos, the wrapper default)
-///   because this runs per viewer per tick on a shared box: it is a cheap two-tap
+///   because this runs per rendition per tick on a shared box: it is a cheap two-tap
 ///   filter that still averages the 1.5–3× downscale (unlike point sampling or
 ///   fast-bilinear's aliasing), which is plenty for a ≤1.5 Mbit/s monitor.
 /// * Colour is passed through untouched: source and destination are both NV12 with
@@ -221,7 +221,7 @@ impl PreviewVideoEncoder {
     /// encode fault yields `None` (preview never propagates a failure).
     ///
     /// Runs on the `whep-encode-pump` thread (`spawn_encode_pump` →
-    /// `SlotMediaSource::pump_once`), once per viewer per preview tick — never on
+    /// `pump_media`), once per matching rendition per preview tick — never on
     /// the output-clock/frame thread.
     fn encode(&self, image: &Nv12Image, ts: u32) -> Option<EncodedSample> {
         let Ok(mut guard) = self.inner.lock() else {
@@ -371,9 +371,7 @@ impl PreviewOpusEncoder {
 /// last-good store snapshot (input/output scope). Sampling is non-blocking and
 /// drop-oldest at both ends — invariant #10.
 struct SlotMediaSource {
-    clock: Mutex<VideoClock>,
-    encoder: PreviewVideoEncoder,
-    slot: SlotReader,
+    video: Arc<FocusVideo>,
     sink: SampleSink,
     feed: Mutex<Option<SampleFeed>>,
     codec: PreviewCodec,
@@ -384,7 +382,7 @@ struct SlotMediaSource {
     audio: Mutex<Option<SampleFeed>>,
     /// The program-PCM preview tap + Opus encoder driving the audio feed. Present
     /// only when this scope has program audio AND the offer negotiated Opus; the
-    /// driver calls [`Self::pump_once`] which drains the tap, Opus-encodes, and
+    /// driver calls [`Self::pump_audio`] which drains the tap, Opus-encodes, and
     /// pushes into the audio sink (drop-oldest). `None` ⇒ no audio is produced.
     audio_pump: Option<AudioPump>,
 }
@@ -437,17 +435,76 @@ impl SlotReader {
     }
 }
 
+struct FocusVideo {
+    clock: Mutex<VideoClock>,
+    encoder: PreviewVideoEncoder,
+    slot: SlotReader,
+}
+
+impl FocusVideo {
+    fn new(codec: PreviewCodec, slot: SlotReader) -> Self {
+        Self {
+            clock: Mutex::default(),
+            encoder: PreviewVideoEncoder::new(codec),
+            slot,
+        }
+    }
+
+    fn pump(&self, now: Instant, sinks: impl Iterator<Item = SampleSink>) -> Instant {
+        let (timestamp, next) = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll(now);
+        if let Some(ts) = timestamp {
+            if let Some(image) = self.slot.load() {
+                if let Some(sample) = self.encoder.encode(&image, ts) {
+                    for sink in sinks {
+                        let _ = sink.push(sample.clone());
+                    }
+                }
+            }
+        }
+        next
+    }
+}
+
+/// Build groups only from the live snapshot. No pending offer gets media, and
+/// the weak video index never owns a sink. Identity is stable while the snapshot lives.
+fn pump_media(
+    sessions: &[Arc<SlotMediaSource>],
+    mut next: Instant,
+    mut now: impl FnMut() -> Instant,
+) -> Instant {
+    let mut groups = HashMap::new();
+    for media in sessions {
+        let (_, sinks) = groups
+            .entry(Arc::as_ptr(&media.video))
+            .or_insert_with(|| (media.video.as_ref(), Vec::new()));
+        sinks.push(media.sink.clone());
+    }
+    for (video, sinks) in groups.into_values() {
+        next = next.min(video.pump(now(), sinks.into_iter()));
+    }
+    for media in sessions {
+        media.pump_audio();
+    }
+    next
+}
+
 impl SlotMediaSource {
-    /// Build a video source over `slot`. `audio_tap` is the program-PCM preview
-    /// slot the driver pumps Opus audio from when the session negotiated Opus —
-    /// `None` when the scope has no program audio (the ADR-P006 contract: a
-    /// session whose scope has no audio source leaves audio absent, never a dead
-    /// feed). When a tap is given AND `opus` is true, an Opus feed + encoder is
-    /// wired; otherwise audio stays absent. The transport carries Opus end-to-end
-    /// (proven in `multiview-webrtc`'s offline egress test).
+    #[cfg(test)]
     fn new(
         codec: PreviewCodec,
         slot: SlotReader,
+        audio_tap: Option<crate::preview::ProgramAudioSlot>,
+        opus: bool,
+    ) -> Self {
+        Self::subscribe(Arc::new(FocusVideo::new(codec, slot)), audio_tap, opus)
+    }
+
+    fn subscribe(
+        video: Arc<FocusVideo>,
         audio_tap: Option<crate::preview::ProgramAudioSlot>,
         opus: bool,
     ) -> Self {
@@ -471,33 +528,23 @@ impl SlotMediaSource {
             _ => (None, None),
         };
         Self {
-            clock: Mutex::default(),
-            encoder: PreviewVideoEncoder::new(codec),
-            slot,
+            codec: video.encoder.codec,
+            video,
             sink,
             feed: Mutex::new(Some(feed)),
-            codec,
             audio: Mutex::new(audio),
             audio_pump,
         }
     }
 
-    /// Sample the latest frame + drain the program-PCM tap, encode + push (both
-    /// drop-oldest). Called by the driver at preview cadence. Non-blocking; never
-    /// paces the engine (it samples wait-free slots).
+    #[cfg(test)]
     fn pump_once(&self, now: Instant) -> Instant {
-        let (timestamp, next) = self
-            .clock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .poll(now);
-        if let Some(ts) = timestamp {
-            if let Some(image) = self.slot.load() {
-                if let Some(sample) = self.encoder.encode(&image, ts) {
-                    let _ = self.sink.push(sample);
-                }
-            }
-        }
+        let next = self.video.pump(now, std::iter::once(self.sink.clone()));
+        self.pump_audio();
+        next
+    }
+
+    fn pump_audio(&self) {
         // Drain every queued program-audio block, Opus-encode it, and push the
         // resulting 20 ms frames (drop-oldest). Draining the bounded tap fully
         // each tick keeps audio paced by the program clock without growing memory;
@@ -509,7 +556,6 @@ impl SlotMediaSource {
                 }
             }
         }
-        next
     }
 }
 
@@ -530,7 +576,7 @@ impl PreviewMediaSource for SlotMediaSource {
 }
 
 /// A live WHEP egress session's media sources, kept alive by the driver so its
-/// `pump_once` runs each tick and its feeds are drained by the transport.
+/// `pump_media` runs each tick and its feeds are drained by the transport.
 struct LiveSession {
     /// Holds the source's demand while the session lives. Dropped with it.
     _demand: Option<Box<dyn multiview_control::SourceDemandLease>>,
@@ -541,6 +587,44 @@ struct LiveSession {
 #[derive(Default)]
 struct DriverState {
     sessions: HashMap<String, LiveSession>,
+    videos: Vec<(FocusKey, std::sync::Weak<FocusVideo>)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FocusKey {
+    scope: WhepScope,
+    codec: PreviewCodec,
+    generation: Option<u64>,
+}
+
+impl DriverState {
+    fn subscribe_video(
+        &mut self,
+        scope: &WhepScope,
+        codec: PreviewCodec,
+        reader: SlotReader,
+    ) -> Arc<FocusVideo> {
+        let key = FocusKey {
+            scope: scope.clone(),
+            codec,
+            generation: match &reader {
+                SlotReader::Wall { generation, .. } => Some(*generation),
+                _ => None,
+            },
+        };
+        self.videos.retain(|(_, weak)| weak.strong_count() != 0);
+        if let Some(video) = self
+            .videos
+            .iter()
+            .find(|(k, _)| k == &key)
+            .and_then(|(_, weak)| weak.upgrade())
+        {
+            return video;
+        }
+        let video = Arc::new(FocusVideo::new(codec, reader));
+        self.videos.push((key, Arc::downgrade(&video)));
+        video
+    }
 }
 
 /// The engine-backed live WHEP egress provider.
@@ -775,12 +859,12 @@ impl CliWhepProvider {
         // this run has program audio AND the scope carries audio.
         let session_tap = (opus && audio_scope && self.program_audio.is_some())
             .then(crate::preview::ProgramAudioSlot::new);
-        let media = Arc::new(SlotMediaSource::new(
-            codec,
-            reader,
-            session_tap.clone(),
-            opus,
-        ));
+        let video = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribe_video(scope, codec, reader);
+        let media = Arc::new(SlotMediaSource::subscribe(video, session_tap.clone(), opus));
         Ok((media, session_tap))
     }
 }
@@ -902,10 +986,8 @@ fn spawn_encode_pump(
                 let sessions = media_snapshot(&state, &egress);
                 drop(state);
                 fan_program_audio(program_audio.as_ref(), sessions.iter());
-                let mut next = wake;
-                for media in sessions {
-                    next = next.min(media.pump_once(Instant::now()));
-                }
+                let next = pump_media(&sessions, wake, Instant::now);
+                drop(sessions);
                 std::thread::sleep(
                     next.saturating_duration_since(Instant::now())
                         .max(Duration::from_millis(1)),
@@ -1045,7 +1127,7 @@ fn spawn_driver(
 /// every live audio session's per-session ring (ADR-P006 audio). A single drain
 /// of the shared tap (so the bake consumer's bounded ring never grows) cloned to
 /// each audio session, so concurrent WHEP sessions never steal each other's
-/// blocks — each session then Opus-encodes from its own ring in `pump_once`.
+/// blocks — each session then Opus-encodes from its own ring in `pump_audio`.
 ///
 /// With no listeners still drain the shared tap. Every push is bounded (inv #10).
 fn fan_program_audio<'a, I>(tap: Option<&crate::preview::ProgramAudioSlot>, sessions: I)
@@ -1541,6 +1623,61 @@ mod tests {
         assert_eq!(provider.active_sessions(), 0);
     }
 
+    fn focus_provider() -> super::CliWhepProvider {
+        use std::sync::{Arc, Mutex};
+        let program = crate::preview::program_slot();
+        program.store(Some(Arc::new(quadrant_image(320, 180))));
+        super::CliWhepProvider {
+            demand: None,
+            egress: Arc::new(WhepEgress::new()),
+            state: Arc::new(Mutex::new(super::DriverState::default())),
+            program,
+            stores: Arc::new(multiview_framestore::SwapCell::new(Arc::new(
+                std::collections::HashMap::new(),
+            ))),
+            wall: None,
+            program_audio: Some(ProgramAudioSlot::new()),
+            available: true,
+            silence_timeout: super::DEFAULT_SILENCE_TIMEOUT,
+        }
+    }
+
+    #[test]
+    fn focus_shares_only_matching_video() {
+        use multiview_control::WhepScope;
+        use std::sync::Arc;
+        let p = focus_provider();
+        let (a, _) = p
+            .media_for(&WhepScope::Program, PreviewCodec::H264, true)
+            .unwrap();
+        let (b, _) = p
+            .media_for(&WhepScope::Program, PreviewCodec::H264, false)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&a.video, &b.video),
+            "matching scopes must share an encoder"
+        );
+        assert!(a.audio_feed().is_some());
+        assert!(b.audio_feed().is_none());
+        for (scope, codec) in [
+            (WhepScope::Input("a".into()), PreviewCodec::H264),
+            (WhepScope::Output("a".into()), PreviewCodec::H264),
+            (WhepScope::Program, PreviewCodec::Vp8),
+        ] {
+            let (other, _) = p.media_for(&scope, codec, false).unwrap();
+            assert!(!Arc::ptr_eq(&a.video, &other.video));
+        }
+        let weak = Arc::downgrade(&a.video);
+        drop(a);
+        assert!(weak.upgrade().is_some());
+        drop(b);
+        assert!(weak.upgrade().is_none());
+        let (_fresh, _) = p
+            .media_for(&WhepScope::Program, PreviewCodec::H264, false)
+            .unwrap();
+        assert_eq!(p.state.lock().unwrap().videos.len(), 1);
+    }
+
     #[test]
     fn wall_media_reads_composed_picture_not_program_and_has_no_audio() {
         use multiview_compositor::pipeline::Nv12Image;
@@ -1576,15 +1713,20 @@ mod tests {
             .unwrap();
         assert!(audio.is_none());
         assert!(media.audio_feed().is_none());
-        assert_eq!(media.slot.load().unwrap().y_plane()[0], 120);
+        assert_eq!(media.video.slot.load().unwrap().y_plane()[0], 120);
         wall.store(Some(Arc::new(crate::preview::WallPicture {
             generation: 2,
             image: Arc::new(Nv12Image::solid(64, 36, 200, 128, 128, color).unwrap()),
         })));
         assert!(
-            media.slot.load().is_none(),
+            media.video.slot.load().is_none(),
             "old-generation viewer cannot see new-layout pixels"
         );
+        let (new_wall, _) = provider
+            .media_for(&WhepScope::Wall, PreviewCodec::H264, false)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&new_wall.video, &media.video));
+        assert_eq!(new_wall.video.slot.load().unwrap().y_plane()[0], 200);
         wall.store(None);
         assert!(!provider.wall_available());
         assert!(matches!(
@@ -1899,11 +2041,11 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
 
         let (sent, started) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let held = media.encoder.inner.lock().unwrap();
+            let held = media.video.encoder.inner.lock().unwrap();
             scope.spawn(move || {
                 let frame = quadrant_image(64, 48);
                 sent.send(()).unwrap();
-                snapshot[0].encoder.encode(&frame, 0)
+                snapshot[0].video.encoder.encode(&frame, 0)
             });
             started.recv().unwrap();
             for _ in 0..10_000 {
@@ -2015,6 +2157,105 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                     }
                 }
             }
+        }
+
+        #[test]
+        fn shared_focus_late_join_and_pli_are_receiver_local() {
+            use multiview_control::WhepScope;
+            use multiview_preview::whep::transport::PreviewMediaSource;
+            let provider = super::focus_provider();
+            let subscribe = || {
+                provider
+                    .media_for(&WhepScope::Program, PreviewCodec::H264, true)
+                    .unwrap()
+                    .0
+            };
+            let first = subscribe();
+            let second = subscribe();
+            let slow = subscribe();
+            let stalled = slow.feed();
+            let mut a = Link::new(&first);
+            let mut b = Link::new(&second);
+            let mut now = Instant::now();
+            for _ in 0..500 {
+                a.drive(now);
+                b.drive(now);
+                now += Duration::from_millis(2);
+            }
+            assert!(a.receiver.is_connected() && b.receiver.is_connected());
+            let mut viewers = vec![first, slow];
+            let mut keyframes = Vec::new();
+            let observer = subscribe();
+            let feed = observer.feed();
+            viewers.push(observer);
+            for i in 0..=65 {
+                // Start feeding the second connected peer mid-GOP.
+                if i == 5 {
+                    viewers.push(Arc::clone(&second));
+                }
+                if i == 36 {
+                    assert!(b.receiver.request_video_keyframe(now));
+                    b.drive(now);
+                }
+                let mut polls = 0;
+                super::super::pump_media(&viewers, now + Duration::from_secs(1), || {
+                    polls += 1;
+                    now
+                });
+                assert_eq!(polls, 1);
+                let sample = feed.pop().unwrap();
+                assert_eq!(sample.rtp_timestamp, i * 6000);
+                if sample.keyframe {
+                    keyframes.push(i);
+                }
+                for _ in 0..67 {
+                    a.drive(now);
+                    b.drive(now);
+                    now += Duration::from_millis(1);
+                }
+            }
+            assert_eq!(keyframes, [0, 30, 60]);
+            assert_eq!(a.video, (0..=65).map(|i| i * 6000).collect::<Vec<_>>());
+            assert_eq!(b.video.first(), Some(&(30 * 6000)));
+            assert!(b.video.contains(&(35 * 6000)));
+            assert!(
+                !b.video.contains(&(45 * 6000)),
+                "PLI gate must suppress deltas"
+            );
+            assert!(b.video.contains(&(60 * 6000)));
+            assert_eq!(
+                std::iter::from_fn(|| stalled.pop())
+                    .map(|s| s.rtp_timestamp)
+                    .collect::<Vec<_>>(),
+                [63 * 6000, 64 * 6000, 65 * 6000]
+            );
+        }
+
+        #[test]
+        fn shared_bytes_survive_first_viewer_release() {
+            use multiview_control::WhepScope;
+            use multiview_preview::whep::transport::PreviewMediaSource;
+            let p = super::focus_provider();
+            let mut viewers: Vec<_> = (0..2)
+                .map(|_| {
+                    p.media_for(&WhepScope::Program, PreviewCodec::H264, false)
+                        .unwrap()
+                        .0
+                })
+                .collect();
+            let a = viewers[0].feed();
+            let b = viewers[1].feed();
+            let now = Instant::now();
+            let next = super::super::pump_media(&viewers, now + Duration::from_secs(1), || now);
+            let first = a.pop().unwrap();
+            let second = b.pop().unwrap();
+            assert!(Arc::ptr_eq(&first.data, &second.data));
+            drop(viewers.remove(0));
+            super::super::pump_media(&viewers, next + Duration::from_secs(1), || next);
+            assert!(a.pop().is_none());
+            let sample = b.pop().unwrap();
+            assert_eq!(sample.rtp_timestamp, 6000);
+            assert!(!sample.keyframe);
         }
 
         fn receive(wake_ms: u32) -> Link {
