@@ -1920,6 +1920,168 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         });
     }
 
+    // Run with the opt-in software encoder profile, not a hardware availability
+    // skip. Exercise packetization, ICE, DTLS and SRTP; only the link is simulated.
+    #[cfg(feature = "gpl-codecs")]
+    mod receiver {
+        use super::{
+            pcm_block, quadrant_image, PreviewCodec, ProgramAudioSlot, SlotMediaSource, SlotReader,
+            WhepEgress,
+        };
+        use multiview_preview::whep::transport::SessionId;
+        use multiview_webrtc::transport::{MediaKind, Session, SessionConfig};
+        use std::{
+            net::SocketAddr,
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        struct Link {
+            sender: WhepEgress,
+            receiver: Session,
+            id: SessionId,
+            local: SocketAddr,
+            remote: SocketAddr,
+            video_pt: u8,
+            audio_pt: u8,
+            video: Vec<u32>,
+            audio: Vec<u32>,
+        }
+
+        impl Link {
+            fn new(media: &SlotMediaSource) -> Self {
+                let local = "[::1]:50001".parse().unwrap();
+                let remote = "[::1]:50002".parse().unwrap();
+                let sender = WhepEgress::with_host_candidate(local);
+                let mut receiver = Session::new(&SessionConfig::ingest(), Instant::now());
+                receiver.add_host_candidate(remote).unwrap();
+                let offer = receiver
+                    .create_recv_offer(&[MediaKind::Video, MediaKind::Audio])
+                    .unwrap();
+                let answer = sender
+                    .accept_session(&offer, PreviewCodec::H264, media)
+                    .unwrap();
+                receiver.accept_answer(&answer.sdp_answer).unwrap();
+                let pt = |codec: &str| -> u8 {
+                    answer
+                        .sdp_answer
+                        .lines()
+                        .find_map(|line| {
+                            let (pt, name) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+                            name.eq_ignore_ascii_case(codec)
+                                .then(|| pt.parse().unwrap())
+                        })
+                        .expect("negotiated codec")
+                };
+                Self {
+                    sender,
+                    receiver,
+                    id: answer.transport.session_id,
+                    local,
+                    remote,
+                    video_pt: pt("H264/90000"),
+                    audio_pt: pt("opus/48000/2"),
+                    video: vec![],
+                    audio: vec![],
+                }
+            }
+
+            fn drive(&mut self, now: Instant) {
+                for (_, dst, bytes) in self.sender.drive_egress(&self.id, now).unwrap() {
+                    assert_eq!(dst, self.remote);
+                    self.receiver
+                        .handle_datagram(self.local, self.remote, &bytes, now)
+                        .unwrap();
+                }
+                self.receiver.handle_timeout(now).unwrap();
+                for _ in 0..256 {
+                    let Some((_, dst, bytes)) = self.receiver.poll_transmit(now) else {
+                        break;
+                    };
+                    assert_eq!(dst, self.local);
+                    self.sender
+                        .handle_datagram(&self.id, self.remote, self.local, &bytes, now)
+                        .unwrap();
+                }
+                while let Some(pkt) = self.receiver.take_received_rtp() {
+                    assert_ne!(pkt.payload.len(), 0);
+                    if pkt.payload_type == self.video_pt {
+                        if pkt.marker {
+                            self.video.push(pkt.timestamp);
+                        }
+                    } else {
+                        assert_eq!(pkt.payload_type, self.audio_pt);
+                        self.audio.push(pkt.timestamp);
+                    }
+                }
+            }
+        }
+
+        fn receive(wake_ms: u32) -> Link {
+            let tap = ProgramAudioSlot::new();
+            let slot = crate::preview::program_slot();
+            slot.store(Some(Arc::new(quadrant_image(320, 180))));
+            let media = SlotMediaSource::new(
+                PreviewCodec::H264,
+                SlotReader::Program(slot),
+                Some(tap.clone()),
+                true,
+            );
+            let mut link = Link::new(&media);
+            let mut now = Instant::now();
+            for _ in 0..500 {
+                link.drive(now);
+                now += Duration::from_millis(2);
+            }
+            assert!(link.receiver.is_connected());
+            // Include the endpoint sample at 2 s, then drain transport only.
+            for ms in 0..2500 {
+                if ms <= 2000 {
+                    if ms % 20 == 0 {
+                        assert!(!tap.push(pcm_block(0.1)));
+                    }
+                    if ms % wake_ms == 0 {
+                        media.pump_once(now);
+                    }
+                }
+                link.drive(now);
+                now += Duration::from_millis(1);
+            }
+            link
+        }
+
+        #[test]
+        fn native_peer_receives_one_second_per_second_on_both_rtp_clocks() {
+            for wake in [1, 20, 100] {
+                let link = receive(wake);
+                // At 100 ms the sampler skips every third slot; it must not
+                // squeeze two seconds of media into 20 video periods.
+                let expected: Vec<_> = if wake == 100 {
+                    (0..=20).map(|i| i * 3 / 2 * 6000).collect()
+                } else {
+                    (0..=30).map(|i| i * 6000).collect()
+                };
+                assert_eq!(link.video, expected, "{wake} ms");
+                assert_eq!(link.audio.len(), 101, "{wake} ms");
+                // Opus encoder priming can start just below zero (mod 2^32).
+                for (i, ts) in link.audio.iter().enumerate() {
+                    assert_eq!(
+                        ts.wrapping_sub(link.audio[0]),
+                        u32::try_from(i).unwrap() * 960,
+                        "{wake} ms"
+                    );
+                }
+                // All three cadences share a video and audio boundary every
+                // 200 ms. Compare their progress without assuming equal origins.
+                for i in 0..=10 {
+                    let video = link.video[i * if wake == 100 { 2 } else { 3 }];
+                    let audio = link.audio[i * 10].wrapping_sub(link.audio[0]);
+                    assert_eq!(video * 48, audio * 90, "{wake} ms, boundary {i}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn static_h264_at_fifty_wakes_per_second_is_capped_at_fifteen() {
         if super::preview_encoder(VideoCodec::H264).is_none() {
