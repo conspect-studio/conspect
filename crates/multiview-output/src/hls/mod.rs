@@ -38,6 +38,7 @@ pub mod http;
 mod live;
 mod master;
 mod media;
+pub mod on_demand;
 mod pdt;
 pub mod subtitle;
 
