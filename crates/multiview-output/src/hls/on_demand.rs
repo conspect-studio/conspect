@@ -1,4 +1,6 @@
 //! Independent pacing and hardware admission for source HLS workers.
+mod sessions;
+pub use sessions::*;
 use std::time::Duration;
 
 use std::sync::{Arc, Mutex, PoisonError};

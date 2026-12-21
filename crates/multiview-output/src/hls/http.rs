@@ -289,7 +289,7 @@ fn resolve_media_path(root: &Path, relative: &str) -> Option<PathBuf> {
     let relative = Path::new(relative);
     let mut any = false;
     for component in relative.components() {
-        if !matches!(component, Component::Normal(_)) {
+        if !matches!(component, Component::Normal(name) if !is_session_tree(name)) {
             return None;
         }
         any = true;
@@ -320,6 +320,13 @@ fn open_confined(root: &Path, lexical: &Path) -> std::io::Result<Option<Opened>>
     let Some(target) = confine_to_root_blocking(root, lexical) else {
         return Ok(None);
     };
+    // Check resolved descendants too: aliases must not bypass the session gate.
+    if target
+        .strip_prefix(root)
+        .is_ok_and(|path| path.iter().any(is_session_tree))
+    {
+        return Ok(None);
+    }
     let file = match std::fs::File::open(&target) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -587,4 +594,9 @@ async fn serve_in_root(
 fn span_body(handle: tokio::fs::File, count: u64) -> Body {
     use tokio::io::AsyncReadExt;
     Body::from_stream(ReaderStream::with_capacity(handle.take(count), BODY_CHUNK))
+}
+
+fn is_session_tree(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name == ".on-demand" || name.starts_with(".on-demand-")
 }
