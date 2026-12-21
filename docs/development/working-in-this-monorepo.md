@@ -105,19 +105,14 @@ the task, not just after an ENOSPC failure.
 - Check `df -h .` and `df -i .`, then inspect `git worktree list --porcelain` and the size of your
   own worktree, `target/`, dependency caches and scratch outputs with `du -sh <exact-path>`.
 - Estimate and record peak additional bytes and inodes for **all** concurrent lanes in the PR or
-  task handoff, not only final artifact size. Require free bytes to be at least
-  `max(20% of filesystem capacity, estimated peak additional bytes + 50 GiB)`, and free inodes
-  to cover estimated peak additional inodes plus 20% of total inodes (where inode limits apply).
-  Otherwise do not start another large build, dependency install or fan-out. Reclaim verified
-  disposable task artifacts, reduce concurrency, or arrange capacity first. Recheck during long
-  runs and between waves.
-- The local push gate (`bin/check`) samples a floor, `MIN_FREE` = 60 GiB free, and enforces a
-  15 GiB cap on its own targets. That floor is deliberately lower than the planning rule above
-  (owner decision, 2026-11-11; 300 to 150 GiB on 2026-11-13; 150 to 75 and then 60 GiB on
-  2026-11-23). Review rejected 45 GiB because concurrent writers are not bounded by this gate;
-  60 GiB is a compromise, not a reservation. Other writers can cause ENOSPC between samples. The
-  planning rule still applies before any fan-out or several concurrent build lanes; run gates
-  one at a time.
+  task handoff, not only final artifact size. Check that the work fits the available bytes and
+  inodes. Reduce concurrency if necessary. Run gates one at a time and recheck during long runs
+  and between waves. Other writers can exhaust the disk between samples.
+- Use the [local gate](../../bin/check) limits for large builds, installs and fan-out:
+  **60 GiB free** (`MIN_FREE`) and **20 GiB combined local Cargo targets** (`MAX_TARGET`)
+  per worktree. The gate recorded about 16 GiB after the native H.264 step of a cold build;
+  that measurement is not an additional reserve. Do not add a filesystem percentage or the
+  target cap to the free-space floor. A higher floor requires measurements and Troy's agreement.
 - Keep Cargo's per-worktree `target/` isolation. Never override `CARGO_TARGET_DIR`, share a sibling's
   cache, or move build output to `/tmp` or another filesystem to evade the capacity check. See
   [`devcontainer-cargo-target.md`](../runbooks/devcontainer-cargo-target.md) for the I/O-storm history.

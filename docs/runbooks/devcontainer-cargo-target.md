@@ -92,9 +92,9 @@ Per-worktree isolation prevents cache contention, but abandoned `target/` direct
 shared storage. Follow [workspace disk hygiene](../development/working-in-this-monorepo.md#workspace-disk-hygiene)
 for capacity checks, concurrency limits, ownership checks and post-merge cleanup. Check both bytes
 and inodes before a large build. Record estimated concurrent peak additional bytes and inodes.
-Require free bytes of at least `max(20% of filesystem capacity, estimated peak additional bytes + 50 GiB)`
-and free inodes of at least estimated peak additional inodes plus 20% of total inodes where applicable.
-Restore headroom before another large build if either requirement fails.
+Use [the gate](../../bin/check) directly: 60 GiB free and a 20 GiB cap on combined local Cargo
+targets per worktree. Check that the work fits the available inodes. Do not add a percentage
+of host capacity or a second reserve. Run one gate at a time.
 Never infer that a cache or worktree is disposable from age alone, and never clean the root cache
 or another agent's active lane to make space. This is an agent procedure, not an automated disk quota.
 
