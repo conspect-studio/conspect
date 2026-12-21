@@ -147,17 +147,6 @@ pub(crate) const LIVE_GAIN_RAMP_FRAMES: usize = 1_920;
 /// One requested program-bus gain table: `(channel id, linear gain)` pairs.
 type GainTable = Arc<Vec<(String, f64)>>;
 
-/// A live change to the program bus's MEMBERSHIP (a source added, edited or
-/// removed while the program runs), applied by the bake consumer.
-#[derive(Clone)]
-enum MemberChange {
-    /// `id` now feeds `store`: a new id joins the bus (at the routed gain, zero
-    /// when unrouted); an id already on the bus cross-fades onto the new store.
-    Join { id: String, store: Arc<AudioStore> },
-    /// `id` leaves the bus: faded out click-free, then its strip is reclaimed.
-    Leave { id: String },
-}
-
 /// The cross-fade a live membership change rides (10 ms at 48 kHz).
 const MEMBER_RAMP_FRAMES: usize = 480;
 
@@ -166,7 +155,8 @@ type SharedMap<V> = Arc<multiview_framestore::SwapCell<Arc<std::collections::Has
 
 #[derive(Default)]
 struct MemberMailbox {
-    changes: std::collections::BTreeMap<String, MemberChange>,
+    // The live source map, not a queued store, owns the latest intent.
+    changes: std::collections::BTreeSet<String>,
     closed: bool,
 }
 
@@ -193,8 +183,7 @@ pub struct AudioControlHandle {
     sources: SharedMap<Arc<AudioStore>>,
     /// The bus route point of every source on the running bus. Written only by
     /// the bake consumer (after it changed the bus); read by the control side.
-    channels:
-        Arc<std::sync::RwLock<std::collections::HashMap<String, multiview_audio::RoutePoint>>>,
+    channels: SharedMap<multiview_audio::RoutePoint>,
     /// The AUTO crossfade `(outgoing, incoming)` already started on the bus
     /// (ADR-0104 §4). Touched only by the bake consumer; never the clock.
     crossfade: Arc<std::sync::Mutex<Option<CrossfadeKey>>>,
@@ -304,7 +293,7 @@ impl AudioControlHandle {
                 std::sync::Condvar::new(),
             )),
             sources: shared_map(sources),
-            channels: Arc::new(std::sync::RwLock::new(channels)),
+            channels: Arc::new(multiview_framestore::SwapCell::from_pointee(channels)),
             crossfade: Arc::new(std::sync::Mutex::new(None)),
             known: shared_map(known),
             route_demand: None,
@@ -437,10 +426,7 @@ impl AudioControlHandle {
         drained.notify_all();
     }
 
-    fn push_member(&self, change: MemberChange) -> bool {
-        let id = match &change {
-            MemberChange::Join { id, .. } | MemberChange::Leave { id } => id.clone(),
-        };
+    fn push_member(&self, id: String) -> bool {
         // Both sides are off-clock. At capacity, wait for the bake consumer to
         // drain rather than shed a terminal leave or grow memory unbounded.
         // A consumed stale intent reads current authoritative state when applied;
@@ -451,7 +437,7 @@ impl AudioControlHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !pending.closed
             && pending.changes.len() >= multiview_config::MAX_ADMITTED_SOURCES
-            && !pending.changes.contains_key(&id)
+            && !pending.changes.contains(&id)
         {
             pending = drained
                 .wait(pending)
@@ -460,7 +446,7 @@ impl AudioControlHandle {
         if pending.closed {
             return false;
         }
-        pending.changes.insert(id, change);
+        pending.changes.insert(id);
         true
     }
 
@@ -475,15 +461,11 @@ impl AudioControlHandle {
     pub fn set_source_audio(&self, id: &str, store: Option<Arc<AudioStore>>) -> bool {
         map_insert(&self.known, id, ());
         if let Some(store) = store {
-            map_insert(&self.sources, id, Arc::clone(&store));
-            self.push_member(MemberChange::Join {
-                id: id.to_owned(),
-                store,
-            })
+            map_insert(&self.sources, id, store);
         } else {
             map_remove(&self.sources, id);
-            self.push_member(MemberChange::Leave { id: id.to_owned() })
         }
+        self.push_member(id.to_owned())
     }
 
     /// Secondary source read: only peek, never move the program consumer.
@@ -521,11 +503,7 @@ impl AudioControlHandle {
 
     #[cfg(test)]
     pub(crate) fn test_source_point(&self, id: &str) -> Option<multiview_audio::RoutePoint> {
-        self.channels
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id)
-            .copied()
+        self.channels.load().get(id).copied()
     }
 
     /// A source was removed from the run: its bus point goes away (faded out,
@@ -534,7 +512,7 @@ impl AudioControlHandle {
     pub fn remove_source(&self, id: &str) -> bool {
         map_remove(&self.known, id);
         map_remove(&self.sources, id);
-        self.push_member(MemberChange::Leave { id: id.to_owned() })
+        self.push_member(id.to_owned())
     }
 
     /// Capture the output's startup-pinned track-to-source wiring.
@@ -614,19 +592,11 @@ impl AudioControlHandle {
                         == Some(&(index, route.language.clone(), route.title.clone()))
                         && is_known(&route.input_id)
                 });
-        // Review H3 publication protocol: publish the routing document BEFORE
-        // taking the channel snapshot. A live join inserts its channel under the
-        // `channels` write lock and only then re-reads the routing. The lock
-        // totally orders the two: either this snapshot is taken after the
-        // join's insert (the gain table covers the new channel), or the join's
-        // write lock is acquired after this read lock is released — which is
-        // after the store below — so its re-read sees this routing. A joining
-        // source can therefore never keep a superseded gain.
+        // Pair with the bake fence after channel publication. Either this
+        // snapshot covers a join, or bake re-reads the new routing (H3).
         self.routing.store(Some(Arc::new(routing.clone())));
-        let channels = self
-            .channels
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let channels = self.channels.load();
         let gains = self.gains_for(channels.keys().map(String::as_str), Some(routing));
         drop(channels);
         #[cfg(test)]
@@ -713,10 +683,7 @@ impl AudioControlHandle {
     /// A missing target/source stays held, never silently binds a wrong source.
     #[must_use]
     pub fn request_route(&self, target: &str, source_id: &str, ramp_frames: usize) -> bool {
-        let channels = self
-            .channels
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let channels = self.channels.load();
         let sources = self.sources.load();
         let (Some(&point), Some(store)) = (channels.get(target), sources.get(source_id)) else {
             return false;
@@ -745,85 +712,70 @@ impl AudioControlHandle {
         self.pending.store(Arc::new(next));
     }
 
-    /// Apply one membership change to the bus (bake consumer only).
-    fn apply_member(&self, bus: &mut multiview_audio::program::ProgramBus, change: &MemberChange) {
-        let existing = self
-            .channels
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(match change {
-                MemberChange::Join { id, .. } | MemberChange::Leave { id } => id.as_str(),
-            })
-            .copied();
-        match (change, existing) {
-            (MemberChange::Join { id, store }, Some(point)) => {
-                if let Err(error) =
-                    bus.repoint_crossfade(point, Arc::clone(store), MEMBER_RAMP_FRAMES)
-                {
-                    tracing::warn!(%error, source = %id, "audio re-join held: unknown program channel");
+    /// The single bake writer publishes at most one map for a batch of
+    /// joins/leaves. A reader holding the old snapshot cannot delay it.
+    fn apply_members(&self, bus: &mut multiview_audio::program::ProgramBus) {
+        let ids: Vec<String> = {
+            let (pending, drained) = &*self.pending_members;
+            let mut pending = match pending.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            if pending.changes.is_empty() {
+                return;
+            }
+            let ids = (0..16).map_while(|_| pending.changes.pop_first()).collect();
+            drained.notify_all();
+            ids
+        };
+        let mut channels = self.channels.load();
+        let mut changed = false;
+        let mut joined = Vec::new();
+        for id in ids {
+            let current = self.sources.load();
+            match (current.get(&id), channels.get(&id).copied()) {
+                (Some(store), Some(point)) => {
+                    if let Err(error) =
+                        bus.repoint_crossfade(point, Arc::clone(store), MEMBER_RAMP_FRAMES)
+                    {
+                        tracing::warn!(%error, source = %id, "audio re-join held: unknown program channel");
+                    }
                 }
-            }
-            (MemberChange::Join { id, store }, None) => {
-                let gain = self.joining_gain(id);
-                let point = bus.add_source(id.clone(), Arc::clone(store), gain);
-                self.channels
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(id.clone(), point);
-                // A routing PUT stores its document BEFORE it reads `channels`,
-                // so re-reading AFTER the insert closes the window where it
-                // missed this channel and `gain` was read from the old document.
-                let latest = self.joining_gain(id);
-                if (latest - gain).abs() > f64::EPSILON {
-                    let _ = bus.set_program_gain_ramped(point, latest, LIVE_GAIN_RAMP_FRAMES);
+                (Some(store), None) => {
+                    let gain = self.joining_gain(&id);
+                    let point = bus.add_source(id.clone(), Arc::clone(store), gain);
+                    Arc::make_mut(&mut channels).insert(id.clone(), point);
+                    changed = true;
+                    joined.push((id, point, gain));
                 }
-                tracing::info!(source = %id, gain = latest, "live source joined the running program bus");
+                (None, Some(point)) => {
+                    let silence = Arc::new(AudioStore::new(canonical_format(), 1));
+                    let _ = bus.repoint_crossfade(point, silence, MEMBER_RAMP_FRAMES);
+                    bus.remove_source(point);
+                    Arc::make_mut(&mut channels).remove(&id);
+                    changed = true;
+                    tracing::info!(source = %id, "source left the running program bus");
+                }
+                (None, None) => {}
             }
-            (MemberChange::Leave { id }, Some(point)) => {
-                // Cross-fade the strip onto silence (click-free; the outgoing
-                // strip retires itself), then reclaim the now-silent channel.
-                let silence = Arc::new(AudioStore::new(canonical_format(), 1));
-                let _ = bus.repoint_crossfade(point, silence, MEMBER_RAMP_FRAMES);
-                bus.remove_source(point);
-                self.channels
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(id);
-                tracing::info!(source = %id, "source left the running program bus");
+        }
+        if changed {
+            self.channels.store(channels);
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        for (id, point, gain) in joined {
+            let latest = self.joining_gain(&id);
+            if (latest - gain).abs() > f64::EPSILON {
+                let _ = bus.set_program_gain_ramped(point, latest, LIVE_GAIN_RAMP_FRAMES);
             }
-            (MemberChange::Leave { .. }, None) => {}
+            tracing::info!(source = %id, gain = latest, "live source joined the running program bus");
         }
     }
 
     /// Apply before the next audio tick, on the sole bus-owning bake consumer.
     pub fn apply_pending(&self, bus: &mut multiview_audio::program::ProgramBus) -> usize {
-        let members: Vec<MemberChange> = {
-            let (pending, drained) = &*self.pending_members;
-            let mut pending = pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let members: Vec<MemberChange> = (0..16)
-                .filter_map(|_| pending.changes.pop_first().map(|(_, change)| change))
-                .collect();
-            if !members.is_empty() {
-                drained.notify_all();
-            }
-            members
-        };
-        for change in &members {
-            let id = match change {
-                MemberChange::Join { id, .. } | MemberChange::Leave { id } => id,
-            };
-            let current = self.sources.load();
-            let latest = match current.get(id) {
-                Some(store) => MemberChange::Join {
-                    id: id.clone(),
-                    store: Arc::clone(store),
-                },
-                None => MemberChange::Leave { id: id.clone() },
-            };
-            self.apply_member(bus, &latest);
-        }
+        self.apply_members(bus);
         let pending = self.pending.swap(Arc::new(Vec::new()));
         let mut applied = 0;
         for request in pending.iter() {
@@ -843,20 +795,14 @@ impl AudioControlHandle {
         // off the output clock; at most once per published change).
         if self.aliases_dirty.swap(false, Ordering::AcqRel) {
             if let Some(routing) = self.routing.load().filter(|r| !r.routes.is_empty()) {
-                let channels = self
-                    .channels
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let channels = self.channels.load();
                 gains = Some(Arc::new(
                     self.gains_for(channels.keys().map(String::as_str), Some(&routing)),
                 ));
             }
         }
         if let Some(gains) = gains {
-            let channels = self
-                .channels
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let channels = self.channels.load();
             for (id, gain) in gains.iter() {
                 let Some(&point) = channels.get(id) else {
                     continue;
@@ -908,10 +854,7 @@ impl AudioControlHandle {
             .total_at(tick.saturating_add(remaining_ticks))
             .saturating_sub(clock.total_at(tick));
         let ramp = usize::try_from(samples).unwrap_or(usize::MAX);
-        let channels = self
-            .channels
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let channels = self.channels.load();
         let routing = self.routing.load();
         let gain_of = |id: &str| {
             self.gains_for(std::iter::once(id), routing.as_deref())
@@ -943,10 +886,7 @@ impl AudioControlHandle {
             .crossfade
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let channels = self
-            .channels
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let channels = self.channels.load();
         let routing = self.routing.load();
         let selected_gain = selected.map_or(0.0, |id| {
             self.gains_for(std::iter::once(id), routing.as_deref())
@@ -1384,6 +1324,58 @@ mod route_seam_tests {
     }
 
     #[test]
+    fn a_wedged_membership_producer_cannot_hold_bake_or_lose_a_leave() {
+        let handle = AudioControlHandle::new();
+        let mut bus = ProgramBus::new(canonical_format(), Rational::new(25, 1));
+        assert!(handle.set_source_audio("old", Some(new_store())));
+        handle.apply_pending(&mut bus);
+        let point = handle.test_source_point("old").unwrap();
+        assert!(handle.remove_source("old"));
+        assert!(handle.set_source_audio("new", Some(new_store())));
+        handle.request_repoint(point, new_store(), 480);
+        let guard = handle.pending_members.0.lock().unwrap();
+        let bake = handle.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut total = 0;
+            for _ in 0..10_000 {
+                total += bake.apply_pending(&mut bus);
+            }
+            let _ = tx.send(total);
+            bus
+        });
+        // Deadlock watchdog only. The proof is finishing before guard release.
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        let retained = guard.changes.len();
+        drop(guard);
+        let mut bus = worker.join().unwrap();
+        assert_eq!(result, Ok(1));
+        assert_eq!(retained, 2);
+        handle.apply_pending(&mut bus);
+        assert!(handle.test_source_point("old").is_none());
+        assert!(handle.test_source_point("new").is_some());
+    }
+
+    #[test]
+    fn retained_control_snapshots_do_not_pin_bus_membership() {
+        let handle = AudioControlHandle::new();
+        let mut bus = ProgramBus::new(canonical_format(), Rational::new(25, 1));
+        assert!(handle.set_source_audio("old", Some(new_store())));
+        handle.apply_pending(&mut bus);
+        let reader = handle.channels.load();
+        assert!(handle.remove_source("old"));
+        for n in 0..15 {
+            assert!(handle.set_source_audio(&format!("join-{n}"), Some(new_store())));
+        }
+        handle.apply_pending(&mut bus);
+        assert_eq!(reader.len(), 1);
+        assert!(reader.contains_key("old"));
+        let current = handle.channels.load();
+        assert_eq!(current.len(), 15);
+        assert!(!current.contains_key("old"));
+    }
+
+    #[test]
     fn membership_overflow_reconciles_latest_join_and_leave() {
         let handle = AudioControlHandle::new();
         let mut bus = ProgramBus::new(canonical_format(), Rational::new(25, 1));
@@ -1467,16 +1459,12 @@ mod route_seam_tests {
         // Distinct IDs can churn faster than the bus. The source ceiling must
         // hold even if a prior 1024 IDs were all removed before reconciliation.
         for n in 0..multiview_config::MAX_ADMITTED_SOURCES {
-            assert!(handle.push_member(MemberChange::Leave {
-                id: format!("removed-{n:04}"),
-            }));
+            assert!(handle.push_member(format!("removed-{n:04}")));
         }
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let producer = handle.clone();
         let join = std::thread::spawn(move || {
-            assert!(producer.push_member(MemberChange::Leave {
-                id: "final-terminal".to_owned(),
-            }));
+            assert!(producer.push_member("final-terminal".to_owned()));
             done_tx.send(()).unwrap();
         });
         assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
@@ -1494,7 +1482,7 @@ mod route_seam_tests {
             .lock()
             .unwrap()
             .changes
-            .contains_key("final-terminal"));
+            .contains("final-terminal"));
     }
 
     #[test]
@@ -1502,9 +1490,7 @@ mod route_seam_tests {
         let handle = AudioControlHandle::new();
         let guard = handle.consumer_guard();
         for n in 0..multiview_config::MAX_ADMITTED_SOURCES {
-            assert!(handle.push_member(MemberChange::Leave {
-                id: format!("removed-{n:04}"),
-            }));
+            assert!(handle.push_member(format!("removed-{n:04}")));
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let producer = handle.clone();
@@ -1542,9 +1528,7 @@ mod route_seam_tests {
         let handle = AudioControlHandle::new();
         let guard = handle.consumer_guard();
         for n in 0..multiview_config::MAX_ADMITTED_SOURCES {
-            assert!(handle.push_member(MemberChange::Leave {
-                id: format!("removed-{n:04}"),
-            }));
+            assert!(handle.push_member(format!("removed-{n:04}")));
         }
         let registry = crate::live_sources::stop_registry();
         let preview = crate::live_sources::shared_stores(std::collections::HashMap::new());
@@ -1572,7 +1556,7 @@ mod route_seam_tests {
             .lock()
             .unwrap()
             .changes
-            .contains_key("hub-terminal"));
+            .contains("hub-terminal"));
     }
 
     #[test]
