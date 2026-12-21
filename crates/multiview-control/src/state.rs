@@ -912,6 +912,8 @@ pub struct AppState {
     /// token, so the whole API + WS/SSE are open. The realtime `Origin` CSWSH gate
     /// ([`AppState::allowed_origins`]) is enforced **independently** of this flag.
     pub auth_disabled: bool,
+    /// Browser preview relay settings and process-wide issuance limits.
+    pub browser_ice: Arc<crate::browser_ice::BrowserIce>,
     /// The bounded, single-use realtime **ticket** store (ADR-RT011): a browser
     /// mints a short-lived ticket via `POST /api/v1/ws/ticket` and connects with
     /// `?ticket=`, so the durable bearer never rides a WS/SSE URL (SEC-01,
@@ -1220,6 +1222,7 @@ impl AppState {
             // Secure default: authentication is REQUIRED. An operator opts out
             // explicitly via `with_auth_disabled` (config/env), never silently.
             auth_disabled: false,
+            browser_ice: Arc::new(crate::browser_ice::BrowserIce::from_values(None, None)),
             // A fresh, empty realtime ticket store (ADR-RT011): the browser mints a
             // short-lived single-use ticket for the WS/SSE upgrade so the durable
             // bearer never rides a URL (SEC-01). Bounded + TTL-swept (invariant #10).

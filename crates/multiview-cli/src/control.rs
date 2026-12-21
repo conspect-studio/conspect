@@ -366,6 +366,8 @@ where
     )
     .with_preview(preview)
     .with_warning_store(warnings);
+    // Startup only; never include the relay secret in the Running document.
+    state.browser_ice = Arc::new(multiview_control::browser_ice::BrowserIce::from_environment());
     #[cfg(unix)]
     {
         // Every capture is conformed to the canvas cadence (exact rational) so
