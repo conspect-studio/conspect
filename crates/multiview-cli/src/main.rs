@@ -490,7 +490,15 @@ async fn run_software(
     } else {
         tracing::info!("software run: until Ctrl-C");
         {
-            let run = run_software_until_ctrl_c(&mut engine, start, &plane, &args.config).await;
+            // Allocate the long-lived run future once, outside the tick loop.
+            // Its inline state exceeds the macOS Clippy stack budget.
+            let run = Box::pin(run_software_until_ctrl_c(
+                &mut engine,
+                start,
+                &plane,
+                &args.config,
+            ))
+            .await;
             if run.is_err() {
                 // #309: a failed run is an exit decision.
                 multiview_cli::exit_watchdog::arm(multiview_cli::exit_watchdog::ExitCause::Fatal);
