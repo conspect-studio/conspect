@@ -9,6 +9,15 @@ use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+struct Run(std::process::Child);
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("[::1]:0")
         .unwrap()
@@ -46,7 +55,7 @@ area = "a"
 input_id = "in_a"
 [[outputs]]
 kind = "hls"
-path = "{}/out.m3u8"
+path = '{}/out.m3u8'
 codec = "mpeg2video"
 segment_ms = 1000
 "##,
@@ -88,7 +97,7 @@ fn the_restart_command_exits_with_the_restart_status_and_resumes_once() {
     let boot = dir.path().join("multiview.toml");
     std::fs::write(&boot, config(port, dir.path())).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_multiview"))
+    let child = Command::new(env!("CARGO_BIN_EXE_multiview"))
         .args(["run", "--software"])
         .arg(&boot)
         .env("MULTIVIEW_SUPERVISED_RESTART", "1")
@@ -97,7 +106,9 @@ fn the_restart_command_exits_with_the_restart_status_and_resumes_once() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn multiview");
-    wait_up(port, &mut child);
+    let mut run = Run(child);
+    let child = &mut run.0;
+    wait_up(port, child);
 
     // A wrong credential is refused and the engine keeps running.
     let denied = request(port, "POST", "/api/v1/commands/restart", "admin.wrong").unwrap();
@@ -146,15 +157,17 @@ fn the_restart_command_exits_with_the_restart_status_and_resumes_once() {
     );
 
     // The next start (start = "boot" by default) resumes once, and consumes the marker.
-    let mut again = Command::new(env!("CARGO_BIN_EXE_multiview"))
+    let again = Command::new(env!("CARGO_BIN_EXE_multiview"))
         .args(["run", "--software"])
         .arg(&boot)
+        .env_remove("MULTIVIEW_SUPERVISED_RESTART")
         .env("MULTIVIEW_CONTROL_TOKEN", "restart-secret")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn multiview again");
-    wait_up(port, &mut again);
+    let mut resumed = Run(again);
+    wait_up(port, &mut resumed.0);
     let model = request(
         port,
         "GET",
@@ -170,6 +183,13 @@ fn the_restart_command_exits_with_the_restart_status_and_resumes_once() {
         !state_dir.join("restart-resume-v1").exists(),
         "marker consumed"
     );
-    again.kill().unwrap();
-    let _ = again.wait();
+    let unavailable = request(
+        port,
+        "POST",
+        "/api/v1/commands/restart",
+        "admin.restart-secret",
+    )
+    .unwrap();
+    assert!(unavailable.contains(" 503 "), "{unavailable}");
+    assert!(resumed.0.try_wait().unwrap().is_none());
 }
