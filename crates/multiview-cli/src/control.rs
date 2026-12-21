@@ -6152,6 +6152,17 @@ input_id = "in_b"
         let overlay = state.overlays.get("ov_clock").expect("restored overlay");
         assert_eq!(overlay.version.get(), 7);
         assert_eq!(overlay.resource.name, "Studio clock");
+        check_listener_drain(state, shutdown_tx, handle, &state_dir).await;
+    }
+
+    async fn check_listener_drain(
+        state: multiview_control::AppState,
+        shutdown_tx: tokio::sync::oneshot::Sender<()>,
+        handle: tokio::task::JoinHandle<std::io::Result<()>>,
+        state_dir: &std::path::Path,
+    ) {
+        #[cfg(not(unix))]
+        let _ = (state, state_dir);
         #[cfg(unix)]
         state.audit(
             "operator",
