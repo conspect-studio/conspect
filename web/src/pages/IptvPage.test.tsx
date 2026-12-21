@@ -78,6 +78,9 @@ beforeAll(() => {
 });
 afterEach(() => {
   server.resetHandlers();
+  current = { ...current, config: { enabled: false, entries: [] } };
+  lastPut = undefined;
+  lastIfMatch = null;
 });
 afterAll(() => {
   server.close();
@@ -107,5 +110,41 @@ describe('IptvPage', () => {
       });
     });
     expect(lastIfMatch).toBe('"iptv-1"');
+  });
+
+  it('requires an explicit choice and never grants upstream access with local HLS', async () => {
+    current = { ...current, config: { enabled: true, entries: [] } };
+    server.use(http.get('*/api/v1/sources', () => HttpResponse.json([
+      { id: 'bars', name: 'Bars', body: { kind: 'test' } },
+    ])));
+    renderWithProviders(<MemoryRouter><IptvPage /></MemoryRouter>);
+    const user = userEvent.setup();
+    await screen.findByRole('option', { name: /Source: Bars/ });
+    await user.selectOptions(screen.getByLabelText(/Add an output or source/), 'source:bars');
+    await user.click(screen.getByRole('button', { name: /^Add$/ }));
+    const save = screen.getByRole('button', { name: /^Save$/ });
+    expect(save).toBeDisabled();
+    const local = screen.getByLabelText(/Encode on demand/);
+    const direct = screen.getByLabelText(/Publish the upstream URL/);
+    expect(local).not.toBeChecked();
+    expect(direct).not.toBeChecked();
+    await user.click(direct);
+    expect(save).toBeEnabled();
+    await user.click(local);
+    expect(direct).not.toBeChecked();
+    await user.click(save);
+    await waitFor(() => {
+      expect(lastPut).toMatchObject({ entries: [
+      { kind: 'source', ref: 'bars', allow_on_demand_hls: true, allow_direct_source_url: false },
+      ] });
+    });
+    await waitFor(() => { expect(save).not.toBeInTheDocument(); });
+    await user.type(screen.getByLabelText('bars name'), 'Morning');
+    await user.click(screen.getByRole('button', { name: /^Save$/ }));
+    await waitFor(() => {
+      expect(lastPut).toMatchObject({ entries: [
+      { name: 'Morning', allow_on_demand_hls: true, allow_direct_source_url: false },
+      ] });
+    });
   });
 });

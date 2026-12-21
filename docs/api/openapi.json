@@ -6030,7 +6030,7 @@
             }
           },
           "422": {
-            "description": "Invalid document: unknown output/source reference, a non-HLS output, a source entry without allow_direct_source_url, or a structural error.",
+            "description": "Invalid document: unknown output/source reference, a non-HLS output, a source without exactly one delivery grant, or a structural error.",
             "content": {
               "application/json": {
                 "schema": {
@@ -20770,7 +20770,11 @@
         "properties": {
           "allow_direct_source_url": {
             "type": "boolean",
-            "description": "Explicit permission to publish a source's upstream URL (required for sources)."
+            "description": "Explicit permission to publish the upstream URL (userinfo removed)."
+          },
+          "allow_on_demand_hls": {
+            "type": "boolean",
+            "description": "Serve a locally encoded HLS playlist instead of exposing the upstream URL.\nA source must grant exactly one delivery mode. Requires a URL-safe source id."
           },
           "group": {
             "type": [

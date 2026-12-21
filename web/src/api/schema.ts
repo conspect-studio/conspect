@@ -6505,8 +6505,13 @@ export interface components {
         };
         /** @description `OpenAPI` mirror of `multiview_config::IptvEntry`. */
         IptvEntryDoc: {
-            /** @description Explicit permission to publish a source's upstream URL (required for sources). */
+            /** @description Explicit permission to publish the upstream URL (userinfo removed). */
             allow_direct_source_url?: boolean;
+            /**
+             * @description Serve a locally encoded HLS playlist instead of exposing the upstream URL.
+             *     A source must grant exactly one delivery mode. Requires a URL-safe source id.
+             */
+            allow_on_demand_hls?: boolean;
             /** @description `group-title` override. */
             group?: string | null;
             /** @description Whether `ref` names an output or a source. */
@@ -16767,7 +16772,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Invalid document: unknown output/source reference, a non-HLS output, a source entry without allow_direct_source_url, or a structural error. */
+            /** @description Invalid document: unknown output/source reference, a non-HLS output, a source without exactly one delivery grant, or a structural error. */
             422: {
                 headers: {
                     [name: string]: unknown;

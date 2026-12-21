@@ -1205,7 +1205,7 @@ pub struct PlaylistMetadataDoc {
 pub enum IptvEntryKindDoc {
     /// A configured HLS/LL-HLS output, published at its `/hls/…` URL.
     Output,
-    /// A configured source, published at its upstream URL (userinfo removed).
+    /// A source published via an explicit upstream or local HLS grant.
     Source,
 }
 
@@ -1230,9 +1230,13 @@ pub struct IptvEntryDoc {
     /// `group-title` override.
     #[serde(default)]
     pub group: Option<String>,
-    /// Explicit permission to publish a source's upstream URL (required for sources).
+    /// Explicit permission to publish the upstream URL (userinfo removed).
     #[serde(default)]
     pub allow_direct_source_url: bool,
+    /// Serve a locally encoded HLS playlist instead of exposing the upstream URL.
+    /// A source must grant exactly one delivery mode. Requires a URL-safe source id.
+    #[serde(default)]
+    pub allow_on_demand_hls: bool,
 }
 
 /// `OpenAPI` mirror of `multiview_config::IptvConfig` (`[iptv]`).

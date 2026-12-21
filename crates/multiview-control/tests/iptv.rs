@@ -382,3 +382,61 @@ async fn m3u_import_url_refuses_loopback_and_metadata_targets() {
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{url}");
     }
 }
+
+#[tokio::test]
+async fn on_demand_publication_is_scoped_durable_and_never_falls_back_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, path) = Box::pin(durable_state(dir.path())).await;
+    let service = state.iptv.clone();
+    let router = multiview_control::router(state);
+    let tag = etag(&send(&router, get("/api/v1/iptv", ADMIN_TOKEN)).await).unwrap();
+    let mut doc = json!({"enabled":true,"entries":[{"kind":"source","ref":"cnn","allow_on_demand_hls":true}]});
+    let put = |token, body: &serde_json::Value| put_json("/api/v1/iptv", token, Some(&tag), body);
+    assert_eq!(
+        send(&router, put(SCOPED_TOKEN, &doc)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    doc["entries"][0]["allow_direct_source_url"] = json!(true);
+    assert_eq!(
+        send(&router, put(ADMIN_TOKEN, &doc)).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    doc["entries"][0]["allow_direct_source_url"] = json!(false);
+    let response = send(&router, put(ADMIN_TOKEN, &doc)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let tag = etag(&response).unwrap();
+    let body = body_json(response).await;
+    assert!(body["entries"][0]["unavailable"].is_string());
+    assert!(body["entries"][0]["url"].is_null());
+    assert!(load_desired(&path)
+        .unwrap()
+        .unwrap()
+        .config
+        .iptv
+        .unwrap()
+        .publishes_on_demand("cnn"));
+    let playlist = || async {
+        String::from_utf8(body_bytes(send(&router, public("/iptv/playlist.m3u8")).await).await)
+            .unwrap()
+    };
+    assert!(!playlist().await.contains("#EXTINF"));
+    service.set_source_hls_available(true);
+    let text = playlist().await;
+    assert!(
+        text.contains("http://mv.example.test:8080/hls/source/cnn/index.m3u8"),
+        "{text}"
+    );
+    assert!(!text.contains("cdn.example.test"));
+    service.set_source_hls_available(false);
+    assert!(!playlist().await.contains("#EXTINF"));
+    let clear = json!({"enabled":false,"entries":[]});
+    assert_eq!(
+        send(
+            &router,
+            put_json("/api/v1/iptv", SCOPED_TOKEN, Some(&tag), &clear)
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+}

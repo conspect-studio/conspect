@@ -25,8 +25,7 @@ pub enum IptvEntryKind {
     /// A configured HLS / LL-HLS output (program, preview, aux …), published
     /// at its public `/hls/{mount}/{playlist}` delivery URL.
     Output,
-    /// A configured source (input), published at its **upstream** URL with any
-    /// userinfo removed. Requires [`IptvEntry::allow_direct_source_url`].
+    /// A configured source with exactly one explicit delivery grant.
     Source,
 }
 
@@ -53,9 +52,12 @@ pub struct IptvEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Explicit operator permission to publish a **source's upstream URL**
-    /// (never its stored credentials). Required for `kind = "source"`.
+    /// (userinfo removed). Mutually exclusive with local HLS.
     #[serde(default, skip_serializing_if = "crate::iptv::is_false")]
     pub allow_direct_source_url: bool,
+    /// Explicit permission to encode and publish this source on the local HLS route.
+    #[serde(default, skip_serializing_if = "crate::iptv::is_false")]
+    pub allow_on_demand_hls: bool,
 }
 
 /// The `[iptv]` section.
@@ -89,7 +91,32 @@ pub const MIN_GUIDE_REFRESH_MINUTES: u32 = 5;
 /// runs out inside its seven-day window.
 pub const MAX_GUIDE_REFRESH_MINUTES: u32 = 24 * 60;
 
+fn safe_source_path(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
 impl IptvConfig {
+    /// Permission in accepted intent only. The caller must also verify that the
+    /// source still exists and is the generation used by the running ingest.
+    #[must_use]
+    pub fn publishes_on_demand(&self, id: &str) -> bool {
+        if !self.enabled || !safe_source_path(id) {
+            return false;
+        }
+        let mut entries = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == IptvEntryKind::Source && e.reference == id);
+        entries
+            .next()
+            .is_some_and(|e| e.allow_on_demand_hls && !e.allow_direct_source_url)
+            && entries.next().is_none()
+    }
+
     /// The effective refresh interval in minutes, clamped to the valid range.
     #[must_use]
     pub fn guide_refresh_minutes(&self) -> u32 {
@@ -206,15 +233,23 @@ impl IptvConfig {
                             entry.reference
                         )));
                     }
-                    if !entry.allow_direct_source_url {
+                    if entry.allow_direct_source_url == entry.allow_on_demand_hls {
                         return Err(ConfigError::Validation(format!(
-                            "iptv.entries[{index}] publishes source {:?}'s upstream URL; set \
-                             allow_direct_source_url = true to permit it explicitly",
-                            entry.reference
+                            "iptv.entries[{index}] must permit exactly one of allow_direct_source_url or allow_on_demand_hls"
+                        )));
+                    }
+                    if entry.allow_on_demand_hls && !safe_source_path(&entry.reference) {
+                        return Err(ConfigError::Validation(format!(
+                            "iptv.entries[{index}]: local HLS requires a single URL-safe source id"
                         )));
                     }
                 }
                 IptvEntryKind::Output => {
+                    if entry.allow_on_demand_hls {
+                        return Err(ConfigError::Validation(format!(
+                            "iptv.entries[{index}]: only sources can enable on-demand HLS"
+                        )));
+                    }
                     let Some(outputs) = outputs else { continue };
                     match outputs.iter().find(|(id, _)| *id == entry.reference) {
                         None => {

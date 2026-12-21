@@ -152,7 +152,7 @@ pub(crate) async fn get_iptv(
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not authorized to write, or an entry references an object outside the caller's scope.", body = crate::problem::Problem),
             (status = 412, description = "If-Match precondition failed.", body = crate::problem::Problem),
-            (status = 422, description = "Invalid document: unknown output/source reference, a non-HLS output, a source entry without allow_direct_source_url, or a structural error.", body = crate::problem::Problem),
+            (status = 422, description = "Invalid document: unknown output/source reference, a non-HLS output, a source without exactly one delivery grant, or a structural error.", body = crate::problem::Problem),
             (status = 428, description = "No If-Match precondition was sent.", body = crate::problem::Problem),
         ),
     )
