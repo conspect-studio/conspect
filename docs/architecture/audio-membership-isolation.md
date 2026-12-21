@@ -23,3 +23,25 @@ A preempted thread makes either hold unbounded regardless of measured averages.
   leaves. Assert progress while the lock is still held, not a permissive latency
   threshold. Preserve existing overflow, shutdown, race and alias regressions.
   No change to routing policy, repoint admission (#588), API or clock.
+
+## Baseline measurement
+
+On Linux, unoptimized native FFmpeg unit build of `4a2f4718b`, temporary
+`Instant` probes directly after acquisition and before unlock measured 100
+rounds of joining then removing 256 IDs on the same bus. Drain 16 per call,
+no capacity waits. Maxima over 51,200 producer inserts and channel writes
+and 3,200 bake drains, versus a 40 ms (25 Hz) tick:
+
+| Critical section | Maximum | Tick share |
+| --- | ---: | ---: |
+| Hub mailbox | 71.854 µs | 0.180% |
+| Bake mailbox | 107.142 µs | 0.268% |
+| Bake channel write | 47.394 µs | 0.118% |
+
+This is churn, not a bound on scheduling or acquisition latency. In a separate
+forced preemption test, holding the mailbox prevented completion through the
+five-second watchdog before the change. With the nonwaiting drain, 10,000
+iterations complete while the producer still holds it. Membership resumes on
+release. A retained channel snapshot likewise permits an entire replacement
+batch. The mailbox now holds IDs alone, so draining cannot release a stale
+store under the mutex.
