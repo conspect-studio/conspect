@@ -1060,7 +1060,24 @@ impl ProgramEncoder {
     /// GOP) or the encoder cannot be opened for the named codec.
     pub fn new(config: &EncodeConfig) -> Result<Self> {
         config.validate()?;
-        let encoder = config.open_video_encoder()?;
+        Self::from_video(config, config.open_video_encoder()?)
+    }
+
+    /// Open with explicit video codec options for an independent source worker.
+    /// Program encodes continue through [`Self::new`] with their normal policy.
+    ///
+    /// # Errors
+    /// Invalid configuration or unavailable codec.
+    pub fn with_options(
+        config: &EncodeConfig,
+        options: &multiview_ffmpeg::CodecOptions,
+    ) -> Result<Self> {
+        config.validate()?;
+        let encoder = VideoEncoder::new_with_options(&config.target(), options).map_err(ff)?;
+        Self::from_video(config, encoder)
+    }
+
+    fn from_video(config: &EncodeConfig, encoder: VideoEncoder) -> Result<Self> {
         let params = StreamCodecParameters::from_encoder(&encoder);
         let time_base = encoder.time_base();
         let audio = match &config.audio {
@@ -1989,6 +2006,8 @@ enum PacketMuxKind {
         /// `EXT-X-PROGRAM-DATE-TIME` from `epoch.wall_at(segment first PTS)`.
         /// An empty cell (sampler not anchored yet) stamps nothing.
         epoch: SharedEpoch,
+        /// Private source playlists omit the rendition fanout and start at this floor.
+        source_sequence: Option<u64>,
     },
 }
 
@@ -2084,6 +2103,7 @@ impl PacketMuxSink {
                 playlist_path: playlist_path.into(),
                 window,
                 epoch,
+                source_sequence: None,
             },
             metadata: MuxMetadata::new(),
             display_matrix: None,
@@ -2092,6 +2112,19 @@ impl PacketMuxSink {
             subtitles: Vec::new(),
             subtitle_feed: None,
         }
+    }
+
+    /// Use a single muxed source playlist with a sequence floor. Only applies
+    /// to live segmentation; never changes normal program rendition policy.
+    #[must_use]
+    pub fn source_playlist(mut self, first_sequence: u64) -> Self {
+        if let PacketMuxKind::SegmentLive {
+            source_sequence, ..
+        } = &mut self.kind
+        {
+            *source_sequence = Some(first_sequence);
+        }
+        self
     }
 
     /// Attach OUTMETA per-output metadata + an optional tag-path display-rotation
@@ -2278,6 +2311,7 @@ impl PacketMuxSink {
                 playlist_path,
                 window,
                 epoch,
+                source_sequence,
             } => {
                 let mut state = SegmentState::new(
                     StreamSeed::Params(video.params),
@@ -2298,7 +2332,8 @@ impl PacketMuxSink {
                 live.set_epoch_source(epoch.clone());
                 // Keep every rendition's sequence and filename generation ahead
                 // of its prior run, including a track absent from the old run.
-                let next = next_segment_index(dir, prefix)?;
+                let next =
+                    next_segment_index(dir, prefix)?.max(source_sequence.unwrap_or_default());
                 live.set_media_sequence(next);
                 if next != 0 {
                     live.set_initial_discontinuity();
@@ -2308,15 +2343,17 @@ impl PacketMuxSink {
                 state.seg_index = next;
                 state.live = Some(live);
                 state.subtitle_feed = self.subtitle_feed.as_ref();
-                state.set_audio_renditions(
-                    playlist_path,
-                    *window,
-                    epoch.clone(),
-                    video,
-                    audio,
-                    track_streams,
-                    &self.subtitles,
-                )?;
+                if source_sequence.is_none() {
+                    state.set_audio_renditions(
+                        playlist_path,
+                        *window,
+                        epoch.clone(),
+                        video,
+                        audio,
+                        track_streams,
+                        &self.subtitles,
+                    )?;
+                }
                 let driven = state.drive_from_packets(source);
                 finish_segments(state, driven, video.time_base)
                     .map(|result| PacketMuxOutcome::Segment(Box::new(result)))

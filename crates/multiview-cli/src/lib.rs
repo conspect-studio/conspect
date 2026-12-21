@@ -193,6 +193,9 @@ pub mod nft_floor;
 /// the §8 presentation frame chooser. Always compiled and CI-tested; the live
 /// ingest → scanout path is a hardware follow-on.
 pub mod node;
+/// Independent source HLS encoder workers.
+#[cfg(feature = "ffmpeg")]
+pub mod on_demand;
 /// Build-capability gating for configured outputs (DEV-B1 / ADR-0044): a
 /// `display` output must FAIL a non-`display-kms` build with a clear error —
 /// never be silently skipped. Always compiled, so the default build tests the

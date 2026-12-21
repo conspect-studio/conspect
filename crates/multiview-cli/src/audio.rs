@@ -486,6 +486,12 @@ impl AudioControlHandle {
         }
     }
 
+    /// Secondary source read: only peek, never move the program consumer.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn source_store(&self, id: &str) -> Option<Arc<AudioStore>> {
+        self.sources.load().get(id).cloned()
+    }
+
     /// Observe the actual store the live hub handed to the bus, for in-module
     /// lifecycle regression tests only. Never exposed in production.
     #[cfg(test)]
