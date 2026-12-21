@@ -1028,13 +1028,61 @@ fn report_removals(
     }
 }
 
+/// A public local rendition grants access to the old media, not whatever
+/// inherits its id. Remove that entry in the same accepted transaction as a
+/// delete/repoint, including while IPTV is disabled. Otherwise the next boot
+/// would silently grant access to the replacement. Never convert it to direct.
+fn retire_replaced_publications(
+    state: &AppState,
+    previous: Option<&DesiredState>,
+    next: &mut MultiviewConfig,
+) -> ControlResult<()> {
+    let Some(iptv) = &mut next.iptv else {
+        return Ok(());
+    };
+    if !iptv.entries.iter().any(|e| e.allow_on_demand_hls) {
+        return Ok(());
+    }
+    let initial;
+    let prior = if let Some(record) = previous {
+        &record.config
+    } else {
+        let Some(base) = state.base_document.as_deref() else {
+            return Err(ControlError::Repository(
+                "missing initial source publication document".into(),
+            ));
+        };
+        initial = serde_json::from_value::<MultiviewConfig>(base.clone()).map_err(|_| {
+            ControlError::Repository("invalid initial source publication document".into())
+        })?;
+        &initial
+    };
+    let Some(old) = &prior.iptv else {
+        return Ok(());
+    };
+    iptv.entries.retain(|entry| {
+        if !entry.allow_on_demand_hls
+            || !old
+                .entries
+                .iter()
+                .any(|e| e.allow_on_demand_hls && e.reference == entry.reference)
+        {
+            return true;
+        }
+        let before = prior.sources.iter().find(|s| s.id == entry.reference);
+        let after = next.sources.iter().find(|s| s.id == entry.reference);
+        before.zip(after).is_some_and(|(a, b)| a.same_media(b))
+    });
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one validated transaction carries every accepted resource and version"
 )]
 async fn commit_desired_document_named(
     state: &AppState,
-    config: MultiviewConfig,
+    mut config: MultiviewConfig,
     mut layouts: Vec<crate::repository::Layout>,
     selected_layout_id: String,
     output_ids: Vec<String>,
@@ -1046,6 +1094,7 @@ async fn commit_desired_document_named(
         .as_ref()
         .ok_or_else(|| ControlError::Repository("missing boot model".into()))?;
     let previous = model.accepted().map_err(ControlError::Repository)?;
+    retire_replaced_publications(state, previous.as_deref(), &mut config)?;
     // Issue #519: what this commit drops from the accepted state, against the
     // previous envelope (or, before the first one, the document the run
     // started from), so no removal is ever silent.

@@ -174,6 +174,8 @@ async fn start(network: &str) -> Door {
         None,
         None,
         None,
+        #[cfg(feature = "ffmpeg")]
+        None,
         #[cfg(feature = "moq-output")]
         None,
         #[cfg(feature = "moq-output")]

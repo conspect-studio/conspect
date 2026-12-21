@@ -585,3 +585,211 @@ async fn shared_worker_holds_one_demand_lease_until_retirement() {
     manager.shutdown(Duration::from_secs(5));
     assert_eq!(held.load(Ordering::SeqCst), 0);
 }
+
+async fn accept(state: &multiview_control::AppState, config: &MultiviewConfig) {
+    let _guard = state.lock_config_mutation().await;
+    let layouts = multiview_control::boot_model::layout_library(state).unwrap();
+    multiview_control::boot_model::commit_desired(state, config.clone(), layouts)
+        .await
+        .unwrap();
+}
+
+struct Daemon {
+    addr: std::net::SocketAddr,
+    config: MultiviewConfig,
+    state: multiview_control::AppState,
+    held: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    catalogue: multiview_cli::source_rails::Catalogue,
+    _producer: Producer,
+    _dir: tempfile::TempDir,
+}
+
+async fn daemon(mount: &str) -> Daemon {
+    use multiview_cli::on_demand::{OnDemandMedia, SourceHlsRun};
+    use multiview_control::boot_model::BootModel;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("boot.toml");
+    let mut config = engine_config();
+    let program = dir.path().join("program");
+    std::fs::create_dir(&program).unwrap();
+    config.outputs.push(serde_json::from_value(serde_json::json!({
+        "id":mount, "kind":"hls", "codec":"mpeg2video", "path":program.join("program.m3u8"), "segment_ms":1000
+    })).unwrap());
+    config
+        .sources
+        .push(serde_json::from_value(serde_json::json!({"id":"clock","kind":"bars"})).unwrap());
+    config.iptv = Some(
+        serde_json::from_value(serde_json::json!({
+            "enabled":true,"entries":[{"kind":"source","ref":"clock","allow_on_demand_hls":true}]
+        }))
+        .unwrap(),
+    );
+    let model = Arc::new(BootModel::new(
+        path,
+        config.clone(),
+        config.clone(),
+        multiview_config::StartMode::Boot,
+        false,
+        None,
+    ));
+    let producer = Producer::start(&["clock"]);
+    let catalogue =
+        multiview_cli::source_rails::catalogue(config.sources.iter(), &producer.stores.load());
+    let held = Arc::new(AtomicUsize::new(0));
+    let run = SourceHlsRun {
+        media: OnDemandMedia {
+            stores: producer.stores.clone(),
+            audio: tone_audio("clock"),
+            program_uses_hardware: true,
+        },
+        catalogue: catalogue.clone(),
+        demand: Arc::new(Demand(held.clone())),
+    };
+    let (commands, _rx) = multiview_control::command_bus(8);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (addr, server, state) = Box::pin(multiview_cli::control::bind_and_serve_with_moq(
+        "[::1]:0",
+        &config,
+        Arc::new(multiview_engine::EnginePublisher::new(64)),
+        commands,
+        multiview_control::no_preview(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        multiview_control::LiveApplyCaps::default(),
+        multiview_control::LiveSourceCapability::synthetic_only(),
+        Some(model),
+        None,
+        None,
+        Some(run),
+        #[cfg(feature = "moq-output")]
+        None,
+        #[cfg(feature = "moq-output")]
+        None,
+        None,
+        async move {
+            let _ = stopped.await;
+        },
+    ))
+    .await
+    .unwrap();
+    Daemon {
+        addr,
+        config,
+        state,
+        held,
+        server,
+        stop,
+        catalogue,
+        _producer: producer,
+        _dir: dir,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_mount_wins_and_a_recatalogued_store_cannot_inherit_access() {
+    let _serial = SERIAL.lock().await;
+    for mount in ["source", "program"] {
+        let d = Box::pin(daemon(mount)).await;
+        let listing = || async {
+            String::from_utf8(http_get(d.addr, "/iptv/playlist.m3u8").await.2).unwrap()
+        };
+        if mount == "program" {
+            assert!(listing().await.contains("/hls/source/clock/"));
+            let _ =
+                multiview_cli::source_rails::catalogue_upsert(&d.catalogue, &d.config.sources[1]);
+        }
+        assert!(!listing().await.contains("/hls/source/clock/"));
+        assert_eq!(
+            http_get(d.addr, "/hls/source/clock/index.m3u8").await.0,
+            404
+        );
+        assert_eq!(d.held.load(Ordering::SeqCst), 0);
+        d.stop.send(()).unwrap();
+        d.server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_checks_saved_permission_and_running_generation_on_every_request() {
+    let _serial = SERIAL.lock().await;
+    let Daemon {
+        addr,
+        mut config,
+        state,
+        held,
+        server,
+        stop,
+        _producer,
+        _dir,
+        ..
+    } = Box::pin(daemon("program")).await;
+    let url = "/hls/source/clock/index.m3u8";
+    let listing =
+        || async { String::from_utf8(http_get(addr, "/iptv/playlist.m3u8").await.2).unwrap() };
+    assert!(listing().await.contains(url));
+    assert_eq!(http_get(addr, "/hls/source/in_a/index.m3u8").await.0, 404);
+    assert_eq!(held.load(Ordering::SeqCst), 0);
+    let (status, _, bytes) = http_get(addr, url).await;
+    assert_eq!(status, 200);
+    let playlist = String::from_utf8(bytes).unwrap();
+    let segment = format!(
+        "/hls/source/clock/{}",
+        playlist
+            .lines()
+            .find(|line| Path::new(line).extension().is_some_and(|ext| ext == "ts"))
+            .unwrap()
+    );
+    assert_eq!(http_get(addr, &segment).await.2[0], 0x47);
+    assert_eq!(held.load(Ordering::SeqCst), 1);
+    // Neither a request nor a supervisor poll is needed between A -> off -> A.
+    config.iptv.as_mut().unwrap().enabled = false;
+    accept(&state, &config).await;
+    config.iptv.as_mut().unwrap().enabled = true;
+    accept(&state, &config).await;
+    assert_eq!(http_get(addr, &segment).await.0, 404);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while held.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(http_get(addr, url).await.0, 200);
+    let original = config.sources[1].clone();
+    config.sources[1] =
+        serde_json::from_value(serde_json::json!({"id":"clock","kind":"solid","color":"#000000"}))
+            .unwrap();
+    accept(&state, &config).await;
+    assert!(!listing().await.contains(url));
+    let accepted = state
+        .boot_model
+        .as_ref()
+        .unwrap()
+        .accepted()
+        .unwrap()
+        .unwrap();
+    assert!(
+        !accepted
+            .config
+            .iptv
+            .as_ref()
+            .unwrap()
+            .publishes_on_demand("clock"),
+        "an inherited grant must not publish replacement media after restart"
+    );
+    assert_eq!(http_get(addr, url).await.0, 404);
+    config.sources[1] = original;
+    accept(&state, &config).await;
+    assert_eq!(http_get(addr, url).await.0, 404);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    assert_eq!(held.load(Ordering::SeqCst), 0);
+}
