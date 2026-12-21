@@ -5,8 +5,10 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
-import android.view.KeyEvent
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 
 /**
  * Phone/tablet launcher shell (and, by explicit component, the TV shell). Local state only: there is no network,
@@ -16,6 +18,8 @@ import android.view.KeyEvent
 open class ShellActivity : Activity() {
     private var state = LinkState()
     private var reviewing = false
+    private val inApproval get() = reviewing && state.phase == Phase.PENDING
+    private var unregisterBack: (() -> Unit)? = null
     private lateinit var screen: ShellScreen
 
     /** Debug builds override this with labelled non-live fixtures. The release default is empty. */
@@ -47,7 +51,23 @@ open class ShellActivity : Activity() {
         draw()
     }
 
-    private fun draw() = screen.render(state, reviewing && state.phase == Phase.PENDING)
+    private fun draw() {
+        // Leave system Back untouched outside review. Only a committed gesture dispatches Back.
+        if (!inApproval) {
+            clearApprovalBack()
+        } else if (Build.VERSION.SDK_INT >= 33 && unregisterBack == null) {
+            val dispatcher = onBackInvokedDispatcher
+            val callback = OnBackInvokedCallback { if (inApproval) leaveApproval() }
+            dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+            unregisterBack = { dispatcher.unregisterOnBackInvokedCallback(callback) }
+        }
+        screen.render(state, inApproval)
+    }
+
+    private fun clearApprovalBack() {
+        unregisterBack?.invoke()
+        unregisterBack = null
+    }
 
     private fun dispatch(e: LinkEvent) {
         val before = state
@@ -63,22 +83,25 @@ open class ShellActivity : Activity() {
     }
 
     /** Back never approves: on the approval screen it leaves with the link pending (TV) or the rights unchanged (phone). */
+    // API 23–32 fallback. draw() registers the platform callback only during review on API 33+.
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (reviewing && state.phase == Phase.PENDING) {
-            val tv = formFactor() == FormFactor.TV
-            dispatch(LinkEvent.Back(if (tv) BackKind.TV else BackKind.PHONE))
-        } else super.onBackPressed()
+        if (inApproval) leaveApproval() else super.onBackPressed()
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = super.onKeyDown(keyCode, event)
+    private fun leaveApproval() {
+        val tv = formFactor() == FormFactor.TV
+        dispatch(LinkEvent.Back(if (tv) BackKind.TV else BackKind.PHONE))
+    }
 
-    /** Leaving the foreground, including the screen locking, ends any share. Nothing resumes on return. */
     override fun onDestroy() {
+        clearApprovalBack()
         screen.detach()
         super.onDestroy()
     }
 
+    /** Leaving the foreground, including the screen locking, ends any share. Nothing resumes on return. */
     override fun onStop() {
         dispatch(LinkEvent.Stop(StopReason.BACKGROUND))
         super.onStop()

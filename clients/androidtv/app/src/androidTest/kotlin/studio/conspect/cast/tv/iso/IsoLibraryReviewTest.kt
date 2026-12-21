@@ -14,6 +14,7 @@ import android.view.ViewGroup
 import android.view.inspector.WindowInspector
 import android.widget.Button
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import androidx.media3.common.util.UnstableApi
 import androidx.test.core.app.ActivityScenario
@@ -26,11 +27,17 @@ import studio.conspect.cast.tv.R.string as S
 import studio.conspect.cast.tv.iso.library.IsoLibraryActivity
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
+import studio.conspect.cast.tv.iso.ui.ActiveCapture
+import studio.conspect.cast.tv.iso.ui.ActiveCaptureView
+import studio.conspect.cast.tv.iso.ui.CaptureChoice
+import studio.conspect.cast.tv.iso.ui.CaptureChoiceView
+import studio.conspect.cast.tv.iso.ui.IsoViews
+import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.FutureTask
 
-/** Gate 2: actual app windows; only the private files are fixtures. Never launch capture or an export picker. */
+/** Actual library windows and isolated choice controls with test data. Never start capture or export. */
 @RunWith(AndroidJUnit4::class)
 @androidx.annotation.OptIn(UnstableApi::class)
 class IsoLibraryReviewTest {
@@ -110,6 +117,141 @@ class IsoLibraryReviewTest {
         } finally {
             cases.forEach { check(store.delete(it.id())) }
         }
+        reviewChoices(both = true)
+        reviewChoices(both = false)
+        reviewActive(fileOnly = false)
+        reviewActive(fileOnly = true)
+        checkRetiredSetup()
+        check(store.list().isEmpty() && store.incompleteIds().isEmpty())
+        check(app.checkSelfPermission(CAMERA) == PERMISSION_DENIED && app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_DENIED)
+    }
+
+    /** Replay queued input on replaced controls without opening hardware or requesting access. */
+    private fun checkRetiredSetup() {
+        ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
+            lateinit var decor: View
+            scenario.onActivity { decor = it.window.decorView }
+            await(decor) { decor.isShown && decor.isLaidOut }
+            scenario.onActivity { host ->
+                val events = mutableListOf<String>()
+                val setup = IsoViews(host)
+                setup.cameras(listOf("Rear", "Front"), 0) { events.add("camera:$it") }
+                setup.mic(false) { events.add("mic:$it") }
+                val old = setup.primary("Preview") { events.add("old") }
+                setup.showSetupColumn()
+                val controls = host.window.decorView.tree()
+                val mic = controls.filterIsInstance<Switch>().single()
+                val front = controls.button("Front")
+                val current = setup.primary("Updated") { events.add("current") }
+                check(!old.isAttachedToWindow)
+                old.performClick()
+                mic.performClick()
+                front.performClick()
+                current.performClick()
+                val expected = listOf("mic:true", "camera:1", "current")
+                check(events == expected)
+                host.setContentView(View(host))
+                for (control in listOf(mic, front, current)) {
+                    check(!control.isAttachedToWindow)
+                    control.performClick()
+                }
+                check(events == expected)
+            }
+        }
+    }
+
+    /** Frozen local telemetry, never an IsoController instance or a sensor submission. */
+    private fun reviewActive(fileOnly: Boolean) {
+        val destination = "Test only · Local sink"
+        val save = "Stop recording and save"
+        val events = mutableListOf<String>()
+        ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
+            lateinit var root: View
+            lateinit var panel: ActiveCaptureView
+            scenario.onActivity { host ->
+                root = host.window.decorView
+                var state = IsoState(busy = true, active = true, recording = true, microphone = true, startedAtMillis = 1000)
+                val stops = TakeStops({
+                    events.add("save")
+                    state = state.copy(recording = false)
+                    true
+                }, { events.add("last") }, { error("Stop all was not requested") })
+                val controls = BothControls(stops, { events.add("video") }, { events.add("mic") }, true)
+                val model = ActiveCapture(CaptureChoice.Selection(true, true, true, true), destination, controls)
+                panel = ActiveCaptureView(host, model, true, "Rear camera") {
+                    ActiveCaptureView.Reading(state, 373_000, IsoController.StorageReading(5_900_000_000, 2_500_000_000), 725, 312)
+                }
+                panel.render()
+            }
+            fun shot(name: String, tracks: String, primary: String, saving: Boolean = false) {
+                await(root) { it.filterIsInstance<ScrollView>().single().scrollTo(0, 0); true }
+                capture(name, root) { views ->
+                    views.visible(destination) && views.visible(tracks) && views.visible(primary) &&
+                        views.button(primary).isEnabled && views.visible(if (saving) "Saving private file…" else "Recording") &&
+                        views.has("00:06:12") == !saving && views.has(save) == !saving &&
+                        views.has("Recording mic · Relative peak 725") == !saving &&
+                        views.has("Local mic level · Relative peak 312") == !fileOnly &&
+                        views.has("Stop live mic") == !fileOnly && views.has("Stop sharing") == !fileOnly &&
+                        views.has("Stop live video") == (name == "active-both")
+                }
+            }
+            try {
+                if (fileOnly) {
+                    scenario.clickVisible("Stop sharing")
+                    shot("active-file-only", "Sharing stopped", save)
+                    scenario.onActivity { check(events == listOf("video", "mic", "last")) }
+                } else {
+                    shot("active-both", "Local only · Camera + mic", "Stop all")
+                    scenario.clickVisible("Stop live video")
+                    shot("active-mic-only", "Local only · Mic only", "Stop all")
+                    scenario.clickVisible(save)
+                    shot("active-saving", "Local only · Mic only", "Stop all", saving = true)
+                    scenario.onActivity { check(events == listOf("video", "save")) }
+                }
+            } finally { scenario.onActivity { panel.close() } }
+        }
+    }
+
+    private fun reviewChoices(both: Boolean) {
+        val destination = "Test only · Studio A / A7C4"
+        ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
+            lateinit var root: View
+            scenario.onActivity { host ->
+                root = host.window.decorView
+                CaptureChoiceView(host, both, if (both) "rear camera" else "", destination, "Test · 5.9 GB free") {
+                    error("Review must never submit")
+                }.show()
+            }
+            fun toggle(label: String) = await(root) { views ->
+                views.filterIsInstance<Switch>().single { it.text.toString() == label }.click()
+            }
+            fun shot(name: String, summary: String, vararg enabled: String) {
+                val action = if (both) "Start sharing and recording" else "Share microphone"
+                await(root) { views -> views.filterIsInstance<ScrollView>().single().scrollTo(0, 0); true }
+                capture(name, root) { views ->
+                    val switches = views.filterIsInstance<Switch>()
+                    views.visible(destination) && views.has(summary) && views.visible(action) &&
+                        views.button(action).isEnabled == enabled.isNotEmpty() &&
+                        switches.size == (if (both) 4 else 1) && switches.all { it.isEnabled && it.fullyVisible() } &&
+                        switches.filter { it.isChecked }.map { it.text.toString() } == enabled.toList()
+                }
+            }
+            if (both) {
+                shot("choice-off", "Choose both camera switches to start.")
+                toggle("Share rear camera · Off")
+                toggle("Share microphone · Off")
+                toggle("Save rear camera here · Off")
+                shot("choice-live-mic", "Will share video + mic. File: silent.",
+                    "Share rear camera · On", "Share microphone · On", "Save rear camera here · On")
+                toggle("Share microphone · On")
+                toggle("Record microphone · Off")
+                shot("choice-record-mic", "Will share video only. File: video + mic.",
+                    "Share rear camera · On", "Save rear camera here · On", "Record microphone · On")
+            } else {
+                toggle("Share microphone · Off")
+                shot("choice-mic-only", "Will share microphone only. No local recording.", "Share microphone · On")
+            }
+        }
     }
 
     private fun seed(): IsoClipStore {
@@ -152,7 +294,10 @@ class IsoLibraryReviewTest {
     private fun View.click(): Boolean {
         if (!isLaidOut || !isEnabled) return false
         if (requestRectangleOnScreen(Rect(0, 0, width, height), true)) return false
-        return fullyVisible() && performClick()
+        if (!fullyVisible()) return false
+        if (this !is Switch) return performClick()
+        clickChoiceOnce()
+        return true
     }
 
     private fun await(root: View, dialog: Boolean = false, action: (List<View>) -> Boolean) {

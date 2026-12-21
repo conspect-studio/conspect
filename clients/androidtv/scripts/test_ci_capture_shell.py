@@ -219,11 +219,11 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.body_texts(nodes), ["A", "B"])
 
     def test_every_form_has_an_exact_shot_set(self):
-        self.assertEqual(len(cs.expected_shots("phone")), 28)
-        self.assertEqual(len(cs.expected_shots("tablet")), 24)
-        self.assertEqual(len(cs.expected_shots("tv")), 36)
-        self.assertEqual(len(cs.expected_shots("phone", True)), 31)
-        self.assertEqual(len(cs.expected_shots("tv", True)), 40)
+        self.assertEqual(len(cs.expected_shots("phone")), 30)
+        self.assertEqual(len(cs.expected_shots("tablet")), 25)
+        self.assertEqual(len(cs.expected_shots("tv")), 37)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 33)
+        self.assertEqual(len(cs.expected_shots("tv", True)), 41)
         self.assertTrue(all(any(k in n for n in cs.expected_shots("tv")) for k in ("focus-reject", "focus-accept", "will-share-to")))
         self.assertFalse(any("focus-" in n for n in cs.expected_shots("phone")))
         self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
@@ -877,6 +877,36 @@ def input_cases():
 
 
 class AcceptInputEvidenceTests(unittest.TestCase):
+    def test_platform_back_release_after_leaving_accept(self):
+        # API 36 TV run 50687608411: Back up alone canceled, both releases unfocused.
+        def platform_back():
+            case = input_case('back')
+            case['events'][2].update(canceled=True, focus='none')
+            case['events'][3].update(focus='none')
+            return case
+
+        cs.require_input_case(platform_back())
+        for index, fields in [(0, dict(canceled=True)), (1, dict(canceled=True)),
+                              (3, dict(canceled=True)), (2, dict(focus='Accept')),
+                              (3, dict(focus='Accept')), (1, dict(focus_from_ms=99))]:
+            case = platform_back()
+            case['events'][index].update(fields)
+            with self.assertRaises(cs.es.Fail):
+                cs.require_input_case(case)
+        for change in ('extra', 'device', 'linked', 'control'):
+            case = platform_back()
+            if change == 'extra':
+                case['events'].append(dict(case['events'][-1], key='KEYCODE_ENTER', seq=4))
+            elif change == 'device':
+                for e in case['events'][1:3]:
+                    e['device_id'] += 1
+            elif change == 'linked':
+                case['outcome'] = 'linked'
+            else:
+                del case['control']
+            with self.assertRaises(cs.es.Fail):
+                cs.require_input_case(case)
+
     def refused(self, name, change):
         case = input_case(name)
         change(case)
@@ -1060,6 +1090,34 @@ class ReleaseNavigationTests(unittest.TestCase):
 
 class FlowOrderTests(unittest.TestCase):
     """The driven flow must produce exactly the attested shot set, and never confirm a Start."""
+
+    def test_reopened_long_review_must_show_disabled_accept_and_read_hint(self):
+        check = cs.reopened_ok(100, 200)
+        rows = [(cs.TEXT["approve_title"], "android.widget.TextView", True, "[0,0][9,9]"),
+                (cs.TEXT["reject"], "android.widget.Button", True, "[0,150][40,190]"),
+                (cs.HINT, "android.widget.TextView", True, "[0,140][9,149]"),
+                (cs.TEXT["accept"], "android.widget.Button", False, "[50,150][90,190]")]
+        self.assertTrue(check(cs.ui_nodes(dump(*rows))))
+        for i in range(len(rows)):
+            self.assertFalse(check(cs.ui_nodes(dump(*rows[:i], *rows[i + 1:]))))
+        for enabled, bounds in ((True, rows[-1][3]), (False, "[50,150][90,250]")):
+            self.assertFalse(check(cs.ui_nodes(dump(*rows[:-1], (*rows[-1][:2], enabled, bounds)))))
+        self.assertFalse(check(cs.ui_nodes(dump(*rows, (cs.TEXT["ready"], "android.widget.TextView", True, "[0,140][9,149]")))))
+
+    def test_reentry_is_required_after_back_without_relaunch(self):
+        for form in ("phone", "tablet", "tv"):
+            drv = mock.Mock(form=form)
+            drv.size.return_value = (100, 200)
+            with mock.patch.object(cs.cc, "set_font_scale"), mock.patch.object(cs, "button", return_value={}):
+                cs.run_fixture_states(drv, form == "phone")
+            for scale in (("100", "200") if form == "phone" else ("100",)):
+                tag = f"{form}-{scale}"
+                name = f"{tag}-reopened-unread"
+                shots = cs.expected_shots(form)
+                self.assertFalse(cs.any_optional_subset(form, [s for s in shots if s != name + ".png"]))
+                i = next(i for i, c in enumerate(drv.method_calls) if c[0] == "shot" and c.args[0] == tag + "-after-back-pending")
+                self.assertEqual([c[0] for c in drv.method_calls[i-1:i+5]], ["back", "shot", "tap", "shot", "back", "wait"])
+                self.assertEqual(drv.method_calls[i+2].args[0], name)
 
     def test_each_form_drives_its_exact_shot_set_and_cancels_every_start(self):
         for form, large in (("phone", True), ("tablet", False), ("tv", False)):
@@ -1281,13 +1339,52 @@ def full_record(form: str, staged: pathlib.Path) -> dict:
     observed = {"ui_mode_type": 4 if tv else 1, "smallest_width_dp": 800 if form == "tablet" else 411}
     extra = {"accept_input_instrumentation": cs.input_evidence(input_cases(), "b" * 64)} if form == "tv" else {}
     return extra | {"head_sha": "a" * 40, "run_url": "u", "form_factor": form, "observed_device": observed, "launcher": cs.launcher_evidence(form),
-            "release_build": {"version_code": "1", "version_name": "0.1.0", "variant": "release", "debuggable": False,
+            "release_build": {"version_code": "1", "version_name": "0.1.0", "variant": "release", "debuggable": False, "target_sdk": 36,
                               "signer": cs.TEST_SIGNER, "play_build": False, "test_certificate_sha256": "1" * 64,
                               "unsigned_apk_sha256": "2" * 64, "signed_apk_sha256": "3" * 64,
                               "fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": 1},
-            "debug_build": {"variant": cs.DEBUG_VARIANT, "apk_sha256": "4" * 64},
+            "debug_build": {"variant": cs.DEBUG_VARIANT, "apk_sha256": "4" * 64, "target_sdk": 36},
             "system_image": {"a": "b"}, "emulator_revision": "1", "device": {"a": "b"}, "screenshots": shots,
             "not_claimed": ["x"]}
+
+
+class TargetSdkTests(unittest.TestCase):
+    def test_apk_target_not_compile_or_emulator_sdk(self):
+        header = f"package: name='{cs.es.APP_ID}' versionCode='1' compileSdkVersion='37'\nsdkVersion:'23'\n"
+        for target in (35, 36):
+            self.assertEqual(cs.apk_target(header + f"targetSdkVersion:'{target}'\n"), target)
+        for row in ("", "targetSdkVersion:'0'", "targetSdkVersion:'36x'", "targetSdkVersion:'VanillaIceCream'",
+                    "targetSdkVersion:'35'\ntargetSdkVersion:'36'", "targetSdkVersion:'36'\ntargetSdkVersion:'x'"):
+            with self.assertRaises(cs.es.Fail):
+                cs.apk_target(header + row)
+        with self.assertRaises(cs.es.Fail):
+            cs.apk_target(header.replace(cs.es.APP_ID, "other.app") + "targetSdkVersion:'36'")
+
+    def test_unified_mobile_floor_includes_tv(self):
+        for form in ("phone", "tablet", "tv"):
+            with mock.patch.object(pathlib.Path, "write_bytes"):
+                record = full_record(form, pathlib.Path("unused"))
+            shots = {s["file"]: s for s in record["screenshots"]}
+            cs.require_builds(record, form, shots)
+            for key in ("release_build", "debug_build"):
+                record[key]["target_sdk"] = 35
+            with self.assertRaises(cs.es.Fail, msg=form):
+                cs.require_builds(record, form, shots)
+
+    def test_both_variants_must_report_the_same_positive_target(self):
+        with mock.patch.object(pathlib.Path, "write_bytes"):
+            record = full_record("phone", pathlib.Path("unused"))
+        shots = {s["file"]: s for s in record["screenshots"]}
+        cs.require_builds(record, "phone", shots)
+        for variant in ("release_build", "debug_build"):
+            for target in (None, True, 35, 37, "36", 0):
+                build = record[variant].copy()
+                if target is None:
+                    del build["target_sdk"]
+                else:
+                    build["target_sdk"] = target
+                with self.assertRaises(cs.es.Fail):
+                    cs.require_builds(record | {variant: build}, "phone", shots)
 
 
 class AttestationTests(unittest.TestCase):

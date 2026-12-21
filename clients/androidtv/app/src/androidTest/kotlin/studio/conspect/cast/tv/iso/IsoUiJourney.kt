@@ -2,12 +2,16 @@ package studio.conspect.cast.tv.iso
 
 import android.app.Activity
 import android.graphics.Rect
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
@@ -17,6 +21,7 @@ import android.widget.Button
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.annotation.RequiresApi
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import androidx.test.core.app.ActivityScenario
@@ -33,6 +38,7 @@ import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.FutureTask
 
 /** Synthetic AVD only. Exercise the real system picker. No media or private names leave the AVD. */
@@ -43,7 +49,21 @@ internal class IsoUiJourney {
     private val context = instrumentation.targetContext
     private val monitor = ActivityLifecycleMonitorRegistry.getInstance()
 
-    fun run(camera: String, screenOff: Boolean, shell: (String) -> String, decode: (File) -> String): String {
+    enum class Mode { UI_DELETED, SCREEN_OFF, RECREATED }
+
+    fun run(camera: String, mode: Mode, shell: (String) -> String, decode: (File) -> String): String {
+        if (mode == Mode.RECREATED) {
+            // Only after syntheticCamera verifies the marked disposable API 36 AVD.
+            // Airplane mode alone may leave Wi-Fi enabled. Do not restore connectivity.
+            shell("cmd connectivity airplane-mode enable")
+            shell("svc wifi disable")
+            val deadline = SystemClock.elapsedRealtime() + 15_000
+            while (!offline() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
+        }
+        if (mode != Mode.SCREEN_OFF) {
+            check(offline())
+            stage("offline-start")
+        }
         stage("shell")
         val store = IsoClipStore(context.noBackupFilesDir) { file, mic -> IsoClipProbe.inspect(file, mic) != null }
         check(store.list().isEmpty() && store.incompleteIds().isEmpty())
@@ -55,10 +75,12 @@ internal class IsoUiJourney {
             }
             stage("preview")
             var firstTimestamp = 0L
+            var displayTurn = -1
             await(IsoActivity::class.java) { activity, views ->
                 val texture = views.filterIsInstance<TextureView>().singleOrNull()
                 val timestamp = texture?.surfaceTexture?.timestamp ?: 0L
                 if (firstTimestamp == 0L) firstTimestamp = timestamp
+                displayTurn = texture?.display?.rotation ?: return@await false
                 activity.secure() && timestamp > firstTimestamp && views.has("Ready to record") &&
                     views.has("Mic off   ·   No audio track") && views.clickLabel("Start recording")
             }
@@ -70,9 +92,19 @@ internal class IsoUiJourney {
                     val timer = view.text.toString()
                     view.parent === label.parent && view.getGlobalVisibleRect(Rect()) &&
                         timer.matches(Regex("00:00:[0-5][0-9]")) && timer.takeLast(2).toInt() >= 4
-                } && (screenOff || views.clickLabel("Stop recording"))
+                }
             }
-            if (screenOff) return interruptBySleep(store, shell, decode)
+            when (mode) {
+                Mode.SCREEN_OFF -> return interruptBySleep(store, shell, decode)
+                Mode.RECREATED -> return interruptByRecreation(store, decode)
+                Mode.UI_DELETED -> {
+                    check(offline())
+                    stage("offline-record")
+                    await(IsoActivity::class.java) { _, views ->
+                        views.has("●  Recording") && views.clickLabel("Stop recording")
+                    }
+                }
+            }
             stage("save")
             await(IsoActivity::class.java) { _, views -> views.has("Recording saved") }
             stage("decode")
@@ -96,6 +128,17 @@ internal class IsoUiJourney {
             // using the same container duration as the library (not the video track duration).
             val length = MediaMetadataRetriever().use { reader ->
                 file.inputStream().use { reader.setDataSource(it.fd) }
+                // Independent of recordingRotation: compare the MP4 matrix with the stable AVD display.
+                val info = checkNotNull(context.getSystemService(CameraManager::class.java)).getCameraCharacteristics(camera)
+                val sensor = checkNotNull(info[CameraCharacteristics.SENSOR_ORIENTATION])
+                val angle = checkNotNull(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)).toInt()
+                check(displayTurn in 0..3 && angle in listOf(0, 90, 180, 270))
+                val natural = when (info[CameraCharacteristics.LENS_FACING]) {
+                    CameraCharacteristics.LENS_FACING_BACK -> (angle + 90 * displayTurn) % 360
+                    CameraCharacteristics.LENS_FACING_FRONT -> (angle + 360 - 90 * displayTurn) % 360
+                    else -> angle
+                }
+                check(natural == sensor) { "ISO file orientation differs from capture display" }
                 duration(checkNotNull(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)).toLong() * 1000)
             }
             stage("library")
@@ -116,25 +159,53 @@ internal class IsoUiJourney {
                 surface.player != null && surface.rendered()
             }
             stage("progress")
+            lateinit var playing: Player
             await(IsoLibraryActivity::class.java) { _, views ->
                 val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
                 val player = surface.player ?: return@await false
-                player.isPlaying && player.currentPosition >= 250 && surface.rendered() &&
-                    views.clickLabel(context.getString(R.string.iso_library_pause))
+                if (!player.isPlaying || player.currentPosition < 250 || !surface.rendered()) return@await false
+                playing = player
+                views.clickLabel(context.getString(R.string.iso_library_pause))
             }
             stage("pause")
+            val playLabel = context.getString(R.string.iso_library_metadata, context.getString(R.string.iso_library_play), length)
             await(IsoLibraryActivity::class.java) { _, views ->
-                views.filterIsInstance<PlayerView>().singleOrNull()?.player?.isPlaying == false
+                // Buffering, suppression, player replacement or natural EOF is not a pause.
+                val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
+                surface.player === playing && !playing.isPlaying && !playing.playWhenReady &&
+                    playing.playbackState == Player.STATE_READY && playing.currentPosition >= 250 &&
+                    surface.rendered() && views.has(playLabel)
             }
+            val export = context.getString(R.string.iso_library_export)
+            val title = context.getString(R.string.iso_library_take, clip.id.take(8).uppercase(Locale.ROOT))
+            fun awaitReloadedDetail(previous: Activity? = null) = await(IsoLibraryActivity::class.java) { activity, views ->
+                if (previous != null && (activity === previous || !previous.isDestroyed ||
+                        !previous.isChangingConfigurations)) return@await false
+                val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
+                views.has(title) && views.has(export) && views.has(playLabel) &&
+                    views.has(context.getString(R.string.iso_library_silent)) && surface.player == null &&
+                    !surface.rendered() && !IsoController.get(context.applicationContext).state.active
+            }
+            // Exercise paused detail restoration before leaving for the external picker.
+            val before = fingerprint(file)
+            lateinit var pausedDetail: Activity
+            await(IsoLibraryActivity::class.java) { activity, views ->
+                if (views.filterIsInstance<PlayerView>().singleOrNull()?.player !== playing) return@await false
+                pausedDetail = activity
+                activity.recreate()
+                true
+            }
+            awaitReloadedDetail(pausedDetail)
+            check(store.list().single() == clip && store.timing(clip.id) == timing)
+            check(before.contentEquals(fingerprint(store.playbackFile(clip.id))))
             stage("destination")
             val picker = IsoDocumentPicker(clip.id, file)
-            val export = context.getString(R.string.iso_library_export)
             stage("export")
             await(IsoLibraryActivity::class.java) { _, views -> views.clickLabel(export) }
             stage("picker")
             picker.cancel()
             stage("cancel")
-            await(IsoLibraryActivity::class.java) { _, views -> views.has(export) }
+            awaitReloadedDetail()
             check(store.list().single() == clip)
             picker.requireNoCopy()
             stage("retry")
@@ -142,7 +213,7 @@ internal class IsoUiJourney {
             stage("save-copy")
             picker.save()
             stage("verify-copy")
-            await(IsoLibraryActivity::class.java) { _, views -> views.has(export) }
+            awaitReloadedDetail()
             check(store.list().single() == clip)
             val copy = picker.readVerifiedCopy()
             val audit = PresentationAudit()
@@ -170,6 +241,8 @@ internal class IsoUiJourney {
             check(store.timing(clip.id) == null && (!directory.exists() || directory.list()?.isEmpty() == true))
             stage("retained-copy")
             check(picker.readVerifiedCopy().delete())
+            check(offline())
+            stage("offline-result")
             instrumentation.sendStatus(2, Bundle().apply {
                 putString("iso_timing", listOf(sensor.frames, sensorUs, sensor.gaps, sensor.regressions,
                     media.frames, mediaUs, media.gaps, media.regressions,
@@ -202,6 +275,53 @@ internal class IsoUiJourney {
                 } while (more)
             }
         }
+    }
+
+    @Suppress("DEPRECATION") // Point-in-time check for non-default networks too; no identities retained.
+    private fun offline(): Boolean {
+        val network = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
+        return Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, -1) == 1 &&
+            network.activeNetwork == null && network.allNetworks.isEmpty()
+    }
+
+    private fun interruptByRecreation(store: IsoClipStore, decode: (File) -> String): String {
+        check(store.list().isEmpty())
+        check(offline())
+        stage("offline-record")
+        val controller = IsoController.get(context.applicationContext)
+        lateinit var original: Activity
+        stage("recreate")
+        await(IsoActivity::class.java) { activity, views ->
+            check(controller.state.active && views.has("●  Recording"))
+            original = activity
+            activity.recreate()
+            true
+        }
+        lateinit var replacement: Activity
+        await(IsoActivity::class.java) { activity, _ ->
+            replacement = activity
+            activity !== original && original.isDestroyed && original.isChangingConfigurations
+        }
+        stage("replaced")
+        fun stopped() = await(IsoActivity::class.java) { activity, views ->
+            activity === replacement && views.has("Recording stopped") && views.none { it is TextureView } &&
+                !controller.state.active
+        }
+        stopped()
+        val clip = store.list().single()
+        check(clip.status == IsoClipStore.Status.INTERRUPTED && clip.microphone == false)
+        val file = store.playbackFile(clip.id)
+        val bytes = fingerprint(file)
+        stage("interrupted")
+        val decoded = decode(file)
+        SystemClock.sleep(2000)
+        stopped()
+        check(store.list() == listOf(clip) && store.incompleteIds().isEmpty() && bytes.contentEquals(fingerprint(file)))
+        check(offline())
+        stage("offline-result")
+        check(store.delete(clip.id))
+        stage("unchanged")
+        return decoded
     }
 
     private fun interruptBySleep(store: IsoClipStore, shell: (String) -> String, decode: (File) -> String): String {

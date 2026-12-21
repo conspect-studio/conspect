@@ -1,5 +1,6 @@
 package studio.conspect.cast.tv.iso
 
+import android.media.MediaMetadataRetriever
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
@@ -14,6 +15,18 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
+
+private fun storedRotation(file: File): Int {
+    val reader = MediaMetadataRetriever()
+    try {
+        file.inputStream().use { reader.setDataSource(it.fd) }
+        val angle = checkNotNull(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)).toInt()
+        check(angle in listOf(0, 90, 180, 270))
+        return angle
+    } finally {
+        reader.release()
+    }
+}
 
 internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
     val ins = InstrumentationRegistry.getInstrumentation()
@@ -133,7 +146,7 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
         val audioNs = checkNotNull(mic).startElapsedNs
         stage("released")
         try {
-            store.joinShared(take, IsoCapacity.HEADROOM) { v, a, output -> muxSharedTake(v, a, output, videoNs, audioNs) }
+            store.joinShared(take, IsoCapacity.HEADROOM) { v, a, output -> muxSharedTake(v, a, output, videoNs, audioNs, packets) }
         } catch (failure: Exception) {
             val line = failure.stackTrace.firstOrNull { it.fileName == "SharedMux.kt" }?.lineNumber ?: 0
             val duration = IsoClipProbe.inspect(video, false)?.durationUs ?: 0
@@ -145,11 +158,15 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
         }
         stage("muxed")
         check(IsoClipProbe.inspect(video, false) != null && audio.length() > 0)
+        // Recovery retires the silent input. Packet counts alone cannot detect a lost display matrix.
+        val originalRotation = storedRotation(video)
         val reopened = open()
         val clip = reopened.recover().single()
         check(clip.id == take.id && clip.microphone == true && clip.status == IsoClipStore.Status.RECOVERED)
         check(!video.exists() && !audio.exists() && reopened.recover().isEmpty())
-        val decoded = decode(reopened.playbackFile(clip.id))
+        val recovered = reopened.playbackFile(clip.id)
+        check(storedRotation(recovered) == originalRotation) { "Shared ISO rotation changed during audio mux or recovery" }
+        val decoded = decode(recovered)
         check(reopened.delete(clip.id) && reopened.list().isEmpty())
         ins.sendStatus(2, Bundle().apply {
             putString("iso_result", "SHARED_MUX,true,$decoded")

@@ -55,16 +55,37 @@ private class IsoPcmQueue {
 
 /** Latest live chunk and optional ordered ISO queue, mono signed PCM16 at 48 kHz.
  * No downstream callbacks or waiting for queue space on the audio thread. */
-internal class MicBuffer(withIso: Boolean = false, private val denied: () -> IsoReason?) {
+internal class MicBuffer(withIso: Boolean = false, withLive: Boolean = true,
+    private val elapsed: () -> Long = { System.nanoTime() / 1_000_000L }, private val denied: () -> IsoReason?) {
+    init { require(withIso || withLive) }
     private var iso = if (withIso) IsoPcmQueue() else null
-    private var live = true
+    private var live = withLive
     @Volatile var isoReason: IsoReason? = null
         private set
     private val latest = ShortArray(960)
     private var filled = 0
+    private var offeredAt = 0L
     private var total = 0L
     private var sealedAt: Long? = null
+    // Read each admitted chunk once, but retire destination levels independently.
+    private class Meter {
+        private var windowStart = 0L
+        private var peakAt = 0L
+        private var peak = -1
+        fun clear() { peak = -1 }
+        fun read(now: Long) = peak.takeIf { it >= 0 && now - peakAt in 0..1000L }
+        fun add(value: Int, now: Long) {
+            if (peak < 0 || now - windowStart !in 0 until 200L) {
+                windowStart = now
+                peak = value
+            } else peak = maxOf(peak, value)
+            peakAt = now
+        }
+    }
+    private val recordingLevel = Meter()
+    private val secondaryLevel = Meter()
     private var started = false
+    private var terminalOverflow = false
     @Volatile var reason: IsoReason? = null
         private set
 
@@ -90,12 +111,14 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
 
     private fun clearLive() {
         live = false
+        secondaryLevel.clear()
         latest.fill(0)
         filled = 0
     }
 
     private fun clearIso(cause: IsoReason) {
         val queue = iso ?: return
+        recordingLevel.clear()
         queue.clear()
         iso = null
         isoReason = cause
@@ -112,6 +135,7 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
     @Synchronized fun sealIso(): Long? {
         if (iso == null || !started) return null
         if (sealedAt == null) sealedAt = total
+        recordingLevel.clear()
         if (!live && reason == null) reason = IsoReason.STOPPED
         return sealedAt
     }
@@ -127,6 +151,12 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
     }
 
     fun liveAllowed() = allowed() && synchronized(this) { live }
+
+    // Only the overflow that ended capture qualifies. A later sensor error while
+    // live audio survives a queue overflow is a separate, terminal failure.
+    @Synchronized fun releasedAfterOverflow(cause: IsoReason, released: Boolean) =
+        terminalOverflow && released && cause == IsoReason.ERROR
+
     fun isoAllowed(): Boolean {
         val failure = try { denied() } catch (_: Exception) { IsoReason.ERROR }
         if (failure != null) stop(failure)
@@ -139,19 +169,31 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
         return synchronized(this) { iso?.poll(out) }
     }
 
-    fun offer(input: ShortArray, count: Int): Boolean {
+    fun isoPeak(now: Long) = if (allowed()) synchronized(this) { recordingLevel.read(now) } else null
+    fun livePeak(now: Long) = if (allowed()) synchronized(this) { secondaryLevel.read(now) } else null
+
+    fun offer(input: ShortArray, count: Int, now: Long = elapsed()): Boolean {
         if (!allowed()) return false
         return synchronized(this) {
             if (!started || reason != null) return false
             require(count in 1..latest.size)
-            if (sealedAt == null && iso?.append(input, count) == false) {
-                clearIso(IsoReason.ERROR)
-                if (!live) {
-                    stop(IsoReason.ERROR)
-                    return false
+            var level = 0
+            for (index in 0 until count) level = maxOf(level, kotlin.math.abs(input[index].toInt()))
+            val queue = iso
+            if (sealedAt == null && queue != null) {
+                if (queue.append(input, count)) recordingLevel.add(level, now)
+                else {
+                    clearIso(IsoReason.ERROR)
+                    if (!live) {
+                        terminalOverflow = true
+                        stop(IsoReason.ERROR)
+                        return false
+                    }
                 }
             }
             if (live) {
+                offeredAt = now
+                secondaryLevel.add(level, now)
                 input.copyInto(latest, endIndex = count)
                 latest.fill(0, count)
                 filled = count
@@ -165,7 +207,15 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
         require(out.size == latest.size)
         if (!allowed()) return null
         return synchronized(this) {
-            if (filled == 0 || reason != null) return null
+            if (!live || filled == 0 || reason != null) return null
+            // A stalled producer can leave one old chunk even after the meter expires.
+            // Drop only that slot. Preserve the ISO queue and the live sample-index gap.
+            if (elapsed() - offeredAt !in 0..1000L) {
+                latest.fill(0)
+                filled = 0
+                secondaryLevel.clear()
+                return null
+            }
             latest.copyInto(out)
             val chunk = MicChunk(total - filled, filled)
             latest.fill(0)
@@ -178,28 +228,33 @@ internal class MicBuffer(withIso: Boolean = false, private val denied: () -> Iso
 /** One explicit local foreground action. No camera, file, network, or automatic retry.
  * Caller signals pause/lock immediately, clears borrowed data and rechecks access before use. */
 internal class LocalMicSource private constructor(
-    private val context: Context, foreground: () -> Boolean, withIso: Boolean,
+    private val context: Context, foreground: () -> Boolean, withIso: Boolean, withLive: Boolean,
     private val finished: (IsoReason, Boolean) -> Unit,
 ) {
-    private val buffer = MicBuffer(withIso) {
+    private val buffer = MicBuffer(withIso, withLive, SystemClock::elapsedRealtime) {
         when {
+            // The combined owner may include audio access in its foreground predicate.
+            context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED -> IsoReason.PERMISSION_LOST
             !foreground() || context.getSystemService(PowerManager::class.java)?.isInteractive != true ||
                 context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false -> IsoReason.FOREGROUND_LOST
-            context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED -> IsoReason.PERMISSION_LOST
             else -> null
         }
     }
 
     companion object {
         fun startFromLocalAction(context: Context, foreground: () -> Boolean, finished: (IsoReason, Boolean) -> Unit) =
-            launch(context, foreground, false, finished)
+            launch(context, foreground, withIso = false, withLive = true, finished = finished)
 
         /** Only after two explicit microphone choices in the same local action. No late attachment. */
         fun startBothFromLocalAction(context: Context, foreground: () -> Boolean, finished: (IsoReason, Boolean) -> Unit) =
-            launch(context, foreground, true, finished)
+            launch(context, foreground, withIso = true, withLive = true, finished = finished)
 
-        private fun launch(context: Context, foreground: () -> Boolean, withIso: Boolean, finished: (IsoReason, Boolean) -> Unit): LocalMicSource {
-            val source = LocalMicSource(context.applicationContext, foreground, withIso, finished)
+        fun startRecordingFromLocalAction(context: Context, foreground: () -> Boolean, finished: (IsoReason, Boolean) -> Unit) =
+            launch(context, foreground, withIso = true, withLive = false, finished = finished)
+
+        private fun launch(context: Context, foreground: () -> Boolean, withIso: Boolean, withLive: Boolean,
+            finished: (IsoReason, Boolean) -> Unit): LocalMicSource {
+            val source = LocalMicSource(context.applicationContext, foreground, withIso, withLive, finished)
             source.buffer.allowed() // Latch denial even if access changes before worker dispatch.
             Thread(source::run, "local-mic").start()
             return source
@@ -213,11 +268,15 @@ internal class LocalMicSource private constructor(
     fun allowed() = buffer.liveAllowed()
     fun stopLive() = buffer.stopLive()
     fun pollIso(out: ShortArray) = buffer.pollIso(out)
+    fun isoPeak() = buffer.isoPeak(SystemClock.elapsedRealtime())
+    fun livePeak() = buffer.livePeak(SystemClock.elapsedRealtime())
     fun isoAllowed() = buffer.isoAllowed()
+    fun releasedAfterOverflow(cause: IsoReason, released: Boolean) = buffer.releasedAfterOverflow(cause, released)
     val isoReason get() = buffer.isoReason
     fun sealIso() = buffer.sealIso()
     fun stopIso() = buffer.stopIso()
     fun stop() = buffer.stop(IsoReason.STOPPED)
+    fun permissionLost() = buffer.stop(IsoReason.PERMISSION_LOST)
     fun foregroundLost() = buffer.stop(IsoReason.FOREGROUND_LOST)
 
     @SuppressLint("MissingPermission") // MicBuffer checks the live grant before construction, start and reads.
@@ -247,7 +306,7 @@ internal class LocalMicSource private constructor(
                 if (count == 0) {
                     SystemClock.sleep(10)
                 } else {
-                    if (!buffer.offer(samples, count)) break
+                    if (!buffer.offer(samples, count, now)) break
                     samples.fill(0)
                     last = now
                 }

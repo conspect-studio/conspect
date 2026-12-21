@@ -8,6 +8,19 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
 
+internal fun copyDigest(file: File): ByteArray {
+    val hash = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buffer = ByteArray(16384)
+        while (true) {
+            val count = input.read(buffer)
+            if (count == -1) break
+            hash.update(buffer, 0, count)
+        }
+    }
+    return hash.digest()
+}
+
 /** Only reachable through the synthetic-ci-avd guard. Read Downloads as the AVD shell,
  * never by giving the target app additional permissions. No shell output in test results. */
 internal class IsoDocumentPicker(id: String, source: File) {
@@ -16,25 +29,12 @@ internal class IsoDocumentPicker(id: String, source: File) {
     private val name = "Conspect-${id.take(8).uppercase(Locale.ROOT)}.mp4"
     private val path = "/sdcard/Download/$name"
     private val size = source.length()
-    private val expected = digest(source)
+    private val expected = copyDigest(source)
 
     init {
         require(name.matches(Regex("Conspect-[0-9A-F]{8}\\.mp4")))
         require(size in 1..32L * 1024 * 1024)
         requireNoCopy()
-    }
-
-    private fun digest(file: File): ByteArray {
-        val hash = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(16384)
-            while (true) {
-                val count = input.read(buffer)
-                if (count == -1) break
-                hash.update(buffer, 0, count)
-            }
-        }
-        return hash.digest()
     }
 
     private fun AccessibilityNodeInfo.nodes(): Sequence<AccessibilityNodeInfo> = sequence {
@@ -101,7 +101,7 @@ internal class IsoDocumentPicker(id: String, source: File) {
                     check(total == size)
                 }
             }
-            check(expected.contentEquals(digest(copy)))
+            check(expected.contentEquals(copyDigest(copy)))
             return copy
         } catch (failure: Throwable) {
             copy.delete()

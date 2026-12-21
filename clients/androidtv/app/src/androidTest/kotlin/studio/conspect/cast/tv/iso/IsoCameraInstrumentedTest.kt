@@ -100,11 +100,24 @@ class IsoCameraInstrumentedTest {
             }
             return
         }
+        if (args.getString("sharedMux") == "share-only") {
+            check(audio && manager.cameraIdList.size == 1)
+            check(listOf("isoReverse", "isoDual", "isoUi").none(args::containsKey))
+            return shareOnlyProof(camera)
+        }
+        if (args.getString("sharedMux") == "keep-silent") {
+            check(!audio && manager.cameraIdList.size == 1)
+            return bothControllerProof(camera, true, Survivor.SILENT) { decode(it, false) }
+        }
         if (args.containsKey("sharedMux")) {
             check(audio && manager.cameraIdList.size == 1)
             check(!args.containsKey("isoReverse") && !args.containsKey("isoDual") && !args.containsKey("isoUi"))
             if (args.getString("sharedMux") == "controller") return bothControllerProof(camera) { decode(it, true) }
             if (args.getString("sharedMux") == "handoff") return bothControllerProof(camera, true) { decode(it, true) }
+            if (args.getString("sharedMux") == "keep-mic") return bothControllerProof(camera, true, Survivor.MIC) { decode(it, true) }
+            if (args.getString("sharedMux") == "keep-video") return bothControllerProof(camera, true, Survivor.VIDEO) { decode(it, true) }
+            if (args.getString("sharedMux") == "keep-record_only") return bothControllerProof(camera, true, Survivor.RECORD_ONLY) { decode(it, true) }
+            if (args.getString("sharedMux") == "keep-live_only") return bothControllerProof(camera, true, Survivor.LIVE_ONLY) { decode(it, false) }
             check(args.getString("sharedMux") == "local-both")
             return sharedMuxProof(camera) { decode(it, true) }
         }
@@ -127,19 +140,21 @@ class IsoCameraInstrumentedTest {
         }
         if (args.containsKey("isoUi")) {
             check(!audio && manager.cameraIdList.size == 1)
-            val screenOff = when (args.getString("isoUi")) {
-                "record-play-delete" -> false
-                "screen-off" -> true
+            val journey = when (args.getString("isoUi")) {
+                "record-play-delete" -> IsoUiJourney.Mode.UI_DELETED
+                "screen-off" -> IsoUiJourney.Mode.SCREEN_OFF
+                "recreate" -> IsoUiJourney.Mode.RECREATED
                 else -> error("unknown UI journey")
             }
-            val decoded = IsoUiJourney().run(camera, screenOff, ::shell) { decode(it, false) }
-            report(if (screenOff) "SCREEN_OFF" else "UI_DELETED", false, decoded)
+            val decoded = IsoUiJourney().run(camera, journey, ::shell) { decode(it, false) }
+            report(journey.name, false, decoded)
             return
         }
         if (audio) instrumentation.context.assets.open("iso/tone.mp4").use { checkCoverageFixtures(context.cacheDir, it) }
         take(camera, audio, IsoReason.STOPPED)
         // Reopen the same camera after shutdown; pause the actual Activity during the second take.
         if (!audio) take(camera, false, IsoReason.FOREGROUND_LOST)
+        if (!audio) take(camera, false, IsoReason.PERMISSION_LOST)
     }
 
     private fun videoOnly(camera: String) {
@@ -147,7 +162,7 @@ class IsoCameraInstrumentedTest {
             dir.walkTopDown().none { it.extension == "mp4" }
         }
         check(noMedia())
-        val counters = IsoDualSink(videoOnly = true).use { sink ->
+        fun run(pause: Boolean): String = IsoDualSink(videoOnly = true).use { sink ->
             ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
                 val resumed = AtomicBoolean(false)
                 val started = CountDownLatch(1)
@@ -163,17 +178,28 @@ class IsoCameraInstrumentedTest {
                 }
                 monitor.addLifecycleCallback(callback)
                 try {
-                    scenario.onActivity {
+                    scenario.reviewOnlyCamera {
                         check(monitor.getLifecycleStageOf(it) == Stage.RESUMED)
+                        check(context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED)
                         resumed.set(true)
                         source = LocalVideoSource.startFromLocalAction(context, camera, resumed::get, sink.begin(),
                             started::countDown) { result -> reason.set(result); closed.countDown() }
                     }
                     check(started.await(30, SECONDS))
                     sink.awaitFrames()
-                    check(noMedia() && reason.get() == null)
-                    sink.detach()
-                    check(closed.await(10, SECONDS) && reason.get() == IsoReason.STOPPED)
+                    check(noMedia() && reason.get() == null && context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED)
+                    if (pause) {
+                        scenario.moveToState(Lifecycle.State.CREATED)
+                        check(!resumed.get())
+                        sink.awaitDetached()
+                    } else sink.detach()
+                    check(closed.await(10, SECONDS))
+                    check(reason.get() == if (pause) IsoReason.FOREGROUND_LOST else IsoReason.STOPPED)
+                    if (pause) {
+                        scenario.moveToState(Lifecycle.State.RESUMED)
+                        android.os.SystemClock.sleep(500)
+                        sink.assertGate(false)
+                    }
                     check(noMedia() && context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED)
                     sink.sourceCounters()
                 } finally {
@@ -182,7 +208,12 @@ class IsoCameraInstrumentedTest {
                 }
             }
         }
-        instrumentation.sendStatus(2, Bundle().apply { putString("iso_source", "$counters,no-file,no-mic,closed") })
+        val stopped = run(false)
+        val paused = run(true)
+        instrumentation.sendStatus(2, Bundle().apply {
+            putString("iso_source", "$stopped,no-file,no-mic,closed")
+            putString("iso_source_pause", "$paused,no-file,no-mic,resumed-idle")
+        })
     }
 
     private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(
@@ -239,7 +270,14 @@ class IsoCameraInstrumentedTest {
                         checkNotNull(recorder).stop()
                         if (dual?.reverse != null) dual.assertGate(false)
                     }
-                    else scenario.moveToState(Lifecycle.State.CREATED)
+                    else if (expected == IsoReason.PERMISSION_LOST) scenario.onActivity {
+                        // Inject a previously observed denial with permission currently granted.
+                        // This is not the separate OS revoke/process-death exercise.
+                        check(resumed.get() && context.checkSelfPermission(android.Manifest.permission.CAMERA) ==
+                            android.content.pm.PackageManager.PERMISSION_GRANTED)
+                        checkNotNull(recorder).permissionLost()
+                        checkNotNull(recorder).stop() // A later clean stop must not win.
+                    } else scenario.moveToState(Lifecycle.State.CREATED)
                     check(finished.await(30, SECONDS)) { "camera did not close" }
                     val final = result.get()
                     check(final.reason == expected && final.finalized && final.releaseConfirmed && final.output == file) { "stop: ${final.reason}" }
@@ -253,7 +291,8 @@ class IsoCameraInstrumentedTest {
                 val decoded = decode(file, false)
                 recovery.prepare(file)
                 report("PENDING", false, decoded)
-            } else if (dual == null) report(expected.name, audio, decode(file, audio))
+            } else if (expected == IsoReason.PERMISSION_LOST) report("LATCHED_DENIAL", audio, decode(file, audio))
+            else if (dual == null) report(expected.name, audio, decode(file, audio))
             else if (dual.reverse != null) report(if (audio) "ISO_MIC_FIRST" else "ISO_FIRST", audio, dual.verifyReverseClosed(file))
             else report(if (dual.consumerLoss) "CONSUMER_LOST" else "DUAL_DETACHED", false, dual.verify(file))
         } finally {

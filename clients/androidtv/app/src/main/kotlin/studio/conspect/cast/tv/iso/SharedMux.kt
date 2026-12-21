@@ -3,7 +3,9 @@ package studio.conspect.cast.tv.iso
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
+import android.os.Build
 import java.io.File
 import java.nio.ByteBuffer
 
@@ -17,15 +19,38 @@ internal class SharedMuxClock(videoNs: Long, audioNs: Long, private val duration
     }
 }
 
+/** The staging extractor must account for every packet submitted by SharedAac,
+ * not just the ones inside the video window. Never count an interleave peek twice. */
+internal fun accountsForAac(encoded: Int, written: Long, trimmed: Long) =
+    encoded > 0 && written > 0 && trimmed >= 0 && encoded.toLong() - trimmed == written
+
+internal fun accountsForVideo(indexed: String?, written: Long) =
+    written > 0 && (indexed == null || indexed.toLongOrNull() == written)
+
+/** MediaRecorder does not expose a packet counter. Compare against the private
+ * AVC track's index when available, never sensor callbacks or nominal fps. */
+internal fun indexedPictures(video: File): String? {
+    if (Build.VERSION.SDK_INT < 28) return null
+    val reader = MediaMetadataRetriever()
+    try {
+        video.inputStream().use { reader.setDataSource(it.fd) }
+        return reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+    } finally { reader.release() }
+}
+
 /** Off-main, after both writers close. Only caller-owned private inputs from the same take.
  * Write a freshly reserved sibling; never overwrite or remove either original, even on low space. */
-internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long, audioNs: Long) {
+internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long, audioNs: Long, encodedPackets: Int) {
     val dir = requireNotNull(video.parentFile)
     require(audio.parentFile == dir && audio != video)
     require(output.parentFile == dir && output != video && output != audio && output.canonicalFile == output &&
         output.isFile && output.length() == 0L)
     val clip = requireNotNull(IsoClipProbe.inspect(video, false))
+    val indexed = indexedPictures(video)
     val clock = SharedMuxClock(videoNs, audioNs, clip.durationUs)
+    var writtenPictures = 0L
+    var writtenPackets = 0L
+    var trimmedPackets = 0L
     var success = false
     try {
         withTrack(video, MediaFormat.MIMETYPE_VIDEO_AVC) { picture, avc ->
@@ -44,6 +69,7 @@ internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long
                     while (picture.sampleTrackIndex >= 0 || sound.sampleTrackIndex >= 0) {
                         val pts = if (sound.sampleTrackIndex < 0) null else clock.audio(sound.sampleTime)
                         if (pts == null && sound.sampleTrackIndex >= 0) {
+                            trimmedPackets++
                             sound.advance()
                             continue
                         }
@@ -58,15 +84,20 @@ internal fun muxSharedTake(video: File, audio: File, output: File, videoNs: Long
                         check(size in 1..bytes.capacity())
                         info.set(0, size, time, if (sync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
                         mux.writeSampleData(if (isVideo) v else a, bytes, info)
+                        if (isVideo) writtenPictures++ else writtenPackets++
                         track.advance()
                     }
                     check(lastV > 0 && lastA > 0)
+                    check(accountsForVideo(indexed, writtenPictures))
+                    check(accountsForAac(encodedPackets, writtenPackets, trimmedPackets))
                     mux.stop()
                 } finally { mux.release() }
             }
         }
         check(IsoClipProbe.inspect(output, true) != null)
-        check(audioCovered(output))
+        // A jointly shortened file can still have excellent A/V coverage. Reconcile
+        // against actual submissions, excluding AAC intentionally trimmed above.
+        check(inspectCoverage(output) { it.matchesMux(writtenPictures, writtenPackets) })
         success = true
     } finally {
         if (!success) output.delete()

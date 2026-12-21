@@ -9,6 +9,20 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 
 class IsoTimingTest {
+    @Test fun cleanCadencePrefixIsNotTheFullIndexedTimeline() {
+        val timeline = MediaTimeline()
+        repeat(89) { timeline.sample(it * 1_000_000L / 30) }
+        val prefix = timeline.snapshot()
+        assertEquals(0L, prefix.gaps)
+        assertEquals(0L, prefix.regressions)
+        assertThrows(IllegalStateException::class.java) { timeline.snapshot("90") }
+        assertThrows(IllegalStateException::class.java) { timeline.snapshot("88") }
+        assertThrows(IllegalStateException::class.java) { timeline.snapshot("unknown") }
+        assertEquals(prefix, timeline.snapshot(null)) // no public index count available
+        timeline.sample(89 * 1_000_000L / 30)
+        assertEquals(90L, timeline.snapshot("90").frames)
+    }
+
     @Test fun exportAuditChecksEveryPtsEvenBeyondTheSidecarPrefix() {
         val original = List(5000) { it * 66_667L }
         val copy = original.toMutableList()

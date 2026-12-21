@@ -30,6 +30,22 @@ microphone level when enabled, and separate stop controls on the **actual** buil
 Record missing controls as failures of the relevant product check. Do not use an
 instrumentation command, a fixture or a remote event to start a physical take.
 
+### Distinguish two and three camera outputs
+
+For each Both run, record whether a live camera preview was requested during
+capture, not just shown before Start. Record the actual Camera2 output count and
+whether the moving target advances in the preview, the decoded local file and
+the authorized receiver. A two-output run (recording and sharing) cannot qualify
+a third preview output. A local encoder test cannot establish receiver delivery.
+
+The current direct-surface path requires API 29 or later and an affirmative
+`isSessionConfigurationSupported` result for three outputs. Record a negative
+answer, exception or missing query separately from a session that configured but
+failed to deliver frames. Do not silently drop an output to obtain a pass. If
+the configuration cannot be observed, leave that profile **not tested**. After
+each independent Stop, verify fresh motion on the surviving destination and
+note whether an active preview continued. Do not count a frozen frame as motion.
+
 ## Plan space before capture
 
 The requested local profile is 1280×720 AVC, nominal 30 fps, 5,000,000 bit/s,
@@ -71,6 +87,91 @@ after verifying results and retention instructions.
    rotation against the target. Confirm a real marker is audible when requested;
    silent AAC is not proof. Compare the receiver independently with the selected
    live tracks. Store only aggregate statistics outside the test environment.
+
+### Aggregate check for a local export
+
+From the repository root, with Python 3 and FFmpeg tools on PATH, select the
+expected **recording** microphone choice before inspecting a finished, unchanged
+test export. Use `silent` instead of `mic` for a video-only recording:
+
+```sh
+python3 -B clients/androidtv/scripts/inspect_iso.py --audio mic --min-span-seconds 1800 "${clip:?}"
+```
+
+Use `60` for the short trials. Record a few extra seconds: the span runs from
+the first decoded picture PTS to the last, without assuming a final frame duration.
+The check compares exact time-base ticks, not the rounded container duration.
+`picture_span_us_floor` reports whole microseconds. Omitting the minimum leaves
+`minimum_span_met` null, not passed. A long span alone cannot establish continuous
+capture, real elapsed time or synchronization.
+
+The checker expects encoded 1280×720 AVC and optionally 48 kHz AAC. It decodes
+through EOF and reports aggregate picture cadence, intervals and decoded audio
+coverage without printing the path, media or timestamps. Exit 2 means inspection
+failed (including an unexpected profile); 1 means a count mismatch or a missed
+cadence, requested span, signal or coverage target; 0 means **only these checks**
+succeeded. Compare `indexed_pictures` (video stream `nb_frames`) with decoded
+`pictures`. A missing count is `null`, not evidence of a match. Investigate a
+mismatch even at steady cadence: edit lists as well as incomplete decode can
+cause one. Equal counts do not establish picture integrity. Coverage counts the union of
+decoded audio intervals within the first-to-last picture span. More than 500 ms
+or half the span uncovered, whichever is smaller, fails. Inspect even smaller
+gaps. Silent samples still count as covered. Check intended duration, orientation,
+actual sound, synchronization, recovery and receiver output independently.
+
+For a silent offline export from the same camera profile, optionally add
+`--require-ordered-video` to screen for incompatibility with the shared AAC
+remux path. `video_packet_order_violations` counts video packets with negative
+PTS or PTS no greater than the preceding packet's (one count per packet).
+It is `null` without the flag. A nonzero count returns 1; missing PTS or a
+packet count unequal to the decoded picture count returns 2. Reordered AVC
+(for example B pictures) can play perfectly yet fail this check. Do not
+disqualify offline playback on that basis. The current shared mux requires
+increasing input PTS; investigate that profile before qualifying Both. Neither
+FFmpeg packet order nor an offline take proves Android extractor behavior or
+the encoder configuration during simultaneous capture.
+
+For mic takes, `audio_gap_count` counts distinct uncovered intervals, including
+leading and trailing gaps. `max_audio_gap_us_ceil` rounds the longest up to whole
+microseconds. Both are zero for complete coverage and `null` without an audio
+track. Compare them with `uncovered_audio_us` (total): one 500 ms gap and two
+250 ms gaps have the same total. These diagnostics do not change the coverage
+threshold. Even a one-tick timestamp discrepancy can register as a gap; verify
+suspected dropouts against the original signal.
+
+Compare `leading_audio_gap_us_ceil` and `trailing_audio_gap_us_ceil` to distinguish
+late microphone onset from early cutoff. They measure uncovered time before the
+first and after the last decoded audio coverage within the picture span, rounded
+up separately. Both are `null` for silent profiles or no overlap; in the latter
+case `audio_coverage_ok` is false. A missing first packet is not evidence of a
+shift in subsequent content. These measures cannot detect recorded silence or
+establish lip sync. Use the calibrated markers for that comparison.
+
+`gaps_over_50ms` counts decoded picture intervals longer than 1.5 nominal frames
+at 30 fps. It includes all `gaps_over_100ms`. Only the latter count fails the
+interval target. Check both counts before estimating drift: a 66.7 ms gap can
+coexist with an acceptable average rate. Never fit across that gap. The private
+Android timing record uses the 50 ms threshold in extractor order, not decoded
+picture order. Reordering and time-base rounding can make the counts differ;
+neither count alone proves camera frame loss.
+
+For a moving or numbered target, `--compare-pictures` adds a decode pass to
+count `identical_adjacent_pairs` and `longest_identical_run_frames`. Three
+identical consecutive pictures count as two pairs and a run of three. Both
+fields are `null` without this option. Frame hashes stay in memory and are
+not reported. A static scene can repeat; compression or noise can also make
+a frozen scene differ pixel by pixel. Inspect the target independently.
+These counts do not change cadence acceptance. A comparison that cannot
+account for every decoded picture is an inspection error (exit 2).
+
+For a microphone trial with a deliberate, clearly audible marker, add
+`--require-signal` to the command above. This optional screen requires at least
+one decoded audio peak at or above −40 dBFS within the picture span. A tone
+before the first picture or after the last does not count. `signal_detected`
+is `null` without the option; `false` causes exit 1. A silent profile with the
+option is an invalid request (exit 2). The threshold is a diagnostic, not an
+audio quality target. Noise or a single click can pass it. Listen for the
+specific marker and compare its timing independently.
 
 ## Exercise failure boundaries
 
@@ -124,3 +225,33 @@ fault, measured values and units, uncertainty, pass/fail/not-tested, reviewer an
 blocking issue. Keep raw timing, media, hardware identifiers and connection details
 private. Link the reviewed summary to #860 and the release review. A successful
 emulator run, app signing or upload cannot substitute for this record.
+
+### Calculate two-camera drift offline
+
+Use `python3 -B clients/androidtv/scripts/iso_drift.py < observation.json` from
+the repository root. Provide one UTF-8 JSON object (at most 4096 bytes). Use only
+integer microseconds. This **synthetic** example exercises the calculation:
+
+```json
+{
+  "calibrated": true, "continuous": true,
+  "elapsed_us": 1800000000, "elapsed_error_us": 1000,
+  "start": {"a_us": -1000, "b_us": 2000, "a_error_us": 10, "b_error_us": 20},
+  "end": {"a_us": 3000, "b_us": -3000, "a_error_us": 20, "b_error_us": 40}
+}
+```
+
+At each marker enter each camera's signed timing residual relative to the same
+reference (positive = late), not the device timestamp. Use a fixed calibration;
+do not realign the end marker. Include frame association, reference and calibration
+errors in each nonnegative absolute bound. Enter the elapsed reference interval
+and its own absolute error. Round uncertainty outward. Set `calibrated` and
+`continuous` only after independent verification of the mapping and both complete
+timelines. The tool trusts those observations; it cannot detect gaps in the media.
+
+The example gives B minus A of +3000 then −6000 µs, a change of −9000 µs,
+and −5 ppm with bounds [−5.050003, −4.949997]. Both endpoint checks pass, but
+the shortest possible interval is 1 ms short of 30 minutes. Capture extra time.
+An exit code of 0 means only that an estimate exists. Inspect both result flags
+and review the bounds; neither flag proves frame lock. A refused observation
+(exit 2) provides no drift result. This calculation never changes clip metadata.

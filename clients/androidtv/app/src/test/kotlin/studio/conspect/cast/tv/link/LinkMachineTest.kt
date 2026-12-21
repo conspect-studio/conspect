@@ -140,6 +140,30 @@ class LinkMachineTest {
         for (t in all) { assertNull(t.state.active); assertTrue(t.effects.none { it is LinkEffect.StartCapture }) }
     }
 
+    @Test fun bootDropsPendingApprovalAndItsReadingEvidence() {
+        val boot = step(LinkFixtures.reviewedAll(), LinkEvent.Booted)
+        assertTrue(boot.effects.isEmpty())
+        assertNull(boot.state.offer)
+        assertTrue(boot.state.reviewed.isEmpty())
+        assertFalse(boot.state.canAccept)
+        val accept = step(boot.state, LinkEvent.Accept)
+        assertTrue(accept.effects.isEmpty())
+        assertNull(accept.state.grant)
+    }
+
+    @Test fun bootClearsSelectionsAndPresenceButKeepsDenialsAndRevocations() {
+        val live = step(selectedBoth(), LinkEvent.Start("inst-a", true)).state
+        val denied = step(live, LinkEvent.PermissionResult(mic, false)).state
+        for (before in listOf(live, denied)) {
+            val boot = step(before.copy(revokedApprovals = setOf("old")), LinkEvent.Booted)
+            assertTrue(boot.effects.isEmpty())
+            assertEquals(LinkState(grant = before.grant, denied = before.denied, revokedApprovals = setOf("old")), boot.state)
+            val fresh = step(boot.state, LinkEvent.InventoryChanged(LinkFixtures.inventory)).state
+            assertEquals(listOf<LinkEffect>(LinkEffect.Refused(Refusal.NOTHING_SELECTED)),
+                step(fresh, LinkEvent.Start("inst-a", true)).effects)
+        }
+    }
+
     private fun selectedBoth(): LinkState {
         var s = LinkFixtures.linked()
         s = step(s, LinkEvent.Select(camera, true)).state
@@ -327,6 +351,25 @@ class LinkMachineTest {
         assertEquals(Refusal.REVOKED, (rev.effects.single() as LinkEffect.Refused).why)
     }
 
+    @Test fun delayedStartCannotShareBehindPendingExpansionOrBackCard() {
+        val pending = step(selectedBoth(), LinkEvent.OfferReceived(more)).state
+        val read = step(pending, LinkEvent.ItemsRevealed(more.reviewItems().toSet())).state
+        val start = LinkEvent.Start("inst-a", true)
+        for (state in listOf(pending, read, step(read, LinkEvent.Back(BackKind.TV)).state,
+            step(read, LinkEvent.Back(BackKind.PHONE)).state)) {
+            val blocked = step(state, start)
+            assertEquals(listOf<LinkEffect>(LinkEffect.Refused(Refusal.BUSY)), blocked.effects)
+            assertEquals(state, blocked.state)
+            assertNull(blocked.state.active)
+        }
+        for (decision in listOf(LinkEvent.Accept, LinkEvent.Reject)) {
+            val resolved = step(read, decision)
+            assertNull(resolved.state.active)
+            assertTrue(resolved.effects.none { it is LinkEffect.StartCapture })
+            assertEquals("inst-a", step(resolved.state, start).state.active?.instanceId)
+        }
+    }
+
     @Test fun backFromThatOfferDoesNotRestartSharing() {
         val pending = step(sharing(), LinkEvent.OfferReceived(more)).state
         val t = step(pending, LinkEvent.Back(BackKind.PHONE))
@@ -346,6 +389,19 @@ class LinkMachineTest {
         assertEquals(setOf(SourceKind.CAMERA), step(camOnly, LinkEvent.Start("inst-a", true)).state.active?.sources)
         val both = step(camOnly, LinkEvent.Select(mic, true)).state
         assertEquals(setOf(SourceKind.CAMERA, SourceKind.MICROPHONE), step(both, LinkEvent.Start("inst-a", true)).state.active?.sources)
+    }
+
+    @Test fun staleMicSelectionCannotStartEitherTrackOrSilentlyFallBackToCamera() {
+        val chosen = LinkFixtures.linked().copy(selected = setOf(LinkFixtures.camera, mic))
+        val denied = chosen.copy(denied = setOf(mic))
+        val missing = chosen.copy(inventory = chosen.inventory.copy(sources = setOf(SourceKind.CAMERA)))
+        for ((before, reason) in listOf(denied to Refusal.DENIED, missing to Refusal.UNAVAILABLE)) {
+            val result = step(before, LinkEvent.Start("inst-a", true))
+            assertEquals(listOf<LinkEffect>(LinkEffect.Refused(reason)), result.effects)
+            assertEquals(before, result.state)
+            val cameraOnly = step(before, LinkEvent.Select(mic, false)).state
+            assertEquals(setOf(SourceKind.CAMERA), step(cameraOnly, LinkEvent.Start("inst-a", true)).state.active?.sources)
+        }
     }
 
     @Test fun startIsRefusedWhenTheCameraIsBlockedOrAbsentEvenWithMicSelected() {

@@ -22,6 +22,8 @@ AVD = 'conspect-iso-phone-ci'
 REVIEW = {'iso-review-phone': 'phone', 'iso-review-tablet': 'tablet'}
 REVIEW_CLASS = es.APP_ID + '.iso.IsoLibraryReviewTest'
 REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable']
+REVIEW_STATES += ['choice-off', 'choice-live-mic', 'choice-record-mic', 'choice-mic-only']
+REVIEW_STATES += ['active-both', 'active-mic-only', 'active-saving', 'active-file-only']
 
 
 def require_host(mode: str) -> str:
@@ -46,7 +48,7 @@ def verify_device(device: cs.OwnedDevice, form: str = 'phone') -> None:
 
 
 def parse_results(output: str, audio: bool) -> list[dict]:
-    reasons = ['STOPPED'] if audio else ['STOPPED', 'FOREGROUND_LOST']
+    reasons = ['STOPPED'] if audio else ['STOPPED', 'FOREGROUND_LOST', 'LATCHED_DENIAL']
     return parse_takes(output, audio, reasons)
 
 
@@ -54,12 +56,26 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     codes = [line.partition(': ')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS_CODE:')]
     if (lines[-1:] != ['INSTRUMENTATION_CODE: -1'] or codes != ['1'] + ['2'] * (len(reasons) + extra_statuses) + ['0']
+            or sum(line.startswith('INSTRUMENTATION_CODE:') for line in lines) != 1
             or [line for line in lines if line.startswith('OK (')] != ['OK (1 test)']
-            or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED')) for line in lines)):
+            or lines.index('OK (1 test)') < lines.index('INSTRUMENTATION_STATUS_CODE: 0')
+            or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED',
+                                    'INSTRUMENTATION_RESULT: shortMsg=')) for line in lines)):
         raise cc.fail('expected one successful camera test and all take status records')
     prefix = 'INSTRUMENTATION_STATUS: iso_result='
-    records = [line[len(prefix):] for line in lines if line.startswith(prefix)]
-    if len(records) != len(reasons):
+    records = []
+    pending = None
+    for line in lines:
+        if line.startswith(prefix):
+            if pending is not None:
+                raise cc.fail('multiple camera results in one status')
+            pending = line[len(prefix):]
+        elif line.startswith('INSTRUMENTATION_STATUS_CODE:') and pending is not None:
+            if line != 'INSTRUMENTATION_STATUS_CODE: 2':
+                raise cc.fail('camera result outside progress status')
+            records.append(pending)
+            pending = None
+    if pending is not None or len(records) != len(reasons):
         raise cc.fail('wrong number of camera results')
     results = []
     for reason, record in zip(reasons, records):
@@ -70,9 +86,10 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
     return results
 
 
-UI_STAGES = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'timing', 'library', 'detail', 'play', 'render',
+UI_STAGES = ['offline-start', 'shell', 'setup', 'preview', 'record', 'offline-record', 'save', 'decode', 'timing',
+             'library', 'detail', 'play', 'render',
              'progress', 'pause', 'destination', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
-             'decode-copy', 'delete', 'confirm', 'empty', 'timing-deleted', 'retained-copy']
+             'decode-copy', 'delete', 'confirm', 'empty', 'timing-deleted', 'retained-copy', 'offline-result']
 
 
 def parse_ui_results(output: str) -> dict:
@@ -127,6 +144,19 @@ def instrument_key(device: cs.OwnedDevice) -> dict:
     if not match:
         raise cc.fail('invalid offline key evidence')
     return dict(security_level=match[1], proof=records[0])
+
+
+def instrument_recreate(device: cs.OwnedDevice) -> dict:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'recreate',
+                          f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=240)
+    stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_stage=([^\r\n]*)', output, re.M)
+    expected = ['offline-start', 'shell', 'setup', 'preview', 'record', 'offline-record', 'recreate',
+                'replaced', 'interrupted', 'offline-result', 'unchanged']
+    if stages != expected:
+        raise cc.fail('ISO activity recreation proof incomplete')
+    take, = parse_takes(output, False, ['RECREATED'], len(stages))
+    return dict(stages=stages, take=take)
 
 
 def instrument_screen_off(device: cs.OwnedDevice) -> dict:
@@ -198,6 +228,10 @@ def instrument_active_restart(device: cs.OwnedDevice, *, revoke: str | None = No
 
 
 def instrument_ui(device: cs.OwnedDevice) -> dict:
+    # Start a fresh process after the recreation journey disconnected this disposable AVD.
+    device.shell('am', 'force-stop', es.APP_ID)
+    if device.shell('settings', 'get', 'global', 'airplane_mode_on') != '1':
+        raise cc.fail('airplane mode required before ISO UI startup')
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'record-play-delete',
                           f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=360)
@@ -285,6 +319,9 @@ def instrument_mic_only(device: cs.OwnedDevice) -> dict:
     stopped, paused = map(int, rows[0].split(',')[:2])
     if not all(48000 <= n < 48960 for n in (stopped, paused)):
         raise cc.fail('invalid local mic-only sample counts')
+    reviews = re.findall(r'^INSTRUMENTATION_STATUS: iso_mic_review=([^\r\n]*)', output, re.M)
+    if reviews != ['stop,pause,no-file']:
+        raise cc.fail('missing independent mic-only reviews or empty private library checks')
     rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_shared=([^\r\n]*)', output, re.M)
     if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,7},){7}[0-9]{1,7}', rows[0]):
         raise cc.fail('missing shared mic counters')
@@ -295,7 +332,39 @@ def instrument_mic_only(device: cs.OwnedDevice) -> dict:
                 and (ordered >= 96000 and packets >= before + 40 if name == 'live_first' else live >= 72000)):
             raise cc.fail('insufficient shared mic continuation')
         shared[name] = dict(iso_samples=ordered, live_samples=live, aac_before=before, aac_total=packets)
-    return dict(stopped_samples=stopped, paused_samples=paused, camera_granted=False, idle=True, **shared)
+    return dict(stopped_samples=stopped, paused_samples=paused, camera_granted=False, idle=True,
+                native_mic_reviews=['stop', 'pause'], private_library_empty_at_checks=True, **shared)
+
+
+def require_after_pcm(output: str, live: int, frozen: int, after: int) -> dict | None:
+    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_after_pcm=([^\r\n]*)', output, re.M)
+    if not after and not rows:
+        return None
+    if not after or len(rows) != 1 or not re.fullmatch(r'[0-9]{1,9},[0-9]{1,9}', rows[0]):
+        raise cc.fail('missing or unexpected post-save PCM boundary')
+    boundary, end = map(int, rows[0].split(','))
+    if boundary <= live or boundary < frozen or end - boundary < after:
+        raise cc.fail('post-save PCM includes stale or overlapping samples')
+    return dict(discarded_end=boundary, last_end=end)
+
+
+def require_after_video(output: str, *counts: int) -> list[dict | None]:
+    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_after_video=([^\r\n]*)', output, re.M)
+    if counts == (0,) and not rows:
+        return [None]
+    if len(rows) != 1 or not re.fullmatch(r'[0-9]{1,9}(?:,[0-9]{1,9}){1,3}', rows[0]):
+        raise cc.fail('missing post-save video boundaries')
+    values = list(map(int, rows[0].split(',')))
+    if len(values) != 2 * len(counts):
+        raise cc.fail('unexpected post-save video boundaries')
+    previous = 5  # awaitFrames requires at least five encoded frames before saving.
+    boundaries = []
+    for submitted, decoded, count in zip(values[::2], values[1::2], counts):
+        if submitted < previous or count < 5 or decoded - submitted != count:
+            raise cc.fail('inconsistent post-save video continuation')
+        previous = decoded
+        boundaries.append(dict(submitted=submitted, decoded=decoded))
+    return boundaries
 
 
 def instrument_handoff(device: cs.OwnedDevice) -> dict:
@@ -310,8 +379,62 @@ def instrument_handoff(device: cs.OwnedDevice) -> dict:
     live, frozen, after, frames, video_only = map(int, rows[0].split(','))
     if not (48000 <= live <= frozen and after >= 48000 and frames >= 5 and video_only >= 5):
         raise cc.fail('insufficient ISO-first controller continuation')
+    pcm = require_after_pcm(output, live, frozen, after)
+    saved, stopped = require_after_video(output, frames, video_only)
     return dict(take=take, live_before_stop=live, ordered_samples=frozen, live_after_save=after,
+                pcm_after_save=pcm, video_after_save=saved, video_after_mic_stop=stopped,
                 decoded_after_save=frames, decoded_after_mic_stop=video_only)
+
+
+def instrument_survivor(device: cs.OwnedDevice, mode: str) -> dict:
+    if mode not in ('mic', 'video', 'record_only', 'silent', 'live_only'):
+        raise cc.fail('unknown remaining track')
+    silent = mode == 'silent'
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off' if silent else 'virtual-mic',
+                          '-e', 'sharedMux', f'keep-{mode}', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                          timeout=240)
+    take, = parse_takes(output, mode not in ('silent', 'live_only'), [f'KEEP_{mode.upper()}'])
+    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_survivor=([^\r\n]*)', output, re.M)
+    if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){3}[0-9]{1,9}', rows[0]):
+        raise cc.fail('missing remaining track evidence')
+    live, frozen, audio, video = map(int, rows[0].split(','))
+    continued = (audio >= 48000 and video == 0) if mode in ('mic', 'live_only') else (audio == 0 and video >= 5)
+    initial = (live == 0 and frozen >= 48000) if mode == 'record_only' else 48000 <= live <= frozen
+    if silent:
+        initial = live == frozen == 0
+    elif mode == 'live_only':
+        initial = live >= 48000 and frozen == 0
+    if not (initial and continued):
+        raise cc.fail('unexpected remaining track activity')
+    pcm = require_after_pcm(output, live, frozen, audio)
+    saved, = require_after_video(output, video)
+    return dict(take=take, live_before_stop=live, ordered_samples=frozen,
+                pcm_after_save=pcm, video_after_save=saved,
+                live_after_save=audio, decoded_after_save=video)
+
+
+def instrument_share_only(device: cs.OwnedDevice) -> dict:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
+                          '-e', 'sharedMux', 'share-only', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                          timeout=240)
+    parse_takes(output, False, [], extra_statuses=1)
+    result = {}
+    for order in ('video_first', 'mic_first'):
+        rows = re.findall(r'^INSTRUMENTATION_STATUS: share_' + order + r'=([^\r\n]*)', output, re.M)
+        if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){9}no-file,idle', rows[0]):
+            raise cc.fail('missing local share-only result')
+        before, after, accepted, encoded, decoded, span, frames, submitted, observed = map(int, rows[0].split(',')[:9])
+        if not (48000 <= before < 48960 and accepted >= 10 and 3 <= decoded <= encoded <= accepted
+                and encoded >= 5 and span >= 100_000 and
+                (48000 <= after < 48960 and frames == submitted == observed == 0 if order == 'video_first'
+                 else after == 0 and submitted >= 5 and observed <= decoded and observed - submitted == frames >= 5)):
+            raise cc.fail('insufficient local share-only continuation')
+        result[order] = dict(samples=before, after_samples=after, decoded=decoded, span_us=span,
+                              after_frames=frames, submitted_at_mic_stop=submitted, decoded_before_video_stop=observed,
+                              private_media_at_checks=False)
+    return result
 
 
 def instrument_controller(device: cs.OwnedDevice) -> dict:
@@ -327,8 +450,20 @@ def instrument_controller(device: cs.OwnedDevice) -> dict:
     if not (accepted >= 10 and 3 <= decoded <= encoded <= accepted and encoded >= 5 and span >= 100_000
             and 48000 <= live <= ordered and 96000 <= after <= ordered):
         raise cc.fail('insufficient shared controller continuation')
+    stalls = re.findall(r'^INSTRUMENTATION_STATUS: iso_pcm_stall=([^\r\n]*)', output, re.M)
+    if len(stalls) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){5}[0-9]{1,9}', stalls[0]):
+        raise cc.fail('missing shared PCM stall evidence')
+    elapsed, previous, before, advanced, resumed, end = map(int, stalls[0].split(','))
+    # BothControllerProof waits for an extra full poll buffer past both cursors,
+    # even if the first chunk returned after the stall is shorter than that buffer.
+    poll_capacity = 960
+    if not (2000 <= elapsed <= 15000 and live <= previous and advanced - max(before, previous) >= 96000 + poll_capacity
+            and resumed - previous >= 96000 and 1 <= end - resumed <= poll_capacity
+            and advanced <= ordered - after and advanced <= end <= ordered):
+        raise cc.fail('insufficient ordered recording or stale PCM after stall')
     return dict(take=take, secondary_decoded=decoded, secondary_span_us=span, live_samples=live,
-                ordered_samples=ordered, after_detach=after)
+                ordered_samples=ordered, after_detach=after,
+                stall=dict(elapsed_ms=elapsed, ordered_growth=advanced - before, skipped_live=resumed - previous))
 
 
 def instrument_mux(device: cs.OwnedDevice) -> dict:
@@ -367,14 +502,18 @@ def instrument_video_only(device: cs.OwnedDevice) -> dict:
                           '-e', 'isoDual', 'video-only', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
                           timeout=180)
     parse_takes(output, False, [], extra_statuses=1)
-    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_source=([^\r\n]*)', output, re.M)
-    if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,10},){4}no-file,no-mic,closed', rows[0]):
-        raise cc.fail('invalid local video-only result')
-    accepted, encoded, decoded, span = map(int, rows[0].split(',')[:4])
-    if not (accepted >= 10 and 3 <= decoded <= encoded <= accepted and encoded >= 5 and span >= 100_000):
-        raise cc.fail('insufficient local video-only decode')
-    return dict(accepted=accepted, encoded=encoded, decoded=decoded, span_us=span, private_mp4=False,
-                microphone_granted=False, closed=True)
+
+    def counters(key, terminal):
+        rows = re.findall(r'^INSTRUMENTATION_STATUS: ' + key + r'=([^\r\n]*)', output, re.M)
+        if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,10},){4}no-file,no-mic,' + terminal, rows[0]):
+            raise cc.fail('invalid local video-only result')
+        accepted, encoded, decoded, span = map(int, rows[0].split(',')[:4])
+        if not (accepted >= 10 and 3 <= decoded <= encoded <= accepted and encoded >= 5 and span >= 100_000):
+            raise cc.fail('insufficient local video-only decode')
+        return dict(accepted=accepted, encoded=encoded, decoded=decoded, span_us=span)
+
+    return dict(**counters('iso_source', 'closed'), private_mp4=False, microphone_granted=False, closed=True,
+                paused=counters('iso_source_pause', 'resumed-idle'), resumed_idle_ms=500)
 
 
 def instrument_dual(device: cs.OwnedDevice, *, loss: bool = False) -> dict:
@@ -431,6 +570,15 @@ def instrument_review(device: cs.OwnedDevice, staged: Path, form: str) -> list[d
     return shots
 
 
+def debug_profile(sdk: Path) -> dict:
+    digest = hashlib.sha256(cs.DEBUG_APK.read_bytes()).hexdigest()
+    aapt = sdk / 'build-tools' / cc.BUILD_TOOLS / 'aapt2'
+    target = cs.apk_target(cc.tool(str(aapt), 'dump', 'badging', str(cs.DEBUG_APK)))
+    if target < cs.MIN_APP_TARGET:
+        raise cc.fail('ISO app target below unified mobile floor')
+    return dict(debug_sha256=digest, debug_target_sdk=target)
+
+
 def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None = None, reverse: bool = False) -> dict:
     if reverse and (audio or dual or review is not None):
         raise cc.fail('reverse is a separate silent mode')
@@ -458,9 +606,9 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         cc.wait_for_boot(device, emulator)
         verify_device(device, review or 'phone')
         cs.prepare_screen(device)
-        debug_sha = hashlib.sha256(cs.DEBUG_APK.read_bytes()).hexdigest()
+        app = debug_profile(sdk)
         test_sha = hashlib.sha256(cs.TEST_APK.read_bytes()).hexdigest()
-        cs.install(device, cs.DEBUG_APK, debug_sha)
+        cs.install(device, cs.DEBUG_APK, app['debug_sha256'])
         if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
             raise cc.fail('instrumentation install failed')
         if server.poll() is not None or emulator.poll() is not None:
@@ -468,42 +616,53 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         if review:
             staged = work / 'screens'
             staged.mkdir()
-            return dict(screenshots=instrument_review(device, staged, review), debug_sha256=debug_sha, test_sha256=test_sha,
+            return dict(screenshots=instrument_review(device, staged, review), **app, test_sha256=test_sha,
                         profile=profile['device'], image=profile['image'], test_class=REVIEW_CLASS, form_factor=review,
                         run_url=os.environ['RUN_URL'], fingerprint=device.shell('getprop', 'ro.build.fingerprint'),
                         fixture_sha256='66da9f3cc77b779a0f17e1f1eefaf737c73dcd36e760ad27ae2178468673daca',
                         limits='Debug library UI, private synthetic silent blue clips and a truncated fixture. '
+                               'Choice and active screens are isolated native controls with test destination, storage, '
+                               'frozen clock, simulated stop callbacks and meter readings; '
+                               'no production route, pairing, sensor permissions, recording or live delivery. '
                                'Status fixtures, not actual low storage, crash or recording. Export cancelled; no picker or copy.')
         if dual or reverse:
             proof = {'dual': instrument_dual(device)} if dual else {'reverse': instrument_reverse(device)}
             if dual:
                 proof['consumer_loss'] = instrument_dual(device, loss=True)
                 proof['video_only'] = instrument_video_only(device)
-            return dict(**proof, debug_sha256=debug_sha, test_sha256=test_sha,
+            return dict(**proof, **app, test_sha256=test_sha,
                         profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                         limits='Synthetic phone camera to silent private MP4 and local YUV; dual mode decodes AVC in memory. '
                                'No network, receiver, microphone, preview, physical device or live sharing proof.')
         # Separate instrumentation invocation before any camera or microphone permission grant.
         key = instrument_key(device) if not audio else None
         mic_only = instrument_mic_only(device) if audio else None
-        result = dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
+        result = dict(takes=instrument(device, audio), **app, test_sha256=test_sha,
                       profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                       limits='Debug app, synthetic emulator camera, host audio disabled. Silent UI uses button listeners '
-                             'and pre-granted camera permission; mic mode is backend only. Not touch delivery, physical '
+                              'and pre-granted camera permission. Mic-only, share-only and Both exercise native review clicks with '
+                              'a test destination and pre-granted permissions; other mic tests use the backend. Not touch delivery, physical '
                              'sensors, audible sound, permission prompts, live sharing or full clip decode.')
         if not audio:
             result['offline_key'] = key
+            result['silent_both'] = instrument_survivor(device, 'silent')
             result['restart_recovery'] = instrument_recovery(device)
             result['active_restart'] = instrument_active_restart(device)
             result['injected_capacity'] = instrument_capacity(device)
+            result['recreation'] = instrument_recreate(device)
             result['ui'] = instrument_ui(device)
             result['screen_off'] = instrument_screen_off(device)
         else:
             result['mic_only'] = mic_only
+            result['share_only'] = instrument_share_only(device)
             result['mic_iso_first'] = instrument_reverse(device, iso_mic=True)
             result['shared_mux'] = instrument_mux(device)
             result['both_controller'] = instrument_controller(device)
             result['both_iso_first'] = instrument_handoff(device)
+            result['keep_mic'] = instrument_survivor(device, 'mic')
+            result['keep_video'] = instrument_survivor(device, 'video')
+            result['record_only_mic'] = instrument_survivor(device, 'record_only')
+            result['live_only_mic'] = instrument_survivor(device, 'live_only')
         # Last on this disposable AVD. Never restore the revoked permission.
         result['permission_loss'] = instrument_active_restart(device, revoke='mic' if audio else 'camera')
         return result

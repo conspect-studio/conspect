@@ -2,7 +2,9 @@ package studio.conspect.cast.tv.iso.store
 
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import studio.conspect.cast.tv.iso.accountsForVideo
 import studio.conspect.cast.tv.iso.camera.SensorClock
+import studio.conspect.cast.tv.iso.indexedPictures
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -39,8 +41,8 @@ internal class MediaTimeline {
         last = ptsUs
     }
 
-    fun snapshot(): MediaClock {
-        check(count > 0)
+    fun snapshot(indexed: String? = null): MediaClock {
+        check(accountsForVideo(indexed, count))
         return MediaClock(first, last, count, gaps, regressions, breaks.toList())
     }
 }
@@ -87,6 +89,7 @@ internal data class IsoTiming(
     companion object {
         /** Call after validation on the store worker. Never decode pixels or inspect audio samples. */
         fun scan(file: File): MediaClock {
+            val timeline = MediaTimeline()
             val reader = MediaExtractor()
             try {
                 file.inputStream().use { reader.setDataSource(it.fd) }
@@ -94,15 +97,16 @@ internal data class IsoTiming(
                     reader.getTrackFormat(it).getString(MediaFormat.KEY_MIME) == "video/avc"
                 }
                 reader.selectTrack(video)
-                val timeline = MediaTimeline()
                 do {
                     check(reader.sampleTrackIndex == video)
                     timeline.sample(reader.sampleTime)
                 } while (reader.advance())
-                return timeline.snapshot()
             } finally {
                 reader.release()
             }
+            // An early extractor EOF can look like a clean timeline. Omit the
+            // supplemental record on known mismatch; never change the saved clip.
+            return timeline.snapshot(indexedPictures(file))
         }
     }
 }

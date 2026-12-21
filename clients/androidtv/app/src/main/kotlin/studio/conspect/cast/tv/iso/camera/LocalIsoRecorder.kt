@@ -112,8 +112,15 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             onStarted: () -> Unit = {},
             preview: Surface? = null,
             onFinished: (IsoResult) -> Unit,
+        ): LocalIsoRecorder = startForDisplay(context, cameraId, output, isForeground, microphone, onStarted,
+            preview, Surface.ROTATION_0, onFinished)
+
+        internal fun startForDisplay(
+            context: Context, cameraId: String, output: File, isForeground: () -> Boolean, microphone: Boolean,
+            onStarted: () -> Unit, preview: Surface?, displayRotation: Int, onFinished: (IsoResult) -> Unit,
         ): LocalIsoRecorder = LocalIsoRecorder(
-            CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, null, onStarted) {
+            CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, null, onStarted,
+                displayRotation = displayRotation) {
                 reason, finalized, timing, released -> onFinished(IsoResult(output, reason, finalized, released).apply { clock = timing })
             }.apply { begin() },
         )
@@ -129,12 +136,14 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             onStarted: () -> Unit = {},
             preview: Surface? = null,
             onStartRequested: (() -> Unit)? = null,
+            displayRotation: Int = Surface.ROTATION_0,
             onFinished: (IsoResult) -> Unit,
         ): LocalIsoRecorder {
             require(!microphone || onStartRequested == null)
             live.claim()
             return LocalIsoRecorder(
-                CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, live, onStarted, onStartRequested) {
+                CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, live, onStarted,
+                    onStartRequested, displayRotation) {
                     reason, finalized, timing, released -> onFinished(IsoResult(output, reason, finalized, released).apply { clock = timing })
                 }.apply { begin() },
             )
@@ -145,6 +154,8 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
     fun cancel() = camera.cancel()
     fun foregroundLost() = camera.foregroundLost()
     fun permissionsChanged() = camera.permissionsChanged()
+    // The controller already observed a denial. A new grant cannot revive this take.
+    internal fun permissionLost() = camera.permissionLost()
     internal fun latestPeak() = camera.latestPeak()
 
     /** Only during Both. True accepts one asynchronous stop; callback on main after recorder
@@ -194,6 +205,7 @@ private class CameraRun(
     private val live: LocalLiveVideo?,
     onStarted: () -> Unit,
     private val onStartRequested: (() -> Unit)? = null,
+    private val displayRotation: Int = Surface.ROTATION_0,
     onFinished: (IsoReason, Boolean, SensorClock?, Boolean) -> Unit,
 ) {
     fun begin() {
@@ -270,6 +282,7 @@ private class CameraRun(
     fun cancel() = request(IsoReason.CANCELLED)
     fun foregroundLost() = request(IsoReason.FOREGROUND_LOST)
     fun permissionsChanged() { denied()?.let(::request) }
+    fun permissionLost() = request(IsoReason.PERMISSION_LOST)
 
     private fun request(reason: IsoReason) {
         live?.retire()
@@ -356,7 +369,12 @@ private class CameraRun(
             if (output != null) require(map.getOutputSizes(MediaRecorder::class.java)?.contains(size) == true)
             if (preview != null) require(map.getOutputSizes(SurfaceTexture::class.java)?.contains(size) == true)
             require(info[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]?.contains(fps) == true)
-            orientation = checkNotNull(info[CameraCharacteristics.SENSOR_ORIENTATION])
+            val sensor = checkNotNull(info[CameraCharacteristics.SENSOR_ORIENTATION])
+            orientation = when (info[CameraCharacteristics.LENS_FACING]) {
+                CameraCharacteristics.LENS_FACING_FRONT -> recordingRotation(sensor, displayRotation, true)
+                CameraCharacteristics.LENS_FACING_BACK -> recordingRotation(sensor, displayRotation, false)
+                else -> sensor // External cameras need not rotate with the display.
+            }
             check(denied() == null)
             relay.receiver = cameraCallback
             manager.openCamera(cameraId, relay, main)

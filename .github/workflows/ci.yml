@@ -2206,8 +2206,14 @@ jobs:
         run: |
           sdkm="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$sdkm" ] || sdkm="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
-          yes | "$sdkm" --licenses > /dev/null || true
-          "$sdkm" --install "platforms;android-37.0" "build-tools;36.0.0"
+          # Use only runner-approved SDK packages. A declined install can exit zero.
+          "$sdkm" --install "platforms;android-37.0" "build-tools;36.0.0" < /dev/null
+          for package in platforms/android-37.0 build-tools/36.0.0; do
+            test -f "$ANDROID_HOME/$package/source.properties" || {
+              echo "Required Android SDK package unavailable: $package" >&2
+              exit 1
+            }
+          done
       - uses: actions/cache@v6
         with:
           path: |
@@ -2215,6 +2221,18 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-androidtv-${{ hashFiles('clients/androidtv/**/*.gradle.kts', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-androidtv-
+      # Host-only FFmpeg fixtures; nothing is bundled or linked into the app.
+      - name: Android ISO host checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python3 -B - <<'PY'
+          import unittest
+          suite = unittest.TestLoader().discover('scripts', 'test_*iso*.py')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun == 0 or result.skipped or not result.wasSuccessful():
+              raise SystemExit(1)
+          PY
       - name: assemble, unit tests, lint
         run: ./gradlew --no-daemon assembleDebug testDebugUnitTest lint
       # Upload before the reproducibility check below, whose `clean` deletes the debug APK.
@@ -2232,7 +2250,9 @@ jobs:
       - name: unsigned release bundle is reproducible
         run: |
           ./gradlew --no-daemon -q -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 bundleRelease
+          python3 -B scripts/inspect_iso_manifest.py < app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
           a="$(sha256sum app/build/outputs/bundle/release/app-release.aab | cut -d' ' -f1)"
           ./gradlew --no-daemon -q --no-build-cache -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 clean bundleRelease
+          python3 -B scripts/inspect_iso_manifest.py < app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
           b="$(sha256sum app/build/outputs/bundle/release/app-release.aab | cut -d' ' -f1)"
           echo "a=$a b=$b"; [ "$a" = "$b" ]

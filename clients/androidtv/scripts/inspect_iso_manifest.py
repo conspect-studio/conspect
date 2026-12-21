@@ -1,0 +1,105 @@
+"""Check trusted merged release XML or `bundletool dump manifest --bundle=... --module=base` on stdin.
+
+Structural checks only. The caller must verify artifact identity, build type and signing separately.
+"""
+import re
+import sys
+from xml.etree import ElementTree as ET
+
+
+APP = 'studio.conspect.cast.tv'
+A = '{http://schemas.android.com/apk/res/android}'
+OPTIONAL = {'android.' + name for name in (
+    'software.leanback', 'hardware.touchscreen', 'hardware.camera', 'hardware.camera.any',
+    'hardware.camera.autofocus', 'hardware.microphone')}
+PLATFORM = {'android.permission.' + name for name in (
+    'CAMERA', 'RECORD_AUDIO', 'INTERNET', 'ACCESS_NETWORK_STATE')}
+LIMIT = 2 * 1024 * 1024
+
+
+def require(ok, problem):
+    if not ok:
+        raise ValueError(problem)
+
+
+def check_privacy(root, app):
+    # Match the reviewed platform permission set, not private app-defined permissions.
+    permissions = []
+    for element in root:
+        if not element.tag.startswith('uses-permission'):
+            continue
+        name = element.get(A+'name', '')
+        if name.startswith('android.permission.'):
+            require(element.tag == 'uses-permission' and A+'maxSdkVersion' not in element.attrib,
+                    'conditional platform permission')
+            permissions.append(name)
+    require(sorted(permissions) == sorted(PLATFORM), 'unexpected platform permissions')
+    require(app.get(A+'allowBackup') == app.get(A+'usesCleartextTraffic') == 'false',
+            'backup or cleartext opt-out missing')
+    for provider in app.findall('provider'):
+        require(provider.get(A+'exported') == 'false', 'provider not explicitly private')
+    iso_prefixes = ('.iso.', APP+'.iso.')
+    for component in app:
+        if component.tag not in ('activity', 'activity-alias', 'service', 'receiver'):
+            continue
+        if component.get(A+'name', '').startswith(iso_prefixes):
+            require(component.get(A+'exported') == 'false' and not component.findall('intent-filter'),
+                    'unexpected ISO entry point')
+    for alias in app.findall('activity-alias'):
+        target = alias.get(A+'targetActivity', '')
+        require(not target.startswith(iso_prefixes), 'unexpected ISO alias')
+
+
+def check_manifest(data):
+    require(len(data) <= LIMIT, 'manifest too large')
+    root = ET.fromstring(data)
+    require(root.tag == 'manifest' and root.get('package') == APP, 'unexpected application ID')
+    sdk, = root.findall('uses-sdk')
+    target = sdk.get(A+'targetSdkVersion', '')
+    require(sdk.get(A+'minSdkVersion') == '23' and re.fullmatch('[1-9][0-9]{1,2}', target)
+            and int(target) >= 36, 'unexpected SDK levels')
+    optional = set()
+    for feature in root.findall('uses-feature'):
+        name = feature.get(A+'name', '')
+        if name in OPTIONAL or name.startswith(('android.hardware.camera.', 'android.hardware.touchscreen.')):
+            require(feature.get(A+'required') == 'false', 'required sensor or device feature')
+            optional.add(name)
+    require(OPTIONAL <= optional, 'missing optional feature declaration')
+    app, = root.findall('application')
+    require(app.get(A+'debuggable', 'false') == 'false' and app.get(A+'enabled', 'true') == 'true',
+            'debuggable or disabled application')
+    check_privacy(root, app)
+    activities = {}
+    for activity in app.findall('activity'):
+        name = activity.get(A+'name', '')
+        if name.startswith('.'):
+            name = APP + name
+        require(name and name not in activities, 'ambiguous activity')
+        activities[name] = activity
+    for suffix, category in (('.iso.ui.IsoActivity', None), ('.iso.library.IsoLibraryActivity', None),
+                             ('.link.ShellActivity', 'LAUNCHER'), ('.MainActivity', 'LEANBACK_LAUNCHER')):
+        activity = activities.get(APP+suffix)
+        require(activity is not None and activity.get(A+'enabled', 'true') == 'true', 'missing or disabled route')
+        if category is None:
+            require(activity.get(A+'exported') == 'false' and not activity.findall('intent-filter'),
+                    'unexpected ISO entry point')
+            continue
+        require(activity.get(A+'exported') == 'true', 'missing exported launcher')
+        require(any(any(a.get(A+'name') == 'android.intent.action.MAIN' for a in group.findall('action'))
+                    and any(c.get(A+'name') == 'android.intent.category.'+category for c in group.findall('category'))
+                    for group in activity.findall('intent-filter')), 'missing launcher filter')
+    return int(target)
+
+
+def main():
+    try:
+        target = check_manifest(sys.stdin.buffer.read(LIMIT + 1))
+    except (ET.ParseError, ValueError, LookupError, OSError):
+        print('Manifest check failed: expected unified merged release XML.', file=sys.stderr)
+        return 1
+    print(f'{APP}: min SDK 23, target SDK {target}; optional features, launchers and ISO exports checked.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

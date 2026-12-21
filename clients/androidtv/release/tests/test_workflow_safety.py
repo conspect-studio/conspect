@@ -12,6 +12,49 @@ WORKFLOW = ROOT / ".github/workflows/android-release.yml"
 
 
 class AndroidReleaseWorkflowSafetyTests(unittest.TestCase):
+    def test_android_ci_requires_iso_host_checks_without_skips(self):
+        job = yaml.safe_load(WORKFLOW.with_name('ci.yml').read_text(encoding='utf-8'))['jobs']['android-tv']
+        checks = [s for s in job['steps'] if 'test_*iso*.py' in s.get('run', '')]
+        self.assertEqual(len(checks), 1)
+        step = checks[0]
+        self.assertNotIn('if', step)
+        self.assertFalse(step.get('continue-on-error', False))
+        self.assertIn('apt-get install -y --no-install-recommends ffmpeg', step['run'])
+        self.assertIn("discover('scripts', 'test_*iso*.py')", step['run'])
+        self.assertIn('result.testsRun == 0', step['run'])
+        self.assertIn('result.skipped', step['run'])
+        self.assertIn('not result.wasSuccessful()', step['run'])
+
+    def test_each_unsigned_build_checks_its_own_merged_manifest(self):
+        guard = ('python3 -B scripts/inspect_iso_manifest.py < '
+                 'app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml')
+        for filename, job, count in (("ci.yml", "android-tv", 2), ("android-release.yml", "build", 1)):
+            with self.subTest(workflow=filename):
+                config = yaml.safe_load(WORKFLOW.with_name(filename).read_text(encoding="utf-8"))["jobs"][job]
+                self.assertEqual(config["defaults"]["run"]["working-directory"], "clients/androidtv")
+                builds = 0
+                for step in config["steps"]:
+                    lines = step.get("run", "").splitlines()
+                    for index, line in enumerate(lines):
+                        if line.strip().endswith("bundleRelease"):
+                            builds += 1
+                            self.assertEqual(lines[index + 1].strip(), guard)
+                self.assertEqual(builds, count)
+
+    def test_android_builds_require_existing_sdk_approval(self):
+        for filename, job in (("ci.yml", "android-tv"), ("android-release.yml", "build")):
+            with self.subTest(workflow=filename, job=job):
+                steps = yaml.safe_load(WORKFLOW.with_name(filename).read_text(encoding="utf-8"))["jobs"][job]["steps"]
+                scripts = [step.get("run", "") for step in steps]
+                self.assertNotIn("--licenses", "\n".join(scripts))
+                install, = [script for script in scripts if "sdkmanager" in script]
+                self.assertNotRegex(install, r"\byes\s*\|")
+                self.assertRegex(install, r'"\$sdkm" --install [^\n]+< /dev/null')
+                for package in ("platforms/android-37.0", "build-tools/36.0.0"):
+                    self.assertIn(package, install)
+                self.assertIn('test -f "$ANDROID_HOME/$package/source.properties" ||', install)
+                self.assertIn("exit 1", install)
+
     def test_release_runs_share_one_concurrency_group(self):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         concurrency = workflow.get("concurrency")

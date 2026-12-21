@@ -133,10 +133,10 @@ class IsoActivity : Activity() {
         startActivity(Intent().setClassName(this, "studio.conspect.cast.tv.iso.library.IsoLibraryActivity"))
     }
 
-    private fun freeSpace(bytes: Long?, audio: Boolean): String {
+    private fun freeSpace(bytes: Long?, audio: Boolean, budget: Long? = bytes): String {
         val free = if (bytes == null || bytes < 0) "Storage unavailable"
             else Formatter.formatShortFileSize(this, bytes) + " free"
-        return "$free   ·   ${estimate(bytes, audio)}"
+        return "$free   ·   ${estimate(budget, audio)}"
     }
 
     private fun showSetup() {
@@ -289,11 +289,13 @@ class IsoActivity : Activity() {
             preview = null
             val surface = texture.output
             val before = controller.state
-            if (reason == IsoReason.STOPPED && surface?.isValid == true &&
+            // Snapshot the attached preview's display before asynchronous storage and camera work.
+            val rotation = texture.display?.rotation
+            if (reason == IsoReason.STOPPED && surface?.isValid == true && rotation != null &&
                 gate.handoff(foreground(), missing() == null, controller.busy)) {
                 // start() publishes synchronously on main, or returns unchanged if declined.
                 // Ignore its initial observer callback until we know this Surface has an owner.
-                controller.start(lens.id, audio, { gate.enabled && unlocked() }, surface)
+                controller.start(lens.id, audio, { gate.enabled && unlocked() }, surface, rotation)
                 val after = controller.state
                 if (after !== before) {
                     sent = after.active
@@ -330,9 +332,9 @@ class IsoActivity : Activity() {
                 if (s != lastSecond) {
                     lastSecond = s
                     clock.text = String.format(Locale.ROOT, "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
-                    val bytes = controller.freshFreeBytes()
-                    val low = bytes != null && IsoCapacity.secondsLeft(bytes, audio) < 60
-                    space.text = freeSpace(bytes, audio)
+                    val storage = controller.freshStorage()
+                    val low = storage != null && IsoCapacity.secondsLeft(storage.budgetBytes, audio) < 60
+                    space.text = freeSpace(storage?.freeBytes, audio, storage?.budgetBytes)
                     space.setTextColor(if (low) AMBER else WHITE)
                     warning.visibility = if (low) View.VISIBLE else View.GONE
                     if (low && !lowAnnounced) {

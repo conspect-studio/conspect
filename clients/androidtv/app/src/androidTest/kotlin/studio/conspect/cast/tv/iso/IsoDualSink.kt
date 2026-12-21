@@ -125,7 +125,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
         }
     }
 
-    fun detach() {
+    fun detach(revoke: () -> Unit = { live.stop() }) {
         check(detached.count == 1L)
         if (consumerLoss) {
             stage("dual-consumer-loss")
@@ -133,8 +133,13 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
             check(detached.await(15, SECONDS) && lostAt.get() >= 10)
         } else {
             stage("dual-detach")
-            instrumentation.runOnMainSync { live.stop() }
+            instrumentation.runOnMainSync { revoke() }
         }
+        awaitDetached()
+    }
+
+    /** A lifecycle stop must retire the source by itself. Do not inject a second stop. */
+    fun awaitDetached() {
         check(!live.acceptingFrames && detached.await(15, SECONDS) && confirmed.get())
         // The first MP4 frame cannot predate begin(). This overestimates the detach offset on the clip timeline.
         detachUs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1000
@@ -162,6 +167,11 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
     fun decodedCount(): Int {
         assertGate(true)
         return checkNotNull(encoder).decodedFrames
+    }
+
+    fun submittedCount(): Int {
+        assertGate(true)
+        return checkNotNull(encoder).submittedFrames
     }
 
     fun verifyReverseClosed(file: File): String {
@@ -199,7 +209,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
             try {
                 decoder.configure(format, null, null, 0)
                 decoder.start()
-                val (count, lastUs) = decodeLate(extractor, decoder)
+                val (count, lastUs) = decodeLate(extractor, decoder, indexedPictures(file))
                 check(lastUs <= clip.durationUs)
                 checkQuiet()
                 instrumentation.sendStatus(2, Bundle().apply {
@@ -217,11 +227,16 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
     }
 
     // Decode from the first sync sample, not a nearest-frame seek that could return an earlier frame.
-    private fun decodeLate(extractor: MediaExtractor, decoder: MediaCodec): Pair<Int, Long> {
+    private fun decodeLate(extractor: MediaExtractor, decoder: MediaCodec, indexed: String?): Pair<Int, Long> {
         val firstUs = extractor.sampleTime
         check(firstUs >= 0)
         val deadline = SystemClock.elapsedRealtime() + 45_000
         val info = MediaCodec.BufferInfo()
+        // Match by PTS, not submission order: AVC may contain reordered pictures.
+        // Two good late frames alone would miss a dropped picture elsewhere.
+        val pending = mutableSetOf<Long>()
+        var submitted = 0L
+        var previousOutput = -1L
         var eos = false
         var lastUs = -1L
         var count = 0
@@ -234,7 +249,10 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
                         decoder.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         eos = true
                     } else {
-                        decoder.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
+                        val time = extractor.sampleTime
+                        check(size > 0 && time >= 0 && pending.add(time))
+                        decoder.queueInputBuffer(index, 0, size, time, 0)
+                        submitted++
                         extractor.advance()
                     }
                 }
@@ -242,16 +260,22 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
             val output = decoder.dequeueOutputBuffer(info, 10_000)
             if (output < 0) continue
             try {
-                val pts = info.presentationTimeUs - firstUs
-                if (info.size > 0 && pts >= detachUs + 1_000_000 && pts > lastUs) {
+                if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                    val time = info.presentationTimeUs
+                    check(time > previousOutput && pending.remove(time))
+                    previousOutput = time
                     checkNotNull(decoder.getOutputImage(output)).use { image ->
                         check(image.cropRect.width() == 1280 && image.cropRect.height() == 720)
                         check(image.planes.first().buffer.hasRemaining())
                     }
-                    count++
-                    lastUs = pts
+                    val pts = time - firstUs
+                    if (pts >= detachUs + 1_000_000 && pts > lastUs) {
+                        count++
+                        lastUs = pts
+                    }
                 }
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                    check(eos && pending.isEmpty() && accountsForVideo(indexed, submitted))
                     check(count >= 2)
                     return count to lastUs
                 }

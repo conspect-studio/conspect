@@ -17,11 +17,17 @@ internal class SecondaryAvcProof : AutoCloseable {
     private var key = false
     private var decoder: MediaCodec? = null
     private val decodedInfo = MediaCodec.BufferInfo()
+    // This probe disables B-frames. Check the emitted prefix against actual camera
+    // submissions, not just the decoder against whatever the encoder returned.
+    // A stopped consumer may abandon buffered tail frames; never drain to transmit.
+    private val awaitingEncode = java.util.ArrayDeque<Long>()
     private val pending = java.util.ArrayDeque<Long>()
     private var firstDecoded = -1L
     @Volatile var decodedSpanUs = 0L
         private set
     @Volatile var decodedFrames = 0
+        private set
+    @Volatile var submittedFrames = 0
         private set
     @Volatile var frames = 0
         private set
@@ -57,8 +63,15 @@ internal class SecondaryAvcProof : AutoCloseable {
                 1280 / divisor, 720 / divisor)
         }
         val first = originNs ?: image.timestamp.also { originNs = it }
+        val pts = (image.timestamp - first) / 1000
         // If stopped, release the held input with the codec at shutdown, never enqueue it.
-        if (active()) codec.queueInputBuffer(index, 0, 1280 * 720 * 3 / 2, (image.timestamp - first) / 1000, 0)
+        if (active()) {
+            check(awaitingEncode.size < 32)
+            // Publish before queueing so a concurrent snapshot includes any in-flight submission.
+            submittedFrames++
+            codec.queueInputBuffer(index, 0, 1280 * 720 * 3 / 2, pts, 0)
+            awaitingEncode.addLast(pts)
+        }
         drain(active)
     }
 
@@ -83,6 +96,7 @@ internal class SecondaryAvcProof : AutoCloseable {
                     check(bytes.remaining() == info.size)
                     if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0) key = true
                     check(key && info.presentationTimeUs > previousUs)
+                    check(info.presentationTimeUs == awaitingEncode.removeFirst())
                     previousUs = info.presentationTimeUs
                     frames++
                     if (!active()) return
@@ -126,6 +140,7 @@ internal class SecondaryAvcProof : AutoCloseable {
                 }
                 if (firstDecoded < 0) firstDecoded = pts
                 decodedSpanUs = pts - firstDecoded
+                check(decodedFrames < submittedFrames)
                 decodedFrames++
             } finally {
                 receiver.releaseOutputBuffer(index, false)

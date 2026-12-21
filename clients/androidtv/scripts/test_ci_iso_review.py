@@ -29,12 +29,18 @@ class ReviewTests(unittest.TestCase):
 
     def test_only_complete_label_checked_screenshot_sequence_and_no_media(self):
         device = Mock()
-        names = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable']
+        library = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable']
+        prior = library + ['choice-off', 'choice-live-mic', 'choice-record-mic', 'choice-mic-only']
+        names = prior + ['active-both', 'active-mic-only', 'active-saving', 'active-file-only']
         start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
         body = ''.join(f'INSTRUMENTATION_STATUS: iso_review={name}\nINSTRUMENTATION_STATUS_CODE: 2\n' for name in names)
         end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
         good = start + body + end
-        for bad in (good.replace('cancel', 'other'), good.replace('CODE: 0', 'CODE: -3'), start + end, good + good):
+        old = start + ''.join(f'INSTRUMENTATION_STATUS: iso_review={name}\nINSTRUMENTATION_STATUS_CODE: 2\n' for name in library) + end
+        incomplete = start + ''.join(f'INSTRUMENTATION_STATUS: iso_review={name}\nINSTRUMENTATION_STATUS_CODE: 2\n' for name in prior) + end
+        for bad in (old, incomplete, good.replace('active-saving', 'active-both'),
+                    good.replace('choice-live-mic', 'choice-record-mic'), good.replace('cancel', 'other'),
+                    good.replace('CODE: 0', 'CODE: -3'), start + end, good + good):
             device.shell.return_value = bad
             with self.assertRaises(es.Fail):
                 iso.instrument_review(device, Path('.'), 'phone')

@@ -67,7 +67,11 @@ object LinkMachine {
         is LinkEvent.Stop -> stop(s, e.reason)
         is LinkEvent.ClearDenial -> Transition(s.copy(denied = s.denied - e.key))
         is LinkEvent.Revoked -> revoke(s, e.instanceIds, e.approvalIds)
-        LinkEvent.Booted -> Transition(s.copy(active = null)) // no sensor, no resume, nothing started
+        // Only durable link information survives boot. Presence, pending offers,
+        // review evidence and capture choices belong to the previous session.
+        LinkEvent.Booted -> Transition(LinkState(
+            grant = s.grant, denied = s.denied, revokedApprovals = s.revokedApprovals,
+        ))
         LinkEvent.Forget -> forget(s)
     }
 
@@ -127,15 +131,19 @@ object LinkMachine {
         val g = s.grant
         val chosen = s.selected.filter { it.instanceId == e.instanceId }.map { it.kind }.toSet()
         return when {
-            s.active != null -> refuse(s, Refusal.BUSY)
+            // An expansion hides the live controls even on the pending card after Back.
+            // Do not honor a delayed Start against the previous grant during review.
+            s.active != null || (g != null && s.offer != null) -> refuse(s, Refusal.BUSY)
             !e.foreground -> refuse(s, Refusal.NOT_FOREGROUND)
             g == null -> refuse(s, Refusal.NOT_GRANTED)
             chosen.isEmpty() -> refuse(s, Refusal.NOTHING_SELECTED)
             chosen.any { it.right !in g.rightsOf(e.instanceId) } -> refuse(s, Refusal.NOT_GRANTED)
             // First slice: a share always includes the camera; microphone alone is deferred. Mic stays optional beside it.
             SourceKind.CAMERA !in chosen -> refuse(s, Refusal.CAMERA_REQUIRED)
-            SourceKind.CAMERA !in s.inventory.sources -> refuse(s, Refusal.UNAVAILABLE)
-            SourceKey(e.instanceId, SourceKind.CAMERA) in s.denied -> refuse(s, Refusal.DENIED)
+            // Recheck the entire requested set at Start, even if selection is stale.
+            // An optional microphone is not optional once explicitly selected.
+            chosen.any { it !in s.inventory.sources } -> refuse(s, Refusal.UNAVAILABLE)
+            chosen.any { SourceKey(e.instanceId, it) in s.denied } -> refuse(s, Refusal.DENIED)
             else -> Transition(s.copy(active = ActiveShare(e.instanceId, chosen)), listOf(LinkEffect.StartCapture(e.instanceId, chosen)))
         }
     }

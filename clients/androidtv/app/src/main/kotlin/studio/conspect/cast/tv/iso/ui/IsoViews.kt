@@ -88,6 +88,11 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
     }
     fun top() { scroll.post { scroll.scrollTo(0, 0) } }
 
+    fun pinnedStatus() = box().also {
+        it.setPadding(dp(20), dp(8), dp(20), dp(8))
+        actions.addView(it, 0, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+    }
+
     private fun shape(fill: Int, stroke: Int = EDGE, radius: Int = 14, width: Int = 1) =
         GradientDrawable().apply {
             setColor(fill)
@@ -95,7 +100,7 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
             setStroke(dp(width), stroke)
         }
 
-    private fun states(fill: Int, border: Int, radius: Int) = StateListDrawable().apply {
+    internal fun states(fill: Int, border: Int, radius: Int) = StateListDrawable().apply {
         addState(intArrayOf(android.R.attr.state_focused), shape(fill, Color.WHITE, radius, 3))
         addState(intArrayOf(android.R.attr.state_pressed), shape(EDGE, BLUE, radius, 2))
         addState(intArrayOf(), shape(fill, border, radius))
@@ -145,8 +150,11 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
             minHeight = dp(if (link) 48 else 54)
             setPadding(dp(6), dp(9), dp(6), dp(9))
             isEnabled = enabled
-            setOnClickListener { action() }
+            setOnClickListener { if (it.acceptsInput()) action() }
         }, gap, weight)
+
+    // A queued performClick can outlive the setup screen or an individual replaced button.
+    private fun View.acceptsInput() = isAttachedToWindow && isShown && isEnabled
 
     /** The timer and Stop live outside the scrolling preview and details, even at large type. */
     fun recordingBanner(): Pair<TextView, TextView> {
@@ -166,12 +174,12 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
     }
 
     private var primaryButton: Button? = null
-    fun primary(label: String, enabled: Boolean = true, color: Int = BLUE, action: () -> Unit): Button {
+    fun primary(label: String, enabled: Boolean = true, color: Int = BLUE, focus: Boolean = true, action: () -> Unit): Button {
         primaryButton?.let(actions::removeView)
         val button = button(actions, label, color, enabled, 0, action = action)
         primaryButton = button
         (button.layoutParams as LayoutParams).setMargins(dp(20), dp(6), dp(20), dp(16))
-        if (enabled && !root.isInTouchMode) button.requestFocus()
+        if (enabled && focus && !root.isInTouchMode) button.requestFocus()
         return button
     }
 
@@ -214,7 +222,12 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
             }
         }
         buttons.forEachIndexed { index, button ->
-            button.setOnClickListener { select(index); update(index) }
+            button.setOnClickListener {
+                if (it.acceptsInput()) {
+                    select(index)
+                    update(index)
+                }
+            }
             button.setOnKeyListener { _, key, event ->
                 val other = when (key) {
                     KeyEvent.KEYCODE_DPAD_LEFT -> index - 1
@@ -249,6 +262,11 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
             note.text = if (on) "Audio will start with recording, not preview." else "No audio track will be saved."
         }
         explain(checked)
-        toggle.setOnCheckedChangeListener { _, on -> explain(on); changed(on) }
+        toggle.setOnCheckedChangeListener { view, on ->
+            if (view.acceptsInput()) {
+                explain(on)
+                changed(on)
+            }
+        }
     }
 }

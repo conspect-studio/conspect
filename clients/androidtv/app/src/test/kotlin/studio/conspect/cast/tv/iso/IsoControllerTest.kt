@@ -6,6 +6,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import studio.conspect.cast.tv.iso.camera.IsoReason
 import studio.conspect.cast.tv.iso.camera.IsoResult
+import studio.conspect.cast.tv.iso.camera.MicBuffer
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import java.util.ArrayDeque
 
@@ -18,6 +19,7 @@ class IsoControllerTest {
     private var readFails = false
     private var clock = 42L
     private var allowed = true
+    private var audioAllowed = true
     private var visible = true
     private var valid = true
     private var covered: () -> Boolean = { true }
@@ -31,8 +33,8 @@ class IsoControllerTest {
         }
     }
     private val controller by lazy {
-        IsoController({ store }, { check(!readFails); free }, { allowed }, { clock }, { disk.add(it) }, { main.add(it) },
-            { timers.add(it) }, audioCovered = { covered() }) { options, started, finished ->
+        IsoController({ store }, { check(!readFails); free }, { allowed && (!it || audioAllowed) }, { clock }, { disk.add(it) }, { main.add(it) },
+            { timers.add(it) }, audioCovered = { covered() }, micOnlyPermitted = { audioAllowed }) { options, started, finished ->
             val session = Session(options, started, finished)
             sessions.add(session)
             object : IsoStop {
@@ -48,18 +50,28 @@ class IsoControllerTest {
 
     private var stops = mutableListOf<IsoReason>()
     private var sharedDone: ((BothResult) -> Unit)? = null
+    private lateinit var writerFailed: () -> Unit
+    private lateinit var micReleased: () -> Unit
+    private lateinit var captureAllowed: () -> Boolean
     private var handoff: ((BothResult) -> Unit)? = null
     private var canDetach = true
+    private var retireDeniedMic: () -> Boolean = { false }
+    private var cameraClosed = false
     private lateinit var inputs: IsoClipStore.SharedTake
     private var joins = 0
-    private fun both() {
-        controller.startBoth("0", { visible }, BothCapture { camera, take, enabled, started, done ->
+    private fun both(): TakeStops? {
+        return controller.startBoth("0", { visible }, BothCapture { camera, take, enabled, started, failed, released, done ->
             check(camera == "0")
             check(enabled())
             inputs = take
             sharedDone = done
+            writerFailed = failed
+            micReleased = released
+            captureAllowed = enabled
             started()
             object : IsoStop {
+                override fun cameraClosedCleanly() = cameraClosed
+                override fun stopDeniedMicKeepingVideo() = retireDeniedMic()
                 override fun request(reason: IsoReason) { stops.add(reason) }
                 override fun stopIsoKeepingLive(saved: (BothResult) -> Unit): Boolean {
                     if (!canDetach) return false
@@ -79,6 +91,254 @@ class IsoControllerTest {
             joins++
             out.writeText(v.readText() + a.readText())
         })
+    }
+
+    @Test fun cameraGrantNoLongerNeededOnlyAfterCleanCameraCloseDuringHandoff() {
+        both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        allowed = false
+        assertFalse(captureAllowed())
+        cameraClosed = true
+        controller.permissionsChanged()
+        assertTrue(stops.isEmpty() && captureAllowed())
+        visible = false; assertFalse(captureAllowed()); visible = true
+        finishBoth(partial = true); drain()
+        assertTrue(captureAllowed())
+        audioAllowed = false; controller.permissionsChanged()
+        assertFalse(captureAllowed())
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(); drain(); assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+    }
+
+    @Test fun cameraCloseWithoutHandoffDoesNotRelaxCaptureChecks() {
+        both(); drain(); cameraClosed = true; allowed = false
+        assertFalse(captureAllowed()); controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+    }
+
+    @Test fun outdatedStopsCannotAffectAnotherTakeOrBindToBusyRecorder() {
+        val old = checkNotNull(both())
+        assertNull(both()); drain()
+        old.all(); finishBoth(); drain()
+        val next = checkNotNull(both()); drain()
+        assertFalse(old.recording())
+        old.lastSecondary(); old.all()
+        assertTrue(controller.state.recording)
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        assertTrue(next.recording())
+        old.lastSecondary(); old.all()
+        assertEquals(1, stops.size)
+        next.lastSecondary(); next.lastSecondary()
+        assertEquals(2, stops.size)
+        finishBoth(partial = true); finishBoth(); drain()
+        assertFalse(controller.busy)
+    }
+
+    @Test fun stopRecordingAfterExplicitSharingStopSavesWithoutAReplacementRoute() {
+        canDetach = false
+        val controls = BothControls(checkNotNull(both()), {}, {}, shareMic = true)
+        drain()
+        controls.stopMic()
+        assertFalse(controls.stopRecording()) // A rejected handoff must not cut surviving video.
+        assertTrue(stops.isEmpty() && controller.state.recording)
+        controls.stopVideo()
+        assertTrue(stops.isEmpty() && controller.state.recording)
+        assertTrue(controls.stopRecording())
+        assertFalse(controls.stopRecording())
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        assertNull(handoff)
+        finishBoth(); drain()
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+        assertEquals(IsoClipStore.Status.COMPLETE, store.list().single().status)
+        assertFalse(controls.stopRecording())
+        both(); drain()
+        assertFalse(controls.stopRecording())
+        assertTrue(controller.state.recording)
+        controller.stop(); finishBoth(); drain()
+    }
+
+    @Test fun lastSecondaryLeavesRecordingAloneButClosesAfterAutomaticHandoff() {
+        val controls = checkNotNull(both()); drain()
+        controls.lastSecondary()
+        assertTrue(stops.isEmpty() && controller.state.recording)
+        writerFailed()
+        assertFalse(controller.state.recording)
+        controls.lastSecondary()
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        finishBoth(ready = false, partial = true); finishBoth(); drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertFalse(controller.busy)
+    }
+
+    @Test fun confirmedMicCutoffDuringRecordingRequiresFailedFileHandoffAndNeverRestartsAudio() {
+        both(); drain()
+        var revoked = false
+        retireDeniedMic = { revoked = true; true }
+        audioAllowed = false
+        controller.permissionsChanged()
+        assertTrue(revoked && stops.isEmpty() && !controller.state.recording)
+        assertFalse(captureAllowed()) // combined predicate stays denied until actual release
+        micReleased()
+        assertTrue(captureAllowed() && !controller.state.microphone)
+        audioAllowed = true; controller.permissionsChanged()
+        assertFalse(controller.state.microphone)
+        finishBoth(partial = true); drain()
+        assertEquals(0, joins)
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertTrue(controller.state.active && stops.isEmpty())
+        allowed = false; controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(); drain(); assertFalse(controller.busy)
+    }
+
+    @Test fun deniedMicrophoneNeverOverridesCameraLossOrRejectedHandoff() {
+        both(); drain()
+        retireDeniedMic = { fail("camera already denied"); false }
+        allowed = false; audioAllowed = false; controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(ready = false); drain()
+        allowed = true; audioAllowed = true; both(); drain()
+        retireDeniedMic = { true }
+        canDetach = false; audioAllowed = false; controller.permissionsChanged()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST, IsoReason.PERMISSION_LOST), stops)
+        finishBoth(); drain(); assertEquals(0, joins)
+    }
+
+    @Test fun deniedMicDuringSealedDrainCannotPublishEvenIfVideoFinalizes() {
+        deniedAfterSeal(published = false)
+    }
+
+    @Test fun deniedLiveMicAfterPublicationCannotInvalidateSavedFileOrRestart() {
+        deniedAfterSeal(published = true)
+    }
+
+    private fun deniedAfterSeal(published: Boolean) {
+        val take = checkNotNull(both()); drain()
+        val mic = MicBuffer(withIso = true, withLive = true, elapsed = { 0L }) { null }
+        val pcm = ShortArray(960) { 12 }
+        val controls = BothControls(take, {}, mic::stopLive, shareMic = true)
+        retireDeniedMic = {
+            mic.stop(IsoReason.PERMISSION_LOST)
+            controls.stopMic()
+            controls.videoRequested
+        }
+        assertTrue(mic.start() && mic.offer(pcm, pcm.size))
+        assertTrue(controls.stopRecording())
+        assertEquals(960L, mic.sealIso())
+        if (published) {
+            assertEquals(960, mic.pollIso(pcm)?.count)
+            mic.stopIso()
+            finishBoth(partial = true); drain()
+            assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+            assertNotNull(controller.state.clipId)
+        }
+        val id = controller.state.clipId
+        assertTrue(mic.liveAllowed())
+        audioAllowed = false
+        repeat(2) { controller.permissionsChanged() }
+        assertFalse(controls.micRequested)
+        assertTrue(controls.videoRequested && stops.isEmpty())
+        assertTrue(controller.state.microphone) // Not proof of sensor release yet.
+        audioAllowed = true; controller.permissionsChanged()
+        assertFalse(mic.liveAllowed() || mic.offer(pcm, pcm.size))
+        assertNull(mic.poll(pcm)); assertNull(mic.pollIso(pcm))
+        if (!published) {
+            assertEquals(IsoReason.PERMISSION_LOST, mic.isoReason)
+            writerFailed()
+            finishBoth(partial = true); drain()
+        }
+        micReleased()
+        assertFalse(controller.state.microphone)
+        assertTrue(controller.state.active && stops.isEmpty())
+        val expected = if (published) IsoOutcome.SAVED else IsoOutcome.FAILED
+        assertEquals(expected, controller.state.outcome)
+        assertEquals(id, controller.state.clipId)
+        controls.stopVideo()
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        sharedDone!!(BothResult(IsoResult(inputs.video, IsoReason.STOPPED, true), false) { _, _, _ -> fail() })
+        drain()
+        assertFalse(controller.busy)
+        assertEquals(expected, controller.state.outcome)
+        assertEquals(id, controller.state.clipId)
+        assertEquals(if (published) 1 else 0, joins)
+    }
+
+    @Test fun confirmedAudioReleaseBeforePublicationLeavesOnlyVideoPermissionRequired() {
+        both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        micReleased(); micReleased()
+        audioAllowed = false; controller.permissionsChanged()
+        assertTrue(captureAllowed() && stops.isEmpty())
+        finishBoth(partial = true); drain()
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+        assertFalse(controller.state.microphone)
+        visible = false; assertFalse(captureAllowed())
+        visible = true; allowed = false; controller.permissionsChanged()
+        assertFalse(captureAllowed())
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(); drain(); assertFalse(controller.busy)
+    }
+
+    @Test fun microphoneMayCloseAfterSaveButNeverChangesTheNextTake() {
+        both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        finishBoth(partial = true); drain()
+        assertTrue(controller.state.microphone)
+        val late = micReleased
+        late(); assertFalse(controller.state.microphone)
+        audioAllowed = false; controller.permissionsChanged()
+        assertTrue(stops.isEmpty() && captureAllowed())
+        controller.stop(); finishBoth(); drain()
+        audioAllowed = true; both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        late(); assertTrue(controller.state.microphone)
+        audioAllowed = false; controller.permissionsChanged()
+        assertFalse(captureAllowed())
+        assertEquals(listOf(IsoReason.STOPPED, IsoReason.PERMISSION_LOST), stops)
+        finishBoth(ready = false); drain()
+    }
+
+    @Test fun prematureReleaseCannotRelaxAnActiveRecordingGrant() {
+        both(); drain(); micReleased()
+        assertTrue(controller.state.microphone && controller.state.recording)
+        audioAllowed = false; controller.permissionsChanged()
+        assertFalse(captureAllowed())
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        finishBoth(ready = false); drain()
+    }
+
+    @Test fun brokenWriterStopsOnlyRecordingAndNeverPublishesSilentFallback() {
+        both(); drain(); writerFailed()
+        assertTrue(stops.isEmpty())
+        assertFalse(controller.state.recording)
+        assertTrue(controller.busy && controller.state.active)
+        writerFailed()
+        finishBoth(partial = true); drain() // Even a later optimistic result cannot override the fault.
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertEquals(0, joins)
+        assertTrue(store.list().isEmpty() && controller.busy && stops.isEmpty())
+        controller.foregroundLost(); finishBoth(); drain()
+        assertEquals(listOf(IsoReason.FOREGROUND_LOST), stops)
+        assertFalse(controller.busy)
+    }
+
+    @Test fun rejectedWriterFaultHandoffStopsOnceAndIgnoresOldSignal() {
+        both(); drain(); canDetach = false
+        val stale = writerFailed
+        stale(); stale(); finishBoth(); drain()
+        assertEquals(listOf(IsoReason.ERROR), stops)
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertEquals(0, joins)
+        both(); drain(); stale()
+        assertTrue(controller.state.recording)
+        controller.stop(); finishBoth(); drain()
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+    }
+
+    @Test fun failureDuringSealDoesNotRevokeHealthySecondaryConsumers() {
+        both(); drain(); assertTrue(controller.stopIsoKeepingLive())
+        writerFailed(); finishBoth(partial = true); drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertTrue(controller.busy && stops.isEmpty())
+        assertEquals(0, joins)
+        controller.stop(); finishBoth(); drain()
+        assertFalse(controller.busy)
     }
 
     @Test fun isoFirstPublishesOnceAndKeepsControllerUntilLiveEnds() {
@@ -157,14 +417,83 @@ class IsoControllerTest {
         assertFalse(inputs.video.exists() || inputs.audio.exists())
     }
 
+    @Test fun bothReportsMeasuredFreeBytesNotTheReducedRecordingBudget() {
+        both(); drain()
+        free = IsoCapacity.STOP_AT + 240_000_000L
+        timers.remove().run(); drain()
+        assertEquals(free, controller.freshFreeBytes())
+        val initial = IsoCapacity.STOP_AT + (240_000_000L - IsoCapacity.HEADROOM) / 2
+        assertEquals(initial, controller.freshStorage()?.budgetBytes)
+        java.io.RandomAccessFile(inputs.video, "rw").use { it.setLength(6_000_000) }
+        java.io.RandomAccessFile(inputs.audio, "rw").use { it.setLength(2_000_000) }
+        free -= 8_000_000
+        timers.remove().run(); drain()
+        assertEquals(free, controller.freshStorage()?.freeBytes)
+        assertEquals(initial - 8_000_000, controller.freshStorage()?.budgetBytes)
+        clock += 3001
+        assertNull(controller.freshStorage())
+    }
+
     @Test fun bothWatchReservesGrowingCopyAndFinalizesLowSpace() {
         both(); drain()
+        canDetach = false // No live consumer left: the ordinary Stop is still mandatory.
         java.io.RandomAccessFile(inputs.video, "rw").use { it.setLength(20L * 1024 * 1024) }
         free = IsoCapacity.RESERVE + 30L * 1024 * 1024
         timers.remove().run(); drain()
         assertEquals(listOf(IsoReason.STOPPED), stops)
         finishBoth(); drain()
         assertEquals(IsoClipStore.Status.LOW_SPACE, store.list().single().status)
+    }
+
+    @Test fun lowSpaceSealsRecordingButKeepsApprovedLiveConsumers() {
+        both(); drain()
+        java.io.RandomAccessFile(inputs.video, "rw").use { it.setLength(20L * 1024 * 1024) }
+        free = IsoCapacity.RESERVE + 30L * 1024 * 1024
+        timers.remove().run(); drain()
+        assertTrue(stops.isEmpty())
+        assertFalse(controller.state.recording)
+        assertNotNull(handoff)
+        finishBoth(partial = true); drain()
+        assertEquals(IsoClipStore.Status.LOW_SPACE, store.list().single().status)
+        assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
+        assertTrue(controller.state.active && controller.busy)
+        controller.stop(); finishBoth(); drain()
+        assertEquals(listOf(IsoReason.STOPPED), stops)
+        assertEquals(1, joins)
+        assertFalse(controller.busy)
+    }
+
+    @Test fun stalledDiskStopsIsoWithoutWaitingOrStoppingLiveAndIgnoresLateCapacity() {
+        both(); drain()
+        timers.remove().run()
+        assertEquals(1, disk.size)
+        clock += 3001
+        timers.remove().run()
+        assertNotNull(handoff)
+        assertFalse(controller.state.recording)
+        assertTrue(stops.isEmpty())
+        finishBoth(partial = true); drain()
+        assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
+        assertTrue(controller.state.active && controller.busy)
+        controller.foregroundLost(); finishBoth(); drain()
+        assertEquals(listOf(IsoReason.FOREGROUND_LOST), stops)
+        assertFalse(controller.busy)
+        assertEquals(1, joins)
+    }
+
+    @Test fun unreadableDiskAndFailedMuxDoNotInvalidateLiveStop() {
+        both(); drain(); readFails = true
+        timers.remove().run(); drain()
+        assertTrue(stops.isEmpty())
+        assertNotNull(handoff)
+        finishBoth(ready = false, partial = true); drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertTrue(controller.state.active && controller.busy)
+        allowed = false; controller.permissionsChanged()
+        finishBoth(ready = false); drain()
+        assertEquals(listOf(IsoReason.PERMISSION_LOST), stops)
+        assertEquals(0, joins)
+        assertFalse(controller.busy)
     }
 
     @Test fun bothCancellationBeforeAndAfterOpeningNeverRecoversBytes() {
@@ -326,6 +655,21 @@ class IsoControllerTest {
         drain()
         assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
         assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
+    }
+
+    @Test fun reservationKeepsOriginalDisplayRotationAcrossBusyStartsAndResetsForNextTake() {
+        for (turn in listOf(1, 3, 2, 0)) {
+            controller.start("0", true, { visible }, displayRotation = turn)
+            controller.start("0", true, { visible }, displayRotation = (turn + 1) % 4)
+            drain()
+            val current = sessions.last()
+            assertEquals(turn, current.options.displayRotation)
+            controller.foregroundLost()
+            current.finish(IsoReason.FOREGROUND_LOST)
+            drain()
+            assertFalse(controller.busy)
+        }
+        assertEquals(listOf(1, 3, 2, 0), sessions.map { it.options.displayRotation })
     }
 
     @Test fun staleCallbacksCannotPublishOrStopAnotherTake() {

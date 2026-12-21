@@ -179,7 +179,8 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
         if with_optional and (tag == "200" or (tag == "100" and form == "tv")):
             mid = [f"{tag}-{RIGHTS_SHOT}", *mid]
         focus = [f"{tag}-focus-reject", f"{tag}-focus-accept"] if form == "tv" else []
-        return [f"{tag}-pending-card", f"{tag}-approval-initial", *mid, f"{tag}-approval-final", *focus, f"{tag}-after-back-pending"]
+        return [f"{tag}-pending-card", f"{tag}-approval-initial", *mid, f"{tag}-approval-final", *focus,
+                f"{tag}-after-back-pending", f"{tag}-reopened-unread"]
 
     names = approval("100")
     if PROFILES[form]["large_text"]:
@@ -558,6 +559,19 @@ def port_free(port: int) -> bool:
             except OSError:
                 pass
     return True
+
+
+MIN_APP_TARGET = 36
+
+
+def apk_target(badging: str) -> int:
+    """Read the packaged app's target, not the compile SDK or AVD image API."""
+    packages = [line for line in badging.splitlines() if line.startswith("package:")]
+    targets = [line for line in badging.splitlines() if line.startswith("targetSdkVersion:")]
+    match = re.fullmatch(r"targetSdkVersion:'([1-9][0-9]{0,2})'", targets[0]) if len(targets) == 1 else None
+    if len(packages) != 1 or not packages[0].startswith(f"package: name='{es.APP_ID}' ") or not match:
+        raise cc.fail("expected one numeric target SDK for the Conspect APK")
+    return int(match.group(1))
 
 
 def release_is_fixture_free(apk: pathlib.Path) -> None:
@@ -1141,6 +1155,16 @@ def approval_ok(width: int, height: int):
     return check
 
 
+def reopened_ok(width: int, height: int):
+    """Only for the long approval fixtures: the first screen cannot earn full credit."""
+    def check(nodes: list[dict]) -> bool:
+        accept, reject = button(nodes, TEXT["accept"]), button(nodes, TEXT["reject"])
+        return bool(accept and reject and not accept["enabled"] and reject["enabled"] and on_screen(accept, width, height)
+                    and on_screen(reject, width, height) and not is_linked(nodes)
+                    and TEXT["approve_title"] in body_texts(nodes) and has_text(nodes, HINT) and not has_text(nodes, TEXT["ready"]))
+    return check
+
+
 def pending_ok(nodes: list[dict]) -> bool:
     return (has_text(nodes, TEXT["pending_title"]) and has_text(nodes, TEXT["pending_status"])
             and button(nodes, TEXT["review"]) is not None and not has_text(nodes, TEXT["approve_title"])
@@ -1327,8 +1351,13 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
         drv.tap(button(nodes, TEXT["review"]))
         drv.read_approval(FIXTURE, tag, scale, rights_frame=rights_frame)
         drv.back()  # Back must leave the approval with the link still pending: never approve
-        drv.shot(f"{tag}-after-back-pending", FIXTURE,
-                 "Back from the approval: pending card, not linked, Accept never pressed", pending_ok)
+        pending = drv.shot(f"{tag}-after-back-pending", FIXTURE,
+                           "Back from the approval: pending card, not linked, Accept never pressed", pending_ok)
+        drv.tap(button(pending, TEXT["review"]))
+        drv.shot(f"{tag}-reopened-unread", FIXTURE,
+                 "Same pending request reopened after Back: read hint visible, Accept disabled", reopened_ok(width, height))
+        drv.back()
+        drv.wait(FIXTURE, pending_ok, "Back from the reopened review should leave the request pending")
 
     cc.set_font_scale(drv.device, "1.0")
     approval_flow(f"{drv.form}-100", "1.0", rights_frame=drv.form == "tv")
@@ -1541,7 +1570,15 @@ def require_input_case(case: dict) -> None:
     repeats = [e for e in events if e["repeat"] > 0]
     if repeats != (downs[1:] if name == "repeat" else []):
         raise cc.fail(f"{where}: delivered repeat flags do not fit the case")
-    if [e for e in events if e["canceled"]] != ([up] if name == "cancel" else []):
+    expected_canceled = [up] if name == "cancel" else []
+    if name == "back" and matched[2]["canceled"]:
+        # API 36 can dispatch a canceled BACK up after platform Back has already
+        # left Accept. Never credit a canceled CENTER up for this interruption.
+        if (events != matched or not same_focus(down, matched[1]) or down["device_id"] != matched[1]["device_id"]
+                or matched[2]["focus"] != "none" or up["focus"] != "none"):
+            raise cc.fail(f"{where}: ambiguous platform Back interruption")
+        expected_canceled = [matched[2]]
+    if [e for e in events if e["canceled"]] != expected_canceled:
         raise cc.fail(f"{where}: delivered cancel flag does not fit the case")
     if outcome is None:
         if case["outcome"] not in ("approval", "linked"):
@@ -1623,6 +1660,11 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
     signed, release = cc.sign_release(sdk, work)
     release_is_fixture_free(signed)
     debug_sha = hashlib.sha256(DEBUG_APK.read_bytes()).hexdigest()
+    aapt = str(sdk / "build-tools" / cc.BUILD_TOOLS / "aapt2")
+    release_target = apk_target(cc.tool(aapt, "dump", "badging", str(signed)))
+    debug_target = apk_target(cc.tool(aapt, "dump", "badging", str(DEBUG_APK)))
+    if release_target != debug_target or release_target < MIN_APP_TARGET:
+        raise cc.fail("APK targets must match and meet the unified mobile floor")
     os.environ["ANDROID_AVD_HOME"] = str(work / "avd")
     (work / "avd").mkdir()
     subprocess.run([str(sdk / "cmdline-tools/latest/bin/avdmanager"), "create", "avd", "-n", f"conspect-{form}-ci",
@@ -1670,8 +1712,9 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
             return ({"accept_input_instrumentation": instrumented} if instrumented else {}) | {
                 "head_sha": head, "run_url": os.environ.get("RUN_URL", ""), "form_factor": form,
                 "observed_device": observed | {"form_matches_app_rule": True}, "launcher": launcher,
-                "release_build": release | {"fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": release_shots},
-                "debug_build": {"variant": DEBUG_VARIANT, "apk_sha256": debug_sha},
+                "release_build": release | {"fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": release_shots,
+                                            "target_sdk": release_target},
+                "debug_build": {"variant": DEBUG_VARIANT, "apk_sha256": debug_sha, "target_sdk": debug_target},
                 "system_image": {"package": profile["image"], "revision": image.get("Pkg.Revision", "")},
                 "emulator_revision": cc.properties(sdk / "emulator/source.properties").get("Pkg.Revision", ""),
                 "device": {"avd_profile": profile["device"], "api": device.shell("getprop", "ro.build.version.sdk"),
@@ -1803,8 +1846,10 @@ def require_builds(record: dict, form: str, shots: dict) -> None:
     """The release claim must be what it says (a fixture-free, non-Play, test-signed release) and the images must match it:
     only the release path shows real activities; every other shot shows the debug-only fixture activity."""
     release, debug = record["release_build"], record["debug_build"]
-    require_typed(release, RELEASE_KEYS, "release_build")
-    require_typed(debug, {"variant": str, "apk_sha256": str}, "debug_build")
+    require_typed(release, RELEASE_KEYS | {"target_sdk": int}, "release_build")
+    require_typed(debug, {"variant": str, "apk_sha256": str, "target_sdk": int}, "debug_build")
+    if not MIN_APP_TARGET <= release["target_sdk"] == debug["target_sdk"] <= 999:
+        raise cc.fail("APK targets must match and meet the unified mobile floor")
     hashes = [release["test_certificate_sha256"], release["unsigned_apk_sha256"], release["signed_apk_sha256"], debug["apk_sha256"]]
     if (release["variant"] != "release" or release["debuggable"] or release["play_build"] or release["signer"] != TEST_SIGNER
             or release["fixture_in_dex_or_manifest"] or debug["variant"] != DEBUG_VARIANT

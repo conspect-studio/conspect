@@ -36,11 +36,16 @@ class OfflineKeyProof {
         for (permission in listOf(android.Manifest.permission.CAMERA, android.Manifest.permission.RECORD_AUDIO)) {
             check(runner.targetContext.checkSelfPermission(permission) != PERMISSION_GRANTED)
         }
-        val level = exercise()
+        val level = DisposableKeyExercise().exercise()
         runner.sendStatus(2, Bundle().apply {
             putString("offline_key", "b721d8a9,$level,opaque,verified,changed-rejected,deleted,stale-rejected")
         })
     }
+
+}
+
+internal class DisposableKeyExercise {
+    private val runner = InstrumentationRegistry.getInstrumentation()
 
     private fun fixture(name: String, digest: String): ByteArray {
         val bytes = runner.context.assets.open("offline-b721d8a9/$name.json").use { it.readBytes() }
@@ -50,7 +55,7 @@ class OfflineKeyProof {
     }
 
     @RequiresApi(31)
-    private fun exercise(): String {
+    fun exercise(): String {
         val proposal = fixture("proposal", "k-V4iTsdxIQTPruEEWUdBQOxHdgDd7Jc9KVTrd1Kavc")
         val decision = fixture("decision", "HbWkokDAv3HORFXKSZ_KVuWGl-3p-jMeK_DqWLgJ_18")
         val alias = "disposable-test-${UUID.randomUUID()}"
