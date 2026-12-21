@@ -839,7 +839,7 @@ fn recovery_gate(codec: multiview_ffmpeg::VideoCodec) -> Option<RecoveryGate> {
 /// ~8 MP@4K libswscale every tick). The software codecs (`mpeg2video`, `libx264`,
 /// `libx265`, `ffv1`, `mjpeg`, …) take planar `YUV420P` as before — required, as
 /// they do not accept NV12 directly.
-fn encoder_input_format(name: &str) -> Pixel {
+pub(crate) fn encoder_input_format(name: &str) -> Pixel {
     // VideoToolbox, like NVENC, ingests NV12 natively (it is the native
     // CVPixelBuffer layout), so the canvas reaches it without a swscale.
     if name.ends_with("_nvenc") || name.ends_with("_videotoolbox") {
@@ -17312,7 +17312,7 @@ pub(crate) fn nv12_to_decoded(image: &Nv12Image) -> Result<DecodedVideoFrame, Pi
 /// copying its planes row-by-row into the freshly-allocated frame's planes
 /// (respecting libav's plane strides, which may be padded). No FFI: this uses
 /// only `ffmpeg-next`'s safe `Video::new`/`data_mut`/`stride` value API.
-fn nv12_to_video(image: &Nv12Image) -> Result<Video, PipelineError> {
+pub(crate) fn nv12_to_video(image: &Nv12Image) -> Result<Video, PipelineError> {
     let w = image.width();
     let h = image.height();
     let mut frame = Video::new(Pixel::NV12, w, h);
