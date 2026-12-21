@@ -1424,6 +1424,91 @@ async fn finish_running_persist_captures_changes_younger_than_the_debounce() {
     );
 }
 
+#[tokio::test]
+async fn operator_restart_is_global_admin_only_and_freezes_once() {
+    const PATH: &str = "/api/v1/commands/restart";
+    let r = rig(BOOT_DOC);
+    let post = |token: &str| post_idem(PATH, token, None);
+    assert_eq!(
+        send(&r.router, post(support::ADMIN_TOKEN)).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = calls.clone();
+    let state = r
+        .state
+        .with_live_apply(
+            multiview_control::LiveApplyCaps::default().with_restart(move || {
+                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            }),
+        );
+    let router = multiview_control::router(state.clone());
+    for token in [
+        OPERATOR_TOKEN,
+        support::VIEWER_TOKEN,
+        support::TALLY_SCOPED_ADMIN_TOKEN,
+    ] {
+        assert_eq!(
+            send(&router, post(token)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let capture=format!("{BOOT_DOC}\n[[sources]]\nid = \"cam\"\nkind = \"device\"\nbackend = \"avfoundation\"\ndevice = \"0\"\n");
+    MultiviewConfig::load_from_toml(&capture)
+        .unwrap()
+        .validate()
+        .unwrap();
+    for unsafe_boot in [capture.as_str(), "not a boot document"] {
+        std::fs::write(&r.boot_path, unsafe_boot).unwrap();
+        assert_eq!(
+            send(&router, post(support::ADMIN_TOKEN)).await.status(),
+            StatusCode::CONFLICT
+        );
+    }
+    std::fs::write(&r.boot_path, BOOT_DOC).unwrap();
+    assert!(!state.accepted_state_frozen());
+    assert_eq!(
+        send(&router, post(support::ADMIN_TOKEN)).await.status(),
+        StatusCode::ACCEPTED
+    );
+    assert!(state.accepted_state_frozen());
+    assert_eq!(
+        send(&router, post(support::ADMIN_TOKEN)).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn checked_final_save_receipts_require_an_actual_fresh_write() {
+    use multiview_control::boot_model::finish_running_persist_checked;
+    let r = rig(BOOT_DOC);
+    let model = r.state.boot_model.as_ref().expect("boot model");
+    let parked = || tokio::spawn(std::future::pending::<()>());
+    recolor_in_a(&r, "#717171").await;
+    let saved = finish_running_persist_checked(parked(), &r.state)
+        .await
+        .expect("fresh final persist");
+    assert_eq!(saved.boot_path(), r.boot_path);
+    assert_eq!(
+        saved.contents(),
+        std::fs::read_to_string(model.active_path()).unwrap()
+    );
+    assert!(saved.contents().contains("#717171"));
+    // An earlier valid file does not prove a later shutdown succeeded.
+    let mut missing = r.state.clone();
+    missing.boot_model = None;
+    assert!(finish_running_persist_checked(parked(), &missing)
+        .await
+        .is_err());
+    std::fs::rename(model.active_path(), model.state_dir().join("previous.toml")).unwrap();
+    std::fs::create_dir(model.active_path()).unwrap();
+    assert!(finish_running_persist_checked(parked(), &r.state)
+        .await
+        .is_err());
+}
+
 /// Fail-soft: a state whose stores do not compose (no working layout) warns
 /// and writes nothing — the persister never crashes and never wedges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

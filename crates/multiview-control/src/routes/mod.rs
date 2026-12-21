@@ -894,6 +894,112 @@ async fn cmd_stop(
     submit_accepted(&state, &idem, |op| Command::Stop { op })
 }
 
+// Accepted intent outranks the active snapshot. A device can appear there
+// without ever having been adopted. Check the real boot file too, not just
+// the original Loaded snapshot. No configuration contents in the response.
+fn restart_inputs_safe(path: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(boot) = multiview_config::MultiviewConfig::load_from_toml(&text) else {
+        return false;
+    };
+    let Ok(desired) = crate::boot_model::load_desired(path) else {
+        return false;
+    };
+    boot.validate().is_ok()
+        && !boot
+            .sources
+            .iter()
+            .chain(desired.iter().flat_map(|d| &d.config.sources))
+            .any(|s| matches!(s.kind, multiview_config::SourceKind::Device { .. }))
+}
+
+/// Class 2: request a supervised, tick-boundary engine restart.
+#[cfg_attr(feature="openapi", utoipa::path(
+    post, path="/api/v1/commands/restart", tag="commands",
+    responses(
+        (status=202,description="Restart accepted; engine output will be interrupted. Reconnect after supervisor restart.",body=AcceptedBody),
+        (status=401,description="Credentials required",body=Problem),
+        (status=403,description="Unscoped administrator required",body=Problem),
+        (status=409,description="Exit underway, capture active or new starts blocked",body=Problem),
+        (status=503,description="No supervised restart capability",body=Problem)
+    )
+))]
+pub(crate) async fn cmd_restart(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> ControlResult<Response> {
+    principal.role.require(Action::Administer)?;
+    require_unscoped_for_whole_system(&principal)?;
+    let (Some(request), Some(model)) = (&state.live_apply.restart, &state.boot_model) else {
+        return Ok(Problem::new(
+            503,
+            "restart_unavailable",
+            "Supervised restart is unavailable",
+        )
+        .into_response());
+    };
+    if state
+        .licence
+        .store
+        .status()
+        .is_some_and(|s| s.blocks_new_instances)
+    {
+        return Ok(Problem::new(409, "lease_expired", BLOCK_NEW_INSTANCE_REASON).into_response());
+    }
+    let _mutation = state.lock_config_mutation().await;
+    let path = model.boot_path().to_owned();
+    if !tokio::task::spawn_blocking(move || restart_inputs_safe(&path))
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(Problem::new(
+            409,
+            "restart_state_unavailable",
+            "Check startup configuration and remove local capture devices before restarting",
+        )
+        .into_response());
+    }
+    if model
+        .adopted_sources()
+        .iter()
+        .any(|s| matches!(s.kind, multiview_config::SourceKind::Device { .. }))
+    {
+        return Ok(Problem::new(
+            409,
+            "capture_configured",
+            "Remove local capture devices before restarting",
+        )
+        .into_response());
+    }
+    if state.accepted_state_frozen() || !request() {
+        return Ok(
+            Problem::new(409, "engine_exiting", "Engine shutdown already in progress")
+                .into_response(),
+        );
+    }
+    state.freeze_accepted_state();
+    let op = OperationId::new().to_string();
+    state.audit(
+        &principal.key_id,
+        AuditAction::Command,
+        "engine",
+        "restart",
+        Some(serde_json::json!({"operation_id":op})),
+    );
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(AcceptedBody {
+            operation_id: op,
+            kind: "restart".to_owned(),
+            applied_live: None,
+            carried_only: None,
+        }),
+    )
+        .into_response())
+}
+
 /// `POST /api/v1/commands/swap` — swap a tile's source (role: write; 202).
 async fn cmd_swap(
     State(state): State<AppState>,
@@ -1654,6 +1760,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(conspect_router())
         .route("/commands/start", post(cmd_start))
         .route("/commands/stop", post(cmd_stop))
+        .route("/commands/restart", post(cmd_restart))
         .route("/commands/swap", post(cmd_swap))
         .route("/commands/apply-layout", post(cmd_apply_layout))
         .route("/alarms", get(alarms::list_alarms))

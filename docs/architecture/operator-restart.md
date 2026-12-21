@@ -24,3 +24,29 @@ last-good recovery still outrank the handoff. Consume even if superseded.
 Loaded and watch target remain the boot file. Bounded smoke runs, validation
 and preflight must never spend the next real start's handoff. Test concurrent
 consumption and surviving live sources and output routes.
+
+## Shutdown receipt
+
+An old, valid active file is not proof of a successful final save. Keep
+ordinary shutdown fail-soft. For restart, abort and await the debouncer,
+then require the ticket-ordered writer to report an actual successful
+write. Move the same unredacted buffer back from the blocking pool (no
+extra copy, logging or serialization); the caller consumes it only after
+successful teardown. Check the current file against the receipt before
+committing, and bind the marker to the receipt, never substitute a later
+snapshot. Missing model, failed composition, superseded ticket or failed
+write cannot authorize a restart. This is shutdown work, not a frame path.
+
+## Command boundary
+
+Require `MULTIVIEW_SUPERVISED_RESTART=1` on a service whose supervisor
+restarts exit 75. Without explicit opt-in never take a service off air.
+Only an unscoped administrator may POST `/api/v1/commands/restart`.
+Refuse blocked starts, local device sources and an exit already underway.
+The handler freezes accepted edits and raises the existing stop signal and
+watchdog, never waits on the engine, and returns 202 with an operation ID.
+A per-run atomic admission prevents two stops. The server's 202 means
+accepted, not successful. Only a clean report and checked final save after
+an intentional request can lead to a marker and exit 75. OS stop cancels
+pending intent. No control task can re-arm another process. Existing
+watchdog bound and fatal status outrank a stalled restart.
