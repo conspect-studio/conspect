@@ -273,6 +273,10 @@ pub(super) struct LadderState {
     /// any exists a successful ladder call or report counts as a playlist
     /// fetch for the token's liveness (decision 5.5).
     pub push_attachments: u32,
+    /// The rung whose first frame was announced last, and how many were:
+    /// a report is receiver input and must not fill the log.
+    pub first_frame: Option<String>,
+    pub first_frames: u32,
 }
 
 impl Default for LadderState {
@@ -283,6 +287,8 @@ impl Default for LadderState {
             transport: None,
             fallbacks: VecDeque::with_capacity(MAX_FALLBACKS),
             push_attachments: 0,
+            first_frame: None,
+            first_frames: 0,
         }
     }
 }
@@ -340,8 +346,18 @@ impl LadderState {
         }
     }
 
-    /// Fold the `transport` part of a receiver report in.
-    pub(super) fn reported(&mut self, report: TransportReport, now: u64) {
+    /// Fold the `transport` part of a receiver report in. Returns the rung
+    /// and its first-frame time when the receiver moved to another rung (at
+    /// most [`MAX_FIRST_FRAMES`] times a stream).
+    pub(super) fn reported(&mut self, report: TransportReport, now: u64) -> Option<(String, u64)> {
+        let first = report.rung.zip(report.first_frame_ms);
+        let news = first.filter(|(rung, _)| {
+            self.first_frames < MAX_FIRST_FRAMES && self.first_frame.as_ref() != Some(rung)
+        });
+        if let Some((rung, _)) = &news {
+            self.first_frame = Some(rung.clone());
+            self.first_frames += 1;
+        }
         let transport = self.transport.get_or_insert_with(Transport::default);
         transport.first_frame_ms = report.first_frame_ms;
         transport.latency_method = report.latency_method;
@@ -349,8 +365,12 @@ impl LadderState {
         transport.resets = report.resets;
         transport.stalled = report.stalled;
         transport.reported_unix_ms = Some(now);
+        news
     }
 }
+
+/// First frames announced for one stream.
+const MAX_FIRST_FRAMES: u32 = 32;
 
 /// The rungs this build can serve (ADR-0114 slices 2 and 4). What a run
 /// serves at a given moment is narrower (`routes::cast_public::served_now`).
@@ -522,6 +542,8 @@ pub struct LadderRequest {
 /// The `transport` part of a receiver report, validated.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransportReport {
+    /// The rung the receiver plays (one of ours, else `None`).
+    pub(super) rung: Option<String>,
     pub(super) first_frame_ms: Option<u64>,
     pub(super) latency_method: Option<LatencyMethod>,
     pub(super) latency_ms: Option<LatencyStats>,
@@ -860,6 +882,10 @@ pub fn parse_transport_report(report: &Value) -> Option<TransportReport> {
         }
     };
     Some(TransportReport {
+        rung: field(obj, "rung")
+            .and_then(Value::as_str)
+            .filter(|rung| SERVED_RUNGS.contains(rung))
+            .map(str::to_owned),
         first_frame_ms: opt_u64(obj, "first_frame_ms", MAX_REPORTED_MS).ok()?,
         latency_method: method,
         latency_ms,
@@ -1281,6 +1307,25 @@ mod tests {
         assert_eq!(t.fallbacks[0].ms, Some(12), "oldest forgotten first");
         assert_eq!(t.since_unix_ms, Some(100));
         assert_eq!(t.rung.as_deref(), Some("hls"));
+    }
+
+    #[test]
+    fn each_first_frame_is_news_once() {
+        let mut state = LadderState::default();
+        let mut news = |rung: &str, ms: Option<u64>| {
+            let report = serde_json::json!({"transport": {"rung": rung, "first_frame_ms": ms}});
+            state.reported(parse_transport_report(&report).unwrap(), 1)
+        };
+        assert_eq!(news("hls", None), None);
+        assert_eq!(news("hls", Some(900)), Some(("hls".to_owned(), 900)));
+        assert_eq!(news("hls", Some(900)), None);
+        assert_eq!(news("moq", Some(1200)), Some(("moq".to_owned(), 1200)));
+        assert_eq!(news("moq", Some(1201)), None);
+        assert_eq!(news("made\nup", Some(5)), None);
+        let more = (0..100)
+            .filter(|i| news(["hls", "webrtc"][i % 2], Some(1)).is_some())
+            .count();
+        assert_eq!(more, 30, "bounded per stream");
     }
 
     #[test]

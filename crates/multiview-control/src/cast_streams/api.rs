@@ -907,10 +907,11 @@ impl CastStreams {
         {
             return Err(ReportError::TooSoon);
         }
-        inner.last_report_ms.insert(id, now);
+        inner.last_report_ms.insert(id.clone(), now);
+        let mut first_frame = None;
         if let Some(entry) = inner.entries.get_mut(at) {
             if let Some(transport) = super::ladder::parse_transport_report(&report) {
-                entry.ladder.reported(transport, now);
+                first_frame = entry.ladder.reported(transport, now);
             }
             entry.report_peer = peer;
             entry.last_report = Some(ReceiverReport {
@@ -918,6 +919,10 @@ impl CastStreams {
                 report,
             });
             Self::push_liveness(entry, now);
+        }
+        drop(inner);
+        if let Some((rung, ms)) = first_frame {
+            tracing::info!(stream = %id, rung, ms, "cast rung shows its first frame");
         }
         Ok(())
     }

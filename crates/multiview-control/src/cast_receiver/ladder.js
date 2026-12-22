@@ -24,6 +24,9 @@
   var L = {};
   var LOG = '[conspect-cast]';
   var DEADLINE_MS = { moq: 3000, webrtc: 3000 };
+  // CAF finishes cancelling a load that is still in flight before it attaches ours (measured: 2.8 s behind a slow HLS
+  // start). The rung's own time starts at the attachment; this bounds the wait for it.
+  var ATTACH_MS = 5000;
   var TARGET_MS = { moq: 1000, webrtc: 1000 };
   var REMEMBER_S = 900;
   var LATENCY_WINDOWS = 2;            // two windows of 5 s over 3x the target
@@ -188,6 +191,7 @@
     var my = ++S.attempt;
     S.attemptAt = nowMs();
     S.swapped = false;             // frames of an earlier rung's element never count for this attempt
+    S.resumed = false;
     S.rungName = rung;             // registered before anything can fail (a failed script load steps down too)
     S.firstFrame = false;
     ensureModules(rung, function (ok) {
@@ -197,11 +201,24 @@
     });
   }
 
+  /** Is our own picture attached to the element (not the item it replaces)? */
+  function attached(S) {
+    if (S.rungName === 'webrtc') { return !!(S.player && S.player.hooked()); }
+    var v = S.env.video();
+    return !!(v && S.ownUrl && v.currentSrc === S.ownUrl);
+  }
+
   function armDeadline(rung, my) {
     var S = st;
     if (S.deadline) { clearTimeout(S.deadline); }
-    S.deadline = setTimeout(function () {
-      if (cur(S, my) && !S.firstFrame) { failed(rung, 'first-frame', 'no frame within ' + DEADLINE_MS[rung] + ' ms'); }
+    S.deadline = setTimeout(function check() {
+      if (!cur(S, my) || S.firstFrame) { return; }
+      if (S.swapped) {
+        var left = S.shownAt ? S.shownAt + DEADLINE_MS[rung] - nowMs() : S.ownAt + ATTACH_MS - nowMs();
+        if (left > 0) { S.deadline = setTimeout(check, Math.min(left, 250)); return; }
+        if (!S.shownAt) { failed(rung, rung === 'webrtc' ? 'hook' : 'first-frame', 'the player did not attach it within ' + ATTACH_MS + ' ms'); return; }
+      }
+      failed(rung, 'first-frame', 'no frame within ' + DEADLINE_MS[rung] + ' ms' + (S.swapped ? ', on screen after ' + S.shownMs + ' ms' : ', never on screen'));
     }, DEADLINE_MS[rung]);
   }
 
@@ -236,30 +253,33 @@
   /** LOAD the rung's picture into CAF: same item, contentUrl = the rung's URL. */
   function cafLoad(url, tracks) {
     // Replacing a load CAF is still making ends in an unhandled rejection inside CAF (its cancel): wait until the
-    // HLS load that started this attempt has completed (at most 2.5 s), then swap.
-    var waited = 0;
+    // HLS load that started this attempt has completed (at most 2.5 s), then swap. After an earlier rung there is no
+    // HLS load to wait for: the screen is blank until this swap.
+    // Measured on the clock: a busy TV runs 50 ms timers late, and counting them let the rung's own deadline end an
+    // attempt that was never on the screen (#1020). The rung's time starts at the swap; this wait is its own bound.
+    var from = nowMs();
     var S = st;
     var my = S.attempt;
+    var no = S.loadNo = (S.loadNo || 0) + 1;          // a newer load (a hard reset) makes this wait stale
+    if (S.deadline) { clearTimeout(S.deadline); S.deadline = null; }
     (function go() {
-      if (!cur(S, my)) { return; }
+      if (!cur(S, my) || S.loadNo !== no) { return; }
       var ps = '';
       try { ps = S.env.playerManager.getPlayerState(); } catch (e) { ps = ''; }
-      if (ps !== 'PLAYING' && waited < 2500) { waited += 50; setTimeout(go, 50); return; }
+      if (ps !== 'PLAYING' && !S.hlsReplaced && nowMs() - from < 2500) { setTimeout(go, 50); return; }
       cafLoadNow(url, tracks);
     }());
   }
 
   function cafLoadNow(url, tracks) {
     var c = ctx();
+    st.loadNo = (st.loadNo || 0) + 1;
     P.rearm();            // the HLS element's frames never count for the rung
+    if (P.holdFirstFrame) { P.holdFirstFrame(); }
     st.swapped = true;
+    st.shownAt = 0;                    // tick() sets it when CAF has attached the picture
     st.hlsReplaced = true;             // sticky across attempts until the floor is restored
     st.quietUntil = nowMs() + 2500;
-    if (st.rungName) { armDeadline(st.rungName, st.attempt); }      // the rung's 3 s start at the swap, not at the offer
-    if (st.rungName === 'webrtc' && st.player) {
-      var Sw = st; var myw = st.attempt; var pw = st.player;
-      setTimeout(function () { if (cur(Sw, myw) && pw && !pw.hooked()) { failed('webrtc', 'hook', 'element took no stream'); } }, 1500);
-    }
     var M = cast.framework.messages;
     var media = new M.MediaInformation();
     media.contentId = st.env.url;
@@ -276,6 +296,7 @@
     if (tracks && tracks.length) { req.activeTrackIds = [st.audio + 1]; }   // the pushed rungs' playback config is set in receiver.js playbackInfo
     st.ownUrl = url;
     st.ownAt = nowMs();
+    if (st.rungName) { armDeadline(st.rungName, st.attempt); }
     var p = st.env.playerManager.load(req);
     if (p && p.catch) { p.catch(function (e) { info('rung load rejected', String(e && (e.reason || e.type || e.message) || e).slice(0, 80)); }); }
     return c;
@@ -298,7 +319,7 @@
     // A sender's STOP (or any end that is not an error or the stream's end) is never ours.
     if (kind === 'finished' && reason !== 'ERROR' && reason !== 'END_OF_STREAM') { return false; }
     // The teardown or swap of our own loads (errors, END_OF_STREAM of a replaced MediaSource) is quiet.
-    if (nowMs() < st.quietUntil || (st.swapped && nowMs() - (st.ownAt || 0) < 2500)) { return true; }
+    if (nowMs() < st.quietUntil || (st.swapped && (!st.shownAt || nowMs() - st.shownAt < 2500))) { return true; }
     // An error of the rung's own picture is the rung's failure; before the swap the HLS item's errors are HLS's.
     if (st.rungName && st.swapped) { failed(st.rungName, 'stall', 'player ' + kind); return true; }
     return false;
@@ -368,8 +389,10 @@
     info('moq: video codec changed', family(S.lease), '->', family(lease), ': new player');
     if (S.renewTimer) { clearTimeout(S.renewTimer); S.renewTimer = null; }
     if (S.player) { try { S.player.close(); } catch (e) { /* ignore */ } S.player = null; }
+    P.onWindow = null; P.onStall = null;
+    S.resumed = S.resumed || S.firstFrame;
     S.firstFrame = false;
-    S.resumed = true;
+    S.swapped = false;
     S.quietUntil = nowMs() + 5000;      // the old MediaSource's end of stream and cancel are ours
     startMoq(lease, my);
   }
@@ -378,8 +401,9 @@
     var s = st;
     if (!s || !s.player) { return; }
     // A new MediaSource needs a new load in CAF (ADR decision 3, "Hard reset"); the transport session is kept.
-    s.firstFrame = false;
-    s.resumed = true;      // the first-frame figure and history keep the attempt's own values
+    P.onWindow = null; P.onStall = null;   // tick() installs them again on the new picture's first frame
+    s.resumed = s.resumed || s.firstFrame;
+    s.firstFrame = false;  // the first-frame figure and history keep the attempt's own values
     s.quietUntil = nowMs() + 5000;      // the old MediaSource's end of stream and cancel are ours
     if (s.deadline) { clearTimeout(s.deadline); s.deadline = null; }
     cafLoadNow(s.player.url, declaredTracks(s.lease));
@@ -504,10 +528,14 @@
   function tick() {
     watchIdle();
     if (!st || !st.rungName || st.firstFrame || !st.swapped) { return; }
+    if (!attached(st)) { return; }
+    if (!st.shownAt) {
+      st.shownAt = nowMs();
+      st.shownMs = Math.max(0, Math.round(st.shownAt - st.attemptAt));
+      if (P.countFromHere) { P.countFromHere(); }     // whatever was counted before belongs to the replaced item
+      return;
+    }
     if (P.attemptFrames() <= 0) { return; }
-    var vel = st.env.video();
-    if (st.rungName === 'moq' && !(vel && String(vel.currentSrc).indexOf('blob:') === 0)) { return; }
-    if (st.rungName === 'webrtc' && !(st.player && st.player.hooked())) { return; }
     st.firstFrame = true;
     var rung = st.rungName;
     if (st.deadline) { clearTimeout(st.deadline); st.deadline = null; }
@@ -586,12 +614,13 @@
     s.busy = false;
     s.hlsAfter = true;
     s.rung = 'hls';
+    s.swapped = false;                  // HLS's own errors are receiver.js's again
     s.attempt += 1;                     // every pending module load, CAF load or ladder answer of the left rung is stale
     closeRung(s);
     P.onWindow = null; P.onStall = null;
     var reload = s.hlsReplaced;
     s.hlsReplaced = false;
-    if (reload) { s.quietUntil = nowMs() + 4000; P.rearm(); }
+    if (reload) { s.quietUntil = nowMs() + 4000; P.rearm(); if (P.restartFirstFrame) { P.restartFirstFrame(); } }
     P.setMapper(null);
     P.setRung('hls');
     if (P.setResets) { P.setResets(null); }

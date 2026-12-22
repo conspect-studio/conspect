@@ -183,9 +183,10 @@
    * use the same helper for their step-down; on HLS it only reports. `getVideo` returns the current element. The
    * count starts from zero for each load (a new watchdog per start()); a value lower than the last one (the element
    * restarted its counts) starts a new count and is not progress.
-   * Returns {stop(), stalled(), counter}. `onFrame(now, metadata)` (optional) sees every rVFC callback.
+   * Returns {stop(), stalled(), counter}. `onFrame(now, metadata)` (optional) sees every rVFC callback,
+   * `onCount(presented)` (optional) every sample of the decoder's presented count beside rVFC.
    */
-  function FrameWatchdog(getVideo, onChange, onFrame, timers) {
+  function FrameWatchdog(getVideo, onChange, onFrame, timers, onCount) {
     timers = timers || root;
     var self = this;
     var video = getVideo();
@@ -249,6 +250,7 @@
         if (presented !== null) {
           if (presented > self.lastPresented && self.lastPresented >= 0) { progressed = true; }
           self.lastPresented = presented;
+          if (onCount && !v.paused) { try { onCount(presented); } catch (e) { /* never break the loop */ } }
         } else if (v.readyState >= 3 && typeof v.currentTime === 'number') {
           var dt = (nowT - self.lastTimeAt) / 1000;
           var adv = v.currentTime - self.lastTime;
@@ -576,7 +578,7 @@
           if (stepped) {
             info('engine epoch stepped: latency samples discarded');
             // The warm-up restarts now (not from the first frame, which is long past).
-            if (r.firstFrameUs !== null) { r.latency.reset(t3); }
+            if (r.latency.startUs !== null) { r.latency.reset(t3); }
           }
         } else if (c === null) {
           r.clock.reset();
@@ -640,8 +642,35 @@
     return P.wallUsForMediaTime(r.playerManager, r.video(), mediaTime);
   }
 
+  /** What the element plays now: a stream object, or the URL of its MediaSource. */
+  function playing(r) { var v = r.video(); return v ? (v.srcObject || v.currentSrc || null) : null; }
+
+  /** After a swap the element can show the replaced picture for a while: its frames are nobody's. */
+  function leftOver(r) {
+    if (r.leaving !== null && r.leaving === playing(r)) { return true; }
+    r.leaving = null;
+    return false;
+  }
+
+  /**
+   * Cast firmware can stop the frame callbacks while the picture plays. The decoder's presented count rising, from a
+   * baseline taken on the new picture, then proves its first frame (within two samples).
+   */
+  function onDecoderCount(r, presented) {
+    if (leftOver(r) || r.frames > 0) { r.countBase = null; return; }
+    if (r.countBase === null || presented < r.countBase) { r.countBase = presented; return; }
+    if (presented === r.countBase) { return; }
+    r.frames += 1;
+    if (r.firstFrameUs === null && !r.frameHeld) {
+      r.firstFrameUs = monoUs();
+      r.firstFrameMs = Math.max(0, Math.round((r.firstFrameUs - r.loadUs) / 1000));
+      r.latency.reset(r.firstFrameUs);       // a callback can still follow and give latency figures
+    }
+  }
+
   function onPresented(r, presentUs, mediaTime, md) {
-    if (r.firstFrameUs === null) {
+    if (leftOver(r)) { return; }
+    if (r.firstFrameUs === null && !r.frameHeld) {
       r.firstFrameUs = presentUs;
       r.firstFrameMs = Math.max(0, Math.round((presentUs - r.loadUs) / 1000));
       r.latency.reset(presentUs);
@@ -668,7 +697,7 @@
       clock: new Clock(), latency: new Latency(P.methodFor(hasRvfc, hasAbs)),
       firstFrameUs: null, firstFrameMs: null, rung: null, ladderStatus: null, frames: 0, epoch: null, mapper: null,
       resets: null, need: opts.need || null, reloadHls: opts.reloadHls || null,
-      timers: [], watchdog: null, stalled: false
+      timers: [], watchdog: null, stalled: false, leaving: null, frameHeld: false, countBase: null
     };
     run = r;
     r.hasRvfc = hasRvfc;
@@ -681,7 +710,7 @@
         var origin = originMs();
         var shown = md && typeof md.expectedDisplayTime === 'number' ? md.expectedDisplayTime : now;
         onPresented(r, (origin + shown) * 1000, md ? md.mediaTime : NaN, md);
-      } : null);
+      } : null, null, function (presented) { onDecoderCount(r, presented); });
     };
     r.makeWatchdog();
     if (!hasRvfc) {
@@ -783,14 +812,29 @@
   P.setRung = function (rung) { if (run) { run.rung = rung; } };
   /** resets: function returning {soft, hard, last} for the report. */
   P.setResets = function (fn) { if (run) { run.resets = fn || null; } };
+  /** The new picture is attached: only its frames count from now. */
+  P.countFromHere = function () { if (run) { run.frames = 0; run.leaving = null; run.countBase = null; } };
+  /** ladder.js put its own picture on the screen: it measures that rung's first frame, never HLS. */
+  P.holdFirstFrame = function () { if (run) { run.frameHeld = true; } };
+  /** HLS is loaded again: its first frame counts from now. */
+  P.restartFirstFrame = function () {
+    if (!run) { return; }
+    run.frameHeld = false;
+    run.firstFrameUs = null; run.firstFrameMs = null; run.loadUs = P.monoUs();
+  };
   /** Presented frames since the last rearm(). */
   P.attemptFrames = function () { return run ? run.frames : 0; };
-  /** A new rung's attempt: fresh frame counters, stall state and a latency warm-up (first_frame_ms is kept). */
+  /**
+   * The picture is about to be replaced: fresh frame counters, stall state and a latency warm-up (first_frame_ms is
+   * kept). Frames count again once the element plays something else than now.
+   */
   P.rearm = function () {
     var r = run;
     if (!r) { return; }
     if (r.watchdog) { r.watchdog.stop(); }
     r.frames = 0;
+    r.leaving = playing(r);
+    r.countBase = null;
     r.stalled = false;
     r.latency.reset(null);
     r.latency.mapped = null;
@@ -800,6 +844,6 @@
   /** Restart the warm-up of the latency windows from now (after the first frame of a new rung). */
   P.latencyFrom = function (us) { if (run) { run.latency.reset(us); } };
 
-  P.BUILD = 'probe-10';
+  P.BUILD = 'probe-11';
   root.ConspectProbe = P;
 }(this));
