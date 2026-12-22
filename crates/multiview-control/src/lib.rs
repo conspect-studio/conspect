@@ -81,6 +81,7 @@ pub mod layout_projection;
 /// request-concurrency + rate middleware backing the control-plane `DoS` floor.
 pub(crate) mod limits;
 pub mod live_apply;
+mod mcp;
 pub mod me_layouts;
 pub mod moq;
 #[cfg(feature = "moq-transport")]
@@ -379,6 +380,8 @@ pub fn router_with(state: AppState, surface: Surface) -> Router {
         api
     };
 
+    let mcp = mcp::router(&state, api.clone());
+
     // SEC-14 post-auth per-API-key rate limit on the authenticated `/api/v1`
     // surface: resolves the presented `Bearer` credential and limits a *validated*
     // key by its `key_id` (unauthenticated requests pass through — they are covered
@@ -397,6 +400,7 @@ pub fn router_with(state: AppState, surface: Surface) -> Router {
 
     let app = Router::new()
         .nest("/api/v1", api.layer(axum::middleware::from_fn(audit::correlate)))
+        .merge(mcp)
         // The NMOS Node API lives under its own standardised `/x-nmos` base, not
         // under `/api/v1` — it is a separate, AMWA-specified surface.
         .merge(nmos::nmos_router())
