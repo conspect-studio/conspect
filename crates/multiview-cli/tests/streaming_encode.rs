@@ -76,9 +76,24 @@ segment_ms = 1000
 }
 
 fn build_pipeline() -> Pipeline {
+    arm_deadline();
     let config = MultiviewConfig::load_from_toml(&config_text()).expect("parse config");
     config.validate().expect("config validates");
     Pipeline::build(&config).expect("build real pipeline")
+}
+
+/// End this test binary if it is still running after three minutes (it takes
+/// under half a minute). A blocked sink here never returns, so a regression that
+/// waits for one would otherwise hang instead of failing (issue #163).
+fn arm_deadline() {
+    static ARMED: std::sync::Once = std::sync::Once::new();
+    ARMED.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(180));
+            eprintln!("streaming_encode exceeded its 180 s deadline: a run never ended");
+            std::process::exit(101);
+        });
+    });
 }
 
 /// Advance the [`ManualTimeSource`] far enough that the [`CooperativePacer`]
@@ -782,6 +797,7 @@ segment_ms = 1000
 }
 
 fn build_fatal_pipeline() -> Pipeline {
+    arm_deadline();
     let config = MultiviewConfig::load_from_toml(&fatal_config_text()).expect("parse config");
     config.validate().expect("config validates");
     Pipeline::build(&config).expect("build real pipeline")

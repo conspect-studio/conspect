@@ -1383,9 +1383,9 @@ jobs:
           --test-threads=1
       - name: test multiview-cli --features ffmpeg,aes67 (source demand, live ingest and on-demand HLS)
         # Issue #1017: these integration targets need `ffmpeg` and no workflow
-        # named them, so they compiled to nothing here. The overlay-only targets
-        # and `streaming_encode` (issue #163) are still outstanding. Real-time
-        # runs that count threads and connections: one at a time.
+        # named them, so they compiled to nothing here. `streaming_encode` ends
+        # itself after 180 s (issue #163). Real-time runs that count threads and
+        # connections: one at a time.
         if: ${{ success() || steps.audio-lib-tests.outcome == 'failure' }}
         timeout-minutes: 15
         run: >
@@ -1407,6 +1407,31 @@ jobs:
           --test live_audio_routing_http
           --test on_demand_hls
           --test switcher_first_slice
+          --test streaming_encode
+          --
+          --test-threads=1
+      - name: test multiview-cli --features ffmpeg,overlay (captions and overlay pipelines)
+        # Issue #1017: caption ingest (WebVTT, DVB, in-container, embedded CC),
+        # burn-in, routing and the overlay pipelines, on real runs whose frames
+        # are decoded. No workflow named these targets either.
+        if: ${{ success() || steps.audio-lib-tests.outcome == 'failure' }}
+        timeout-minutes: 15
+        run: >
+          cargo test
+          --locked
+          --no-fail-fast
+          -p multiview-cli
+          --features ffmpeg,overlay
+          --test caption_ingest
+          --test cli_route_apply
+          --test dvbsub_ingest
+          --test embedded_cc_ingest
+          --test hls_webvtt_isolation
+          --test incontainer_text_ingest
+          --test overlay_fallback_hls
+          --test overlay_pipeline
+          --test subtitle_meter_pipeline
+          --test subtitle_route_pipeline
           --
           --test-threads=1
       - name: test multiview-cli --features ffmpeg,aes67 (hls_fetch lib tests)
