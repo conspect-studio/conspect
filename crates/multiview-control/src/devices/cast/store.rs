@@ -92,17 +92,20 @@ pub struct CastSessionRecord {
     /// log stamps with). `None` until then: a session whose LOAD was refused,
     /// or is still establishing, has not started (DEV-D3.1).
     pub started_unix_ns: Option<i64>,
+    /// What the session was started with, kept for "cast again" after its
+    /// stream is gone.
+    pub feed: Option<multiview_config::VideoFeed>,
     /// When the engine gave the session up. It holds no connection any more;
     /// the record stays to show why.
     pub ended: Option<std::time::Instant>,
 }
 
 impl CastSessionRecord {
-    /// Whether both sessions mean one display.
-    pub(crate) fn same_display(&self, other: &Self) -> bool {
+    /// Whether the session means the display `(receiver id, address)`.
+    pub(crate) fn is_on(&self, receiver_id: Option<&str>, address: &str) -> bool {
         super::same_display(
             (self.receiver_id.as_deref(), &self.address),
-            (other.receiver_id.as_deref(), &other.address),
+            (receiver_id, address),
         )
     }
 }
@@ -142,7 +145,7 @@ impl CastSessionStore {
         let mut rows = self.lock();
         if rows.values().any(|r| {
             (record.stream_id.is_some() && r.stream_id == record.stream_id)
-                || (r.ended.is_none() && r.same_display(&record))
+                || (r.ended.is_none() && r.is_on(record.receiver_id.as_deref(), &record.address))
         }) {
             return false;
         }
@@ -180,6 +183,27 @@ impl CastSessionStore {
     pub(crate) fn mark_ended(&self, id: &str) {
         if let Some(record) = self.lock().get_mut(id) {
             record.ended.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+
+    /// End session `id` because its stream expired: the display no longer
+    /// fetches it. A failure that is already recorded stays.
+    pub(crate) fn mark_lapsed(&self, id: &str, reachable: bool) {
+        if let Some(record) = self.lock().get_mut(id) {
+            if record.ended.is_some() {
+                return;
+            }
+            let known = matches!(
+                record.player_state.as_deref(),
+                Some("load-failed" | "preempted")
+            );
+            if !known {
+                let mode = if reachable { "no-media" } else { "unreachable" };
+                record.player_state = Some(mode.to_owned());
+                record.idle_reason =
+                    Some("The display no longer fetches the stream; start the cast again".into());
+            }
+            record.ended = Some(std::time::Instant::now());
         }
     }
 
@@ -237,7 +261,8 @@ impl CastSessionStore {
     /// store does not track).
     pub fn set_player_state(&self, id: &str, mode: &str, idle_reason: Option<&str>) {
         let mut guard = self.lock();
-        if let Some(record) = guard.get_mut(id) {
+        // The final state of an ended session is not overwritten.
+        if let Some(record) = guard.get_mut(id).filter(|r| r.ended.is_none()) {
             if record.player_state.as_deref() != Some(mode) {
                 record.player_state = Some(mode.to_owned());
             }

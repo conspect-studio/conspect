@@ -1626,6 +1626,10 @@ msgstr "Another route already claims this track name."
 msgid "Another route already uses this input."
 msgstr "Another route already uses this input."
 
+#: src/cast/castDisplays.ts
+msgid "Another sender took the display."
+msgstr "Another sender took the display."
+
 #: src/pages/OutputFormatFields.tsx
 msgid "Another slot already uses this menu label (name, else language); give this slot a distinct name or language."
 msgstr "Another slot already uses this menu label (name, else language); give this slot a distinct name or language."
@@ -15306,6 +15310,10 @@ msgid "The display could not play the stream."
 msgstr "The display could not play the stream."
 
 #: src/cast/castDisplays.ts
+msgid "The display stopped playing the cast."
+msgstr "The display stopped playing the cast."
+
+#: src/cast/castDisplays.ts
 msgid "The display stopped responding"
 msgstr "The display stopped responding"
 
@@ -15332,6 +15340,10 @@ msgstr "The engine checks the display first. If it cannot connect, this browser 
 #: src/pages/CastPage.tsx
 msgid "The engine controls these displays, even when you close this page."
 msgstr "The engine controls these displays, even when you close this page."
+
+#: src/cast/castDisplays.ts
+msgid "The engine could not reach the display."
+msgstr "The engine could not reach the display."
 
 #: src/cast/castLoad.ts
 msgid "The engine did not have the cast stream ready within 15 seconds. Try again; if it keeps failing, check the cast output on the Outputs page."

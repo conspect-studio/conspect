@@ -378,7 +378,7 @@ pub struct CastSessionActor<C: CastConnector> {
     /// Set for an ad-hoc session, not a saved device: it ends instead of
     /// supervising for ever (unless maintained), and says so here.
     one_shot: Option<EndedHook>,
-    /// Attempts since the last healthy channel: the pause between them grows.
+    /// Pauses since the last healthy channel: each is longer than the last.
     redials: u32,
     /// Since when there is no healthy channel, and how long that may last.
     lost_since: Option<Instant>,
@@ -537,7 +537,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// A one-shot session is over: its last `LOAD` failed, or another sender
     /// has the display.
     fn is_over(&self) -> bool {
-        self.is_one_shot() && (self.preempted || (self.receiver_ladder && self.load_failures > 3))
+        self.is_one_shot() && (self.preempted || self.load_failures > 3)
     }
 
     /// End a one-shot session: stop the app only while it is ours, leave the
@@ -581,8 +581,6 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// Open the management channel: the configured authority, or for a bound
     /// session wherever its receiver is now.
     async fn dial(&mut self) -> Result<C::Channel, CastChannelError> {
-        // Counted until the channel proves healthy.
-        self.redials = self.redials.saturating_add(1);
         let Some(receiver) = self.receiver.as_mut() else {
             return self.connector.connect(&self.authority).await;
         };
@@ -641,6 +639,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             // Normally 5, 10, 20, 40, 60 s. A saved device keeps the flat
             // cadence, and a transfer has its own 25 s bound.
             let grows = (self.is_one_shot() || self.receiver.is_some()) && self.handoff.is_none();
+            self.redials = self.redials.saturating_add(1);
             let step = if grows {
                 self.redials.saturating_sub(1).min(4)
             } else {
@@ -670,7 +669,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         let delay = if self.maintenance.is_some() {
             self.retry_reason = Some("receiver");
             self.retry_delay()
-        } else if !self.receiver_ladder {
+        } else if !self.receiver_ladder && !self.is_one_shot() {
             // Saved display assignments are persistent, not one-shot streams.
             self.config.reload_delay
         } else {
@@ -1454,6 +1453,11 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     self.note_reason(Some(&reason));
                     if self.reload_due.is_none() {
                         self.schedule_reload();
+                    }
+                    if self.is_over() && kind == "LOAD_CANCELLED" {
+                        // Another sender's load can have cancelled ours: the
+                        // app may show its media now, so it is not stopped.
+                        self.app = None;
                     }
                     return self.drive(LifecycleEvent::DeviceFault);
                 }

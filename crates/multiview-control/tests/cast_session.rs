@@ -1643,9 +1643,9 @@ async fn a_missing_receiver_is_searched_on_a_growing_pause_without_any_dial() {
         vec![playing_then(ScriptedInbound::Drop)],
     );
     let handle = actor.spawn();
-    // Lost at 0 s; searched at 5, 10, 20, 40, 80 and 140 s.
+    // Lost at 0 s; searched at 5, 15, 35, 75 and 135 s.
     tokio::time::sleep(Duration::from_secs(145)).await;
-    assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 5);
     assert_eq!(*dials.lock().unwrap(), [old]);
     drop(handle);
 }
@@ -2147,15 +2147,15 @@ async fn a_session_that_played_gets_more_time_and_recovers() {
         vec![ScriptedInbound::Drop],
         vec![page_runs(), playing(), ScriptedInbound::Drop],
     ]);
-    // Lost at 0 s, again at 5 s, back and lost at 10 s: playback restores the
-    // whole time, so the end is at 610 s and not at 600 s.
-    tokio::time::sleep(Duration::from_secs(605)).await;
+    // Lost at 0 s, again at 5 s, back and lost at 15 s: playback restores the
+    // whole time, so the end is at 615 s and not at 600 s.
+    tokio::time::sleep(Duration::from_secs(610)).await;
     assert_eq!(seen(&ended), 0);
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(seen(&ended), 1);
     assert_eq!(mode(&status), "unreachable");
-    // 3 channels, then 15, 20, 30, 50, 90 s and every 60 s until 570 s.
-    assert_eq!(seen(&connects), 16);
+    // 3 channels, then 20, 30, 50, 90 s and every 60 s from 150 to 570 s.
+    assert_eq!(seen(&connects), 15);
     drop(handle);
 }
 
@@ -2215,6 +2215,7 @@ async fn a_preempted_one_shot_leaves_the_display_and_a_stop_checks_it_once() {
 async fn a_maintained_session_never_ends_by_itself() {
     let (hook, retries) = maint_hook();
     let (_engine, b) = broadcaster();
+    let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let connector = ScriptedConnector::new(vec![]);
     let connects = connector.connect_count();
     let handle = CastSessionActor::new(
@@ -2226,10 +2227,62 @@ async fn a_maintained_session_never_ends_by_itself() {
         CastSessionConfig::default(),
     )
     .with_maintenance(hook)
-    .with_one_shot(Arc::new(|| panic!("a maintained session does not end")))
+    .with_one_shot(Arc::new({
+        let ended = Arc::clone(&ended);
+        move || {
+            ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }))
     .spawn();
     tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(seen(&ended), 0);
     assert!(seen(&connects) > 55);
     assert_eq!(retries.lock().unwrap().last().unwrap().1, 60);
     drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_the_default_receiver_a_cancelled_last_load_is_not_followed_by_a_stop() {
+    let cancelled = || {
+        ScriptedInbound::Frame(from_device(
+            NS_MEDIA,
+            serde_json::json!({ "type": "LOAD_CANCELLED", "requestId": 2 }),
+        ))
+    };
+    for (last, stops) in [(cancelled(), 0), (ScriptedInbound::Frame(load_failed()), 1)] {
+        let mut script = vec![ScriptedInbound::Frame(receiver_status_with_app())];
+        for _ in 0..3 {
+            script.push(ScriptedInbound::Frame(load_failed()));
+            script.push(ScriptedInbound::Wait(Duration::from_secs(100)));
+        }
+        script.extend([last, ScriptedInbound::Hang]);
+        let (channel, sent) = ScriptedChannel::new(script);
+        let (_engine, b) = broadcaster();
+        let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&ended);
+        let handle = CastSessionActor::new(
+            "cast-1",
+            ScriptedConnector::new(vec![channel]),
+            "192.0.2.20:8009",
+            media(),
+            b,
+            CastSessionConfig {
+                ping_interval: Duration::from_secs(50),
+                pong_timeout: Duration::from_secs(150),
+                ..CastSessionConfig::default()
+            },
+        )
+        .with_one_shot(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }))
+        .spawn();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert_eq!(
+            count_sent(&sent, "LOAD"),
+            4,
+            "the budget holds without a stream"
+        );
+        assert_eq!((seen(&ended), count_sent(&sent, "STOP")), (1, stops));
+        drop(handle);
+    }
 }

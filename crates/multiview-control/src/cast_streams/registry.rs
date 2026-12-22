@@ -491,6 +491,9 @@ pub(super) struct Registry {
     /// Server-side revocations, oldest first (at most
     /// [`super::MAX_REVOKED`]).
     pub revoked: std::collections::VecDeque<Revoked>,
+    /// Ids of streams that expired unused or no longer fetched, oldest first
+    /// (at most [`super::MAX_REVOKED`]): their sessions end with a reason.
+    pub lapsed: std::collections::VecDeque<String>,
     /// Per output config id: the authorization gate (bounded by the
     /// configured outputs; at most [`super::MAX_GATES`]).
     pub gates: HashMap<String, Gate>,
@@ -509,6 +512,7 @@ impl Default for Registry {
             receiver_last_fetch: None,
             last_report_ms: HashMap::new(),
             revoked: std::collections::VecDeque::new(),
+            lapsed: std::collections::VecDeque::new(),
             gates: HashMap::new(),
             last_generation: 0,
         }
@@ -635,6 +639,10 @@ impl Registry {
         let before = self.entries.len();
         for entry in self.entries.iter_mut().filter(|e| e.expired(now)) {
             entry.fence_attachments();
+            while self.lapsed.len() >= super::MAX_REVOKED {
+                self.lapsed.pop_front();
+            }
+            self.lapsed.push_back(entry.id.clone());
         }
         self.entries.retain(|e| !e.expired(now));
         if self.entries.len() != before {

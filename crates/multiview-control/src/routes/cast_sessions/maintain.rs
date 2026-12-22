@@ -1,8 +1,8 @@
 //! Durable assignments are not durable media grants. Re-authorize each mint.
 use super::{
-    doc, public_base, receiver, register_stream_session, screen_cast_dial_target, Action, AppState,
-    CastSessionDoc, CastSessionRecord, ControlError, ControlResult, Principal, Response,
-    StartCastSessionRequest,
+    clear_ended, doc, public_base, receiver, register_stream_session, screen_cast_dial_target,
+    Action, AppState, CastSessionDoc, CastSessionRecord, ControlError, ControlResult, Principal,
+    Response, StartCastSessionRequest,
 };
 use crate::cast_streams::AuthOrigin;
 use crate::devices::cast::maintenance::{Intent, Retry};
@@ -141,6 +141,15 @@ async fn activate(
         feed: Some(intent.feed.clone()),
         output: None,
     };
+    let address = target
+        .as_ref()
+        .map_or(intent.address.as_str(), |t| &t.binding.endpoint.address);
+    clear_ended(
+        state,
+        &principal,
+        (intent.receiver_id.as_deref(), address),
+        None,
+    );
     let minted = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
         mint_stream(

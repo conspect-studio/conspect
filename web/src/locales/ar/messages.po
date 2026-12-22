@@ -1626,6 +1626,10 @@ msgstr ""
 msgid "Another route already uses this input."
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "Another sender took the display."
+msgstr "استولى مُرسِل آخر على شاشة العرض."
+
 #: src/pages/OutputFormatFields.tsx
 msgid "Another slot already uses this menu label (name, else language); give this slot a distinct name or language."
 msgstr ""
@@ -15306,6 +15310,10 @@ msgid "The display could not play the stream."
 msgstr "تعذّر على الشاشة تشغيل التدفق."
 
 #: src/cast/castDisplays.ts
+msgid "The display stopped playing the cast."
+msgstr "توقفت شاشة العرض عن تشغيل البث."
+
+#: src/cast/castDisplays.ts
 msgid "The display stopped responding"
 msgstr "توقفت الشاشة عن الاستجابة"
 
@@ -15332,6 +15340,10 @@ msgstr "يفحص المحرك الشاشة أولًا. وإذا تعذّر ال�
 #: src/pages/CastPage.tsx
 msgid "The engine controls these displays, even when you close this page."
 msgstr "يتحكم المحرك في هذه الشاشات حتى بعد إغلاق هذه الصفحة."
+
+#: src/cast/castDisplays.ts
+msgid "The engine could not reach the display."
+msgstr "تعذّر على المحرك الوصول إلى شاشة العرض."
 
 #: src/cast/castLoad.ts
 msgid "The engine did not have the cast stream ready within 15 seconds. Try again; if it keeps failing, check the cast output on the Outputs page."

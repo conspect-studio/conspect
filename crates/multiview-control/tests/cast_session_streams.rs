@@ -105,6 +105,21 @@ fn keys() -> ApiKeyStore {
         },
     );
     keys.register(
+        "stranger",
+        "stranger-secret",
+        Principal {
+            key_id: "stranger".to_owned(),
+            role: Role::Operator,
+            scoped_object_ids: Some(vec![
+                "output-0".to_owned(),
+                "a".to_owned(),
+                "me1".to_owned(),
+            ]),
+            scoped_output_ids: Some(vec!["output-0".to_owned(), "program:main".to_owned()]),
+            scoped_discovery_domains: None,
+        },
+    );
+    keys.register(
         "site-b",
         "site-b-secret",
         Principal {
@@ -290,6 +305,8 @@ struct Rig {
     router: axum::Router,
     state: AppState,
     sent: SentFrames,
+    /// Milliseconds the stream clock is ahead of the wall clock.
+    ahead: Arc<std::sync::atomic::AtomicU64>,
     _dir: tempfile::TempDir,
 }
 
@@ -349,6 +366,7 @@ fn make_browsing_rig(
         Arc::new(CastDelivery::new()),
         CastSessionConfig::test_fast(),
     );
+    let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut state = AppState::new(
         Arc::clone(&engine),
         sender,
@@ -379,6 +397,16 @@ fn make_browsing_rig(
         profiles,
         active: Mutex::default(),
     }))
+    .with_cast_streams(Arc::new({
+        let ahead = Arc::clone(&ahead);
+        multiview_control::cast_streams::CastStreams::with_clock(Arc::new(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            u64::try_from(now.as_millis()).unwrap()
+                + ahead.load(std::sync::atomic::Ordering::SeqCst)
+        }))
+    }))
     .with_discovery_browser(browser)
     .with_cast_app_id(app_id.map(str::to_owned))
     .with_device_pollers(Arc::new(DevicePollerRegistry::with_factory(Arc::new(
@@ -392,6 +420,7 @@ fn make_browsing_rig(
         router: multiview_control::router(state.clone()),
         state,
         sent,
+        ahead,
         _dir: tmp,
     }
 }
@@ -1373,40 +1402,103 @@ async fn a_maintained_receiver_is_found_again_after_a_restart() {
     assert_eq!(session.output, "output-1");
 }
 
-#[tokio::test]
-async fn an_ended_session_keeps_its_reason_and_never_blocks_the_display() {
-    let rig = rig();
-    let body = start_body(Some(serde_json::json!({"bus":"program"})));
-    let (status, first) = start(&rig, OPERATOR_TOKEN, body.clone()).await;
-    assert_eq!(status, StatusCode::CREATED, "{first}");
-    assert_eq!(first.get("ended"), None);
-    let id = first["id"].as_str().unwrap().to_owned();
-    // As the actor's end leaves it, with the unused stream expired.
-    let mut record = rig.state.cast_sessions.get(&id).unwrap();
-    let stream = record.stream_id.clone().unwrap();
-    record.ended = Some(std::time::Instant::now());
+async fn shown(rig: &Rig, id: &str) -> (StatusCode, serde_json::Value) {
+    let path = format!("/api/v1/cast/sessions/{id}");
+    let response = send(&rig.router, support::get(&path, OPERATOR_TOKEN)).await;
+    let status = response.status();
+    if status == StatusCode::OK {
+        (status, body_json(response).await)
+    } else {
+        (status, serde_json::Value::Null)
+    }
+}
+
+/// Leave session `id` as the actor's end leaves it.
+fn end_session(rig: &Rig, id: &str, mode: &str, at: std::time::Instant) {
+    let mut record = rig.state.cast_sessions.get(id).unwrap();
+    record.ended = Some(at);
+    record.player_state = Some(mode.into());
     record.idle_reason = Some("why".into());
     rig.state.cast_sessions.insert(record);
-    assert!(rig.state.cast_streams.remove(&stream).is_some());
-    let path = format!("/api/v1/cast/sessions/{id}");
-    let shown = send(&rig.router, support::get(&path, OPERATOR_TOKEN)).await;
-    assert_eq!(
-        shown.status(),
-        StatusCode::OK,
-        "still listed without its stream"
+}
+
+fn ids(rig: &Rig) -> Vec<String> {
+    let list = rig.state.cast_sessions.list();
+    list.into_iter().map(|r| r.id).collect()
+}
+
+#[tokio::test]
+async fn a_display_that_stops_fetching_ends_its_session_with_a_reason() {
+    let rig = rig();
+    let body = start_body(Some(serde_json::json!({"bus":"program"})));
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    assert_eq!(doc.get("ended"), None);
+    let id = doc["id"].as_str().unwrap();
+    let _ = wait_for_frame(&rig.sent, "LOAD").await;
+    rig.ahead.store(91_000, std::sync::atomic::Ordering::SeqCst);
+    let (status, doc) = shown(&rig, id).await;
+    assert_eq!(status, StatusCode::OK, "still listed without its stream");
+    assert_eq!(doc["ended"], true);
+    assert_eq!(doc["player_state"], "no-media");
+    assert!(doc["idle_reason"].as_str().unwrap().contains("fetches"));
+    assert_eq!(doc["feed"], serde_json::json!({"bus":"program"}));
+    let _ = wait_for_frame(&rig.sent, "STOP").await;
+    let volume = support::post_json(
+        &format!("/api/v1/cast/sessions/{id}/volume"),
+        OPERATOR_TOKEN,
+        &serde_json::json!({"level_percent": 10}),
     );
-    let shown = body_json(shown).await;
-    assert_eq!(shown["ended"], true);
-    assert_eq!(shown["idle_reason"], "why");
-    // The next cast to that display replaces it.
-    let (status, second) = start(&rig, OPERATOR_TOKEN, body).await;
+    let refused = send(&rig.router, volume).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let gone = send(
+        &rig.router,
+        delete(&format!("/api/v1/cast/sessions/{id}"), OPERATOR_TOKEN),
+    )
+    .await;
+    assert_eq!(gone.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ids(&rig).len(), 0);
+}
+
+#[tokio::test]
+async fn an_ended_session_frees_its_output_and_display_and_is_forgotten_later() {
+    let rig = rig();
+    let program = start_body(Some(serde_json::json!({"bus":"program"})));
+    let (_, first) = start(&rig, OPERATOR_TOKEN, program).await;
+    let first = first["id"].as_str().unwrap().to_owned();
+    end_session(&rig, &first, "unreachable", std::time::Instant::now());
+    assert_eq!(rig.state.cast_streams.list().len(), 1, "it can still play");
+    // The only cast output shows Program for the ended session. Another feed on
+    // the same display takes it over.
+    let source = start_body(Some(serde_json::json!({"source":"a"})));
+    let (status, second) = start(&rig, OPERATOR_TOKEN, source).await;
     assert_eq!(status, StatusCode::CREATED, "{second}");
-    let listed: Vec<_> = rig
-        .state
-        .cast_sessions
-        .list()
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    assert_eq!(listed, [second["id"].as_str().unwrap()]);
+    let second = second["id"].as_str().unwrap().to_owned();
+    assert_eq!(ids(&rig), std::slice::from_ref(&second));
+    assert_eq!(rig.state.cast_streams.list().len(), 1);
+    // A final failure gives the stream back at once and keeps the reason.
+    end_session(&rig, &second, "load-failed", std::time::Instant::now());
+    let (status, doc) = shown(&rig, &second).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(doc["idle_reason"], "why");
+    assert_eq!(rig.state.cast_streams.list().len(), 0);
+    let long_ago = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(601))
+        .unwrap();
+    end_session(&rig, &second, "load-failed", long_ago);
+    assert_eq!(shown(&rig, &second).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_ended_session_of_another_caller_stays_and_does_not_block_the_display() {
+    let rig = rig();
+    let (_, first) = start(&rig, OPERATOR_TOKEN, start_body(None)).await;
+    let first = first["id"].as_str().unwrap().to_owned();
+    end_session(&rig, &first, "load-failed", std::time::Instant::now());
+    let stranger = "stranger.stranger-secret";
+    let (status, second) = start(&rig, stranger, start_body(None)).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let mut expected = [first, second["id"].as_str().unwrap().to_owned()];
+    expected.sort();
+    assert_eq!(ids(&rig), expected);
 }

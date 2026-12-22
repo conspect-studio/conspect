@@ -1319,6 +1319,16 @@
               }
             }
           },
+          "409": {
+            "description": "The session has ended.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "level_percent is out of range (0–100).",
             "content": {

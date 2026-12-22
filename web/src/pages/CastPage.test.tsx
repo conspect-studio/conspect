@@ -477,8 +477,20 @@ describe('CastPage — from the engine', () => {
     discover(display('a', 'Lobby hub', session.address, HUB));
     renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
     expect(await screen.findByText('Problem')).toBeInTheDocument();
+    expect(screen.getByText('The engine could not reach the display.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Cast again/ })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Start a cast' }));
     expect(await screen.findByRole('checkbox', { name: 'Lobby hub' })).toBeEnabled();
+  });
+
+  it('shows a display that another sender took as ended, not as paused', async () => {
+    server.use(http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([
+      { ...session, player_state: 'preempted', ended: true, last_report: null, feed: { bus: 'preview' } },
+    ])));
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    expect(await screen.findByText('Another sender took the display.')).toBeInTheDocument();
+    expect(screen.queryByText(/Display in use/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Cast again/ })).toBeInTheDocument();
   });
 
   it('a same-page navigation to ?feed= or ?view=browser re-targets the page, and bare /cast is the overview', async () => {

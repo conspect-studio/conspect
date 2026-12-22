@@ -1626,6 +1626,10 @@ msgstr ""
 msgid "Another route already uses this input."
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "Another sender took the display."
+msgstr ""
+
 #: src/pages/OutputFormatFields.tsx
 msgid "Another slot already uses this menu label (name, else language); give this slot a distinct name or language."
 msgstr ""
@@ -15306,6 +15310,10 @@ msgid "The display could not play the stream."
 msgstr ""
 
 #: src/cast/castDisplays.ts
+msgid "The display stopped playing the cast."
+msgstr ""
+
+#: src/cast/castDisplays.ts
 msgid "The display stopped responding"
 msgstr ""
 
@@ -15331,6 +15339,10 @@ msgstr ""
 
 #: src/pages/CastPage.tsx
 msgid "The engine controls these displays, even when you close this page."
+msgstr ""
+
+#: src/cast/castDisplays.ts
+msgid "The engine could not reach the display."
 msgstr ""
 
 #: src/cast/castLoad.ts

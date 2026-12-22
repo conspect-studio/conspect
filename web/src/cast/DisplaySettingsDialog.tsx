@@ -62,7 +62,7 @@ function Body({ session, onClose }: { readonly session: CastSession; readonly on
         <DialogDescription><Trans>Cast settings</Trans></DialogDescription>
       </DialogHeader>
       {session.retry != null && <p className="text-sm text-muted-foreground"><Trans>Volume is available when playback resumes.</Trans></p>}
-      {session.retry == null && session.player_state !== 'preempted' && <div className="grid gap-2">
+      {session.retry == null && session.player_state !== 'preempted' && session.ended !== true && <div className="grid gap-2">
         <Label htmlFor="cast-volume"><Trans>Volume</Trans> <output className="tabular-nums text-muted-foreground">{level}%</output></Label>
         <div className="flex items-center gap-3">
           <input

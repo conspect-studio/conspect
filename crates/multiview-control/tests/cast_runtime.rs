@@ -305,3 +305,33 @@ async fn stop_graceful_aborts_an_actor_that_ignores_the_grace_window() {
     assert!(!registry.is_running("cast-session-3"));
     assert!(!registry.start(&dev, &wiring), "tombstoned after the abort");
 }
+
+#[tokio::test(start_paused = true)]
+async fn only_an_ad_hoc_session_ends_and_its_record_says_why() {
+    use multiview_control::devices::cast::store::CastSessionRecord;
+    let (wiring, _status) = wiring();
+    let factory = refused_factory();
+    let body = |id: &str| {
+        device(serde_json::json!({
+            "id": id, "driver": "cast", "address": "[2001:db8::20]:8009",
+            "display": { "assign": { "output": "out-a" } }
+        }))
+    };
+    let store = Arc::clone(&wiring.cast_sessions);
+    store.insert(CastSessionRecord {
+        id: "cast-session-1".into(),
+        address: "[2001:db8::20]:8009".into(),
+        ..CastSessionRecord::default()
+    });
+    let session = factory.spawn(&body("cast-session-1"), &wiring).unwrap();
+    let saved = factory.spawn(&body("dev-c"), &wiring).unwrap();
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert!(store.get("cast-session-1").unwrap().ended.is_none());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let record = store.get("cast-session-1").unwrap();
+    assert!(record.ended.is_some());
+    assert_eq!(record.player_state.as_deref(), Some("unreachable"));
+    assert!(record.idle_reason.is_some());
+    assert!(store.get("dev-c").is_none());
+    drop((session, saved));
+}
