@@ -5117,7 +5117,7 @@ export interface components {
             /**
              * @description The engine gave this session up and holds no connection to the display:
              *     `player_state` and `idle_reason` say why (`unreachable`, `load-failed`,
-             *     `preempted`). It stays listed for a while. Start the cast again, or
+             *     `preempted`, `no-media`). It stays listed for a while. Start the cast again, or
              *     delete it.
              */
             ended?: boolean;

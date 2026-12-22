@@ -18149,7 +18149,7 @@
           },
           "ended": {
             "type": "boolean",
-            "description": "The engine gave this session up and holds no connection to the display:\n`player_state` and `idle_reason` say why (`unreachable`, `load-failed`,\n`preempted`). It stays listed for a while. Start the cast again, or\ndelete it."
+            "description": "The engine gave this session up and holds no connection to the display:\n`player_state` and `idle_reason` say why (`unreachable`, `load-failed`,\n`preempted`, `no-media`). It stays listed for a while. Start the cast again, or\ndelete it."
           },
           "feed": {
             "type": [

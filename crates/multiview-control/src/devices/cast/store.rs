@@ -58,7 +58,7 @@ pub fn redact_cast_url(url: &str) -> String {
 
 /// One ephemeral cast session's descriptive record (the live lifecycle state
 /// rides the latest-wins status registry under the same id).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CastSessionRecord {
     /// The runtime session id (`cast-session-…`, UUID-fresh per start).
     pub id: String,
@@ -92,6 +92,8 @@ pub struct CastSessionRecord {
     /// log stamps with). `None` until then: a session whose LOAD was refused,
     /// or is still establishing, has not started (DEV-D3.1).
     pub started_unix_ns: Option<i64>,
+    /// The display's last report, kept after its stream is gone.
+    pub last_report: Option<crate::cast_streams::ReceiverReport>,
     /// What the session was started with, kept for "cast again" after its
     /// stream is gone.
     pub feed: Option<multiview_config::VideoFeed>,
@@ -186,9 +188,20 @@ impl CastSessionStore {
         }
     }
 
-    /// End session `id` because its stream expired: the display no longer
-    /// fetches it. A failure that is already recorded stays.
-    pub(crate) fn mark_lapsed(&self, id: &str, reachable: bool) {
+    /// Keep the display's last report before its stream goes.
+    pub(crate) fn keep_report(
+        &self,
+        id: &str,
+        report: Option<crate::cast_streams::ReceiverReport>,
+    ) {
+        if let Some(record) = self.lock().get_mut(id) {
+            record.last_report = report.or(record.last_report.take());
+        }
+    }
+
+    /// End session `id` because its stream expired (`why`). A failure that is
+    /// already recorded stays.
+    pub(crate) fn mark_lapsed(&self, id: &str, reachable: bool, why: &str) {
         if let Some(record) = self.lock().get_mut(id) {
             if record.ended.is_some() {
                 return;
@@ -200,8 +213,7 @@ impl CastSessionStore {
             if !known {
                 let mode = if reachable { "no-media" } else { "unreachable" };
                 record.player_state = Some(mode.to_owned());
-                record.idle_reason =
-                    Some("The display no longer fetches the stream; start the cast again".into());
+                record.idle_reason = Some(why.to_owned());
             }
             record.ended = Some(std::time::Instant::now());
         }
@@ -224,6 +236,14 @@ impl CastSessionStore {
             .insert(id.to_owned());
         rows.remove(id);
         true
+    }
+    /// Hold `id` while its actor is torn down and its record stays. `false`:
+    /// a teardown already runs.
+    pub(crate) fn begin_teardown(&self, id: &str) -> bool {
+        self.retiring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_owned())
     }
     pub(crate) fn retiring(&self, id: &str) -> bool {
         self.retiring

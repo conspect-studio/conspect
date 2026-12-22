@@ -36,8 +36,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use registry::Registry;
-pub(crate) use registry::SinkMark;
 pub use registry::{Admitted, Claim, ClaimError, Ended, LadderError, ReportError, StreamView};
+pub(crate) use registry::{Lapse, SinkMark};
 
 /// A never-fetched token expires this long after creation.
 pub const PENDING_TTL: Duration = Duration::from_secs(90);

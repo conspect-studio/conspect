@@ -1441,7 +1441,10 @@ async fn a_display_that_stops_fetching_ends_its_session_with_a_reason() {
     assert_eq!(status, StatusCode::OK, "still listed without its stream");
     assert_eq!(doc["ended"], true);
     assert_eq!(doc["player_state"], "no-media");
-    assert!(doc["idle_reason"].as_str().unwrap().contains("fetches"));
+    assert!(doc["idle_reason"]
+        .as_str()
+        .unwrap()
+        .contains("never fetched"));
     assert_eq!(doc["feed"], serde_json::json!({"bus":"program"}));
     let _ = wait_for_frame(&rig.sent, "STOP").await;
     let volume = support::post_json(
@@ -1476,12 +1479,22 @@ async fn an_ended_session_frees_its_output_and_display_and_is_forgotten_later() 
     let second = second["id"].as_str().unwrap().to_owned();
     assert_eq!(ids(&rig), std::slice::from_ref(&second));
     assert_eq!(rig.state.cast_streams.list().len(), 1);
-    // A final failure gives the stream back at once and keeps the reason.
+    // A final failure gives the stream back at once and keeps the reason and
+    // what the display reported.
+    let token = token_of_only_stream(&rig.state);
+    let report = serde_json::json!({"state":"error","error":{"shaka_code":3016}});
+    rig.state.cast_streams.report(&token, report).unwrap();
     end_session(&rig, &second, "load-failed", std::time::Instant::now());
     let (status, doc) = shown(&rig, &second).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(doc["idle_reason"], "why");
     assert_eq!(rig.state.cast_streams.list().len(), 0);
+    assert_eq!(doc["last_report"]["report"]["error"]["shaka_code"], 3016);
+    // A refused start changes nothing.
+    let refused = start_body(Some(serde_json::json!({"source":"no-such-source"})));
+    let (status, _) = start(&rig, OPERATOR_TOKEN, refused).await;
+    assert!(status.is_client_error());
+    assert_eq!(ids(&rig), std::slice::from_ref(&second));
     let long_ago = std::time::Instant::now()
         .checked_sub(Duration::from_secs(601))
         .unwrap();
@@ -1501,4 +1514,65 @@ async fn an_ended_session_of_another_caller_stays_and_does_not_block_the_display
     let mut expected = [first, second["id"].as_str().unwrap().to_owned()];
     expected.sort();
     assert_eq!(ids(&rig), expected);
+}
+
+#[tokio::test]
+async fn a_repeated_transfer_of_an_ended_session_is_new_and_keeps_the_stream() {
+    use multiview_control::devices::cast::store::{CastSessionRecord, SessionLaunch};
+    let rig = rig();
+    let created = support::post_json(
+        "/api/v1/cast/streams",
+        OPERATOR_TOKEN,
+        &serde_json::json!({"feed":{"bus":"program"}}),
+    );
+    let stream = body_json(send(&rig.router, created).await).await;
+    let stream = stream["id"].as_str().unwrap().to_owned();
+    // The same transfer, ended.
+    rig.state.cast_sessions.insert(CastSessionRecord {
+        id: "cast-session-old".into(),
+        address: "[2001:db8::99]:8009".into(),
+        stream_id: Some(stream.clone()),
+        started_unix_ns: Some(1),
+        player_state: Some("unreachable".into()),
+        ended: Some(std::time::Instant::now()),
+        launch: Some(SessionLaunch {
+            media: multiview_control::devices::cast::media::CastMediaTarget {
+                url: format!("{BASE}/cast/x/master.m3u8"),
+                format: multiview_control::devices::cast::media::HlsSegmentFormat::Fmp4,
+            },
+            app_id: CastAppId::DEFAULT_MEDIA_RECEIVER,
+            title: "TV".into(),
+            handoff: Some("s-1".into()),
+        }),
+        ..CastSessionRecord::default()
+    });
+    let body = serde_json::json!({
+        "address": "[2001:db8::99]:8009", "handoff_stream": stream, "receiver_session": "s-1"
+    });
+    // This scripted display never proves the transfer, so there is no answer
+    // for 25 s. The old session would be acknowledged at once.
+    let answer = start(&rig, OPERATOR_TOKEN, body);
+    let answer = tokio::time::timeout(Duration::from_secs(1), answer).await;
+    assert!(answer.is_err(), "{answer:?}");
+    assert!(rig.state.cast_sessions.get("cast-session-old").is_none());
+    assert_eq!(
+        rig.state.cast_streams.list().len(),
+        1,
+        "the sender keeps it"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_stream_restarts_a_maintained_session_instead_of_ending_it() {
+    let rig = rig();
+    let mut body = start_body(Some(serde_json::json!({"bus":"program"})));
+    body["maintain"] = true.into();
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    let id = doc["id"].as_str().unwrap();
+    rig.ahead.store(91_000, std::sync::atomic::Ordering::SeqCst);
+    let (status, doc) = shown(&rig, id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(doc["maintain"], true);
+    assert_eq!(doc.get("ended"), None);
 }

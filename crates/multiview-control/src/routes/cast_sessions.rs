@@ -179,7 +179,7 @@ pub struct CastSessionDoc {
     pub started_unix_ns: Option<i64>,
     /// The engine gave this session up and holds no connection to the display:
     /// `player_state` and `idle_reason` say why (`unreachable`, `load-failed`,
-    /// `preempted`). It stays listed for a while. Start the cast again, or
+    /// `preempted`, `no-media`). It stays listed for a while. Start the cast again, or
     /// delete it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
@@ -229,7 +229,8 @@ fn doc(state: &AppState, record: CastSessionRecord) -> CastSessionDoc {
         .stream_id
         .as_deref()
         .and_then(|id| state.cast_streams.get(id))
-        .and_then(|(view, _token)| view.last_report);
+        .and_then(|(view, _token)| view.last_report)
+        .or(record.last_report);
     let intent = state.cast_sessions.maintenance.get(&record.id);
     let started_with = record.feed;
     CastSessionDoc {
@@ -444,7 +445,7 @@ pub(crate) async fn start_cast_session(
         ..CastSessionRecord::default()
     };
     let display = (record.receiver_id.as_deref(), record.address.as_str());
-    clear_ended(&state, &principal, display, None);
+    clear_ended(&state, &principal, display, None).await;
     if !state.cast_sessions.reserve(record.clone()) {
         state.device_status.forget(&id);
         return Err(ControlError::Conflict(
@@ -536,8 +537,6 @@ async fn start_stream_session(
         feed: request.feed.clone(),
         output: request.output.clone(),
     };
-    let display = (request.receiver_id.as_deref(), request.address.as_str());
-    clear_ended(state, principal, display, None);
     let limit_to_720p = target.as_ref().map_or_else(
         || crate::routes::cast_streams::requires_720p_ceiling(state, principal, &request.address),
         |t| t.limit_to_720p,
@@ -548,6 +547,7 @@ async fn start_stream_session(
         origin,
         &create,
         limit_to_720p,
+        Some((request.receiver_id.as_deref(), &request.address)),
     )
     .await?
     {
@@ -616,7 +616,7 @@ async fn handoff(
         Ok(base) => base,
         Err(response) => return Ok(*response),
     };
-    clear_ended(state, principal, (None, &request.address), Some(id));
+    clear_ended(state, principal, (None, &request.address), Some(id)).await;
     // Complete the audit, notification or rollback even on HTTP disconnect.
     let state = state.clone();
     let principal = principal.clone();
@@ -807,15 +807,18 @@ pub(crate) fn reap_streamless_sessions(state: &AppState) {
                     Some("load-failed" | "preempted")
                 );
                 if let Some(stream) = live.filter(|_| over) {
+                    let view = state.cast_streams.get(stream).map(|(view, _)| view);
+                    state
+                        .cast_sessions
+                        .keep_report(&record.id, view.and_then(|v| v.last_report));
                     revoke_stream(state, stream);
                 }
             }
             (None, Some(stream)) if live.is_none() => {
                 let maintained = state.cast_sessions.maintenance.get(&record.id).is_some();
-                if !maintained && state.cast_streams.lapsed(stream) {
-                    end_lapsed(state, record.id.clone());
-                } else {
-                    remove_session(state, &record);
+                match state.cast_streams.lapsed(stream).filter(|_| !maintained) {
+                    Some(lapse) => end_lapsed(state, record.id.clone(), lapse),
+                    None => remove_session(state, &record),
                 }
             }
             _ => {}
@@ -825,13 +828,36 @@ pub(crate) fn reap_streamless_sessions(state: &AppState) {
 
 /// End a session whose stream expired. The actor stops our app if it still can
 /// and gives its socket back; the record stays.
-fn end_lapsed(state: &AppState, id: String) {
+fn end_lapsed(state: &AppState, id: String, lapse: crate::cast_streams::Lapse) {
     let reachable = matches!(live_state(state, &id).as_str(), "ONLINE" | "DEGRADED");
-    state.cast_sessions.mark_lapsed(&id, reachable);
+    state.cast_sessions.keep_report(&id, lapse.report);
+    state.cast_sessions.mark_lapsed(&id, reachable, lapse.why);
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if !state.cast_sessions.begin_teardown(&id) {
+        return;
+    }
     let _dispatched = state.device_pollers.dispatch(&id, PollerControl::StopCast);
-    let pollers = std::sync::Arc::clone(&state.device_pollers);
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        drop(runtime.spawn(async move { pollers.stop_graceful(&id, STOP_GRACE).await }));
+    let state = state.clone();
+    drop(runtime.spawn(async move {
+        state.device_pollers.stop_graceful(&id, STOP_GRACE).await;
+        state.cast_sessions.retired(&id);
+        if state.cast_sessions.get(&id).is_none() {
+            // Deleted meanwhile: nothing of the id may stay behind.
+            state.device_pollers.clear_tombstone(&id);
+            state.device_status.forget(&id);
+            state.device_drivers.forget(&id);
+        }
+    }));
+}
+
+/// Wait until a teardown of `id` that already runs is over, so that a new
+/// session never meets the old actor's last frames. Bounded by the stop grace.
+async fn await_teardown(state: &AppState, id: &str) {
+    let deadline = tokio::time::Instant::now() + STOP_GRACE + STOP_GRACE;
+    while state.cast_sessions.retiring(id) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 
@@ -840,7 +866,7 @@ fn end_lapsed(state: &AppState, id: String) {
 /// sender hands over: it is never revoked, and an ended session of it goes. An
 /// ended session that the caller may not touch stays listed; it does not block
 /// the display.
-fn clear_ended(
+pub(super) async fn clear_ended(
     state: &AppState,
     principal: &Principal,
     (receiver_id, address): (Option<&str>, &str),
@@ -856,6 +882,7 @@ fn clear_ended(
             .and_then(|id| state.cast_streams.get(id))
             .is_some_and(|(view, _)| view.owner == principal.key_id);
         if owns || crate::auth::authorize_object(principal, &record.id).is_ok() {
+            await_teardown(state, &record.id).await;
             remove_session(state, &record);
             if let Some(stream) = stream.filter(|_| !same_stream) {
                 revoke_stream(state, stream);
@@ -1041,6 +1068,7 @@ async fn stop_live(
     principal: &Principal,
     id: String,
 ) -> ControlResult<StatusCode> {
+    await_teardown(state, &id).await;
     let record = state
         .cast_sessions
         .remove(&id)
