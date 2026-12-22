@@ -234,11 +234,18 @@ async fn video_pts_steps_exactly_across_a_session() {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         most = most.max(names.len());
-        let count = |kind: &dyn Fn(&str) -> bool| names.iter().filter(|n| kind(n)).count();
-        let closed = count(&|n| n.ends_with(".ts"));
-        let open = count(&|n| n.ends_with(".ts.tmp"));
-        let playlist = count(&|n| n == PLAYLIST);
-        let saving = count(&|n| n.starts_with(PLAYLIST) && n.ends_with(".tmp"));
+        let count = |kind: &dyn Fn(&Path) -> bool| {
+            names.iter().filter(|name| kind(Path::new(name))).count()
+        };
+        let extension = |path: &Path, wanted: &str| path.extension().is_some_and(|e| e == wanted);
+        let closed = count(&|p| extension(p, "ts"));
+        let playlist = count(&|p| p == Path::new(PLAYLIST));
+        let temporary = |of_playlist: bool| {
+            count(&|p| {
+                extension(p, "tmp") && p.to_string_lossy().starts_with(PLAYLIST) == of_playlist
+            })
+        };
+        let (open, saving) = (temporary(false), temporary(true));
         assert!(closed <= 3 + 3 + 1, "{names:?}");
         assert!(open <= 1 && playlist == 1 && saving <= 1, "{names:?}");
         assert_eq!(closed + open + playlist + saving, names.len(), "{names:?}");
