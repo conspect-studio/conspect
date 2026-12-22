@@ -296,6 +296,9 @@ fn manager_sockets(https: u16, redirect: u16) -> (TcpListener, TcpListener, UdpS
     let tcp = |port| {
         let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).unwrap();
         s.set_only_v6(false).unwrap();
+        // As systemd does: a port with connections in TIME_WAIT still binds.
+        #[cfg(unix)]
+        s.set_reuse_address(true).unwrap();
         s.bind(&any(port).into()).unwrap();
         s.listen(128).unwrap();
         TcpListener::from(s)
