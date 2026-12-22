@@ -1563,7 +1563,7 @@ async fn a_repeated_transfer_of_an_ended_session_is_new_and_keeps_the_stream() {
 }
 
 #[tokio::test]
-async fn an_expired_stream_restarts_a_maintained_session_instead_of_ending_it() {
+async fn an_expired_stream_never_ends_a_maintained_session() {
     let rig = rig();
     let mut body = start_body(Some(serde_json::json!({"bus":"program"})));
     body["maintain"] = true.into();
@@ -1575,4 +1575,58 @@ async fn an_expired_stream_restarts_a_maintained_session_instead_of_ending_it() 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(doc["maintain"], true);
     assert_eq!(doc.get("ended"), None);
+}
+
+#[tokio::test]
+async fn an_expired_stream_says_which_limit_ended_the_cast() {
+    // A display that fetched: 61 s without a fetch, or 12 hours of them.
+    for (hours, why) in [(0, "no longer fetches"), (12, "12 hour limit")] {
+        let rig = rig();
+        let (status, doc) = start(&rig, OPERATOR_TOKEN, start_body(None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{doc}");
+        let id = doc["id"].as_str().unwrap();
+        let token = token_of_only_stream(&rig.state);
+        let fetch = || {
+            Request::get(format!("/cast/{token}/master.m3u8"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut ahead = 0;
+        assert_eq!(send(&rig.router, fetch()).await.status(), StatusCode::OK);
+        while ahead < hours * 3_600_000 {
+            ahead += 50_000;
+            rig.ahead.store(ahead, std::sync::atomic::Ordering::SeqCst);
+            let _ = send(&rig.router, fetch()).await;
+        }
+        rig.ahead
+            .store(ahead + 61_000, std::sync::atomic::Ordering::SeqCst);
+        let (status, doc) = shown(&rig, id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(doc["ended"], true);
+        assert!(doc["idle_reason"].as_str().unwrap().contains(why), "{doc}");
+    }
+}
+
+#[tokio::test]
+async fn a_report_outlives_the_stream_of_an_unreachable_session() {
+    let rig = rig();
+    let (_, doc) = start(&rig, OPERATOR_TOKEN, start_body(None)).await;
+    let id = doc["id"].as_str().unwrap().to_owned();
+    let token = token_of_only_stream(&rig.state);
+    let report = serde_json::json!({"state":"error","error":{"shaka_code":1001}});
+    rig.state.cast_streams.report(&token, report).unwrap();
+    end_session(&rig, &id, "unreachable", std::time::Instant::now());
+    rig.ahead.store(91_000, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        let (status, doc) = shown(&rig, &id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(doc["idle_reason"], "why", "the first reason stays");
+        assert_eq!(doc["last_report"]["report"]["error"]["shaka_code"], 1001);
+    }
+    // An unknown output refuses the start and changes nothing.
+    let mut body = start_body(None);
+    body["output"] = "no-such-output".into();
+    let (status, _) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert!(status.is_client_error());
+    assert_eq!(ids(&rig), [id]);
 }

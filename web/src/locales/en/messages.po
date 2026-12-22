@@ -15176,6 +15176,10 @@ msgstr "The capture browser could not render the weather layer. Check WebGL on t
 msgid "The capture result is unknown. Check job status before trying again."
 msgstr "The capture result is unknown. Check job status before trying again."
 
+#: src/cast/castDisplays.ts
+msgid "The cast ended because its stream expired."
+msgstr "The cast ended because its stream expired."
+
 #: src/cast/castLoad.ts
 msgid "The Cast receiver could not load the media."
 msgstr "The Cast receiver could not load the media."
@@ -15308,10 +15312,6 @@ msgstr "The device stopped answering. The control plane reconnects with backoff 
 #: src/cast/castDisplays.ts
 msgid "The display could not play the stream."
 msgstr "The display could not play the stream."
-
-#: src/cast/castDisplays.ts
-msgid "The display stopped playing the cast."
-msgstr "The display stopped playing the cast."
 
 #: src/cast/castDisplays.ts
 msgid "The display stopped responding"

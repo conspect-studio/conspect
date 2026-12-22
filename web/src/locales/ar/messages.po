@@ -15176,6 +15176,10 @@ msgstr ""
 msgid "The capture result is unknown. Check job status before trying again."
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "The cast ended because its stream expired."
+msgstr "انتهى البث لأن صلاحية التدفق انقضت."
+
 #: src/cast/castLoad.ts
 msgid "The Cast receiver could not load the media."
 msgstr "تعذّر على مستقبِل Cast تحميل الوسائط."
@@ -15308,10 +15312,6 @@ msgstr ""
 #: src/cast/castDisplays.ts
 msgid "The display could not play the stream."
 msgstr "تعذّر على الشاشة تشغيل التدفق."
-
-#: src/cast/castDisplays.ts
-msgid "The display stopped playing the cast."
-msgstr "توقفت شاشة العرض عن تشغيل البث."
 
 #: src/cast/castDisplays.ts
 msgid "The display stopped responding"

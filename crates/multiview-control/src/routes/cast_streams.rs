@@ -612,8 +612,7 @@ pub(crate) struct Minted {
 
 /// Create a cast stream for `principal` exactly as `POST /cast/streams`
 /// does (authorization of both ends, limiter, feed choice, take, activate,
-/// audit). `display` is where the stream will play, when known: `(receiver id,
-/// address)`. `Ok(Err(response))` is a refusal to answer as it is; the owner of
+/// audit). `display` is where the stream will play, when known. `Ok(Err(response))` is a refusal to answer as it is; the owner of
 /// the stream is `principal`, authenticated by `origin` (ABUSE-3).
 pub(crate) async fn mint_stream(
     state: &AppState,
@@ -621,7 +620,7 @@ pub(crate) async fn mint_stream(
     origin: crate::cast_streams::AuthOrigin,
     req: &CreateCastStream,
     limit_to_720p: bool,
-    display: Option<(Option<&str>, &str)>,
+    display: Option<Display<'_>>,
 ) -> ControlResult<Result<Minted, Response>> {
     let state = state.clone();
     let principal = principal.clone();
@@ -649,16 +648,17 @@ pub(crate) async fn mint_stream(
     if state.cast_engine.is_none() {
         return Ok(Err(unavailable("The engine is not running a cast output")));
     }
-    // An ended session on this display gives its output up before one is chosen,
-    // but only to a request that is authorized, admitted and names a real feed.
-    let make_room = || async {
-        if let Some(display) = display {
-            crate::routes::cast_sessions::clear_ended(&state, &principal, display, None).await;
-        }
-    };
     let (choice, feed, layout_body) = if let Some(output) = chosen_output {
-        make_room().await;
-        match by_output(&state, &principal, &output, wanted.as_ref(), layout).await? {
+        match by_output(
+            &state,
+            &principal,
+            &output,
+            wanted.as_ref(),
+            layout,
+            display,
+        )
+        .await?
+        {
             Ok(found) => found,
             Err(response) => return Ok(Err(response)),
         }
@@ -678,7 +678,7 @@ pub(crate) async fn mint_stream(
                     )))
                 }
             };
-            make_room().await;
+            make_room(&state, &principal, display).await;
             match choose(&state, &principal, &routed, limit_to_720p) {
                 Ok(choice) => (choice, routed, body),
                 Err(response) => return Ok(Err(*response)),
@@ -686,6 +686,17 @@ pub(crate) async fn mint_stream(
         }
     };
     open_stream(&state, &principal, origin, choice, feed, layout_body).await
+}
+
+/// Where a new stream will play: `(receiver id, address)`.
+pub(crate) type Display<'a> = (Option<&'a str>, &'a str);
+
+/// An ended session on this display gives its output up before one is chosen,
+/// but only to a request that is authorized, admitted and names a real feed.
+async fn make_room(state: &AppState, principal: &Principal, display: Option<Display<'_>>) {
+    if let Some(display) = display {
+        crate::routes::cast_sessions::clear_ended(state, principal, display, None).await;
+    }
 }
 
 type Opened = (
@@ -702,6 +713,7 @@ async fn by_output(
     output: &str,
     wanted: Option<&VideoFeed>,
     layout: Option<crate::routes::output_routing::LayoutRead>,
+    display: Option<Display<'_>>,
 ) -> ControlResult<Result<Opened, Response>> {
     let Some(candidate) = candidates(state, principal)
         .into_iter()
@@ -743,6 +755,7 @@ async fn by_output(
             )))
         }
     };
+    make_room(state, principal, display).await;
     if shows.as_ref() == Some(&routed) {
         return Ok(Ok((Choice::Shows(candidate), routed, body)));
     }

@@ -92,7 +92,7 @@ export function retrySeconds(retry: CastRetry, nowMs: number): number {
 export function problemSentence(session: CastSession): string {
   if (session.ended === true && session.player_state === 'preempted') return t`Another sender took the display.`;
   if (session.ended === true && session.player_state === 'unreachable') return t`The engine could not reach the display.`;
-  if (session.ended === true && session.player_state === 'no-media') return t`The display stopped playing the cast.`;
+  if (session.ended === true && session.player_state === 'no-media') return t`The cast ended because its stream expired.`;
   const report = parseReceiverReport(session.last_report?.report);
   const message = report?.error?.message;
   if (message !== null && message !== undefined) return message;

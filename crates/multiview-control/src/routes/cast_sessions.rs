@@ -794,7 +794,11 @@ pub(crate) fn reap_streamless_sessions(state: &AppState) {
             .as_deref()
             .filter(|stream| state.cast_streams.get(stream).is_some());
         match (record.ended, &record.stream_id) {
-            (Some(at), _) if live.is_none() => {
+            (Some(at), stream) if live.is_none() => {
+                let lapse = stream.as_deref().and_then(|s| state.cast_streams.lapsed(s));
+                if let Some(report) = lapse.and_then(|lapse| lapse.report) {
+                    state.cast_sessions.keep_report(&record.id, Some(report));
+                }
                 if at.elapsed() >= ENDED_RETENTION {
                     remove_session(state, &record);
                 }
