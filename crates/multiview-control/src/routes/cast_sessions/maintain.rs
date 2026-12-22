@@ -125,7 +125,7 @@ async fn activate(state: &AppState, intent: &Intent) -> ControlResult<Response> 
     };
     let minted = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        mint_stream(state, &principal, origin, &create),
+        mint_stream(state, &principal, origin, &create, Some(&intent.address)),
     )
     .await
     .map_err(|_| unavailable())??

@@ -18,6 +18,30 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
 
    A canvas faster than 30 fps cannot carry a cast output yet (#343); validation says so.
 
+   For mixed display sizes, keep the full-resolution output first and append a shared
+   HD output to the accepted configuration, not one output per display. Use a unique
+   id and directory. Copy the intended audio and subtitle slots and check their routes.
+
+   ```toml
+   [[outputs]]
+   kind = "cast"
+   id = "cast-hd"
+   [outputs.format]
+   width = 1280
+   height = 720
+   ```
+
+   This is a Class-2 change. Back up the configuration, validate the candidate with
+   `multiview validate <config>`, check encoder capacity and restart the engine.
+   Scan for displays. Start engine sessions by feed, without an explicit output.
+   For a discovered Nest Hub or Hub Max, check that `GET /api/v1/cast/sessions`
+   shows the HD output. Confirm advancing playback time and decoded frames in
+   `GET /api/v1/cast/streams`, not just a successful connection. Three displays
+   on the same feed should have three grants on one output. Stop one and check
+   that the other two continue. Different feeds need separate available outputs.
+   For rollback restore the previous configuration and matching binary, restart
+   and verify the original outputs. No display-specific configuration is needed.
+
    Audio languages and subtitles (#418) are slots of the cast output, declared like on an HLS output; the device
    and the Cast panel's Audio and Subtitles pickers list them:
 

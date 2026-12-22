@@ -100,12 +100,13 @@ fn keys() -> ApiKeyStore {
 struct FakeCast {
     dir: PathBuf,
     active: Mutex<bool>,
+    profiles: bool,
 }
 
 impl CastEngine for FakeCast {
     fn outputs(&self) -> Vec<CastOutputStatus> {
         let active = *self.active.lock().unwrap();
-        vec![CastOutputStatus {
+        let mut outputs = vec![CastOutputStatus {
             id: "cast-1".to_owned(),
             dir: self.dir.clone(),
             active,
@@ -119,7 +120,19 @@ impl CastEngine for FakeCast {
             height: 360,
             fps_num: 25,
             fps_den: 1,
-        }]
+        }];
+        if self.profiles {
+            outputs[0].width = 1920;
+            outputs[0].height = 1080;
+            outputs.push(CastOutputStatus {
+                id: "small".into(),
+                width: 1280,
+                height: 720,
+                dir: self.dir.with_file_name("small"),
+                ..outputs[0].clone()
+            });
+        }
+        outputs
     }
     fn activate(&self, _id: &str, _preroll: bool) -> Result<u64, CastEngineError> {
         *self.active.lock().unwrap() = true;
@@ -256,11 +269,29 @@ struct Rig {
 /// The rig: one cast output, the given `cast_media_base` (`None` = unset),
 /// the registered receiver app id, and a device that runs `device_app`.
 fn rig_with(base: Option<&str>, app_id: Option<&str>, device_app: &str, state_token: &str) -> Rig {
+    make_rig(base, app_id, device_app, state_token, false)
+}
+
+fn make_rig(
+    base: Option<&str>,
+    app_id: Option<&str>,
+    device_app: &str,
+    state_token: &str,
+    profiles: bool,
+) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("cast-1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("master.m3u8"), "#EXTM3U\n").unwrap();
-    let config = MultiviewConfig::load_from_toml(DOC).unwrap();
+    let mut doc = DOC.to_owned();
+    if profiles {
+        doc = doc
+            .replace("width = 640", "width = 1920")
+            .replace("height = 360", "height = 1080");
+        doc.push_str("\n[[outputs]]\nkind = \"cast\"\nid = \"small\"\nformat = { width = 1280, height = 720 }\n");
+        std::fs::create_dir_all(tmp.path().join("small")).unwrap();
+    }
+    let config = MultiviewConfig::load_from_toml(&doc).unwrap();
     config.validate().unwrap();
     let seeded = multiview_control::seed_resources(&config).unwrap();
     let engine = Arc::new(EnginePublisher::<EngineStateSnapshot, Event>::new(256));
@@ -289,11 +320,17 @@ fn rig_with(base: Option<&str>, app_id: Option<&str>, device_app: &str, state_to
         None,
     )))
     .with_output_routing({
-        let seam: Arc<dyn OutputRouting> = routing();
+        let seam = routing();
+        if profiles {
+            let mut live = seam.live.lock().unwrap();
+            let program = live.outputs["cast-1"].clone();
+            live.outputs.insert("small".into(), program);
+        }
         seam
     })
     .with_cast_engine(Arc::new(FakeCast {
         dir,
+        profiles,
         active: Mutex::new(false),
     }))
     .with_cast_app_id(app_id.map(str::to_owned))
@@ -314,6 +351,45 @@ fn rig_with(base: Option<&str>, app_id: Option<&str>, device_app: &str, state_to
 
 fn rig() -> Rig {
     rig_with(Some(BASE), Some(APP), APP, "PLAYING")
+}
+
+#[tokio::test]
+async fn compatible_rendition_uses_visible_endpoint_model_not_friendly_name() {
+    use multiview_control::devices::discovery::{DiscoveredService, RawDiscoveredService};
+    for (model, address, expected) in [
+        ("Google Nest Hub", "[2001:db8::20]:8009", "output-1"),
+        ("Google Nest Hub Max", "192.0.2.20:8009", "output-1"),
+        ("Google Nest Hub Max", "192.0.2.20", "output-1"),
+        ("Google Nest Hub", "[2001:db8::20]", "output-1"),
+        ("Google Nest Hub", "[2001:db8::20]:8010", "output-0"),
+        ("Google Nest Hub", "[2001:db8::21]:8009", "output-0"),
+        ("Chromecast Ultra", "[2001:db8::20]:8009", "output-0"),
+    ] {
+        let rig = make_rig(Some(BASE), Some(APP), APP, "PLAYING", true);
+        let raw = RawDiscoveredService::new(
+            "_googlecast._tcp.local.",
+            "device",
+            "device.local.",
+            8009,
+            vec![
+                "2001:db8::20".parse().unwrap(),
+                "192.0.2.20".parse().unwrap(),
+            ],
+            vec![("md".into(), model.into())],
+        );
+        rig.state.discovery.upsert(DiscoveredService::from_raw(
+            &raw,
+            None,
+            std::time::Instant::now() + Duration::from_secs(60),
+            None,
+        ));
+        let mut body = start_body(None);
+        body["address"] = address.into();
+        body["name"] = "Google Nest Hub".into();
+        let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{doc}");
+        assert_eq!(doc["output"], expected, "{model} {address}");
+    }
 }
 
 fn start_body(feed: Option<serde_json::Value>) -> serde_json::Value {
@@ -680,6 +756,56 @@ fn the_session_token_never_reaches_an_answer_a_list_the_audit_an_event_or_a_log(
         let logs = capture.0.lock().unwrap().clone();
         assert!(!logs.contains(&token), "token in a log line");
     });
+}
+
+#[tokio::test]
+async fn three_displays_share_one_hd_slot_and_keep_independent_grants() {
+    use multiview_control::devices::discovery::{DiscoveredService, RawDiscoveredService};
+    let rig = make_rig(Some(BASE), Some(APP), APP, "PLAYING", true);
+    let mut sessions = Vec::new();
+    let mut grants = std::collections::BTreeSet::new();
+    for i in 1..=3 {
+        let ip = format!("2001:db8::{i}");
+        let raw = RawDiscoveredService::new(
+            "_googlecast._tcp.local.",
+            format!("hub-{i}"),
+            format!("hub-{i}.local."),
+            8009,
+            vec![ip.parse().unwrap()],
+            vec![("md".into(), "Google Nest Hub".into())],
+        );
+        rig.state.discovery.upsert(DiscoveredService::from_raw(
+            &raw,
+            None,
+            std::time::Instant::now() + Duration::from_secs(60),
+            None,
+        ));
+        let mut body = start_body(None);
+        body["address"] = format!("[{ip}]:8009").into();
+        let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{doc}");
+        assert_eq!(doc["output"], "output-1");
+        sessions.push(doc["id"].as_str().unwrap().to_owned());
+        assert!(grants.insert(doc["stream_id"].as_str().unwrap().to_owned()));
+        let slots = rig.state.cast_streams.slots();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].config_id, "small");
+        assert_eq!(slots[0].streams, i);
+    }
+    let path = format!("/api/v1/cast/sessions/{}", sessions[1]);
+    assert_eq!(
+        send(&rig.router, delete(&path, OPERATOR_TOKEN))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let slots = rig.state.cast_streams.slots();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].config_id, "small");
+    assert_eq!(slots[0].streams, 2);
+    let remaining = rig.state.cast_streams.list();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|s| grants.contains(&s.id)));
 }
 
 #[tokio::test]
