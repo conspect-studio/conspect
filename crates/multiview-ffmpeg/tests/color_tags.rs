@@ -6,6 +6,7 @@
 //! GPL-gated and does not affect the default LGPL-only build.
 #![cfg(all(feature = "ffmpeg", feature = "gpl-codecs"))]
 #![allow(
+    clippy::print_stdout,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,

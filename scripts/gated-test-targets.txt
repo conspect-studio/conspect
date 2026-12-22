@@ -1,0 +1,9 @@
+# Feature-gated test targets that no workflow runs, each with the reason
+# (scripts/check-gated-test-targets.py, #1017). Prefer a CI step to a line here.
+multiview-mesh/mdns_live needs a network that carries multicast; its one test is ignored
+multiview-ndi-sys/live_load needs the licensed NDI SDK and runtime
+multiview-ndi-sys/live_loopback needs the licensed NDI SDK and runtime
+multiview-ndi-sys/live_send needs the licensed NDI SDK and runtime
+multiview-output/live_ndi_output needs the licensed NDI SDK and runtime
+multiview-output/ndi_output_roundtrip needs the licensed NDI SDK and runtime
+multiview-output/rtsp_server_playout needs the GStreamer RTSP server libraries, which no runner installs

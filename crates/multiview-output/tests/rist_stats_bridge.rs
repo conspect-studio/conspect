@@ -105,7 +105,7 @@ fn sustained_loss_raises_then_clears_the_health_warning() {
     assert!(raised.active);
     assert!(raised.subsystem.contains("rist"));
     assert!(raised.message.contains("out-rist"));
-    assert!(!raised.remediation.is_empty());
+    assert_ne!(raised.remediation, "");
 
     // Re-raising while already active does NOT emit a duplicate raise (edge-only).
     let e3 = bridge.ingest(&sample("out-rist", 50.0, 300));

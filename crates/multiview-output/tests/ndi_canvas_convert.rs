@@ -199,5 +199,5 @@ fn send_canvas_after_close_is_a_typed_closed_error() {
         .send_canvas(&canvas, 0, 30, 1)
         .expect_err("closed sender refuses a canvas send");
     assert!(matches!(err, NdiSendError::Closed));
-    assert!(out.api().sent.is_empty());
+    assert_eq!(out.api().sent.len(), 0);
 }

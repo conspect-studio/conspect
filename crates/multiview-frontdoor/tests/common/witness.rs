@@ -242,10 +242,13 @@ pub fn run_clock_with_setup_delay(
         let rec = Arc::clone(&records);
         let ts = Arc::clone(&time);
         let end_time = Arc::clone(&time);
+        let time_at_entry = Arc::clone(&time);
         let stop = StopSignal::new();
         let stop2 = stop.clone();
         let repeats = runtime.frames_repeated_counter();
+        let phases = runtime.phases();
         std::thread::sleep(setup_delay);
+        let entered = time_at_entry.now_nanos();
         let stopper = tokio::spawn(async move {
             tokio::time::sleep(duration).await;
             stop2.stop();
@@ -276,6 +279,23 @@ pub fn run_clock_with_setup_delay(
         let end = end_time.now_nanos();
         stopper.await.unwrap();
         let r = records.lock().unwrap().clone();
+        // Where a late run lost its time (#722): Linux CI failures all start at
+        // tick 1, so name the part of the first tick that was slow.
+        if r.iter().any(|t| t.repeat) {
+            let p = phases.snapshot();
+            let ms = |ns: u64| ns as f64 / 1e6;
+            eprintln!(
+                "late run: loop entered {:.1} ms after the seed, tick 0 emitted {:.1} ms late; \
+                 slowest wake {:.1}, hook {:.1}, composite {:.1}, after {:.1}, publish {:.1} ms",
+                (entered - seed) as f64 / 1e6,
+                r.first().map_or(0, TickRecord::lateness) as f64 / 1e6,
+                ms(p.wake.max_ns),
+                ms(p.hook.max_ns),
+                ms(p.composite.max_ns),
+                ms(p.after.max_ns),
+                ms(p.project.max_ns),
+            );
+        }
         (
             r,
             expected_ticks(seed, end),
