@@ -1874,11 +1874,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn last_router_drop_cancels_even_if_observer_panics() {
         let dir = tempfile::tempdir().unwrap();
+        let transitions = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&transitions);
         let manager = SessionManager::new(
             dir.path(),
             Fake::new(Behaviour::Healthy),
             Gate::with(&["clock"], limits()),
-            Box::new(|_| panic!("observer failed")),
+            Box::new(move |snapshot| {
+                lock(&seen).push(snapshot.state);
+                // Exercise the actual catch_unwind boundary without the process
+                // panic hook. Synchronous symbolication can otherwise consume the
+                // worker stall budget before spawn_worker even runs (#541).
+                std::panic::resume_unwind(Box::new("observer failed"));
+            }),
             fast(),
         )
         .unwrap();
@@ -1890,5 +1898,10 @@ mod tests {
         );
         drop(route);
         wait_until("private tree retired", || !private.exists()).await;
+        let states = lock(&transitions);
+        assert_eq!(states.first(), Some(&SessionState::Starting));
+        assert!(states.contains(&SessionState::Running), "{states:?}");
+        assert!(states.contains(&SessionState::Idle), "{states:?}");
+        assert!(!states.contains(&SessionState::Failed), "{states:?}");
     }
 }
