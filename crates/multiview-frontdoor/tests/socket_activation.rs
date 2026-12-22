@@ -38,6 +38,15 @@ fn any(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
 }
 
+/// The tests here take turns. One starts a process, and between its fork and
+/// exec that process holds a copy of every socket open here, so a port another
+/// test has just released can still be in use.
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A port free for both TCP and UDP on `[::]`, never returned twice.
 ///
 /// The caller binds it later, so it must not come from the range the kernel
@@ -144,6 +153,7 @@ fn activation_child() {
 #[test]
 fn real_systemd_socket_activate_hands_tcp_redirect_and_udp_to_the_door() {
     use std::process::{Command, Stdio};
+    let _turn = turn();
     let tool = [
         "/usr/bin/systemd-socket-activate",
         "/bin/systemd-socket-activate",
@@ -311,6 +321,7 @@ fn manager_sockets(https: u16, redirect: u16) -> (TcpListener, TcpListener, UdpS
 
 #[test]
 fn a_restart_keeps_the_sockets() {
+    let _turn = turn();
     let https = free_port();
     let redirect = free_port();
     let manager = manager_sockets(https, redirect);
@@ -369,6 +380,7 @@ fn a_restart_keeps_the_sockets() {
 
 #[test]
 fn without_activation_the_door_binds_itself() {
+    let _turn = turn();
     let https = free_port();
     let redirect = free_port();
     let (door, udp, tcp, r) = start_door(ListenSockets::empty(), https, redirect);
@@ -387,6 +399,7 @@ fn without_activation_the_door_binds_itself() {
 #[test]
 fn an_inherited_reuseport_pair_keeps_validated_flow_steering() {
     use multiview_frontdoor::{ReuseportGroup, SteeringMode};
+    let _turn = turn();
     // The "service manager": a reuseport pair bound in order, as systemd
     // binds the two ListenDatagram= lines.
     let group = ReuseportGroup::bind(any(0), 0).unwrap();
@@ -472,6 +485,7 @@ fn inherited_pair(rcvbuf: usize) -> (u16, Vec<UdpSocket>) {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_inherited_socket_reports_its_buffer_against_the_configured_target() {
+    let _turn = turn();
     // The "unit" set 64 KiB; the door wants 8 MiB: clamped.
     let (port, pair) = inherited_pair(64 * 1024);
     let door = FrontDoor::start_with(
@@ -519,6 +533,7 @@ fn an_inherited_socket_reports_its_buffer_against_the_configured_target() {
 #[test]
 fn steering_off_closes_the_inherited_established_socket() {
     use multiview_frontdoor::SteeringMode;
+    let _turn = turn();
     let (port, pair) = inherited_pair(0);
     let door = FrontDoor::start_with(
         &FrontDoorConfig {
