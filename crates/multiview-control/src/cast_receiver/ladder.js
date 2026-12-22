@@ -201,7 +201,8 @@
     var S = st;
     if (S.deadline) { clearTimeout(S.deadline); }
     S.deadline = setTimeout(function () {
-      if (cur(S, my) && !S.firstFrame) { failed(rung, 'first-frame', 'no frame within ' + DEADLINE_MS[rung] + ' ms'); }
+      if (!cur(S, my) || S.firstFrame) { return; }
+      failed(rung, 'first-frame', 'no frame within ' + DEADLINE_MS[rung] + ' ms' + (S.swapped ? ', on screen after ' + S.swapMs + ' ms' : ', never on screen'));
     }, DEADLINE_MS[rung]);
   }
 
@@ -237,14 +238,17 @@
   function cafLoad(url, tracks) {
     // Replacing a load CAF is still making ends in an unhandled rejection inside CAF (its cancel): wait until the
     // HLS load that started this attempt has completed (at most 2.5 s), then swap.
-    var waited = 0;
+    // Measured on the clock: a busy TV runs 50 ms timers late, and counting them let the rung's own deadline end an
+    // attempt that was never on the screen (#1020). The rung's time starts at the swap; this wait is its own bound.
+    var from = nowMs();
     var S = st;
     var my = S.attempt;
+    if (S.deadline) { clearTimeout(S.deadline); S.deadline = null; }
     (function go() {
       if (!cur(S, my)) { return; }
       var ps = '';
       try { ps = S.env.playerManager.getPlayerState(); } catch (e) { ps = ''; }
-      if (ps !== 'PLAYING' && waited < 2500) { waited += 50; setTimeout(go, 50); return; }
+      if (ps !== 'PLAYING' && nowMs() - from < 2500) { setTimeout(go, 50); return; }
       cafLoadNow(url, tracks);
     }());
   }
@@ -253,6 +257,7 @@
     var c = ctx();
     P.rearm();            // the HLS element's frames never count for the rung
     st.swapped = true;
+    st.swapMs = Math.max(0, Math.round(nowMs() - st.attemptAt));
     st.hlsReplaced = true;             // sticky across attempts until the floor is restored
     st.quietUntil = nowMs() + 2500;
     if (st.rungName) { armDeadline(st.rungName, st.attempt); }      // the rung's 3 s start at the swap, not at the offer

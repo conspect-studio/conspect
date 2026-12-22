@@ -326,6 +326,63 @@ function ctx(extra = {}) {
   check('its keyframe and the frame after it are appended', JSON.stringify(accepted) === JSON.stringify([['video', 1000], ['video', 34366]]), JSON.stringify(accepted));
 }
 
+// ---- a slow display (#1020): its timers run late and HLS needs long to start. Every rung must still get its own time
+// on the screen, and when both pushed rungs fail, HLS is restored once and stays.
+function slowDisplay({ late, hlsPlaysAt }) {
+  let now = 0; let seq = 0; const queue = [];
+  const at = (f, ms, every) => { const id = ++seq; queue.push({ id, f, due: now + (ms || 0) + late, every }); return id; };
+  const clear = (id) => { const i = queue.findIndex((t) => t.id === id); if (i >= 0) queue.splice(i, 1); };
+  const events = []; const frames = { n: 0 };
+  const sb = ctx({
+    setTimeout: (f, ms) => at(f, ms), clearTimeout: clear, setInterval: (f, ms) => at(f, ms, ms), clearInterval: clear,
+    performance: { now: () => now, timeOrigin: 0 }, localStorage: { getItem: () => null, setItem() {} }, location: { origin: 'https://h' }, MoqVendor: {},
+    cast: { framework: { messages: { Track: function () {}, TrackType: {}, MediaInformation: function () {}, StreamType: {}, LoadRequestData: function () {} } } },
+    ConspectMoq: { open: () => ({ url: 'blob:x', counts: () => ({}), close() { events.push(['moq closed', now]); }, engineTime: () => null }) },
+    ConspectRtc: { open: (o) => { at(() => o.onTracks(), 200); return { hooked: () => true, close() {}, wallUs: () => null }; } }
+  });
+  const answers = [{ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] }, { v: 1, attach: { rung: 'hls' }, then: [] }];
+  sb.ConspectProbe = { ctx: () => ({}), rearm() { frames.n = 0; }, attemptFrames: () => frames.n, call(f, cb) { events.push([`${f.rung} ${f.stage}`, now, f.detail]); at(() => cb(answers.shift() || null), 100); }, setRung() {}, setMapper() {}, setResets() {}, latencyFrom() {}, monoUs: () => 1 };
+  load('ladder.js', sb);
+  const video = { currentSrc: '', currentTime: 0, buffered: { length: 0 } };
+  const L = sb.ConspectLadder;
+  L.begin({ base: 'https://h/cast/t/', master: '', video: () => video, url: 'https://h/cast/t/master.m3u8', need: () => ({ subtitles: false, audio: null }), reloadHls: () => events.push(['hls restored', now]),
+    playerManager: { getPlayerState: () => (now >= hlsPlaysAt ? 'PLAYING' : 'BUFFERING'), load(r) { events.push([`swap ${r.media.contentUrl.startsWith('blob:') ? 'moq' : 'webrtc'}`, now]); video.currentSrc = r.media.contentUrl; return null; } } });
+  const run = (until) => { for (;;) { const next = queue.filter((t) => t.due <= until).sort((a, b) => a.due - b.due || a.id - b.id)[0]; if (!next) break; now = next.due; if (next.every) next.due = now + next.every + late; else clear(next.id); next.f(); } now = until; };
+  const lease = { rung: 'moq', url: 'https://h/moq/', broadcast: 'media', video: { codec: 'avc1.64001F', coded_width: 1280, coded_height: 720 }, audio: [], expires_in_ms: 60000 };
+  L.onAnswer({ v: 1, attach: lease, then: ['webrtc', 'hls'] });
+  return { L, run, events, frames, when: (n) => (events.find((e) => e[0] === n) || [])[1], detail: (n) => (events.find((e) => e[0] === n) || [])[2] };
+}
+{
+  const slow = slowDisplay({ late: 20, hlsPlaysAt: Infinity });
+  slow.run(20000);
+  const { when, events } = slow; const seen = JSON.stringify(events);
+  check('slow display: MoQ is put on the screen before it can fail', when('swap moq') !== undefined && when('swap moq') < when('moq first-frame'), seen);
+  check('slow display: MoQ gets 3 s on the screen', when('moq first-frame') - when('swap moq') >= 3000, seen);
+  check('slow display: WebRTC is put on the screen and gets 3 s too', when('webrtc first-frame') - when('swap webrtc') >= 3000, seen);
+  check('slow display: the report tells when the rung reached the screen', /on screen after \d+ ms/.test(slow.detail('moq first-frame')), slow.detail('moq first-frame'));
+  check('both pushed rungs fail: HLS is restored once and is never replaced again', events.filter((e) => e[0] === 'hls restored').length === 1 && events[events.length - 1][0] === 'hls restored' && slow.L.rung() === 'hls', seen);
+  check('... within the 30 s the engine gives a start', when('hls restored') < 15000, seen);
+  const good = slowDisplay({ late: 20, hlsPlaysAt: Infinity });
+  good.run(4000); good.frames.n = 1; good.run(20000);
+  check('slow display: a MoQ frame within its 3 s keeps MoQ', good.L.rung() === 'moq' && good.when('moq first-frame') === undefined, JSON.stringify(good.events));
+}
+
+// ---- pre-roll: while the element has not opened the MediaSource, the player keeps the newest keyframe and what follows
+{
+  const sb = ctx(); load('moq.js', sb);
+  const F = 33366; const kept = [];
+  sb.MoqVendor = { encodeDataSegment: (o) => { kept.push(o); return new Uint8Array(10); } };
+  const M = sb.ConspectMoq;
+  const p = Object.create(M.Player.prototype);
+  Object.assign(p, { closed: false, failed: false, needKey: true, B: null, lastVTs: null, aTs: null, aNext: null, aq: [], audioFloor: null, seq: 0, ready: true, lease: { audio: [] }, opts: {}, soft_n: [], hard_n: [], softTotal: 0, hardTotal: 0, at: null });
+  p.vt = new M.Track('video', 'video/mp4', new Uint8Array(1), p);
+  for (let i = 0; i < 100; i += 1) p.accept('video', i * F, new Uint8Array(4), i % 60 === 0);
+  check('pre-roll holds the newest group from its keyframe', p.vt.queue.length === 40 && p.vt.firstTs === 60 * F && p.needKey === false, `${p.vt.queue.length} ${p.vt.firstTs / F}`);
+  check('pre-roll replacement is not a reset', p.softTotal === 0 && p.hardTotal === 0);
+  for (let i = 100; i < 400; i += 1) p.accept('video', i * F, new Uint8Array(4), false);
+  check('pre-roll stays bounded without a keyframe', p.vt.queue.length <= 120, String(p.vt.queue.length));
+}
+
 // ---- an audio track change on MoQ keeps the MediaSource and its SourceBuffers (Cast firmware refuses
 // addSourceBuffer on a playing MediaSource: every change was a full reload, "audio switch attach").
 {

@@ -1962,3 +1962,52 @@ async fn an_unanswered_question_does_not_outlive_the_media() {
     assert_eq!(count_sent(&sent, "LOAD"), 2);
     drop(handle);
 }
+
+#[tokio::test(start_paused = true)]
+async fn stopping_a_preempted_session_closes_only_an_app_that_shows_nothing_foreign() {
+    let url = media().url;
+    let foreign = (9, "PLAYING", None, Some("https://other.example/x"));
+    let own = (1, "PLAYING", None, Some(url.as_str()));
+    let ended = (9, "IDLE", Some("FINISHED"), None);
+    let unknown = (9, "PLAYING", None, None);
+    let same_app = || receiver_status_with("8E05190C", "s-1", "t-1");
+    let instant = Duration::ZERO;
+    // LAUNCH is request 1, LOAD 2, the two questions of the stop 3 and 4.
+    for (delay, running, shows, stops) in [
+        (instant, same_app(), vec![], 1),
+        (instant, same_app(), vec![ended], 1),
+        (instant, same_app(), vec![own], 1),
+        (instant, same_app(), vec![foreign], 0),
+        (instant, same_app(), vec![unknown], 0),
+        (instant, same_app(), vec![own, foreign], 0),
+        (Duration::from_secs(5), same_app(), vec![], 0),
+        (
+            instant,
+            receiver_status_with("8E05190C", "s-2", "t-2"),
+            vec![],
+            0,
+        ),
+        (instant, receiver_status_without_app(), vec![], 0),
+    ] {
+        let (handle, sent, status) = page_session(vec![
+            page_status(0, &[own]),
+            page_status(0, &[foreign]),
+            // The stop cancels this receive; the answers follow it.
+            ScriptedInbound::Wait(Duration::from_secs(400)),
+            ScriptedInbound::Wait(delay),
+            ScriptedInbound::Frame(reply(running, 3)),
+            page_status(4, &shows),
+            ScriptedInbound::Hang,
+        ]);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(mode(&status), "preempted");
+        assert!(handle.try_dispatch(PollerControl::StopCast));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            count_sent(&sent, "STOP"),
+            stops,
+            "{shows:?} after {delay:?}"
+        );
+        drop(handle);
+    }
+}

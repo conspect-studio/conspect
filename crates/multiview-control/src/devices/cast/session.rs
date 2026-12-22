@@ -238,6 +238,10 @@ pub const MAINTENANCE_BACKOFF_SECS: [u64; 5] = [5, 10, 20, 40, 60];
 /// own deadline; a `LOAD` in that time would end the attempt it waits for.
 const RECEIVER_START: Duration = Duration::from_secs(30);
 
+/// How long a stop may ask whether our app still runs without another
+/// sender's media: inside the grace a stopping actor gets.
+const RELEASE_CHECK: Duration = Duration::from_millis(1500);
+
 /// Longest receiver-supplied reason kept (characters).
 const MAX_REASON_CHARS: usize = 64;
 
@@ -362,6 +366,9 @@ pub struct CastSessionActor<C: CastConnector> {
     /// preempted.
     app: Option<LaunchedApp>,
     handoff: Option<String>,
+    /// The page session we launched and then lost control of (preempted): a
+    /// stop closes it only when it provably shows nothing of another sender.
+    left: Option<LaunchedApp>,
     receiver_ladder: bool,
     join_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Our media session within the app, once adopted from the first active
@@ -432,6 +439,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             channel: None,
             app: None,
             handoff: None,
+            left: None,
             receiver_ladder: false,
             join_guard: None,
             media_session_id: None,
@@ -745,8 +753,12 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// identity, and cancels any pending re-LOAD — from here the actor
     /// supervises the management channel only (ADR-M011: never fight).
     fn note_preempted(&mut self) {
+        let ours = self.runs_our_page();
         self.preempted = true;
-        self.app = None;
+        let app = self.app.take();
+        if ours {
+            self.left = app;
+        }
         self.media_session_id = None;
         self.reload_due = None;
         self.start_due = None;
@@ -1404,6 +1416,66 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         Some(id)
     }
 
+    /// The page session we lost control of, when a stop may still close it:
+    /// it runs, and it plays nothing or our own stream. An answer that leaves
+    /// any doubt keeps it open.
+    async fn releasable_app(&mut self) -> Option<LaunchedApp> {
+        let left = self.left.take()?;
+        let id = self.next_request_id();
+        self.channel
+            .as_mut()?
+            .send(protocol::get_status_frame(id))
+            .await
+            .ok()?;
+        loop {
+            let frame = self.answer(id).await?;
+            if let InboundMessage::ReceiverStatus(status) = protocol::decode(&frame) {
+                let [app] = status.applications.as_slice() else {
+                    return None;
+                };
+                if app.session_id != left.session_id || app.transport_id != left.transport_id {
+                    return None;
+                }
+                break;
+            }
+        }
+        self.app = Some(left);
+        let asked = self.query_media().await;
+        let left = self.app.take()?;
+        let frame = self.answer(asked?).await?;
+        let InboundMessage::MediaStatus(entries) = protocol::decode(&frame) else {
+            return None;
+        };
+        let body: serde_json::Value = serde_json::from_str(&frame.payload).ok()?;
+        let ours = frame.source == left.transport_id
+            && entries
+                .iter()
+                .filter(|e| e.player_state != PlayerState::Idle)
+                .all(|e| {
+                    e.media_session_id.and_then(|id| content_of(&body, id))
+                        == Some(self.media.url.as_str())
+                });
+        ours.then_some(left)
+    }
+
+    /// The frame that answers request `id`, answering heartbeats meanwhile.
+    async fn answer(&mut self, id: u32) -> Option<CastFrame> {
+        let channel = self.channel.as_mut()?;
+        loop {
+            let frame = channel.recv().await.ok()?;
+            if matches!(protocol::decode(&frame), InboundMessage::Ping) {
+                channel.send(protocol::pong_frame()).await.ok()?;
+                continue;
+            }
+            let body = serde_json::from_str::<serde_json::Value>(&frame.payload);
+            if body.is_ok_and(|b| {
+                b.get("requestId").and_then(serde_json::Value::as_u64) == Some(id.into())
+            }) {
+                return Some(frame);
+            }
+        }
+    }
+
     /// The receiver used up its time: recover as from any lost media.
     fn start_expired(&mut self) {
         self.start_due = None;
@@ -1668,10 +1740,16 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 // Best-effort receiver STOP (this is what clears the TV — the
                 // Default Media Receiver keeps playing when a sender merely
                 // disconnects), then a courtesy CLOSE, then exit.
-                let stop_id = self.next_request_id();
                 if self.maintenance.is_some() && self.media_session_id.is_none() {
                     return false;
                 }
+                if self.preempted {
+                    self.app = tokio::time::timeout(RELEASE_CHECK, self.releasable_app())
+                        .await
+                        .ok()
+                        .flatten();
+                }
+                let stop_id = self.next_request_id();
                 if let (Some(channel), Some(app)) = (self.channel.as_mut(), self.app.as_ref()) {
                     let _ = channel
                         .send(protocol::stop_frame(stop_id, &app.session_id))

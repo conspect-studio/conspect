@@ -21,6 +21,9 @@
   var MAX_PENDING_FRAGMENTS = 60;
   var MAX_PENDING_BYTES = 4 * 1024 * 1024;
   var MAX_PENDING_SPAN_US = 1000000;
+  // Before the element opens the MediaSource: at most this much waits, from the newest keyframe on.
+  var MAX_PREROLL_FRAGMENTS = 120;
+  var MAX_PREROLL_SPAN_US = 2500000;
   var MAX_RETAINED_BYTES = 16 * 1024 * 1024;
   var BACK_S = 2;
   var AHEAD_JUMP_S = 1.5;
@@ -147,9 +150,11 @@
     this.queue.push(frag); this.bytes += frag.length;
     if (this.firstTs === null) { this.firstTs = ts; }
     this.lastTs = ts;
-    if (this.sb === null && (this.queue.length > MAX_PENDING_FRAGMENTS || this.lastTs - this.firstTs > MAX_PENDING_SPAN_US)) {
+    if (this.sb === null) {
       // Before the element opened the MediaSource: not a reset, just wait for the next keyframe.
-      this.dropPending(); this.player.needKey = true; this.player.audioFloor = null;
+      if (this.queue.length > MAX_PREROLL_FRAGMENTS || this.bytes > MAX_PENDING_BYTES || this.lastTs - this.firstTs > MAX_PREROLL_SPAN_US) {
+        this.dropPending(); this.player.needKey = true; this.player.audioFloor = null;
+      }
       return;
     }
     if (this.queue.length > MAX_PENDING_FRAGMENTS || this.bytes > MAX_PENDING_BYTES ||
@@ -529,6 +534,11 @@
         this.audioFloor = ts - 21334;     // audio older than the keyframe minus one AAC frame is dropped
         this.vt.lastDur = 33300;
         this.lastVTs = null;
+      }
+      if (key && this.vt.sb === null && this.vt.queue.length && ts > this.lastVTs) {
+        // The element has not opened the MediaSource yet: start it at this keyframe instead of an old one.
+        this.vt.dropPending(); if (this.at) { this.at.dropPending(); }
+        this.aq = []; this.aTs = null; this.aNext = null; this.audioFloor = ts - 21334;
       }
       if (this.lastVTs !== null && ts <= this.lastVTs) { this.soft('video frame out of order'); return; }
       // The sample's duration is a hair under the spacing of the previous pair (frame spacing alternates 33366/33367 us):
