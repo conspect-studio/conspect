@@ -365,10 +365,11 @@ class DocsVariantTests(unittest.TestCase):
 
     def test_ci_prose_allowlist_mirror(self):
         for path in ('README.md', 'docs/a/b/c.md', 'docs/x.md', 'docs/img/a.png', 'notes.txt',
-                     'crates/x/README.md', 'web/README.md'):
+                     'crates/x/README.md', 'web/README.md', 'docs/runbooks/cast.md'):
             self.assertTrue(gate.ci_prose(path), path)
         for path in ('docs/api/x.md', 'docs/api/openapi.json', 'crates/x/notes.txt', 'web/logo.png',
-                     'tools/x.md', 'lib.rs', 'Makefile', '.hidden.md', 'docs/.x.md', 'docs/api'):
+                     'tools/x.md', 'lib.rs', 'Makefile', '.hidden.md', 'docs/.x.md', 'docs/api',
+                     'docs/runbooks/conspect-mcp.md', 'docs/skills/conspect-control/SKILL.md'):
             self.assertFalse(gate.ci_prose(path), path)
 
     def test_docs_head_over_earlier_code_commit_selects_full(self):

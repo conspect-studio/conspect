@@ -10,6 +10,8 @@ on:
       - '!WHY.md'
       - '!docs/**/*.md'
       - 'docs/api/**'
+      - 'docs/skills/**'
+      - 'docs/runbooks/conspect-mcp.md'
       - 'docs/agents/**'
       - 'docs/licensing/**'
       - 'docs/standards/**'
@@ -88,11 +90,11 @@ jobs:
               # classified docs-only are .md / .txt / images / LICENSE* / NOTICE
               # outside docs/api/** (see ADR-0046 truth table).
               #
-              # Markdown prose. docs/!(api)/** excludes the docs tree EXCEPT the
-              # docs/api spec dir, so docs/api/*.md prose pages stay `code` (the
-              # task treats all of docs/api/** as code). No *.md is embedded via
-              # include_str!/bytes! anywhere in this repo (verified).
-              - '!docs/!(api)/**/*.md'
+              # Markdown prose: generated specs and embedded MCP skills/runbook
+              # are build inputs, not prose. Other runbooks stay prose.
+              - '!docs/!(api|skills|runbooks)/**/*.md'
+              - '!docs/runbooks/!(conspect-mcp).md'
+              - '!docs/runbooks/*/**/*.md'
               - '!docs/*.md'
               - '!*.md'
               - '!crates/**/*.md'
