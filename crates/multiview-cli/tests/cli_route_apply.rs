@@ -195,14 +195,18 @@ fn band_absdiff(a: &Path, b: &Path) -> f64 {
 /// rolling artifact) requesting LGPL `mpeg2video`. Three sources are declared: a
 /// DARK `solid` (`in_dark`), a BRIGHT `solid` (`in_bright`), and a `test` source
 /// `spare` (the subtitle breakaway target).
+///
+/// The picture is small on purpose. These are live runs that must not drop a
+/// frame, and a debug build cannot composite 640x480 with overlays at 25 fps on a
+/// four-core CI machine, whatever command is sent (issue #1026).
 fn config_text(out_playlist: &Path, cell_source: &str) -> String {
     format!(
         r##"
 schema_version = 1
 
 [canvas]
-width = 640
-height = 480
+width = 320
+height = 240
 fps = "25/1"
 pixel_format = "nv12"
 background = "#101014"
