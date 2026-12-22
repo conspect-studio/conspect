@@ -38,7 +38,8 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    match the model. Maintained assignments save the ceiling on creation. For an
    older assignment, stop it, scan and create it again to retain the HD limit.
    A later unrestricted viewer may share an active HD picture for the same feed.
-   Match the session output ID to `GET /api/v1/cast/config`, not a display name.
+   Match the session output ID to the resource `id` in `GET /api/v1/outputs`.
+   Check `body.id` and `body.format` for the configured name and picture size.
    For a discovered Nest Hub or Hub Max, check that `GET /api/v1/cast/sessions`
    shows the HD output. Confirm advancing playback time and decoded frames in
    `GET /api/v1/cast/streams`, not just a successful connection. Three displays
