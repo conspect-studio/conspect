@@ -155,7 +155,7 @@ pub(crate) struct Scanner {
     pub(crate) inventory: Arc<DiscoveryInventory>,
     browser: Arc<dyn DiscoveryBrowser>,
     gate: Arc<ScanGate>,
-    pub(crate) config: Arc<multiview_config::DiscoveryConfig>,
+    config: Arc<multiview_config::DiscoveryConfig>,
     broadcaster: DeviceBroadcaster,
     engine:
         Arc<multiview_engine::EnginePublisher<crate::EngineStateSnapshot, multiview_events::Event>>,
@@ -176,6 +176,14 @@ impl Scanner {
             engine: Arc::clone(&state.engine),
             corr: Arc::clone(&state.corr),
         }
+    }
+
+    /// Refuse a principal that may not see this node's discovery.
+    pub(crate) fn authorize(&self, principal: &Principal) -> ControlResult<()> {
+        crate::auth::authorize_scope(
+            principal,
+            multiview_events::AuthzScope::DiscoveryDomain(self.config.domain.as_deref()),
+        )
     }
 
     /// Start the scan `op`, or attach to the running one. Returns the
@@ -278,15 +286,23 @@ impl Scanner {
                 service.domain.clone(),
             );
             self.inventory.upsert(service.clone());
-            // A browse resolves one service repeatedly as its records arrive: the
-            // last answer wins. Two responders that share an instance name but
-            // advertise different ids stay separate, so a caller can see it
-            // (other records, such as a status, change on one display).
-            rows.retain(|row| row.key != service.key || row.ids().ne(service.ids()));
-            rows.push(service);
+            merge_sighting(&mut rows, service);
         }
         rows
     }
+}
+
+/// Add one sighting to a scan's rows. A browse resolves one service repeatedly
+/// as its records arrive, sometimes first without its TXT: the last answer
+/// wins, but never drops a known id. Two responders that share an instance name
+/// and advertise different ids both stay, so a caller can see the conflict.
+fn merge_sighting(rows: &mut Vec<DiscoveredService>, seen: DiscoveredService) {
+    let known = |row: &DiscoveredService| row.ids().next().is_some();
+    if !known(&seen) && rows.iter().any(|row| row.key == seen.key && known(row)) {
+        return;
+    }
+    rows.retain(|row| row.key != seen.key || (known(row) && row.ids().ne(seen.ids())));
+    rows.push(seen);
 }
 
 /// Build the `202 Accepted` scan response for `op` (the operation id of the
@@ -376,6 +392,38 @@ mod discovery_scope_tests {
             scoped_output_ids: None,
             scoped_discovery_domains: domains.map(|d| d.into_iter().map(str::to_owned).collect()),
         }
+    }
+
+    #[test]
+    fn a_late_txt_record_completes_a_row_and_only_two_ids_conflict() {
+        let seen = |ids: &[&str]| {
+            let txt = ids
+                .iter()
+                .map(|id| ("id".to_owned(), (*id).to_owned()))
+                .collect();
+            let raw = RawDiscoveredService::new(
+                "_googlecast._tcp.local.",
+                "display",
+                "display.local.",
+                8009,
+                vec!["2001:db8::1".parse().unwrap()],
+                txt,
+            );
+            DiscoveredService::from_raw(&raw, None, Instant::now(), None)
+        };
+        let ids = |sightings: &[&[&str]]| {
+            let mut rows = Vec::new();
+            for ids in sightings {
+                super::merge_sighting(&mut rows, seen(ids));
+            }
+            rows.iter()
+                .map(|row| row.ids().next().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = (Some("a".to_owned()), Some("b".to_owned()));
+        assert_eq!(ids(&[&[], &["a"], &["a"], &[]]), std::slice::from_ref(&a));
+        assert_eq!(ids(&[&[], &["a"], &["b"]]), [a, b]);
+        assert_eq!(ids(&[&[], &[]]), [None]);
     }
 
     fn row(domain: Option<&str>) -> DiscoveredService {

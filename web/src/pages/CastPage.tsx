@@ -290,7 +290,11 @@ function StartView({
     a.receiverId != null && b.receiverId !== undefined ? a.receiverId === b.receiverId : a.address === b.address;
   const candidates = [...discovered, ...manual.filter((m) => !discovered.some((d) => d.unidentified !== true && same(d, m)))];
   const casting = (c: Candidate): boolean => sessions.some((s) => same({ receiverId: s.receiver_id, address: s.address }, c) && (previous?.id !== s.id || !['problem', 'stopped'].includes(displayStatus(s))));
-  const chosen = candidates.filter((c) => selected.includes(c.key) && c.unidentified !== true && !casting(c));
+  // Discovery can replace a display chosen by address with its identified row: the choice goes with it.
+  const keysOf = (c: Candidate): readonly string[] =>
+    c.unidentified === true ? [c.key] : [c.key, ...manual.filter((m) => same(m, c)).map((m) => m.key)];
+  const isSelected = (c: Candidate): boolean => keysOf(c).some((key) => selected.includes(key));
+  const chosen = candidates.filter((c) => isSelected(c) && c.unidentified !== true && !casting(c));
   const feed = feedFromKey(feedValue);
 
   const addManual = (): void => {
@@ -376,10 +380,10 @@ function StartView({
                       type="checkbox"
                       className="size-5 shrink-0 accent-primary"
                       aria-labelledby={`${c.key}-name`}
-                      checked={selected.includes(c.key) && !busy}
+                      checked={isSelected(c) && !busy}
                       disabled={pending || busy || unidentified}
                       onChange={(event): void => {
-                        setSelected((current) => (event.target.checked ? [...current, c.key] : current.filter((k) => k !== c.key)));
+                        setSelected((current) => (event.target.checked ? [...current, c.key] : current.filter((k) => !keysOf(c).includes(k))));
                       }}
                     />
                     <span className="min-w-0 flex-1">

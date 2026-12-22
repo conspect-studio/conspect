@@ -167,10 +167,7 @@ pub(super) async fn resolve(
     let scanner = Scanner::of(state);
     // The scan route's gate: who may not see this node's discovery may not
     // spend its scan budget either.
-    crate::auth::authorize_scope(
-        principal,
-        multiview_events::AuthzScope::DiscoveryDomain(scanner.config.domain.as_deref()),
-    )?;
+    scanner.authorize(principal)?;
     let policy = Arc::clone(&state.dial_policy);
     let recent = (!scan)
         .then(|| find(&scanner.inventory.snapshot(), principal, id, &policy).ok())
@@ -196,6 +193,8 @@ pub(super) async fn resolve(
         let (scanner, policy, id) = (scanner.clone(), Arc::clone(&policy), id.clone());
         Box::pin(async move {
             let owner = owner?;
+            // A key moved to another domain may not spend scans here.
+            scanner.authorize(&owner).ok()?;
             let rows = scanner.fresh_rows().await?;
             find(&rows, &owner, &id, &policy)
                 .ok()

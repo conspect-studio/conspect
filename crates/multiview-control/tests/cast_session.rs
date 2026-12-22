@@ -1672,3 +1672,23 @@ async fn ipv4_is_tried_only_after_ipv6_refuses() {
     assert_eq!(actor.connect_step().await, PollerStep::Online);
     assert_eq!(*dials.lock().unwrap(), [v6]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_receiver_that_refuses_to_launch_is_searched_less_and_less() {
+    let old = "[2001:db8::1]:8009";
+    let refused = from_device(
+        NS_RECEIVER,
+        serde_json::json!({ "type": "LAUNCH_ERROR", "requestId": 1, "reason": "NOT_ALLOWED" }),
+    );
+    let (actor, dials, _, _) = bound(
+        (old, None),
+        vec![Some((old, None)); 8],
+        vec![old],
+        vec![vec![ScriptedInbound::Frame(refused), ScriptedInbound::Hang]; 8],
+    );
+    let handle = actor.spawn();
+    // Attempts at 0, 5, 15, 35, 75 and 135 s: a connect is not a success.
+    tokio::time::sleep(Duration::from_secs(140)).await;
+    assert_eq!(dials.lock().unwrap().len(), 6);
+    drop(handle);
+}

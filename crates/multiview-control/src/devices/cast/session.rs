@@ -21,11 +21,11 @@
 //! empty post-LOAD `MEDIA_STATUS`) **re-`LOAD`s after the reload delay**
 //! (delayed so an instantly-failing rendition cannot drive a LOAD storm).
 //!
-//! Reconnects are **address-based**: the actor re-dials the authority it was
-//! built with. Re-resolving a moved device by its mDNS UUID is the DEV-A5
-//! discovery driver's job — no discovery infrastructure exists on this base
-//! yet, so a DHCP-moved device rides UNREACHABLE until re-adopted at its new
-//! address (documented limitation, not silent behaviour).
+//! A reconnect re-dials the authority the actor was built with. A session
+//! **bound to a receiver id** ([`ReceiverBinding`]) asks its resolver for the
+//! receiver's current address instead, before every reconnect, and dials
+//! nothing while the receiver is absent or ambiguous. Saved devices and
+//! address-only sessions are not bound: a moved one rides UNREACHABLE.
 //!
 //! ## Preemption is surfaced, never fought
 //!
@@ -220,7 +220,7 @@ struct BoundReceiver {
     first: Option<ReceiverEndpoint>,
     resolver: ReceiverResolver,
     connected: AddressHook,
-    /// Consecutive dials that found or reached no receiver: each costs a
+    /// Consecutive attempts without an established channel: each costs a
     /// network scan, so the pause between them grows.
     failures: u32,
 }
@@ -462,7 +462,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         let Some(receiver) = self.receiver.as_mut() else {
             return self.connector.connect(&self.authority).await;
         };
-        // Counted until a channel opens.
+        // Counted until `run` has an established channel.
         receiver.failures = receiver.failures.saturating_add(1);
         let endpoint = if let Some(first) = receiver.first.take() {
             first
@@ -481,7 +481,6 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 (self.connector.connect(&fallback).await?, fallback)
             }
         };
-        receiver.failures = 0;
         (receiver.connected)(&address);
         self.authority = address;
         Ok(channel)
@@ -1591,6 +1590,9 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             while self.channel.is_none() {
                 let step = self.connect_step().await;
                 if self.channel.is_some() {
+                    if let Some(receiver) = self.receiver.as_mut() {
+                        receiver.failures = 0;
+                    }
                     break;
                 }
                 let _ = step;

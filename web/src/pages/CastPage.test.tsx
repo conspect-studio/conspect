@@ -415,6 +415,24 @@ describe('CastPage — from the engine', () => {
     expect(deletes).toEqual(['cast-session-1']);
   });
 
+  it('cast again keeps an older session selected when discovery now identifies its display', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([
+      { ...session, player_state: 'idle', last_report: null, feed: { bus: 'preview' } },
+    ])));
+    discover(display('a', 'Lobby hub', session.address, HUB));
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Cast again: Lobby TV' }));
+    const choice = await screen.findByRole('checkbox', { name: 'Lobby hub' });
+    expect(choice).toBeChecked();
+    await user.click(choice);
+    expect(choice).not.toBeChecked();
+    await user.click(choice);
+    await user.click(screen.getByRole('button', { name: /^Cast .* to 1 display/ }));
+    await waitFor(() => { expect(starts).toEqual([expect.objectContaining({ address: session.address, receiver_id: HUB })]); });
+    expect(deletes).toEqual(['cast-session-1']);
+  });
+
   it('a same-page navigation to ?feed= or ?view=browser re-targets the page, and bare /cast is the overview', async () => {
     const user = userEvent.setup();
     render(
