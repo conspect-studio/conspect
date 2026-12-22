@@ -419,19 +419,24 @@ pub(super) fn requires_720p_ceiling(
                     .endpoints
                     .iter()
                     .any(|e| e.address.parse().ok() == Some(endpoint))
-                && row.txt.iter().any(|t| {
-                    t.key.eq_ignore_ascii_case("md")
-                        && [
-                            "Google Nest Hub",
-                            "Google Nest Hub Max",
-                            "Nest Hub",
-                            "Nest Hub Max",
-                            "Google Home Hub",
-                        ]
-                        .iter()
-                        .any(|model| t.value.trim().eq_ignore_ascii_case(model))
-                })
+                && model_requires_720p(row)
         })
+}
+
+/// Whether the row advertises a model that plays at most 1280 × 720.
+pub(super) fn model_requires_720p(row: &crate::devices::discovery::DiscoveredService) -> bool {
+    row.txt.iter().any(|t| {
+        t.key.eq_ignore_ascii_case("md")
+            && [
+                "Google Nest Hub",
+                "Google Nest Hub Max",
+                "Nest Hub",
+                "Nest Hub Max",
+                "Google Home Hub",
+            ]
+            .iter()
+            .any(|model| t.value.trim().eq_ignore_ascii_case(model))
+    })
 }
 
 /// The feed choice of design §3: an output that shows the feed and has

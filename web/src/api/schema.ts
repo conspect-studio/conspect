@@ -5142,6 +5142,11 @@ export interface components {
              *     `no-media`, `preempted`, `relaunching`.
              */
             player_state?: string | null;
+            /**
+             * @description The stable receiver id the session is bound to, if it was started with
+             *     one. `address` then follows the receiver.
+             */
+            receiver_id?: string | null;
             retry?: components["schemas"]["Retry"] | null;
             /**
              * Format: int64
@@ -10518,7 +10523,8 @@ export interface components {
              * @description The device authority to dial: `host[:port]`, IPv6 bracketed
              *     (`[2001:db8::20]:8009`); the CASTV2 port 8009 is the default when
              *     omitted (Cast **groups** advertise non-default ports — give the
-             *     advertised one).
+             *     advertised one). With `receiver_id` this is not dialled and may be the
+             *     empty string.
              */
             address: string;
             /**
@@ -10547,6 +10553,15 @@ export interface components {
              *     program canvas).
              */
             output?: string | null;
+            /**
+             * @description The receiver's stable id: the `id` TXT record of its discovery row (32
+             *     hexadecimal digits). The engine finds the display that advertises it
+             *     now, searching the network when needed, and again before every
+             *     reconnect. An absent, ambiguous or hidden display is refused; the
+             *     session never uses another one. Omitted: the session is bound to
+             *     `address` alone.
+             */
+            receiver_id?: string | null;
             /** @description Cast SDK session id. Required with `handoff_stream`; no feed or output. */
             receiver_session?: string | null;
         };

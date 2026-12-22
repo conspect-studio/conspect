@@ -40,6 +40,10 @@ type View = 'overview' | 'start' | 'browser';
 /** A display the operator can pick: discovered on the network, or typed in by address. */
 interface Candidate {
   readonly key: string;
+  /** The display's stable id. Without one the engine can only use the address. */
+  readonly receiverId?: string;
+  /** The display advertises an id that does not single it out: never offer its address instead. */
+  readonly unidentified?: boolean;
   readonly name: string;
   readonly address: string;
   readonly model: string | null;
@@ -217,11 +221,18 @@ function StartView({
   const start = useStartCastSession();
   const stop = useStopCastSession();
   const presetAddress = previous?.address ?? null;
+  // The previous display stays selectable after its discovery row expires.
+  const preset: Candidate | null = previous === null ? null : {
+    ...(previous.receiver_id ? { key: `receiver:${previous.receiver_id}`, receiverId: previous.receiver_id } : { key: `addr:${previous.address}` }),
+    address: previous.address,
+    name: sessionName(previous),
+    model: null,
+  };
   const [scanPending, setScanPending] = useState(true);
   const [scan, setScan] = useState(0);
   const [scanError, setScanError] = useState<string | null>(null);
-  const [manual, setManual] = useState<Candidate[]>(previous === null ? [] : [{ key: `addr:${previous.address}`, address: previous.address, name: sessionName(previous), model: null }]);
-  const [selected, setSelected] = useState<string[]>(presetAddress === null ? [] : [`addr:${presetAddress}`]);
+  const [manual, setManual] = useState<Candidate[]>(preset === null ? [] : [preset]);
+  const [selected, setSelected] = useState<string[]>(preset === null ? [] : [preset.key]);
   const [maintain, setMaintain] = useState(previous?.maintain === true);
   const [adding, setAdding] = useState(false);
   const [address, setAddress] = useState(presetAddress ?? '');
@@ -254,19 +265,38 @@ function StartView({
   const feedValue = feedOptions.find((o) => o.key === feedKeyValue)?.key ?? feedOptions[0]?.key ?? 'bus:program';
   const feedLabel = feedOptions.find((o) => o.key === feedValue)?.label ?? '';
   const discovered: Candidate[] = useMemo(
-    () => (discovery.data ?? [])
-      .filter((service) => service.driverKind === 'cast')
-      .map((service) => ({
-        key: `addr:${service.primaryAddress}`,
-        name: unescapeDnsName(service.txt.fn ?? service.name),
-        address: service.primaryAddress,
-        model: service.txt.md === undefined ? null : unescapeDnsName(service.txt.md),
-      })),
+    () => {
+      const services = (discovery.data ?? []).filter((service) => service.driverKind === 'cast');
+      const ids = services.map((service) => service.txt.id?.toLowerCase());
+      return services.map((service, index) => {
+        const id = ids[index];
+        const identity = id === undefined
+          ? { key: `addr:${service.primaryAddress}` }
+          : /^[0-9a-f]{32}$/.test(id) && ids.indexOf(id) === ids.lastIndexOf(id)
+            ? { key: `receiver:${id}`, receiverId: id }
+            : { key: `unidentified:${service.key}`, unidentified: true };
+        return {
+          ...identity,
+          name: unescapeDnsName(service.txt.fn ?? service.name),
+          address: service.primaryAddress,
+          model: service.txt.md === undefined ? null : unescapeDnsName(service.txt.md),
+        };
+      });
+    },
     [discovery.data],
   );
-  const candidates = [...discovered, ...manual.filter((m) => !discovered.some((d) => d.address === m.address))];
-  const casting = (address: string): boolean => sessions.some((s) => s.address === address && (previous?.id !== s.id || !['problem', 'stopped'].includes(displayStatus(s))));
-  const chosen = candidates.filter((c) => selected.includes(c.key) && !casting(c.address));
+  // An address can move to another display, so it decides only when one side has no id.
+  const same = (a: { readonly receiverId?: string | null | undefined; readonly address: string }, b: Candidate): boolean =>
+    a.receiverId != null && b.receiverId !== undefined ? a.receiverId === b.receiverId : a.address === b.address;
+  // A row without an id never stands in for a display that is known by its id.
+  const replaces = (d: Candidate, m: Candidate): boolean =>
+    d.unidentified !== true && (m.receiverId === undefined || d.receiverId !== undefined) && same(d, m);
+  const candidates = [...discovered, ...manual.filter((m) => !discovered.some((d) => replaces(d, m)))];
+  const casting = (c: Candidate): boolean => sessions.some((s) => same({ receiverId: s.receiver_id, address: s.address }, c) && (previous?.id !== s.id || !['problem', 'stopped'].includes(displayStatus(s))));
+  // Discovery can replace a display chosen by address with its identified row: the choice goes with it.
+  const keysOf = (c: Candidate): readonly string[] => [c.key, ...manual.filter((m) => replaces(c, m)).map((m) => m.key)];
+  const isSelected = (c: Candidate): boolean => keysOf(c).some((key) => selected.includes(key));
+  const chosen = candidates.filter((c) => isSelected(c) && c.unidentified !== true && !casting(c));
   const feed = feedFromKey(feedValue);
 
   const addManual = (): void => {
@@ -275,7 +305,7 @@ function StartView({
       toast({ title: t`Enter the display’s address`, variant: 'destructive' });
       return;
     }
-    const key = `addr:${trimmed}`;
+    const key = candidates.find((c) => c.unidentified !== true && c.address === trimmed)?.key ?? `addr:${trimmed}`;
     if (!candidates.some((c) => c.key === key)) {
       setManual((current) => [...current, { key, name: addName.trim() === '' ? trimmed : addName.trim(), address: trimmed, model: null }]);
     }
@@ -294,10 +324,10 @@ function StartView({
     // One at a time so the first take settles before other displays share its encoder.
     for (const candidate of chosen) {
       try {
-        if (candidate.address === presetAddress && previous !== null && sessions.some((s) => s.id === previous.id)) {
+        if (previous !== null && same({ receiverId: previous.receiver_id, address: previous.address }, candidate) && sessions.some((s) => s.id === previous.id)) {
           await stop.mutateAsync(previous.id);
         }
-        await start.mutateAsync({ address: candidate.address, name: candidate.name, feed, ...(maintain ? { maintain: true } : {}) });
+        await start.mutateAsync({ address: candidate.address, ...(candidate.receiverId === undefined ? {} : { receiver_id: candidate.receiverId }), name: candidate.name, feed, ...(maintain ? { maintain: true } : {}) });
       } catch (error) {
         retry.push(candidate.key);
         errors.push(`${candidate.name}: ${error instanceof Error ? error.message : t`Could not start`}`);
@@ -343,7 +373,8 @@ function StartView({
         ) : (
           <ul aria-label={t`Displays on the network`} className="divide-y overflow-hidden rounded-xl border bg-card">
             {candidates.map((c) => {
-              const busy = casting(c.address);
+              const busy = casting(c);
+              const unidentified = c.unidentified === true;
               return (
                 <li key={c.key}>
                   <label className="flex min-h-14 items-center gap-4 px-4 py-2">
@@ -351,17 +382,17 @@ function StartView({
                       type="checkbox"
                       className="size-5 shrink-0 accent-primary"
                       aria-labelledby={`${c.key}-name`}
-                      checked={selected.includes(c.key) && !busy}
-                      disabled={pending || busy}
+                      checked={isSelected(c) && !busy}
+                      disabled={pending || busy || unidentified}
                       onChange={(event): void => {
-                        setSelected((current) => (event.target.checked ? [...current, c.key] : current.filter((k) => k !== c.key)));
+                        setSelected((current) => (event.target.checked ? [...current, c.key] : current.filter((k) => !keysOf(c).includes(k))));
                       }}
                     />
                     <span className="min-w-0 flex-1">
                       <span id={`${c.key}-name`} lang="" dir="auto" className="block truncate font-medium">{c.name}</span>
                       {c.model !== null ? <span lang="" dir="auto" className="block truncate text-xs text-muted-foreground">{c.model}</span> : null}
                     </span>
-                    <span className="text-sm text-muted-foreground">{busy ? <Trans>Already casting</Trans> : <Trans>Available</Trans>}</span>
+                    <span className="text-sm text-muted-foreground">{unidentified ? <Trans>Identity conflict</Trans> : busy ? <Trans>Already casting</Trans> : <Trans>Available</Trans>}</span>
                   </label>
                 </li>
               );

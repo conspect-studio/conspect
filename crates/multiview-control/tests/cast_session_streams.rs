@@ -104,6 +104,17 @@ fn keys() -> ApiKeyStore {
             scoped_discovery_domains: None,
         },
     );
+    keys.register(
+        "site-b",
+        "site-b-secret",
+        Principal {
+            key_id: "site-b".to_owned(),
+            role: Role::Operator,
+            scoped_object_ids: None,
+            scoped_output_ids: None,
+            scoped_discovery_domains: Some(vec!["site-b".to_owned()]),
+        },
+    );
     keys
 }
 
@@ -295,6 +306,25 @@ fn make_rig(
     state_token: &str,
     profiles: bool,
 ) -> Rig {
+    let browser = multiview_control::devices::discovery::NullBrowser;
+    make_browsing_rig(
+        base,
+        app_id,
+        device_app,
+        state_token,
+        profiles,
+        Arc::new(browser),
+    )
+}
+
+fn make_browsing_rig(
+    base: Option<&str>,
+    app_id: Option<&str>,
+    device_app: &str,
+    state_token: &str,
+    profiles: bool,
+    browser: Arc<dyn multiview_control::devices::discovery::DiscoveryBrowser>,
+) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("cast-1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -349,6 +379,7 @@ fn make_rig(
         profiles,
         active: Mutex::default(),
     }))
+    .with_discovery_browser(browser)
     .with_cast_app_id(app_id.map(str::to_owned))
     .with_device_pollers(Arc::new(DevicePollerRegistry::with_factory(Arc::new(
         factory,
@@ -1163,4 +1194,181 @@ async fn maintained_session_recovers_with_fresh_grant_until_cancelled() {
     )
     .await;
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
+}
+
+const HUB: &str = "0123456789abcdef0123456789abcdef";
+const TV: &str = "fedcba9876543210fedcba9876543210";
+
+/// A simulated network: the displays that answer now, and how often it was
+/// browsed.
+#[derive(Default)]
+struct Lan {
+    displays: Mutex<Vec<multiview_control::devices::discovery::RawDiscoveredService>>,
+    browses: std::sync::atomic::AtomicUsize,
+}
+
+impl Lan {
+    fn set(&self, displays: &[(&str, &str, &str, &str)]) {
+        *self.displays.lock().unwrap() = displays
+            .iter()
+            .map(|(instance, id, model, address)| {
+                multiview_control::devices::discovery::RawDiscoveredService::new(
+                    "_googlecast._tcp.local.",
+                    *instance,
+                    "display.local.",
+                    8009,
+                    vec![address.parse().unwrap()],
+                    vec![
+                        ("id".into(), (*id).into()),
+                        ("fn".into(), "Lobby".into()),
+                        ("md".into(), (*model).into()),
+                    ],
+                )
+            })
+            .collect();
+    }
+
+    fn browses(&self) -> usize {
+        self.browses.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl multiview_control::devices::discovery::DiscoveryBrowser for Lan {
+    fn browse(
+        &self,
+        _service_types: &[String],
+        _budget: Duration,
+    ) -> Vec<multiview_control::devices::discovery::RawDiscoveredService> {
+        self.browses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Long enough for a concurrent request to attach.
+        std::thread::sleep(Duration::from_millis(200));
+        self.displays.lock().unwrap().clone()
+    }
+}
+
+fn lan_rig(displays: &[(&str, &str, &str, &str)]) -> (Rig, Arc<Lan>) {
+    let lan = Arc::new(Lan::default());
+    lan.set(displays);
+    let browser = Arc::clone(&lan);
+    let rig = make_browsing_rig(Some(BASE), Some(APP), APP, "PLAYING", true, browser);
+    (rig, lan)
+}
+
+fn bound_body(id: &str, address: &str) -> serde_json::Value {
+    let mut body = start_body(Some(serde_json::json!({"bus":"program"})));
+    body["address"] = address.into();
+    body["receiver_id"] = id.into();
+    body
+}
+
+#[tokio::test]
+async fn a_receiver_id_finds_the_moved_display_behind_a_cold_cache_and_one_shared_scan() {
+    // Both displays have one name. The TV now holds the hub's old address.
+    let (rig, lan) = lan_rig(&[
+        ("tv", TV, "Chromecast Ultra", "2001:db8::1"),
+        ("hub", HUB, "Google Nest Hub", "2001:db8::2"),
+    ]);
+    let old = "[2001:db8::1]:8009";
+    let upper = HUB.to_uppercase();
+    let (hub, tv) = tokio::join!(
+        start(&rig, OPERATOR_TOKEN, bound_body(&upper, old)),
+        start(&rig, OPERATOR_TOKEN, bound_body(TV, "")),
+    );
+    assert_eq!(hub.0, StatusCode::CREATED, "{}", hub.1);
+    assert_eq!(hub.1["address"], "[2001:db8::2]:8009");
+    assert_eq!(hub.1["receiver_id"], HUB);
+    assert_eq!(hub.1["output"], "output-1", "the hub's own model decides");
+    assert_eq!(tv.0, StatusCode::CREATED, "{}", tv.1);
+    assert_eq!(tv.1["address"], old);
+    assert_eq!(lan.browses(), 1);
+    // The row is recent: the next request needs no scan. One display, one session.
+    let (status, _) = start(&rig, OPERATOR_TOKEN, bound_body(HUB, "")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(lan.browses(), 1);
+    assert_eq!(rig.state.cast_sessions.list().len(), 2);
+}
+
+#[tokio::test]
+async fn an_unproven_receiver_is_refused_before_any_side_effect() {
+    let address = "[2001:db8::1]:8009";
+    let (rig, lan) = lan_rig(&[("tv", TV, "Google Nest Hub", "2001:db8::1")]);
+    // Same name and the remembered address, but another identity.
+    let (status, body) = start(&rig, OPERATOR_TOKEN, bound_body(HUB, address)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    lan.set(&[
+        ("hub", HUB, "Google Nest Hub", "2001:db8::2"),
+        ("copy", HUB, "Google Nest Hub", "2001:db8::3"),
+    ]);
+    let (status, body) = start(&rig, OPERATOR_TOKEN, bound_body(HUB, address)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(lan.browses(), 2);
+    let (status, _) = start(&rig, OPERATOR_TOKEN, bound_body("Lobby", address)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // A caller that may not see this node's discovery cannot spend a scan.
+    let hidden = "site-b.site-b-secret";
+    let (status, _) = start(&rig, hidden, bound_body(HUB, address)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut handoff = bound_body(HUB, address);
+    handoff["feed"] = serde_json::Value::Null;
+    handoff["handoff_stream"] = "cs-1".into();
+    handoff["receiver_session"] = "s-1".into();
+    let (status, _) = start(&rig, OPERATOR_TOKEN, handoff).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(lan.browses(), 2);
+    assert!(rig.state.cast_streams.list().is_empty());
+    assert_eq!(rig.state.cast_sessions.list().len(), 0);
+    assert_eq!(sent_payloads(&rig.sent).len(), 0);
+}
+
+#[tokio::test]
+async fn a_maintained_receiver_is_found_again_after_a_restart() {
+    let (first, _) = lan_rig(&[("hub", HUB, "Google Nest Hub", "2001:db8::1")]);
+    let mut body = bound_body(HUB, "");
+    body["maintain"] = true.into();
+    let (status, created) = start(&first, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap();
+    let journal = std::fs::read_to_string(
+        first
+            .state
+            .boot_model
+            .as_ref()
+            .unwrap()
+            .state_dir()
+            .join("cast-intents.json"),
+    )
+    .unwrap();
+    // Off at restart, while another display took its address: only wait.
+    let (second, lan) = lan_rig(&[("tv", TV, "Chromecast Ultra", "2001:db8::1")]);
+    let dir = second.state.boot_model.as_ref().unwrap().state_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cast-intents.json"), &journal).unwrap();
+    let retry = || second.state.cast_sessions.maintenance.retry(id);
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while retry().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(retry().unwrap().reason, "network");
+    assert!(second.state.cast_streams.list().is_empty());
+    assert_eq!(sent_payloads(&second.sent).len(), 0);
+    // Back on a new address.
+    lan.set(&[
+        ("tv", TV, "Chromecast Ultra", "2001:db8::1"),
+        ("hub", HUB, "Google Nest Hub", "2001:db8::2"),
+    ]);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while second.state.cast_sessions.get(id).is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let session = second.state.cast_sessions.get(id).unwrap();
+    assert_eq!(session.address, "[2001:db8::2]:8009");
+    assert_eq!(session.receiver_id.as_deref(), Some(HUB));
+    assert_eq!(session.output, "output-1");
 }
