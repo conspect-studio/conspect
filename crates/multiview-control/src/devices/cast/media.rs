@@ -105,7 +105,9 @@ pub struct CastMediaTarget {
 }
 
 /// A validated, normalized Cast media base: `scheme://host[:port]` with an
-/// IP-literal (or publicly-resolvable) non-loopback host and no path.
+/// IP-literal (or publicly-resolvable) non-loopback host and no path. Spelled
+/// as a browser spells an origin, because the receiver page reports the URL it
+/// plays in that form and the session compares the two.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CastMediaBase(String);
 
@@ -136,7 +138,20 @@ impl CastMediaBase {
             });
         }
         validate_device_reachable_host(&host, base)?;
-        Ok(Self(trimmed.to_owned()))
+        let (scheme, default_port) = if trimmed.starts_with("https://") {
+            ("https", ":443")
+        } else {
+            ("http", ":80")
+        };
+        let port = rest.rsplit_once(']').map_or_else(
+            || rest.find(':').and_then(|at| rest.get(at..)),
+            |(_, port)| Some(port),
+        );
+        let port = port.filter(|port| *port != default_port).unwrap_or("");
+        let host = host
+            .parse::<Ipv6Addr>()
+            .map_or_else(|_| host.to_ascii_lowercase(), |v6| format!("[{v6}]"));
+        Ok(Self(format!("{scheme}://{host}{port}")))
     }
 
     /// The normalized base (no trailing slash).
