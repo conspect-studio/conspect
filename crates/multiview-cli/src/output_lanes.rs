@@ -317,6 +317,21 @@ pub(super) struct LaneAudio {
 }
 
 impl LaneAudio {
+    /// The streams an output muxes of those it selects: none in a run
+    /// without program audio.
+    fn carried(&self, selected: Vec<usize>) -> Vec<usize> {
+        if self.program.is_empty() {
+            Vec::new()
+        } else {
+            selected
+        }
+    }
+
+    /// The opened program stream of audio stage `stage`.
+    fn program_at(&self, stage: usize) -> Option<(StreamCodecParameters, Rational)> {
+        super::program_stream(&self.program, self.tracks.len(), stage).cloned()
+    }
+
     fn bases(&self) -> Vec<DtsTimeBase> {
         self.program.first().map_or_else(Vec::new, |(_, tb)| {
             std::iter::repeat_n(
@@ -434,11 +449,7 @@ pub(super) fn prepare(
             });
             rx
         });
-        let audio_tracks = if audio.program.is_empty() {
-            Vec::new()
-        } else {
-            spec.audio_tracks
-        };
+        let audio_tracks = audio.carried(spec.audio_tracks);
         outputs.push(PreparedOutput {
             id: spec.id,
             rate: spec.encode.cadence,
@@ -860,8 +871,7 @@ fn start_output(
             kind: "rate-output",
             reason: "delivery receiver missing".to_owned(),
         })?;
-    let sink_audio =
-        super::program_stream(&audio.program, audio.tracks.len(), program_stage).cloned();
+    let sink_audio = audio.program_at(program_stage);
     let sink_tracks = audio.tracks.clone();
     let sink = std::thread::Builder::new()
         .name("multiview-rate-sink".to_owned())
