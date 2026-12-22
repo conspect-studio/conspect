@@ -10,7 +10,7 @@ CI first showed it as two silent ticks (80 ms) at the start of four file tests.
 The same single wait now also covers each boot file source's audio. It is ready
 when 200 ms is buffered, or when its decode thread has ended: a file with no
 audio track, an open error or a very short clip must not delay the start. The
-cushion covers several ticks, because a first read longer than the first packet
+cushion covers several ticks at broadcast rates, because a first read longer than the first packet
 would run past the data and replay it.
 
 - One shared deadline, unchanged at 1.5 s. Audio never adds a second wait.

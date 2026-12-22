@@ -47,6 +47,12 @@ pub struct ProducerStop {
 }
 
 impl ProducerStop {
+    /// The latch this producer's thread sets when it ends, for a caller that
+    /// waits on the thread's output and must not outwait the thread.
+    pub(crate) fn exit_latch(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.exited)
+    }
+
     /// Whether `self` and `other` are the registration of the SAME producer
     /// thread (a teardown + respawn registers a new one). Lets a caller prove
     /// an edit left the running producer alone (review R3-03).
