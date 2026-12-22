@@ -1970,24 +1970,30 @@ async fn stopping_a_preempted_session_closes_only_an_app_that_shows_nothing_fore
     let own = (1, "PLAYING", None, Some(url.as_str()));
     let ended = (9, "IDLE", Some("FINISHED"), None);
     let unknown = (9, "PLAYING", None, None);
+    let starting = (9, "IDLE", None, None);
+    let swapping = (9, "IDLE", Some("INTERRUPTED"), None);
+    let newer = (9, "SOMETHING_NEW", None, None);
     let same_app = || receiver_status_with("8E05190C", "s-1", "t-1");
     let instant = Duration::ZERO;
     // LAUNCH is request 1, LOAD 2, the two questions of the stop 3 and 4.
     for (delay, running, shows, stops) in [
-        (instant, same_app(), vec![], 1),
+        (instant, same_app(), vec![], 0),
+        (instant, same_app(), vec![starting], 0),
+        (instant, same_app(), vec![swapping], 0),
+        (instant, same_app(), vec![ended, newer], 0),
         (instant, same_app(), vec![ended], 1),
         (instant, same_app(), vec![own], 1),
         (instant, same_app(), vec![foreign], 0),
         (instant, same_app(), vec![unknown], 0),
         (instant, same_app(), vec![own, foreign], 0),
-        (Duration::from_secs(5), same_app(), vec![], 0),
+        (Duration::from_secs(5), same_app(), vec![ended], 0),
         (
             instant,
             receiver_status_with("8E05190C", "s-2", "t-2"),
-            vec![],
+            vec![ended],
             0,
         ),
-        (instant, receiver_status_without_app(), vec![], 0),
+        (instant, receiver_status_without_app(), vec![ended], 0),
     ] {
         let (handle, sent, status) = page_session(vec![
             page_status(0, &[own]),

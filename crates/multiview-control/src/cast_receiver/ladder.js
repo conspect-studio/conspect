@@ -237,25 +237,29 @@
   /** LOAD the rung's picture into CAF: same item, contentUrl = the rung's URL. */
   function cafLoad(url, tracks) {
     // Replacing a load CAF is still making ends in an unhandled rejection inside CAF (its cancel): wait until the
-    // HLS load that started this attempt has completed (at most 2.5 s), then swap.
+    // HLS load that started this attempt has completed (at most 2.5 s), then swap. After an earlier rung there is no
+    // HLS load to wait for: the screen is blank until this swap.
     // Measured on the clock: a busy TV runs 50 ms timers late, and counting them let the rung's own deadline end an
     // attempt that was never on the screen (#1020). The rung's time starts at the swap; this wait is its own bound.
     var from = nowMs();
     var S = st;
     var my = S.attempt;
+    var no = S.loadNo = (S.loadNo || 0) + 1;          // a newer load (a hard reset) makes this wait stale
     if (S.deadline) { clearTimeout(S.deadline); S.deadline = null; }
     (function go() {
-      if (!cur(S, my)) { return; }
+      if (!cur(S, my) || S.loadNo !== no) { return; }
       var ps = '';
       try { ps = S.env.playerManager.getPlayerState(); } catch (e) { ps = ''; }
-      if (ps !== 'PLAYING' && nowMs() - from < 2500) { setTimeout(go, 50); return; }
+      if (ps !== 'PLAYING' && !S.hlsReplaced && nowMs() - from < 2500) { setTimeout(go, 50); return; }
       cafLoadNow(url, tracks);
     }());
   }
 
   function cafLoadNow(url, tracks) {
     var c = ctx();
+    st.loadNo = (st.loadNo || 0) + 1;
     P.rearm();            // the HLS element's frames never count for the rung
+    if (P.holdFirstFrame) { P.holdFirstFrame(); }
     st.swapped = true;
     st.swapMs = Math.max(0, Math.round(nowMs() - st.attemptAt));
     st.hlsReplaced = true;             // sticky across attempts until the floor is restored
@@ -374,6 +378,7 @@
     if (S.renewTimer) { clearTimeout(S.renewTimer); S.renewTimer = null; }
     if (S.player) { try { S.player.close(); } catch (e) { /* ignore */ } S.player = null; }
     S.firstFrame = false;
+    S.swapped = false;                  // the old picture's frames never count for the new player
     S.resumed = true;
     S.quietUntil = nowMs() + 5000;      // the old MediaSource's end of stream and cancel are ours
     startMoq(lease, my);
@@ -596,7 +601,7 @@
     P.onWindow = null; P.onStall = null;
     var reload = s.hlsReplaced;
     s.hlsReplaced = false;
-    if (reload) { s.quietUntil = nowMs() + 4000; P.rearm(); }
+    if (reload) { s.quietUntil = nowMs() + 4000; P.rearm(); if (P.restartFirstFrame) { P.restartFirstFrame(); } }
     P.setMapper(null);
     P.setRung('hls');
     if (P.setResets) { P.setResets(null); }

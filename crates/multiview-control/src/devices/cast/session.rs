@@ -1417,8 +1417,8 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     }
 
     /// The page session we lost control of, when a stop may still close it:
-    /// it runs, and it plays nothing or our own stream. An answer that leaves
-    /// any doubt keeps it open.
+    /// it runs, and it shows our own stream or only media that ended. An answer
+    /// that leaves any doubt keeps it open (the page closes itself when idle).
     async fn releasable_app(&mut self) -> Option<LaunchedApp> {
         let left = self.left.take()?;
         let id = self.next_request_id();
@@ -1439,6 +1439,12 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 break;
             }
         }
+        // A preempted reconnect opened only the platform's channel.
+        self.channel
+            .as_mut()?
+            .send(protocol::connect_frame(&left.transport_id))
+            .await
+            .ok()?;
         self.app = Some(left);
         let asked = self.query_media().await;
         let left = self.app.take()?;
@@ -1447,15 +1453,22 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             return None;
         };
         let body: serde_json::Value = serde_json::from_str(&frame.payload).ok()?;
-        let ours = frame.source == left.transport_id
-            && entries
-                .iter()
-                .filter(|e| e.player_state != PlayerState::Idle)
-                .all(|e| {
-                    e.media_session_id.and_then(|id| content_of(&body, id))
+        // The page reports nothing, or IDLE without a reason, also while it
+        // starts another sender's stream: only a definite end counts.
+        let rows = body.get("status").and_then(serde_json::Value::as_array)?;
+        let released = frame.source == left.transport_id
+            && !entries.is_empty()
+            && rows.len() == entries.len()
+            && entries.iter().all(|e| {
+                let ended = e.player_state == PlayerState::Idle
+                    && e.idle_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason != "INTERRUPTED");
+                ended
+                    || e.media_session_id.and_then(|id| content_of(&body, id))
                         == Some(self.media.url.as_str())
-                });
-        ours.then_some(left)
+            });
+        released.then_some(left)
     }
 
     /// The frame that answers request `id`, answering heartbeats meanwhile.

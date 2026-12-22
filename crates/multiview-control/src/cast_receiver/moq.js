@@ -153,7 +153,10 @@
     if (this.sb === null) {
       // Before the element opened the MediaSource: not a reset, just wait for the next keyframe.
       if (this.queue.length > MAX_PREROLL_FRAGMENTS || this.bytes > MAX_PENDING_BYTES || this.lastTs - this.firstTs > MAX_PREROLL_SPAN_US) {
-        this.dropPending(); this.player.needKey = true; this.player.audioFloor = null;
+        // Both tracks: the audio left behind would overflow alone and lose the next keyframe too.
+        var pl = this.player;
+        pl.vt.dropPending(); if (pl.at) { pl.at.dropPending(); }
+        pl.needKey = true; pl.audioFloor = null; pl.aq = []; pl.aTs = null; pl.aNext = null;
       }
       return;
     }

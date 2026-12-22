@@ -332,12 +332,12 @@ function slowDisplay({ late, hlsPlaysAt }) {
   let now = 0; let seq = 0; const queue = [];
   const at = (f, ms, every) => { const id = ++seq; queue.push({ id, f, due: now + (ms || 0) + late, every }); return id; };
   const clear = (id) => { const i = queue.findIndex((t) => t.id === id); if (i >= 0) queue.splice(i, 1); };
-  const events = []; const frames = { n: 0 };
+  const events = []; const frames = { n: 0 }; const hooks = {};
   const sb = ctx({
     setTimeout: (f, ms) => at(f, ms), clearTimeout: clear, setInterval: (f, ms) => at(f, ms, ms), clearInterval: clear,
     performance: { now: () => now, timeOrigin: 0 }, localStorage: { getItem: () => null, setItem() {} }, location: { origin: 'https://h' }, MoqVendor: {},
     cast: { framework: { messages: { Track: function () {}, TrackType: {}, MediaInformation: function () {}, StreamType: {}, LoadRequestData: function () {} } } },
-    ConspectMoq: { open: () => ({ url: 'blob:x', counts: () => ({}), close() { events.push(['moq closed', now]); }, engineTime: () => null }) },
+    ConspectMoq: { open: (l, o) => (hooks.moq = o, { url: 'blob:x', counts: () => ({}), close() { events.push(['moq closed', now]); }, engineTime: () => null }) },
     ConspectRtc: { open: (o) => { at(() => o.onTracks(), 200); return { hooked: () => true, close() {}, wallUs: () => null }; } }
   });
   const answers = [{ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] }, { v: 1, attach: { rung: 'hls' }, then: [] }];
@@ -350,7 +350,7 @@ function slowDisplay({ late, hlsPlaysAt }) {
   const run = (until) => { for (;;) { const next = queue.filter((t) => t.due <= until).sort((a, b) => a.due - b.due || a.id - b.id)[0]; if (!next) break; now = next.due; if (next.every) next.due = now + next.every + late; else clear(next.id); next.f(); } now = until; };
   const lease = { rung: 'moq', url: 'https://h/moq/', broadcast: 'media', video: { codec: 'avc1.64001F', coded_width: 1280, coded_height: 720 }, audio: [], expires_in_ms: 60000 };
   L.onAnswer({ v: 1, attach: lease, then: ['webrtc', 'hls'] });
-  return { L, run, events, frames, when: (n) => (events.find((e) => e[0] === n) || [])[1], detail: (n) => (events.find((e) => e[0] === n) || [])[2] };
+  return { L, run, events, frames, hooks, when: (n) => (events.find((e) => e[0] === n) || [])[1], detail: (n) => (events.find((e) => e[0] === n) || [])[2] };
 }
 {
   const slow = slowDisplay({ late: 20, hlsPlaysAt: Infinity });
@@ -362,6 +362,10 @@ function slowDisplay({ late, hlsPlaysAt }) {
   check('slow display: the report tells when the rung reached the screen', /on screen after \d+ ms/.test(slow.detail('moq first-frame')), slow.detail('moq first-frame'));
   check('both pushed rungs fail: HLS is restored once and is never replaced again', events.filter((e) => e[0] === 'hls restored').length === 1 && events[events.length - 1][0] === 'hls restored' && slow.L.rung() === 'hls', seen);
   check('... within the 30 s the engine gives a start', when('hls restored') < 15000, seen);
+  check('slow display: WebRTC does not wait again behind a closed MoQ picture', when('swap webrtc') - when('moq first-frame') < 1000, seen);
+  const reset = slowDisplay({ late: 20, hlsPlaysAt: Infinity });
+  reset.run(500); reset.hooks.moq.onHard(); reset.run(3000);
+  check('a hard reset during the wait loads once, not again when the old wait ends', reset.events.filter((e) => e[0] === 'swap moq').length === 1, JSON.stringify(reset.events));
   const good = slowDisplay({ late: 20, hlsPlaysAt: Infinity });
   good.run(4000); good.frames.n = 1; good.run(20000);
   check('slow display: a MoQ frame within its 3 s keeps MoQ', good.L.rung() === 'moq' && good.when('moq first-frame') === undefined, JSON.stringify(good.events));
@@ -381,6 +385,37 @@ function slowDisplay({ late, hlsPlaysAt }) {
   check('pre-roll replacement is not a reset', p.softTotal === 0 && p.hardTotal === 0);
   for (let i = 100; i < 400; i += 1) p.accept('video', i * F, new Uint8Array(4), false);
   check('pre-roll stays bounded without a keyframe', p.vt.queue.length <= 120, String(p.vt.queue.length));
+}
+
+// ---- the first-frame figure belongs to the picture on the screen: HLS restored after MoQ has none until it shows one
+{
+  let frame = null; let now = 1000;
+  const video = { paused: false, readyState: 4, currentTime: 0, srcObject: null, currentSrc: 'https://h/a', buffered: { length: 0 }, requestVideoFrameCallback(f) { frame = f; return 1; }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0, droppedVideoFrames: 0 }) };
+  const sb = ctx({ performance: { now: () => now, timeOrigin: 0 }, navigator: { userAgent: 'x' }, XMLHttpRequest: function () { return { open() {}, setRequestHeader() {}, send() {} }; } });
+  load('probe.js', sb); const P = sb.ConspectProbe;
+  P.start({ base: 'https://h/cast/t/', master: '', video: () => video, playerManager: { getShakaPlayer: () => null }, storage: null });
+  const show = (ms) => { now += ms; const f = frame; f(now, { mediaTime: 0, expectedDisplayTime: now }); };
+  const figure = () => P.transport().first_frame_ms;
+  show(500); check('first frame: HLS counts from the LOAD', figure() === 500, String(figure()));
+  P.rearm(); P.holdFirstFrame(); video.currentSrc = 'blob:moq'; show(100); P.ctx().firstFrameMs = 1200; P.setRung('moq');
+  P.rearm(); P.restartFirstFrame(); P.setRung('hls');
+  check('first frame: none for a restored HLS that shows nothing', figure() === null, String(figure()));
+  show(50); check('first frame: a late frame of the old picture does not count', figure() === null, String(figure()));
+  video.currentSrc = 'https://h/b'; show(700);
+  check('first frame: the restored HLS gets its own figure', figure() === 750, String(figure()));
+}
+
+// ---- pre-roll with audio: an overflow drops both tracks, so the next keyframe is kept
+{
+  const sb = ctx(); load('moq.js', sb);
+  sb.MoqVendor = { encodeDataSegment: () => new Uint8Array(10) };
+  const M = sb.ConspectMoq; const F = 33366; const A = 21333;
+  const p = Object.create(M.Player.prototype);
+  Object.assign(p, { closed: false, failed: false, needKey: true, B: null, lastVTs: null, aTs: null, aNext: null, aq: [], audioFloor: null, audioIndex: 0, seq: 0, ready: true, lease: { audio: [{ sample_rate: 48000 }] }, opts: {}, soft_n: [], hard_n: [], softTotal: 0, hardTotal: 0 });
+  p.vt = new M.Track('video', 'video/mp4', new Uint8Array(1), p); p.at = new M.Track('audio', 'audio/mp4', new Uint8Array(1), p);
+  let a = 0;
+  for (let i = 0; i < 120; i += 1) { p.accept('video', i * F, new Uint8Array(4), i % 90 === 0); for (; a * A <= i * F; a += 1) p.accept('audio', a * A, new Uint8Array(4), true); }
+  check('pre-roll with a 3 s keyframe interval holds the second group with its audio', p.needKey === false && p.vt.firstTs === 90 * F && p.vt.queue.length === 30 && p.at.firstTs >= 90 * F - 2 * A && p.at.queue.length > 20, `${p.needKey} ${p.vt.firstTs / F} ${p.vt.queue.length} ${p.at.firstTs} ${p.at.queue.length}`);
 }
 
 // ---- an audio track change on MoQ keeps the MediaSource and its SourceBuffers (Cast firmware refuses

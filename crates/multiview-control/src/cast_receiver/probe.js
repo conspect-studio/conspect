@@ -640,8 +640,12 @@
     return P.wallUsForMediaTime(r.playerManager, r.video(), mediaTime);
   }
 
+  /** What the element plays now: a stream object, or the URL of its MediaSource. */
+  function playing(r) { var v = r.video(); return v ? (v.srcObject || v.currentSrc || null) : null; }
+
   function onPresented(r, presentUs, mediaTime, md) {
-    if (r.firstFrameUs === null) {
+    if (r.firstFrameUs === null && !r.frameHeld && !(r.frameLeft && r.frameLeft === playing(r))) {
+      r.frameLeft = null;
       r.firstFrameUs = presentUs;
       r.firstFrameMs = Math.max(0, Math.round((presentUs - r.loadUs) / 1000));
       r.latency.reset(presentUs);
@@ -783,6 +787,14 @@
   P.setRung = function (rung) { if (run) { run.rung = rung; } };
   /** resets: function returning {soft, hard, last} for the report. */
   P.setResets = function (fn) { if (run) { run.resets = fn || null; } };
+  /** ladder.js put its own picture on the screen: it measures that rung's first frame, never HLS. */
+  P.holdFirstFrame = function () { if (run) { run.frameHeld = true; } };
+  /** HLS is loaded again: its first frame counts from now, and frames left of the picture it replaces do not. */
+  P.restartFirstFrame = function () {
+    if (!run) { return; }
+    run.frameHeld = false; run.frameLeft = playing(run);
+    run.firstFrameUs = null; run.firstFrameMs = null; run.loadUs = P.monoUs();
+  };
   /** Presented frames since the last rearm(). */
   P.attemptFrames = function () { return run ? run.frames : 0; };
   /** A new rung's attempt: fresh frame counters, stall state and a latency warm-up (first_frame_ms is kept). */
@@ -800,6 +812,6 @@
   /** Restart the warm-up of the latency windows from now (after the first frame of a new rung). */
   P.latencyFrom = function (us) { if (run) { run.latency.reset(us); } };
 
-  P.BUILD = 'probe-10';
+  P.BUILD = 'probe-11';
   root.ConspectProbe = P;
 }(this));
