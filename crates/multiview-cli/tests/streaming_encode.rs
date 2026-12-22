@@ -85,12 +85,19 @@ fn build_pipeline() -> Pipeline {
 /// End this test binary if it is still running after three minutes (it takes
 /// under half a minute). A blocked sink here never returns, so a regression that
 /// waits for one would otherwise hang instead of failing (issue #163).
+#[allow(clippy::exit)] // reason: a hung run cannot be unwound; only ending the process fails it.
 fn arm_deadline() {
+    use std::io::Write as _;
     static ARMED: std::sync::Once = std::sync::Once::new();
     ARMED.call_once(|| {
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(180));
-            eprintln!("streaming_encode exceeded its 180 s deadline: a run never ended");
+            // Straight to stderr: the harness captures a test thread's prints, and
+            // the exit would discard them.
+            let _ = writeln!(
+                std::io::stderr(),
+                "streaming_encode exceeded its 180 s deadline: a run never ended"
+            );
             std::process::exit(101);
         });
     });
