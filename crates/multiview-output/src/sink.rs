@@ -375,7 +375,7 @@ pub struct EncodeConfig {
 /// translates it into the [`AudioEncodeTarget`] the encoder is opened from.
 ///
 /// [`audio_target`]: AudioEncodeConfig::audio_target
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioEncodeConfig {
     /// libav short codec name (`"aac"`, `"flac"`). LGPL-clean for the default
     /// build (AAC's native libav encoder is LGPL — no external `libfdk`).
@@ -1031,12 +1031,8 @@ pub struct ProgramEncoder {
     params: StreamCodecParameters,
     /// The encoder time-base packets are stamped in (reciprocal of the cadence).
     time_base: Rational,
-    /// The optional program-audio encoder + rebuffer (AUD-4). `None` for a
-    /// video-only run, so the existing single-stream path is unchanged.
-    audio: Option<AudioState>,
-    /// The program-audio encode settings, kept so discrete tracks (#152) are
-    /// opened with exactly the program's codec/rate/layout/bitrate.
-    audio_cfg: Option<AudioEncodeConfig>,
+    /// Stable request order, primary first. Discrete tracks are separate mixes.
+    audio: Vec<(AudioEncodeConfig, AudioState)>,
     /// One encoder per declared discrete audio track (#152), index = the
     /// [`StreamKind::AudioTrack`] index. Each is fed exactly the program's
     /// per-tick sample budget, so its sample counter — and therefore its PTS —
@@ -1080,21 +1076,90 @@ impl ProgramEncoder {
     fn from_video(config: &EncodeConfig, encoder: VideoEncoder) -> Result<Self> {
         let params = StreamCodecParameters::from_encoder(&encoder);
         let time_base = encoder.time_base();
-        let audio = match &config.audio {
-            Some(audio_cfg) => Some(AudioState::open(audio_cfg, StreamKind::Audio)?),
-            None => None,
-        };
+        let mut audio = Vec::new();
+        if let Some(primary) = &config.audio {
+            audio.push((
+                primary.clone(),
+                AudioState::open(primary, StreamKind::Audio)?,
+            ));
+        }
         Ok(Self {
             encoder,
             converter: FrameConverter::new(config.format),
             params,
             time_base,
             audio,
-            audio_cfg: config.audio.clone(),
             tracks: Vec::new(),
             tick: 0,
             finished: false,
         })
+    }
+
+    /// Open the primary and one encoder per distinct additional program mix
+    /// format. Duplicate requests share state, including the primary. Use
+    /// [`Self::finish_with_renditions`] to drain a multi-format producer.
+    ///
+    /// # Errors
+    /// Rejects additional formats without program audio or any codec open failure.
+    pub fn with_audio_renditions(
+        config: &EncodeConfig,
+        requests: &[AudioEncodeConfig],
+    ) -> Result<Self> {
+        if config.audio.is_none() && !requests.is_empty() {
+            return Err(Error::Output(
+                "audio renditions require a primary audio stream".to_owned(),
+            ));
+        }
+        let mut producer = Self::new(config)?;
+        for key in requests {
+            if !producer.audio.iter().any(|(known, _)| known == key) {
+                let state = AudioState::open(key, StreamKind::Audio)?;
+                producer.audio.push((key.clone(), state));
+            }
+        }
+        Ok(producer)
+    }
+
+    /// Distinct program formats in first-request order, primary first.
+    pub fn audio_renditions(&self) -> impl ExactSizeIterator<Item = &AudioEncodeConfig> {
+        self.audio.iter().map(|(key, _)| key)
+    }
+
+    /// Codec parameters and sample clock for a registered program format.
+    #[must_use]
+    pub fn audio_rendition_stream(
+        &self,
+        key: &AudioEncodeConfig,
+    ) -> Option<(&StreamCodecParameters, Rational)> {
+        self.audio
+            .iter()
+            .find(|(known, _)| known == key)
+            .map(|(_, state)| (&state.params, state.time_base))
+    }
+
+    /// Feed once per distinct format, not per subscriber. Supply PCM already
+    /// shaped and timed for this key. Route the returned batch only to its sinks.
+    /// Feeding the primary here advances the same FIFO as [`Self::encode_audio`].
+    ///
+    /// # Errors
+    /// Unknown key, finished producer, short PCM block or encoder failure.
+    pub fn encode_rendition_interleaved(
+        &mut self,
+        key: &AudioEncodeConfig,
+        interleaved: &[f32],
+        frames: usize,
+    ) -> Result<Vec<EncodedPacket>> {
+        if self.finished {
+            return Err(Error::Output(
+                "program audio rendition is finished".to_owned(),
+            ));
+        }
+        let (_, state) = self
+            .audio
+            .iter_mut()
+            .find(|(known, _)| known == key)
+            .ok_or_else(|| Error::Output("unknown program audio rendition".to_owned()))?;
+        state.encode_interleaved(interleaved, frames)
     }
 
     /// Open `count` discrete audio-track encoders (#152) with the program
@@ -1109,10 +1174,10 @@ impl ProgramEncoder {
         if count == 0 {
             return Ok(());
         }
-        let cfg = self.audio_cfg.clone().ok_or_else(|| {
+        let (cfg, _) = self.audio.first().ok_or_else(|| {
             Error::Output("discrete audio tracks need program audio enabled".to_owned())
         })?;
-        let started = self.tick != 0 || self.audio.as_ref().is_some_and(|a| a.audio_pts != 0);
+        let started = self.tick != 0 || self.audio.iter().any(|(_, state)| state.audio_pts != 0);
         if started || !self.tracks.is_empty() {
             return Err(Error::Output(
                 "discrete audio tracks must be opened before encoding starts".to_owned(),
@@ -1120,7 +1185,7 @@ impl ProgramEncoder {
         }
         for index in 0..count {
             self.tracks
-                .push(AudioState::open(&cfg, StreamKind::AudioTrack(index))?);
+                .push(AudioState::open(cfg, StreamKind::AudioTrack(index))?);
         }
         Ok(())
     }
@@ -1179,14 +1244,14 @@ impl ProgramEncoder {
     /// from (AUD-4), or `None` for a video-only run.
     #[must_use]
     pub fn audio_codec_params(&self) -> Option<&StreamCodecParameters> {
-        self.audio.as_ref().map(|a| &a.params)
+        self.audio.first().map(|(_, a)| &a.params)
     }
 
     /// The program-audio encoder time-base (`1/sample_rate`), or `None` for a
     /// video-only run.
     #[must_use]
     pub fn audio_time_base(&self) -> Option<Rational> {
-        self.audio.as_ref().map(|a| a.time_base)
+        self.audio.first().map(|(_, a)| a.time_base)
     }
 
     /// Encode one program-bus audio block: `planes` is one planar-f32 slice per
@@ -1210,8 +1275,8 @@ impl ProgramEncoder {
                 "ProgramEncoder::encode_audio called after finish".to_owned(),
             ));
         }
-        match self.audio.as_mut() {
-            Some(state) => state.encode(planes, samples),
+        match self.audio.first_mut() {
+            Some((_, state)) => state.encode(planes, samples),
             None => Ok(Vec::new()),
         }
     }
@@ -1235,8 +1300,8 @@ impl ProgramEncoder {
                 "ProgramEncoder::encode_audio_interleaved called after finish".to_owned(),
             ));
         }
-        match self.audio.as_mut() {
-            Some(state) => state.encode_interleaved(interleaved, frames),
+        match self.audio.first_mut() {
+            Some((_, state)) => state.encode_interleaved(interleaved, frames),
             None => Ok(Vec::new()),
         }
     }
@@ -1304,18 +1369,39 @@ impl ProgramEncoder {
     /// is rejected.
     ///
     /// # Errors
-    /// Returns [`Error::Output`] if signalling EOF or a trailing receive fails.
+    /// Rejects multiple program formats before draining, or a flush failure.
     pub fn finish(&mut self) -> Result<Vec<EncodedPacket>> {
+        if !self.finished && self.audio.len() > 1 {
+            return Err(Error::Output(
+                "multiple program audio formats require finish_with_renditions".to_owned(),
+            ));
+        }
+        self.finish_with_renditions(|_, _| {})
+    }
+
+    /// Flush once. Return primary, discrete tracks and video as in [`Self::finish`].
+    /// Deliver each additional format's trailing packets separately in request
+    /// order. The callback runs synchronously and must not block on consumers.
+    ///
+    /// # Errors
+    /// A codec flush failed. As with [`Self::finish`], this is terminal.
+    pub fn finish_with_renditions(
+        &mut self,
+        mut additional: impl FnMut(&AudioEncodeConfig, Vec<EncodedPacket>),
+    ) -> Result<Vec<EncodedPacket>> {
         if self.finished {
             return Ok(Vec::new());
         }
         self.finished = true;
         // Flush audio first (drain its FIFO remainder + EOF), then video; the
         // caller routes each tagged packet to its stream, so order is moot.
-        let mut out = match self.audio.as_mut() {
-            Some(state) => state.finish()?,
+        let mut out = match self.audio.first_mut() {
+            Some((_, state)) => state.finish()?,
             None => Vec::new(),
         };
+        for (key, state) in self.audio.iter_mut().skip(1) {
+            additional(key, state.finish()?);
+        }
         for track in &mut self.tracks {
             out.append(&mut track.finish()?);
         }
@@ -1335,10 +1421,19 @@ impl ProgramEncoder {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROGRAM_AUDIO_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl AudioState {
-    /// Open the AAC encoder for `config` and seed an empty per-channel FIFO.
+    /// Open the audio encoder for `config` and seed an empty per-channel FIFO.
     fn open(config: &AudioEncodeConfig, kind: StreamKind) -> Result<Self> {
         let encoder = AudioEncoder::new(&config.audio_target()).map_err(ff)?;
+        #[cfg(test)]
+        if matches!(kind, StreamKind::Audio) {
+            PROGRAM_AUDIO_OPENS.set(PROGRAM_AUDIO_OPENS.get() + 1);
+        }
         let params = StreamCodecParameters::from_audio_encoder(&encoder);
         let time_base = encoder.time_base();
         // The encoder's required samples-per-frame; 0 means it accepts any size,
@@ -5711,6 +5806,94 @@ mod tests {
              across {} segments",
             result.segments.len()
         );
+    }
+
+    #[test]
+    fn program_audio_registry_opens_once_and_keeps_drains_separate() {
+        let primary = AudioEncodeConfig::aac(48_000, 2, 128_000);
+        let lower = AudioEncodeConfig::aac(48_000, 2, 96_000);
+        let mono = AudioEncodeConfig::aac(48_000, 1, 128_000);
+        let slow = AudioEncodeConfig::aac(44_100, 2, 128_000);
+        let mut cfg = config(30, 30);
+        assert!(
+            super::ProgramEncoder::with_audio_renditions(&cfg, std::slice::from_ref(&lower))
+                .is_err()
+        );
+        cfg.audio = Some(primary.clone());
+        let missing = AudioEncodeConfig {
+            codec_name: "not-a-codec".into(),
+            ..primary.clone()
+        };
+        assert!(super::ProgramEncoder::with_audio_renditions(
+            &cfg,
+            &[mono.clone(), missing.clone()]
+        )
+        .is_err());
+        let requests: Vec<_> = [lower.clone(), primary.clone(), mono.clone(), slow.clone()]
+            .into_iter()
+            .cycle()
+            .take(10_000)
+            .collect();
+        super::PROGRAM_AUDIO_OPENS.set(0);
+        let mut enc = super::ProgramEncoder::with_audio_renditions(&cfg, &requests).unwrap();
+        assert_eq!(super::PROGRAM_AUDIO_OPENS.get(), 4);
+        assert_eq!(
+            enc.audio_renditions().collect::<Vec<_>>(),
+            [&primary, &lower, &mono, &slow]
+        );
+        assert_eq!(
+            enc.audio_rendition_stream(&slow).unwrap().1,
+            Rational::new(1, 44_100)
+        );
+        assert!(enc.audio_rendition_stream(&missing).is_none());
+        assert!(enc.encode_rendition_interleaved(&missing, &[], 0).is_err());
+        assert!(enc.finish().is_err(), "must not flatten different streams");
+        for i in 0..32 {
+            enc.encode_audio_interleaved(&[0.1; 1024], 512).unwrap();
+            enc.encode_rendition_interleaved(&mono, &[0.2; 256], 256)
+                .unwrap();
+            if i % 2 == 0 {
+                enc.encode_rendition_interleaved(&lower, &[0.3; 512], 256)
+                    .unwrap();
+            }
+        }
+        enc.encode_rendition_interleaved(&slow, &[0.4; 12], 6)
+            .unwrap();
+        let mut tails = Vec::new();
+        let primary_tail = enc
+            .finish_with_renditions(|cfg, packets| {
+                tails.push((cfg.clone(), packets.last().unwrap().pts().unwrap()));
+            })
+            .unwrap();
+        assert_eq!(primary_tail.last().unwrap().pts(), Some(15 * 1024));
+        assert_eq!(
+            tails,
+            [(lower, 3 * 1024), (mono.clone(), 7 * 1024), (slow, 0)]
+        );
+        assert!(enc
+            .finish_with_renditions(|_, _| panic!("second drain"))
+            .unwrap()
+            .is_empty());
+        assert!(enc.encode_rendition_interleaved(&mono, &[0.0], 1).is_err());
+        assert_eq!(super::PROGRAM_AUDIO_OPENS.get(), 4);
+    }
+
+    #[test]
+    fn program_audio_registry_duplicate_primary_preserves_legacy_finish() {
+        let mut cfg = config(30, 30);
+        let primary = AudioEncodeConfig::aac(48_000, 2, 128_000);
+        cfg.audio = Some(primary.clone());
+        super::PROGRAM_AUDIO_OPENS.set(0);
+        let mut enc =
+            super::ProgramEncoder::with_audio_renditions(&cfg, &[primary.clone(), primary.clone()])
+                .unwrap();
+        assert_eq!(super::PROGRAM_AUDIO_OPENS.get(), 1);
+        enc.encode_audio(&[&[0.0; 512], &[0.0; 512]], 512).unwrap();
+        enc.encode_rendition_interleaved(&primary, &[0.0; 1024], 512)
+            .unwrap();
+        enc.encode_audio_interleaved(&[0.0; 2], 1).unwrap();
+        assert_eq!(enc.finish().unwrap().last().unwrap().pts(), Some(1024));
+        assert!(enc.finish().unwrap().is_empty());
     }
 
     /// ADR-0108 §5.2 Rule 1: an audio bus opened live at an arbitrary tick
