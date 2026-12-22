@@ -339,7 +339,19 @@ mod tests {
             meter.sample_routes(bus.timeline_sources(), tick, frame);
             assert!(bus.remove_source(route));
             assert_eq!(meter.window.len(), 1);
-            assert!(previous.upgrade().is_none());
+            // The published map is process-wide. If a test beside this one was
+            // reading it as the probe retired, `SwapCell` keeps that map until
+            // its slot is reused, so publish until it is. A probe still held
+            // after that is a leak.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while previous.strong_count() != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "a retired probe is still held"
+                );
+                drop(probe("av-churn-reuse"));
+                retire("av-churn-reuse");
+            }
             // The prior meter visited all IDs ever sampled on each flush.
             legacy_visits += 2 * (tick + 1);
             actual_visits += 2 * meter.window.len();
