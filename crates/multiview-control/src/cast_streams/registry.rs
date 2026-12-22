@@ -49,7 +49,31 @@ pub(super) struct Entry {
     pub attachments: Vec<std::sync::Arc<super::identity::CastAttachment>>,
 }
 
+/// How a stream expired, for the session that played it.
+#[derive(Debug, Clone)]
+pub(crate) struct Lapse {
+    /// Why, in words.
+    pub why: &'static str,
+    /// The display's last report.
+    pub report: Option<super::ReceiverReport>,
+}
+
 impl Entry {
+    /// Why this expired entry expired.
+    pub(super) fn lapse(&self) -> Lapse {
+        let why = if self.last_playlist_ms.is_none() {
+            "The display never fetched the stream; start the cast again"
+        } else if self.expires_ms() >= self.created_ms.saturating_add(ms(MAX_LIFETIME)) {
+            "The cast reached its 12 hour limit; start it again"
+        } else {
+            "The display no longer fetches the stream; start the cast again"
+        };
+        Lapse {
+            why,
+            report: self.last_report.clone(),
+        }
+    }
+
     pub(super) fn expires_ms(&self) -> u64 {
         let hard = self.created_ms.saturating_add(ms(MAX_LIFETIME));
         let soft = match self.last_playlist_ms {
@@ -491,6 +515,9 @@ pub(super) struct Registry {
     /// Server-side revocations, oldest first (at most
     /// [`super::MAX_REVOKED`]).
     pub revoked: std::collections::VecDeque<Revoked>,
+    /// Streams that expired by themselves, oldest first (at most
+    /// [`super::MAX_REVOKED`]): their sessions end with a reason.
+    pub lapsed: std::collections::VecDeque<(String, Lapse)>,
     /// Per output config id: the authorization gate (bounded by the
     /// configured outputs; at most [`super::MAX_GATES`]).
     pub gates: HashMap<String, Gate>,
@@ -509,6 +536,7 @@ impl Default for Registry {
             receiver_last_fetch: None,
             last_report_ms: HashMap::new(),
             revoked: std::collections::VecDeque::new(),
+            lapsed: std::collections::VecDeque::new(),
             gates: HashMap::new(),
             last_generation: 0,
         }
@@ -635,6 +663,10 @@ impl Registry {
         let before = self.entries.len();
         for entry in self.entries.iter_mut().filter(|e| e.expired(now)) {
             entry.fence_attachments();
+            while self.lapsed.len() >= super::MAX_REVOKED {
+                self.lapsed.pop_front();
+            }
+            self.lapsed.push_back((entry.id.clone(), entry.lapse()));
         }
         self.entries.retain(|e| !e.expired(now));
         if self.entries.len() != before {

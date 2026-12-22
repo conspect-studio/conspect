@@ -147,6 +147,9 @@ impl<C: CastConnector + 'static> DevicePollerFactory for CastSessionFactory<C> {
         if let Some(title) = title {
             actor = actor.with_title(&title).with_receiver_ladder();
         }
+        if wiring.cast_sessions.contains(&device.id) {
+            actor = actor.with_one_shot(ended_hook(wiring, device));
+        }
         // Spawn inside the ambient Tokio runtime when there is one — the
         // running control plane (axum handlers, boot seeding) always has one.
         // A synchronous caller (no ambient runtime: the factory unit tests, a
@@ -219,6 +222,13 @@ fn fallback_runtime() -> Option<&'static tokio::runtime::Runtime> {
                 .ok()
         })
         .as_ref()
+}
+
+/// Keeps the session listed with its reason after the engine gave it up.
+fn ended_hook(wiring: &PollerWiring, device: &Device) -> super::session::EndedHook {
+    let store = Arc::clone(&wiring.cast_sessions);
+    let id = device.id.clone();
+    Arc::new(move || store.mark_ended(&id))
 }
 
 /// Keeps the session record on the address its receiver has now.

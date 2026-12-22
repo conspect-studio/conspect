@@ -58,7 +58,7 @@ pub fn redact_cast_url(url: &str) -> String {
 
 /// One ephemeral cast session's descriptive record (the live lifecycle state
 /// rides the latest-wins status registry under the same id).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CastSessionRecord {
     /// The runtime session id (`cast-session-…`, UUID-fresh per start).
     pub id: String,
@@ -92,6 +92,24 @@ pub struct CastSessionRecord {
     /// log stamps with). `None` until then: a session whose LOAD was refused,
     /// or is still establishing, has not started (DEV-D3.1).
     pub started_unix_ns: Option<i64>,
+    /// The display's last report, kept after its stream is gone.
+    pub last_report: Option<crate::cast_streams::ReceiverReport>,
+    /// What the session was started with, kept for "cast again" after its
+    /// stream is gone.
+    pub feed: Option<multiview_config::VideoFeed>,
+    /// When the engine gave the session up. It holds no connection any more;
+    /// the record stays to show why.
+    pub ended: Option<std::time::Instant>,
+}
+
+impl CastSessionRecord {
+    /// Whether the session means the display `(receiver id, address)`.
+    pub(crate) fn is_on(&self, receiver_id: Option<&str>, address: &str) -> bool {
+        super::same_display(
+            (self.receiver_id.as_deref(), &self.address),
+            (receiver_id, address),
+        )
+    }
 }
 
 fn visible(record: &CastSessionRecord) -> bool {
@@ -129,10 +147,7 @@ impl CastSessionStore {
         let mut rows = self.lock();
         if rows.values().any(|r| {
             (record.stream_id.is_some() && r.stream_id == record.stream_id)
-                || super::same_display(
-                    (r.receiver_id.as_deref(), &r.address),
-                    (record.receiver_id.as_deref(), &record.address),
-                )
+                || (r.ended.is_none() && r.is_on(record.receiver_id.as_deref(), &record.address))
         }) {
             return false;
         }
@@ -161,12 +176,58 @@ impl CastSessionStore {
         self.lock().get(id).filter(|r| visible(r)).cloned()
     }
 
+    /// Whether `id` is an ad-hoc session (also one still being verified).
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.lock().contains_key(id)
+    }
+
+    /// The engine gave session `id` up.
+    pub(crate) fn mark_ended(&self, id: &str) {
+        if let Some(record) = self.lock().get_mut(id) {
+            record.ended.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+
+    /// Keep the display's last report before its stream goes.
+    pub(crate) fn keep_report(
+        &self,
+        id: &str,
+        report: Option<crate::cast_streams::ReceiverReport>,
+    ) {
+        if let Some(record) = self.lock().get_mut(id) {
+            record.last_report = report.or(record.last_report.take());
+        }
+    }
+
+    /// End session `id` because its stream expired (`why`). A failure that is
+    /// already recorded stays.
+    pub(crate) fn mark_lapsed(&self, id: &str, reachable: bool, why: &str) {
+        if let Some(record) = self.lock().get_mut(id) {
+            if record.ended.is_some() {
+                return;
+            }
+            let known = matches!(
+                record.player_state.as_deref(),
+                Some("load-failed" | "preempted")
+            );
+            if !known {
+                let mode = if reachable { "no-media" } else { "unreachable" };
+                record.player_state = Some(mode.to_owned());
+                record.idle_reason = Some(why.to_owned());
+            }
+            record.ended = Some(std::time::Instant::now());
+        }
+    }
+
     // A stable assignment id must not be re-used until its old actor has
     // joined and the registry tombstone has been cleared. Compare the grant
     // under the record lock: lazy and periodic sweep snapshots can overlap.
-    pub(crate) fn retire(&self, id: &str, stream: &str) -> bool {
+    pub(crate) fn retire(&self, id: &str, stream: Option<&str>) -> bool {
         let mut rows = self.lock();
-        if rows.get(id).and_then(|r| r.stream_id.as_deref()) != Some(stream) {
+        if rows
+            .get(id)
+            .is_none_or(|r| r.stream_id.as_deref() != stream)
+        {
             return false;
         }
         self.retiring
@@ -175,6 +236,14 @@ impl CastSessionStore {
             .insert(id.to_owned());
         rows.remove(id);
         true
+    }
+    /// Hold `id` while its actor is torn down and its record stays. `false`:
+    /// a teardown already runs.
+    pub(crate) fn begin_teardown(&self, id: &str) -> bool {
+        self.retiring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_owned())
     }
     pub(crate) fn retiring(&self, id: &str) -> bool {
         self.retiring
@@ -212,7 +281,8 @@ impl CastSessionStore {
     /// store does not track).
     pub fn set_player_state(&self, id: &str, mode: &str, idle_reason: Option<&str>) {
         let mut guard = self.lock();
-        if let Some(record) = guard.get_mut(id) {
+        // The final state of an ended session is not overwritten.
+        if let Some(record) = guard.get_mut(id).filter(|r| r.ended.is_none()) {
             if record.player_state.as_deref() != Some(mode) {
                 record.player_state = Some(mode.to_owned());
             }
@@ -262,11 +332,11 @@ mod maintenance_tests {
             ..CastSessionRecord::default()
         };
         store.insert(row("old"));
-        assert!(store.retire("cast-session-stable", "old"));
+        assert!(store.retire("cast-session-stable", Some("old")));
         assert!(store.retiring("cast-session-stable"));
         store.retired("cast-session-stable");
         store.insert(row("new"));
-        assert!(!store.retire("cast-session-stable", "old"));
+        assert!(!store.retire("cast-session-stable", Some("old")));
         assert!(!store.retiring("cast-session-stable"));
         assert!(store.get("cast-session-stable").is_some());
     }

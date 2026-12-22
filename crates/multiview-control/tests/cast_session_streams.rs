@@ -105,6 +105,21 @@ fn keys() -> ApiKeyStore {
         },
     );
     keys.register(
+        "stranger",
+        "stranger-secret",
+        Principal {
+            key_id: "stranger".to_owned(),
+            role: Role::Operator,
+            scoped_object_ids: Some(vec![
+                "output-0".to_owned(),
+                "a".to_owned(),
+                "me1".to_owned(),
+            ]),
+            scoped_output_ids: Some(vec!["output-0".to_owned(), "program:main".to_owned()]),
+            scoped_discovery_domains: None,
+        },
+    );
+    keys.register(
         "site-b",
         "site-b-secret",
         Principal {
@@ -290,6 +305,8 @@ struct Rig {
     router: axum::Router,
     state: AppState,
     sent: SentFrames,
+    /// Milliseconds the stream clock is ahead of the wall clock.
+    ahead: Arc<std::sync::atomic::AtomicU64>,
     _dir: tempfile::TempDir,
 }
 
@@ -349,6 +366,7 @@ fn make_browsing_rig(
         Arc::new(CastDelivery::new()),
         CastSessionConfig::test_fast(),
     );
+    let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut state = AppState::new(
         Arc::clone(&engine),
         sender,
@@ -379,6 +397,16 @@ fn make_browsing_rig(
         profiles,
         active: Mutex::default(),
     }))
+    .with_cast_streams(Arc::new({
+        let ahead = Arc::clone(&ahead);
+        multiview_control::cast_streams::CastStreams::with_clock(Arc::new(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            u64::try_from(now.as_millis()).unwrap()
+                + ahead.load(std::sync::atomic::Ordering::SeqCst)
+        }))
+    }))
     .with_discovery_browser(browser)
     .with_cast_app_id(app_id.map(str::to_owned))
     .with_device_pollers(Arc::new(DevicePollerRegistry::with_factory(Arc::new(
@@ -392,6 +420,7 @@ fn make_browsing_rig(
         router: multiview_control::router(state.clone()),
         state,
         sent,
+        ahead,
         _dir: tmp,
     }
 }
@@ -1371,4 +1400,233 @@ async fn a_maintained_receiver_is_found_again_after_a_restart() {
     assert_eq!(session.address, "[2001:db8::2]:8009");
     assert_eq!(session.receiver_id.as_deref(), Some(HUB));
     assert_eq!(session.output, "output-1");
+}
+
+async fn shown(rig: &Rig, id: &str) -> (StatusCode, serde_json::Value) {
+    let path = format!("/api/v1/cast/sessions/{id}");
+    let response = send(&rig.router, support::get(&path, OPERATOR_TOKEN)).await;
+    let status = response.status();
+    if status == StatusCode::OK {
+        (status, body_json(response).await)
+    } else {
+        (status, serde_json::Value::Null)
+    }
+}
+
+/// Leave session `id` as the actor's end leaves it.
+fn end_session(rig: &Rig, id: &str, mode: &str, at: std::time::Instant) {
+    let mut record = rig.state.cast_sessions.get(id).unwrap();
+    record.ended = Some(at);
+    record.player_state = Some(mode.into());
+    record.idle_reason = Some("why".into());
+    rig.state.cast_sessions.insert(record);
+}
+
+fn ids(rig: &Rig) -> Vec<String> {
+    let list = rig.state.cast_sessions.list();
+    list.into_iter().map(|r| r.id).collect()
+}
+
+#[tokio::test]
+async fn a_display_that_stops_fetching_ends_its_session_with_a_reason() {
+    let rig = rig();
+    let body = start_body(Some(serde_json::json!({"bus":"program"})));
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    assert_eq!(doc.get("ended"), None);
+    let id = doc["id"].as_str().unwrap();
+    let _ = wait_for_frame(&rig.sent, "LOAD").await;
+    rig.ahead.store(91_000, std::sync::atomic::Ordering::SeqCst);
+    let (status, doc) = shown(&rig, id).await;
+    assert_eq!(status, StatusCode::OK, "still listed without its stream");
+    assert_eq!(doc["ended"], true);
+    assert_eq!(doc["player_state"], "no-media");
+    assert!(doc["idle_reason"]
+        .as_str()
+        .unwrap()
+        .contains("never fetched"));
+    assert_eq!(doc["feed"], serde_json::json!({"bus":"program"}));
+    let _ = wait_for_frame(&rig.sent, "STOP").await;
+    let volume = support::post_json(
+        &format!("/api/v1/cast/sessions/{id}/volume"),
+        OPERATOR_TOKEN,
+        &serde_json::json!({"level_percent": 10}),
+    );
+    let refused = send(&rig.router, volume).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let gone = send(
+        &rig.router,
+        delete(&format!("/api/v1/cast/sessions/{id}"), OPERATOR_TOKEN),
+    )
+    .await;
+    assert_eq!(gone.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ids(&rig).len(), 0);
+}
+
+#[tokio::test]
+async fn an_ended_session_frees_its_output_and_display_and_is_forgotten_later() {
+    let rig = rig();
+    let program = start_body(Some(serde_json::json!({"bus":"program"})));
+    let (_, first) = start(&rig, OPERATOR_TOKEN, program).await;
+    let first = first["id"].as_str().unwrap().to_owned();
+    end_session(&rig, &first, "unreachable", std::time::Instant::now());
+    assert_eq!(rig.state.cast_streams.list().len(), 1, "it can still play");
+    // The only cast output shows Program for the ended session. Another feed on
+    // the same display takes it over.
+    let source = start_body(Some(serde_json::json!({"source":"a"})));
+    let (status, second) = start(&rig, OPERATOR_TOKEN, source).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let second = second["id"].as_str().unwrap().to_owned();
+    assert_eq!(ids(&rig), std::slice::from_ref(&second));
+    assert_eq!(rig.state.cast_streams.list().len(), 1);
+    // A final failure gives the stream back at once and keeps the reason and
+    // what the display reported.
+    let token = token_of_only_stream(&rig.state);
+    let report = serde_json::json!({"state":"error","error":{"shaka_code":3016}});
+    rig.state.cast_streams.report(&token, report).unwrap();
+    end_session(&rig, &second, "load-failed", std::time::Instant::now());
+    let (status, doc) = shown(&rig, &second).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(doc["idle_reason"], "why");
+    assert_eq!(rig.state.cast_streams.list().len(), 0);
+    assert_eq!(doc["last_report"]["report"]["error"]["shaka_code"], 3016);
+    // A refused start changes nothing.
+    let refused = start_body(Some(serde_json::json!({"source":"no-such-source"})));
+    let (status, _) = start(&rig, OPERATOR_TOKEN, refused).await;
+    assert!(status.is_client_error());
+    assert_eq!(ids(&rig), std::slice::from_ref(&second));
+    let long_ago = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(601))
+        .unwrap();
+    end_session(&rig, &second, "load-failed", long_ago);
+    assert_eq!(shown(&rig, &second).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_ended_session_of_another_caller_stays_and_does_not_block_the_display() {
+    let rig = rig();
+    let (_, first) = start(&rig, OPERATOR_TOKEN, start_body(None)).await;
+    let first = first["id"].as_str().unwrap().to_owned();
+    end_session(&rig, &first, "load-failed", std::time::Instant::now());
+    let stranger = "stranger.stranger-secret";
+    let (status, second) = start(&rig, stranger, start_body(None)).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let mut expected = [first, second["id"].as_str().unwrap().to_owned()];
+    expected.sort();
+    assert_eq!(ids(&rig), expected);
+}
+
+#[tokio::test]
+async fn a_repeated_transfer_of_an_ended_session_is_new_and_keeps_the_stream() {
+    use multiview_control::devices::cast::store::{CastSessionRecord, SessionLaunch};
+    let rig = rig();
+    let created = support::post_json(
+        "/api/v1/cast/streams",
+        OPERATOR_TOKEN,
+        &serde_json::json!({"feed":{"bus":"program"}}),
+    );
+    let stream = body_json(send(&rig.router, created).await).await;
+    let stream = stream["id"].as_str().unwrap().to_owned();
+    // The same transfer, ended.
+    rig.state.cast_sessions.insert(CastSessionRecord {
+        id: "cast-session-old".into(),
+        address: "[2001:db8::99]:8009".into(),
+        stream_id: Some(stream.clone()),
+        started_unix_ns: Some(1),
+        player_state: Some("unreachable".into()),
+        ended: Some(std::time::Instant::now()),
+        launch: Some(SessionLaunch {
+            media: multiview_control::devices::cast::media::CastMediaTarget {
+                url: format!("{BASE}/cast/x/master.m3u8"),
+                format: multiview_control::devices::cast::media::HlsSegmentFormat::Fmp4,
+            },
+            app_id: CastAppId::DEFAULT_MEDIA_RECEIVER,
+            title: "TV".into(),
+            handoff: Some("s-1".into()),
+        }),
+        ..CastSessionRecord::default()
+    });
+    let body = serde_json::json!({
+        "address": "[2001:db8::99]:8009", "handoff_stream": stream, "receiver_session": "s-1"
+    });
+    // This scripted display never proves the transfer, so there is no answer
+    // for 25 s. The old session would be acknowledged at once.
+    let answer = start(&rig, OPERATOR_TOKEN, body);
+    let answer = tokio::time::timeout(Duration::from_secs(1), answer).await;
+    assert!(answer.is_err(), "{answer:?}");
+    assert!(rig.state.cast_sessions.get("cast-session-old").is_none());
+    assert_eq!(
+        rig.state.cast_streams.list().len(),
+        1,
+        "the sender keeps it"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_stream_never_ends_a_maintained_session() {
+    let rig = rig();
+    let mut body = start_body(Some(serde_json::json!({"bus":"program"})));
+    body["maintain"] = true.into();
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    let id = doc["id"].as_str().unwrap();
+    rig.ahead.store(91_000, std::sync::atomic::Ordering::SeqCst);
+    let (status, doc) = shown(&rig, id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(doc["maintain"], true);
+    assert_eq!(doc.get("ended"), None);
+}
+
+#[tokio::test]
+async fn an_expired_stream_says_which_limit_ended_the_cast() {
+    // A display that fetched: 61 s without a fetch, or 12 hours of them.
+    for (hours, why) in [(0, "no longer fetches"), (12, "12 hour limit")] {
+        let rig = rig();
+        let (status, doc) = start(&rig, OPERATOR_TOKEN, start_body(None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{doc}");
+        let id = doc["id"].as_str().unwrap();
+        let token = token_of_only_stream(&rig.state);
+        let fetch = || {
+            Request::get(format!("/cast/{token}/master.m3u8"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut ahead = 0;
+        assert_eq!(send(&rig.router, fetch()).await.status(), StatusCode::OK);
+        while ahead < hours * 3_600_000 {
+            ahead += 50_000;
+            rig.ahead.store(ahead, std::sync::atomic::Ordering::SeqCst);
+            let _ = send(&rig.router, fetch()).await;
+        }
+        rig.ahead
+            .store(ahead + 61_000, std::sync::atomic::Ordering::SeqCst);
+        let (status, doc) = shown(&rig, id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(doc["ended"], true);
+        assert!(doc["idle_reason"].as_str().unwrap().contains(why), "{doc}");
+    }
+}
+
+#[tokio::test]
+async fn a_report_outlives_the_stream_of_an_unreachable_session() {
+    let rig = rig();
+    let (_, doc) = start(&rig, OPERATOR_TOKEN, start_body(None)).await;
+    let id = doc["id"].as_str().unwrap().to_owned();
+    let token = token_of_only_stream(&rig.state);
+    let report = serde_json::json!({"state":"error","error":{"shaka_code":1001}});
+    rig.state.cast_streams.report(&token, report).unwrap();
+    end_session(&rig, &id, "unreachable", std::time::Instant::now());
+    rig.ahead.store(91_000, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        let (status, doc) = shown(&rig, &id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(doc["idle_reason"], "why", "the first reason stays");
+        assert_eq!(doc["last_report"]["report"]["error"]["shaka_code"], 1001);
+    }
+    // An unknown output refuses the start and changes nothing.
+    let mut body = start_body(None);
+    body["output"] = "no-such-output".into();
+    let (status, _) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert!(status.is_client_error());
+    assert_eq!(ids(&rig), [id]);
 }

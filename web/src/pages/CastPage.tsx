@@ -292,7 +292,7 @@ function StartView({
   const replaces = (d: Candidate, m: Candidate): boolean =>
     d.unidentified !== true && (m.receiverId === undefined || d.receiverId !== undefined) && same(d, m);
   const candidates = [...discovered, ...manual.filter((m) => !discovered.some((d) => replaces(d, m)))];
-  const casting = (c: Candidate): boolean => sessions.some((s) => same({ receiverId: s.receiver_id, address: s.address }, c) && (previous?.id !== s.id || !['problem', 'stopped'].includes(displayStatus(s))));
+  const casting = (c: Candidate): boolean => sessions.some((s) => s.ended !== true && same({ receiverId: s.receiver_id, address: s.address }, c) && (previous?.id !== s.id || !['problem', 'stopped'].includes(displayStatus(s))));
   // Discovery can replace a display chosen by address with its identified row: the choice goes with it.
   const keysOf = (c: Candidate): readonly string[] => [c.key, ...manual.filter((m) => replaces(c, m)).map((m) => m.key)];
   const isSelected = (c: Candidate): boolean => keysOf(c).some((key) => selected.includes(key));
@@ -321,11 +321,13 @@ function StartView({
     setFailures([]);
     const retry: string[] = [];
     const errors: string[] = [];
+    let replaced = previous === null || !sessions.some((s) => s.id === previous.id);
     // One at a time so the first take settles before other displays share its encoder.
     for (const candidate of chosen) {
       try {
-        if (previous !== null && same({ receiverId: previous.receiver_id, address: previous.address }, candidate) && sessions.some((s) => s.id === previous.id)) {
+        if (previous !== null && same({ receiverId: previous.receiver_id, address: previous.address }, candidate) && !replaced) {
           await stop.mutateAsync(previous.id);
+          replaced = true;
         }
         await start.mutateAsync({ address: candidate.address, ...(candidate.receiverId === undefined ? {} : { receiver_id: candidate.receiverId }), name: candidate.name, feed, ...(maintain ? { maintain: true } : {}) });
       } catch (error) {

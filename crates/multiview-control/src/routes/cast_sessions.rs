@@ -65,6 +65,10 @@ pub(crate) mod maintain;
 mod receiver;
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a session that the engine gave up stays readable, so that its
+/// reason does not vanish with the unused stream.
+const ENDED_RETENTION: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// The `POST /api/v1/cast/sessions` request body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -152,7 +156,7 @@ pub struct CastSessionDoc {
     pub stream_id: Option<String>,
     /// The receiver's player state as last reported: `connecting`,
     /// `loading`, `playing`, `buffering`, `paused`, `idle`, `load-failed`,
-    /// `no-media`, `preempted`, `relaunching`.
+    /// `no-media`, `preempted`, `relaunching`, `unreachable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_state: Option<String>,
     /// Why the receiver is idle or refused the LOAD (its `idleReason` /
@@ -173,6 +177,12 @@ pub struct CastSessionDoc {
     /// refused, or is still establishing, has not started (DEV-D3.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_unix_ns: Option<i64>,
+    /// The engine gave this session up and holds no connection to the display:
+    /// `player_state` and `idle_reason` say why (`unreachable`, `load-failed`,
+    /// `preempted`, `no-media`). It stays listed for a while. Start the cast again, or
+    /// delete it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// The `POST /api/v1/cast/sessions/{id}/save` request body.
@@ -219,8 +229,10 @@ fn doc(state: &AppState, record: CastSessionRecord) -> CastSessionDoc {
         .stream_id
         .as_deref()
         .and_then(|id| state.cast_streams.get(id))
-        .and_then(|(view, _token)| view.last_report);
+        .and_then(|(view, _token)| view.last_report)
+        .or(record.last_report);
     let intent = state.cast_sessions.maintenance.get(&record.id);
+    let started_with = record.feed;
     CastSessionDoc {
         maintain: intent.is_some(),
         retry: state.cast_sessions.maintenance.retry(&record.id),
@@ -230,6 +242,7 @@ fn doc(state: &AppState, record: CastSessionRecord) -> CastSessionDoc {
                 .as_deref()
                 .and_then(|id| state.cast_streams.get(id))
                 .map(|(v, _)| v.feed.video_feed())
+                .or(started_with)
         }),
         id: record.id,
         name: record.name,
@@ -243,6 +256,7 @@ fn doc(state: &AppState, record: CastSessionRecord) -> CastSessionDoc {
         last_report,
         state: session_state,
         started_unix_ns: record.started_unix_ns,
+        ended: record.ended.is_some(),
     }
 }
 
@@ -430,6 +444,8 @@ pub(crate) async fn start_cast_session(
         media_url: media.url.clone(),
         ..CastSessionRecord::default()
     };
+    let display = (record.receiver_id.as_deref(), record.address.as_str());
+    clear_ended(&state, &principal, display, None).await;
     if !state.cast_sessions.reserve(record.clone()) {
         state.device_status.forget(&id);
         return Err(ControlError::Conflict(
@@ -531,6 +547,7 @@ async fn start_stream_session(
         origin,
         &create,
         limit_to_720p,
+        Some((request.receiver_id.as_deref(), &request.address)),
     )
     .await?
     {
@@ -577,7 +594,8 @@ async fn handoff(
     // A dropped 201 must not strand a sender: acknowledge the same transfer,
     // never a different stream or a different receiver session.
     if let Some(existing) = state.cast_sessions.list().into_iter().find(|r| {
-        r.stream_id.as_ref() == Some(id)
+        r.ended.is_none()
+            && r.stream_id.as_ref() == Some(id)
             && r.launch.as_ref().and_then(|l| l.handoff.as_ref()) == Some(session)
             && (request.address.is_empty() || request.address == r.address)
     }) {
@@ -598,6 +616,7 @@ async fn handoff(
         Ok(base) => base,
         Err(response) => return Ok(*response),
     };
+    clear_ended(state, principal, (None, &request.address), Some(id)).await;
     // Complete the audit, notification or rollback even on HTTP disconnect.
     let state = state.clone();
     let principal = principal.clone();
@@ -693,6 +712,7 @@ async fn register_stream_session(
         receiver_id: request.receiver_id.clone(),
         receiver: binding,
         output: minted.view.output.clone(),
+        feed: Some(minted.view.feed.video_feed()),
         media_url,
         stream_id: Some(stream_id.clone()),
         launch: Some(SessionLaunch {
@@ -759,45 +779,151 @@ async fn register_stream_session(
     Ok((StatusCode::CREATED, Json(doc(state, served))).into_response())
 }
 
-/// End every session whose cast stream is gone (revoked through `DELETE
-/// /cast/streams/{id}`, or expired because the receiver stopped fetching):
-/// the receiver gets its `STOP`, the record and status go, the removal is
-/// announced. Runs on the lazy sweep of the session routes and on the 5 s
-/// cast sweep; never awaits a device on the caller's path (the graceful
-/// join runs in its own task).
+/// Follow the cast streams of the sessions. A revoked stream (`DELETE
+/// /cast/streams/{id}`, a feed its owner may not see) removes its session: the
+/// receiver gets its `STOP`, the removal is announced. An expired stream means
+/// that the display is gone or stopped fetching: a maintained session is
+/// removed and started again by its assignment, any other ends and stays
+/// readable with the reason for [`ENDED_RETENTION`]. Runs on the lazy sweep of
+/// the session routes and on the 5 s cast sweep; never awaits a device on the
+/// caller's path (the graceful join runs in its own task).
 pub(crate) fn reap_streamless_sessions(state: &AppState) {
-    let orphans: Vec<_> = state
-        .cast_sessions
-        .list()
-        .into_iter()
-        .filter(|record| {
-            record
-                .stream_id
-                .as_deref()
-                .is_some_and(|stream| state.cast_streams.get(stream).is_none())
-        })
-        .filter_map(|record| record.stream_id.map(|stream| (record.id, stream)))
-        .collect();
-    for (id, stream) in orphans {
-        if !state.cast_sessions.retire(&id, &stream) {
+    for record in state.cast_sessions.list() {
+        let live = record
+            .stream_id
+            .as_deref()
+            .filter(|stream| state.cast_streams.get(stream).is_some());
+        match (record.ended, &record.stream_id) {
+            (Some(at), stream) if live.is_none() => {
+                let lapse = stream.as_deref().and_then(|s| state.cast_streams.lapsed(s));
+                if let Some(report) = lapse.and_then(|lapse| lapse.report) {
+                    state.cast_sessions.keep_report(&record.id, Some(report));
+                }
+                if at.elapsed() >= ENDED_RETENTION {
+                    remove_session(state, &record);
+                }
+            }
+            (Some(_), _) => {
+                // Nothing of ours plays after these ends. After a lost
+                // connection the display can still show the stream.
+                let over = matches!(
+                    record.player_state.as_deref(),
+                    Some("load-failed" | "preempted")
+                );
+                if let Some(stream) = live.filter(|_| over) {
+                    let view = state.cast_streams.get(stream).map(|(view, _)| view);
+                    state
+                        .cast_sessions
+                        .keep_report(&record.id, view.and_then(|v| v.last_report));
+                    revoke_stream(state, stream);
+                }
+            }
+            (None, Some(stream)) if live.is_none() => {
+                let maintained = state.cast_sessions.maintenance.get(&record.id).is_some();
+                match state.cast_streams.lapsed(stream).filter(|_| !maintained) {
+                    Some(lapse) => end_lapsed(state, record.id.clone(), lapse),
+                    None => remove_session(state, &record),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// End a session whose stream expired. The actor stops our app if it still can
+/// and gives its socket back; the record stays.
+fn end_lapsed(state: &AppState, id: String, lapse: crate::cast_streams::Lapse) {
+    let reachable = matches!(live_state(state, &id).as_str(), "ONLINE" | "DEGRADED");
+    state.cast_sessions.keep_report(&id, lapse.report);
+    state.cast_sessions.mark_lapsed(&id, reachable, lapse.why);
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if !state.cast_sessions.begin_teardown(&id) {
+        return;
+    }
+    let _dispatched = state.device_pollers.dispatch(&id, PollerControl::StopCast);
+    let state = state.clone();
+    drop(runtime.spawn(async move {
+        state.device_pollers.stop_graceful(&id, STOP_GRACE).await;
+        state.cast_sessions.retired(&id);
+        if state.cast_sessions.get(&id).is_none() {
+            // Deleted meanwhile: nothing of the id may stay behind.
+            state.device_pollers.clear_tombstone(&id);
+            state.device_status.forget(&id);
+            state.device_drivers.forget(&id);
+        }
+    }));
+}
+
+/// Wait until a teardown of `id` that already runs is over, so that a new
+/// session never meets the old actor's last frames. Bounded by the stop grace.
+async fn await_teardown(state: &AppState, id: &str) {
+    let deadline = tokio::time::Instant::now() + STOP_GRACE + STOP_GRACE;
+    while state.cast_sessions.retiring(id) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// A new session on a display replaces one that the engine gave up there, and
+/// frees its stream before the new one is made. `joining` is the stream a
+/// sender hands over: it is never revoked, and an ended session of it goes. An
+/// ended session that the caller may not touch stays listed; it does not block
+/// the display.
+pub(super) async fn clear_ended(
+    state: &AppState,
+    principal: &Principal,
+    (receiver_id, address): (Option<&str>, &str),
+    joining: Option<&str>,
+) {
+    for record in state.cast_sessions.list() {
+        let stream = record.stream_id.as_deref();
+        let same_stream = joining.is_some() && stream == joining;
+        if record.ended.is_none() || !(same_stream || record.is_on(receiver_id, address)) {
             continue;
         }
+        let owns = stream
+            .and_then(|id| state.cast_streams.get(id))
+            .is_some_and(|(view, _)| view.owner == principal.key_id);
+        if owns || crate::auth::authorize_object(principal, &record.id).is_ok() {
+            await_teardown(state, &record.id).await;
+            remove_session(state, &record);
+            if let Some(stream) = stream.filter(|_| !same_stream) {
+                revoke_stream(state, stream);
+            }
+        }
+    }
+}
+
+/// Remove a session and its actor. Only a live one is told to `STOP`: an ended
+/// one has no connection, and the display can show something else by now.
+fn remove_session(state: &AppState, record: &CastSessionRecord) {
+    let id = record.id.clone();
+    if !state.cast_sessions.retire(&id, record.stream_id.as_deref()) {
+        return;
+    }
+    let live = record.ended.is_none();
+    if live {
         let _dispatched = state.device_pollers.dispatch(&id, PollerControl::StopCast);
-        let _seq = state.poller_wiring().broadcaster.cast_session_removed(&id);
-        let task_state = state.clone();
-        let finish = async move {
+    }
+    let _seq = state.poller_wiring().broadcaster.cast_session_removed(&id);
+    let task_state = state.clone();
+    let finish = async move {
+        if live {
             task_state
                 .device_pollers
                 .stop_graceful(&id, STOP_GRACE)
                 .await;
-            task_state.device_pollers.clear_tombstone(&id);
-            task_state.device_status.forget(&id);
-            task_state.device_drivers.forget(&id);
-            task_state.cast_sessions.retired(&id);
-        };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            drop(runtime.spawn(finish));
+        } else {
+            task_state.device_pollers.stop(&id).await;
         }
+        task_state.device_pollers.clear_tombstone(&id);
+        task_state.device_status.forget(&id);
+        task_state.device_drivers.forget(&id);
+        task_state.cast_sessions.retired(&id);
+    };
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        drop(runtime.spawn(finish));
     }
 }
 
@@ -946,6 +1072,7 @@ async fn stop_live(
     principal: &Principal,
     id: String,
 ) -> ControlResult<StatusCode> {
+    await_teardown(state, &id).await;
     let record = state
         .cast_sessions
         .remove(&id)
@@ -1157,6 +1284,7 @@ pub(crate) async fn save_cast_session(
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not authorized to control this session.", body = crate::problem::Problem),
             (status = 404, description = "No live session with that id.", body = crate::problem::Problem),
+            (status = 409, description = "The session has ended.", body = crate::problem::Problem),
             (status = 422, description = "level_percent is out of range (0–100).", body = crate::problem::Problem),
         ),
     )
@@ -1170,11 +1298,16 @@ pub(crate) async fn set_cast_volume(
 ) -> ControlResult<Response> {
     principal.role.require(Action::Write)?;
     crate::auth::authorize_object(&principal, &id)?;
-    if state.cast_sessions.get(&id).is_none() {
+    let Some(record) = state.cast_sessions.get(&id) else {
         return Err(ControlError::NotFound {
             kind: CAST_SESSION_KIND,
             id,
         });
+    };
+    if record.ended.is_some() {
+        return Err(ControlError::Conflict(
+            "This session has ended; start the cast again".into(),
+        ));
     }
     if request.level_percent > 100 {
         return Err(ControlError::Validation(format!(

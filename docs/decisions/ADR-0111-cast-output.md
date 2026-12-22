@@ -33,13 +33,18 @@ A session can also be **bound to a receiver id** (#1010), the `id` record of its
 Cast advertisement. The engine then resolves the current address by id at the
 start, after an engine restart and before every reconnect. It never dials a
 remembered address again without that check, because another display can hold it.
+One exception: a stop of an ended, preempted session asks the last address once, and
+stops the app only when its own app and transport session still run there.
 The address and the 720p limit come from the same visible row. Resolution refuses
 an absent, duplicated or hidden id, and an endpoint that two displays claim. It
 does not use display names and does not adopt devices. IPv4 is dialled only when
 the IPv6 address of the same advertisement refuses the connection. All callers
-share the one bounded, single-flight scan. An unmaintained session that cannot
-find its display waits 5, 10, 20, 40, then 60 s between scans; maintained sessions
-keep their own ladder. mDNS is unauthenticated, so an id prevents mistakes, not
+share the one bounded, single-flight scan. An unmaintained session, bound or by
+address, waits 5, 10, 20, 40, then 60 s between attempts (#1033). It ends after 60 s
+when the display never worked and after 10 minutes when it had, after its last failed
+load, after a preemption, and when its stream expires. It then closes its control
+connection and stays readable for 10 minutes with the reason. Maintained sessions keep
+their own ladder. mDNS is unauthenticated, so an id prevents mistakes, not
 impersonation. Address-only sessions and older assignments keep their address;
 no identity is inferred for them. A device saved from a session is address-only.
 

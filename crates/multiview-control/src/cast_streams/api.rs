@@ -610,6 +610,19 @@ impl CastStreams {
         Some(Registry::view(&entry))
     }
 
+    /// How stream `id` expired by itself. `None`: it lives, or was revoked.
+    pub(crate) fn lapsed(&self, id: &str) -> Option<super::registry::Lapse> {
+        let now = self.now_ms();
+        let inner = self.lock();
+        let swept = inner.lapsed.iter().find(|(lapsed, _)| lapsed == id);
+        swept.map(|(_, lapse)| lapse.clone()).or_else(|| {
+            let mut entries = inner.entries.iter();
+            entries
+                .find(|e| e.id == id && e.expired(now))
+                .map(super::registry::Entry::lapse)
+        })
+    }
+
     /// Why the server revoked stream `id`: `(owner, reason)`.
     #[must_use]
     pub fn revoked(&self, id: &str) -> Option<(String, String)> {

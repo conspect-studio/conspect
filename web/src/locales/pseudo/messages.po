@@ -1626,6 +1626,10 @@ msgstr ""
 msgid "Another route already uses this input."
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "Another sender took the display."
+msgstr ""
+
 #: src/pages/OutputFormatFields.tsx
 msgid "Another slot already uses this menu label (name, else language); give this slot a distinct name or language."
 msgstr ""
@@ -15172,6 +15176,10 @@ msgstr ""
 msgid "The capture result is unknown. Check job status before trying again."
 msgstr ""
 
+#: src/cast/castDisplays.ts
+msgid "The cast ended because its stream expired."
+msgstr ""
+
 #: src/cast/castLoad.ts
 msgid "The Cast receiver could not load the media."
 msgstr ""
@@ -15331,6 +15339,10 @@ msgstr ""
 
 #: src/pages/CastPage.tsx
 msgid "The engine controls these displays, even when you close this page."
+msgstr ""
+
+#: src/cast/castDisplays.ts
+msgid "The engine could not reach the display."
 msgstr ""
 
 #: src/cast/castLoad.ts

@@ -141,6 +141,9 @@ async fn activate(
         feed: Some(intent.feed.clone()),
         output: None,
     };
+    let address = target
+        .as_ref()
+        .map_or(intent.address.as_str(), |t| &t.binding.endpoint.address);
     let minted = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
         mint_stream(
@@ -153,6 +156,7 @@ async fn activate(
                     || requires_720p_ceiling(state, &principal, &intent.address),
                     |t| t.limit_to_720p,
                 ),
+            Some((intent.receiver_id.as_deref(), address)),
         ),
     )
     .await

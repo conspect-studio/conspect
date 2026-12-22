@@ -5114,6 +5114,13 @@ export interface components {
         CastSessionDoc: {
             /** @description The device authority dialled (`host[:port]`, IPv6 bracketed). */
             address: string;
+            /**
+             * @description The engine gave this session up and holds no connection to the display:
+             *     `player_state` and `idle_reason` say why (`unreachable`, `load-failed`,
+             *     `preempted`, `no-media`). It stays listed for a while. Start the cast again, or
+             *     delete it.
+             */
+            ended?: boolean;
             /** @description Feed requested by the operator. */
             feed?: Record<string, never> | null;
             /** @description The runtime session id (`cast-session-…`, UUID-fresh per start). */
@@ -5139,7 +5146,7 @@ export interface components {
             /**
              * @description The receiver's player state as last reported: `connecting`,
              *     `loading`, `playing`, `buffering`, `paused`, `idle`, `load-failed`,
-             *     `no-media`, `preempted`, `relaunching`.
+             *     `no-media`, `preempted`, `relaunching`, `unreachable`.
              */
             player_state?: string | null;
             /**
@@ -12939,6 +12946,15 @@ export interface operations {
             };
             /** @description No live session with that id. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The session has ended. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

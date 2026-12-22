@@ -35,8 +35,9 @@ export function sessionName(session: CastSession): string {
 export function displayStatus(session: CastSession): DisplayStatus {
   const player = session.player_state ?? '';
   const report = parseReceiverReport(session.last_report?.report);
+  if (session.ended === true) return 'problem';
   if (session.retry !== null && session.retry !== undefined) return session.retry.reason === 'busy' ? 'busy' : 'retrying';
-  if (report?.state === 'error' || player === 'load-failed') return 'problem';
+  if (report?.state === 'error' || player === 'load-failed' || player === 'unreachable') return 'problem';
   if (player === 'preempted') return 'busy';
   if (player === 'paused') return 'paused';
   if (player === 'playing' || (player === '' && report?.state === 'playing')) return 'playing';
@@ -89,6 +90,9 @@ export function retrySeconds(retry: CastRetry, nowMs: number): number {
 
 /** A problem sentence for a failed display, with no codes (those live under Details). */
 export function problemSentence(session: CastSession): string {
+  if (session.ended === true && session.player_state === 'preempted') return t`Another sender took the display.`;
+  if (session.ended === true && session.player_state === 'unreachable') return t`The engine could not reach the display.`;
+  if (session.ended === true && session.player_state === 'no-media') return t`The cast ended because its stream expired.`;
   const report = parseReceiverReport(session.last_report?.report);
   const message = report?.error?.message;
   if (message !== null && message !== undefined) return message;

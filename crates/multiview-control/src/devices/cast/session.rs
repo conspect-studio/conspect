@@ -44,6 +44,14 @@
 //! real preemption by stopping/restarting the session (or re-adopting the
 //! device).
 //!
+//! ## A one-shot session ends
+//!
+//! An ad-hoc session that is not maintained redials after 5, 10, 20, 40, then
+//! 60 s, and gives up (`unreachable`) after a total time without a healthy
+//! channel. Then, after its last failed `LOAD` and after a preemption, it
+//! closes the control socket and only waits for its removal. Saved devices and
+//! maintained sessions supervise on.
+//!
 //! ## Isolation (invariant #10)
 //!
 //! Pure control plane: the actor publishes through the [`DeviceBroadcaster`]
@@ -150,7 +158,8 @@ pub type LoadAcceptedHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Observes every published player state: `(mode, idle_reason)` where `mode`
 /// is the conflated status token (`connecting`, `loading`, `playing`,
-/// `buffering`, `paused`, `idle`, `load-failed`, `no-media`, `preempted`, …)
+/// `buffering`, `paused`, `idle`, `load-failed`, `no-media`, `preempted`,
+/// `unreachable`, …)
 /// and `idle_reason` the receiver's last `idleReason` / LOAD error reason
 /// while not playing. Runs on the actor task: cheap and non-blocking.
 pub type PlayerStateHook = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
@@ -220,10 +229,11 @@ struct BoundReceiver {
     first: Option<ReceiverEndpoint>,
     resolver: ReceiverResolver,
     connected: AddressHook,
-    /// Consecutive attempts without an established channel: each costs a
-    /// network scan, so the pause between them grows.
-    failures: u32,
 }
+
+/// Fired once when a one-shot session gives up: it holds no connection any
+/// more and never opens one by itself again.
+pub type EndedHook = Arc<dyn Fn() + Send + Sync>;
 
 pub(crate) fn media_fingerprint(url: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -241,6 +251,17 @@ const RECEIVER_START: Duration = Duration::from_secs(30);
 /// How long a stop may ask whether our app still runs without another
 /// sender's media: inside the grace a stopping actor gets.
 const RELEASE_CHECK: Duration = Duration::from_millis(1500);
+
+/// How long a one-shot session looks for a display that never showed it: the
+/// failure is recorded before its unused stream expires (90 s).
+const START_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long a one-shot session that was up may be without a healthy channel.
+/// The display can keep playing meanwhile.
+const LOST_LIMIT: Duration = Duration::from_secs(600);
+
+/// A channel up this long is healthy even without playback.
+const HEALTHY_AFTER: Duration = Duration::from_secs(30);
 
 /// Longest receiver-supplied reason kept (characters).
 const MAX_REASON_CHARS: usize = 64;
@@ -354,6 +375,14 @@ pub struct CastSessionActor<C: CastConnector> {
     authority: String,
     /// Set when the session is bound to a receiver identity.
     receiver: Option<BoundReceiver>,
+    /// Set for an ad-hoc session, not a saved device: it ends instead of
+    /// supervising for ever (unless maintained), and says so here.
+    one_shot: Option<EndedHook>,
+    /// Pauses since the last healthy channel: each is longer than the last.
+    redials: u32,
+    /// Since when there is no healthy channel, and how long that may last.
+    lost_since: Option<Instant>,
+    patience: Duration,
     media: CastMediaTarget,
     broadcaster: DeviceBroadcaster,
     lifecycle: DeviceLifecycle,
@@ -432,6 +461,10 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             connector,
             authority: authority.to_owned(),
             receiver: None,
+            one_shot: None,
+            redials: 0,
+            lost_since: None,
+            patience: START_LIMIT,
             media,
             broadcaster,
             lifecycle: DeviceLifecycle::new(),
@@ -471,9 +504,78 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             first: Some(binding.endpoint),
             resolver: binding.resolver,
             connected,
-            failures: 0,
         });
         self
+    }
+
+    /// An ad-hoc session: bounded redials, and an end instead of endless
+    /// supervision. `ended` observes that end.
+    #[must_use]
+    pub fn with_one_shot(mut self, ended: EndedHook) -> Self {
+        self.one_shot = Some(ended);
+        self
+    }
+
+    fn is_one_shot(&self) -> bool {
+        self.one_shot.is_some() && self.maintenance.is_none()
+    }
+
+    /// Playback, or a channel that stays up, clears the redial budget.
+    fn note_healthy(&mut self) {
+        self.redials = 0;
+        self.lost_since = None;
+        self.patience = LOST_LIMIT;
+    }
+
+    /// When a one-shot session without a healthy channel gives up.
+    fn give_up_at(&self) -> Option<Instant> {
+        self.lost_since
+            .filter(|_| self.is_one_shot())
+            .map(|since| since + self.patience)
+    }
+
+    /// A one-shot session is over: its last `LOAD` failed, or another sender
+    /// has the display.
+    fn is_over(&self) -> bool {
+        self.is_one_shot() && (self.preempted || self.load_failures > 3)
+    }
+
+    /// End a one-shot session: stop the app only while it is ours, leave the
+    /// published state and reason as they are, and give the socket back.
+    async fn end(&mut self) {
+        let id = self.next_request_id();
+        let app = self.app.take();
+        if let Some(mut channel) = self.channel.take() {
+            let farewell = async {
+                if let Some(app) = app {
+                    let _ = channel
+                        .send(protocol::stop_frame(id, &app.session_id))
+                        .await;
+                }
+                let _ = channel
+                    .send(protocol::close_frame(PLATFORM_RECEIVER_ID))
+                    .await;
+            };
+            // Best effort: a display that takes no bytes is not waited for.
+            let _ = tokio::time::timeout(RELEASE_CHECK, farewell).await;
+        }
+        self.media_session_id = None;
+        self.reload_due = None;
+        self.start_due = None;
+        self.identity_probe = None;
+        tracing::info!(device = %self.device_id, mode = self.mode, "cast session ended");
+        if let Some(ended) = &self.one_shot {
+            ended();
+        }
+    }
+
+    /// Without a connection, wait for the stop that removes the session.
+    async fn wait_for_stop(&mut self, control: &mut mpsc::Receiver<PollerControl>) {
+        while let Some(command) = control.recv().await {
+            if !self.handle_control(command).await {
+                return;
+            }
+        }
     }
 
     /// Open the management channel: the configured authority, or for a bound
@@ -482,8 +584,6 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         let Some(receiver) = self.receiver.as_mut() else {
             return self.connector.connect(&self.authority).await;
         };
-        // Counted until `run` has an established channel.
-        receiver.failures = receiver.failures.saturating_add(1);
         let endpoint = if let Some(first) = receiver.first.take() {
             first
         } else {
@@ -536,11 +636,15 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// maintained mode the next ladder step (reported through the hook).
     fn retry_delay(&mut self) -> Duration {
         let Some(hook) = self.maintenance.clone() else {
-            // Normally 5, 10, 20, 40, 60 s while a bound receiver is missing.
-            let step = self
-                .receiver
-                .as_ref()
-                .map_or(0, |r| r.failures.saturating_sub(1).min(4));
+            // Normally 5, 10, 20, 40, 60 s. A saved device keeps the flat
+            // cadence, and a transfer has its own 25 s bound.
+            let grows = (self.is_one_shot() || self.receiver.is_some()) && self.handoff.is_none();
+            self.redials = self.redials.saturating_add(1);
+            let step = if grows {
+                self.redials.saturating_sub(1).min(4)
+            } else {
+                0
+            };
             return self
                 .config
                 .reconnect_delay
@@ -565,7 +669,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         let delay = if self.maintenance.is_some() {
             self.retry_reason = Some("receiver");
             self.retry_delay()
-        } else if !self.receiver_ladder {
+        } else if !self.receiver_ladder && !self.is_one_shot() {
             // Saved display assignments are persistent, not one-shot streams.
             self.config.reload_delay
         } else {
@@ -807,13 +911,6 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         {
             tracing::debug!(device = %self.device_id, error = %err, "cast CONNECT failed");
             return self.channel_died();
-        }
-        if self.load_failures > 3 && !self.preempted {
-            // Keep management available, but do not launch or load again.
-            self.channel = Some(channel);
-            self.mode = "load-failed";
-            let _ = self.drive(LifecycleEvent::Reconnect);
-            return self.drive(LifecycleEvent::DeviceFault);
         }
         if self.preempted {
             // Hands-off: management channel up, media left to the other
@@ -1357,6 +1454,11 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     if self.reload_due.is_none() {
                         self.schedule_reload();
                     }
+                    if self.is_over() && kind == "LOAD_CANCELLED" {
+                        // Another sender's load can have cancelled ours: the
+                        // app may show its media now, so it is not stopped.
+                        self.app = None;
+                    }
                     return self.drive(LifecycleEvent::DeviceFault);
                 }
             }
@@ -1421,6 +1523,16 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// that leaves any doubt keeps it open (the page closes itself when idle).
     async fn releasable_app(&mut self) -> Option<LaunchedApp> {
         let left = self.left.take()?;
+        if self.channel.is_none() {
+            // The ended session gave its socket back. The address can belong to
+            // another display by now: only our own session id proves anything.
+            let mut channel = self.connector.connect(&self.authority).await.ok()?;
+            channel
+                .send(protocol::connect_frame(PLATFORM_RECEIVER_ID))
+                .await
+                .ok()?;
+            self.channel = Some(channel);
+        }
         let id = self.next_request_id();
         self.channel
             .as_mut()?
@@ -1680,6 +1792,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             PlayerState::Playing | PlayerState::Buffering | PlayerState::Paused => {
                 self.note_reason(None);
                 if state == PlayerState::Playing {
+                    self.note_healthy();
                     self.failures = 0;
                     self.load_failures = 0;
                 }
@@ -1755,7 +1868,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 if self.maintenance.is_some() && self.media_session_id.is_none() {
                     return false;
                 }
-                if self.preempted {
+                if self.preempted && self.left.is_some() {
                     self.app = tokio::time::timeout(RELEASE_CHECK, self.releasable_app())
                         .await
                         .ok()
@@ -1807,23 +1920,29 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// [`PollerControl::StopCast`] exits it voluntarily.
     async fn run(mut self, mut control: mpsc::Receiver<PollerControl>) {
         loop {
-            // (Re-)establish while the channel is down, retrying on the
-            // 5 s cadence and servicing control commands between attempts.
+            // (Re-)establish while the channel is down, servicing control
+            // commands between attempts.
             while self.channel.is_none() {
-                let step = self.connect_step().await;
+                self.lost_since.get_or_insert_with(Instant::now);
+                let _ = self.connect_step().await;
                 if self.channel.is_some() {
-                    if let Some(receiver) = self.receiver.as_mut() {
-                        receiver.failures = 0;
-                    }
                     break;
                 }
-                let _ = step;
-                if self.reconnect_pause(&mut control).await {
-                    return;
+                if self.is_over() {
+                    break;
                 }
+                match self.reconnect_pause(&mut control).await {
+                    Pause::Dial => {}
+                    Pause::GiveUp => break,
+                    Pause::Stopped => return,
+                }
+            }
+            if self.channel.is_none() || self.is_over() {
+                break;
             }
 
             // Steady state on the open channel.
+            let up_since = Instant::now();
             let mut next_ping = Instant::now() + self.config.ping_interval;
             loop {
                 let event = {
@@ -1849,26 +1968,13 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                         }
                     }
                     LoopEvent::PingTick => {
-                        if self.last_inbound.elapsed() >= self.config.pong_timeout {
-                            // Dead: 20 s without inbound traffic (no PONG).
-                            tracing::info!(
-                                device = %self.device_id,
-                                "cast session heartbeat expired; reconnecting"
-                            );
-                            if self.mode == "playing" {
-                                self.retry_reason = Some("playing");
-                            }
-                            let _ = self.channel_died();
+                        if !self.heartbeat().await {
                             break;
                         }
-                        let ping = protocol::ping_frame();
-                        if let Some(channel) = self.channel.as_mut() {
-                            if channel.send(ping).await.is_err() {
-                                let _ = self.channel_died();
-                                break;
-                            }
-                        }
                         next_ping = Instant::now() + self.config.ping_interval;
+                        if up_since.elapsed() >= HEALTHY_AFTER {
+                            self.note_healthy();
+                        }
                     }
                     LoopEvent::ReloadDue => self.reload().await,
                     LoopEvent::StartDue => self.start_expired(),
@@ -1885,42 +1991,93 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                         break;
                     }
                 }
-                if self.channel.is_none() {
+                if self.channel.is_none() || self.is_over() {
                     break;
                 }
             }
 
             // Channel down: wait the reconnect cadence (servicing control),
             // then loop back to the establishment phase.
-            if self.reconnect_pause(&mut control).await {
-                return;
+            self.lost_since.get_or_insert_with(Instant::now);
+            if self.is_over() {
+                break;
+            }
+            match self.reconnect_pause(&mut control).await {
+                Pause::Dial => {}
+                Pause::GiveUp => break,
+                Pause::Stopped => return,
             }
         }
+        self.end().await;
+        self.wait_for_stop(&mut control).await;
     }
 
-    /// Wait one reconnect cadence, servicing operator control commands while
-    /// waiting. Returns `true` when the actor must exit (a
-    /// [`PollerControl::StopCast`] teardown ran, or the control channel
-    /// closed — the handle is gone).
-    async fn reconnect_pause(&mut self, control: &mut mpsc::Receiver<PollerControl>) -> bool {
-        let delay = self.retry_delay();
-        let retry = tokio::time::sleep(delay);
+    /// One heartbeat on the open channel. `false`: the channel is dead.
+    async fn heartbeat(&mut self) -> bool {
+        if self.last_inbound.elapsed() >= self.config.pong_timeout {
+            // Dead: 20 s without inbound traffic (no PONG).
+            tracing::info!(
+                device = %self.device_id,
+                "cast session heartbeat expired; reconnecting"
+            );
+            if self.mode == "playing" {
+                self.retry_reason = Some("playing");
+            }
+            let _ = self.channel_died();
+            return false;
+        }
+        if let Some(channel) = self.channel.as_mut() {
+            if channel.send(protocol::ping_frame()).await.is_err() {
+                let _ = self.channel_died();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Wait one reconnect cadence, servicing operator control commands
+    /// meanwhile. A one-shot session can use up its time here.
+    async fn reconnect_pause(&mut self, control: &mut mpsc::Receiver<PollerControl>) -> Pause {
+        let next = Instant::now() + self.retry_delay();
+        let give_up = self.give_up_at().filter(|at| *at <= next);
+        let retry = tokio::time::sleep_until(give_up.unwrap_or(next));
         tokio::pin!(retry);
         loop {
             tokio::select! {
                 biased;
-                maybe = control.recv() => match maybe {
-                    Some(command) => {
-                        if !self.handle_control(command).await {
-                            return true;
-                        }
+                maybe = control.recv() => {
+                    let Some(command) = maybe else {
+                        return Pause::Stopped;
+                    };
+                    if !self.handle_control(command).await {
+                        return Pause::Stopped;
                     }
-                    None => return true,
-                },
-                () = &mut retry => return false,
+                }
+                () = &mut retry => break,
             }
         }
+        if give_up.is_none() {
+            return Pause::Dial;
+        }
+        self.mode = "unreachable";
+        self.note_reason(Some(if self.patience == START_LIMIT {
+            "The display did not start the cast; check it and start again"
+        } else {
+            "The connection to the display was lost; check it and start again"
+        }));
+        let _ = self.drive(LifecycleEvent::Unreachable);
+        Pause::GiveUp
     }
+}
+
+/// How a reconnect pause ended.
+enum Pause {
+    /// Try again.
+    Dial,
+    /// The one-shot session used up its time.
+    GiveUp,
+    /// The operator stopped the session, or its handle is gone.
+    Stopped,
 }
 
 /// One steady-loop wakeup.
