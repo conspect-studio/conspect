@@ -36,7 +36,7 @@ export function displayStatus(session: CastSession): DisplayStatus {
   const player = session.player_state ?? '';
   const report = parseReceiverReport(session.last_report?.report);
   if (session.retry !== null && session.retry !== undefined) return session.retry.reason === 'busy' ? 'busy' : 'retrying';
-  if (report?.state === 'error' || player === 'load-failed') return 'problem';
+  if (report?.state === 'error' || player === 'load-failed' || player === 'unreachable') return 'problem';
   if (player === 'preempted') return 'busy';
   if (player === 'paused') return 'paused';
   if (player === 'playing' || (player === '' && report?.state === 'playing')) return 'playing';

@@ -65,6 +65,10 @@ pub(crate) mod maintain;
 mod receiver;
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a session that the engine gave up stays readable, so that its
+/// reason does not vanish with the unused stream.
+const ENDED_RETENTION: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// The `POST /api/v1/cast/sessions` request body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -152,7 +156,7 @@ pub struct CastSessionDoc {
     pub stream_id: Option<String>,
     /// The receiver's player state as last reported: `connecting`,
     /// `loading`, `playing`, `buffering`, `paused`, `idle`, `load-failed`,
-    /// `no-media`, `preempted`, `relaunching`.
+    /// `no-media`, `preempted`, `relaunching`, `unreachable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_state: Option<String>,
     /// Why the receiver is idle or refused the LOAD (its `idleReason` /
@@ -173,6 +177,12 @@ pub struct CastSessionDoc {
     /// refused, or is still establishing, has not started (DEV-D3.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_unix_ns: Option<i64>,
+    /// The engine gave this session up and holds no connection to the display:
+    /// `player_state` and `idle_reason` say why (`unreachable`, `load-failed`,
+    /// `preempted`). It stays listed for a while. Start the cast again, or
+    /// delete it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// The `POST /api/v1/cast/sessions/{id}/save` request body.
@@ -243,6 +253,7 @@ fn doc(state: &AppState, record: CastSessionRecord) -> CastSessionDoc {
         last_report,
         state: session_state,
         started_unix_ns: record.started_unix_ns,
+        ended: record.ended.is_some(),
     }
 }
 
@@ -430,6 +441,7 @@ pub(crate) async fn start_cast_session(
         media_url: media.url.clone(),
         ..CastSessionRecord::default()
     };
+    clear_ended(&state, &principal, &record);
     if !state.cast_sessions.reserve(record.clone()) {
         state.device_status.forget(&id);
         return Err(ControlError::Conflict(
@@ -710,6 +722,7 @@ async fn register_stream_session(
         player_state: Some("connecting".to_owned()),
         ..CastSessionRecord::default()
     };
+    clear_ended(state, principal, &record);
     if !state.cast_sessions.reserve(record.clone()) {
         state.device_status.forget(&id);
         if !joining {
@@ -762,42 +775,76 @@ async fn register_stream_session(
 /// End every session whose cast stream is gone (revoked through `DELETE
 /// /cast/streams/{id}`, or expired because the receiver stopped fetching):
 /// the receiver gets its `STOP`, the record and status go, the removal is
-/// announced. Runs on the lazy sweep of the session routes and on the 5 s
-/// cast sweep; never awaits a device on the caller's path (the graceful
-/// join runs in its own task).
+/// announced. A session that the engine gave up before goes later, without
+/// contacting the display. Runs on the lazy sweep of the session routes and on
+/// the 5 s cast sweep; never awaits a device on the caller's path (the
+/// graceful join runs in its own task).
 pub(crate) fn reap_streamless_sessions(state: &AppState) {
-    let orphans: Vec<_> = state
-        .cast_sessions
-        .list()
-        .into_iter()
-        .filter(|record| {
-            record
-                .stream_id
-                .as_deref()
-                .is_some_and(|stream| state.cast_streams.get(stream).is_none())
-        })
-        .filter_map(|record| record.stream_id.map(|stream| (record.id, stream)))
-        .collect();
-    for (id, stream) in orphans {
-        if !state.cast_sessions.retire(&id, &stream) {
+    for record in state.cast_sessions.list() {
+        let orphan = record
+            .stream_id
+            .as_deref()
+            .map(|stream| state.cast_streams.get(stream).is_none());
+        let due = match record.ended {
+            Some(at) => orphan != Some(false) && at.elapsed() >= ENDED_RETENTION,
+            None => orphan == Some(true),
+        };
+        if due {
+            remove_session(state, &record);
+        }
+    }
+}
+
+/// A new session on a display replaces one that the engine gave up there. One
+/// that the caller may not touch stays listed; it does not block the start.
+fn clear_ended(state: &AppState, principal: &Principal, next: &CastSessionRecord) {
+    for record in state.cast_sessions.list() {
+        if record.ended.is_none() || !record.same_display(next) {
             continue;
         }
+        let owns = record
+            .stream_id
+            .as_deref()
+            .and_then(|id| state.cast_streams.get(id))
+            .is_some_and(|(view, _)| view.owner == principal.key_id);
+        if owns || crate::auth::authorize_object(principal, &record.id).is_ok() {
+            remove_session(state, &record);
+            if let Some(stream) = &record.stream_id {
+                revoke_stream(state, stream);
+            }
+        }
+    }
+}
+
+/// Remove a session and its actor. Only a live one is told to `STOP`: an ended
+/// one has no connection, and the display can show something else by now.
+fn remove_session(state: &AppState, record: &CastSessionRecord) {
+    let id = record.id.clone();
+    if !state.cast_sessions.retire(&id, record.stream_id.as_deref()) {
+        return;
+    }
+    let live = record.ended.is_none();
+    if live {
         let _dispatched = state.device_pollers.dispatch(&id, PollerControl::StopCast);
-        let _seq = state.poller_wiring().broadcaster.cast_session_removed(&id);
-        let task_state = state.clone();
-        let finish = async move {
+    }
+    let _seq = state.poller_wiring().broadcaster.cast_session_removed(&id);
+    let task_state = state.clone();
+    let finish = async move {
+        if live {
             task_state
                 .device_pollers
                 .stop_graceful(&id, STOP_GRACE)
                 .await;
-            task_state.device_pollers.clear_tombstone(&id);
-            task_state.device_status.forget(&id);
-            task_state.device_drivers.forget(&id);
-            task_state.cast_sessions.retired(&id);
-        };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            drop(runtime.spawn(finish));
+        } else {
+            task_state.device_pollers.stop(&id).await;
         }
+        task_state.device_pollers.clear_tombstone(&id);
+        task_state.device_status.forget(&id);
+        task_state.device_drivers.forget(&id);
+        task_state.cast_sessions.retired(&id);
+    };
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        drop(runtime.spawn(finish));
     }
 }
 

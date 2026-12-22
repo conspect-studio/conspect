@@ -448,6 +448,39 @@ describe('CastPage — from the engine', () => {
     await waitFor(() => { expect(starts).toEqual([expect.objectContaining({ receiver_id: HUB, name: 'Lobby TV' })]); });
   });
 
+  it('stops the previous session once when two chosen displays match it', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([
+        { ...session, receiver_id: HUB, player_state: 'idle', last_report: null, feed: { bus: 'preview' } },
+      ])),
+      http.delete(`${BASE}/api/v1/cast/sessions/:id`, ({ params }) => {
+        deletes.push(String(params.id));
+        return new HttpResponse(null, { status: deletes.length === 1 ? 204 : 404 });
+      }),
+    );
+    const unnamed = display('b', 'Newcomer', session.address, HUB);
+    discover({ ...unnamed, txt: unnamed.txt.filter((record) => record.key !== 'id') });
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Cast again: Lobby TV' }));
+    await user.click(await screen.findByRole('checkbox', { name: 'Newcomer' }));
+    await user.click(screen.getByRole('button', { name: /^Cast .* to 2 displays/ }));
+    await waitFor(() => { expect(starts).toHaveLength(2); });
+    expect(deletes).toEqual(['cast-session-1']);
+  });
+
+  it('offers a display again after the engine gave its session up', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([
+      { ...session, receiver_id: HUB, player_state: 'unreachable', state: 'UNREACHABLE', idle_reason: 'x', ended: true, last_report: null, feed: { bus: 'preview' } },
+    ])));
+    discover(display('a', 'Lobby hub', session.address, HUB));
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    expect(await screen.findByText('Problem')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Start a cast' }));
+    expect(await screen.findByRole('checkbox', { name: 'Lobby hub' })).toBeEnabled();
+  });
+
   it('a same-page navigation to ?feed= or ?view=browser re-targets the page, and bare /cast is the overview', async () => {
     const user = userEvent.setup();
     render(

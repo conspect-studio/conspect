@@ -92,6 +92,19 @@ pub struct CastSessionRecord {
     /// log stamps with). `None` until then: a session whose LOAD was refused,
     /// or is still establishing, has not started (DEV-D3.1).
     pub started_unix_ns: Option<i64>,
+    /// When the engine gave the session up. It holds no connection any more;
+    /// the record stays to show why.
+    pub ended: Option<std::time::Instant>,
+}
+
+impl CastSessionRecord {
+    /// Whether both sessions mean one display.
+    pub(crate) fn same_display(&self, other: &Self) -> bool {
+        super::same_display(
+            (self.receiver_id.as_deref(), &self.address),
+            (other.receiver_id.as_deref(), &other.address),
+        )
+    }
 }
 
 fn visible(record: &CastSessionRecord) -> bool {
@@ -129,10 +142,7 @@ impl CastSessionStore {
         let mut rows = self.lock();
         if rows.values().any(|r| {
             (record.stream_id.is_some() && r.stream_id == record.stream_id)
-                || super::same_display(
-                    (r.receiver_id.as_deref(), &r.address),
-                    (record.receiver_id.as_deref(), &record.address),
-                )
+                || (r.ended.is_none() && r.same_display(&record))
         }) {
             return false;
         }
@@ -161,12 +171,27 @@ impl CastSessionStore {
         self.lock().get(id).filter(|r| visible(r)).cloned()
     }
 
+    /// Whether `id` is an ad-hoc session (also one still being verified).
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.lock().contains_key(id)
+    }
+
+    /// The engine gave session `id` up.
+    pub(crate) fn mark_ended(&self, id: &str) {
+        if let Some(record) = self.lock().get_mut(id) {
+            record.ended.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+
     // A stable assignment id must not be re-used until its old actor has
     // joined and the registry tombstone has been cleared. Compare the grant
     // under the record lock: lazy and periodic sweep snapshots can overlap.
-    pub(crate) fn retire(&self, id: &str, stream: &str) -> bool {
+    pub(crate) fn retire(&self, id: &str, stream: Option<&str>) -> bool {
         let mut rows = self.lock();
-        if rows.get(id).and_then(|r| r.stream_id.as_deref()) != Some(stream) {
+        if rows
+            .get(id)
+            .is_none_or(|r| r.stream_id.as_deref() != stream)
+        {
             return false;
         }
         self.retiring
@@ -262,11 +287,11 @@ mod maintenance_tests {
             ..CastSessionRecord::default()
         };
         store.insert(row("old"));
-        assert!(store.retire("cast-session-stable", "old"));
+        assert!(store.retire("cast-session-stable", Some("old")));
         assert!(store.retiring("cast-session-stable"));
         store.retired("cast-session-stable");
         store.insert(row("new"));
-        assert!(!store.retire("cast-session-stable", "old"));
+        assert!(!store.retire("cast-session-stable", Some("old")));
         assert!(!store.retiring("cast-session-stable"));
         assert!(store.get("cast-session-stable").is_some());
     }

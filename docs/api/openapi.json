@@ -18137,6 +18137,10 @@
             "type": "string",
             "description": "The device authority dialled (`host[:port]`, IPv6 bracketed)."
           },
+          "ended": {
+            "type": "boolean",
+            "description": "The engine gave this session up and holds no connection to the display:\n`player_state` and `idle_reason` say why (`unreachable`, `load-failed`,\n`preempted`). It stays listed for a while. Start the cast again, or\ndelete it."
+          },
           "feed": {
             "type": [
               "object",
@@ -18190,7 +18194,7 @@
               "string",
               "null"
             ],
-            "description": "The receiver's player state as last reported: `connecting`,\n`loading`, `playing`, `buffering`, `paused`, `idle`, `load-failed`,\n`no-media`, `preempted`, `relaunching`."
+            "description": "The receiver's player state as last reported: `connecting`,\n`loading`, `playing`, `buffering`, `paused`, `idle`, `load-failed`,\n`no-media`, `preempted`, `relaunching`, `unreachable`."
           },
           "receiver_id": {
             "type": [

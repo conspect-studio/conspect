@@ -1372,3 +1372,41 @@ async fn a_maintained_receiver_is_found_again_after_a_restart() {
     assert_eq!(session.receiver_id.as_deref(), Some(HUB));
     assert_eq!(session.output, "output-1");
 }
+
+#[tokio::test]
+async fn an_ended_session_keeps_its_reason_and_never_blocks_the_display() {
+    let rig = rig();
+    let body = start_body(Some(serde_json::json!({"bus":"program"})));
+    let (status, first) = start(&rig, OPERATOR_TOKEN, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert_eq!(first.get("ended"), None);
+    let id = first["id"].as_str().unwrap().to_owned();
+    // As the actor's end leaves it, with the unused stream expired.
+    let mut record = rig.state.cast_sessions.get(&id).unwrap();
+    let stream = record.stream_id.clone().unwrap();
+    record.ended = Some(std::time::Instant::now());
+    record.idle_reason = Some("why".into());
+    rig.state.cast_sessions.insert(record);
+    assert!(rig.state.cast_streams.remove(&stream).is_some());
+    let path = format!("/api/v1/cast/sessions/{id}");
+    let shown = send(&rig.router, support::get(&path, OPERATOR_TOKEN)).await;
+    assert_eq!(
+        shown.status(),
+        StatusCode::OK,
+        "still listed without its stream"
+    );
+    let shown = body_json(shown).await;
+    assert_eq!(shown["ended"], true);
+    assert_eq!(shown["idle_reason"], "why");
+    // The next cast to that display replaces it.
+    let (status, second) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let listed: Vec<_> = rig
+        .state
+        .cast_sessions
+        .list()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(listed, [second["id"].as_str().unwrap()]);
+}
