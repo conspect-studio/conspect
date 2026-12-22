@@ -7602,10 +7602,6 @@ impl Pipeline {
     /// the first tick; the cadence and per-tick logic are unchanged and no input
     /// ever paces the output. Bound sources only: an unbound source (no cell) is
     /// never sampled, so it must not be waited on.
-    ///
-    /// The same wait, on the same deadline, covers each boot file source's
-    /// audio (`docs/architecture/file-audio-prime.md`): a finite store resumes
-    /// at its oldest sample, so audio that starts after the clock stays late.
     fn prime_bound_tiles(&self, clock: &dyn TimeSource) {
         let bound_ids: std::collections::HashSet<&str> = self
             .layout
@@ -7619,16 +7615,8 @@ impl Pipeline {
             .filter(|(id, _)| bound_ids.contains(id.as_str()))
             .map(|(_, store)| store)
             .collect();
-        let file_audio = self.boot_file_audio();
-        let prime = wait_until_ready(
-            prime_stores.len() + file_audio.len(),
-            || {
-                prime_stores.iter().filter(|s| s.is_primed()).count()
-                    + file_audio
-                        .iter()
-                        .filter(|(store, exited)| file_audio_ready(store, exited))
-                        .count()
-            },
+        let prime = wait_for_prime(
+            &prime_stores,
             PRIME_WAIT_BUDGET,
             PRIME_WAIT_POLL,
             clock,
@@ -7639,34 +7627,17 @@ impl Pipeline {
                 primed = prime.primed,
                 total = prime.total,
                 waited_ms = prime.waited.as_millis(),
-                "all tiles and file audio primed before first output tick"
+                "all tiles primed before first output tick"
             );
         } else {
             tracing::warn!(
                 primed = prime.primed,
                 total = prime.total,
                 waited_ms = prime.waited.as_millis(),
-                "prime-wait budget elapsed with unprimed tile(s) or file audio; starting clock \
-                 anyway (they ride NO_SIGNAL/last-good/silence — invariant #1)"
+                "prime-wait budget elapsed with unprimed tile(s); starting clock anyway \
+                 (they ride NO_SIGNAL/last-good — invariant #1)"
             );
         }
-    }
-
-    /// Every boot file source whose audio thread runs, with the latch that
-    /// thread sets when it ends. A store with no registered thread (audio off,
-    /// not a boot rail) is left out: nothing would ever fill it.
-    fn boot_file_audio(&self) -> Vec<(Arc<multiview_audio::store::AudioStore>, Arc<AtomicBool>)> {
-        let Ok(registry) = self.stop_registry.lock() else {
-            return Vec::new();
-        };
-        self.audio_stores
-            .iter()
-            .filter(|(_, store)| store.is_finite_file())
-            .filter_map(|(id, store)| {
-                let producer = registry.get(&format!("{id}/audio"))?;
-                Some((Arc::clone(store), producer.exit_latch()))
-            })
-            .collect()
     }
 
     /// Build the per-tile [`TileSpec`](crate::overlays::TileSpec) list from the
@@ -15327,18 +15298,12 @@ struct PrimeOutcome {
     all_primed: bool,
 }
 
-/// Whether a boot file source's audio can start with the clock: a cushion is
-/// buffered, or its decode thread has ended and will add nothing more.
-fn file_audio_ready(store: &multiview_audio::store::AudioStore, exited: &AtomicBool) -> bool {
-    store.buffered_frames() >= PRIME_AUDIO_FRAMES || exited.load(Ordering::Acquire)
-}
-
-/// Wait — **bounded** — until `count_ready` reports all `total` inputs primed (a
-/// tile's first frame, a file's first audio), so the output clock's very first tick samples primed tiles instead of the
+/// Wait — **bounded** — for every store in `stores` to publish its first frame,
+/// so the output clock's very first tick samples primed tiles instead of the
 /// cold last-good placeholder (the #40 startup-hold fix).
 ///
 /// The wait is the heart of why this is safe for invariant #1/#2: it polls
-/// `count_ready` every `poll` and returns the instant all are primed, but
+/// `is_primed` every `poll` and returns the instant all stores are primed, but
 /// it is hard-capped at `budget` measured by the injected `clock`. A source that
 /// never produces a frame (the deliberately-missing source, a dead/wedged live
 /// input) therefore can NOT block startup — once `budget` elapses the wait
@@ -15352,9 +15317,8 @@ fn file_audio_ready(store: &multiview_audio::store::AudioStore, exited: &AtomicB
 /// `sleep` closure that advances it, so the budget/poll behaviour is exercised
 /// without wall-clock flakiness. Production passes a real monotonic clock and
 /// `std::thread::sleep`.
-fn wait_until_ready<S>(
-    total: usize,
-    count_ready: impl Fn() -> usize,
+fn wait_for_prime<S>(
+    stores: &[&Arc<TileStore<Nv12Image>>],
     budget: Duration,
     poll: Duration,
     clock: &dyn TimeSource,
@@ -15363,6 +15327,11 @@ fn wait_until_ready<S>(
 where
     S: FnMut(Duration),
 {
+    let total = stores.len();
+    let count_primed = |stores: &[&Arc<TileStore<Nv12Image>>]| -> usize {
+        stores.iter().filter(|s| s.is_primed()).count()
+    };
+
     let start = clock.now_nanos();
     let budget_ns = i64::try_from(budget.as_nanos()).unwrap_or(i64::MAX);
 
@@ -15377,7 +15346,7 @@ where
     }
 
     loop {
-        let primed = count_ready();
+        let primed = count_primed(stores);
         let elapsed_ns = clock.now_nanos().saturating_sub(start).max(0);
         if primed == total {
             // Every input primed: start the clock immediately (typically well
@@ -18998,7 +18967,7 @@ enum SourceLocation {
     },
 }
 
-/// The total budget the startup **prime-wait** ([`wait_until_ready`]) spends
+/// The total budget the startup **prime-wait** ([`wait_for_prime`]) spends
 /// waiting for every bound source's [`TileStore`] to publish its first frame
 /// before the output clock's very first tick. Sized to cover normal decode +
 /// scale latency (open container, decode the first GOP, scale to the tile) on
@@ -19010,12 +18979,7 @@ enum SourceLocation {
 /// changes the cadence, the per-tick logic, or makes a tile pace the output.
 const PRIME_WAIT_BUDGET: Duration = Duration::from_millis(1_500);
 
-/// File audio buffered before the clock starts: 200 ms at the canonical 48 kHz,
-/// several ticks at broadcast rates, so the first read does not run past the
-/// first packet. The decode pacer publishes up to 2 s ahead at once.
-const PRIME_AUDIO_FRAMES: usize = 9_600;
-
-/// How often [`wait_until_ready`] re-checks whether every store is primed. Short
+/// How often [`wait_for_prime`] re-checks whether every store is primed. Short
 /// so the clock starts promptly once the last input primes (typically well
 /// before [`PRIME_WAIT_BUDGET`]); a few ms keeps the poll cheap.
 const PRIME_WAIT_POLL: Duration = Duration::from_millis(5);
@@ -25850,7 +25814,7 @@ mod fault_detector_tests {
     }
 }
 
-/// Deterministic tests for the startup **prime-wait** ([`wait_until_ready`]): the
+/// Deterministic tests for the startup **prime-wait** ([`wait_for_prime`]): the
 /// #40 fix that holds the very first output tick until every bound tile has
 /// published its first frame — but only for a bounded budget, so a dead source
 /// can never block startup (invariant #1/#2). The wait's clock + sleep are
@@ -25866,28 +25830,7 @@ mod prime_wait_tests {
     use multiview_engine::ManualTimeSource;
     use multiview_framestore::{NoSignalPolicy, TileStore, TileThresholds};
 
-    use super::{
-        file_audio_ready, wait_until_ready, PrimeOutcome, TimeSource, PRIME_AUDIO_FRAMES,
-        PRIME_WAIT_POLL,
-    };
-
-    /// The wait over picture stores alone.
-    fn wait_for_prime(
-        stores: &[&Arc<TileStore<Nv12Image>>],
-        budget: Duration,
-        poll: Duration,
-        clock: &dyn TimeSource,
-        sleep: impl FnMut(Duration),
-    ) -> PrimeOutcome {
-        wait_until_ready(
-            stores.len(),
-            || stores.iter().filter(|s| s.is_primed()).count(),
-            budget,
-            poll,
-            clock,
-            sleep,
-        )
-    }
+    use super::{wait_for_prime, PRIME_WAIT_POLL};
 
     /// A tiny NV12 frame to publish so a store reads primed.
     fn frame() -> Nv12Image {
@@ -25978,61 +25921,6 @@ mod prime_wait_tests {
             "poll count {} must be bounded by ~budget/poll ({max_naps})",
             naps.get()
         );
-    }
-
-    /// #152: tick 0 waits for a file's audio as well as its picture, and the
-    /// audio then plays from sample 0 with no leading silence.
-    #[test]
-    fn the_clock_waits_for_late_file_audio_which_then_starts_at_its_first_sample() {
-        let picture = store("file");
-        picture.publish(frame(), MediaTime::from_nanos(0));
-        let audio = crate::audio::new_file_store();
-        let running = std::sync::atomic::AtomicBool::new(false);
-        let clock = ManualTimeSource::new();
-        let packets = StdCell::new(0_usize);
-        let outcome = wait_until_ready(
-            2,
-            || usize::from(picture.is_primed()) + usize::from(file_audio_ready(&audio, &running)),
-            Duration::from_millis(1_500),
-            PRIME_WAIT_POLL,
-            &clock,
-            |nap| {
-                clock.advance(nap);
-                // The decoder opens 16 polls (80 ms) late, then delivers.
-                packets.set(packets.get() + 1);
-                if packets.get() > 16 {
-                    audio.publish_samples(&[0.5; 1024 * 2]).unwrap();
-                }
-            },
-        );
-        assert!(outcome.all_primed);
-        assert!(outcome.waited >= Duration::from_millis(80));
-        assert!(audio.buffered_frames() >= PRIME_AUDIO_FRAMES);
-        let first = audio.read(1_920);
-        assert!(first.interleaved().iter().all(|s| (s - 0.5).abs() < 1e-6));
-    }
-
-    #[test]
-    fn file_audio_that_ended_or_never_comes_cannot_hold_the_clock() {
-        let audio = crate::audio::new_file_store();
-        let wait = |exited: bool| {
-            let exited = std::sync::atomic::AtomicBool::new(exited);
-            let clock = ManualTimeSource::new();
-            wait_until_ready(
-                1,
-                || usize::from(file_audio_ready(&audio, &exited)),
-                Duration::from_millis(1_500),
-                PRIME_WAIT_POLL,
-                &clock,
-                |nap| clock.advance(nap),
-            )
-        };
-        // No audio track, or an open error: the thread ends at once.
-        assert_eq!(wait(true).waited, Duration::ZERO);
-        // Wedged: the budget, no longer.
-        let wedged = wait(false);
-        assert!(!wedged.all_primed);
-        assert_eq!(wedged.waited, Duration::from_millis(1_500));
     }
 
     #[test]
