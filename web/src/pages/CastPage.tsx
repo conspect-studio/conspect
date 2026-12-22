@@ -288,11 +288,13 @@ function StartView({
   // An address can move to another display, so it decides only when one side has no id.
   const same = (a: { readonly receiverId?: string | null | undefined; readonly address: string }, b: Candidate): boolean =>
     a.receiverId != null && b.receiverId !== undefined ? a.receiverId === b.receiverId : a.address === b.address;
-  const candidates = [...discovered, ...manual.filter((m) => !discovered.some((d) => d.unidentified !== true && same(d, m)))];
+  // A row without an id never stands in for a display that is known by its id.
+  const replaces = (d: Candidate, m: Candidate): boolean =>
+    d.unidentified !== true && (m.receiverId === undefined || d.receiverId !== undefined) && same(d, m);
+  const candidates = [...discovered, ...manual.filter((m) => !discovered.some((d) => replaces(d, m)))];
   const casting = (c: Candidate): boolean => sessions.some((s) => same({ receiverId: s.receiver_id, address: s.address }, c) && (previous?.id !== s.id || !['problem', 'stopped'].includes(displayStatus(s))));
   // Discovery can replace a display chosen by address with its identified row: the choice goes with it.
-  const keysOf = (c: Candidate): readonly string[] =>
-    c.unidentified === true ? [c.key] : [c.key, ...manual.filter((m) => same(m, c)).map((m) => m.key)];
+  const keysOf = (c: Candidate): readonly string[] => [c.key, ...manual.filter((m) => replaces(c, m)).map((m) => m.key)];
   const isSelected = (c: Candidate): boolean => keysOf(c).some((key) => selected.includes(key));
   const chosen = candidates.filter((c) => isSelected(c) && c.unidentified !== true && !casting(c));
   const feed = feedFromKey(feedValue);

@@ -433,6 +433,21 @@ describe('CastPage — from the engine', () => {
     expect(deletes).toEqual(['cast-session-1']);
   });
 
+  it('cast again never passes an identified choice to another display at its old address', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([
+      { ...session, receiver_id: HUB, player_state: 'idle', last_report: null, feed: { bus: 'preview' } },
+    ])));
+    const unnamed = display('b', 'Newcomer', session.address, HUB);
+    discover({ ...unnamed, txt: unnamed.txt.filter((record) => record.key !== 'id') });
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Cast again: Lobby TV' }));
+    expect(await screen.findByRole('checkbox', { name: 'Newcomer' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Lobby TV' })).toBeChecked();
+    await user.click(screen.getByRole('button', { name: /^Cast .* to 1 display/ }));
+    await waitFor(() => { expect(starts).toEqual([expect.objectContaining({ receiver_id: HUB, name: 'Lobby TV' })]); });
+  });
+
   it('a same-page navigation to ?feed= or ?view=browser re-targets the page, and bare /cast is the overview', async () => {
     const user = userEvent.setup();
     render(
