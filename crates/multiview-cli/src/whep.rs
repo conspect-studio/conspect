@@ -1939,7 +1939,10 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         use super::WhepTransport;
         use std::sync::{Arc, Mutex};
         let egress = WhepEgress::with_host_candidate("[2001:db8::abc]:8189".parse().unwrap());
-        let session = video_only_session();
+        let session = super::LiveSession {
+            _demand: None,
+            media: Arc::new(program_media(false, false)),
+        };
         let media = Arc::clone(&session.media);
         let answer = egress
             .accept_session(VIDEO_OFFER, PreviewCodec::H264, media.as_ref())
