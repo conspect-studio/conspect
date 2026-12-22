@@ -196,6 +196,10 @@ on-request fetch of this branch is reverted.
   behaviour. The drain's per-tick cost is one integer compare. On a binding
   change it builds a vector of at most the cell count and does a wait-free
   publish. Startup prime-wait still covers only boot-bound sources.
+  Boot audio is adopted like boot video. The manager is built before the program
+  bus is published, so whether a run has program audio is taken from how it was
+  built, not from the bus. Asking the bus answered "no" at adoption and "yes"
+  moments later, which started every boot source's audio a second time (#152).
 - **#10 (isolation).** Every engine→outside path here is a wait-free cell store
   plus an unpark. The book mutex is held for bounded bookkeeping and never
   across `RailDriver::transition` (blocking joins and opens) or `store()`. Under
