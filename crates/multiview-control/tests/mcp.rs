@@ -20,6 +20,13 @@ const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";
 
 fn app(disabled: bool) -> axum::Router {
+    app_with_network(
+        disabled,
+        json!({"public_host":"control.example","mode":"direct","https_port":443,"tcp_port":8443}),
+    )
+}
+
+fn app_with_network(disabled: bool, network: Value) -> axum::Router {
     let repo = InMemoryRepository::new();
     repo.create_layout(
         "wall",
@@ -44,7 +51,7 @@ fn app(disabled: bool) -> axum::Router {
             Arc::new(repo),
             Arc::new(seeded_keys()),
         )
-        .with_base_document(json!({"network":{"public_host":"control.example","https_port":8443}}))
+        .with_base_document(json!({"network":network}))
         .with_auth_disabled(disabled),
     )
 }
@@ -205,6 +212,9 @@ async fn invokes_only_reviewed_operations_with_rest_authority() {
     )
     .await;
     assert_eq!(layout["result"]["structuredContent"]["body"]["id"], "wall");
+    assert!(layout["result"]["structuredContent"]
+        .get("requestId")
+        .is_none());
     for args in [
         json!({"operation":"cloudflare_credentials"}),
         json!({"operation":"layout_get","id":"../licence"}),
@@ -226,6 +236,9 @@ async fn invokes_only_reviewed_operations_with_rest_authority() {
     )
     .await;
     assert_eq!(denied["result"]["structuredContent"]["status"], 403);
+    assert!(denied["result"]["structuredContent"]["requestId"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty()));
 }
 
 #[tokio::test]
@@ -269,5 +282,73 @@ async fn scoped_lists_and_skill_manifest() {
         body_json(send(&app, modern("resources/read", json!({"uri":skill["uri"]}))).await).await;
     let text = read["result"]["contents"][0]["text"].as_str().unwrap();
     assert_eq!(skill["resources"][0]["size"], text.len());
-    assert!(text.contains("name: conspect-control"));
+    let frontmatter = text
+        .strip_prefix("---\n")
+        .unwrap()
+        .split_once("\n---\n")
+        .unwrap()
+        .0;
+    let fields: serde_json::Map<String, Value> = frontmatter
+        .lines()
+        .map(|line| {
+            let (key, value) = line.split_once(": ").unwrap();
+            (key.to_owned(), json!(value))
+        })
+        .collect();
+    assert_eq!(skill["frontmatter"], Value::Object(fields));
+}
+
+#[tokio::test]
+async fn discovery_tcp_authorities_and_proxy_mode() {
+    for (network, expected) in [
+        (
+            json!({"mode":"direct","public_host":"2001:db8::1","https_port":443,"tcp_port":8443}),
+            "https://[2001:db8::1]:8443/mcp",
+        ),
+        (
+            json!({"mode":"direct","public_host":"[2001:db8::1]","https_port":8443}),
+            "https://[2001:db8::1]:8443/mcp",
+        ),
+        (
+            json!({"mode":"behind_proxy","public_host":"proxy.example","https_port":8443,"proxy_listen":"[::1]:9443"}),
+            "https://proxy.example/mcp",
+        ),
+        (
+            json!({"mode":"direct","public_host":"missing-port.example"}),
+            "{origin}/mcp",
+        ),
+        (
+            json!({"mode":"direct","public_host":"bad.example:443","https_port":443}),
+            "{origin}/mcp",
+        ),
+    ] {
+        let app = app_with_network(false, network);
+        let response = send(
+            &app,
+            Request::get("/mcp/server-card")
+                .header("x-forwarded-host", "attacker.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body_json(response).await["remotes"][0]["url"], expected);
+    }
+}
+
+#[tokio::test]
+async fn missing_modern_resource_uses_invalid_params_with_uri() {
+    let app = app(false);
+    let uri = "conspect://missing";
+    let response = body_json(send(&app, modern("resources/read", json!({"uri":uri}))).await).await;
+    assert_eq!(response["error"]["code"], -32602);
+    assert_eq!(response["error"]["data"]["uri"], uri);
+    let response = body_json(
+        send(
+            &app,
+            legacy("resources/read", json!({"uri":uri}), VIEWER_TOKEN),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(response["error"]["code"], -32002);
 }

@@ -1,7 +1,7 @@
 //! Public pre-connection metadata and static resources. Never derive a bearer
 //! destination from a request header or the remotely editable Running view.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, net::Ipv6Addr};
 
 use axum::http::{header, uri::Authority};
 use axum::response::{IntoResponse, Response};
@@ -38,15 +38,23 @@ pub(super) fn origin(state: &AppState) -> Option<String> {
         .and_then(|n| n.get("public_host"))
         .and_then(Value::as_str);
     let (scheme, host, port) = if let Some(host) = network_host {
-        let port = network
-            .and_then(|n| n.get("https_port"))
-            .and_then(Value::as_u64)
-            .unwrap_or(443);
-        (
-            "https",
-            host,
-            u16::try_from(port).ok().filter(|&p| p != 0 && p != 443),
-        )
+        // Behind-proxy mode's documented external TCP listener is HTTPS 443;
+        // https_port is UDP/QUIC and proxy_listen is an internal listener.
+        let port = match network.and_then(|n| n.get("mode")).and_then(Value::as_str) {
+            Some("behind_proxy") => 443,
+            Some("direct") | None => {
+                let network = network?;
+                let configured = network
+                    .get("tcp_port")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| network.get("https_port"))?;
+                u16::try_from(configured.as_u64()?)
+                    .ok()
+                    .filter(|p| *p != 0)?
+            }
+            _ => return None,
+        };
+        ("https", host, (port != 443).then_some(port))
     } else {
         (
             state.public_scheme.as_deref().unwrap_or("https"),
@@ -57,14 +65,25 @@ pub(super) fn origin(state: &AppState) -> Option<String> {
     if !matches!(scheme, "http" | "https") || host.contains('@') {
         return None;
     }
-    let authority: Authority = host.parse().ok()?;
-    if authority.host() != host
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
-    {
-        return None;
-    }
+    // Startup config stores a host, not an authority. Bracket either bare or
+    // already-bracketed IPv6 literals exactly once; reject an embedded port.
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = if let Ok(ip) = literal.parse::<Ipv6Addr>() {
+        format!("[{ip}]")
+    } else {
+        let authority: Authority = host.parse().ok()?;
+        if authority.host() != host
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return None;
+        }
+        host.to_owned()
+    };
     let host = host.to_ascii_lowercase();
     // Never advertise HTTP for a remote credential. It is a loopback-only option.
     if scheme == "http" && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {

@@ -377,10 +377,13 @@ async fn dispatch(
         },
         "resources/list" => discovery::resources(),
         "resources/templates/list" => json!({"resourceTemplates":[]}),
-        "resources/read" => match discovery::read(params["uri"].as_str()) {
-            Some(resource) => resource,
-            None => return error(StatusCode::OK, id, -32002, "Resource not found"),
-        },
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str);
+            let Some(resource) = discovery::read(uri) else {
+                return resource_not_found(era, id, uri);
+            };
+            resource
+        }
         _ => {
             return error(
                 if era == Era::Modern {
@@ -415,4 +418,14 @@ async fn dispatch(
         );
     }
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+fn resource_not_found(era: Era, id: &Value, uri: Option<&str>) -> Response {
+    if era == Era::Legacy {
+        return error(StatusCode::OK, id, -32002, "Resource not found");
+    }
+    Json(json!({"jsonrpc":"2.0","id":id,"error":{
+        "code":-32602,"message":"Resource not found","data":{"uri":uri}
+    }}))
+    .into_response()
 }

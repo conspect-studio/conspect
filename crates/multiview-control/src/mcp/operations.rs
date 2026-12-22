@@ -469,15 +469,26 @@ async fn invoke(control: &Router, auth: &str, principal: &Principal, args: Invok
             .unwrap_or_else(|never| match never {})
             .into_parts();
         let status = parts.status.as_u16();
+        let mut output = Map::from_iter([(String::from("status"), json!(status))]);
+        if let Some(request_id) = parts
+            .headers
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+        {
+            output.insert("requestId".to_owned(), json!(request_id));
+        }
         if !parts.status.is_success() {
             // REST problem detail can contain untrusted input, internal URLs or
             // identifiers outside a caller's scope. Never echo it to the model.
-            return result(
-                &json!({"status":status,"message":parts.status.canonical_reason().unwrap_or("Control operation refused")}),
-                true,
+            output.insert(
+                "message".to_owned(),
+                json!(parts
+                    .status
+                    .canonical_reason()
+                    .unwrap_or("Control operation refused")),
             );
+            return result(&Value::Object(output), true);
         }
-        let mut output = Map::from_iter([(String::from("status"), json!(status))]);
         if let Some(tag) = parts
             .headers
             .get(header::ETAG)
@@ -504,8 +515,9 @@ async fn invoke(control: &Router, auth: &str, principal: &Principal, args: Invok
                 .iter()
                 .filter(|row| {
                     op.name != "output_list"
-                        || row["id"]
-                            .as_str()
+                        || row
+                            .get("id")
+                            .and_then(Value::as_str)
                             .is_some_and(|id| authorize_output(principal, id).is_ok())
                 })
                 .collect();
@@ -543,7 +555,7 @@ async fn invoke(control: &Router, auth: &str, principal: &Principal, args: Invok
         }
         let output = Value::Object(output);
         if output.to_string().len() > MAX_PAGE_BYTES + 1024 {
-            return fail("Control result exceeds the size limit. Use a narrower query. For writes, check actual state before retrying.");
+            return fail("Control result exceeds the size limit. Use individual status reads where available. For writes, check actual state before retrying.");
         }
         result(&output, false)
     };
