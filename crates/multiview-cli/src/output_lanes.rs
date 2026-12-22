@@ -90,6 +90,10 @@ pub(super) struct LaneOutputSpec {
     pub(super) format: Option<AuxFormat>,
     /// The audio streams the output carries (program = 0, track i = i + 1).
     pub(super) audio_tracks: Vec<usize>,
+    /// The program-audio bit rate it selects, in kbit/s (#151).
+    pub(super) program_kbps: Option<u32>,
+    /// The audio stage of that rate; set once the run's encoders are open.
+    pub(super) program_stage: usize,
     /// Its muxer reads decoder configuration in band.
     pub(super) inband: bool,
 }
@@ -279,6 +283,8 @@ pub(super) fn rate_output_specs(
             encode,
             format,
             audio_tracks,
+            program_kbps: declared.program_audio_bitrate_kbps(),
+            program_stage: 0,
             inband,
         });
     }
@@ -303,21 +309,37 @@ pub(super) fn unroutable_run_output(spec: &LaneOutputSpec) -> crate::output_rout
 
 /// Program's audio streams, as the lanes mux them.
 pub(super) struct LaneAudio {
-    /// The program AAC stream (`None`: the run carries no program audio).
-    pub(super) program: Option<(StreamCodecParameters, Rational)>,
+    /// The program AAC stream at each opened bit rate, the run's setting
+    /// first (empty: the run carries no program audio).
+    pub(super) program: Vec<(StreamCodecParameters, Rational)>,
     /// The discrete tracks.
     pub(super) tracks: Vec<(StreamCodecParameters, Rational)>,
 }
 
 impl LaneAudio {
+    /// The streams an output muxes of those it selects: none in a run
+    /// without program audio.
+    fn carried(&self, selected: Vec<usize>) -> Vec<usize> {
+        if self.program.is_empty() {
+            Vec::new()
+        } else {
+            selected
+        }
+    }
+
+    /// The opened program stream of audio stage `stage`.
+    fn program_at(&self, stage: usize) -> Option<(StreamCodecParameters, Rational)> {
+        super::program_stream(&self.program, self.tracks.len(), stage).cloned()
+    }
+
     fn bases(&self) -> Vec<DtsTimeBase> {
-        self.program.as_ref().map_or_else(Vec::new, |(_, tb)| {
+        self.program.first().map_or_else(Vec::new, |(_, tb)| {
             std::iter::repeat_n(
                 DtsTimeBase {
                     num: tb.num,
                     den: tb.den,
                 },
-                self.tracks.len() + 1,
+                self.tracks.len() + self.program.len(),
             )
             .collect()
         })
@@ -335,6 +357,7 @@ struct PreparedOutput {
     policy: BindingPolicy,
     gate: Option<RecoveryGate>,
     audio_tracks: Vec<usize>,
+    program_stage: usize,
     inband: bool,
     audio_rx: Option<Receiver<DispatchEvent>>,
     dropped_audio: Arc<AtomicU64>,
@@ -418,7 +441,7 @@ pub(super) fn prepare(
             })
         };
         let dropped_audio = Arc::new(AtomicU64::new(0));
-        let audio_rx = audio.program.is_some().then(|| {
+        let audio_rx = (!audio.program.is_empty()).then(|| {
             let (tx, rx) = std::sync::mpsc::sync_channel(LANE_AUDIO_QUEUE);
             taps.push(AudioTap {
                 tx,
@@ -426,11 +449,7 @@ pub(super) fn prepare(
             });
             rx
         });
-        let audio_tracks = if audio.program.is_some() {
-            spec.audio_tracks
-        } else {
-            Vec::new()
-        };
+        let audio_tracks = audio.carried(spec.audio_tracks);
         outputs.push(PreparedOutput {
             id: spec.id,
             rate: spec.encode.cadence,
@@ -441,6 +460,7 @@ pub(super) fn prepare(
             runner,
             policy,
             audio_tracks,
+            program_stage: spec.program_stage,
             inband: spec.inband,
             audio_rx,
             dropped_audio,
@@ -811,6 +831,7 @@ fn start_output(
         policy,
         gate,
         audio_tracks,
+        program_stage,
         inband,
         audio_rx,
         dropped_audio,
@@ -829,6 +850,7 @@ fn start_output(
             output_index: 0,
             video_key: Some(0),
             audio_tracks,
+            program_stage,
             inband_parameter_changes_ok: inband,
             follows: None,
         }],
@@ -849,7 +871,7 @@ fn start_output(
             kind: "rate-output",
             reason: "delivery receiver missing".to_owned(),
         })?;
-    let sink_audio = audio.program.clone();
+    let sink_audio = audio.program_at(program_stage);
     let sink_tracks = audio.tracks.clone();
     let sink = std::thread::Builder::new()
         .name("multiview-rate-sink".to_owned())

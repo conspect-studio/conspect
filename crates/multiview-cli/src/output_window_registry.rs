@@ -1250,8 +1250,9 @@ pub(crate) struct OpenedRenditions<'a> {
     pub(crate) cadence: Rational,
     /// Verified no-reorder proof per video key.
     pub(crate) video_reorder: &'a [crate::rendition_workers::ReorderBound],
-    /// The opened program-audio encoder, if this run encodes audio.
-    pub(crate) audio: Option<&'a (StreamCodecParameters, Rational)>,
+    /// Per output index: the opened program-audio stream it carries, at its
+    /// selected bit rate (#151). Empty when this run encodes no audio.
+    pub(crate) audio: &'a [(StreamCodecParameters, Rational)],
     /// Opened discrete track encoders, in stable stream order.
     pub(crate) audio_tracks: &'a [(StreamCodecParameters, Rational)],
     /// The running program-bus PCM format (audio geometry, never requested config).
@@ -1295,7 +1296,7 @@ impl OpenedRenditions<'_> {
                 continue;
             };
             let mut audio = Vec::new();
-            if let (Some((params, time_base)), Some(bus)) = (self.audio, self.bus) {
+            if let (Some((params, time_base)), Some(bus)) = (self.audio.get(index), self.bus) {
                 audio.push(AudioDescriptor::from_opened(
                     multiview_config::MAIN_PROGRAM,
                     StreamKind::Audio,

@@ -40,6 +40,7 @@ use thiserror::Error;
 
 use crate::audio::{AudioChannels, AudioRouting, OutputAudio, OutputAudioMode, PROGRAM_TRACK};
 use crate::output_format::OutputFit;
+use crate::output_format::DEFAULT_PROGRAM_AUDIO_BITRATE_KBPS;
 use crate::placement::DevicePin;
 use crate::program::ProgramId;
 use crate::schema::{CanvasColor, Output, OutputOrientation};
@@ -303,7 +304,8 @@ pub enum AudioTrackId {
 ///
 /// Audio keys are independent of video keys: one AAC rendition is shared by an
 /// H.264 and an HEVC binding. Two audio keys are distinct when their track
-/// identity, codec, sample rate, channel layout or routing epoch differs.
+/// identity, codec, sample rate, channel layout, bit rate or routing epoch
+/// differs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioRenditionKey {
     /// The program that owns this rendition.
@@ -321,6 +323,9 @@ pub struct AudioRenditionKey {
     /// change bumps it, so a rebuilt mixer cannot be mistaken for the previous
     /// sample clock.
     pub routing_epoch: u64,
+    /// The program bit rate the output selects, in kbit/s; [`None`] for the
+    /// default program setting and for every discrete track (#151).
+    pub bitrate_kbps: Option<u32>,
 }
 
 /// One configured output's binding: which video rendition it carries and its
@@ -870,6 +875,13 @@ fn audio_keys_for_output(
             AudioTrackId::ProgramBus => None,
             AudioTrackId::Discrete { track, .. } => context.channels_for(track),
         };
+        let bitrate_kbps = match &track {
+            // An explicit default is the default rendition, not another one.
+            AudioTrackId::ProgramBus => output
+                .program_audio_bitrate_kbps()
+                .filter(|&kbps| kbps != DEFAULT_PROGRAM_AUDIO_BITRATE_KBPS),
+            AudioTrackId::Discrete { .. } => None,
+        };
         keys.push(AudioRenditionKey {
             program_id: program_id.clone(),
             track,
@@ -877,6 +889,7 @@ fn audio_keys_for_output(
             sample_rate_hz: context.sample_rate_hz,
             channels,
             routing_epoch: context.routing_epoch,
+            bitrate_kbps,
         });
     }
     Ok(keys)

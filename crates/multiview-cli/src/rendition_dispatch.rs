@@ -233,6 +233,10 @@ pub(crate) struct BindingConfig {
     pub output_index: usize,
     pub video_key: Option<usize>,
     pub audio_tracks: Vec<usize>,
+    /// The base audio stage feeding the program slot (track 0): 0 is the
+    /// run's program encoder, a later stage the same mix at the bit rate this
+    /// output selected (#151). Its packets are delivered as the program's.
+    pub program_stage: usize,
     /// The output's muxer reads decoder configuration in band (MPEG-TS: HLS
     /// TS segments, SRT, RIST, a `.ts` file), so a move onto a RAP whose
     /// parameter sets differ may splice with a mux discontinuity. `false`
@@ -589,6 +593,8 @@ struct BindingState {
     output_index: usize,
     video_key: Option<usize>,
     audio_tracks: Vec<usize>,
+    /// See [`BindingConfig::program_stage`].
+    program_stage: usize,
     /// Startup video key, returned to when a dynamic key fails.
     fallback: Option<usize>,
     pending: VecDeque<Entry>,
@@ -620,6 +626,21 @@ struct BindingState {
     /// A follower's delivery state (its first window, and the first after
     /// a withheld run, opens at a RAP).
     follow: FollowState,
+}
+
+impl BindingState {
+    /// The base audio stage carrying `track` for this output.
+    const fn audio_stage(&self, track: usize) -> usize {
+        if track == 0 {
+            self.program_stage
+        } else {
+            track
+        }
+    }
+    /// The base audio stages this output reads.
+    fn audio_stages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.audio_tracks.iter().map(|&t| self.audio_stage(t))
+    }
 }
 
 /// A follower binding's delivery state.
@@ -812,6 +833,8 @@ impl RenditionDispatcher {
                     .audio_tracks
                     .iter()
                     .any(|&idx| idx >= config.audio_count)
+                || (binding.audio_tracks.contains(&0)
+                    && binding.program_stage >= config.audio_count)
             {
                 return Err(DispatchError::InvalidConfig);
             }
@@ -819,6 +842,7 @@ impl RenditionDispatcher {
                 output_index: binding.output_index,
                 video_key: binding.video_key,
                 audio_tracks: binding.audio_tracks,
+                program_stage: binding.program_stage,
                 fallback: binding.video_key,
                 pending: VecDeque::new(),
                 mv: None,
@@ -2374,12 +2398,18 @@ impl RenditionDispatcher {
                     base.push((k, part));
                 }
                 let mut audio_packets = Vec::new();
-                for &a in &binding.audio_tracks {
-                    for p in audio.get(a).ok_or(DispatchError::InvalidConfig)? {
-                        audio_packets.push(
-                            p.clone_shared_ref()
-                                .map_err(|_| DispatchError::PacketReference)?,
-                        );
+                for &track in &binding.audio_tracks {
+                    let stage = binding.audio_stage(track);
+                    for p in audio.get(stage).ok_or(DispatchError::InvalidConfig)? {
+                        let copy = p
+                            .clone_shared_ref()
+                            .map_err(|_| DispatchError::PacketReference)?;
+                        audio_packets.push(if track == 0 && stage != 0 {
+                            // This output's program stream from here on.
+                            EncodedPacket::with_kind(copy.into_owned_packet(), StreamKind::Audio)
+                        } else {
+                            copy
+                        });
                     }
                 }
                 if binding.pending.len() >= MAX_PENDING_WINDOWS
@@ -2508,9 +2538,8 @@ impl RenditionDispatcher {
                 .chain(binding.fallback)
                 .any(|k| lost_video.get(k).copied().unwrap_or(false))
                 || binding
-                    .audio_tracks
-                    .iter()
-                    .any(|&a| lost_audio.get(a).copied().unwrap_or(false));
+                    .audio_stages()
+                    .any(|a| lost_audio.get(a).copied().unwrap_or(false));
             if reads_lost {
                 delivery.report_loss(binding.output_index, OfferError::ProducerLoss);
             }
@@ -2588,7 +2617,7 @@ impl RenditionDispatcher {
             let readers: Vec<usize> = self
                 .bindings
                 .iter()
-                .filter(|b| b.audio_tracks.contains(&i))
+                .filter(|b| b.audio_stages().any(|a| a == i))
                 .map(|b| b.output_index)
                 .collect();
             for o in readers {
@@ -4098,6 +4127,7 @@ mod tests {
             output_index: i,
             video_key: Some(v),
             audio_tracks: (0..a).collect(),
+            program_stage: 0,
             inband_parameter_changes_ok: true,
             follows: None,
         }
@@ -4496,6 +4526,7 @@ mod tests {
             output_index: i,
             video_key: Some(v),
             audio_tracks: Vec::new(),
+            program_stage: 0,
             inband_parameter_changes_ok: false,
             follows: Some(parent),
         }
@@ -6100,6 +6131,110 @@ mod tests {
             key: Some(key),
             from_dts: g
         }));
+    }
+
+    /// #151: an output's program slot reads its own bit-rate stage, tagged as
+    /// the program, before a take, and again after the take back.
+    #[test]
+    fn a_program_stage_feeds_only_its_outputs_across_a_take_and_back() {
+        let now = Instant::now();
+        let topology = |stage| {
+            let mut c = aac_cfg(vec![
+                binding(0, 0, 2),
+                BindingConfig {
+                    program_stage: stage,
+                    ..binding(1, 0, 2)
+                },
+            ]);
+            // Program, one discrete track, one further program rendition.
+            c.audio_count = 3;
+            c.audio_time_base = vec![
+                DtsTimeBase {
+                    num: 1,
+                    den: 48_000
+                };
+                3
+            ];
+            c
+        };
+        assert!(matches!(
+            RenditionDispatcher::new(topology(3)),
+            Err(DispatchError::InvalidConfig)
+        ));
+        let mut d = RenditionDispatcher::new(topology(2)).unwrap();
+        let mut sink = FakeDelivery::new(2);
+        let (key, key_gen) = d.add_audio_key().unwrap();
+        let retag =
+            |dts, tag, kind| EncodedPacket::with_kind(tagged(dts, tag).into_owned_packet(), kind);
+        let (g, back) = (10_240, 15_360);
+        let mut seen = [Vec::new(), Vec::new()];
+        for i in 0..12_i64 {
+            if i >= 2 {
+                d.dispatch_dynamic_audio(
+                    key,
+                    key_gen,
+                    frames_in(i).into_iter().map(|x| tagged(x, 2)).collect(),
+                    Some(mark(tick_ns(i + 1))),
+                    false,
+                    now,
+                    &mut sink,
+                )
+                .unwrap();
+            }
+            if i == 3 {
+                d.rebind_audio(1, Some(key), g, None).unwrap();
+            }
+            if i == 7 {
+                d.rebind_audio(1, None, back, None).unwrap();
+            }
+            d.dispatch(ve25(i), now, &mut sink).unwrap();
+            let mut packets = Vec::new();
+            for dts in frames_in(i) {
+                packets.push(tagged(dts, 1));
+                packets.push(retag(dts, 5, StreamKind::AudioTrack(0)));
+                packets.push(retag(dts, 9, StreamKind::AudioTrack(1)));
+            }
+            let event = DispatchEvent::Audio {
+                tick: u64::try_from(i).unwrap(),
+                timebases: vec![Rational::new(1, 48_000); 3],
+                packets,
+                watermarks: vec![Some(mark(tick_ns(i + 1))); 3],
+            };
+            d.dispatch(event, now, &mut sink).unwrap();
+            for (o, out) in seen.iter_mut().enumerate() {
+                while let Ok(Some(lease)) = sink.queues[o].pop_at(now) {
+                    out.extend(
+                        lease
+                            .packets()
+                            .iter()
+                            .filter(|p| p.kind() != StreamKind::Video)
+                            .map(|p| (p.kind(), p.dts().unwrap(), p.payload().unwrap()[0])),
+                    );
+                }
+            }
+        }
+        let all: Vec<i64> = (0..12).flat_map(frames_in).collect();
+        for (o, out) in seen.iter().enumerate() {
+            let of = |kind| -> Vec<(i64, u8)> {
+                out.iter()
+                    .filter(|p| p.0 == kind)
+                    .map(|p| (p.1, p.2))
+                    .collect()
+            };
+            let program: Vec<_> = all
+                .iter()
+                .map(|&dts| match o {
+                    0 => (dts, 1),
+                    _ if (g..back).contains(&dts) => (dts, 2),
+                    _ => (dts, 9),
+                })
+                .collect();
+            assert_eq!(of(StreamKind::Audio), program, "output {o}");
+            let track: Vec<_> = all.iter().map(|&dts| (dts, 5)).collect();
+            assert_eq!(of(StreamKind::AudioTrack(0)), track, "output {o}");
+            assert_eq!(out.len(), 2 * all.len(), "no rendition leaks as a track");
+        }
+        assert_eq!(d.binding_audio_key(1), None);
     }
 
     #[test]

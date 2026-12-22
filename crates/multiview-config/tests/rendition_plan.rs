@@ -536,3 +536,29 @@ bitrate_kbps = 9000
         3
     );
 }
+
+#[test]
+fn a_program_bitrate_is_part_of_the_audio_key_and_the_default_is_not_another_one() {
+    let output = |id: &str, slot: &str| {
+        format!(
+            "[[outputs]]\nid = \"{id}\"\nkind = \"srt\"\nurl = \"srt://[::1]:9200\"\n\
+             codec = \"h264\"\n[[outputs.slots.audio]]\n{slot}\n"
+        )
+    };
+    let cfg = config(
+        &[
+            output("absent", ""),
+            output("explicit-default", "bitrate_kbps = 128"),
+            output("low", "bitrate_kbps = 64"),
+            output("low-again", "bitrate_kbps = 64"),
+        ]
+        .concat(),
+        AUDIO_TWO_TRACKS,
+    );
+    let plan = plan_from_config(&cfg, &all_capabilities()).expect("plan");
+    assert_eq!(plan.audio_encoder_count(), 2);
+    assert_eq!(plan.bindings[0].audio, plan.bindings[1].audio);
+    assert_eq!(plan.bindings[2].audio, plan.bindings[3].audio);
+    assert_ne!(plan.bindings[0].audio, plan.bindings[2].audio);
+    assert_eq!(plan.video_encoder_count(), 1, "video keys are unaffected");
+}

@@ -2362,6 +2362,16 @@ impl OutputRouter {
         }
     }
 
+    /// The program bit rate each output selected, by output index (#151):
+    /// its private buses open at the same rate.
+    pub(crate) fn set_audio_bit_rates(&mut self, bit_rates: &[usize]) {
+        if let Some(audio) = self.audio.as_mut() {
+            for (output, &bit_rate) in bit_rates.iter().enumerate() {
+                audio.set_bit_rate(output, bit_rate);
+            }
+        }
+    }
+
     /// Resolve `media_player` source aliases on routed feeds (ADR-M012).
     pub(crate) fn set_audio_aliases(&mut self, aliases: crate::routing_audio::ChannelAliases) {
         if let Some(audio) = self.audio.as_mut() {

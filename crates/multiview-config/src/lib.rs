@@ -1650,6 +1650,7 @@ impl MultiviewConfig {
                 )));
             }
         }
+        output_format::validate_program_audio_bitrates(&self.outputs)?;
         self.validate_output_clocks()?;
         // #342 review A2: every distinct base video key is a real encoder
         // (one per distinct format and slot settings): hold the per-program

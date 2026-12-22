@@ -843,6 +843,10 @@ impl VideoRenditionEncoder {
 pub struct AudioRenditionEncoder {
     audio: AudioState,
     tracks: Vec<AudioState>,
+    /// The same program mix at other bit rates (#151), after every track.
+    renditions: Vec<AudioState>,
+    /// The program's bit rate, then each rendition's.
+    bit_rates: Vec<usize>,
     config: AudioEncodeConfig,
     finished: bool,
 }
@@ -856,6 +860,8 @@ impl AudioRenditionEncoder {
         Ok(Self {
             audio: AudioState::open(config, StreamKind::Audio)?,
             tracks: Vec::new(),
+            renditions: Vec::new(),
+            bit_rates: vec![config.bit_rate],
             config: config.clone(),
             finished: false,
         })
@@ -897,7 +903,11 @@ impl AudioRenditionEncoder {
     /// # Errors
     /// Returns an error when the requested track codec cannot open.
     pub fn open_tracks(&mut self, count: u16) -> Result<()> {
-        if self.finished || !self.tracks.is_empty() || self.audio.audio_pts != 0 {
+        if self.finished
+            || !self.tracks.is_empty()
+            || !self.renditions.is_empty()
+            || self.audio.audio_pts != 0
+        {
             return Err(Error::Output(
                 "audio tracks must open before encoding".to_owned(),
             ));
@@ -909,6 +919,61 @@ impl AudioRenditionEncoder {
             )?);
         }
         Ok(())
+    }
+
+    /// Open the program mix at further bit rates (bits/sec), after the
+    /// discrete tracks (#151). Each is fed by [`Self::encode_interleaved`] and
+    /// tagged [`StreamKind::AudioTrack`] with an index past every declared
+    /// track, so it is never taken for the program or a track in flight.
+    ///
+    /// # Errors
+    /// Called after encoding began or twice, a codec cannot open, or its frame
+    /// size, time base or codec configuration differs from the program's (a
+    /// receiver could not then move between the two).
+    pub fn open_program_renditions(&mut self, bit_rates: &[usize]) -> Result<()> {
+        if self.finished || !self.renditions.is_empty() || self.audio.audio_pts != 0 {
+            return Err(Error::Output(
+                "program renditions must open once, before encoding".to_owned(),
+            ));
+        }
+        let mut opened = Vec::with_capacity(bit_rates.len());
+        for (offset, &bit_rate) in bit_rates.iter().enumerate() {
+            let index = u16::try_from(self.tracks.len().saturating_add(offset))
+                .map_err(|_| Error::Output("too many audio streams".to_owned()))?;
+            let config = AudioEncodeConfig {
+                bit_rate,
+                ..self.config.clone()
+            };
+            let state = AudioState::open(&config, StreamKind::AudioTrack(index))?;
+            if state.frame_size != self.audio.frame_size
+                || state.time_base != self.audio.time_base
+                || state.params.codec_config_bytes() != self.audio.params.codec_config_bytes()
+            {
+                return Err(Error::Output(format!(
+                    "program audio at {bit_rate} bit/s does not match the program's stream format"
+                )));
+            }
+            opened.push(state);
+        }
+        self.renditions = opened;
+        self.bit_rates.extend_from_slice(bit_rates);
+        Ok(())
+    }
+
+    /// The program stream at every opened bit rate: the primary, then
+    /// [`Self::open_program_renditions`]'s in order.
+    #[must_use]
+    pub fn program_streams(&self) -> Vec<(StreamCodecParameters, Rational)> {
+        std::iter::once(&self.audio)
+            .chain(&self.renditions)
+            .map(|state| (state.params.clone(), state.time_base))
+            .collect()
+    }
+
+    /// The bit rate of each of [`Self::program_streams`], in bits/sec.
+    #[must_use]
+    pub fn program_bit_rates(&self) -> Vec<usize> {
+        self.bit_rates.clone()
     }
 
     /// The settings this encoder opened with (a private per-output bus opens
@@ -924,11 +989,13 @@ impl AudioRenditionEncoder {
         u32::try_from(self.audio.frame_size).ok()
     }
 
-    /// Per-track sample rate and frame size from the actual opened encoder.
+    /// Per-stream sample rate and frame size from the actual opened encoders:
+    /// the program, each track, then each further program rendition.
     #[must_use]
     pub fn watermark_streams(&self) -> Vec<(u32, u32)> {
         std::iter::once(&self.audio)
             .chain(self.tracks.iter())
+            .chain(self.renditions.iter())
             .filter_map(|state| {
                 Some((
                     u32::try_from(state.frame_size).ok()?,
@@ -959,7 +1026,8 @@ impl AudioRenditionEncoder {
             .collect()
     }
 
-    /// Encode a mixed program block once for all video renditions.
+    /// Encode a mixed program block once per opened program bit rate, for all
+    /// video renditions.
     ///
     /// # Errors
     /// Returns an error after finish or if encoder input is invalid.
@@ -973,7 +1041,11 @@ impl AudioRenditionEncoder {
                 "audio rendition encoder is finished".to_owned(),
             ));
         }
-        self.audio.encode_interleaved(samples, frames)
+        let mut packets = self.audio.encode_interleaved(samples, frames)?;
+        for rendition in &mut self.renditions {
+            packets.extend(rendition.encode_interleaved(samples, frames)?);
+        }
+        Ok(packets)
     }
 
     /// Encode one discrete track from a source block or matching silence.
@@ -1013,8 +1085,8 @@ impl AudioRenditionEncoder {
         }
         self.finished = true;
         let mut packets = self.audio.finish()?;
-        for track in &mut self.tracks {
-            packets.extend(track.finish()?);
+        for state in self.tracks.iter_mut().chain(&mut self.renditions) {
+            packets.extend(state.finish()?);
         }
         Ok(packets)
     }
@@ -4299,7 +4371,7 @@ mod tests {
 
     use ffmpeg_next as ffmpeg;
     use multiview_core::time::Rational;
-    use multiview_ffmpeg::{DecodedVideoFrame, StreamVideoDecoder};
+    use multiview_ffmpeg::{DecodedVideoFrame, StreamKind, StreamVideoDecoder};
 
     use super::{
         bound_live_report, prune_prior_live_segments, prune_prior_rendition_manifests_inactive,
@@ -5894,6 +5966,62 @@ mod tests {
         enc.encode_audio_interleaved(&[0.0; 2], 1).unwrap();
         assert_eq!(enc.finish().unwrap().last().unwrap().pts(), Some(1024));
         assert!(enc.finish().unwrap().is_empty());
+    }
+
+    /// #151: one mix, one encode per distinct bit rate, identical timestamps.
+    #[test]
+    fn program_audio_registry_renditions_share_the_clock_at_their_own_rates() {
+        let config = AudioEncodeConfig::aac(48_000, 2, 128_000);
+        let mut enc = super::AudioRenditionEncoder::new(&config).unwrap();
+        enc.open_tracks(1).unwrap();
+        enc.open_program_renditions(&[64_000, 192_000]).unwrap();
+        assert!(enc.open_program_renditions(&[96_000]).is_err(), "once");
+        assert_eq!(enc.program_bit_rates(), [128_000, 64_000, 192_000]);
+        assert_eq!(enc.program_streams().len(), 3);
+        assert_eq!(enc.watermark_streams(), [(1024, 48_000); 4]);
+
+        // Deterministic noise: every rate has something to spend bits on.
+        let mut state = 1_u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f32::from(i16::from_ne_bytes([
+                state.to_ne_bytes()[1],
+                state.to_ne_bytes()[2],
+            ])) / 131_072.0
+        };
+        let mut packets = Vec::new();
+        for _ in 0..200 {
+            let block: Vec<f32> = (0..960 * 2).map(|_| noise()).collect();
+            packets.extend(enc.encode_interleaved(&block, 960).unwrap());
+            packets.extend(enc.encode_track_interleaved(0, None, 960).unwrap());
+        }
+        packets.extend(enc.finish().unwrap());
+        assert!(enc.finish().unwrap().is_empty());
+
+        // Track 0 keeps its identity; the renditions follow every track.
+        let stream = |kind| -> (Vec<i64>, usize) {
+            let mine: Vec<_> = packets.iter().filter(|p| p.kind() == kind).collect();
+            (
+                mine.iter().map(|p| p.pts().unwrap()).collect(),
+                mine.iter().map(|p| p.len()).sum(),
+            )
+        };
+        let (clock, _) = stream(StreamKind::Audio);
+        assert!(clock.windows(2).all(|w| w[1] - w[0] == 1024));
+        assert_eq!(stream(StreamKind::AudioTrack(0)).0, clock);
+        for (kind, rate) in [
+            (StreamKind::Audio, 128_000),
+            (StreamKind::AudioTrack(1), 64_000),
+            (StreamKind::AudioTrack(2), 192_000),
+        ] {
+            let (pts, bytes) = stream(kind);
+            assert_eq!(pts, clock, "{rate}");
+            let measured = bytes * 8 * 48_000 / (pts.len() * 1024);
+            assert!(
+                measured.abs_diff(rate) < rate / 10,
+                "{measured} for {rate} bit/s"
+            );
+        }
     }
 
     /// ADR-0108 §5.2 Rule 1: an audio bus opened live at an arbitrary tick

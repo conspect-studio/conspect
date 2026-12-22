@@ -251,6 +251,9 @@ struct AudioEncoder {
     failed: Arc<AtomicBool>,
     /// One past the last sample offered to the worker.
     fed: u64,
+    /// The opened bit rate: an output never joins an encoder at another one
+    /// (its `AudioSpecificConfig` would not show the difference, #151).
+    bit_rate: usize,
     /// A private encoder that missed samples cannot be spliced to a peer.
     aligned: bool,
     #[cfg(test)]
@@ -431,6 +434,8 @@ pub(crate) type AudioTapCell = Arc<std::sync::Mutex<AudioTap>>;
 
 struct OutputAudio {
     choice: AudioChoice,
+    /// The AAC bit rate this output selected: its private buses open at it.
+    bit_rate: usize,
     /// The choice before the pending take's audio was installed (restored
     /// when that take is refused or superseded).
     restore: Option<AudioChoice>,
@@ -803,7 +808,6 @@ impl RoutedAudio {
             clock: SampleClock::new(config.sample_rate, cadence),
             cadence,
             channels: usize::from(config.channels),
-            config,
             program_config,
             route_gain,
             aliases: None,
@@ -811,6 +815,7 @@ impl RoutedAudio {
             outputs: (0..outputs)
                 .map(|_| OutputAudio {
                     choice: AudioChoice::Follow,
+                    bit_rate: config.bit_rate,
                     restore: None,
                     pending_change: None,
                     bus: None,
@@ -825,6 +830,7 @@ impl RoutedAudio {
                     inert: false,
                 })
                 .collect(),
+            config,
             steady: HashMap::new(),
             feed_tick: 0,
             live_workers: Arc::new(AtomicUsize::new(0)),
@@ -839,6 +845,13 @@ impl RoutedAudio {
             worker_hook: None,
             #[cfg(test)]
             encode_error: None,
+        }
+    }
+
+    /// Open output `output`'s private buses at `bit_rate` (#151).
+    pub(crate) fn set_bit_rate(&mut self, output: usize, bit_rate: usize) {
+        if let Some(o) = self.outputs.get_mut(output) {
+            o.bit_rate = bit_rate;
         }
     }
 
@@ -1120,7 +1133,7 @@ impl RoutedAudio {
             self.close_staged(output, false, dispatcher);
         }
         if self.outputs.get(output).is_some_and(|o| o.staged.is_none()) {
-            let Some(bus) = self.spawn_bus(tick, carried, dispatcher) else {
+            let Some(bus) = self.spawn_bus(output, tick, carried, dispatcher) else {
                 return AudioPrep::Failed;
             };
             if let Some(o) = self.outputs.get_mut(output) {
@@ -1195,7 +1208,7 @@ impl RoutedAudio {
         {
             return false;
         }
-        let Some(bus) = self.spawn_bus(tick, current, dispatcher) else {
+        let Some(bus) = self.spawn_bus(output, tick, current, dispatcher) else {
             return false;
         };
         let Some(o) = self.outputs.get_mut(output) else {
@@ -1205,16 +1218,22 @@ impl RoutedAudio {
         true
     }
 
-    /// Start one private bus (its dispatcher stage and encode thread) at
+    /// Start one private bus for `output` (its dispatcher stage and encode thread) at
     /// the grid boundary at or after `total_at(tick)`, carrying `current`.
     fn spawn_bus(
         &mut self,
+        output: usize,
         tick: u64,
         current: AudioSource,
         dispatcher: &mut RenditionDispatcher,
     ) -> Option<PrivateBus> {
         let start = grid_ceil(self.clock.total_at(tick), AAC_FRAME_SAMPLES);
         let start_i64 = i64::try_from(start).ok()?;
+        let config = AudioEncodeConfig {
+            bit_rate: self.outputs.get(output)?.bit_rate,
+            ..self.config.clone()
+        };
+        let bit_rate = config.bit_rate;
         let Some(permit) = WorkerPermit::acquire(&self.live_workers) else {
             self.counters.refused = self.counters.refused.saturating_add(1);
             return None;
@@ -1229,7 +1248,7 @@ impl RoutedAudio {
         let progress = Arc::new(crate::rendition_workers::WorkerProgress::default());
         let spawned = spawn_bus_worker(
             BusWorker {
-                config: self.config.clone(),
+                config,
                 start: start_i64,
                 stage: (key, generation),
                 events: self.events_tx.clone(),
@@ -1261,6 +1280,7 @@ impl RoutedAudio {
                 config_seen: ConfigState::Pending,
                 failed,
                 fed: start,
+                bit_rate,
                 aligned: true,
                 #[cfg(test)]
                 progress,
@@ -2494,6 +2514,7 @@ impl RoutedAudio {
         };
         let compatible = |a: &AudioEncoder, b: &AudioEncoder| {
             a.fed == b.fed
+                && a.bit_rate == b.bit_rate
                 && matches!((&a.config_seen, &b.config_seen),
                     (ConfigState::Known(Some(a)), ConfigState::Known(Some(b))) if a == b)
         };

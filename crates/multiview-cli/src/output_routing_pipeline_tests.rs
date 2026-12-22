@@ -1504,6 +1504,116 @@ fn outputs_at_one_format_share_a_base_encoder_at_that_size() {
     }
 }
 
+/// `(pts, bytes)` of every audio packet in an output's segments, by ffprobe.
+fn probe_audio_packets(dir: &std::path::Path) -> Vec<(i64, usize)> {
+    let mut segments: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            let number = path.file_name()?.to_str()?.strip_prefix("seg")?;
+            Some((number.strip_suffix(".ts")?.parse().ok()?, path))
+        })
+        .collect();
+    segments.sort();
+    assert!(segments.len() >= 3, "{segments:?}");
+    let mut packets = Vec::new();
+    for (_, path) in segments {
+        let out = std::process::Command::new("ffprobe")
+            // The CLI is the host's own build, not the libav this test links.
+            .env_remove("LD_LIBRARY_PATH")
+            .args(["-v", "error", "-select_streams", "a"])
+            .args(["-show_entries", "packet=pts,size", "-of", "json"])
+            .arg(&path)
+            .output()
+            .expect("spawn ffprobe");
+        assert!(out.status.success(), "ffprobe {}", path.display());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        for packet in doc["packets"].as_array().unwrap() {
+            packets.push((
+                packet["pts"].as_i64().unwrap(),
+                packet["size"].as_str().unwrap().parse().unwrap(),
+            ));
+        }
+    }
+    packets
+}
+
+/// #151 acceptance: outputs of one run carry the program mix at the bit rate
+/// each selected, on the same timestamps, measured from the written segments.
+#[test]
+fn each_output_carries_the_program_at_its_selected_bit_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("noise.ts");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "testsrc=size=64x64:rate=25:duration=10"])
+        .args(["-f", "lavfi", "-i"])
+        .arg("anoisesrc=color=white:sample_rate=48000:amplitude=0.3:seed=7:duration=10")
+        .args(["-c:v", "mpeg2video", "-pix_fmt", "yuv420p"])
+        .args(["-c:a", "aac", "-b:a", "256k", "-ac", "2"])
+        .arg(&clip)
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(made.success(), "ffmpeg fixture failed");
+
+    let root = dir.path().display().to_string();
+    let out2 = r#"[[outputs.slots.audio]]
+bitrate_kbps = 64
+[[outputs]]
+id = "out2"
+kind = "hls"
+path = "ROOT/c/index.m3u8"
+codec = "mpeg2video"
+segment_ms = 1000
+[[outputs.slots.audio]]
+bitrate_kbps = 192
+"#;
+    let doc = format!("{AUDIO_CONFIG}{out2}")
+        .replace(
+            "kind = \"bars\"",
+            &format!("kind = \"file\"\npath = \"{}\"", clip.display()),
+        )
+        .replace(
+            "include_in_program_bus = false",
+            "include_in_program_bus = true",
+        )
+        .replace("/tmp/multiview-routing-e2e/@", &root)
+        .replace("ROOT", &root)
+        .replace('@', "audio_rates");
+    let config = multiview_config::MultiviewConfig::load_from_toml(&doc).unwrap();
+    config.validate().unwrap();
+    let mut pipeline = Pipeline::build(&config).unwrap();
+    pipeline.enable_program_audio();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let report = runtime.block_on(Box::pin(pipeline.run_for(150))).unwrap();
+    assert_eq!(report.frames, 150);
+
+    let probed: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|out| probe_audio_packets(&dir.path().join(out)))
+        .collect();
+    let clock = |o: usize| probed[o].iter().map(|p| p.0).collect::<Vec<_>>();
+    assert_eq!(clock(0), clock(1));
+    assert_eq!(clock(0), clock(2));
+    // The source plays in real time: judge only the frames that carry it
+    // (a silent AAC frame is a few bytes), the same ones on every output.
+    let audible: Vec<usize> = (0..probed[0].len())
+        .filter(|&i| probed[0][i].1 >= 200)
+        .collect();
+    assert!(audible.len() >= 90, "{} audible frames", audible.len());
+    for (o, rate) in [(0, 128_000), (1, 64_000), (2, 192_000)] {
+        let bytes: usize = audible.iter().map(|&i| probed[o][i].1).sum();
+        let measured = bytes * 8 * 48_000 / (audible.len() * 1024);
+        assert!(
+            measured.abs_diff(rate) < rate / 5,
+            "output {o}: {measured} for {rate} bit/s"
+        );
+    }
+}
+
 /// #342: the base rendition key is (codec, width, height, bitrate, fit):
 /// equal formats and settings share, a different format or bit rate does not,
 /// and the canvas format declared explicitly is the canvas key.
