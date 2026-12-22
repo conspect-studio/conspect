@@ -206,7 +206,8 @@ def validate(expected_head=None):
 def environment():
     env = os.environ.copy()
     require('CARGO_TARGET_DIR' not in env, 'unset CARGO_TARGET_DIR: use only worktree-local targets')
-    require('CARGO_BUILD_TARGET_DIR' not in env, 'unset CARGO_BUILD_TARGET_DIR')
+    for name in ('CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR'):
+        require(name not in env, f'unset {name}')
     env.update(CARGO_BUILD_JOBS='2', CARGO_INCREMENTAL='0')
     return env
 
@@ -319,9 +320,18 @@ def run_command(command, log, env, timeout_seconds=600, sample=None):
     with log.open('wb') as output:
         output.write(f'target_bytes_before={before} timeout_seconds={timeout_seconds}\n'.encode())
         output.flush()
-        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=output,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
+        # A signal between the fork and the assignment would unwind past a build
+        # nobody holds: keep it until the cleanup below can stop that build.
+        spawning.append(None)
         try:
+            process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=output,
+                                       stderr=subprocess.STDOUT, start_new_session=True)
+        finally:
+            held = [number for number in spawning if number is not None]
+            spawning.clear()
+        try:
+            if held:
+                interrupted(held[0], None)
             while True:
                 remaining = timeout_seconds - (time.monotonic() - started)
                 require(remaining > 0, f'wall timeout after {timeout_seconds}s: {shlex.join(command)}; see {log}')
@@ -402,7 +412,14 @@ def execute_targeted(directory, command, env):
     print('Targeted run passed; NOT gate evidence and no push receipt.', flush=True)
 
 
+# Not empty while a build is being spawned: the signals received meanwhile.
+spawning = []
+
+
 def interrupted(number, _frame):
+    if spawning:
+        spawning.append(number)
+        return
     # Unwind through run_command, whose cleanup stops the build it started: that
     # build has its own session, so a signal to this process never reaches it.
     # A second signal must not interrupt the cleanup.

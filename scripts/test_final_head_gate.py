@@ -94,7 +94,7 @@ class GateTests(unittest.TestCase):
             env = gate.environment()
             self.assertEqual(env['CARGO_BUILD_JOBS'], '2')
             self.assertEqual(env['CARGO_INCREMENTAL'], '0')
-        for name in ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR'):
+        for name in ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR'):
             with patch.dict(gate.os.environ, {name: '/other-lane'}, clear=True):
                 with self.assertRaises(RuntimeError):
                     gate.environment()
@@ -269,6 +269,30 @@ class GateTests(unittest.TestCase):
             self.assertFalse((directory / 'variants.jsonl').exists())
             records = [json.loads(line) for line in (directory / 'targeted.jsonl').read_text().splitlines()]
             self.assertEqual([record['status'] for record in records], ['passed', 'failed'])
+
+    def test_signal_while_spawning_still_stops_the_new_child(self):
+        real, started = subprocess.Popen, []
+
+        def spawn_then_signal(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            # Delivered before run_command holds the process it must stop.
+            gate.signal.raise_signal(gate.signal.SIGTERM)
+            return started[0]
+
+        before = {name: gate.signal.getsignal(name) for name in gate.STOP_SIGNALS}
+        try:
+            with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp:
+                for name in gate.STOP_SIGNALS:
+                    gate.signal.signal(name, gate.interrupted)
+                with patch.object(gate, 'resources', return_value=0), patch.object(gate, 'target_bytes', return_value=0), patch.object(gate.subprocess, 'Popen', side_effect=spawn_then_signal):
+                    with self.assertRaisesRegex(RuntimeError, 'interrupted by SIGTERM'):
+                        gate.run_command(['sleep', '60'], pathlib.Path(tmp) / 'spawn.log', None)
+            self.assertIsNotNone(started[0].poll(), 'the new child was left running')
+        finally:
+            for name, handler in before.items():
+                gate.signal.signal(name, handler)
+            for process in started:
+                process.kill()
 
     def test_low_disk_and_large_target_prevent_a_targeted_child(self):
         with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp:

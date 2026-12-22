@@ -115,6 +115,8 @@ accepts uncommitted changes. A denial or failure exits non-zero, so `&&` stops.
 It is never gate evidence. Its record goes to `targeted.jsonl`, not `commands.jsonl`,
 and it writes no push receipt. It refuses options that move build output, a full
 workspace test, and `cargo test` without a package.
+Workspace-wide `check`, `clippy` and `build` are allowed: they are ordinary working
+commands, and the guard bounds them by the same floor, cap and time limit.
 
 **Boundary.** This is the entry point agents are instructed to use, not a sandbox.
 A `cargo` typed directly in a shell still starts without the guard. The lock covers
