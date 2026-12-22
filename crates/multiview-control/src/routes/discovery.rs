@@ -45,7 +45,7 @@ use crate::concurrency::{IdempotencyKey, Reservation};
 use crate::devices::broadcaster::DeviceBroadcaster;
 use crate::devices::discovery::{
     scan_service_types, DiscoveredService, DiscoveryBrowser, DiscoveryInventory, ScanAdmission,
-    DEFAULT_ENTRY_TTL, DEFAULT_SCAN_BUDGET,
+    ScanGate, ScanResults, DEFAULT_ENTRY_TTL, DEFAULT_SCAN_BUDGET,
 };
 use crate::error::{ControlError, ControlResult};
 use crate::realtime::CorrKey;
@@ -133,57 +133,159 @@ pub(crate) async fn scan_devices(
         Reservation::Fresh(op) => op,
     };
 
-    match state.discovery_scan_gate.begin(fresh.clone()) {
-        ScanAdmission::Attached(running) => {
-            // Single-flight: a scan is already running. Attach — answer with
-            // the RUNNING scan's operation id (its device.discovered rows are
-            // the rows this caller will see) and never start a second,
-            // mutually-destructive browse. The fresh reservation is re-pointed
-            // at the running op so a replay of this key also answers with the
-            // operation that actually executed.
-            state
-                .idempotency
-                .rebind(idem.0.as_deref(), &fresh, running.clone());
-            Ok(scan_accepted(&running, service_types, budget))
-        }
-        ScanAdmission::Started(guard) => {
-            // Window-correlate every device.discovered row this scan publishes
-            // (engine seq after the fence) to this operation id (ADR-RT007).
-            // Recorded BEFORE the scan task spawns, so no row can be published
-            // ahead of its correlation.
-            let from_seq = state.engine.events.sequence();
-            state
-                .corr
-                .record_window(CorrKey::Discovery, fresh.clone(), from_seq);
+    // Single-flight: when a scan already runs, answer with the RUNNING scan's
+    // operation id (its device.discovered rows are the rows this caller will
+    // see) and never start a second, mutually-destructive browse. The fresh
+    // reservation is re-pointed at the running op so a replay of this key also
+    // answers with the operation that actually executed.
+    let (running, _rows) = Scanner::of(&state).begin(fresh.clone());
+    if running != fresh {
+        state
+            .idempotency
+            .rebind(idem.0.as_deref(), &fresh, running.clone());
+    }
+    Ok(scan_accepted(&running, service_types, budget))
+}
 
-            // The browse runs off the request path on a bounded control-plane
-            // task. It publishes via the engine's non-blocking drop-oldest
-            // broadcast and writes the bounded inventory — it never awaits a
-            // client (invariant #10).
-            let inventory = Arc::clone(&state.discovery);
-            let browser = Arc::clone(&state.discovery_browser);
-            let broadcaster =
-                DeviceBroadcaster::new(Arc::clone(&state.engine), Arc::clone(&state.device_status));
-            let scan_types = service_types.clone();
-            tokio::spawn(async move {
-                run_scan(
-                    inventory,
-                    browser,
-                    broadcaster,
-                    scan_types,
-                    budget,
-                    zowietek,
-                    domain,
-                )
-                .await;
-                // The guard clears the single-flight slot when this task ends
-                // (drop runs even if the task is cancelled), so the next POST
-                // can start a fresh browse.
-                drop(guard);
-            });
+/// The control-plane parts one scan needs, without the whole [`AppState`]: a
+/// live cast session keeps one to find its receiver again, and must not keep
+/// the session and stream stores alive.
+#[derive(Clone)]
+pub(crate) struct Scanner {
+    pub(crate) inventory: Arc<DiscoveryInventory>,
+    browser: Arc<dyn DiscoveryBrowser>,
+    gate: Arc<ScanGate>,
+    pub(crate) config: Arc<multiview_config::DiscoveryConfig>,
+    broadcaster: DeviceBroadcaster,
+    engine:
+        Arc<multiview_engine::EnginePublisher<crate::EngineStateSnapshot, multiview_events::Event>>,
+    corr: Arc<crate::realtime::CorrRegistry>,
+}
 
-            Ok(scan_accepted(&fresh, service_types, budget))
+impl Scanner {
+    pub(crate) fn of(state: &AppState) -> Self {
+        Self {
+            inventory: Arc::clone(&state.discovery),
+            browser: Arc::clone(&state.discovery_browser),
+            gate: Arc::clone(&state.discovery_scan_gate),
+            config: Arc::clone(&state.discovery_config),
+            broadcaster: DeviceBroadcaster::new(
+                Arc::clone(&state.engine),
+                Arc::clone(&state.device_status),
+            ),
+            engine: Arc::clone(&state.engine),
+            corr: Arc::clone(&state.corr),
         }
+    }
+
+    /// Start the scan `op`, or attach to the running one. Returns the
+    /// operation id of the scan that runs and where its rows arrive.
+    fn begin(&self, op: OperationId) -> (OperationId, ScanResults) {
+        let guard = match self.gate.begin(op.clone()) {
+            ScanAdmission::Attached(running, results) => return (running, results),
+            ScanAdmission::Started(guard) => guard,
+        };
+        let results = guard.results();
+        // Window-correlate every device.discovered row this scan publishes
+        // (engine seq after the fence) to this operation id (ADR-RT007).
+        // Recorded BEFORE the scan task spawns, so no row can be published
+        // ahead of its correlation.
+        self.corr.record_window(
+            CorrKey::Discovery,
+            op.clone(),
+            self.engine.events.sequence(),
+        );
+        // The browse runs off the request path on a bounded control-plane
+        // task. It publishes via the engine's non-blocking drop-oldest
+        // broadcast and writes the bounded inventory — it never awaits a
+        // client (invariant #10). Completing (or dropping) the guard clears
+        // the single-flight slot, so the next request can browse afresh.
+        let scanner = self.clone();
+        tokio::spawn(async move {
+            let rows = scanner.run().await;
+            guard.complete(rows);
+        });
+        (op, results)
+    }
+
+    /// The rows of one scan that ends after this call: a new one, or the
+    /// running one. `None` when it did not complete within its budget.
+    pub(crate) async fn fresh_rows(&self) -> Option<Arc<Vec<DiscoveredService>>> {
+        let (_, mut results) = self.begin(OperationId::new());
+        // The browse must respect its budget; the slack covers scheduling. An
+        // unresponsive browse keeps the slot but never holds this caller.
+        let rows = tokio::time::timeout(
+            DEFAULT_SCAN_BUDGET + Duration::from_secs(2),
+            results.wait_for(Option::is_some),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .clone();
+        rows
+    }
+
+    /// Run one bounded browse: classify each found service into the untrusted
+    /// inventory and publish a `device.discovered` event for it.
+    ///
+    /// The operator-configured zowietek-control service type (the `[discovery]`
+    /// config section) is the only way a service is ever
+    /// classified `zowietek-control`.
+    ///
+    /// `domain` is the observing node's operator-declared discovery domain
+    /// (ADR-W026). This one local-config value stamps BOTH the realtime
+    /// `device.discovered` event and its REST inventory row; it is never read from
+    /// responder-controlled `raw`, so the two surfaces cannot disagree and a
+    /// discovered device cannot assert its own authorization scope.
+    ///
+    /// The browser's `browse` is potentially blocking (the `mdns-sd` daemon delivers
+    /// over channels the interleaved drain consumes for the budget), so it runs on a
+    /// blocking thread — this keeps the async runtime free and, crucially, off the
+    /// engine path. Every write here is to bounded control-plane state or the
+    /// non-blocking broadcast (invariant #10).
+    async fn run(&self) -> Vec<DiscoveredService> {
+        let configured_zowietek = self.config.zowietek_service_type.clone();
+        let domain = self.config.domain.clone();
+        let service_types = scan_service_types(
+            configured_zowietek.as_deref(),
+            &self.config.extra_service_types,
+        );
+        let browser = Arc::clone(&self.browser);
+        let found = tokio::task::spawn_blocking(move || {
+            browser.browse(&service_types, DEFAULT_SCAN_BUDGET)
+        })
+        .await
+        .unwrap_or_default();
+        let expires_at = Instant::now() + DEFAULT_ENTRY_TTL;
+        let mut rows: Vec<DiscoveredService> = Vec::new();
+        for raw in &found {
+            let service = DiscoveredService::from_raw(
+                raw,
+                configured_zowietek.as_deref(),
+                expires_at,
+                domain.clone(),
+            );
+            // Publish the untrusted row first (so a realtime client sees it), then
+            // record it in the inventory the GET reads. The event and the row are
+            // stamped with the SAME `domain` value (once from local config), so the
+            // realtime and REST surfaces can never disagree on scope.
+            let primary = service.primary();
+            self.broadcaster.discovered(
+                service.driver_kind.as_str(),
+                &primary.address,
+                primary.family,
+                Some(service.name.clone()),
+                service.domain.clone(),
+            );
+            self.inventory.upsert(service.clone());
+            // A browse resolves one service repeatedly as its records arrive: the
+            // last answer wins. Two responders that share an instance name but
+            // advertise different ids stay separate, so a caller can see it
+            // (other records, such as a status, change on one display).
+            rows.retain(|row| row.key != service.key || row.ids().ne(service.ids()));
+            rows.push(service);
+        }
+        rows
     }
 }
 
@@ -199,60 +301,6 @@ fn scan_accepted(op: &OperationId, service_types: Vec<String>, budget: Duration)
             .to_owned(),
     };
     (StatusCode::ACCEPTED, Json(body)).into_response()
-}
-
-/// Run one bounded browse: classify each found service into the untrusted
-/// inventory and publish a `device.discovered` event for it.
-///
-/// `configured_zowietek` is the operator-configured zowietek-control service
-/// type (the `[discovery]` config section) — the only way a service is ever
-/// classified `zowietek-control`.
-///
-/// `domain` is the observing node's operator-declared discovery domain
-/// (ADR-W026). This one local-config value stamps BOTH the realtime
-/// `device.discovered` event and its REST inventory row; it is never read from
-/// responder-controlled `raw`, so the two surfaces cannot disagree and a
-/// discovered device cannot assert its own authorization scope.
-///
-/// The browser's `browse` is potentially blocking (the `mdns-sd` daemon delivers
-/// over channels the interleaved drain consumes for the budget), so it runs on a
-/// blocking thread — this keeps the async runtime free and, crucially, off the
-/// engine path. Every write here is to bounded control-plane state or the
-/// non-blocking broadcast (invariant #10).
-async fn run_scan(
-    inventory: Arc<DiscoveryInventory>,
-    browser: Arc<dyn DiscoveryBrowser>,
-    broadcaster: DeviceBroadcaster,
-    service_types: Vec<String>,
-    budget: Duration,
-    configured_zowietek: Option<String>,
-    domain: Option<String>,
-) {
-    let found = tokio::task::spawn_blocking(move || browser.browse(&service_types, budget))
-        .await
-        .unwrap_or_default();
-    let expires_at = Instant::now() + DEFAULT_ENTRY_TTL;
-    for raw in &found {
-        let service = DiscoveredService::from_raw(
-            raw,
-            configured_zowietek.as_deref(),
-            expires_at,
-            domain.clone(),
-        );
-        // Publish the untrusted row first (so a realtime client sees it), then
-        // record it in the inventory the GET reads. The event and the row are
-        // stamped with the SAME `domain` value (once from local config), so the
-        // realtime and REST surfaces can never disagree on scope.
-        let primary = service.primary();
-        broadcaster.discovered(
-            service.driver_kind.as_str(),
-            &primary.address,
-            primary.family,
-            Some(service.name.clone()),
-            service.domain.clone(),
-        );
-        inventory.upsert(service);
-    }
 }
 
 /// `GET /api/v1/discovery/devices` — the current untrusted inventory snapshot

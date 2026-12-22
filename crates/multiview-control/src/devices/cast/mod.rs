@@ -35,3 +35,13 @@ pub mod protocol;
 pub mod runtime;
 pub mod session;
 pub mod store;
+
+/// Whether two `(receiver id, address)` pairs mean one display. Two known
+/// identities decide alone: an address moves between displays, so a remembered
+/// one must not block the display that has it now.
+fn same_display(a: (Option<&str>, &str), b: (Option<&str>, &str)) -> bool {
+    match (a.0, b.0) {
+        (Some(a), Some(b)) => a == b,
+        _ => media::split_authority(a.1) == media::split_authority(b.1),
+    }
+}

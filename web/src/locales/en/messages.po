@@ -7241,6 +7241,10 @@ msgstr "Identify"
 msgid "Identify requested"
 msgstr "Identify requested"
 
+#: src/pages/CastPage.tsx
+msgid "Identity conflict"
+msgstr "Identity conflict"
+
 #: src/pages/FillRefreshStatus.tsx
 msgid "idle"
 msgstr "idle"

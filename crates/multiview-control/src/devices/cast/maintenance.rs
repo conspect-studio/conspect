@@ -1,7 +1,8 @@
 //! Durable desired Cast casts ("intents") plus in-memory retry info.
 //!
 //! Intents persist to `<dir>/cast-intents.json` (atomic, `0600`, fsynced).
-//! Nothing secret is stored: only id, owning key id, address, name and feed.
+//! Nothing secret is stored: only id, owning key id, address, receiver id, name
+//! and feed.
 //! File I/O runs on the blocking pool behind an async single-writer lock; the
 //! sync state lock is never held across I/O.
 
@@ -21,8 +22,13 @@ pub struct Intent {
     pub id: String,
     /// Owning API key id.
     pub owner: String,
-    /// Device address.
+    /// Device address. With a `receiver_id` this is only where the display was
+    /// when the assignment was made; it is never dialled again unresolved.
     pub address: String,
+    /// The stable receiver id. Absent in older and address-only assignments,
+    /// which keep their address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_id: Option<String>,
     /// Optional friendly name.
     pub name: Option<String>,
     /// Feed being cast.
@@ -150,8 +156,10 @@ impl Maintenance {
                 .ok_or_else(|| Error::other("cast intents store not loaded"))?;
             if s.intents.iter().any(|i| {
                 i.id == intent.id
-                    || super::media::split_authority(&i.address)
-                        == super::media::split_authority(&intent.address)
+                    || super::same_display(
+                        (i.receiver_id.as_deref(), &i.address),
+                        (intent.receiver_id.as_deref(), &intent.address),
+                    )
             }) {
                 return Err(Error::new(
                     ErrorKind::AlreadyExists,
@@ -262,6 +270,7 @@ mod tests {
             owner: "k".into(),
             prior_media: None,
             limit_to_720p: false,
+            receiver_id: None,
             address: format!("10.0.0.{n}"),
             name: None,
             feed: multiview_config::VideoFeed::Source("cam".into()),

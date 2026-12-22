@@ -166,6 +166,65 @@ pub type PlayerStateHook = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 /// actor task: cheap and non-blocking.
 pub type MaintenanceHook = Arc<dyn Fn(u32, u64, &str) + Send + Sync>;
 
+/// Where one resolved receiver answers now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverEndpoint {
+    /// The preferred authority (IPv6 first).
+    pub address: String,
+    /// An IPv4 authority of the **same** advertisement, dialled only when the
+    /// preferred one refuses the connection.
+    pub fallback: Option<String>,
+}
+
+/// Finds a receiver by its stable identity on the network **now**. `None`
+/// when it is absent, ambiguous or no longer visible to the session's owner.
+pub type ReceiverResolver = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<ReceiverEndpoint>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Binds a session to a receiver identity instead of an address.
+#[derive(Clone)]
+pub struct ReceiverBinding {
+    /// Where the receiver was when the session started.
+    pub endpoint: ReceiverEndpoint,
+    /// Runs before **every** reconnect: an address can belong to another
+    /// display by then, so the previous one is never dialled again unproven.
+    pub resolver: ReceiverResolver,
+}
+
+impl std::fmt::Debug for ReceiverBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiverBinding")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for ReceiverBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint && Arc::ptr_eq(&self.resolver, &other.resolver)
+    }
+}
+
+impl Eq for ReceiverBinding {}
+
+/// Observes the authority an identity-bound session connected to. Runs on the
+/// actor task: cheap and non-blocking.
+pub type AddressHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// An identity-bound actor's dial state.
+struct BoundReceiver {
+    /// The start endpoint, consumed by the first dial.
+    first: Option<ReceiverEndpoint>,
+    resolver: ReceiverResolver,
+    connected: AddressHook,
+    /// Consecutive dials that found or reached no receiver: each costs a
+    /// network scan, so the pause between them grows.
+    failures: u32,
+}
+
 pub(crate) fn media_fingerprint(url: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(url.as_bytes()).into()
@@ -284,6 +343,8 @@ pub struct CastSessionActor<C: CastConnector> {
     connector: C,
     /// The device authority dialled on (re)connect (`host[:port]`).
     authority: String,
+    /// Set when the session is bound to a receiver identity.
+    receiver: Option<BoundReceiver>,
     media: CastMediaTarget,
     broadcaster: DeviceBroadcaster,
     lifecycle: DeviceLifecycle,
@@ -353,6 +414,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             device_id: device_id.to_owned(),
             connector,
             authority: authority.to_owned(),
+            receiver: None,
             media,
             broadcaster,
             lifecycle: DeviceLifecycle::new(),
@@ -378,6 +440,51 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             prior_media: None,
             retry_reason: None,
         }
+    }
+
+    /// Bind the session to a receiver identity: the first dial uses
+    /// `binding.endpoint`, every later one asks the resolver again.
+    /// `connected` observes the authority in use.
+    #[must_use]
+    pub fn with_receiver(mut self, binding: ReceiverBinding, connected: AddressHook) -> Self {
+        self.receiver = Some(BoundReceiver {
+            first: Some(binding.endpoint),
+            resolver: binding.resolver,
+            connected,
+            failures: 0,
+        });
+        self
+    }
+
+    /// Open the management channel: the configured authority, or for a bound
+    /// session wherever its receiver is now.
+    async fn dial(&mut self) -> Result<C::Channel, CastChannelError> {
+        let Some(receiver) = self.receiver.as_mut() else {
+            return self.connector.connect(&self.authority).await;
+        };
+        // Counted until a channel opens.
+        receiver.failures = receiver.failures.saturating_add(1);
+        let endpoint = if let Some(first) = receiver.first.take() {
+            first
+        } else {
+            (receiver.resolver)()
+                .await
+                .ok_or_else(|| CastChannelError::new("the receiver identity did not resolve"))?
+        };
+        let (channel, address) = match self.connector.connect(&endpoint.address).await {
+            Ok(channel) => (channel, endpoint.address),
+            Err(err) => {
+                let Some(fallback) = endpoint.fallback else {
+                    return Err(err);
+                };
+                tracing::debug!(device = %self.device_id, error = %err, "cast IPv6 connect refused; trying IPv4");
+                (self.connector.connect(&fallback).await?, fallback)
+            }
+        };
+        receiver.failures = 0;
+        (receiver.connected)(&address);
+        self.authority = address;
+        Ok(channel)
     }
 
     /// Opt in to maintained mode: the actor keeps retrying forever on the
@@ -410,7 +517,16 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// maintained mode the next ladder step (reported through the hook).
     fn retry_delay(&mut self) -> Duration {
         let Some(hook) = self.maintenance.clone() else {
-            return self.config.reconnect_delay;
+            // Normally 5, 10, 20, 40, 60 s while a bound receiver is missing.
+            let step = self
+                .receiver
+                .as_ref()
+                .map_or(0, |r| r.failures.saturating_sub(1).min(4));
+            return self
+                .config
+                .reconnect_delay
+                .saturating_mul(1 << step)
+                .min(Duration::from_secs(60).max(self.config.reconnect_delay));
         };
         self.failures = self.failures.saturating_add(1);
         let idx = usize::try_from(self.failures - 1)
@@ -644,7 +760,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// channel only (CONNECT, heartbeat) and stays DEGRADED — it never
     /// re-LAUNCHes over the other sender's session (ADR-M011).
     pub async fn connect_step(&mut self) -> PollerStep {
-        let mut channel = match self.connector.connect(&self.authority).await {
+        let mut channel = match self.dial().await {
             Ok(channel) => channel,
             Err(err) => {
                 tracing::debug!(

@@ -66,6 +66,11 @@ pub struct CastSessionRecord {
     pub name: Option<String>,
     /// The device authority dialled (`host[:port]`, IPv6 bracketed).
     pub address: String,
+    /// The stable receiver id the session is bound to. `None`: bound to
+    /// `address` alone.
+    pub receiver_id: Option<String>,
+    /// How a bound session finds its receiver again.
+    pub receiver: Option<super::session::ReceiverBinding>,
     /// The output id whose rendition the session casts.
     pub output: String,
     /// The device-reachable media URL the session LOADs; for a cast stream
@@ -124,8 +129,10 @@ impl CastSessionStore {
         let mut rows = self.lock();
         if rows.values().any(|r| {
             (record.stream_id.is_some() && r.stream_id == record.stream_id)
-                || super::media::split_authority(&r.address)
-                    == super::media::split_authority(&record.address)
+                || super::same_display(
+                    (r.receiver_id.as_deref(), &r.address),
+                    (record.receiver_id.as_deref(), &record.address),
+                )
         }) {
             return false;
         }
@@ -211,6 +218,18 @@ impl CastSessionStore {
             }
             record.idle_reason = idle_reason.map(str::to_owned);
         }
+    }
+
+    /// Record where a bound session's receiver is now.
+    pub(crate) fn set_address(&self, id: &str, address: &str) {
+        if let Some(record) = self.lock().get_mut(id) {
+            address.clone_into(&mut record.address);
+        }
+    }
+
+    /// The receiver identity binding of session `id`.
+    pub(crate) fn receiver_of(&self, id: &str) -> Option<super::session::ReceiverBinding> {
+        self.lock().get(id).and_then(|r| r.receiver.clone())
     }
 
     /// The launch override of session `id` (a cast stream session).

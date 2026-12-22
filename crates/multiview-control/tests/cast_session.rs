@@ -1514,3 +1514,155 @@ async fn restart_reloads_only_the_prior_accepted_url_and_never_a_foreign_show() 
         assert_eq!(count_sent(&sent, "STOP"), 0);
     }
 }
+
+/// Hands out scripted channels only at `open` addresses and logs every dial.
+struct Network {
+    open: Vec<&'static str>,
+    dials: Arc<std::sync::Mutex<Vec<String>>>,
+    scripts: std::sync::Mutex<std::collections::VecDeque<Vec<ScriptedInbound>>>,
+}
+
+impl multiview_control::devices::cast::session::CastConnector for Network {
+    type Channel = ScriptedChannel;
+
+    async fn connect(
+        &self,
+        authority: &str,
+    ) -> Result<ScriptedChannel, multiview_control::devices::cast::session::CastChannelError> {
+        self.dials.lock().unwrap().push(authority.to_owned());
+        let script = if self.open.contains(&authority) {
+            self.scripts.lock().unwrap().pop_front()
+        } else {
+            None
+        };
+        script
+            .map(|script| ScriptedChannel::new(script).0)
+            .ok_or_else(|| {
+                multiview_control::devices::cast::session::CastChannelError::new("refused")
+            })
+    }
+}
+
+type Answers = Vec<Option<(&'static str, Option<&'static str>)>>;
+
+/// An actor bound to a receiver: `first` where it started, `answers` what each
+/// later resolution finds (then nothing). Returns the dials, the resolution
+/// count and the connected addresses.
+#[allow(clippy::type_complexity)]
+fn bound(
+    first: (&str, Option<&str>),
+    answers: Answers,
+    open: Vec<&'static str>,
+    scripts: Vec<Vec<ScriptedInbound>>,
+) -> (
+    CastSessionActor<Network>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use multiview_control::devices::cast::session::{ReceiverBinding, ReceiverEndpoint};
+    let endpoint = |(address, fallback): (&str, Option<&str>)| ReceiverEndpoint {
+        address: address.to_owned(),
+        fallback: fallback.map(str::to_owned),
+    };
+    let (_engine, b) = broadcaster();
+    let dials = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let connected = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let answers: Vec<_> = answers.into_iter().map(|a| a.map(endpoint)).collect();
+    let (count, sink) = (Arc::clone(&lookups), Arc::clone(&connected));
+    let actor = CastSessionActor::new(
+        "cast-1",
+        Network {
+            open,
+            dials: Arc::clone(&dials),
+            scripts: std::sync::Mutex::new(scripts.into()),
+        },
+        first.0,
+        media(),
+        b,
+        CastSessionConfig::default(),
+    )
+    .with_receiver(
+        ReceiverBinding {
+            endpoint: endpoint(first),
+            resolver: Arc::new(move || {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = answers.get(n).cloned().flatten();
+                Box::pin(async move { answer })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+            }),
+        },
+        Arc::new(move |address| sink.lock().unwrap().push(address.to_owned())),
+    );
+    (actor, dials, lookups, connected)
+}
+
+fn playing_then(end: ScriptedInbound) -> Vec<ScriptedInbound> {
+    vec![
+        ScriptedInbound::Frame(receiver_status_with_app()),
+        ScriptedInbound::Frame(media_status("PLAYING", None)),
+        end,
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bound_session_follows_its_receiver_and_never_redials_the_old_address() {
+    let (old, new) = ("[2001:db8::1]:8009", "[2001:db8::2]:8009");
+    // The old address still answers: it belongs to another display now.
+    let (actor, dials, lookups, connected) = bound(
+        (old, None),
+        vec![Some((new, None))],
+        vec![old, new],
+        vec![
+            playing_then(ScriptedInbound::Drop),
+            playing_then(ScriptedInbound::Hang),
+        ],
+    );
+    let handle = actor.spawn();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(*dials.lock().unwrap(), [old, new]);
+    assert_eq!(*connected.lock().unwrap(), [old, new]);
+    assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_receiver_is_searched_on_a_growing_pause_without_any_dial() {
+    let old = "[2001:db8::1]:8009";
+    let (actor, dials, lookups, _) = bound(
+        (old, None),
+        vec![],
+        vec![old],
+        vec![playing_then(ScriptedInbound::Drop)],
+    );
+    let handle = actor.spawn();
+    // Lost at 0 s; searched at 5, 10, 20, 40, 80 and 140 s.
+    tokio::time::sleep(Duration::from_secs(145)).await;
+    assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(*dials.lock().unwrap(), [old]);
+    drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv4_is_tried_only_after_ipv6_refuses() {
+    let (v6, v4) = ("[2001:db8::1]:8009", "192.0.2.1:8009");
+    let (mut actor, dials, _, connected) = bound(
+        (v6, Some(v4)),
+        vec![],
+        vec![v4],
+        vec![playing_then(ScriptedInbound::Hang)],
+    );
+    assert_eq!(actor.connect_step().await, PollerStep::Online);
+    assert_eq!(*dials.lock().unwrap(), [v6, v4]);
+    assert_eq!(*connected.lock().unwrap(), [v4]);
+
+    let (mut actor, dials, _, _) = bound(
+        (v6, Some(v4)),
+        vec![],
+        vec![v6, v4],
+        vec![playing_then(ScriptedInbound::Hang)],
+    );
+    assert_eq!(actor.connect_step().await, PollerStep::Online);
+    assert_eq!(*dials.lock().unwrap(), [v6]);
+}

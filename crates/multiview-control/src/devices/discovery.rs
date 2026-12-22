@@ -393,6 +393,22 @@ impl DiscoveredService {
     fn is_expired(&self, now: Instant) -> bool {
         self.expires_at.is_some_and(|deadline| now >= deadline)
     }
+
+    /// The values of the advertised `id` TXT records.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.txt
+            .iter()
+            .filter(|t| t.key.eq_ignore_ascii_case("id"))
+            .map(|t| t.value.as_str())
+    }
+
+    /// Whether a scan recorded this row within `window` before `now`
+    /// (monotonic: derived from the TTL deadline, not the wall clock).
+    pub(crate) fn seen_within(&self, window: Duration, now: Instant) -> bool {
+        let remaining = DEFAULT_ENTRY_TTL.saturating_sub(window);
+        self.expires_at
+            .is_some_and(|deadline| deadline.saturating_duration_since(now) >= remaining)
+    }
 }
 
 /// Order resolved addresses **AAAA-first** (IPv6 lead, IPv4 legacy) into
@@ -732,9 +748,13 @@ where
 /// one LAN browse runs at any time.
 #[derive(Debug, Default)]
 pub struct ScanGate {
-    /// The operation id of the running scan, if any.
-    running: Mutex<Option<OperationId>>,
+    /// The running scan, if any: its operation id and where its rows arrive.
+    running: Mutex<Option<(OperationId, ScanResults)>>,
 }
+
+/// The rows **one** scan observed: `None` until it completes. The sender is
+/// dropped without a value when the scan is cancelled or unwinds.
+pub type ScanResults = tokio::sync::watch::Receiver<Option<Arc<Vec<DiscoveredService>>>>;
 
 /// The outcome of asking the [`ScanGate`] to admit a scan.
 #[derive(Debug)]
@@ -745,8 +765,8 @@ pub enum ScanAdmission {
     /// discovery).
     Started(ScanGuard),
     /// A scan is already running: answer with **its** operation id and do not
-    /// browse again.
-    Attached(OperationId),
+    /// browse again. Its rows arrive on the attached results.
+    Attached(OperationId, ScanResults),
 }
 
 impl ScanGate {
@@ -760,13 +780,15 @@ impl ScanGate {
     #[must_use]
     pub fn begin(self: &Arc<Self>, op: OperationId) -> ScanAdmission {
         let mut slot = self.lock();
-        if let Some(running) = slot.as_ref() {
-            return ScanAdmission::Attached(running.clone());
+        if let Some((running, results)) = slot.as_ref() {
+            return ScanAdmission::Attached(running.clone(), results.clone());
         }
-        *slot = Some(op.clone());
+        let (rows, results) = tokio::sync::watch::channel(None);
+        *slot = Some((op.clone(), results));
         ScanAdmission::Started(ScanGuard {
             gate: Arc::clone(self),
             op,
+            rows,
         })
     }
 
@@ -774,14 +796,14 @@ impl ScanGate {
     /// claim is never erased by a stale guard).
     fn finish(&self, op: &OperationId) {
         let mut slot = self.lock();
-        if slot.as_ref() == Some(op) {
+        if slot.as_ref().is_some_and(|(running, _)| running == op) {
             *slot = None;
         }
     }
 
     /// Lock the slot, recovering from a poisoned lock (a panic elsewhere must
     /// not wedge discovery).
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<OperationId>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(OperationId, ScanResults)>> {
         match self.running.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -795,6 +817,20 @@ impl ScanGate {
 pub struct ScanGuard {
     gate: Arc<ScanGate>,
     op: OperationId,
+    rows: tokio::sync::watch::Sender<Option<Arc<Vec<DiscoveredService>>>>,
+}
+
+impl ScanGuard {
+    /// Where this scan's rows arrive.
+    #[must_use]
+    pub fn results(&self) -> ScanResults {
+        self.rows.subscribe()
+    }
+
+    /// Hand the observed rows to every waiter and end the scan.
+    pub fn complete(self, rows: Vec<DiscoveredService>) {
+        self.rows.send_replace(Some(Arc::new(rows)));
+    }
 }
 
 impl Drop for ScanGuard {

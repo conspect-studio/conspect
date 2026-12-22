@@ -1,6 +1,6 @@
 //! Durable assignments are not durable media grants. Re-authorize each mint.
 use super::{
-    doc, public_base, register_stream_session, screen_cast_dial_target, Action, AppState,
+    doc, public_base, receiver, register_stream_session, screen_cast_dial_target, Action, AppState,
     CastSessionDoc, CastSessionRecord, ControlError, ControlResult, Principal, Response,
     StartCastSessionRequest,
 };
@@ -39,7 +39,7 @@ pub(super) async fn create(
     state: AppState,
     principal: Principal,
     origin: AuthOrigin,
-    request: StartCastSessionRequest,
+    mut request: StartCastSessionRequest,
 ) -> ControlResult<Response> {
     if request.handoff_stream.is_some()
         || request.receiver_session.is_some()
@@ -59,13 +59,17 @@ pub(super) async fn create(
             ))
         }
     };
-    screen_cast_dial_target(&request.address, &state.dial_policy).await?;
+    let target = receiver::bind(&state, &principal, origin, &mut request).await?;
     let intent = Intent {
         id: format!("cast-session-{}", uuid::Uuid::new_v4()),
         owner,
         prior_media: None,
-        limit_to_720p: requires_720p_ceiling(&state, &principal, &request.address),
+        limit_to_720p: target.as_ref().map_or_else(
+            || requires_720p_ceiling(&state, &principal, &request.address),
+            |t| t.limit_to_720p,
+        ),
         address: request.address,
+        receiver_id: request.receiver_id,
         name: request.name,
         feed: request.feed.ok_or_else(unavailable)?,
     };
@@ -88,7 +92,7 @@ pub(super) async fn create(
                 "Cannot save display. Check existing assignments and storage.".into(),
             )
         })?;
-        let result = activate(&state, &intent).await;
+        let result = activate(&state, &intent, target).await;
         if !matches!(&result,Ok(response) if response.status().is_success()) {
             store.remove(&intent.id).await.map_err(|_| {
                 ControlError::Conflict(
@@ -102,18 +106,31 @@ pub(super) async fn create(
     .map_err(|_| unavailable())?
 }
 
-async fn activate(state: &AppState, intent: &Intent) -> ControlResult<Response> {
-    let (principal, origin) = if intent.owner == "local" && state.auth_disabled {
-        (Principal::local_admin(), AuthOrigin::LocalAdmin)
-    } else {
-        let key = intent.owner.strip_prefix("key:").ok_or_else(unavailable)?;
-        let principal = state
-            .api_keys
-            .principal_for_key(key)
-            .filter(Principal::is_global)
-            .ok_or_else(unavailable)?;
-        (principal, AuthOrigin::ApiKey)
-    };
+/// The assignment's owner under its CURRENT grants.
+fn owner(state: &AppState, intent: &Intent) -> ControlResult<(Principal, AuthOrigin)> {
+    if intent.owner == "local" && state.auth_disabled {
+        return Ok((Principal::local_admin(), AuthOrigin::LocalAdmin));
+    }
+    let key = intent.owner.strip_prefix("key:").ok_or_else(unavailable)?;
+    let principal = state
+        .api_keys
+        .principal_for_key(key)
+        .filter(Principal::is_global)
+        .ok_or_else(unavailable)?;
+    Ok((principal, AuthOrigin::ApiKey))
+}
+
+/// Start the assignment. `target` is where its receiver is now; an assignment
+/// with a receiver id has no other address to use.
+async fn activate(
+    state: &AppState,
+    intent: &Intent,
+    target: Option<receiver::Target>,
+) -> ControlResult<Response> {
+    if intent.receiver_id.is_some() && target.is_none() {
+        return Err(unavailable());
+    }
+    let (principal, origin) = owner(state, intent)?;
     principal.role.require(Action::Write)?;
     crate::auth::authorize_object(&principal, &intent.id)?;
     let base = match public_base(state) {
@@ -131,7 +148,11 @@ async fn activate(state: &AppState, intent: &Intent) -> ControlResult<Response> 
             &principal,
             origin,
             &create,
-            intent.limit_to_720p || requires_720p_ceiling(state, &principal, &intent.address),
+            intent.limit_to_720p
+                || target.as_ref().map_or_else(
+                    || requires_720p_ceiling(state, &principal, &intent.address),
+                    |t| t.limit_to_720p,
+                ),
         ),
     )
     .await
@@ -142,7 +163,11 @@ async fn activate(state: &AppState, intent: &Intent) -> ControlResult<Response> 
     };
     let request = StartCastSessionRequest {
         maintain: true,
-        address: intent.address.clone(),
+        address: target.as_ref().map_or_else(
+            || intent.address.clone(),
+            |t| t.binding.endpoint.address.clone(),
+        ),
+        receiver_id: intent.receiver_id.clone(),
         name: intent.name.clone(),
         feed: create.feed,
         output: None,
@@ -155,6 +180,7 @@ async fn activate(state: &AppState, intent: &Intent) -> ControlResult<Response> 
         &request,
         &base,
         minted,
+        target.map(|t| t.binding),
         Some(intent.id.clone()),
     )
     .await
@@ -166,11 +192,37 @@ pub(super) fn pending(state: &AppState, intent: Intent) -> CastSessionDoc {
         CastSessionRecord {
             id: intent.id,
             address: intent.address,
+            receiver_id: intent.receiver_id,
             name: intent.name,
             player_state: Some("connecting".into()),
             ..CastSessionRecord::default()
         },
     )
+}
+
+/// Find the assignment's display off the transition lock. Receivers with an id
+/// share one bounded scan. `Err` is the retry reason.
+async fn locate(
+    state: &AppState,
+    intent: &Intent,
+) -> Result<Option<receiver::Target>, &'static str> {
+    let Some(id) = &intent.receiver_id else {
+        return tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            screen_cast_dial_target(&intent.address, &state.dial_policy),
+        )
+        .await
+        .is_ok_and(|screened| screened.is_ok())
+        .then_some(None)
+        .ok_or("network");
+    };
+    let (principal, origin) = owner(state, intent).map_err(|_| "unavailable")?;
+    // After any failure the remembered row is suspect.
+    let scan = state.cast_sessions.maintenance.retry(&intent.id).is_some();
+    receiver::resolve(state, &principal, origin, id, scan)
+        .await
+        .map(Some)
+        .map_err(|_| "network")
 }
 
 pub(crate) async fn reconcile(state: &AppState) {
@@ -194,18 +246,14 @@ pub(crate) async fn reconcile(state: &AppState) {
         {
             continue;
         }
-        let policy = state.dial_policy.clone();
+        let state = state.clone();
         checks.spawn(async move {
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                screen_cast_dial_target(&intent.address, &policy),
-            )
-            .await;
-            (intent, matches!(result, Ok(Ok(()))))
+            let located = locate(&state, &intent).await;
+            (intent, located)
         });
     }
     while let Some(check) = checks.join_next().await {
-        let Ok((intent, screened)) = check else {
+        let Ok((intent, located)) = check else {
             tracing::warn!("Cast target check interrupted; retrying next cycle");
             continue;
         };
@@ -217,14 +265,15 @@ pub(crate) async fn reconcile(state: &AppState) {
         {
             continue;
         }
-        let reason = if screened {
-            if matches!(activate(state,&intent).await, Ok(response) if response.status().is_success())
-            {
-                continue;
+        let reason = match located {
+            Ok(target) => {
+                if matches!(activate(state, &intent, target).await, Ok(response) if response.status().is_success())
+                {
+                    continue;
+                }
+                "unavailable"
             }
-            "unavailable"
-        } else {
-            "network"
+            Err(reason) => reason,
         };
         let attempt = store.retry(id).map_or(1, |r| r.attempt.saturating_add(1));
         let delay = (5_u64 << attempt.saturating_sub(1).min(4)).min(60);

@@ -62,6 +62,7 @@ const CAST_SESSION_KIND: &str = "cast-session";
 /// generous; a wedged channel is aborted at the window so `DELETE` stays
 /// bounded.
 pub(crate) mod maintain;
+mod receiver;
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The `POST /api/v1/cast/sessions` request body.
@@ -74,8 +75,17 @@ pub struct StartCastSessionRequest {
     /// The device authority to dial: `host[:port]`, IPv6 bracketed
     /// (`[2001:db8::20]:8009`); the CASTV2 port 8009 is the default when
     /// omitted (Cast **groups** advertise non-default ports — give the
-    /// advertised one).
+    /// advertised one). With `receiver_id` this is not dialled and may be the
+    /// empty string.
     pub address: String,
+    /// The receiver's stable id: the `id` TXT record of its discovery row (32
+    /// hexadecimal digits). The engine finds the display that advertises it
+    /// now, searching the network when needed, and again before every
+    /// reconnect. An absent, ambiguous or hidden display is refused; the
+    /// session never uses another one. Omitted: the session is bound to
+    /// `address` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_id: Option<String>,
     /// Existing stream owned by this sender. Set address to the empty string
     /// to use the direct receiver report peer, or supply its known authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +136,10 @@ pub struct CastSessionDoc {
     pub name: Option<String>,
     /// The device authority dialled (`host[:port]`, IPv6 bracketed).
     pub address: String,
+    /// The stable receiver id the session is bound to, if it was started with
+    /// one. `address` then follows the receiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_id: Option<String>,
     /// The output id whose rendition the session casts.
     pub output: String,
     /// The device-reachable media URL the session LOADs. For a session
@@ -220,6 +234,7 @@ fn doc(state: &AppState, record: CastSessionRecord) -> CastSessionDoc {
         id: record.id,
         name: record.name,
         address: record.address,
+        receiver_id: record.receiver_id,
         output: record.output,
         media_url: record.media_url,
         stream_id: record.stream_id,
@@ -326,7 +341,7 @@ async fn screen_cast_dial_target(address: &str, policy: &DialPolicy) -> ControlR
 pub(crate) async fn start_cast_session(
     State(state): State<AppState>,
     crate::routes::Authenticated(principal, origin): crate::routes::Authenticated,
-    Json(request): Json<StartCastSessionRequest>,
+    Json(mut request): Json<StartCastSessionRequest>,
 ) -> ControlResult<Response> {
     principal.role.require(Action::Write)?;
     if request.maintain {
@@ -339,15 +354,16 @@ pub(crate) async fn start_cast_session(
     // (TCP+TLS). Parse it (a malformed `host[:port]` is a 422, never guessed
     // at), resolve the host, and screen the RESOLVED IP (defeats DNS-rebind)
     // against the operator dial policy — all BEFORE any side effect, so a
-    // rejected target casts nothing and records nothing.
-    screen_cast_dial_target(&request.address, &state.dial_policy).await?;
+    // rejected target casts nothing and records nothing. A receiver id is
+    // resolved to its current, equally screened address here.
+    let target = receiver::bind(&state, &principal, origin, &mut request).await?;
     // A running cast output: the session plays its own cast stream (ADR-0111).
     let cast_outputs = state
         .cast_engine
         .as_ref()
         .is_some_and(|engine| !engine.outputs().is_empty());
     if cast_outputs {
-        return start_stream_session(&state, &principal, origin, &request).await;
+        return start_stream_session(&state, &principal, origin, &request, target).await;
     }
     if request.feed.is_some() {
         return Ok(crate::routes::cast_streams::cast_problem(
@@ -372,7 +388,7 @@ pub(crate) async fn start_cast_session(
                     .to_owned(),
             )
         })?;
-    let (output, target) = resolve_target(delivery, request.output.as_deref())?;
+    let (output, media) = resolve_target(delivery, request.output.as_deref())?;
     // Per-output BOLA (ADR-W005 / OWASP API1): the cast target is a program
     // rendition/head, so an output-scoped principal may only cast a rendition
     // inside its allowlist — mirroring how `salvos` gates a head. Checked on the
@@ -408,8 +424,10 @@ pub(crate) async fn start_cast_session(
         id: id.clone(),
         name: request.name.clone(),
         address: request.address.clone(),
+        receiver_id: request.receiver_id.clone(),
+        receiver: target.map(|t| t.binding),
         output,
-        media_url: target.url.clone(),
+        media_url: media.url.clone(),
         ..CastSessionRecord::default()
     };
     if !state.cast_sessions.reserve(record.clone()) {
@@ -449,6 +467,7 @@ pub(crate) async fn start_cast_session(
         &id,
         Some(serde_json::json!({
             "address": record.address,
+            "receiver_id": record.receiver_id,
             "output": record.output,
             "media_url": record.media_url,
         })),
@@ -492,6 +511,7 @@ async fn start_stream_session(
     principal: &Principal,
     origin: crate::cast_streams::AuthOrigin,
     request: &StartCastSessionRequest,
+    target: Option<receiver::Target>,
 ) -> ControlResult<Response> {
     let base = match public_base(state) {
         Ok(base) => base,
@@ -501,19 +521,24 @@ async fn start_stream_session(
         feed: request.feed.clone(),
         output: request.output.clone(),
     };
+    let limit_to_720p = target.as_ref().map_or_else(
+        || crate::routes::cast_streams::requires_720p_ceiling(state, principal, &request.address),
+        |t| t.limit_to_720p,
+    );
     let minted = match crate::routes::cast_streams::mint_stream(
         state,
         principal,
         origin,
         &create,
-        crate::routes::cast_streams::requires_720p_ceiling(state, principal, &request.address),
+        limit_to_720p,
     )
     .await?
     {
         Ok(minted) => minted,
         Err(refused) => return Ok(refused),
     };
-    register_stream_session(state, principal, request, &base, minted, None).await
+    let binding = target.map(|t| t.binding);
+    register_stream_session(state, principal, request, &base, minted, binding, None).await
 }
 
 async fn handoff(
@@ -530,9 +555,10 @@ async fn handoff(
         || session.len() > 256
         || request.feed.is_some()
         || request.output.is_some()
+        || request.receiver_id.is_some()
     {
         return Err(ControlError::Validation(
-            "Expected a receiver session, without feed or output".into(),
+            "Expected a receiver session, without feed, output or receiver_id".into(),
         ));
     }
     let (view, token) = state
@@ -583,6 +609,7 @@ async fn handoff(
             &base,
             crate::routes::cast_streams::Minted { view, token },
             None,
+            None,
         )
         .await
     })
@@ -630,6 +657,7 @@ async fn register_stream_session(
     request: &StartCastSessionRequest,
     base: &str,
     minted: crate::routes::cast_streams::Minted,
+    binding: Option<crate::devices::cast::session::ReceiverBinding>,
     desired_id: Option<String>,
 ) -> ControlResult<Response> {
     use crate::devices::cast::media::{CastMediaTarget, HlsSegmentFormat};
@@ -662,6 +690,8 @@ async fn register_stream_session(
         id: id.clone(),
         name: request.name.clone(),
         address: request.address.clone(),
+        receiver_id: request.receiver_id.clone(),
+        receiver: binding,
         output: minted.view.output.clone(),
         media_url,
         stream_id: Some(stream_id.clone()),
@@ -718,6 +748,7 @@ async fn register_stream_session(
         &id,
         Some(serde_json::json!({
             "address": record.address,
+            "receiver_id": record.receiver_id,
             "output": record.output,
             "media_url": record.media_url,
             "stream_id": stream_id,

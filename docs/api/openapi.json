@@ -18192,6 +18192,13 @@
             ],
             "description": "The receiver's player state as last reported: `connecting`,\n`loading`, `playing`, `buffering`, `paused`, `idle`, `load-failed`,\n`no-media`, `preempted`, `relaunching`."
           },
+          "receiver_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The stable receiver id the session is bound to, if it was started with\none. `address` then follows the receiver."
+          },
           "retry": {
             "oneOf": [
               {
@@ -29506,7 +29513,7 @@
         "properties": {
           "address": {
             "type": "string",
-            "description": "The device authority to dial: `host[:port]`, IPv6 bracketed\n(`[2001:db8::20]:8009`); the CASTV2 port 8009 is the default when\nomitted (Cast **groups** advertise non-default ports — give the\nadvertised one)."
+            "description": "The device authority to dial: `host[:port]`, IPv6 bracketed\n(`[2001:db8::20]:8009`); the CASTV2 port 8009 is the default when\nomitted (Cast **groups** advertise non-default ports — give the\nadvertised one). With `receiver_id` this is not dialled and may be the\nempty string."
           },
           "feed": {
             "type": [
@@ -29539,6 +29546,13 @@
               "null"
             ],
             "description": "The output id whose HLS rendition to cast. Omitted: the **first\ndeclared** rendition is cast (every HLS output is a rendition of the\nprogram canvas)."
+          },
+          "receiver_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The receiver's stable id: the `id` TXT record of its discovery row (32\nhexadecimal digits). The engine finds the display that advertises it\nnow, searching the network when needed, and again before every\nreconnect. An absent, ambiguous or hidden display is refused; the\nsession never uses another one. Omitted: the session is bound to\n`address` alone."
           },
           "receiver_session": {
             "type": [

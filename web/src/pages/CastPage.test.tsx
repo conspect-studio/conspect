@@ -281,6 +281,46 @@ describe('CastPage — from the engine', () => {
     await waitFor(() => { expect(starts).toEqual([{ address: '[2001:db8::9]:8009', name: 'Living Room', feed: { bus: 'program' } }]); });
   });
 
+  const HUB = '0123456789abcdef0123456789abcdef';
+  const display = (key: string, name: string, address: string, id: string) => ({
+    key, name, host: 'a.local.', driver_kind: 'cast', service_type: '_googlecast._tcp', port: 8009, primary_address: address,
+    endpoints: [], last_seen_unix_ns: 1, txt: [{ key: 'fn', value: name }, { key: 'id', value: id }],
+  });
+  const discover = (...rows: readonly ReturnType<typeof display>[]): void => {
+    server.use(http.get(`${BASE}/api/v1/discovery/devices`, () => HttpResponse.json(rows)));
+  };
+
+  it('keeps the chosen display when it moves and another takes its address', async () => {
+    const user = userEvent.setup();
+    discover(display('a', 'Lobby hub', '[2001:db8::9]:8009', HUB.toUpperCase()));
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Start a cast' }));
+    await user.click(await screen.findByRole('checkbox', { name: 'Lobby hub' }));
+    discover(display('b', 'Other', '[2001:db8::9]:8009', 'f'.repeat(32)), display('a', 'Lobby hub', '[2001:db8::10]:8009', HUB));
+    const rescan = await screen.findByRole('button', { name: 'Rescan' }, { timeout: 3000 });
+    await user.click(rescan);
+    const other = await screen.findByRole('checkbox', { name: 'Other' }, { timeout: 3000 });
+    expect(other).not.toBeChecked();
+    await user.click(screen.getByRole('button', { name: /^Cast Program to 1 display/ }));
+    await waitFor(() => { expect(starts).toEqual([{ address: '[2001:db8::10]:8009', receiver_id: HUB, name: 'Lobby hub', feed: { bus: 'program' } }]); });
+  });
+
+  it('refuses displays whose id is duplicated or malformed', async () => {
+    const user = userEvent.setup();
+    discover(
+      display('a', 'One', '[2001:db8::9]:8009', HUB),
+      display('b', 'Two', '[2001:db8::10]:8009', HUB),
+      display('c', 'Three', '[2001:db8::11]:8009', 'nonsense'),
+    );
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Start a cast' }));
+    for (const name of ['One', 'Two', 'Three']) {
+      expect(await screen.findByRole('checkbox', { name })).toBeDisabled();
+    }
+    expect(screen.getAllByText('Identity conflict')).toHaveLength(3);
+    expect(screen.getByRole('button', { name: /^Cast Program to/ })).toBeDisabled();
+  });
+
   it('casts one feed to several displays, sending maintain only when chosen', async () => {
     const user = userEvent.setup();
     server.use(http.get(`${BASE}/api/v1/discovery/devices`, () => HttpResponse.json([

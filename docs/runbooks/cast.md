@@ -34,8 +34,10 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    This is a Class-2 change. Back up the configuration, validate the candidate with
    `multiview validate <config>`, check encoder capacity and restart the engine.
    Scan for displays. Start engine sessions by feed, without an explicit output.
-   Select the discovered endpoint within 120 seconds. A hostname alone does not
-   match the model. Maintained assignments save the ceiling on creation. For an
+   The Cast page binds a session to the discovered display (`receiver_id`), so an
+   expired scan or a changed address does not matter. A start by address alone
+   must match an endpoint discovered within 120 seconds; a hostname does not match
+   the model. Maintained assignments save the ceiling on creation. For an
    older assignment, stop it, scan and create it again to retain the HD limit.
    A later unrestricted viewer may share an active HD picture for the same feed.
    Match the session output ID to the resource `id` in `GET /api/v1/outputs`.
@@ -118,6 +120,10 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
 On **Cast**, select the engine feed and one or more receivers. Start the sessions. Check **Live sessions**
 for playback on each TV. Closing the tab does not stop them. Stop one TV and verify the others still play;
 stop the last to release its stream. Each receiver owns a separate token, not a separate encoder for the same feed.
+The API equivalent sends `receiver_id`, the `id` TXT record from `GET /api/v1/discovery/devices`, with an
+empty `address`. A `409` means that the display is off, is not visible to the caller, or shares its id or
+endpoint with another display. **Identity conflict** on the Cast page is the last case: turn off or reset the
+duplicate, then rescan. Older assignments stay on their address; stop and create them again to follow the display.
 Use **Start cast** with a known address if DNS-SD cannot cross the network boundary.
 
 For a TV only visible to a sender, start **Cast from this browser**, then **Transfer control to the engine**.
