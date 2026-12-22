@@ -173,3 +173,23 @@ fn split_authority_handles_v6_v4_and_defaults_the_cast_port() {
     assert_eq!(split_authority("192.0.2.20:notaport"), None);
     assert_eq!(split_authority(""), None);
 }
+
+#[test]
+fn a_base_is_spelled_like_a_browser_origin() {
+    for (given, expected) in [
+        (
+            "https://Studio.Example.org:443/",
+            "https://studio.example.org",
+        ),
+        (
+            "https://studio.example.org:8443",
+            "https://studio.example.org:8443",
+        ),
+        ("http://192.0.2.7:80", "http://192.0.2.7"),
+        ("https://192.0.2.7:80", "https://192.0.2.7:80"),
+        ("https://[2001:DB8:0:0::7]:443", "https://[2001:db8::7]"),
+        ("https://[2001:db8::7]:8443", "https://[2001:db8::7]:8443"),
+    ] {
+        assert_eq!(CastMediaBase::parse(given).unwrap().as_str(), expected);
+    }
+}

@@ -1692,3 +1692,273 @@ async fn a_receiver_that_refuses_to_launch_is_searched_less_and_less() {
     assert_eq!(dials.lock().unwrap().len(), 6);
     drop(handle);
 }
+
+/// A session on the Conspect receiver, driven by `script` after the launch.
+fn page_session(
+    script: Vec<ScriptedInbound>,
+) -> (
+    multiview_control::devices::PollerHandle,
+    SentFrames,
+    Arc<DeviceStatusRegistry>,
+) {
+    let (handle, sent, status) = page_sessions(vec![script], None);
+    (handle, sent.into_iter().next().unwrap(), status)
+}
+
+/// The same over one channel per script, optionally maintained.
+fn page_sessions(
+    scripts: Vec<Vec<ScriptedInbound>>,
+    hook: Option<multiview_control::devices::cast::session::MaintenanceHook>,
+) -> (
+    multiview_control::devices::PollerHandle,
+    Vec<SentFrames>,
+    Arc<DeviceStatusRegistry>,
+) {
+    use multiview_control::devices::cast::protocol::CastAppId;
+    let (channels, sent): (Vec<_>, Vec<_>) = scripts
+        .into_iter()
+        .map(|script| {
+            let mut frames = Vec::new();
+            if hook.is_some() {
+                // The answer to the maintained question before a LAUNCH.
+                frames.push(ScriptedInbound::Frame(reply(
+                    receiver_status_without_app(),
+                    1,
+                )));
+            }
+            let running = receiver_status_with("8E05190C", "s-1", "t-1");
+            let request = if hook.is_some() { 2 } else { 0 };
+            frames.push(ScriptedInbound::Frame(reply(running, request)));
+            frames.extend(script);
+            ScriptedChannel::new(frames)
+        })
+        .unzip();
+    let (_engine, b) = broadcaster();
+    let status = Arc::clone(b.registry());
+    let mut actor = CastSessionActor::new(
+        "cast-1",
+        ScriptedConnector::new(channels),
+        "192.0.2.20:8009",
+        media(),
+        b,
+        CastSessionConfig {
+            app_id: CastAppId::parse("8E05190C").unwrap(),
+            // Scripted waits must not be cut short by the heartbeat.
+            ping_interval: Duration::from_secs(500),
+            pong_timeout: Duration::from_secs(900),
+            ..CastSessionConfig::default()
+        },
+    )
+    .with_receiver_ladder();
+    if let Some(hook) = hook {
+        actor = actor.with_maintenance(hook);
+    }
+    (actor.spawn(), sent, status)
+}
+
+/// A page MEDIA_STATUS with `rows` of `(id, state, idle reason, content)`.
+fn page_status(request: u32, rows: &[(i64, &str, Option<&str>, Option<&str>)]) -> ScriptedInbound {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(id, state, reason, content)| {
+            let mut row = serde_json::json!({ "mediaSessionId": id, "playerState": state });
+            if let Some(reason) = reason {
+                row["idleReason"] = (*reason).into();
+            }
+            if let Some(content) = content {
+                row["media"] = serde_json::json!({ "contentId": content });
+            }
+            row
+        })
+        .collect();
+    let mut frame = from_device(
+        NS_MEDIA,
+        serde_json::json!({ "type": "MEDIA_STATUS", "requestId": request, "status": rows }),
+    );
+    frame.source = "t-1".into();
+    ScriptedInbound::Frame(frame)
+}
+
+fn mode(status: &DeviceStatusRegistry) -> String {
+    status.snapshot("cast-1").unwrap().mode.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_receiver_start_and_its_own_swaps_are_never_interrupted() {
+    let url = media().url;
+    let cancelled = from_device(
+        NS_MEDIA,
+        serde_json::json!({ "type": "LOAD_CANCELLED", "requestId": 2 }),
+    );
+    let (handle, sent, status) = page_session(vec![
+        page_status(0, &[]),
+        ScriptedInbound::Wait(Duration::from_secs(4)),
+        page_status(0, &[(1, "IDLE", None, None)]),
+        ScriptedInbound::Wait(Duration::from_secs(5)),
+        ScriptedInbound::Frame(cancelled),
+        page_status(0, &[(1, "BUFFERING", None, None)]),
+        ScriptedInbound::Wait(Duration::from_secs(1)),
+        page_status(0, &[(1, "IDLE", Some("INTERRUPTED"), None)]),
+        ScriptedInbound::Wait(Duration::from_secs(8)),
+        // The new session arrives behind the ended row of the old one.
+        page_status(
+            0,
+            &[
+                (1, "IDLE", Some("INTERRUPTED"), None),
+                (2, "PLAYING", None, Some(&url)),
+            ],
+        ),
+        ScriptedInbound::Hang,
+    ]);
+    for (seconds, expected) in [
+        (3, "loading"),
+        (5, "loading"),
+        (4, "loading"),
+        (8, "playing"),
+    ] {
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        assert_eq!(mode(&status), expected);
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(mode(&status), "playing");
+    assert_eq!(count_sent(&sent, "LOAD"), 1);
+    assert!(handle.try_dispatch(PollerControl::StopCast));
+    tokio::task::yield_now().await;
+    assert_eq!(count_sent(&sent, "STOP"), 1, "the display is cleared");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receiver_that_never_starts_is_loaded_again_within_the_budget() {
+    let (handle, sent, status) = page_session(vec![
+        page_status(0, &[]),
+        ScriptedInbound::Wait(Duration::from_secs(20)),
+        // A repeated empty status does not extend the wait.
+        page_status(0, &[]),
+        ScriptedInbound::Hang,
+    ]);
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert_eq!(mode(&status), "loading");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(mode(&status), "no-media");
+    assert_eq!(count_sent(&sent, "LOAD"), 1);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(count_sent(&sent, "LOAD"), 2);
+    drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unidentified_media_is_asked_for_once_and_foreign_media_is_left_alone() {
+    let url = media().url;
+    // LAUNCH is request 1, LOAD 2, the question 3.
+    for (answer, expected) in [
+        (Some(url.as_str()), "playing"),
+        (Some("https://other.example/x"), "preempted"),
+        (None, "preempted"),
+    ] {
+        let (handle, sent, status) = page_session(vec![
+            page_status(0, &[(1, "PLAYING", None, None)]),
+            page_status(0, &[(2, "BUFFERING", None, None)]),
+            page_status(0, &[(2, "BUFFERING", None, None)]),
+            page_status(3, &[(2, "PLAYING", None, answer)]),
+            ScriptedInbound::Hang,
+        ]);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(mode(&status), expected);
+        assert_eq!(count_sent(&sent, "GET_STATUS"), 1);
+        assert_eq!(count_sent(&sent, "LOAD"), 1);
+        drop(handle);
+    }
+    // Another sender's media beside our ended row: never loaded over.
+    let (handle, sent, status) = page_session(vec![
+        page_status(0, &[(1, "PLAYING", None, Some(&url))]),
+        page_status(
+            0,
+            &[
+                (1, "IDLE", Some("INTERRUPTED"), None),
+                (2, "PLAYING", None, Some("https://other.example/x")),
+            ],
+        ),
+        ScriptedInbound::Hang,
+    ]);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(mode(&status), "preempted");
+    assert_eq!(count_sent(&sent, "LOAD"), 1);
+    assert!(handle.try_dispatch(PollerControl::StopCast));
+    tokio::task::yield_now().await;
+    assert_eq!(count_sent(&sent, "STOP"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_maintained_session_follows_the_page_between_transports() {
+    let url = media().url;
+    let playing = |id| (id, "PLAYING", None, Some(url.as_str()));
+    let ended = (1, "IDLE", Some("INTERRUPTED"), None);
+    for swap in [vec![playing(2)], vec![ended, playing(2)]] {
+        let (hook, seen) = maint_hook();
+        let (handle, sent, status) = page_sessions(
+            vec![vec![
+                page_status(0, &[playing(1)]),
+                ScriptedInbound::Wait(Duration::from_secs(1)),
+                page_status(0, &swap),
+                page_status(0, &[playing(2)]),
+                // An update may omit the media of a session that is ours.
+                page_status(0, &[(2, "PLAYING", None, None)]),
+                ScriptedInbound::Hang,
+            ]],
+            Some(hook),
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(mode(&status), "playing");
+        assert_eq!(seen.lock().unwrap().len(), 0);
+        assert_eq!(count_sent(&sent[0], "LOAD"), 1);
+        assert!(handle.try_dispatch(PollerControl::StopCast));
+        tokio::task::yield_now().await;
+        assert_eq!(count_sent(&sent[0], "STOP"), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_lost_during_a_start_keeps_a_deadline_and_asks_what_plays() {
+    let url = media().url;
+    let lost = || vec![page_status(0, &[]), ScriptedInbound::Drop];
+    let (handle, sent, status) = page_sessions(
+        vec![
+            lost(),
+            vec![
+                page_status(0, &[(1, "PLAYING", None, Some(&url))]),
+                ScriptedInbound::Hang,
+            ],
+        ],
+        None,
+    );
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(mode(&status), "playing");
+    assert_eq!(count_sent(&sent[1], "GET_STATUS"), 2);
+    assert_eq!(count_sent(&sent[1], "LOAD"), 0);
+    drop(handle);
+
+    // No answer: reconnected at 5 s, given up at 35 s, loaded again at 40 s.
+    let (handle, sent, status) = page_sessions(vec![lost(), vec![ScriptedInbound::Hang]], None);
+    tokio::time::sleep(Duration::from_secs(34)).await;
+    assert_eq!(mode(&status), "loading");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(count_sent(&sent[1], "LOAD"), 1);
+    drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_question_does_not_outlive_the_media() {
+    let url = media().url;
+    let (handle, sent, status) = page_session(vec![
+        page_status(0, &[(1, "PLAYING", None, Some(&url))]),
+        page_status(0, &[(2, "BUFFERING", None, None)]),
+        page_status(0, &[]),
+        ScriptedInbound::Hang,
+    ]);
+    // The start time ends at 30 s: lost media, not another sender.
+    tokio::time::sleep(Duration::from_secs(32)).await;
+    assert_eq!(mode(&status), "no-media");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(count_sent(&sent, "LOAD"), 2);
+    drop(handle);
+}
