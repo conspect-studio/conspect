@@ -3307,6 +3307,17 @@ struct IngestPlan {
     youtube_yt_dlp_path: Option<String>,
 }
 
+#[cfg(feature = "overlay")]
+impl IngestPlan {
+    /// Where captions decoded from this source's own stream go, if it has any.
+    fn caption_store(&self) -> Option<&Arc<crate::captions::CueStore>> {
+        self.incontainer_sub
+            .as_ref()
+            .map(|route| &route.store)
+            .or_else(|| self.embedded_cc.as_ref().map(|route| &route.store))
+    }
+}
+
 /// Everything one AES67 / ST 2110-30 audio source needs to be received on its own
 /// supervised RX thread (#103, ADR-0033/T013): the resolved SDP session (PCM
 /// format + RTP clock + payload type), the multicast `group:port` to bind + join,
@@ -22354,6 +22365,8 @@ fn open_and_stream(
     // the route for this open (best-effort). Only under `overlay`.
     #[cfg(feature = "overlay")]
     let mut embedded_cc = build_embedded_cc_decoder(plan, time_base);
+    #[cfg(feature = "overlay")]
+    let mut cue_clock = crate::captions::CueClock::default();
 
     // HLS WebVTT-rendition isolation (ADR-T011), DEFENCE-IN-DEPTH: the variant-pin
     // pre-open ([`main_demuxer_open_url`]) already stops the master's SUBTITLES
@@ -22581,13 +22594,6 @@ fn open_and_stream(
                 continue;
             }
             last_raw_pts = decoded.raw_pts.or(last_raw_pts);
-            // Embedded CEA-608: feed this frame's A53 cc-data side data (extracted
-            // off the RAW decoded frame before NV12 conversion) to `cc_dec`,
-            // anchored at the frame's raw stream PTS. Most frames carry none (a
-            // no-op); a decode error on one frame is logged and skipped — embedded
-            // captions are intermittent and must never stall ingest (#1/#2/#10).
-            #[cfg(feature = "overlay")]
-            pump_embedded_cc(plan, embedded_cc.as_mut(), &decoded);
             let image = Arc::new(to_tile.convert(&decoded.frame, tag)?);
             // Match the unchanged identity TileScaler branch. No retag of
             // different primaries/range, interlacing or host resize can enter.
@@ -22607,6 +22613,18 @@ fn open_and_stream(
             // with no usable PTS or a degenerate timebase falls back to the
             // decoder's own rescaled time so ingest never drops a frame.
             let pts = timeline_pts(&mut normalizer, decoded.raw_pts, decoded.meta.pts);
+            #[cfg(feature = "overlay")]
+            if let Some(store) = plan.caption_store() {
+                let raw_ns = decoded.raw_pts.and_then(|raw| ticks_to_ns(raw, time_base));
+                cue_clock.picture(raw_ns, pts, store, plan.lifecycle);
+            }
+            // Embedded CEA-608: feed this frame's A53 cc-data side data (extracted
+            // off the RAW decoded frame before NV12 conversion) to `cc_dec`,
+            // anchored at the frame's raw stream PTS. Most frames carry none (a
+            // no-op); a decode error on one frame is logged and skipped — embedded
+            // captions are intermittent and must never stall ingest (#1/#2/#10).
+            #[cfg(feature = "overlay")]
+            pump_embedded_cc(plan, embedded_cc.as_mut(), &mut cue_clock, &decoded);
             // Capture this decoded frame's immutable mapping before any pace wait.
             let mapping = normalizer.mapping_snapshot();
             let generation = normalizer.mapping_generation();
@@ -22796,7 +22814,7 @@ fn open_and_stream(
                     // logged and skipped: captions are intermittent and must never
                     // stall ingest.
                     #[cfg(feature = "overlay")]
-                    pump_incontainer_sub(plan, incontainer_sub.as_mut(), &packet);
+                    pump_incontainer_sub(plan, incontainer_sub.as_mut(), &mut cue_clock, &packet);
                 }
             }
             ReadItem::Eof => {
@@ -23667,6 +23685,7 @@ fn build_incontainer_sub_decoder(
 fn pump_incontainer_sub(
     plan: &IngestPlan,
     decoder: Option<&mut multiview_ffmpeg::CaptionDecoder>,
+    clock: &mut crate::captions::CueClock,
     packet: &ffmpeg::codec::packet::Packet,
 ) {
     let (Some(route), Some(decoder)) = (plan.incontainer_sub.as_ref(), decoder) else {
@@ -23677,7 +23696,7 @@ fn pump_incontainer_sub(
     }
     match decoder.decode(packet) {
         Ok(cues) => {
-            crate::captions::publish_window_cues_for_generation(&route.store, plan.lifecycle, cues);
+            clock.publish(&route.store, plan.lifecycle, cues);
         }
         Err(err) => {
             tracing::debug!(source = %plan.id, error = %err, "in-container subtitle packet decode error");
@@ -23721,6 +23740,7 @@ fn build_embedded_cc_decoder(
 fn pump_embedded_cc(
     plan: &IngestPlan,
     decoder: Option<&mut multiview_ffmpeg::CaptionDecoder>,
+    clock: &mut crate::captions::CueClock,
     frame: &multiview_ffmpeg::decode_stream::DecodedVideoFrame,
 ) {
     let (Some(route), Some(decoder)) = (plan.embedded_cc.as_ref(), decoder) else {
@@ -23731,7 +23751,7 @@ fn pump_embedded_cc(
     };
     match decoder.decode_bytes(bytes, frame.raw_pts) {
         Ok(cues) => {
-            crate::captions::publish_window_cues_for_generation(&route.store, plan.lifecycle, cues);
+            clock.publish(&route.store, plan.lifecycle, cues);
         }
         Err(err) => {
             tracing::debug!(source = %plan.id, error = %err, "embedded-CC A53 decode error");

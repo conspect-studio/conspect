@@ -77,6 +77,17 @@ segment_ms = 1000
 
 #[tokio::test]
 async fn embedded_cc_source_drives_a_text_cue_into_the_cue_store() {
+    check_caption_reaches_the_store(0).await;
+}
+
+/// The same captions in a stream whose timestamps start at an arbitrary point.
+#[tokio::test]
+async fn embedded_cc_cue_is_timed_to_the_picture_not_the_stream_clock() {
+    check_caption_reaches_the_store(5_000).await;
+}
+
+/// Run the fixture with its timestamps moved `offset` seconds later.
+async fn check_caption_reaches_the_store(offset: u32) {
     // The fixture runs a few frames past the last caption word so the EOC frame
     // (which is the one cc_dec emits the cue on) is well inside this run.
     const TICKS: u64 = 60; // ≈2.4 s @ 25 fps.
@@ -84,10 +95,21 @@ async fn embedded_cc_source_drives_a_text_cue_into_the_cue_store() {
     let dir = tempfile::tempdir().expect("tempdir");
     let clip = dir.path().join("a53.ts");
     generate_a53_cc_ts(&clip).expect("generate A53 fixture");
+    let moved = dir.path().join("moved.ts");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&clip)
+        .args(["-map", "0", "-c", "copy", "-output_ts_offset"])
+        .arg(offset.to_string())
+        .args(["-f", "mpegts"])
+        .arg(&moved)
+        .status()
+        .expect("spawn ffmpeg remux");
+    assert!(status.success());
 
     let out_dir = dir.path().join("out");
     let playlist = out_dir.join("index.m3u8");
-    let toml = config_text(&clip, &playlist);
+    let toml = config_text(&moved, &playlist);
 
     let config = MultiviewConfig::load_from_toml(&toml).expect("parse config");
     config.validate().expect("config validates");

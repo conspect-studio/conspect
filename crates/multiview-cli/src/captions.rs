@@ -740,6 +740,68 @@ pub fn publish_window_cues_for_generation(
     }
 }
 
+/// Moves cues from a stream's own clock onto the timeline its pictures are shown
+/// on (#1041).
+///
+/// Pictures are rebased so a source starts at zero, and rebased again after a
+/// timestamp jump. Cues decoded from the same stream still carry the stream's
+/// time, so each is moved by the same amount as the picture beside it. A cue that
+/// is not close to the current picture (read before the first one, or on the
+/// other side of a jump) waits for a picture that is; the wait is bounded and
+/// drops the oldest. Used only on the source's own ingest thread.
+#[derive(Debug, Default)]
+pub struct CueClock {
+    /// The current picture: its time in the stream and on the shown timeline.
+    picture: Option<(i64, i64)>,
+    waiting: std::collections::VecDeque<CaptionCue>,
+}
+
+impl CueClock {
+    /// How far a cue may start from the current picture, in the stream's time.
+    const NEAR_NS: i64 = 10_000_000_000;
+    /// The most cues that wait for a picture.
+    const MAX_WAITING: usize = 16;
+
+    /// Note the picture now being shown and publish the cues that belong near it.
+    /// A picture without a stream time changes nothing.
+    pub fn picture(
+        &mut self,
+        stream_ns: Option<i64>,
+        shown: MediaTime,
+        store: &CueStore,
+        generation: u64,
+    ) {
+        let Some(stream_ns) = stream_ns else { return };
+        self.picture = Some((stream_ns, shown.as_nanos()));
+        if !self.waiting.is_empty() {
+            let waiting = std::mem::take(&mut self.waiting).into();
+            self.publish(store, generation, waiting);
+        }
+    }
+
+    /// Publish `cues`, given in the stream's time, or keep them until a picture
+    /// near them is shown.
+    pub fn publish(&mut self, store: &CueStore, generation: u64, cues: Vec<CaptionCue>) {
+        for cue in cues {
+            let shift = self
+                .picture
+                .filter(|(stream, _)| {
+                    cue.start().as_nanos().abs_diff(*stream) <= Self::NEAR_NS.unsigned_abs()
+                })
+                .map(|(stream, shown)| shown.saturating_sub(stream));
+            if let Some(shift) = shift {
+                let moved = cue.shifted_by(shift);
+                publish_window_cues_for_generation(store, generation, vec![moved]);
+            } else {
+                if self.waiting.len() >= Self::MAX_WAITING {
+                    self.waiting.pop_front();
+                }
+                self.waiting.push_back(cue);
+            }
+        }
+    }
+}
+
 /// Whether a [`multiview_config::Source`] should attempt native HLS `WebVTT` caption
 /// ingest for the given selector, and the language to prefer.
 ///
@@ -1875,6 +1937,74 @@ fn remove_dot_segments(path_and_rest: &str) -> String {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    const SECOND: i64 = 1_000_000_000;
+
+    fn cue_at(second: i64, text: &str) -> CaptionCue {
+        let at = |s: i64| MediaTime::from_nanos(s * SECOND);
+        CaptionCue::try_text(at(second), at(second + 2), vec![text.to_owned()], None).unwrap()
+    }
+
+    fn shown_at(store: &CueStore, second: i64) -> Option<String> {
+        let now = MediaTime::from_nanos(second * SECOND);
+        store.active_at(now).map(|cue| match cue {
+            CaptionCue::Text { text, .. } => text.lines.join(" "),
+            other => panic!("unexpected cue {other:?}"),
+        })
+    }
+
+    #[test]
+    fn cues_move_with_the_pictures_they_arrived_beside() {
+        let store = CueStore::new();
+        let generation = store.generation();
+        let mut clock = CueClock::default();
+        // Read before any picture: kept, not published at the stream's own time.
+        clock.publish(&store, generation, vec![cue_at(5_001, "early")]);
+        assert_eq!(shown_at(&store, 5_001), None);
+        clock.picture(Some(5_000 * SECOND), MediaTime::ZERO, &store, generation);
+        assert_eq!(shown_at(&store, 1).as_deref(), Some("early"));
+        assert_eq!(shown_at(&store, 3), None, "the window keeps its length");
+
+        // The stream jumps to 90 s while the pictures carry on at 10 s. A cue read
+        // ahead of that picture waits for it.
+        clock.publish(&store, generation, vec![cue_at(91, "after")]);
+        assert_eq!(shown_at(&store, 11), None);
+        clock.picture(None, MediaTime::from_nanos(9 * SECOND), &store, generation);
+        assert_eq!(
+            shown_at(&store, 11),
+            None,
+            "a picture with no time tells nothing"
+        );
+        clock.picture(
+            Some(90 * SECOND),
+            MediaTime::from_nanos(10 * SECOND),
+            &store,
+            generation,
+        );
+        assert_eq!(shown_at(&store, 11).as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn cues_that_no_picture_ever_reaches_do_not_pile_up() {
+        let store = CueStore::new();
+        let mut clock = CueClock::default();
+        for second in 0..500 {
+            clock.publish(&store, store.generation(), vec![cue_at(second * 60, "x")]);
+        }
+        assert_eq!(clock.waiting.len(), CueClock::MAX_WAITING);
+        assert_eq!(clock.waiting[0].start().as_nanos(), 484 * 60 * SECOND);
+    }
+
+    #[test]
+    fn a_replaced_source_publishes_no_waiting_cues() {
+        let store = CueStore::new();
+        let old = store.generation();
+        let mut clock = CueClock::default();
+        clock.publish(&store, old, vec![cue_at(1, "old")]);
+        store.begin_generation(old + 1);
+        clock.picture(Some(0), MediaTime::ZERO, &store, old);
+        assert_eq!(shown_at(&store, 1), None);
+    }
 
     #[test]
     fn relative_rendition_uri_joins_against_the_master_directory() {
