@@ -24,6 +24,9 @@
   var L = {};
   var LOG = '[conspect-cast]';
   var DEADLINE_MS = { moq: 3000, webrtc: 3000 };
+  // CAF finishes cancelling a load that is still in flight before it attaches ours (measured: 2.8 s behind a slow HLS
+  // start). The rung's own time starts at the attachment; this bounds the wait for it.
+  var ATTACH_MS = 5000;
   var TARGET_MS = { moq: 1000, webrtc: 1000 };
   var REMEMBER_S = 900;
   var LATENCY_WINDOWS = 2;            // two windows of 5 s over 3x the target
@@ -198,12 +201,24 @@
     });
   }
 
+  /** Is our own picture attached to the element (not the item it replaces)? */
+  function attached(S) {
+    if (S.rungName === 'webrtc') { return !!(S.player && S.player.hooked()); }
+    var v = S.env.video();
+    return !!(v && S.ownUrl && v.currentSrc === S.ownUrl);
+  }
+
   function armDeadline(rung, my) {
     var S = st;
     if (S.deadline) { clearTimeout(S.deadline); }
-    S.deadline = setTimeout(function () {
+    S.deadline = setTimeout(function check() {
       if (!cur(S, my) || S.firstFrame) { return; }
-      failed(rung, 'first-frame', 'no frame within ' + DEADLINE_MS[rung] + ' ms' + (S.swapped ? ', on screen after ' + S.swapMs + ' ms' : ', never on screen'));
+      if (S.swapped) {
+        var left = S.shownAt ? S.shownAt + DEADLINE_MS[rung] - nowMs() : S.ownAt + ATTACH_MS - nowMs();
+        if (left > 0) { S.deadline = setTimeout(check, Math.min(left, 250)); return; }
+        if (!S.shownAt) { failed(rung, rung === 'webrtc' ? 'hook' : 'first-frame', 'the player did not attach it within ' + ATTACH_MS + ' ms'); return; }
+      }
+      failed(rung, 'first-frame', 'no frame within ' + DEADLINE_MS[rung] + ' ms' + (S.swapped ? ', on screen after ' + S.shownMs + ' ms' : ', never on screen'));
     }, DEADLINE_MS[rung]);
   }
 
@@ -262,14 +277,9 @@
     P.rearm();            // the HLS element's frames never count for the rung
     if (P.holdFirstFrame) { P.holdFirstFrame(); }
     st.swapped = true;
-    st.swapMs = Math.max(0, Math.round(nowMs() - st.attemptAt));
+    st.shownAt = 0;                    // tick() sets it when CAF has attached the picture
     st.hlsReplaced = true;             // sticky across attempts until the floor is restored
     st.quietUntil = nowMs() + 2500;
-    if (st.rungName) { armDeadline(st.rungName, st.attempt); }      // the rung's 3 s start at the swap, not at the offer
-    if (st.rungName === 'webrtc' && st.player) {
-      var Sw = st; var myw = st.attempt; var pw = st.player;
-      setTimeout(function () { if (cur(Sw, myw) && pw && !pw.hooked()) { failed('webrtc', 'hook', 'element took no stream'); } }, 1500);
-    }
     var M = cast.framework.messages;
     var media = new M.MediaInformation();
     media.contentId = st.env.url;
@@ -286,6 +296,7 @@
     if (tracks && tracks.length) { req.activeTrackIds = [st.audio + 1]; }   // the pushed rungs' playback config is set in receiver.js playbackInfo
     st.ownUrl = url;
     st.ownAt = nowMs();
+    if (st.rungName) { armDeadline(st.rungName, st.attempt); }
     var p = st.env.playerManager.load(req);
     if (p && p.catch) { p.catch(function (e) { info('rung load rejected', String(e && (e.reason || e.type || e.message) || e).slice(0, 80)); }); }
     return c;
@@ -308,7 +319,7 @@
     // A sender's STOP (or any end that is not an error or the stream's end) is never ours.
     if (kind === 'finished' && reason !== 'ERROR' && reason !== 'END_OF_STREAM') { return false; }
     // The teardown or swap of our own loads (errors, END_OF_STREAM of a replaced MediaSource) is quiet.
-    if (nowMs() < st.quietUntil || (st.swapped && nowMs() - (st.ownAt || 0) < 2500)) { return true; }
+    if (nowMs() < st.quietUntil || (st.swapped && (!st.shownAt || nowMs() - st.shownAt < 2500))) { return true; }
     // An error of the rung's own picture is the rung's failure; before the swap the HLS item's errors are HLS's.
     if (st.rungName && st.swapped) { failed(st.rungName, 'stall', 'player ' + kind); return true; }
     return false;
@@ -517,10 +528,14 @@
   function tick() {
     watchIdle();
     if (!st || !st.rungName || st.firstFrame || !st.swapped) { return; }
+    if (!attached(st)) { return; }
+    if (!st.shownAt) {
+      st.shownAt = nowMs();
+      st.shownMs = Math.max(0, Math.round(st.shownAt - st.attemptAt));
+      if (P.countFromHere) { P.countFromHere(); }     // whatever was counted before belongs to the replaced item
+      return;
+    }
     if (P.attemptFrames() <= 0) { return; }
-    var vel = st.env.video();
-    if (st.rungName === 'moq' && !(vel && String(vel.currentSrc).indexOf('blob:') === 0)) { return; }
-    if (st.rungName === 'webrtc' && !(st.player && st.player.hooked())) { return; }
     st.firstFrame = true;
     var rung = st.rungName;
     if (st.deadline) { clearTimeout(st.deadline); st.deadline = null; }

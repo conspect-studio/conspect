@@ -812,6 +812,8 @@
   P.setRung = function (rung) { if (run) { run.rung = rung; } };
   /** resets: function returning {soft, hard, last} for the report. */
   P.setResets = function (fn) { if (run) { run.resets = fn || null; } };
+  /** The new picture is attached: only its frames count from now. */
+  P.countFromHere = function () { if (run) { run.frames = 0; run.leaving = null; run.countBase = null; } };
   /** ladder.js put its own picture on the screen: it measures that rung's first frame, never HLS. */
   P.holdFirstFrame = function () { if (run) { run.frameHeld = true; } };
   /** HLS is loaded again: its first frame counts from now. */

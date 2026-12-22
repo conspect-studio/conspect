@@ -328,7 +328,7 @@ function ctx(extra = {}) {
 
 // ---- a slow display (#1020): its timers run late and HLS needs long to start. Every rung must still get its own time
 // on the screen, and when both pushed rungs fail, HLS is restored once and stays.
-function slowDisplay({ late, hlsPlaysAt }) {
+function slowDisplay({ late, hlsPlaysAt, attachAfter = 0 }) {
   let now = 0; let seq = 0; const queue = [];
   const at = (f, ms, every) => { const id = ++seq; queue.push({ id, f, due: now + (ms || 0) + late, every }); return id; };
   const clear = (id) => { const i = queue.findIndex((t) => t.id === id); if (i >= 0) queue.splice(i, 1); };
@@ -341,12 +341,12 @@ function slowDisplay({ late, hlsPlaysAt }) {
     ConspectRtc: { open: (o) => { at(() => o.onTracks(), 200); return { hooked: () => true, close() {}, wallUs: () => null }; } }
   });
   const answers = [{ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] }, { v: 1, attach: { rung: 'hls' }, then: [] }];
-  sb.ConspectProbe = { ctx: () => ({}), rearm() { frames.n = 0; }, attemptFrames: () => frames.n, call(f, cb) { events.push([`${f.rung} ${f.stage}`, now, f.detail]); at(() => cb(answers.shift() || null), 100); }, setRung() {}, setMapper() {}, setResets() {}, latencyFrom() {}, monoUs: () => 1 };
+  sb.ConspectProbe = { ctx: () => ({}), rearm() { frames.n = 0; }, attemptFrames: () => frames.n, countFromHere() { frames.n = 0; }, call(f, cb) { events.push([`${f.rung} ${f.stage}`, now, f.detail]); at(() => cb(answers.shift() || null), 100); }, setRung() {}, setMapper() {}, setResets() {}, latencyFrom() {}, monoUs: () => 1 };
   load('ladder.js', sb);
   const video = { currentSrc: '', currentTime: 0, buffered: { length: 0 } };
   const L = sb.ConspectLadder;
   L.begin({ base: 'https://h/cast/t/', master: '', video: () => video, url: 'https://h/cast/t/master.m3u8', need: () => ({ subtitles: false, audio: null }), reloadHls: () => events.push(['hls restored', now]),
-    playerManager: { getPlayerState: () => (now >= hlsPlaysAt ? 'PLAYING' : 'BUFFERING'), load(r) { events.push([`swap ${r.media.contentUrl.startsWith('blob:') ? 'moq' : 'webrtc'}`, now]); video.currentSrc = r.media.contentUrl; return null; } } });
+    playerManager: { getPlayerState: () => (now >= hlsPlaysAt ? 'PLAYING' : 'BUFFERING'), load(r) { events.push([`swap ${r.media.contentUrl.startsWith('blob:') ? 'moq' : 'webrtc'}`, now]); const src = r.media.contentUrl; if (attachAfter !== null) at(() => { video.currentSrc = src; events.push([`attached ${src.startsWith('blob:') ? 'moq' : 'webrtc'}`, now]); }, attachAfter); return null; } } });
   const run = (until) => { for (;;) { const next = queue.filter((t) => t.due <= until).sort((a, b) => a.due - b.due || a.id - b.id)[0]; if (!next) break; now = next.due; if (next.every) next.due = now + next.every + late; else clear(next.id); next.f(); } now = until; };
   const lease = { rung: 'moq', url: 'https://h/moq/', broadcast: 'media', video: { codec: 'avc1.64001F', coded_width: 1280, coded_height: 720 }, audio: [], expires_in_ms: 60000 };
   L.onAnswer({ v: 1, attach: lease, then: ['webrtc', 'hls'] });
@@ -361,6 +361,14 @@ function slowDisplay({ late, hlsPlaysAt }) {
   check('slow display: WebRTC is put on the screen and gets 3 s too', when('webrtc first-frame') - when('swap webrtc') >= 3000, seen);
   check('slow display: the report tells when the rung reached the screen', /on screen after \d+ ms/.test(slow.detail('moq first-frame')), slow.detail('moq first-frame'));
   check('both pushed rungs fail: HLS is restored once and is never replaced again', events.filter((e) => e[0] === 'hls restored').length === 1 && events[events.length - 1][0] === 'hls restored' && slow.L.rung() === 'hls', seen);
+  // CAF holds the old item while it cancels a load in flight (seen with the real SDK behind a slow HLS start).
+  const held = slowDisplay({ late: 20, hlsPlaysAt: Infinity, attachAfter: 2800 });
+  held.run(4000); const early = held.L.consume('finished', 'END_OF_STREAM'); held.run(20000);
+  check('slow attachment: the replaced item ending is not the new rung failing', early === true, JSON.stringify(held.events));
+  check('slow attachment: MoQ gets 3 s from the attachment', held.when('moq first-frame') - held.when('attached moq') >= 3000, JSON.stringify(held.events));
+  const never = slowDisplay({ late: 20, hlsPlaysAt: Infinity, attachAfter: null });
+  never.run(30000);
+  check('a picture that is never attached is given up after 5 s, and HLS comes back', never.when('moq first-frame') - never.when('swap moq') >= 5000 && never.when('moq first-frame') - never.when('swap moq') < 5500 && never.when('hls restored') < 25000, JSON.stringify(never.events));
   check('... within the 30 s the engine gives a start', when('hls restored') < 15000, seen);
   check('slow display: WebRTC does not wait again behind a closed MoQ picture', when('swap webrtc') - when('moq first-frame') < 1000, seen);
   const reset = slowDisplay({ late: 20, hlsPlaysAt: Infinity });
@@ -436,8 +444,8 @@ function realProbe({ oldStays, newShowsAfter, callbacks = true }) {
     const none = realProbe({ oldStays, newShowsAfter: null });
     none.run(2900);
     check(`a picture that never appears is not a first frame (old one stays ${oldStays} ms)`, none.L.history().length === 0 && none.failures.length === 0, JSON.stringify([none.L.history(), none.failures]));
-    none.run(300);
-    check(`... and fails at its own deadline (${oldStays} ms)`, none.failures.length === 1 && none.failures[0][1] === 'first-frame' && none.failures[0][2] - none.swaps[0][1] >= 3000, JSON.stringify(none.failures));
+    none.run(oldStays + 600);
+    check(`... and fails 3 s after it is attached (${oldStays} ms)`, none.failures.length === 1 && none.failures[0][1] === 'first-frame' && none.failures[0][2] - none.swaps[0][1] >= 3000 + oldStays, JSON.stringify(none.failures));
   }
   const good = realProbe({ oldStays: 150, newShowsAfter: 400 });
   good.run(1500);
@@ -448,7 +456,7 @@ function realProbe({ oldStays, newShowsAfter, callbacks = true }) {
   silent.run(5000);
   check('no frame callbacks, decoder presenting: the picture is kept', silent.failures.length === 0 && silent.transport().rung === 'moq' && silent.transport().first_frame_ms > 550 && silent.transport().first_frame_ms <= 1100, JSON.stringify([silent.failures, silent.transport()]));
   const silentNone = realProbe({ oldStays: 900, newShowsAfter: null, callbacks: false });
-  silentNone.run(3300);
+  silentNone.run(4500);
   check('... and frames of the old picture in that count are not the new one', silentNone.L.history().length === 0 && silentNone.failures.length === 1 && silentNone.failures[0][1] === 'first-frame', JSON.stringify([silentNone.L.history(), silentNone.failures]));
   // The decoder count can be sampled before the first callback of a picture: its latency is still measured.
   {
