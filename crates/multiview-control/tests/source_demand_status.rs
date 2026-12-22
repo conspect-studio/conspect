@@ -56,6 +56,7 @@ impl SourceDemandProvider for FakeDemand {
                 object_id: None,
             }],
             detail: None,
+            captions_unavailable: None,
             starting_phase: None,
             deadline_in_ms: None,
             activation: SourceActivationView::AlwaysOn,

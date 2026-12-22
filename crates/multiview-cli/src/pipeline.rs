@@ -13750,6 +13750,8 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
     }
 
     fn source_removed(&self, id: &str) {
+        #[cfg(feature = "overlay")]
+        crate::caption_status::forget(id);
         #[cfg(feature = "youtube")]
         crate::youtube_status::forget(id);
         let retired_store = self.demand.as_ref().and_then(|(catalogue, manager)| {
@@ -13888,6 +13890,7 @@ impl LiveIngestSpawner {
             // already assigned to video and audio, never increment a caption-only
             // clock. Caption work is off the output clock.
             let id = source.id.clone();
+            crate::caption_status::begin(&id, lifecycle);
             let existing = self.caption_stores.load().get(&id).cloned();
             self.set_caption_generation(&id, lifecycle);
             let generation = lifecycle;
@@ -13915,10 +13918,19 @@ impl LiveIngestSpawner {
                             next.insert(id.clone(), Arc::clone(&store));
                             next
                         });
+                    } else if matches!(
+                        selector,
+                        multiview_config::schema::CaptionSelector::EmbeddedCc { .. }
+                    ) {
+                        let reason = crate::caption_status::field_reason();
+                        crate::caption_status::record(&id, lifecycle, Some(reason));
                     } else if crate::captions::incontainer_selector_active(&source.kind, selector) {
-                        if let Some((mut route, fresh)) =
-                            resolve_incontainer_sub_route(&source, selector, &plan.location)
-                        {
+                        if let Some((mut route, fresh)) = resolve_incontainer_sub_route(
+                            &source,
+                            selector,
+                            &plan.location,
+                            lifecycle,
+                        ) {
                             let store = existing.clone().unwrap_or(fresh);
                             store.begin_generation(generation);
                             route.store = Arc::clone(&store);
@@ -13960,6 +13972,7 @@ impl LiveIngestSpawner {
                     tracing::warn!(%id, %error, "caption reader spawn failed; video continues");
                 }
             } else if plan.embedded_cc.is_none() && plan.incontainer_sub.is_none() {
+                crate::caption_status::nothing_connected(&source, lifecycle);
                 // An edited source with captions off must not retain its former
                 // layer, even if the old selected picture is still held.
                 self.caption_stores.rcu(|current| {
@@ -18636,6 +18649,7 @@ fn wire_source_captions(
     caption_plans: &mut Vec<crate::captions::CaptionPlan>,
     prefetched: &mut std::collections::HashMap<String, crate::captions::CaptionPlan>,
 ) {
+    crate::caption_status::begin(&source.id, plan.lifecycle);
     // HLS WebVTT rendition path: take this source's plan, already resolved
     // concurrently off the build path (#48). A cheap map lookup — no network here.
     if let Some(mut caption_plan) = prefetched.remove(&source.id) {
@@ -18665,6 +18679,12 @@ fn wire_source_captions(
             caption_stores.insert(source.id.clone(), Arc::clone(&store));
             plan.embedded_cc = Some(EmbeddedCcRoute { channel, store });
             tracing::info!(source = %source.id, "native embedded CEA-608 caption route wired");
+        } else if matches!(
+            selector,
+            multiview_config::schema::CaptionSelector::EmbeddedCc { .. }
+        ) {
+            let reason = crate::caption_status::field_reason();
+            crate::caption_status::record(&source.id, plan.lifecycle, Some(reason));
         }
     }
 
@@ -18679,12 +18699,15 @@ fn wire_source_captions(
         && !caption_stores.contains_key(&source.id)
     {
         if let Some((route, cue_store)) =
-            resolve_incontainer_sub_route(source, selector, &plan.location)
+            resolve_incontainer_sub_route(source, selector, &plan.location, plan.lifecycle)
         {
             cue_store.begin_generation(plan.lifecycle);
             caption_stores.insert(source.id.clone(), cue_store);
             plan.incontainer_sub = Some(route);
         }
+    }
+    if !caption_stores.contains_key(&source.id) {
+        crate::caption_status::nothing_connected(source, plan.lifecycle);
     }
 }
 
@@ -18702,6 +18725,7 @@ fn resolve_incontainer_sub_route(
     source: &Source,
     selector: &multiview_config::schema::CaptionSelector,
     location: &SourceLocation,
+    lifecycle: u64,
 ) -> Option<(InContainerSubRoute, Arc<crate::captions::CueStore>)> {
     use multiview_ffmpeg::convert::MediaKind;
     use multiview_ffmpeg::Demuxer;
@@ -18751,6 +18775,8 @@ fn resolve_incontainer_sub_route(
             codec = %stream.codec_name,
             "in-container subtitle (selector, codec) not decoded by this path; no in-container captions"
         );
+        let reason = crate::caption_status::track_reason(&stream.codec_name);
+        crate::caption_status::record(&source.id, lifecycle, Some(reason));
         return None;
     };
     let time_base = stream.time_base;
@@ -23621,8 +23647,13 @@ fn build_incontainer_sub_decoder(
         params,
         route.time_base,
     ) {
-        Ok(dec) => Some(dec),
+        Ok(dec) => {
+            crate::caption_status::record(&plan.id, plan.lifecycle, None);
+            Some(dec)
+        }
         Err(err) => {
+            let reason = crate::caption_status::decoder_reason(&route.source, &err);
+            crate::caption_status::record(&plan.id, plan.lifecycle, Some(reason));
             tracing::warn!(source = %plan.id, error = %err, "could not build in-container subtitle decoder; no in-container captions");
             None
         }
@@ -23664,14 +23695,17 @@ fn build_embedded_cc_decoder(
     video_time_base: Rational,
 ) -> Option<multiview_ffmpeg::CaptionDecoder> {
     let route = plan.embedded_cc.as_ref()?;
-    match multiview_ffmpeg::CaptionDecoder::for_embedded(
-        multiview_ffmpeg::CaptionSource::EmbeddedCc {
-            channel: route.channel,
-        },
-        video_time_base,
-    ) {
-        Ok(dec) => Some(dec),
+    let source = multiview_ffmpeg::CaptionSource::EmbeddedCc {
+        channel: route.channel,
+    };
+    match multiview_ffmpeg::CaptionDecoder::for_embedded(source.clone(), video_time_base) {
+        Ok(dec) => {
+            crate::caption_status::record(&plan.id, plan.lifecycle, None);
+            Some(dec)
+        }
         Err(err) => {
+            let reason = crate::caption_status::decoder_reason(&source, &err);
+            crate::caption_status::record(&plan.id, plan.lifecycle, Some(reason));
             tracing::warn!(source = %plan.id, error = %err, "could not build embedded-CC decoder; no embedded captions");
             None
         }

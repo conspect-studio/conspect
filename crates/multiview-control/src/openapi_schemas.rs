@@ -626,6 +626,8 @@ pub enum WarningCodeDoc {
     ConfigFileRemovedAccepted,
     /// A wanted source has failed to produce media; one entry per authorized source.
     SourceFailed,
+    /// A wanted source cannot show the captions it is set to; one entry per authorized source.
+    CaptionsUnavailable,
     /// An ISO recorder stopped for lack of disk space.
     IsoDiskPressure,
     /// A program recorder stopped for lack of disk space.

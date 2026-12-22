@@ -311,6 +311,89 @@ async fn failed_wanted_source_is_visible_on_health_and_clears_on_recovery_withou
     );
 }
 
+/// #1025: captions that cannot be decoded are reported for sources in use, to
+/// callers who may see the source, and are gone once a decoder opens.
+#[tokio::test]
+async fn undecodable_captions_are_reported_per_authorized_source_in_use() {
+    use std::sync::{Arc, Mutex};
+
+    use multiview_control::{
+        SourceDemandLease, SourceDemandPhase, SourceDemandProvider, SourceDemandView,
+    };
+    use serde_json::json;
+    use support::{harness_with, OPERATOR_TOKEN, SCOPED_TOKEN};
+
+    struct Demand(Mutex<Option<String>>);
+    impl SourceDemandProvider for Demand {
+        fn status(&self, id: &str) -> SourceDemandView {
+            SourceDemandView {
+                phase: SourceDemandPhase::Ready,
+                video_wanted: id != "unused",
+                captions_unavailable: self.0.lock().unwrap().clone(),
+                ..SourceDemandView::idle(id)
+            }
+        }
+        fn active(&self) -> Vec<SourceDemandView> {
+            vec![self.status("cam")]
+        }
+        fn preview_lease(&self, _id: &str, _label: &str) -> Option<Box<dyn SourceDemandLease>> {
+            None
+        }
+        fn touch_preview(&self, _id: &str) -> Option<SourceDemandPhase> {
+            None
+        }
+    }
+
+    let config: multiview_config::MultiviewConfig = serde_json::from_value(json!({
+        "schema_version": 1,
+        "canvas": {"width": 640, "height": 360, "fps": "25/1", "pixel_format": "nv12",
+                   "background": "#000000", "color": {"profile": "sdr-bt709-limited"}},
+        "layout": {"kind": "grid", "columns": ["1fr"], "rows": ["1fr"], "areas": ["a"]},
+        "sources": [{"id": "cam", "kind": "bars"},
+                    {"id": "scoped-layout", "kind": "bars"},
+                    {"id": "unused", "kind": "bars"}],
+        "cells": [{"id": "cell", "area": "a", "source": {"input_id": "cam"}}],
+        "outputs": []
+    }))
+    .unwrap();
+    let resources = multiview_control::seed_resources(&config).unwrap();
+    let demand = Arc::new(Demand(Mutex::new(Some(
+        "no decoder for DVB teletext".into(),
+    ))));
+    let provider = Arc::clone(&demand);
+    let h = harness_with(move |state| {
+        state
+            .with_seeded_resources(resources)
+            .with_source_demand(provider)
+    });
+    let read = |token| get("/api/v1/health", token);
+    let listed = body_json(send(&h.router, read(OPERATOR_TOKEN)).await).await;
+    let subsystems: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| {
+            assert_eq!(warning["code"], "captions-unavailable");
+            assert_eq!(warning["severity"], "warning");
+            warning["subsystem"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(subsystems, ["source:cam", "source:scoped-layout"]);
+    assert_eq!(
+        listed[0]["message"],
+        "Source cam cannot show its captions: no decoder for DVB teletext."
+    );
+    let scoped = body_json(send(&h.router, read(SCOPED_TOKEN)).await).await;
+    assert_eq!(scoped.as_array().unwrap().len(), 1);
+    assert_eq!(scoped[0]["subsystem"], "source:scoped-layout");
+
+    *demand.0.lock().unwrap() = None;
+    assert_eq!(
+        body_json(send(&h.router, read(OPERATOR_TOKEN)).await).await,
+        json!([])
+    );
+}
+
 #[tokio::test]
 async fn unauthenticated_health_listing_is_401() {
     let h = harness();

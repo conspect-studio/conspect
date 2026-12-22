@@ -10173,6 +10173,11 @@ export interface components {
             audio_running: boolean;
             /** @description Whether consumers want its audio. */
             audio_wanted: boolean;
+            /**
+             * @description Why the captions it is set to show cannot be shown, when known. The
+             *     picture and sound are not affected. Operator-safe: never a URL.
+             */
+            captions_unavailable?: string | null;
             /** @description Who is consuming it. */
             consumers: components["schemas"]["SourceConsumerView"][];
             /**
@@ -11731,7 +11736,7 @@ export interface components {
          *     Serde-equivalent: a unit enum rendered as its `kebab-case` variant name.
          * @enum {string}
          */
-        WarningCodeDoc: "gpu-present-no-vulkan-adapter" | "container-no-host-networking" | "catalogue-link-attention" | "accepted-state-rejected" | "tls-certificate" | "config-file-removed-accepted" | "source-failed" | "iso-disk-pressure" | "program-disk-pressure" | "recording-write-failing" | "recording-disarmed" | "recording-dropping";
+        WarningCodeDoc: "gpu-present-no-vulkan-adapter" | "container-no-host-networking" | "catalogue-link-attention" | "accepted-state-rejected" | "tls-certificate" | "config-file-removed-accepted" | "source-failed" | "captions-unavailable" | "iso-disk-pressure" | "program-disk-pressure" | "recording-write-failing" | "recording-disarmed" | "recording-dropping";
         /**
          * @description `OpenAPI` mirror of [`multiview_events::WarningSeverity`] (SA-0).
          *
@@ -15834,7 +15839,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Active health warnings, code-sorted. Wanted failed sources appear individually as source-failed warnings scoped to authorized source IDs; they clear on recovery without changing liveness. */
+            /** @description Active health warnings, code-sorted. Wanted failed sources appear individually as source-failed warnings scoped to authorized source IDs; they clear on recovery without changing liveness. A wanted source whose captions cannot be decoded appears as captions-unavailable. */
             200: {
                 headers: {
                     [name: string]: unknown;

@@ -439,6 +439,10 @@ pub enum WarningCode {
     /// The control-plane health route reports one entry per authorized source;
     /// it clears on recovery or intentional idle without affecting liveness.
     SourceFailed,
+    /// A wanted source is set to show captions that this build or setting cannot
+    /// decode. Picture and sound carry on. The control-plane health route
+    /// reports one entry per authorized source; it clears when a decoder opens.
+    CaptionsUnavailable,
     /// An ISO recorder stopped for lack of disk space.
     IsoDiskPressure,
     /// A program recorder stopped for lack of disk space.
@@ -586,6 +590,7 @@ impl WarningCode {
             Self::TlsCertificate => "tls-certificate",
             Self::ConfigFileRemovedAccepted => "config-file-removed-accepted",
             Self::SourceFailed => "source-failed",
+            Self::CaptionsUnavailable => "captions-unavailable",
             Self::IsoDiskPressure => "iso-disk-pressure",
             Self::ProgramDiskPressure => "program-disk-pressure",
             Self::RecordingWriteFailing => "recording-write-failing",

@@ -2720,6 +2720,10 @@ msgstr ""
 msgid "Captions"
 msgstr ""
 
+#: src/pages/approved/SourcesSurface.tsx
+msgid "Captions unavailable: {reason}"
+msgstr ""
+
 #: src/pages/WindyRecording.tsx
 msgid "Capture (UTC)"
 msgstr ""

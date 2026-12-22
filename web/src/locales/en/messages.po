@@ -2720,6 +2720,10 @@ msgstr "Caption field / service"
 msgid "Captions"
 msgstr "Captions"
 
+#: src/pages/approved/SourcesSurface.tsx
+msgid "Captions unavailable: {reason}"
+msgstr "Captions unavailable: {reason}"
+
 #: src/pages/WindyRecording.tsx
 msgid "Capture (UTC)"
 msgstr "Capture (UTC)"

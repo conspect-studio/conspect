@@ -68,7 +68,7 @@ impl HealthQuery {
         tag = "health",
         params(HealthQuery),
         responses(
-            (status = 200, description = "Active health warnings, code-sorted. Wanted failed sources appear individually as source-failed warnings scoped to authorized source IDs; they clear on recovery without changing liveness.", body = [crate::openapi_schemas::HealthWarningDoc]),
+            (status = 200, description = "Active health warnings, code-sorted. Wanted failed sources appear individually as source-failed warnings scoped to authorized source IDs; they clear on recovery without changing liveness. A wanted source whose captions cannot be decoded appears as captions-unavailable.", body = [crate::openapi_schemas::HealthWarningDoc]),
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Authenticated but not authorized to read.", body = crate::problem::Problem),
         ),
@@ -95,6 +95,19 @@ pub(crate) async fn list_health(
         }
         let Some(demand) = demand else { continue };
         let view = demand.status(id);
+        if let Some(reason) = view.captions_unavailable.filter(|_| view.video_wanted) {
+            warnings.push(HealthWarning {
+                code: WarningCode::CaptionsUnavailable,
+                severity: WarningSeverity::Warning,
+                subsystem: format!("source:{id}"),
+                message: format!("Source {id} cannot show its captions: {reason}."),
+                remediation: "Choose another caption setting for the source, or turn its captions \
+                              off. Its picture and sound are not affected."
+                    .to_owned(),
+                since: 0, // Unknown, as for a failed source.
+                active: true,
+            });
+        }
         if view.phase != SourceDemandPhase::Failed || !(view.video_wanted || view.audio_wanted) {
             continue;
         }
