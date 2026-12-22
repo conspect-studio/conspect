@@ -1381,6 +1381,34 @@ jobs:
           --test switcher_audio
           --
           --test-threads=1
+      - name: test multiview-cli --features ffmpeg,aes67 (source demand, live ingest and on-demand HLS)
+        # Issue #1017: these integration targets need `ffmpeg` and no workflow
+        # named them, so they compiled to nothing here. The overlay-only targets
+        # and `streaming_encode` (issue #163) are still outstanding. Real-time
+        # runs that count threads and connections: one at a time.
+        if: ${{ success() || steps.audio-lib-tests.outcome == 'failure' }}
+        timeout-minutes: 15
+        run: >
+          cargo test
+          --locked
+          --no-fail-fast
+          -p multiview-cli
+          --features ffmpeg,aes67
+          --test demand_idle_sources
+          --test demand_lifecycle
+          --test demand_pins
+          --test demand_production_shape
+          --test decode_placement
+          --test live_decode_chroma
+          --test live_network_apply
+          --test streaming_ingest
+          --test pipeline_ingest
+          --test live_media_player_source
+          --test live_audio_routing_http
+          --test on_demand_hls
+          --test switcher_first_slice
+          --
+          --test-threads=1
       - name: test multiview-cli --features ffmpeg,aes67 (hls_fetch lib tests)
         # Same gap as the audio step above, for the `hls_fetch`-module lib unit
         # tests (live/VOD playlist parsing, byte-range scheduling, 403/429 backoff,
