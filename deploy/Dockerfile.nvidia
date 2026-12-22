@@ -4,7 +4,7 @@
 #
 # Multi-stage:
 #   * ffmpeg   — pulled from the SEPARATELY-PUBLISHED FFmpeg base image
-#                (ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-nvidia, ADR-0031 §5). It
+#                (ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-r2-nvidia, ADR-0031 §5). It
 #                ships OUR OWN pinned, GPG+SHA-256-verified FFmpeg 9.0.2 under the
 #                ADR-0031 LGPL-clean allowlist (NVENC/NVDEC/cuvid/scale_cuda via
 #                nv-codec-headers + --enable-cuda-llvm; NO CUDA SDK; NO GPL/
@@ -51,7 +51,7 @@
 # Base-image pinning: the FFmpeg base (FFMPEG_IMAGE) and the `rust:1-trixie` /
 # `nvidia/cuda:…` tags below are floating lines. For a reproducible release pin
 # each by digest, e.g.
-#   ARG FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-nvidia@sha256:<digest>
+#   ARG FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-r2-nvidia@sha256:<digest>
 #   FROM rust:1-trixie@sha256:<digest> AS chef
 #   FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04@sha256:<digest> AS runtime
 # (Renovate adds + bumps these digests; CI provenance/SBOM record them anyway.)
@@ -61,7 +61,7 @@
 # override with `--build-arg FFMPEG_IMAGE=…@sha256:<digest>`. The default stays the public
 # upstream image; docker.yml passes the repo owner's own base once published
 # (scripts/resolve-ffmpeg-image.sh).
-ARG FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-nvidia
+ARG FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-r2-nvidia
 
 # -----------------------------------------------------------------------------
 # Stage 0: ffmpeg — the published FFmpeg 9.0.2 base (NVENC/NVDEC, LGPL-clean).

@@ -4,7 +4,7 @@
 #
 # Multi-stage:
 #   * ffmpeg   — pulled from the SEPARATELY-PUBLISHED FFmpeg base image
-#                (ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-lgpl, ADR-0031 §5). It
+#                (ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-r2-lgpl, ADR-0031 §5). It
 #                ships OUR OWN pinned, GPG+SHA-256-verified FFmpeg 9.0.2 under the
 #                ADR-0031 LGPL-clean allowlist (VAAPI + Intel QSV via libvpl on
 #                amd64; NO GPL/nonfree) at /opt/multiview-ffmpeg (libavcodec
@@ -38,7 +38,7 @@
 # + soname we did not own). The default build is genuinely LGPL-clean: we
 # DELIBERATELY do NOT enable `gpl-codecs` (x264/x265) here. A separate `-gpl`
 # image tag (built with `--build-arg
-# FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-gpl --build-arg
+# FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-r2-gpl --build-arg
 # CARGO_FEATURES=ffmpeg,linux-vaapi,web,ntp,gpl-codecs`) is the opt-in GPL variant.
 #
 # 9.0.2 → libavcodec.so.63 / libavutil.so.61 / libavformat.so.63, matching
@@ -48,7 +48,7 @@
 # Base-image pinning: the FFmpeg base (FFMPEG_IMAGE) and the `rust:1-trixie` /
 # `debian:trixie-slim` tags below are floating lines. For a reproducible release
 # pin each by digest, e.g.
-#   ARG FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-lgpl@sha256:<digest>
+#   ARG FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-r2-lgpl@sha256:<digest>
 #   FROM rust:1-trixie@sha256:<digest> AS chef
 #   FROM debian:trixie-slim@sha256:<digest> AS runtime
 # (Renovate adds + bumps these digests; CI provenance/SBOM record them anyway.)
@@ -58,7 +58,7 @@
 # override with `--build-arg FFMPEG_IMAGE=…@sha256:<digest>`. The default stays the public
 # upstream image; docker.yml passes the repo owner's own base once published
 # (scripts/resolve-ffmpeg-image.sh).
-ARG FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-lgpl
+ARG FFMPEG_IMAGE=ghcr.io/aperim/multiview-ffmpeg:9.0.2-srt1.5.7-r2-lgpl
 
 # -----------------------------------------------------------------------------
 # Stage 0: ffmpeg — the published FFmpeg 9.0.2 base (VAAPI/QSV, LGPL-clean).
@@ -154,7 +154,7 @@ FROM chef AS builder
 # it — the linux-vaapi preset already implies it, named here so an override list
 # keeps it deliberately; no GPL deps). Pass
 # `--build-arg CARGO_FEATURES=ffmpeg,linux-vaapi,web,ntp,gpl-codecs` (with
-# `--build-arg FFMPEG_IMAGE=…:9.0.2-srt1.5.7-gpl`) to produce the GPL `-gpl` image variant.
+# `--build-arg FFMPEG_IMAGE=…:9.0.2-srt1.5.7-r2-gpl`) to produce the GPL `-gpl` image variant.
 # CARGO_FEATURES is threaded IDENTICALLY into `cook` and `build` — a mismatch
 # pre-builds the wrong dependency closure and silently triggers a near-full
 # rebuild while appearing to hit the cache.
