@@ -2308,9 +2308,9 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
 
     #[test]
     fn fan_program_audio_clones_to_every_audio_session_and_drains_the_shared_tap() {
+        use multiview_control::WhepScope;
         let tap = ProgramAudioSlot::new();
         let mut audio = PreviewOpusEncoder::default();
-        use multiview_control::WhepScope;
         let provider = focus_provider();
         let a = provider
             .media_for(&WhepScope::Program, PreviewCodec::H264, true)
@@ -2367,7 +2367,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         let a = first.audio_feed().unwrap();
         let b = late.audio_feed().unwrap();
         let stalled = slow.audio_feed().unwrap();
-        let mut decoders = [(); 2].map(|_| OpusDecoder::new(Rational::new(1, 48_000)).unwrap());
+        let mut decoders = [(); 2].map(|()| OpusDecoder::new(Rational::new(1, 48_000)).unwrap());
         let mut decoded = [0; 2];
         let mut energy = [0.0_f32; 2];
         let half = || {
