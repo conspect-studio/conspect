@@ -23,6 +23,14 @@ work (#1, #10). All start at sample 0 with the same frame size, so timestamps
 and watermarks advance in lockstep and a rendition cannot hold back another
 output's window. Cost is one AAC encode per distinct rate on that worker.
 
+Extra stages do share the dispatcher's staging budget (16 windows or 512
+packets over all base stages) with everything else that run encodes. Program
+plus 8 extra rates emits about 420 audio packets a second. From 25 frames a
+second up the 16-window limit is still reached first, so the stall tolerated
+before a shed is unchanged. Below that it shrinks: at 4 frames a second, from
+4 s to about 1.2 s. Overflow keeps its existing behaviour, a counted shed and
+resync, never a wait. Declared discrete tracks already have the same cost.
+
 ## Identity
 
 Dispatcher stages are: 0 program, 1..=T discrete tracks, then the extra
