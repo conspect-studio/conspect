@@ -327,10 +327,12 @@ def run_command(command, log, env, timeout_seconds=600, sample=None):
         try:
             process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=output,
                                        stderr=subprocess.STDOUT, start_new_session=True)
-            held = spawning[1:]
-            spawning.clear()
-            if held:
-                interrupted(held[0], None)
+            # One step: a later signal raises at once, an earlier one is still held.
+            spawning.pop(0)
+            if spawning:
+                held = spawning[0]
+                spawning.clear()
+                interrupted(held, None)
             while True:
                 remaining = timeout_seconds - (time.monotonic() - started)
                 require(remaining > 0, f'wall timeout after {timeout_seconds}s: {shlex.join(command)}; see {log}')
