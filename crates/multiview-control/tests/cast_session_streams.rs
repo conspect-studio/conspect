@@ -89,7 +89,7 @@ fn keys() -> ApiKeyStore {
             key_id: "full-only".to_owned(),
             role: Role::Operator,
             scoped_object_ids: None,
-            scoped_output_ids: Some(vec!["output-0".to_owned()]),
+            scoped_output_ids: Some(vec!["output-0".to_owned(), "program:main".to_owned()]),
             scoped_discovery_domains: None,
         },
     );
@@ -853,7 +853,7 @@ async fn unavailable_or_busy_hd_never_falls_through_to_full_resolution() {
     assert_eq!(status, StatusCode::CONFLICT, "{doc}");
     assert_eq!(doc["type"], "/problems/cast-capacity");
     assert_eq!(token_of_only_stream(&rig.state), before);
-    assert!(rig.state.cast_sessions.list().is_empty());
+    assert_eq!(rig.state.cast_sessions.list().len(), 0);
 }
 
 #[tokio::test]
@@ -1079,7 +1079,7 @@ async fn maintained_hd_ceiling_survives_restart_before_first_scan() {
     })
     .await
     .unwrap();
-    assert!(second.state.discovery.snapshot().is_empty());
+    assert_eq!(second.state.discovery.snapshot().len(), 0);
     assert_eq!(second.state.cast_sessions.list()[0].output, "output-1");
 }
 

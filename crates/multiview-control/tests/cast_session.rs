@@ -553,6 +553,48 @@ async fn volume_control_rides_the_receiver_namespace() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
+async fn paired_rejections_back_off_then_stop_until_explicit_restart() {
+    let (_engine, b) = broadcaster();
+    let mut script = vec![ScriptedInbound::Frame(receiver_status_with_app())];
+    for _ in 0..4 {
+        script.push(ScriptedInbound::Frame(load_failed()));
+        script.push(ScriptedInbound::Frame(media_status("IDLE", Some("ERROR"))));
+        // A reload cancels the scripted receive and advances to the next reply.
+        script.push(ScriptedInbound::Wait(Duration::from_secs(100)));
+    }
+    let (channel, sent) = ScriptedChannel::new(script);
+    let connector = ScriptedConnector::new(vec![channel]);
+    let connects = connector.connect_count();
+    let status = Arc::clone(b.registry());
+    let handle = CastSessionActor::new(
+        "cast-1",
+        connector,
+        "192.0.2.20:8009",
+        media(),
+        b,
+        CastSessionConfig {
+            ping_interval: Duration::from_secs(50),
+            pong_timeout: Duration::from_secs(150),
+            ..CastSessionConfig::default()
+        },
+    )
+    .with_receiver_ladder()
+    .spawn();
+    for (delay, count) in [(4, 1), (2, 2), (8, 2), (2, 3), (18, 3), (2, 4), (60, 4)] {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        assert_eq!(count_sent(&sent, "LOAD"), count);
+    }
+    let snapshot = status.snapshot("cast-1").unwrap();
+    assert_eq!(snapshot.state, DeviceState::Degraded);
+    assert_eq!(snapshot.mode.as_deref(), Some("load-failed"));
+    assert_eq!(count_sent(&sent, "PING"), 1);
+    assert_eq!(connects.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(handle.try_dispatch(PollerControl::StopCast));
+    tokio::task::yield_now().await;
+    assert_eq!(count_sent(&sent, "STOP"), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn load_failed_degrades_and_schedules_a_bounded_reload() {
     let (_engine, b) = broadcaster();
     let (ch1, sent1) = ScriptedChannel::new(vec![
