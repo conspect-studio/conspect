@@ -27,6 +27,9 @@ pub struct Intent {
     pub name: Option<String>,
     /// Feed being cast.
     pub feed: multiview_config::VideoFeed,
+    /// Preserve the compatible picture across restarts without saving discovery metadata.
+    #[serde(default)]
+    pub limit_to_720p: bool,
     /// One-way fingerprint of the last accepted media, never a usable URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_media: Option<[u8; 32]>,
@@ -258,6 +261,7 @@ mod tests {
             id: format!("cast-session-{n}"),
             owner: "k".into(),
             prior_media: None,
+            limit_to_720p: false,
             address: format!("10.0.0.{n}"),
             name: None,
             feed: multiview_config::VideoFeed::Source("cam".into()),

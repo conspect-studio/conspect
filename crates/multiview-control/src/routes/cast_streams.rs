@@ -398,7 +398,11 @@ enum Choice {
 /// The DNS-SD model is only a resolution hint, never a dial target or an
 /// authorization. Match a visible, unexpired endpoint including its port.
 /// Both Hub models top out at 720p (developers.google.com/cast/docs/media).
-fn requires_720p_ceiling(state: &AppState, principal: &Principal, address: &str) -> bool {
+pub(super) fn requires_720p_ceiling(
+    state: &AppState,
+    principal: &Principal,
+    address: &str,
+) -> bool {
     use crate::devices::discovery::DiscoveryDriverKind;
     let Some((host, port)) = crate::devices::cast::media::split_authority(address) else {
         return false;
@@ -437,7 +441,7 @@ fn choose(
     state: &AppState,
     principal: &Principal,
     feed: &RoutedFeed,
-    receiver: Option<&str>,
+    limit_to_720p: bool,
 ) -> Result<Choice, Box<Response>> {
     let mut usable: Vec<Candidate> = candidates(state, principal)
         .into_iter()
@@ -448,7 +452,7 @@ fn choose(
             "No cast output can be used: add an output with kind = \"cast\" (or check that the engine is running)",
         )));
     }
-    if receiver.is_some_and(|address| requires_720p_ceiling(state, principal, address)) {
+    if limit_to_720p {
         usable.retain(|(s, _)| (1..=1280).contains(&s.width) && (1..=720).contains(&s.height));
         if usable.is_empty() {
             return Err(Box::new(unavailable(
@@ -583,7 +587,7 @@ pub(crate) async fn create_cast_stream(
     principal.role.require(Action::Write)?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
     Ok(
-        match mint_stream(&state, &principal, origin, &req, None).await? {
+        match mint_stream(&state, &principal, origin, &req, false).await? {
             Ok(minted) => {
                 let doc = stream_doc(&state, minted.view, Some(&minted.token));
                 (StatusCode::CREATED, Json(doc)).into_response()
@@ -610,7 +614,7 @@ pub(crate) async fn mint_stream(
     principal: &Principal,
     origin: crate::cast_streams::AuthOrigin,
     req: &CreateCastStream,
-    receiver: Option<&str>,
+    limit_to_720p: bool,
 ) -> ControlResult<Result<Minted, Response>> {
     let state = state.clone();
     let principal = principal.clone();
@@ -659,7 +663,7 @@ pub(crate) async fn mint_stream(
                     )))
                 }
             };
-            match choose(&state, &principal, &routed, receiver) {
+            match choose(&state, &principal, &routed, limit_to_720p) {
                 Ok(choice) => (choice, routed, body),
                 Err(response) => return Ok(Err(*response)),
             }

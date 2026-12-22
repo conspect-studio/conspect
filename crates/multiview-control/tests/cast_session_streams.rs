@@ -96,16 +96,17 @@ fn keys() -> ApiKeyStore {
     keys
 }
 
-/// One always-ready cast output over a real directory.
+/// One or two independently activated cast outputs over real directories.
 struct FakeCast {
     dir: PathBuf,
-    active: Mutex<bool>,
+    active: Mutex<std::collections::BTreeSet<String>>,
     profiles: bool,
 }
 
 impl CastEngine for FakeCast {
     fn outputs(&self) -> Vec<CastOutputStatus> {
-        let active = *self.active.lock().unwrap();
+        let active_ids = self.active.lock().unwrap();
+        let active = active_ids.contains("cast-1");
         let mut outputs = vec![CastOutputStatus {
             id: "cast-1".to_owned(),
             dir: self.dir.clone(),
@@ -124,8 +125,12 @@ impl CastEngine for FakeCast {
         if self.profiles {
             outputs[0].width = 1920;
             outputs[0].height = 1080;
+            let active = active_ids.contains("small");
             outputs.push(CastOutputStatus {
                 id: "small".into(),
+                active,
+                ready: active,
+                video_segments: if active { 9 } else { 0 },
                 width: 1280,
                 height: 720,
                 dir: self.dir.with_file_name("small"),
@@ -134,12 +139,12 @@ impl CastEngine for FakeCast {
         }
         outputs
     }
-    fn activate(&self, _id: &str, _preroll: bool) -> Result<u64, CastEngineError> {
-        *self.active.lock().unwrap() = true;
+    fn activate(&self, id: &str, _preroll: bool) -> Result<u64, CastEngineError> {
+        self.active.lock().unwrap().insert(id.to_owned());
         Ok(1)
     }
-    fn deactivate(&self, _id: &str) -> Result<(), CastEngineError> {
-        *self.active.lock().unwrap() = false;
+    fn deactivate(&self, id: &str) -> Result<(), CastEngineError> {
+        self.active.lock().unwrap().remove(id);
         Ok(())
     }
 }
@@ -331,7 +336,7 @@ fn make_rig(
     .with_cast_engine(Arc::new(FakeCast {
         dir,
         profiles,
-        active: Mutex::new(false),
+        active: Mutex::default(),
     }))
     .with_cast_app_id(app_id.map(str::to_owned))
     .with_device_pollers(Arc::new(DevicePollerRegistry::with_factory(Arc::new(
@@ -389,6 +394,46 @@ async fn compatible_rendition_uses_visible_endpoint_model_not_friendly_name() {
         let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
         assert_eq!(status, StatusCode::CREATED, "{doc}");
         assert_eq!(doc["output"], expected, "{model} {address}");
+    }
+}
+
+#[tokio::test]
+async fn only_fresh_visible_discovery_can_limit_automatic_output_choice() {
+    use multiview_control::devices::discovery::{DiscoveredService, RawDiscoveredService};
+    for (domain, expired, pin, expected) in [
+        (Some("site-a"), false, false, "output-1"),
+        (Some("site-b"), false, false, "output-0"),
+        (None, false, false, "output-0"),
+        (Some("site-a"), true, false, "output-0"),
+        (Some("site-a"), false, true, "output-0"),
+    ] {
+        let rig = make_rig(Some(BASE), Some(APP), APP, "PLAYING", true);
+        let raw = RawDiscoveredService::new(
+            "_googlecast._tcp.local.",
+            "hub",
+            "hub.local.",
+            8009,
+            vec!["2001:db8::20".parse().unwrap()],
+            vec![("md".into(), "Google Nest Hub".into())],
+        );
+        let ttl = if expired {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(60)
+        };
+        rig.state.discovery.upsert(DiscoveredService::from_raw(
+            &raw,
+            None,
+            std::time::Instant::now() + ttl,
+            domain.map(str::to_owned),
+        ));
+        let mut body = start_body(Some(serde_json::json!({"bus":"program"})));
+        if pin {
+            body["output"] = "output-0".into();
+        }
+        let (status, doc) = start(&rig, support::DISCOVERY_SCOPED_TOKEN, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{doc}");
+        assert_eq!(doc["output"], expected);
     }
 }
 
@@ -935,6 +980,54 @@ async fn direct_report_handoff_keeps_the_existing_stream_until_engine_stop() {
     );
     assert!(rig.state.cast_streams.list().is_empty());
     assert_eq!(wait_for_frame(&sent, "STOP").await["sessionId"], "s-1");
+}
+
+#[tokio::test]
+async fn maintained_hd_ceiling_survives_restart_before_first_scan() {
+    use multiview_control::devices::discovery::{DiscoveredService, RawDiscoveredService};
+    let first = make_rig(Some(BASE), Some(APP), APP, "PLAYING", true);
+    let raw = RawDiscoveredService::new(
+        "_googlecast._tcp.local.",
+        "hub",
+        "hub.local.",
+        8009,
+        vec!["2001:db8::20".parse().unwrap()],
+        vec![("md".into(), "Google Nest Hub".into())],
+    );
+    first.state.discovery.upsert(DiscoveredService::from_raw(
+        &raw,
+        None,
+        std::time::Instant::now() + Duration::from_secs(60),
+        None,
+    ));
+    let mut body = start_body(Some(serde_json::json!({"bus":"program"})));
+    body["maintain"] = true.into();
+    let (status, created) = start(&first, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["output"], "output-1");
+    let second = make_rig(Some(BASE), Some(APP), APP, "PLAYING", true);
+    let dir = second.state.boot_model.as_ref().unwrap().state_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        first
+            .state
+            .boot_model
+            .as_ref()
+            .unwrap()
+            .state_dir()
+            .join("cast-intents.json"),
+        dir.join("cast-intents.json"),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while second.state.cast_sessions.list().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(second.state.discovery.snapshot().is_empty());
+    assert_eq!(second.state.cast_sessions.list()[0].output, "output-1");
 }
 
 #[tokio::test]

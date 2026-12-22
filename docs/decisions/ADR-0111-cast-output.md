@@ -16,8 +16,9 @@ limit automatic selection to pictures at most 1280 × 720. Apply the limit only 
 a matching address and port in current, caller-visible Cast discovery. The model is
 an untrusted hint, not an identity, permission, or new connection destination.
 Unknown models, absent discovery, explicit output selection and browser-owned
-grants retain the existing policy. A maintained start uses the same selection when
-discovery is available; it does not wait for a scan.
+grants retain the existing policy. A maintained start saves the ceiling, not the
+discovery record. Recovery honors it even before the first scan. Older assignments
+default to no saved ceiling and can still use fresh discovery.
 
 Filter authorized outputs **before** reuse or routing. Prefer a compatible output
 already serving that feed, then a free compatible output already showing it, then

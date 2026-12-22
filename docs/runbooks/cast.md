@@ -34,6 +34,11 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    This is a Class-2 change. Back up the configuration, validate the candidate with
    `multiview validate <config>`, check encoder capacity and restart the engine.
    Scan for displays. Start engine sessions by feed, without an explicit output.
+   Select the discovered endpoint within 120 seconds. A hostname alone does not
+   match the model. Maintained assignments save the ceiling on creation. For an
+   older assignment, stop it, scan and create it again to retain the HD limit.
+   A later unrestricted viewer may share an active HD picture for the same feed.
+   Match the session output ID to `GET /api/v1/cast/config`, not a display name.
    For a discovered Nest Hub or Hub Max, check that `GET /api/v1/cast/sessions`
    shows the HD output. Confirm advancing playback time and decoded frames in
    `GET /api/v1/cast/streams`, not just a successful connection. Three displays

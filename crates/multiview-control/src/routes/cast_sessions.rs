@@ -506,7 +506,7 @@ async fn start_stream_session(
         principal,
         origin,
         &create,
-        Some(&request.address),
+        crate::routes::cast_streams::requires_720p_ceiling(state, principal, &request.address),
     )
     .await?
     {

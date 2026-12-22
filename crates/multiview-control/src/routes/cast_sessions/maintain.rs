@@ -6,7 +6,7 @@ use super::{
 };
 use crate::cast_streams::AuthOrigin;
 use crate::devices::cast::maintenance::{Intent, Retry};
-use crate::routes::cast_streams::{mint_stream, CreateCastStream};
+use crate::routes::cast_streams::{mint_stream, requires_720p_ceiling, CreateCastStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now() -> u64 {
@@ -64,6 +64,7 @@ pub(super) async fn create(
         id: format!("cast-session-{}", uuid::Uuid::new_v4()),
         owner,
         prior_media: None,
+        limit_to_720p: requires_720p_ceiling(&state, &principal, &request.address),
         address: request.address,
         name: request.name,
         feed: request.feed.ok_or_else(unavailable)?,
@@ -125,7 +126,13 @@ async fn activate(state: &AppState, intent: &Intent) -> ControlResult<Response> 
     };
     let minted = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        mint_stream(state, &principal, origin, &create, Some(&intent.address)),
+        mint_stream(
+            state,
+            &principal,
+            origin,
+            &create,
+            intent.limit_to_720p || requires_720p_ceiling(state, &principal, &intent.address),
+        ),
     )
     .await
     .map_err(|_| unavailable())??
