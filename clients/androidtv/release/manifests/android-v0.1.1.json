@@ -3,10 +3,11 @@
   "package": "studio.conspect.cast.tv",
   "tag": "android/v0.1.1",
   "releaseName": "0.1.1",
+  "bootstrapOnly": true,
   "tracks": ["qa", "tv:qa"],
   "formFactors": ["default", "tv"],
   "status": "completed",
   "releaseNotes": {
-    "en-AU": "First CI-published internal build of the Conspect Cast TV receiver. Output only; no pairing yet."
+    "en-AU": "Private test of Conspect for Android 7.0 and later. Test offline recording and playback. Live delivery is not enabled."
   }
 }

@@ -15,7 +15,7 @@ android {
 
     defaultConfig {
         applicationId = "studio.conspect.cast.tv"
-        minSdk = 23
+        minSdk = 24 // Play automatic protection rejects API 23 bundles (#821).
         targetSdk = 36
         versionCode = releaseVersionCode.get()
         versionName = releaseVersionName.get()

@@ -404,6 +404,14 @@ class Publish(Base):
             pr.publish(m, self.aab, self.ledger, play)
         self.assertEqual(play.calls, [])
 
+    def test_corrected_bootstrap_cannot_publish_automatically(self):
+        m = pr.Manifest.load(HERE.parent / "manifests" / "android-v0.1.1.json", tag="android/v0.1.1")
+        self.assertTrue(m.bootstrap_only)
+        play = self.boot_play()
+        with self.assertRaises(pr.Refused):
+            pr.publish(m, self.aab, self.ledger, play)
+        self.assertEqual(play.calls, [])
+
     def test_noop_with_different_release_name_refused(self):
         play = self.boot_play()
         pr.publish(self.manifest, self.aab, self.ledger, play)

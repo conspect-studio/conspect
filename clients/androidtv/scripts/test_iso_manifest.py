@@ -11,7 +11,7 @@ class ManifestTest(unittest.TestCase):
         self.root = ET.fromstring(self.source)
         self.root.set('package', 'studio.conspect.cast.tv')
         self.a = '{http://schemas.android.com/apk/res/android}'
-        self.sdk = ET.SubElement(self.root, 'uses-sdk', {self.a+'minSdkVersion': '23', self.a+'targetSdkVersion': '36'})
+        self.sdk = ET.SubElement(self.root, 'uses-sdk', {self.a+'minSdkVersion': '24', self.a+'targetSdkVersion': '36'})
 
     def reject(self):
         with self.assertRaises(ValueError):
@@ -102,7 +102,8 @@ class ManifestTest(unittest.TestCase):
         self.root.set('package', 'studio.conspect.cast.tv.debug')
         self.reject()
         self.root.set('package', 'studio.conspect.cast.tv')
-        for key, value in [('targetSdkVersion', '35'), ('targetSdkVersion', 'preview'), ('minSdkVersion', '24')]:
+        for key, value in [('targetSdkVersion', '35'), ('targetSdkVersion', 'preview'),
+                           ('minSdkVersion', '23'), ('minSdkVersion', '25')]:
             attr = self.a+key
             old = self.sdk.get(attr)
             self.sdk.set(attr, value)
