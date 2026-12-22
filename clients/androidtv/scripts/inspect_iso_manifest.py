@@ -97,7 +97,7 @@ def main():
     except (ET.ParseError, ValueError, LookupError, OSError):
         print('Manifest check failed: expected unified merged release XML.', file=sys.stderr)
         return 1
-    print(f'{APP}: min SDK 23, target SDK {target}; optional features, launchers and ISO exports checked.')
+    print(f'{APP}: min SDK 24, target SDK {target}; optional features, launchers and ISO exports checked.')
     return 0
 
 

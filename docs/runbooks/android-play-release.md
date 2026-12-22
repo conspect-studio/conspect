@@ -290,7 +290,7 @@ Until the new secret works, a release run fails at the ledger checkout and write
 | 2. Find or create `studio.conspect.cast.tv` | pending (needs step 1) |
 | 3. Store listing, TV form factor opt-in | pending; needs store copy, graphics, legal/contact input |
 | 4. App content declarations | pending; legal attestations are human decisions |
-| 5. App signing enrolment, upload cert, bootstrap AAB `android/v0.1.0` in Internal testing, `seed-ledger` | pending |
+| 5. App signing enrolment, upload cert, bootstrap AAB `android/v0.1.1` in Internal testing, `seed-ledger` | pending; Play rejected 0.1.0 |
 | 6. GCP project, Play Developer API, service account, Play user invite, `PLAY_SERVICE_ACCOUNT_JSON` | pending. `https://console.cloud.google.com/` needs the same login; no Google Cloud credential in 1Password can create service accounts (the `aperim-fs` keys have IAM disabled). |
 
 ### Remaining browser steps, in order
