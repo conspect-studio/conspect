@@ -44,7 +44,10 @@ fn generate_clip_with_audio(path: &Path, tone: bool) {
             "-f",
             "lavfi",
             "-i",
-            "testsrc=size=320x240:rate=25:duration=2",
+            // A still picture. Two runs do not show the same source frame at the
+            // same instant, so with moving video they differ by more than a
+            // subtitle does, and the comparison below would prove nothing.
+            "color=c=gray:size=320x240:rate=25:duration=2",
             "-f",
             "lavfi",
             "-i",
