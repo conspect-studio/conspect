@@ -1590,7 +1590,6 @@ fn bound(
                 let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let answer = answers.get(n).cloned().flatten();
                 Box::pin(async move { answer })
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
             }),
         },
         Arc::new(move |address| sink.lock().unwrap().push(address.to_owned())),

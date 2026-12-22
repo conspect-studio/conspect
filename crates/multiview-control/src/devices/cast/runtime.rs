@@ -102,12 +102,7 @@ impl<C: CastConnector + 'static> DevicePollerFactory for CastSessionFactory<C> {
         .with_load_accepted_hook(accepted_hook(wiring, device, proof))
         .with_player_state_hook(player_state);
         if let Some(binding) = wiring.cast_sessions.receiver_of(&device.id) {
-            let store = Arc::clone(&wiring.cast_sessions);
-            let id = device.id.clone();
-            actor = actor.with_receiver(
-                binding,
-                Arc::new(move |address| store.set_address(&id, address)),
-            );
+            actor = actor.with_receiver(binding, address_hook(wiring, device));
         }
         if let Some(intent) = desired {
             actor = actor.with_prior_media(intent.prior_media);
@@ -224,6 +219,13 @@ fn fallback_runtime() -> Option<&'static tokio::runtime::Runtime> {
                 .ok()
         })
         .as_ref()
+}
+
+/// Keeps the session record on the address its receiver has now.
+fn address_hook(wiring: &PollerWiring, device: &Device) -> super::session::AddressHook {
+    let store = Arc::clone(&wiring.cast_sessions);
+    let id = device.id.clone();
+    Arc::new(move |address| store.set_address(&id, address))
 }
 
 fn accepted_hook(

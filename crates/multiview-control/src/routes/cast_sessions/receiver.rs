@@ -13,7 +13,7 @@ use multiview_config::device::net_guard::{self, DialPolicy};
 
 use super::{screen_cast_dial_target, Action, AppState, Principal, StartCastSessionRequest};
 use crate::cast_streams::AuthOrigin;
-use crate::devices::cast::session::{ReceiverBinding, ReceiverEndpoint};
+use crate::devices::cast::session::{ReceiverBinding, ReceiverEndpoint, ReceiverResolver};
 use crate::devices::discovery::{DiscoveredService, DiscoveryDriverKind};
 use crate::error::{ControlError, ControlResult};
 use crate::routes::cast_streams::model_requires_720p;
@@ -184,7 +184,7 @@ pub(super) async fn resolve(
     };
     let api_keys = Arc::clone(&state.api_keys);
     let (owner, id) = (principal.clone(), id.to_owned());
-    let resolver = Arc::new(move || {
+    let resolver: ReceiverResolver = Arc::new(move || {
         // As every live grant: a key's CURRENT scope decides, a removed key
         // finds nothing.
         let owner = match origin {
@@ -200,7 +200,7 @@ pub(super) async fn resolve(
             find(&rows, &owner, &id, &policy)
                 .ok()
                 .map(|found| found.endpoint)
-        }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+        })
     });
     Ok(Target {
         binding: ReceiverBinding {
