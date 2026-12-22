@@ -756,7 +756,7 @@ jobs:
   avc-metadata-native-gpl:
     name: GPL FFmpeg encoder and output tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     needs: changes
     if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.code == 'true' }}
     permissions:
@@ -839,7 +839,10 @@ jobs:
             cargo test --locked -p multiview-engine --features ffmpeg --test failover_mapping
             # HEVC and H.264 SRT listeners beside HLS, with a suspended SRT peer
             # and an IPv6 one. libsrt.so.1.5 comes from the pinned prefix.
-            cargo test --locked -p multiview-cli --features gpl-codecs,srt-libsrt,webrtc-native \
+            # Optimised: these run in real time and fail on one shed frame. On
+            # 4 vCPU the debug engine shed 2 of 891 beside three encoders.
+            CARGO_PROFILE_DEV_OPT_LEVEL=2 \
+              cargo test --locked -p multiview-cli --features gpl-codecs,srt-libsrt,webrtc-native \
               --test broadcast_mixed_output --test broadcast_live_isolation --test whip_ingest
           } </dev/null
           TRIXIE
