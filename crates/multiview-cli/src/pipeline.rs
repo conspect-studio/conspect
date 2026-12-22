@@ -27521,7 +27521,9 @@ segment_ms = 1000
             pipeline.caption_generations.load().get("net1"),
             Some(&super::live_lifecycle("net1"))
         );
-        assert_eq!(super::live_lifecycle("net1"), before.saturating_add(1));
+        // Tokens come from one process-wide counter that other tests advance too,
+        // so the next one is higher, not always exactly one higher.
+        assert!(super::live_lifecycle("net1") > before);
         assert!(pipeline.live_caption_stores.load().get("net1").is_none());
         assert!(store
             .active_at_generation(MediaTime::from_nanos(1), original)
