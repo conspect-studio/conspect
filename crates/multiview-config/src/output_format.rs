@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::{OutputAudio, OutputAudioMode, TrackCapacity, PROGRAM_TRACK};
 use crate::error::ConfigError;
+use crate::rendition::{OutputTransport, RenditionAudioCodec};
 use crate::schema::{Canvas, Fps, Output};
 
 /// Message prefix of a slot the output's medium cannot carry.
@@ -49,6 +50,16 @@ pub const MAX_FORMAT_AREA: u64 = 3840 * 2160;
 
 /// Largest accepted video slot bit rate, in kbit/s (1 Gbit/s).
 pub const MAX_SLOT_BITRATE_KBPS: u32 = 1_000_000;
+
+/// Smallest accepted program-audio slot bit rate, in kbit/s (#151).
+pub const MIN_AUDIO_SLOT_BITRATE_KBPS: u32 = 32;
+/// Largest accepted program-audio slot bit rate, in kbit/s (#151).
+pub const MAX_AUDIO_SLOT_BITRATE_KBPS: u32 = 320;
+/// The program-audio bit rate of an output that selects none, in kbit/s.
+pub const DEFAULT_PROGRAM_AUDIO_BITRATE_KBPS: u32 = 128;
+/// Most distinct program-audio slot bit rates one document may declare: each
+/// one is a further AAC encoder on the audio worker (#151).
+pub const MAX_PROGRAM_AUDIO_BITRATES: usize = 8;
 
 /// Most subtitle slots an output may declare (slice F, #345).
 pub const MAX_SUBTITLE_SLOTS: usize = 8;
@@ -282,6 +293,11 @@ pub struct AudioSlot {
     /// Codec; when given must be `aac`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
+    /// AAC bit rate of the program mix in kbit/s (slot 0 only, 32..=320);
+    /// absent ⇒ the run's program setting (128). Outputs with equal rates
+    /// share one encoder (#151).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
 }
 
 /// The format a subtitle slot is carried as.
@@ -643,6 +659,15 @@ impl Output {
         }
     }
 
+    /// The program-audio bit rate this output selects (audio slot 0), in
+    /// kbit/s. `None` ⇒ the run's program setting.
+    #[must_use]
+    pub fn program_audio_bitrate_kbps(&self) -> Option<u32> {
+        self.slots()
+            .and_then(|slots| slots.audio.first())
+            .and_then(|slot| slot.bitrate_kbps)
+    }
+
     /// The audio this output actually carries, resolved against the
     /// document's `declared` discrete tracks (route order, the program bus
     /// excluded) exactly as the engine selects it: whether the program is
@@ -926,6 +951,57 @@ fn validate_audio_slots(
                 &format!("audio slot {i} codec must be {SLOT_AUDIO_CODEC:?}"),
             ));
         }
+        if let Some(kbps) = slot.bitrate_kbps {
+            validate_audio_slot_bitrate(output, i, kbps)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a bit rate the engine would not honour (#151): a discrete track
+/// (they share the program's settings) or a medium without an AAC program.
+fn validate_audio_slot_bitrate(output: &Output, slot: usize, kbps: u32) -> Result<(), ConfigError> {
+    if slot != 0 {
+        return Err(unsupported(
+            output,
+            &format!("audio slot {slot} bitrate_kbps is only selectable on slot 0 (the program)"),
+        ));
+    }
+    if OutputTransport::of(output).encoded_audio_codec() != Some(RenditionAudioCodec::Aac) {
+        return Err(unsupported(
+            output,
+            "audio slot 0 bitrate_kbps needs a medium that carries AAC program audio",
+        ));
+    }
+    if !(MIN_AUDIO_SLOT_BITRATE_KBPS..=MAX_AUDIO_SLOT_BITRATE_KBPS).contains(&kbps) {
+        return Err(unsupported(
+            output,
+            &format!(
+                "audio slot 0 bitrate_kbps must be \
+                 {MIN_AUDIO_SLOT_BITRATE_KBPS}..={MAX_AUDIO_SLOT_BITRATE_KBPS}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Hold the document's distinct program-audio bit rates to
+/// [`MAX_PROGRAM_AUDIO_BITRATES`].
+///
+/// # Errors
+///
+/// [`ConfigError::Validation`] when the outputs select more.
+pub fn validate_program_audio_bitrates(outputs: &[Output]) -> Result<(), ConfigError> {
+    let distinct: std::collections::BTreeSet<u32> = outputs
+        .iter()
+        .filter_map(Output::program_audio_bitrate_kbps)
+        .collect();
+    if distinct.len() > MAX_PROGRAM_AUDIO_BITRATES {
+        return Err(ConfigError::Validation(format!(
+            "outputs select {} distinct program audio bit rates; at most \
+             {MAX_PROGRAM_AUDIO_BITRATES} are encoded",
+            distinct.len()
+        )));
     }
     Ok(())
 }

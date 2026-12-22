@@ -197,6 +197,7 @@ impl PreviewIngress {
         cadence: Rational,
         audio_bases: Vec<crate::rendition_dispatch::DtsTimeBase>,
         tracks: Vec<usize>,
+        program_stage: usize,
     ) -> Option<Self> {
         if !request.shared_budget {
             return None;
@@ -234,6 +235,7 @@ impl PreviewIngress {
                                     &canvas,
                                     audio_bases.clone(),
                                     &tracks,
+                                    program_stage,
                                     permit.clone(),
                                 );
                                 if vertical.is_none() {
@@ -353,7 +355,8 @@ impl PreviewVertical {
             self.alive.store(false, Ordering::Release);
         }
     }
-    #[allow(clippy::too_many_lines)] // Admission, worker ownership and publication form one transaction.
+    // Admission, worker ownership and publication form one transaction.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(crate) fn start(
         request: PreviewStartup,
         factory: Arc<crate::output_window_registry::SubscriptionFactory>,
@@ -361,6 +364,7 @@ impl PreviewVertical {
         first_canvas: &Arc<multiview_compositor::pipeline::Nv12Image>,
         audio_bases: Vec<crate::rendition_dispatch::DtsTimeBase>,
         audio_tracks: &[usize],
+        program_stage: usize,
         permit: Arc<RuntimePermit>,
     ) -> Option<Self> {
         use multiview_config::preview_ladder::{admit_ladder, PreviewLease};
@@ -431,6 +435,7 @@ impl PreviewVertical {
                 output_index: i,
                 video_key: Some(i),
                 audio_tracks: audio_tracks.to_vec(),
+                program_stage,
                 // Preview renditions never move between encoders.
                 inband_parameter_changes_ok: false,
                 follows: None,

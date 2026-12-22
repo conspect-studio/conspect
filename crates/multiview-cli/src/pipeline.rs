@@ -2989,6 +2989,9 @@ pub struct Pipeline {
     /// (#344 D2b: HLS with TS segments, slot-0 H.264/HEVC, a known format).
     output_passthrough: Vec<crate::output_routing::PassEligibility>,
     output_audio_tracks: Vec<Vec<usize>>,
+    /// Per runnable output (same order): the program-audio bit rate it
+    /// selects in kbit/s (`None` = the run's program setting, #151).
+    output_program_kbps: Vec<Option<u32>>,
     /// Per runnable output (same order): the language and label of each
     /// carried audio stream (the cast SRT rung's PMT descriptors and menu).
     output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>>,
@@ -4062,6 +4065,7 @@ impl Pipeline {
         let mut output_live_reset = Vec::with_capacity(outputs.len());
         let mut output_passthrough = Vec::with_capacity(outputs.len());
         let mut output_audio_tracks = Vec::with_capacity(outputs.len());
+        let mut output_program_kbps = Vec::with_capacity(outputs.len());
         let mut output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>> =
             Vec::with_capacity(outputs.len());
         let mut output_audio_capabilities = Vec::with_capacity(outputs.len());
@@ -4177,6 +4181,8 @@ impl Pipeline {
                 indexes
             });
             output_audio_tracks.push(tracks.clone());
+            output_program_kbps
+                .push(declared.and_then(multiview_config::Output::program_audio_bitrate_kbps));
             // The language and label each carried stream advertises (the cast
             // SRT rung maps them onto PMT language descriptors and the app's
             // track menu).
@@ -4439,6 +4445,7 @@ impl Pipeline {
             output_live_reset,
             output_passthrough,
             output_audio_tracks,
+            output_program_kbps,
             output_audio_meta,
             output_audio_capabilities,
             declared_audio_outputs,
@@ -5951,6 +5958,8 @@ impl Pipeline {
             .iter()
             .position(|output| matches!(output, RunnableOutput::Hls { .. }));
         let hls_key = hls_index.and_then(|index| self.output_video_keys.get(index).copied());
+        let hls_program_kbps =
+            hls_index.and_then(|index| self.output_program_kbps.get(index).copied().flatten());
         let hls_audio = hls_index.and_then(|index| self.output_audio_tracks.get(index).cloned());
         // Publish this run's cast outputs (off the clock, before any sink
         // thread exists): the control plane activates them through the slot.
@@ -5975,6 +5984,7 @@ impl Pipeline {
                 self.output_audio_meta.insert(0, hls_meta);
                 self.output_audio_tracks
                     .insert(0, hls_audio.unwrap_or_default());
+                self.output_program_kbps.insert(0, hls_program_kbps);
                 self.output_audio_capabilities.insert(
                     0,
                     multiview_config::OutputAudioCapability::new(
@@ -6686,6 +6696,39 @@ impl Pipeline {
             self.discrete_track_inputs.clone()
         };
 
+        // #151: one further encoder per distinct program bit rate the outputs
+        // select, opened before the clock starts. Each output then reads the
+        // stage of its rate; none selected = stage 0 for every output.
+        let program_rates = audio_encoder
+            .as_mut()
+            .map(|encoder| {
+                let rates = ProgramAudioRates::new(
+                    encoder.config().bit_rate,
+                    track_inputs.len(),
+                    self.output_program_kbps
+                        .iter()
+                        .copied()
+                        .chain(self.rate_outputs.iter().map(|lane| lane.program_kbps)),
+                );
+                encoder.open_program_renditions(&rates.extra).map_err(|e| {
+                    PipelineError::Output {
+                        kind: "encode-audio",
+                        reason: e.to_string(),
+                    }
+                })?;
+                Ok::<_, PipelineError>(rates)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let output_program_stages: Vec<usize> = self
+            .output_program_kbps
+            .iter()
+            .map(|&kbps| program_rates.stage(kbps))
+            .collect();
+        for lane in &mut self.rate_outputs {
+            lane.program_stage = program_rates.stage(lane.program_kbps);
+        }
+
         // Truthful program-audio binding (t62 finding: silent drop → explicit
         // reject). The dispatcher assembles each binding window from the audio
         // stream indexes the binding DECLARES, so the declared tracks must
@@ -6908,7 +6951,7 @@ impl Pipeline {
             output_lanes::LaneAudio {
                 program: audio_encoder
                     .as_ref()
-                    .map(|encoder| (encoder.codec_params().clone(), encoder.time_base())),
+                    .map_or_else(Vec::new, AudioRenditionEncoder::program_streams),
                 tracks: audio_encoder
                     .as_ref()
                     .map_or_else(Vec::new, AudioRenditionEncoder::track_streams),
@@ -6958,6 +7001,7 @@ impl Pipeline {
             video_encoders,
             self.output_video_keys.clone(),
             enforced_audio_tracks,
+            output_program_stages,
             self.output_audio_meta.clone(),
             audio_encoder,
             audio_bus,
@@ -8395,6 +8439,7 @@ impl StreamEgress {
         video_encoders: Vec<VideoRenditionEncoder>,
         output_video_keys: Vec<usize>,
         output_audio_tracks: Vec<Vec<usize>>,
+        output_program_stages: Vec<usize>,
         output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>>,
         audio_encoder: Option<AudioRenditionEncoder>,
         audio_bus: Option<multiview_audio::program::ProgramBus>,
@@ -8415,14 +8460,14 @@ impl StreamEgress {
         let peak_occupancy = Arc::new(AtomicUsize::new(0));
 
         // Opened codec metadata belongs to the selected video key, never the
-        // first output. Audio is a single independent shared encoder.
+        // first output. Audio belongs to the selected program bit rate (#151).
         let video_params: Vec<_> = video_encoders
             .iter()
             .map(|encoder| (encoder.codec_params().clone(), encoder.time_base()))
             .collect();
-        let audio: Option<(StreamCodecParameters, Rational)> = audio_encoder
+        let program_streams = audio_encoder
             .as_ref()
-            .map(|encoder| (encoder.codec_params().clone(), encoder.time_base()));
+            .map_or_else(Vec::new, AudioRenditionEncoder::program_streams);
         let track_streams = audio_encoder
             .as_ref()
             .map_or_else(Vec::new, AudioRenditionEncoder::track_streams);
@@ -8478,11 +8523,18 @@ impl StreamEgress {
         let mut binding_ids = binding_ids;
         let mut output_video_keys = output_video_keys;
         let mut output_audio_tracks = output_audio_tracks;
+        let mut output_program_stages = output_program_stages;
         let mut output_audio_meta = output_audio_meta;
         for alternative in &codec_alternatives {
             binding_ids.push(Some(alternative.id.clone()));
             output_video_keys.push(alternative.video_key);
             output_audio_tracks.push(alternative.audio_tracks.clone());
+            output_program_stages.push(
+                output_program_stages
+                    .get(alternative.parent)
+                    .copied()
+                    .unwrap_or_default(),
+            );
             output_audio_meta.push(
                 output_audio_meta
                     .get(alternative.parent)
@@ -8490,6 +8542,12 @@ impl StreamEgress {
                     .unwrap_or_default(),
             );
         }
+        // Per binding: the opened parameters of the program stream it carries.
+        let program_audio: Vec<(StreamCodecParameters, Rational)> = output_program_stages
+            .iter()
+            .filter_map(|&stage| program_stream(&program_streams, track_streams.len(), stage))
+            .cloned()
+            .collect();
         // Wrap the physical delivery exactly once: every complete window the
         // dispatcher admits is mirrored into the effective-output registry
         // BEFORE (and independently of) the physical binding's own admission, so
@@ -8503,7 +8561,7 @@ impl StreamEgress {
             video: &video_params,
             cadence,
             video_reorder: &video_reorder,
-            audio: audio.as_ref(),
+            audio: &program_audio,
             audio_tracks: &track_streams,
             bus: bus_format,
             declared_tracks: &declared_track_names,
@@ -8599,7 +8657,7 @@ impl StreamEgress {
                 sinks.push(spawn_failed_sink("missing opened video key".to_owned()));
                 continue;
             };
-            let audio = audio.clone();
+            let audio = program_audio.get(i).cloned();
             let tracks = track_streams.clone();
             match builder.spawn(move || runner(rx, params, time_base, audio, tracks)) {
                 Ok(handle) => sinks.push(handle),
@@ -8700,6 +8758,7 @@ impl StreamEgress {
                     audio_encoder,
                     output_video_keys,
                     output_audio_tracks,
+                    output_program_stages,
                     optional_preview,
                     factory,
                     audio_bus,
@@ -10547,6 +10606,7 @@ fn consumer_main<D: WindowDelivery>(
     mut audio_encoder: Option<AudioRenditionEncoder>,
     output_video_keys: Vec<usize>,
     output_audio_tracks: Vec<Vec<usize>>,
+    output_program_stages: Vec<usize>,
     optional_preview: Option<crate::preview_vertical::PreviewStartup>,
     factory: Arc<crate::output_window_registry::SubscriptionFactory>,
     mut audio_bus: Option<multiview_audio::program::ProgramBus>,
@@ -10687,7 +10747,7 @@ fn consumer_main<D: WindowDelivery>(
                 num: base.num,
                 den: base.den,
             },
-            encoder.track_streams().len() + 1,
+            encoder.track_streams().len() + encoder.program_streams().len(),
         )
         .collect()
     });
@@ -10698,12 +10758,19 @@ fn consumer_main<D: WindowDelivery>(
             .and_then(|b| output_audio_tracks.get(b.output_index))
             .cloned()
             .unwrap_or_default();
+        let program_stage = request
+            .opened_parent
+            .as_ref()
+            .and_then(|b| output_program_stages.get(b.output_index))
+            .copied()
+            .unwrap_or_default();
         crate::preview_vertical::PreviewIngress::spawn(
             request,
             factory,
             cadence,
             audio_bases.clone(),
             tracks,
+            program_stage,
         )
     });
     // Program-audio encode worker (design note audio-encode-worker.md): the AAC
@@ -10722,6 +10789,10 @@ fn consumer_main<D: WindowDelivery>(
             } else {
                 output_audio_tracks.get(index).cloned().unwrap_or_default()
             },
+            program_stage: output_program_stages
+                .get(index)
+                .copied()
+                .unwrap_or_default(),
             // Unknown (no runnable output recorded at this index): refuse a
             // changed-format splice rather than risk a corrupt stream.
             inband_parameter_changes_ok: inband_sets.get(index).copied().unwrap_or(false),
@@ -10772,6 +10843,20 @@ fn consumer_main<D: WindowDelivery>(
             encoder.config().clone(),
             encoder.codec_params().codec_config_bytes(),
             route_gain,
+        );
+        // Stage 0 is the encoder's own rate, later stages the extra ones.
+        let bit_rates = encoder.program_bit_rates();
+        let tracks = encoder.track_streams().len();
+        router.set_audio_bit_rates(
+            &output_program_stages
+                .iter()
+                .map(|stage| {
+                    bit_rates
+                        .get(stage.saturating_sub(tracks))
+                        .copied()
+                        .unwrap_or(encoder.config().bit_rate)
+                })
+                .collect::<Vec<_>>(),
         );
         if let Some(handle) = audio_route.clone() {
             router.set_audio_aliases(Arc::new(move || handle.aliases()));
@@ -11397,8 +11482,74 @@ impl crate::rendition_workers::AudioEncodeWork for ProgramAudioWork {
     }
 }
 
+/// The distinct program-audio bit rates a run encodes (#151) and the
+/// dispatcher stage of each: 0 is the run's program setting, `1..=tracks` the
+/// discrete tracks, then `extra` in first-selection order.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ProgramAudioRates {
+    tracks: usize,
+    /// Further rates to open, in bits/sec.
+    extra: Vec<usize>,
+}
+
+impl ProgramAudioRates {
+    fn new(primary: usize, tracks: usize, selected: impl Iterator<Item = Option<u32>>) -> Self {
+        let mut extra = Vec::new();
+        for rate in selected.flatten().map(Self::bits) {
+            if rate != primary && !extra.contains(&rate) {
+                extra.push(rate);
+            }
+        }
+        Self { tracks, extra }
+    }
+
+    /// Config caps a slot at `MAX_AUDIO_SLOT_BITRATE_KBPS`; never wraps.
+    fn bits(kbps: u32) -> usize {
+        usize::try_from(kbps).map_or(usize::MAX, |kbps| kbps.saturating_mul(1000))
+    }
+
+    /// The stage feeding the program slot of an output that selects `kbps`.
+    fn stage(&self, kbps: Option<u32>) -> usize {
+        kbps.map(Self::bits)
+            .and_then(|rate| self.extra.iter().position(|&extra| extra == rate))
+            .map_or(0, |index| self.tracks + 1 + index)
+    }
+}
+
+#[cfg(test)]
+mod program_audio_rates_tests {
+    use super::ProgramAudioRates;
+
+    #[test]
+    fn output_routing_opens_one_stage_per_distinct_rate_after_the_tracks() {
+        let rates = ProgramAudioRates::new(
+            128_000,
+            2,
+            [None, Some(64), Some(128), Some(192), Some(64)].into_iter(),
+        );
+        assert_eq!(rates.extra, [64_000, 192_000]);
+        assert_eq!(rates.stage(None), 0);
+        assert_eq!(rates.stage(Some(128)), 0, "an explicit default is stage 0");
+        assert_eq!(rates.stage(Some(64)), 3);
+        assert_eq!(rates.stage(Some(192)), 4);
+        let unused = ProgramAudioRates::new(128_000, 2, [None, None].into_iter());
+        assert_eq!(unused.extra, Vec::<usize>::new());
+    }
+}
+
+/// The opened program stream of dispatcher stage `stage`, from
+/// [`AudioRenditionEncoder::program_streams`].
+fn program_stream(
+    streams: &[(StreamCodecParameters, Rational)],
+    tracks: usize,
+    stage: usize,
+) -> Option<&(StreamCodecParameters, Rational)> {
+    streams.get(stage.saturating_sub(tracks))
+}
+
 /// Build the per-tick audio dispatch event: the packets plus, per stream, the
-/// DTS watermark from its newest packet (program = stream 0, track i = i + 1).
+/// DTS watermark from its newest packet (program = stream 0, track i = i + 1,
+/// further program bit rates after the tracks).
 fn audio_dispatch_event(
     tick: u64,
     packets: Vec<EncodedPacket>,

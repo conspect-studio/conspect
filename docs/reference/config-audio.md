@@ -33,7 +33,12 @@ not both when the slot list is non-empty. An empty slot list behaves as absent.
 The first slot is the program mix and must not name `track`. Every later slot
 must name a distinct declared `target_track`. Optional slot `channels`,
 `sample_rate`, and `codec`, when supplied, must be `2`, `48000`, and `aac`
-(case-insensitive), respectively. `language` is optional; the slot validator
+(case-insensitive), respectively. On the first slot only, `bitrate_kbps`
+(32–320) selects the AAC bit rate of the program mix for that output; absent
+means the default of 128. Outputs that select the same rate share one encoder,
+and a configuration may select at most 8 distinct rates. It is rejected on
+later slots and on outputs that do not carry AAC (WebRTC, WHIP, NDI, AES67,
+display). `language` is optional; the slot validator
 shown in `output_format.rs` does not impose a language syntax rule. `name` is
 an optional menu label (1–64 characters, no control characters or double
 quote, no leading/trailing space) used as the `EXT-X-MEDIA` `NAME` of that slot's HLS/Cast audio

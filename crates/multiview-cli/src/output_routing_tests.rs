@@ -434,6 +434,7 @@ fn dispatcher_following(outputs: usize, follows: &[(usize, usize)]) -> Rendition
                 output_index: i,
                 video_key: Some(usize::from(follows.iter().any(|(f, _)| *f == i))),
                 audio_tracks: Vec::new(),
+                program_stage: 0,
                 inband_parameter_changes_ok: true,
                 follows: follows.iter().find(|(f, _)| *f == i).map(|(_, p)| *p),
             })
@@ -3399,6 +3400,7 @@ fn audio_harness(outputs: usize, cadence: Rational, open: OpenFn) -> AudioHarnes
                 output_index: i,
                 video_key: Some(0),
                 audio_tracks: vec![0],
+                program_stage: 0,
                 inband_parameter_changes_ok: true,
                 follows: None,
             })
@@ -6499,6 +6501,7 @@ fn reformat_refusals_restart_required_and_capacity() {
             output_index: 0,
             video_key: Some(0),
             audio_tracks: Vec::new(),
+            program_stage: 0,
             inband_parameter_changes_ok: false,
             follows: None,
         }],
@@ -9823,6 +9826,7 @@ fn a_format_mismatch_is_found_before_the_set_is_proposed() {
                 output_index: i,
                 video_key: Some(0),
                 audio_tracks: Vec::new(),
+                program_stage: 0,
                 inband_parameter_changes_ok: i != 2,
                 follows: None,
             })
@@ -10277,6 +10281,26 @@ fn steady_aac_shares_one_worker_after_independent_fades() {
     assert_eq!(x.d.binding_audio_key(2), Some(first_key));
     assert_eq!(x.r.audio.as_ref().unwrap().private_buses(), 1);
     assert_eq!(x.r.worker_progress().len(), 1);
+}
+
+/// #151: the same settled source at two selected bit rates stays two encoders.
+/// Their `AudioSpecificConfig` is equal, so only the bit rate tells them apart.
+#[test]
+fn steady_aac_never_joins_outputs_at_different_bit_rates() {
+    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".to_owned())));
+    x.r.set_audio_bit_rates(&[128_000, 64_000, 128_000]);
+    let (first_key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (outcome, t) = x.until(t, "join", 120);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    x.run(t, 32);
+
+    assert_eq!(x.d.binding_audio_key(2), Some(first_key));
+    let other = x.d.binding_audio_key(1).expect("on its own private bus");
+    assert_ne!(other, first_key);
+    assert_eq!(x.r.audio.as_ref().unwrap().private_buses(), 2);
+    assert_eq!(x.h.snapshot().audio.shared_joins, 0);
 }
 
 #[test]

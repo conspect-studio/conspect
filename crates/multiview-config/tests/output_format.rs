@@ -1171,3 +1171,68 @@ fn audio_slot_name_validation() {
         .validate()
         .expect("64 chars ok");
 }
+
+/// One HLS output whose audio slot 0 carries `field`.
+fn hls_audio_slot(index: usize, field: &str) -> String {
+    format!(
+        "[[outputs]]\nkind = \"hls\"\nid = \"hls{index}\"\npath = \"/srv/hls/{index}\"\n\
+         codec = \"h264\"\n[[outputs.slots.audio]]\n{field}\n"
+    )
+}
+
+#[test]
+fn a_program_audio_bitrate_is_optional_bounded_and_program_only() {
+    let selected = |field: &str| {
+        let config = parse(&hls_audio_slot(0, field));
+        config.validate().unwrap();
+        config.outputs[0].program_audio_bitrate_kbps()
+    };
+    assert_eq!(selected(""), None);
+    assert_eq!(selected("bitrate_kbps = 32"), Some(32));
+    assert_eq!(selected("bitrate_kbps = 320"), Some(320));
+    for out_of_range in [
+        "bitrate_kbps = 0",
+        "bitrate_kbps = 31",
+        "bitrate_kbps = 321",
+    ] {
+        assert_code(
+            &hls_audio_slot(0, out_of_range),
+            SLOT_FORMAT_UNSUPPORTED,
+            "must be 32..=320",
+        );
+    }
+    assert_code(
+        &hls_audio_slot(
+            0,
+            "[[outputs.slots.audio]]\ntrack = \"spa\"\nbitrate_kbps = 96",
+        ),
+        SLOT_FORMAT_UNSUPPORTED,
+        "only selectable on slot 0",
+    );
+    assert_code(
+        "[[outputs]]\nkind = \"webrtc\"\nlabel = \"rtc\"\ncodec = \"h264\"\n\
+         [[outputs.slots.audio]]\nbitrate_kbps = 96\n",
+        SLOT_FORMAT_UNSUPPORTED,
+        "carries AAC program audio",
+    );
+}
+
+#[test]
+fn a_document_selects_at_most_eight_distinct_program_bitrates() {
+    let outputs = |rates: &[u32]| -> String {
+        rates
+            .iter()
+            .enumerate()
+            .map(|(i, kbps)| hls_audio_slot(i, &format!("bitrate_kbps = {kbps}")))
+            .collect()
+    };
+    // Nine outputs, eight rates: accepted (equal rates share).
+    parse(&outputs(&[32, 48, 64, 80, 96, 112, 160, 192, 192]))
+        .validate()
+        .unwrap();
+    let message = refusal(&outputs(&[32, 48, 64, 80, 96, 112, 160, 192, 224]));
+    assert!(
+        message.contains("9 distinct program audio bit rates"),
+        "{message}"
+    );
+}
