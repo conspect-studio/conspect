@@ -321,15 +321,14 @@ def run_command(command, log, env, timeout_seconds=600, sample=None):
         output.write(f'target_bytes_before={before} timeout_seconds={timeout_seconds}\n'.encode())
         output.flush()
         # A signal between the fork and the assignment would unwind past a build
-        # nobody holds: keep it until the cleanup below can stop that build.
+        # nobody holds: keep it until `process` is set, still inside this `try`.
+        process = None
         spawning.append(None)
         try:
             process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=output,
                                        stderr=subprocess.STDOUT, start_new_session=True)
-        finally:
-            held = [number for number in spawning if number is not None]
+            held = spawning[1:]
             spawning.clear()
-        try:
             if held:
                 interrupted(held[0], None)
             while True:
@@ -343,7 +342,9 @@ def run_command(command, log, env, timeout_seconds=600, sample=None):
             require(result == 0, f'{shlex.join(command)} exited {result}; see {log}')
             peak = max(peak, resources_sample())
         finally:
-            stop_process_group(process)
+            spawning.clear()
+            if process is not None:
+                stop_process_group(process)
             after = target_bytes()
             peak = max(peak, after)
             output.write(f'\ntarget_bytes_after={after} growth_bytes={after - before} '
