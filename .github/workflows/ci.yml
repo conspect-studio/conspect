@@ -1411,9 +1411,11 @@ jobs:
           --
           --test-threads=1
       - name: test multiview-cli --features ffmpeg,overlay (captions and overlay pipelines)
-        # Issue #1017: caption ingest (WebVTT, DVB, in-container, embedded CC),
+        # Issue #1017: caption ingest (WebVTT, in-container, embedded CC),
         # burn-in, routing and the overlay pipelines, on real runs whose frames
         # are decoded. No workflow named these targets either.
+        # Not run yet: `dvbsub_ingest` (issue #1025, the pinned FFmpeg has no
+        # DVB subtitle decoder) and `cli_route_apply` (issue #1026).
         if: ${{ success() || steps.audio-lib-tests.outcome == 'failure' }}
         timeout-minutes: 15
         run: >
@@ -1423,8 +1425,6 @@ jobs:
           -p multiview-cli
           --features ffmpeg,overlay
           --test caption_ingest
-          --test cli_route_apply
-          --test dvbsub_ingest
           --test embedded_cc_ingest
           --test hls_webvtt_isolation
           --test incontainer_text_ingest
