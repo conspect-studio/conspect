@@ -429,7 +429,7 @@ function realProbe({ oldStays, newShowsAfter, callbacks = true }) {
   const lease = (codec) => ({ rung: 'moq', url: 'https://h/moq/', broadcast: 'media', video: { codec, coded_width: 1280, coded_height: 720 }, audio: [], expires_in_ms: 600000 });
   run(500); P.ctx().caps = { wt: true, mse: true, rtc: true };      // this fake browser has no WebTransport to detect
   L.onAnswer({ v: 1, attach: lease('avc1.64001F'), then: ['hls'] });
-  return { L, P, run, swaps, failures, slow: (o, n) => { oldStays = o; newShowsAfter = n; }, moq: () => moq, transport: () => P.transport() };
+  return { L, P, run, swaps, failures, video, slow: (o, n) => { oldStays = o; newShowsAfter = n; }, moq: () => moq, transport: () => P.transport() };
 }
 {
   for (const oldStays of [0, 20, 150, 900]) {
@@ -450,6 +450,13 @@ function realProbe({ oldStays, newShowsAfter, callbacks = true }) {
   const silentNone = realProbe({ oldStays: 900, newShowsAfter: null, callbacks: false });
   silentNone.run(3300);
   check('... and frames of the old picture in that count are not the new one', silentNone.L.history().length === 0 && silentNone.failures.length === 1 && silentNone.failures[0][1] === 'first-frame', JSON.stringify([silentNone.L.history(), silentNone.failures]));
+  // The decoder count can be sampled before the first callback of a picture: its latency is still measured.
+  {
+    const p = realProbe({ oldStays: 0, newShowsAfter: null }); const r = p.P.ctx();
+    r.firstFrameUs = null; r.firstFrameMs = null; r.frames = 0; r.frameHeld = false; r.leaving = null; r.countBase = null; r.latency.reset(null);
+    p.video.shows = false; p.video.count += 1; p.run(260); p.video.count += 3; p.run(260);
+    check('a first frame proven by the decoder count starts the latency windows', r.firstFrameUs !== null && r.latency.startUs !== null, JSON.stringify([r.firstFrameUs, r.latency.startUs]));
+  }
   // A hard reset after MoQ played: the slow new picture gets its own deadline, not the old one's stall rule.
   const later = realProbe({ oldStays: 0, newShowsAfter: 100 });
   later.run(2000); later.slow(150, 2700); later.moq().url = 'blob:moq-reset'; later.moq().opts.onHard(); later.run(4000);

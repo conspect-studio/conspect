@@ -654,7 +654,7 @@
 
   /**
    * Cast firmware can stop the frame callbacks while the picture plays. The decoder's presented count rising, from a
-   * baseline taken on the new picture, then proves its first frame (within two samples; no latency figure).
+   * baseline taken on the new picture, then proves its first frame (within two samples).
    */
   function onDecoderCount(r, presented) {
     if (leftOver(r) || r.frames > 0) { r.countBase = null; return; }
@@ -664,6 +664,7 @@
     if (r.firstFrameUs === null && !r.frameHeld) {
       r.firstFrameUs = monoUs();
       r.firstFrameMs = Math.max(0, Math.round((r.firstFrameUs - r.loadUs) / 1000));
+      r.latency.reset(r.firstFrameUs);       // a callback can still follow and give latency figures
     }
   }
 
