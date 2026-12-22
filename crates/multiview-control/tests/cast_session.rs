@@ -1525,21 +1525,28 @@ struct Network {
 impl multiview_control::devices::cast::session::CastConnector for Network {
     type Channel = ScriptedChannel;
 
-    async fn connect(
+    fn connect(
         &self,
         authority: &str,
-    ) -> Result<ScriptedChannel, multiview_control::devices::cast::session::CastChannelError> {
+    ) -> impl std::future::Future<
+        Output = Result<
+            ScriptedChannel,
+            multiview_control::devices::cast::session::CastChannelError,
+        >,
+    > + Send {
         self.dials.lock().unwrap().push(authority.to_owned());
         let script = if self.open.contains(&authority) {
             self.scripts.lock().unwrap().pop_front()
         } else {
             None
         };
-        script
-            .map(|script| ScriptedChannel::new(script).0)
-            .ok_or_else(|| {
-                multiview_control::devices::cast::session::CastChannelError::new("refused")
-            })
+        std::future::ready(
+            script
+                .map(|script| ScriptedChannel::new(script).0)
+                .ok_or_else(|| {
+                    multiview_control::devices::cast::session::CastChannelError::new("refused")
+                }),
+        )
     }
 }
 
