@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run actual current-HEAD proportional checks; DRAFT evidence, never merge approval."""
+import contextlib
 import fcntl
 import json
 import os
@@ -444,6 +445,43 @@ def locked(directory, action):
         action()
 
 
+# Longer than any gate, so a queue of several still drains; a wedged holder does not
+# block forever.
+SLOT_WAIT = 3 * 60 * 60
+
+
+@contextlib.contextmanager
+def build_slot(command, wait_seconds=SLOT_WAIT):
+    """One build at a time across every worktree of this repository on this host.
+
+    They share one Git directory, so they share this lock. The kernel drops it when
+    the holder exits, however it exits: there is no stale lock to clean up. The text
+    only tells a waiter who holds it. Waiters are not ordered.
+    """
+    path = pathlib.Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')) / 'dsh-build-slot'
+    deadline = time.monotonic() + wait_seconds
+    # Not truncated on open: a waiter must be able to read the holder's line.
+    with path.open('a+') as slot:
+        announced = False
+        while True:
+            try:
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not announced:
+                    slot.seek(0)
+                    print('waiting for the build slot, held by', slot.read().strip() or 'another worktree',
+                          flush=True)
+                    announced = True
+                require(time.monotonic() < deadline, f'no build slot after {wait_seconds}s')
+                time.sleep(1)
+        slot.seek(0)
+        slot.truncate()
+        slot.write(f'{ROOT} pid {os.getpid()}: {command}\n')
+        slot.flush()
+        yield
+
+
 def execute(directory, head, env, selection=None):
     selection = selection or {'variant': 'full'}
     docs = selection['variant'] == 'docs'
@@ -494,7 +532,12 @@ def main():
         # Uncommitted work is expected here, so the tree is not validated.
         command = targeted_command(sys.argv[3:])
         env = environment()
-        locked(directory, lambda: execute_targeted(directory, command, env))
+
+        def targeted():
+            with build_slot(shlex.join(command)):
+                execute_targeted(directory, command, env)
+
+        locked(directory, targeted)
         return
     require(sys.argv[1:] in ([], ['--validate-only']),
             'usage: bin/check [--validate-only | run -- cargo <test|check|clippy|build> ...]')
@@ -513,7 +556,14 @@ def main():
               '; full workspace/native peak UNMEASURED; no duplicate cold caches')
         print('Preflight only:', head, '; NO tests run and NO gate pass')
         return
-    locked(directory, lambda: execute(directory, head, env, selection))
+
+    def gate():
+        # The docs variant builds nothing, so it never queues.
+        full = selection['variant'] == 'full'
+        with build_slot('full gate') if full else contextlib.nullcontext():
+            execute(directory, head, env, selection)
+
+    locked(directory, gate)
 
 
 if __name__ == '__main__':

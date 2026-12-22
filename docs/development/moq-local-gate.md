@@ -119,8 +119,16 @@ Workspace-wide `check`, `clippy` and `build` are allowed: they are ordinary work
 commands, and the guard bounds them by the same floor, cap and time limit.
 
 **Boundary.** This is the entry point agents are instructed to use, not a sandbox.
-A `cargo` typed directly in a shell still starts without the guard. The lock covers
-one worktree; one build per host remains a convention.
+A `cargo` typed directly in a shell still starts without the guard and does not queue.
+
+## One build at a time
+
+The full gate and targeted runs take turns across every worktree of this repository on
+the host, using a lock in the shared Git directory (`dsh-build-slot`). A second one
+prints who holds the slot and waits, up to three hours; stop it with Ctrl-C or SIGTERM.
+The kernel releases the lock when the holder exits, so never delete the file. Waiters
+are not ordered. The docs variant does not queue. Other repositories, other clones and
+checkouts older than this change are not covered.
 
 ## Resource and process contract
 

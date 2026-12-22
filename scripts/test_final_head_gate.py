@@ -567,6 +567,53 @@ class DocsVariantTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertTrue(stopped(), 'the build outlived its runner')
 
+    def test_builds_in_two_worktrees_take_turns(self):
+        # The fake build fails if another one is inside at the same moment.
+        inside = self.repo / 'target/inside'
+        script = (f'mkdir {inside} || exit 9\necho entered\nsleep 1\nrmdir {inside}\n')
+        first = self.run_targeted(script, 'cargo', 'check')
+        other = self.repo / 'target/other'
+        self.sh('git', 'worktree', 'add', '-q', '--detach', str(other), 'HEAD')
+        shutil.copy2(self.repo / 'bin/check', other / 'bin/check')
+        env = {**self.env, 'PATH': f'{self.repo}/target/tools:{self.env.get("PATH", os.environ["PATH"])}'}
+        second = subprocess.Popen(['python3', '-B', 'bin/check', 'run', '--', 'cargo', 'check'], cwd=other,
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        outputs = [process.communicate(timeout=60)[0] for process in (first, second)]
+        self.assertEqual([first.returncode, second.returncode], [0, 0], outputs)
+        waiting = [output for output in outputs if 'waiting for the build slot' in output]
+        self.assertEqual(len(waiting), 1, outputs)
+        self.assertIn('cargo check', waiting[0], 'it names what it waits for')
+
+    def test_a_waiting_build_can_be_stopped_and_a_killed_holder_frees_the_slot(self):
+        ready = self.repo / 'target/ready'
+        holder = self.run_targeted(f'touch {ready}; exec sleep 60\n', 'cargo', 'check')
+        deadline = time.monotonic() + 30
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        other = self.repo / 'target/other'
+        self.sh('git', 'worktree', 'add', '-q', '--detach', str(other), 'HEAD')
+        shutil.copy2(self.repo / 'bin/check', other / 'bin/check')
+
+        def queued():
+            env = {**self.env, 'PATH': f'{self.repo}/target/tools:{self.env.get("PATH", os.environ["PATH"])}'}
+            process = subprocess.Popen(['python3', '-B', '-u', 'bin/check', 'run', '--', 'cargo', 'check'], cwd=other,
+                                       env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.assertIn('waiting for the build slot', process.stdout.readline())
+            return process
+
+        waiting = queued()
+        waiting.terminate()
+        output, _ = waiting.communicate(timeout=30)
+        self.assertNotEqual(waiting.returncode, 0)
+        self.assertIn('interrupted by SIGTERM', output)
+        waiting = queued()
+        (self.repo / 'target/tools/cargo').write_text('#!/bin/sh\necho second ran\n')
+        holder.terminate()
+        holder.communicate(timeout=30)
+        output, _ = waiting.communicate(timeout=60)
+        self.assertEqual(waiting.returncode, 0, output)
+        self.assertIn('second ran', output)
+
     def pre_push(self, sha):
         line = f'refs/heads/feature {sha} refs/heads/feature {"0" * 40}\n'
         return subprocess.run(['node', str(LOCAL_GATE), '--pre-push', 'origin'], cwd=self.repo,
