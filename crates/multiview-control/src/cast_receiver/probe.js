@@ -183,9 +183,10 @@
    * use the same helper for their step-down; on HLS it only reports. `getVideo` returns the current element. The
    * count starts from zero for each load (a new watchdog per start()); a value lower than the last one (the element
    * restarted its counts) starts a new count and is not progress.
-   * Returns {stop(), stalled(), counter}. `onFrame(now, metadata)` (optional) sees every rVFC callback.
+   * Returns {stop(), stalled(), counter}. `onFrame(now, metadata)` (optional) sees every rVFC callback,
+   * `onCount(presented)` (optional) every sample of the decoder's presented count beside rVFC.
    */
-  function FrameWatchdog(getVideo, onChange, onFrame, timers) {
+  function FrameWatchdog(getVideo, onChange, onFrame, timers, onCount) {
     timers = timers || root;
     var self = this;
     var video = getVideo();
@@ -249,6 +250,7 @@
         if (presented !== null) {
           if (presented > self.lastPresented && self.lastPresented >= 0) { progressed = true; }
           self.lastPresented = presented;
+          if (onCount && !v.paused) { try { onCount(presented); } catch (e) { /* never break the loop */ } }
         } else if (v.readyState >= 3 && typeof v.currentTime === 'number') {
           var dt = (nowT - self.lastTimeAt) / 1000;
           var adv = v.currentTime - self.lastTime;
@@ -643,12 +645,30 @@
   /** What the element plays now: a stream object, or the URL of its MediaSource. */
   function playing(r) { var v = r.video(); return v ? (v.srcObject || v.currentSrc || null) : null; }
 
-  function onPresented(r, presentUs, mediaTime, md) {
-    // The element can show the replaced picture for a while after a swap: its frames are nobody's.
-    if (r.leaving !== null) {
-      if (r.leaving === playing(r)) { return; }
-      r.leaving = null;
+  /** After a swap the element can show the replaced picture for a while: its frames are nobody's. */
+  function leftOver(r) {
+    if (r.leaving !== null && r.leaving === playing(r)) { return true; }
+    r.leaving = null;
+    return false;
+  }
+
+  /**
+   * Cast firmware can stop the frame callbacks while the picture plays. The decoder's presented count rising, from a
+   * baseline taken on the new picture, then proves its first frame (within two samples; no latency figure).
+   */
+  function onDecoderCount(r, presented) {
+    if (leftOver(r) || r.frames > 0) { r.countBase = null; return; }
+    if (r.countBase === null || presented < r.countBase) { r.countBase = presented; return; }
+    if (presented === r.countBase) { return; }
+    r.frames += 1;
+    if (r.firstFrameUs === null && !r.frameHeld) {
+      r.firstFrameUs = monoUs();
+      r.firstFrameMs = Math.max(0, Math.round((r.firstFrameUs - r.loadUs) / 1000));
     }
+  }
+
+  function onPresented(r, presentUs, mediaTime, md) {
+    if (leftOver(r)) { return; }
     if (r.firstFrameUs === null && !r.frameHeld) {
       r.firstFrameUs = presentUs;
       r.firstFrameMs = Math.max(0, Math.round((presentUs - r.loadUs) / 1000));
@@ -676,7 +696,7 @@
       clock: new Clock(), latency: new Latency(P.methodFor(hasRvfc, hasAbs)),
       firstFrameUs: null, firstFrameMs: null, rung: null, ladderStatus: null, frames: 0, epoch: null, mapper: null,
       resets: null, need: opts.need || null, reloadHls: opts.reloadHls || null,
-      timers: [], watchdog: null, stalled: false, leaving: null, frameHeld: false
+      timers: [], watchdog: null, stalled: false, leaving: null, frameHeld: false, countBase: null
     };
     run = r;
     r.hasRvfc = hasRvfc;
@@ -689,7 +709,7 @@
         var origin = originMs();
         var shown = md && typeof md.expectedDisplayTime === 'number' ? md.expectedDisplayTime : now;
         onPresented(r, (origin + shown) * 1000, md ? md.mediaTime : NaN, md);
-      } : null);
+      } : null, null, function (presented) { onDecoderCount(r, presented); });
     };
     r.makeWatchdog();
     if (!hasRvfc) {
@@ -811,6 +831,7 @@
     if (r.watchdog) { r.watchdog.stop(); }
     r.frames = 0;
     r.leaving = playing(r);
+    r.countBase = null;
     r.stalled = false;
     r.latency.reset(null);
     r.latency.mapped = null;

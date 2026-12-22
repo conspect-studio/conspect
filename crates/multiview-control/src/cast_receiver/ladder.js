@@ -378,6 +378,7 @@
     info('moq: video codec changed', family(S.lease), '->', family(lease), ': new player');
     if (S.renewTimer) { clearTimeout(S.renewTimer); S.renewTimer = null; }
     if (S.player) { try { S.player.close(); } catch (e) { /* ignore */ } S.player = null; }
+    P.onWindow = null; P.onStall = null;
     S.resumed = S.resumed || S.firstFrame;
     S.firstFrame = false;
     S.swapped = false;
@@ -389,6 +390,7 @@
     var s = st;
     if (!s || !s.player) { return; }
     // A new MediaSource needs a new load in CAF (ADR decision 3, "Hard reset"); the transport session is kept.
+    P.onWindow = null; P.onStall = null;   // tick() installs them again on the new picture's first frame
     s.resumed = s.resumed || s.firstFrame;
     s.firstFrame = false;  // the first-frame figure and history keep the attempt's own values
     s.quietUntil = nowMs() + 5000;      // the old MediaSource's end of stream and cancel are ours

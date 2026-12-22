@@ -406,11 +406,11 @@ function slowDisplay({ late, hlsPlaysAt }) {
 }
 
 // ---- ladder.js with the real probe.js: the replaced picture stays on the screen for a while, its frames count for nobody
-function realProbe({ oldStays, newShowsAfter }) {
+function realProbe({ oldStays, newShowsAfter, callbacks = true }) {
   let now = 1000; let seq = 0; const queue = []; const swaps = []; const failures = []; let frame = null; let moq = null; let urls = 0; let hls = 0;
   const at = (f, ms, every) => { const id = ++seq; queue.push({ id, f, due: now + (ms || 0), every }); return id; };
   const clear = (id) => { const i = queue.findIndex((t) => t.id === id); if (i >= 0) queue.splice(i, 1); };
-  const video = { paused: false, readyState: 4, currentTime: 0, srcObject: null, currentSrc: 'blob:hls-0', buffered: { length: 0 }, shows: true, requestVideoFrameCallback(f) { frame = f; return 1; }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0, droppedVideoFrames: 0 }) };
+  const video = { paused: false, readyState: 4, currentTime: 0, srcObject: null, currentSrc: 'blob:hls-0', buffered: { length: 0 }, shows: true, count: 0, requestVideoFrameCallback(f) { frame = f; return 1; }, getVideoPlaybackQuality: () => ({ totalVideoFrames: video.count, droppedVideoFrames: 0 }) };
   const replace = (src) => { swaps.push([src, now]); at(() => { video.currentSrc = src; video.shows = false; if (newShowsAfter !== null) at(() => { if (video.currentSrc === src) video.shows = true; }, newShowsAfter); }, oldStays); };
   const sb = ctx({
     setTimeout: (f, ms) => at(f, ms), clearTimeout: clear, setInterval: (f, ms) => at(f, ms, ms), clearInterval: clear,
@@ -424,12 +424,12 @@ function realProbe({ oldStays, newShowsAfter }) {
   const pm = { getPlayerState: () => 'PLAYING', getShakaPlayer: () => null, load(r) { replace(r.media.contentUrl); return null; } };
   P.start({ base: 'https://h/cast/t/', master: '', video: () => video, playerManager: pm, storage: null });
   L.begin({ base: 'https://h/cast/t/', master: '', video: () => video, playerManager: pm, url: 'https://h/cast/t/master.m3u8', need: () => ({ subtitles: false, audio: null }), reloadHls: () => replace(`blob:hls-${++hls}`) });
-  at(() => { if (video.shows && frame) { const f = frame; f(now, { mediaTime: 0, expectedDisplayTime: now }); } }, 10, 10);
+  at(() => { if (video.shows) video.count += 1; if (video.shows && frame && (callbacks || video.currentSrc === 'blob:hls-0')) { const f = frame; f(now, { mediaTime: 0, expectedDisplayTime: now }); } }, 10, 10);
   const run = (ms) => { const until = now + ms; for (;;) { const next = queue.filter((t) => t.due <= until).sort((a, b) => a.due - b.due || a.id - b.id)[0]; if (!next) break; now = next.due; if (next.every) next.due = now + next.every; else clear(next.id); next.f(); } now = until; };
   const lease = (codec) => ({ rung: 'moq', url: 'https://h/moq/', broadcast: 'media', video: { codec, coded_width: 1280, coded_height: 720 }, audio: [], expires_in_ms: 600000 });
   run(500); P.ctx().caps = { wt: true, mse: true, rtc: true };      // this fake browser has no WebTransport to detect
   L.onAnswer({ v: 1, attach: lease('avc1.64001F'), then: ['hls'] });
-  return { L, P, run, swaps, failures, moq: () => moq, transport: () => P.transport() };
+  return { L, P, run, swaps, failures, slow: (o, n) => { oldStays = o; newShowsAfter = n; }, moq: () => moq, transport: () => P.transport() };
 }
 {
   for (const oldStays of [0, 20, 150, 900]) {
@@ -443,6 +443,17 @@ function realProbe({ oldStays, newShowsAfter }) {
   good.run(1500);
   const t = good.transport();
   check('the new picture\'s own frame is the first frame', t.rung === 'moq' && t.first_frame_ms >= 550 && t.first_frame_ms <= 700, JSON.stringify(t));
+  // Firmware that stops the frame callbacks at the swap: the decoder's own count keeps a healthy picture.
+  const silent = realProbe({ oldStays: 150, newShowsAfter: 400, callbacks: false });
+  silent.run(5000);
+  check('no frame callbacks, decoder presenting: the picture is kept', silent.failures.length === 0 && silent.transport().rung === 'moq' && silent.transport().first_frame_ms > 550 && silent.transport().first_frame_ms <= 1100, JSON.stringify([silent.failures, silent.transport()]));
+  const silentNone = realProbe({ oldStays: 900, newShowsAfter: null, callbacks: false });
+  silentNone.run(3300);
+  check('... and frames of the old picture in that count are not the new one', silentNone.L.history().length === 0 && silentNone.failures.length === 1 && silentNone.failures[0][1] === 'first-frame', JSON.stringify([silentNone.L.history(), silentNone.failures]));
+  // A hard reset after MoQ played: the slow new picture gets its own deadline, not the old one's stall rule.
+  const later = realProbe({ oldStays: 0, newShowsAfter: 100 });
+  later.run(2000); later.slow(150, 2700); later.moq().url = 'blob:moq-reset'; later.moq().opts.onHard(); later.run(4000);
+  check('a slow picture after a hard reset is not a stall', later.failures.length === 0 && later.L.rung() === 'moq', JSON.stringify(later.failures));
   const early = realProbe({ oldStays: 150, newShowsAfter: 400 });
   early.run(200); early.moq().url = 'blob:moq-reset'; early.moq().opts.onHard(); early.run(1500);
   check('a hard reset before any frame still gets a figure', early.transport().rung === 'moq' && early.transport().first_frame_ms > 0, JSON.stringify(early.transport()));
