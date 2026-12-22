@@ -1317,7 +1317,7 @@ async fn an_unproven_receiver_is_refused_before_any_side_effect() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(lan.browses(), 2);
     assert!(rig.state.cast_streams.list().is_empty());
-    assert!(rig.state.cast_sessions.list().is_empty());
+    assert_eq!(rig.state.cast_sessions.list().len(), 0);
     assert_eq!(sent_payloads(&rig.sent).len(), 0);
 }
 
