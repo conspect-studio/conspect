@@ -278,8 +278,12 @@ CONFIGURE_ARGS=(
   # Broadcast HLS/TS commonly carries E-AC-3 too. LGPL.
   --enable-decoder=h264,hevc,av1,vp9,mpeg2video,mjpeg,ffv1,rawvideo,aac,opus,mp2,ac3,eac3,pcm_s16le,pcm_s24le,pcm_f32le,flac
   # Caption/subtitle decoders the caption pipeline opens by name
-  # (multiview-ffmpeg caption_decode: cc_dec=ccaption, webvtt, subrip, mov_text=movtext, ass).
-  --enable-decoder=ccaption,webvtt,subrip,movtext,ass
+  # (multiview-ffmpeg caption_decode: cc_dec=ccaption, webvtt, subrip, mov_text=movtext, ass,
+  # dvbsub). The dvbsub parser joins the pieces of a cue split across TS packets.
+  # The dvbsub encoder only builds the caption test clip. All native FFmpeg code, LGPL.
+  # Teletext is NOT here: it needs libzvbi, which has not had a licence review (#1025).
+  --enable-decoder=ccaption,webvtt,subrip,movtext,ass,dvbsub
+  --enable-parser=dvbsub --enable-encoder=dvbsub
   --enable-encoder=mpeg2video,ffv1,mjpeg,rawvideo,aac,libopus,mp2,flac,pcm_s16le,pcm_s24le,pcm_f32le
   --enable-parser=h264,hevc,av1,vp9,aac,opus,mpegaudio,mpegvideo
   # dump_extradata (runtime name dump_extra): in-band SPS/PPS before every IDR for
@@ -467,6 +471,7 @@ echo "ffmpeg-build: ./configure ${CONFIGURE_ARGS[*]}"
 # CLI below. The URL scheme srt is implemented by CONFIG_LIBSRT_PROTOCOL.
 for component in LIBSRT_PROTOCOL RTSP_DEMUXER HLS_DEMUXER WAV_DEMUXER \
                  CCAPTION_DECODER WEBVTT_DECODER SUBRIP_DECODER MOVTEXT_DECODER ASS_DECODER \
+                 DVBSUB_DECODER DVBSUB_PARSER DVBSUB_ENCODER \
                  DUMP_EXTRADATA_BSF OGG_DEMUXER WEBVTT_DEMUXER MATROSKA_MUXER \
                  PCM_F32LE_DEMUXER PCM_S16LE_DEMUXER PCM_S24LE_DEMUXER \
                  WAV_MUXER PCM_F32LE_MUXER PCM_S16LE_MUXER PCM_S24LE_MUXER; do

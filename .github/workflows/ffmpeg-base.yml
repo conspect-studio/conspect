@@ -68,6 +68,11 @@ env:
   # carries an older libsrt can never be consumed under the new name. Must equal
   # ARG LIBSRT_VERSION in deploy/Dockerfile.ffmpeg.
   LIBSRT_VERSION: "1.5.7"
+  # Our own configure-flag revision. Raise it when deploy/ffmpeg-build.sh changes
+  # what the build contains, so consumers cannot pick up an older build under the
+  # same name. r2: DVB subtitles (#1025). Consumers move to a new tag in a later
+  # change, once it is published (the GPL jobs in ci.yml only pull).
+  BUILD_REVISION: "r2"
 
 permissions:
   contents: read
@@ -200,7 +205,7 @@ jobs:
           FLAVOUR: ${{ matrix.flavour }}
         run: |
           set -euo pipefail
-          TAG="${IMAGE}:${FFMPEG_VERSION}-srt${LIBSRT_VERSION}-${FLAVOUR}"
+          TAG="${IMAGE}:${FFMPEG_VERSION}-srt${LIBSRT_VERSION}-${BUILD_REVISION}-${FLAVOUR}"
           # Source refs from the flavour's per-arch digests (1 for nvidia, 2 else).
           SRC=()
           while IFS= read -r d; do

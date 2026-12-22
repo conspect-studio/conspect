@@ -82,10 +82,15 @@ discovery reports "expected/declared" and the live cue store reports "actually s
 
 ## 3. The six input forms → which libav decoder handles each
 
-This FFmpeg 7.1 build links **libzvbi + libass + dvbsub** and exposes every decoder needed. The
-caption decode lives in **`multiview-ffmpeg`** behind the `ffmpeg` feature (the decoders are already
-linked — **no new `cargo deny`-relevant dependency**), wrapped in safe RAII like the rest of the libav
-surface.
+Which forms work depends on the FFmpeg the engine is linked to. The FFmpeg we ship
+([`ffmpeg-build.sh`](../../deploy/ffmpeg-build.sh)) decodes embedded CC, WebVTT, SubRip, mov_text and
+ASS, and DVB subtitles from build revision `r2` on. It does **not** decode **teletext**: that needs
+`libzvbi`, which has not had a licence review ([#1025](https://github.com/conspect-studio/conspect/issues/1025)).
+A distribution's own FFmpeg usually includes both. When the decoder is missing, the engine logs
+"could not build in-container subtitle decoder" for the source and shows no captions.
+
+The caption decode lives in **`multiview-ffmpeg`** behind the `ffmpeg` feature, wrapped in safe RAII
+like the rest of the libav surface.
 
 | # | Form | Arrival | libav decoder | Cue shape | Notes |
 |---|------|---------|---------------|-----------|-------|

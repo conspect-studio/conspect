@@ -13,7 +13,8 @@
 # escaping GHA cache's branch-isolation + 10 GB LRU eviction.
 #
 # Flavours (selected by build-args, published as ghcr.io/<owner>/multiview-ffmpeg
-# :9.0.2-srt1.5.7-{lgpl,nvidia,gpl}; the srt part names the bundled libsrt,
+# :9.0.2-srt1.5.7-r2-{lgpl,nvidia,gpl}; r2 is BUILD_REVISION in ffmpeg-base.yml
+# (our configure flags); the srt part names the bundled libsrt,
 # /opt/multiview-ffmpeg/lib/libsrt.so.1.5.7, which FFmpeg's srt protocol and the
 # multiview-srt-sys listener leaf both load):
 #   * lgpl   — FF_HWACCEL=vaapi  FF_LICENSE=lgpl  (VAAPI + Intel QSV/libvpl on
