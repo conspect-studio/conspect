@@ -237,6 +237,49 @@ class GateTests(unittest.TestCase):
             log.write_text(' Tests  3 passed (3)')
             gate.verify_test_execution(web, log)
 
+    def test_targeted_command_accepts_only_bounded_cargo_checks(self):
+        for argv in (['cargo', 'test', '-p', 'multiview-config', 'audio'],
+                     ['cargo', 'test', '--package=multiview-config', '--', '--config', '--workspace'],
+                     ['cargo', 'check', '--workspace'], ['cargo', 'clippy', '-p', 'multiview-cli'],
+                     ['cargo', 'build', '-p', 'multiview-cli']):
+            self.assertEqual(gate.targeted_command(argv), argv)
+        for argv, reason in ((['bash', '-c', 'cargo test'], 'cargo test, check, clippy or build'),
+                             (['cargo'], 'cargo test, check, clippy or build'),
+                             (['cargo', 'run'], 'cargo test, check, clippy or build'),
+                             (['cargo', '+nightly', 'test', '-p', 'a'], 'cargo test, check, clippy or build'),
+                             (['cargo', 'test'], 'name a package'),
+                             (['cargo', 'test', '-p', 'a', '--workspace'], 'full suite'),
+                             (['cargo', 'test', '-p', 'a', '--all'], 'full suite'),
+                             (['cargo', 'check', '--target-dir', '/tmp/x'], '--target-dir'),
+                             (['cargo', 'check', '--target-dir=/tmp/x'], '--target-dir'),
+                             (['cargo', 'check', '--config', 'build.target-dir="/x"'], '--config'),
+                             (['cargo', 'check', '--manifest-path', '/x/Cargo.toml'], '--manifest-path')):
+            with self.assertRaisesRegex(RuntimeError, reason):
+                gate.targeted_command(argv)
+
+    def test_targeted_run_never_writes_gate_evidence(self):
+        with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp:
+            directory = pathlib.Path(tmp)
+            with patch.object(gate, 'run_command') as run, patch.object(gate, 'verify_test_execution'):
+                gate.execute_targeted(directory, ['cargo', 'check'], {})
+                run.side_effect = RuntimeError('denied')
+                with self.assertRaisesRegex(RuntimeError, 'denied'):
+                    gate.execute_targeted(directory, ['cargo', 'check'], {})
+            self.assertFalse((directory / 'commands.jsonl').exists())
+            self.assertFalse((directory / 'variants.jsonl').exists())
+            records = [json.loads(line) for line in (directory / 'targeted.jsonl').read_text().splitlines()]
+            self.assertEqual([record['status'] for record in records], ['passed', 'failed'])
+
+    def test_low_disk_and_large_target_prevent_a_targeted_child(self):
+        with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp:
+            for free, used, reason in ((gate.MIN_FREE - 1, 0, 'floor'),
+                                       (gate.MIN_FREE, gate.MAX_TARGET + 1, 'cap')):
+                with patch.object(gate.shutil, 'disk_usage') as usage, patch.object(gate, 'target_bytes', return_value=used), patch.object(gate.subprocess, 'Popen') as start:
+                    usage.return_value.free = free
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        gate.execute_targeted(pathlib.Path(tmp), ['cargo', 'check'], {})
+                    start.assert_not_called()
+
     def test_no_success_record_or_next_command_after_failure(self):
         with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp:
             directory = pathlib.Path(tmp)
@@ -449,6 +492,56 @@ class DocsVariantTests(unittest.TestCase):
         self.assertIn('Gate variant: docs', result.stdout)
         self.assertIn('NO gate pass', result.stdout)
         self.assertFalse((self.repo / 'target/main-draft-gate/variants.jsonl').exists())
+
+    def run_targeted(self, script, *argv):
+        """Run the copied gate with a fake cargo that executes `script`."""
+        tools = self.repo / 'target/tools'
+        tools.mkdir(parents=True, exist_ok=True)
+        cargo = tools / 'cargo'
+        cargo.write_text('#!/bin/sh\n' + script)
+        cargo.chmod(0o755)
+        # A real host may be below the floor; only this disposable copy is relaxed.
+        text = (self.repo / 'bin/check').read_text()
+        (self.repo / 'bin/check').write_text(text.replace('MIN_FREE = 60 * GIB', 'MIN_FREE = 0'))
+        env = {**self.env, 'PATH': f'{tools}:{self.env.get("PATH", os.environ["PATH"])}'}
+        return subprocess.Popen(['python3', '-B', 'bin/check', 'run', '--', *argv], cwd=self.repo, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def test_targeted_run_works_on_a_dirty_tree_and_reports_the_real_result(self):
+        process = self.run_targeted('echo "test result: ok. 2 passed; 0 failed;"\n', 'cargo', 'test', '-p', 'a')
+        output, _ = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertIn('2 passed', output)
+        self.assertIn('NOT gate evidence', output)
+        process = self.run_targeted('echo broken; exit 3\n', 'cargo', 'check')
+        output, _ = process.communicate(timeout=60)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn('broken', output)
+        common = pathlib.Path(self.sh('git', 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+        self.assertFalse((common / 'dsh-local-gate').exists())
+
+    def test_terminating_the_runner_stops_the_build_it_started(self):
+        pidfile = self.repo / 'target/child.pid'
+        process = self.run_targeted(f'sleep 60 & echo $! > {pidfile}.tmp; mv {pidfile}.tmp {pidfile}; wait\n',
+                                    'cargo', 'check')
+        deadline = time.monotonic() + 30
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        pid = int(pidfile.read_text())
+        process.terminate()
+        process.communicate(timeout=60)
+        self.assertNotEqual(process.returncode, 0)
+
+        def stopped():
+            try:
+                return pathlib.Path(f'/proc/{pid}/stat').read_text().split()[2] == 'Z'
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+
+        deadline = time.monotonic() + 2
+        while not stopped() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(stopped(), 'the build outlived its runner')
 
     def pre_push(self, sha):
         line = f'refs/heads/feature {sha} refs/heads/feature {"0" * 40}\n'

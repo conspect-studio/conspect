@@ -356,6 +356,74 @@ def verify_test_execution(command, log):
                 f'no passing browser tests reported; see {log}')
 
 
+TARGETED = ('test', 'check', 'clippy', 'build')
+# Each could move build output out of the sampled targets, or off this checkout.
+REFUSED_OPTIONS = ('--target-dir', '--config', '--manifest-path', '--artifact-dir', '--out-dir')
+
+
+def targeted_command(argv):
+    """The one cargo command `bin/check run` may start, or a refusal.
+
+    Only cargo's own options are inspected: everything after `--` belongs to the
+    test binary or to clippy.
+    """
+    require(argv[:1] == ['cargo'] and argv[1:2] and argv[1] in TARGETED,
+            'bin/check run starts one cargo test, check, clippy or build; nothing else')
+    options = argv[2:argv.index('--')] if '--' in argv else argv[2:]
+    for option in options:
+        require(option.split('=', 1)[0] not in REFUSED_OPTIONS,
+                f'{option.split("=", 1)[0]} is refused: builds stay in this worktree\'s targets')
+    if argv[1] == 'test':
+        require(not {'--workspace', '--all'} & set(options),
+                'the full suite is not a targeted run; CI runs it')
+        require(any(option.startswith(('-p', '--package')) for option in options),
+                'name a package to test: cargo test -p <crate>')
+    return argv
+
+
+def execute_targeted(directory, command, env):
+    """Run one command under the gate's guard. Its record is separate from gate
+    evidence: nothing here can satisfy, or be mistaken for, a gate run."""
+    label = f'targeted-{command[1]}'
+    log = directory / f'{label}-{time.time_ns()}.log'
+    record = {'command': command, 'started_unix': time.time(), 'log': str(log.relative_to(ROOT))}
+    try:
+        run_command(command, log, env, 20 * 60)
+        verify_test_execution(command, log)
+        record['status'] = 'passed'
+    except BaseException as error:
+        record.update(status='failed', error=f'{type(error).__name__}: {error}')
+        raise
+    finally:
+        if log.exists():
+            print(*log.read_text(errors='replace').splitlines()[-60:], sep='\n', flush=True)
+        with (directory / 'targeted.jsonl').open('a') as output:
+            output.write(json.dumps(record) + '\n')
+    print('Targeted run passed; NOT gate evidence and no push receipt.', flush=True)
+
+
+def interrupted(number, _frame):
+    # Unwind through run_command, whose cleanup stops the build it started: that
+    # build has its own session, so a signal to this process never reaches it.
+    # A second signal must not interrupt the cleanup.
+    for name in STOP_SIGNALS:
+        signal.signal(name, signal.SIG_IGN)
+    raise RuntimeError(f'interrupted by {signal.Signals(number).name}')
+
+
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def locked(directory, action):
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / 'run.lock').open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError('another local gate or targeted run is already active') from error
+        action()
+
+
 def execute(directory, head, env, selection=None):
     selection = selection or {'variant': 'full'}
     docs = selection['variant'] == 'docs'
@@ -399,7 +467,17 @@ def execute(directory, head, env, selection=None):
 
 
 def main():
-    require(sys.argv[1:] in ([], ['--validate-only']), 'usage: bin/check [--validate-only]')
+    for name in STOP_SIGNALS:
+        signal.signal(name, interrupted)
+    directory = ROOT / 'target/main-draft-gate'
+    if sys.argv[1:3] == ['run', '--']:
+        # Uncommitted work is expected here, so the tree is not validated.
+        command = targeted_command(sys.argv[3:])
+        env = environment()
+        locked(directory, lambda: execute_targeted(directory, command, env))
+        return
+    require(sys.argv[1:] in ([], ['--validate-only']),
+            'usage: bin/check [--validate-only | run -- cargo <test|check|clippy|build> ...]')
     head = validate()
     env = environment()
     selection = select_variant()
@@ -415,19 +493,12 @@ def main():
               '; full workspace/native peak UNMEASURED; no duplicate cold caches')
         print('Preflight only:', head, '; NO tests run and NO gate pass')
         return
-    directory = ROOT / 'target/main-draft-gate'
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / 'run.lock').open('w') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise RuntimeError('another local gate is already active') from error
-        execute(directory, head, env, selection)
+    locked(directory, lambda: execute(directory, head, env, selection))
 
 
 if __name__ == '__main__':
     try:
         main()
     except (RuntimeError, subprocess.CalledProcessError, OSError, ValueError) as error:
-        print('CURRENT-HEAD draft gate FAIL:', error, file=sys.stderr)
+        print('bin/check run FAIL:' if sys.argv[1:2] == ['run'] else 'CURRENT-HEAD draft gate FAIL:', error, file=sys.stderr)
         sys.exit(1)
