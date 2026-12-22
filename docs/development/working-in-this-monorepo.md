@@ -113,6 +113,8 @@ the task, not just after an ENOSPC failure.
   per worktree. The gate recorded about 16 GiB after the native H.264 step of a cold build;
   that measurement is not an additional reserve. Do not add a filesystem percentage or the
   target cap to the free-space floor. A higher floor requires measurements and Troy's agreement.
+- Start builds through `bin/check`, not a bare `cargo` chain: `bin/check run -- cargo test -p <crate>`
+  for targeted work ([details](moq-local-gate.md#targeted-runs-issue-1005)).
 - Keep Cargo's per-worktree `target/` isolation. Never override `CARGO_TARGET_DIR`, share a sibling's
   cache, or move build output to `/tmp` or another filesystem to evade the capacity check. See
   [`devcontainer-cargo-target.md`](../runbooks/devcontainer-cargo-target.md) for the I/O-storm history.

@@ -105,6 +105,23 @@ outside that exclusion (e.g. root `README.md`, or a re-included docs path) does 
 variant therefore claims local equivalence, never a CI-guaranteed signal. Changing the
 triggers is out of scope for #559 and was not authorised.
 
+## Targeted runs (issue #1005)
+
+`bin/check run -- cargo <test|check|clippy|build> ...` runs one command while you
+work, under the same guard as the gate: free-space floor and target cap before the
+start and every five seconds, a 20-minute limit, and the same worktree lock. It
+accepts uncommitted changes. A denial or failure exits non-zero, so `&&` stops.
+
+It is never gate evidence. Its record goes to `targeted.jsonl`, not `commands.jsonl`,
+and it writes no push receipt. It refuses options that move build output, a full
+workspace test, and `cargo test` without a package.
+Workspace-wide `check`, `clippy` and `build` are allowed: they are ordinary working
+commands, and the guard bounds them by the same floor, cap and time limit.
+
+**Boundary.** This is the entry point agents are instructed to use, not a sandbox.
+A `cargo` typed directly in a shell still starts without the guard. The lock covers
+one worktree; one build per host remains a convention.
+
 ## Resource and process contract
 
 The runner reuses the resource/process machinery reviewed in `0b20f816`, not its
@@ -128,7 +145,9 @@ other commands 10 minutes. In particular the native H.264 HTTP leg has a
 not a skip or permission to retry/extend the budget. Commands execute serially. A nonblocking worktree
 flock prevents concurrent gate runs. The runner creates a separate process
 session for each command; cleanup sends TERM and then KILL only to that owned
-process group, including descendants after the leader exits. This cleanup does
+process group, including descendants after the leader exits. SIGTERM, SIGINT and
+SIGHUP to the runner take the same path, so stopping it stops its build; SIGKILL
+cannot be handled and can leave a build running. This cleanup does
 not remove build directories or any owner's data.
 
 Accounting pins directory descriptors, does not follow symlinks, counts the
