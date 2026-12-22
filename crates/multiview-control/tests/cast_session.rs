@@ -1968,7 +1968,9 @@ async fn stopping_a_preempted_session_closes_only_an_app_that_shows_nothing_fore
     let url = media().url;
     let foreign = (9, "PLAYING", None, Some("https://other.example/x"));
     let own = (1, "PLAYING", None, Some(url.as_str()));
-    let ended = (9, "IDLE", Some("FINISHED"), None);
+    let ended = (9, "IDLE", Some("CANCELLED"), None);
+    let retrying = (9, "IDLE", Some("ERROR"), None);
+    let finished = (9, "IDLE", Some("FINISHED"), None);
     let unknown = (9, "PLAYING", None, None);
     let starting = (9, "IDLE", None, None);
     let swapping = (9, "IDLE", Some("INTERRUPTED"), None);
@@ -1980,6 +1982,8 @@ async fn stopping_a_preempted_session_closes_only_an_app_that_shows_nothing_fore
         (instant, same_app(), vec![], 0),
         (instant, same_app(), vec![starting], 0),
         (instant, same_app(), vec![swapping], 0),
+        (instant, same_app(), vec![retrying], 0),
+        (instant, same_app(), vec![finished], 0),
         (instant, same_app(), vec![ended, newer], 0),
         (instant, same_app(), vec![ended], 1),
         (instant, same_app(), vec![own], 1),
@@ -2016,4 +2020,39 @@ async fn stopping_a_preempted_session_closes_only_an_app_that_shows_nothing_fore
         );
         drop(handle);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_preempted_session_can_still_be_released_after_a_reconnect() {
+    let url = media().url;
+    let (handle, sent, status) = page_sessions(
+        vec![
+            vec![
+                page_status(0, &[(1, "PLAYING", None, Some(&url))]),
+                page_status(0, &[(9, "PLAYING", None, Some("https://other.example/x"))]),
+                ScriptedInbound::Drop,
+            ],
+            vec![
+                ScriptedInbound::Wait(Duration::from_secs(400)),
+                ScriptedInbound::Frame(reply(receiver_status_with("8E05190C", "s-1", "t-1"), 3)),
+                page_status(4, &[(9, "IDLE", Some("CANCELLED"), None)]),
+                ScriptedInbound::Hang,
+            ],
+        ],
+        None,
+    );
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(mode(&status), "preempted");
+    assert!(handle.try_dispatch(PollerControl::StopCast));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The new channel has to join the app before it can ask it anything.
+    let connects: Vec<_> = sent[1]
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f.namespace == NS_CONNECTION && f.payload.contains("CONNECT"))
+        .map(|f| f.destination.clone())
+        .collect();
+    assert_eq!(connects, [PLATFORM_RECEIVER_ID, "t-1"]);
+    assert_eq!(count_sent(&sent[1], "STOP"), 1);
 }

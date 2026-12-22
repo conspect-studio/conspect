@@ -1453,17 +1453,16 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             return None;
         };
         let body: serde_json::Value = serde_json::from_str(&frame.payload).ok()?;
-        // The page reports nothing, or IDLE without a reason, also while it
-        // starts another sender's stream: only a definite end counts.
+        // The page reports nothing, or IDLE, also while it starts another
+        // sender's stream or waits to load it again after an error: only a
+        // sender's own stop is an end.
         let rows = body.get("status").and_then(serde_json::Value::as_array)?;
         let released = frame.source == left.transport_id
             && !entries.is_empty()
             && rows.len() == entries.len()
             && entries.iter().all(|e| {
                 let ended = e.player_state == PlayerState::Idle
-                    && e.idle_reason
-                        .as_deref()
-                        .is_some_and(|reason| reason != "INTERRUPTED");
+                    && e.idle_reason.as_deref() == Some("CANCELLED");
                 ended
                     || e.media_session_id.and_then(|id| content_of(&body, id))
                         == Some(self.media.url.as_str())

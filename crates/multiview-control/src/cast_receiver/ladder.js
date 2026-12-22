@@ -188,6 +188,7 @@
     var my = ++S.attempt;
     S.attemptAt = nowMs();
     S.swapped = false;             // frames of an earlier rung's element never count for this attempt
+    S.resumed = false;
     S.rungName = rung;             // registered before anything can fail (a failed script load steps down too)
     S.firstFrame = false;
     ensureModules(rung, function (ok) {
@@ -377,9 +378,9 @@
     info('moq: video codec changed', family(S.lease), '->', family(lease), ': new player');
     if (S.renewTimer) { clearTimeout(S.renewTimer); S.renewTimer = null; }
     if (S.player) { try { S.player.close(); } catch (e) { /* ignore */ } S.player = null; }
+    S.resumed = S.resumed || S.firstFrame;
     S.firstFrame = false;
-    S.swapped = false;                  // the old picture's frames never count for the new player
-    S.resumed = true;
+    S.swapped = false;
     S.quietUntil = nowMs() + 5000;      // the old MediaSource's end of stream and cancel are ours
     startMoq(lease, my);
   }
@@ -388,8 +389,8 @@
     var s = st;
     if (!s || !s.player) { return; }
     // A new MediaSource needs a new load in CAF (ADR decision 3, "Hard reset"); the transport session is kept.
-    s.firstFrame = false;
-    s.resumed = true;      // the first-frame figure and history keep the attempt's own values
+    s.resumed = s.resumed || s.firstFrame;
+    s.firstFrame = false;  // the first-frame figure and history keep the attempt's own values
     s.quietUntil = nowMs() + 5000;      // the old MediaSource's end of stream and cancel are ours
     if (s.deadline) { clearTimeout(s.deadline); s.deadline = null; }
     cafLoadNow(s.player.url, declaredTracks(s.lease));

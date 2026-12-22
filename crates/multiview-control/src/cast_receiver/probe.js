@@ -576,7 +576,7 @@
           if (stepped) {
             info('engine epoch stepped: latency samples discarded');
             // The warm-up restarts now (not from the first frame, which is long past).
-            if (r.firstFrameUs !== null) { r.latency.reset(t3); }
+            if (r.latency.startUs !== null) { r.latency.reset(t3); }
           }
         } else if (c === null) {
           r.clock.reset();
@@ -644,8 +644,12 @@
   function playing(r) { var v = r.video(); return v ? (v.srcObject || v.currentSrc || null) : null; }
 
   function onPresented(r, presentUs, mediaTime, md) {
-    if (r.firstFrameUs === null && !r.frameHeld && !(r.frameLeft && r.frameLeft === playing(r))) {
-      r.frameLeft = null;
+    // The element can show the replaced picture for a while after a swap: its frames are nobody's.
+    if (r.leaving !== null) {
+      if (r.leaving === playing(r)) { return; }
+      r.leaving = null;
+    }
+    if (r.firstFrameUs === null && !r.frameHeld) {
       r.firstFrameUs = presentUs;
       r.firstFrameMs = Math.max(0, Math.round((presentUs - r.loadUs) / 1000));
       r.latency.reset(presentUs);
@@ -672,7 +676,7 @@
       clock: new Clock(), latency: new Latency(P.methodFor(hasRvfc, hasAbs)),
       firstFrameUs: null, firstFrameMs: null, rung: null, ladderStatus: null, frames: 0, epoch: null, mapper: null,
       resets: null, need: opts.need || null, reloadHls: opts.reloadHls || null,
-      timers: [], watchdog: null, stalled: false
+      timers: [], watchdog: null, stalled: false, leaving: null, frameHeld: false
     };
     run = r;
     r.hasRvfc = hasRvfc;
@@ -789,20 +793,24 @@
   P.setResets = function (fn) { if (run) { run.resets = fn || null; } };
   /** ladder.js put its own picture on the screen: it measures that rung's first frame, never HLS. */
   P.holdFirstFrame = function () { if (run) { run.frameHeld = true; } };
-  /** HLS is loaded again: its first frame counts from now, and frames left of the picture it replaces do not. */
+  /** HLS is loaded again: its first frame counts from now. */
   P.restartFirstFrame = function () {
     if (!run) { return; }
-    run.frameHeld = false; run.frameLeft = playing(run);
+    run.frameHeld = false;
     run.firstFrameUs = null; run.firstFrameMs = null; run.loadUs = P.monoUs();
   };
   /** Presented frames since the last rearm(). */
   P.attemptFrames = function () { return run ? run.frames : 0; };
-  /** A new rung's attempt: fresh frame counters, stall state and a latency warm-up (first_frame_ms is kept). */
+  /**
+   * The picture is about to be replaced: fresh frame counters, stall state and a latency warm-up (first_frame_ms is
+   * kept). Frames count again once the element plays something else than now.
+   */
   P.rearm = function () {
     var r = run;
     if (!r) { return; }
     if (r.watchdog) { r.watchdog.stop(); }
     r.frames = 0;
+    r.leaving = playing(r);
     r.stalled = false;
     r.latency.reset(null);
     r.latency.mapped = null;

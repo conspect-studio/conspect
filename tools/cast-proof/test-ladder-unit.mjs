@@ -405,6 +405,49 @@ function slowDisplay({ late, hlsPlaysAt }) {
   check('first frame: the restored HLS gets its own figure', figure() === 750, String(figure()));
 }
 
+// ---- ladder.js with the real probe.js: the replaced picture stays on the screen for a while, its frames count for nobody
+function realProbe({ oldStays, newShowsAfter }) {
+  let now = 1000; let seq = 0; const queue = []; const swaps = []; const failures = []; let frame = null; let moq = null; let urls = 0; let hls = 0;
+  const at = (f, ms, every) => { const id = ++seq; queue.push({ id, f, due: now + (ms || 0), every }); return id; };
+  const clear = (id) => { const i = queue.findIndex((t) => t.id === id); if (i >= 0) queue.splice(i, 1); };
+  const video = { paused: false, readyState: 4, currentTime: 0, srcObject: null, currentSrc: 'blob:hls-0', buffered: { length: 0 }, shows: true, requestVideoFrameCallback(f) { frame = f; return 1; }, getVideoPlaybackQuality: () => ({ totalVideoFrames: 0, droppedVideoFrames: 0 }) };
+  const replace = (src) => { swaps.push([src, now]); at(() => { video.currentSrc = src; video.shows = false; if (newShowsAfter !== null) at(() => { if (video.currentSrc === src) video.shows = true; }, newShowsAfter); }, oldStays); };
+  const sb = ctx({
+    setTimeout: (f, ms) => at(f, ms), clearTimeout: clear, setInterval: (f, ms) => at(f, ms, ms), clearInterval: clear,
+    performance: { now: () => now, timeOrigin: 0 }, navigator: { userAgent: 'x' }, localStorage: null, location: { origin: 'https://h' }, MoqVendor: {}, ConspectRtc: {},
+    XMLHttpRequest: function () { return { open() {}, setRequestHeader() {}, send() {} }; },
+    cast: { framework: { messages: { Track: function () {}, TrackType: {}, MediaInformation: function () {}, StreamType: {}, LoadRequestData: function () {} } } },
+    ConspectMoq: { open: (l, o) => { moq = { url: `blob:moq-${++urls}`, counts: () => ({}), close() {}, engineTime: () => null, renew() {}, adopt() {} }; moq.opts = o; return moq; } }
+  });
+  load('probe.js', sb); load('ladder.js', sb); const P = sb.ConspectProbe; const L = sb.ConspectLadder;
+  const call = P.call; P.call = (f, cb) => { if (f) failures.push([f.rung, f.stage, now]); return call(f, cb); };
+  const pm = { getPlayerState: () => 'PLAYING', getShakaPlayer: () => null, load(r) { replace(r.media.contentUrl); return null; } };
+  P.start({ base: 'https://h/cast/t/', master: '', video: () => video, playerManager: pm, storage: null });
+  L.begin({ base: 'https://h/cast/t/', master: '', video: () => video, playerManager: pm, url: 'https://h/cast/t/master.m3u8', need: () => ({ subtitles: false, audio: null }), reloadHls: () => replace(`blob:hls-${++hls}`) });
+  at(() => { if (video.shows && frame) { const f = frame; f(now, { mediaTime: 0, expectedDisplayTime: now }); } }, 10, 10);
+  const run = (ms) => { const until = now + ms; for (;;) { const next = queue.filter((t) => t.due <= until).sort((a, b) => a.due - b.due || a.id - b.id)[0]; if (!next) break; now = next.due; if (next.every) next.due = now + next.every; else clear(next.id); next.f(); } now = until; };
+  const lease = (codec) => ({ rung: 'moq', url: 'https://h/moq/', broadcast: 'media', video: { codec, coded_width: 1280, coded_height: 720 }, audio: [], expires_in_ms: 600000 });
+  run(500); P.ctx().caps = { wt: true, mse: true, rtc: true };      // this fake browser has no WebTransport to detect
+  L.onAnswer({ v: 1, attach: lease('avc1.64001F'), then: ['hls'] });
+  return { L, P, run, swaps, failures, moq: () => moq, transport: () => P.transport() };
+}
+{
+  for (const oldStays of [0, 20, 150, 900]) {
+    const none = realProbe({ oldStays, newShowsAfter: null });
+    none.run(2900);
+    check(`a picture that never appears is not a first frame (old one stays ${oldStays} ms)`, none.L.history().length === 0 && none.failures.length === 0, JSON.stringify([none.L.history(), none.failures]));
+    none.run(300);
+    check(`... and fails at its own deadline (${oldStays} ms)`, none.failures.length === 1 && none.failures[0][1] === 'first-frame' && none.failures[0][2] - none.swaps[0][1] >= 3000, JSON.stringify(none.failures));
+  }
+  const good = realProbe({ oldStays: 150, newShowsAfter: 400 });
+  good.run(1500);
+  const t = good.transport();
+  check('the new picture\'s own frame is the first frame', t.rung === 'moq' && t.first_frame_ms >= 550 && t.first_frame_ms <= 700, JSON.stringify(t));
+  const early = realProbe({ oldStays: 150, newShowsAfter: 400 });
+  early.run(200); early.moq().url = 'blob:moq-reset'; early.moq().opts.onHard(); early.run(1500);
+  check('a hard reset before any frame still gets a figure', early.transport().rung === 'moq' && early.transport().first_frame_ms > 0, JSON.stringify(early.transport()));
+}
+
 // ---- pre-roll with audio: an overflow drops both tracks, so the next keyframe is kept
 {
   const sb = ctx(); load('moq.js', sb);
