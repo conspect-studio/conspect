@@ -16,7 +16,7 @@
 //!   upgrade, not required for the live egress to function.
 //!
 //! Optional **Opus audio** rides the same seam when the offer negotiates it: a
-//! per-session [`OpusEncoder`] fed the program audio bus.
+//! shared program Opus rendition with independent receiver feeds.
 //!
 //! ## Isolation (invariant #10 — the cardinal preview rule)
 //!
@@ -297,43 +297,53 @@ impl PreviewVideoEncoder {
     }
 }
 
-/// The lazily-opened program-audio Opus encoder for a WHEP session, behind a
-/// mutex so the `&self` `pump_once` can drive its `&mut`-only libav context.
-///
-/// 48 kHz / 20 ms / stereo `libopus` (ADR-0049/ADR-P006). Fed the interleaved
-/// `f32` program PCM the bake consumer taps post-loudnorm; it packetizes into
-/// 20 ms frames internally and stamps each on the 48 kHz RTP clock from a sample
-/// counter (invariant #3: a counter, never input time).
+/// One 48 kHz stereo rendition per provider, owned solely by the encode thread.
+#[derive(Default)]
 struct PreviewOpusEncoder {
-    inner: Mutex<Option<multiview_ffmpeg::OpusEncoder>>,
-    /// Whether opening the encoder has been attempted (a failed open is not
-    /// retried every block — audio then stays absent for the session).
-    tried_open: AtomicBool,
+    inner: Option<multiview_ffmpeg::OpusEncoder>,
+    tried_open: bool,
+    #[cfg(test)]
+    opens: usize,
 }
 
 impl PreviewOpusEncoder {
-    fn new() -> Self {
-        Self {
-            inner: Mutex::new(None),
-            tried_open: AtomicBool::new(false),
+    fn drain<'a>(
+        &mut self,
+        tap: &crate::preview::ProgramAudioSlot,
+        sessions: impl IntoIterator<Item = &'a SlotMediaSource>,
+    ) {
+        let sinks: Vec<_> = sessions
+            .into_iter()
+            .filter_map(|media| media.audio_sink.as_ref())
+            .collect();
+        if sinks.is_empty() {
+            // Never carry a partial frame through an observed idle interval.
+            self.inner = None;
+            self.tried_open = false;
+        }
+        // Snapshot the bound so continuous publication cannot starve video.
+        for block in (0..tap.len()).map_while(|_| tap.pop()) {
+            if sinks.is_empty() {
+                continue;
+            }
+            for sample in self.encode(block.interleaved()) {
+                for sink in &sinks {
+                    let _ = sink.push(sample.clone());
+                }
+            }
         }
     }
 
-    /// Encode one interleaved-stereo `f32` program block into zero or more Opus
-    /// [`EncodedSample`]s (one per 20 ms frame the block completes). Best-effort:
-    /// an open/encode fault yields no samples (preview never propagates a fault).
-    fn encode(&self, interleaved: &[f32]) -> Vec<EncodedSample> {
-        let Ok(mut guard) = self.inner.lock() else {
-            return Vec::new();
-        };
-        if guard.is_none() {
-            if self.tried_open.swap(true, Ordering::AcqRel) {
-                return Vec::new(); // a prior open failed; don't retry per block.
+    fn encode(&mut self, interleaved: &[f32]) -> Vec<EncodedSample> {
+        if !self.tried_open {
+            self.tried_open = true;
+            self.inner = multiview_ffmpeg::OpusEncoder::new(96_000).ok();
+            #[cfg(test)]
+            if self.inner.is_some() {
+                self.opens += 1;
             }
-            // The program Opus rendition bit rate (ADR-0049 streaming profile).
-            *guard = multiview_ffmpeg::OpusEncoder::new(96_000).ok();
         }
-        let Some(encoder) = guard.as_mut() else {
+        let Some(encoder) = self.inner.as_mut() else {
             return Vec::new();
         };
         if encoder.push_interleaved_f32(interleaved).is_err() {
@@ -380,19 +390,8 @@ struct SlotMediaSource {
     /// program-audio source wired (ADR-P006: a feed that can never be fed is never
     /// held). `None` ⇒ the session is video-only.
     audio: Mutex<Option<SampleFeed>>,
-    /// The program-PCM preview tap + Opus encoder driving the audio feed. Present
-    /// only when this scope has program audio AND the offer negotiated Opus; the
-    /// driver calls [`Self::pump_audio`] which drains the tap, Opus-encodes, and
-    /// pushes into the audio sink (drop-oldest). `None` ⇒ no audio is produced.
-    audio_pump: Option<AudioPump>,
-}
-
-/// The producer half of a WHEP session's program audio: the bounded drop-oldest
-/// program-PCM preview tap, the Opus encoder, and the sink feeding the transport.
-struct AudioPump {
-    tap: crate::preview::ProgramAudioSlot,
-    encoder: PreviewOpusEncoder,
-    sink: SampleSink,
+    /// Independent bounded receiver queue; no session owns program PCM or a codec.
+    audio_sink: Option<SampleSink>,
 }
 
 /// How a [`SlotMediaSource`] reads its latest NV12 frame — wait-free for every
@@ -486,76 +485,31 @@ fn pump_media(
     for (video, sinks) in groups.into_values() {
         next = next.min(video.pump(now(), sinks.into_iter()));
     }
-    for media in sessions {
-        media.pump_audio();
-    }
     next
 }
 
 impl SlotMediaSource {
     #[cfg(test)]
-    fn new(
-        codec: PreviewCodec,
-        slot: SlotReader,
-        audio_tap: Option<crate::preview::ProgramAudioSlot>,
-        opus: bool,
-    ) -> Self {
-        Self::subscribe(Arc::new(FocusVideo::new(codec, slot)), audio_tap, opus)
+    fn new(codec: PreviewCodec, slot: SlotReader, audio: bool) -> Self {
+        Self::subscribe(Arc::new(FocusVideo::new(codec, slot)), audio)
     }
 
-    fn subscribe(
-        video: Arc<FocusVideo>,
-        audio_tap: Option<crate::preview::ProgramAudioSlot>,
-        opus: bool,
-    ) -> Self {
-        // Shallow drop-oldest preview rings (ADR-P001: depth 1–3).
+    fn subscribe(video: Arc<FocusVideo>, audio: bool) -> Self {
         let (sink, feed) = sample_feed(3);
-        // Wire the audio producer only when the offer negotiated Opus AND this
-        // scope has a program-audio tap. A deeper audio ring (depth 8) tolerates
-        // the ~2:1 fan-out of one 40 ms program block into two 20 ms Opus frames.
-        let (audio, audio_pump) = match (opus, audio_tap) {
-            (true, Some(tap)) => {
-                let (audio_sink, audio_feed) = sample_feed(8);
-                (
-                    Some(audio_feed),
-                    Some(AudioPump {
-                        tap,
-                        encoder: PreviewOpusEncoder::new(),
-                        sink: audio_sink,
-                    }),
-                )
-            }
-            _ => (None, None),
-        };
+        let (audio_sink, audio_feed) = audio.then(|| sample_feed(8)).unzip();
         Self {
             codec: video.encoder.codec,
             video,
             sink,
             feed: Mutex::new(Some(feed)),
-            audio: Mutex::new(audio),
-            audio_pump,
+            audio: Mutex::new(audio_feed),
+            audio_sink,
         }
     }
 
     #[cfg(test)]
     fn pump_once(&self, now: Instant) -> Instant {
-        let next = self.video.pump(now, std::iter::once(self.sink.clone()));
-        self.pump_audio();
-        next
-    }
-
-    fn pump_audio(&self) {
-        // Drain every queued program-audio block, Opus-encode it, and push the
-        // resulting 20 ms frames (drop-oldest). Draining the bounded tap fully
-        // each tick keeps audio paced by the program clock without growing memory;
-        // a stalled WHEP consumer only loses the oldest Opus frames (inv #10).
-        if let Some(pump) = &self.audio_pump {
-            for block in (0..pump.tap.len()).map_while(|_| pump.tap.pop()) {
-                for sample in pump.encoder.encode(block.interleaved()) {
-                    let _ = pump.sink.push(sample);
-                }
-            }
-        }
+        self.video.pump(now, std::iter::once(self.sink.clone()))
     }
 }
 
@@ -643,9 +597,8 @@ pub struct CliWhepProvider {
     demand: Option<multiview_control::SharedSourceDemand>,
     /// The shared **program-audio preview tap** (ADR-P006 audio): the single drop-
     /// oldest ring the bake consumer pushes post-loudnorm program PCM into. The
-    /// driver drains it once per tick and fans each block to every live audio
-    /// session's own per-session ring (so multiple WHEP sessions don't steal each
-    /// other's blocks). `None` when this run carries no program audio — then the
+    /// driver encodes once and fans immutable packets to independent feeds.
+    /// `None` when this run carries no program audio — then the
     /// "program" / "output" scopes negotiate video-only (audio absent, ADR-P006).
     program_audio: Option<crate::preview::ProgramAudioSlot>,
     /// Whether the live native transport actually came up (the socket bound). When
@@ -805,24 +758,13 @@ impl CliWhepProvider {
         Arc::clone(&self.egress)
     }
 
-    /// Build a [`SlotMediaSource`] for `scope`, choosing the wait-free reader, and
-    /// (when `opus` AND this run has program audio) a per-session program-PCM ring
-    /// the driver fans the shared tap into. Returns the media plus that per-session
-    /// tap (`None` ⇒ video-only). Audio rides the program scopes only; an input
-    /// scope previews that input's video (its per-source audio fan-out is the
-    /// ADR-P006 PRV-5b follow-on), so it stays video-only here.
+    /// Only negotiated Program and program-backed Output sessions receive audio.
     fn media_for(
         &self,
         scope: &WhepScope,
         codec: PreviewCodec,
         opus: bool,
-    ) -> Result<
-        (
-            Arc<SlotMediaSource>,
-            Option<crate::preview::ProgramAudioSlot>,
-        ),
-        WhepReject,
-    > {
+    ) -> Result<Arc<SlotMediaSource>, WhepReject> {
         let (reader, audio_scope) = match scope {
             WhepScope::Input(id) => (
                 SlotReader::Input {
@@ -855,17 +797,13 @@ impl CliWhepProvider {
             // Non-exhaustive API: new scopes must explicitly opt in to media.
             _ => return Err(WhepReject::UnknownEntity),
         };
-        // A per-session program-PCM ring, only when the offer negotiated Opus AND
-        // this run has program audio AND the scope carries audio.
-        let session_tap = (opus && audio_scope && self.program_audio.is_some())
-            .then(crate::preview::ProgramAudioSlot::new);
+        let audio = opus && audio_scope && self.program_audio.is_some();
         let video = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .subscribe_video(scope, codec, reader);
-        let media = Arc::new(SlotMediaSource::subscribe(video, session_tap.clone(), opus));
-        Ok((media, session_tap))
+        Ok(Arc::new(SlotMediaSource::subscribe(video, audio)))
     }
 }
 
@@ -881,7 +819,7 @@ impl WhepProvider for CliWhepProvider {
         // The offer may negotiate Opus; program audio reaches the peer when this
         // run has a program-audio tap and the scope carries audio (ADR-P006).
         let opus = offer_has_opus(offer);
-        let (media, _) = self.media_for(scope, codec, opus)?;
+        let media = self.media_for(scope, codec, opus)?;
         let answer = self
             .egress
             .accept_session(offer, codec, media.as_ref())
@@ -965,7 +903,7 @@ impl WhepProvider for CliWhepProvider {
 }
 
 /// Spawn ONLY the preview **encode-pump** thread (no socket I/O): drain the shared
-/// program-audio tap, fan it to each audio session's ring, and pump each session's
+/// program-audio tap, fan encoded audio to live sinks, and pump each video focus’s
 /// sample→encode→`SampleFeed` at preview cadence. The socket I/O (inbound demux,
 /// TURN, egress drain→send) is owned by the single shared
 /// [`UnifiedEndpoint`](multiview_webrtc::transport::UnifiedEndpoint) (defect B,
@@ -981,11 +919,14 @@ fn spawn_encode_pump(
     std::thread::Builder::new()
         .name("whep-encode-pump".to_owned())
         .spawn(move || {
+            let mut audio = PreviewOpusEncoder::default();
             while let Some(state) = owner.upgrade() {
                 let wake = Instant::now() + DRIVER_TICK;
                 let sessions = media_snapshot(&state, &egress);
                 drop(state);
-                fan_program_audio(program_audio.as_ref(), sessions.iter());
+                if let Some(tap) = &program_audio {
+                    audio.drain(tap, sessions.iter().map(Arc::as_ref));
+                }
                 let next = pump_media(&sessions, wake, Instant::now);
                 drop(sessions);
                 std::thread::sleep(
@@ -1121,31 +1062,6 @@ fn spawn_driver(
             }
         })
         .is_ok()
-}
-
-/// Drain the SHARED program-audio tap once and fan each post-loudnorm block to
-/// every live audio session's per-session ring (ADR-P006 audio). A single drain
-/// of the shared tap (so the bake consumer's bounded ring never grows) cloned to
-/// each audio session, so concurrent WHEP sessions never steal each other's
-/// blocks — each session then Opus-encodes from its own ring in `pump_audio`.
-///
-/// With no listeners still drain the shared tap. Every push is bounded (inv #10).
-fn fan_program_audio<'a, I>(tap: Option<&crate::preview::ProgramAudioSlot>, sessions: I)
-where
-    I: Iterator<Item = &'a Arc<SlotMediaSource>>,
-{
-    let Some(tap) = tap else { return };
-    // The per-session audio rings present this tick (a video-only session has none).
-    let session_taps: Vec<&crate::preview::ProgramAudioSlot> = sessions
-        .filter_map(|s| s.audio_pump.as_ref().map(|pump| &pump.tap))
-        .collect();
-    for block in (0..tap.len()).map_while(|_| tap.pop()) {
-        for session_tap in &session_taps {
-            // Drop-oldest into each session's ring; the eviction flag is the
-            // "consumer behind" signal we intentionally ignore here (inv #10).
-            let _ = session_tap.push(block.clone());
-        }
-    }
 }
 
 /// Drive the shared [`TurnRelayDriver`] one pass: send each queued TURN datagram
@@ -1572,12 +1488,8 @@ mod tests {
             return;
         }
         let slot = crate::preview::program_slot();
-        let media = SlotMediaSource::new(
-            PreviewCodec::H264,
-            SlotReader::Program(slot.clone()),
-            None,
-            false,
-        );
+        let media =
+            SlotMediaSource::new(PreviewCodec::H264, SlotReader::Program(slot.clone()), false);
         let feed = media.feed();
         let mut now = Instant::now();
         let mut last_ts = None;
@@ -1647,10 +1559,10 @@ mod tests {
         use multiview_control::WhepScope;
         use std::sync::Arc;
         let p = focus_provider();
-        let (a, _) = p
+        let a = p
             .media_for(&WhepScope::Program, PreviewCodec::H264, true)
             .unwrap();
-        let (b, _) = p
+        let b = p
             .media_for(&WhepScope::Program, PreviewCodec::H264, false)
             .unwrap();
         assert!(
@@ -1664,7 +1576,7 @@ mod tests {
             (WhepScope::Output("a".into()), PreviewCodec::H264),
             (WhepScope::Program, PreviewCodec::Vp8),
         ] {
-            let (other, _) = p.media_for(&scope, codec, false).unwrap();
+            let other = p.media_for(&scope, codec, false).unwrap();
             assert!(!Arc::ptr_eq(&a.video, &other.video));
         }
         let weak = Arc::downgrade(&a.video);
@@ -1672,7 +1584,7 @@ mod tests {
         assert!(weak.upgrade().is_some());
         drop(b);
         assert!(weak.upgrade().is_none());
-        let (_fresh, _) = p
+        let _fresh = p
             .media_for(&WhepScope::Program, PreviewCodec::H264, false)
             .unwrap();
         assert_eq!(p.state.lock().unwrap().videos.len(), 1);
@@ -1708,10 +1620,10 @@ mod tests {
             available: true,
             silence_timeout: super::DEFAULT_SILENCE_TIMEOUT,
         };
-        let (media, audio) = provider
+        let media = provider
             .media_for(&WhepScope::Wall, PreviewCodec::H264, true)
             .unwrap();
-        assert!(audio.is_none());
+        assert!(media.audio_sink.is_none());
         assert!(media.audio_feed().is_none());
         assert_eq!(media.video.slot.load().unwrap().y_plane()[0], 120);
         wall.store(Some(Arc::new(crate::preview::WallPicture {
@@ -1722,7 +1634,7 @@ mod tests {
             media.video.slot.load().is_none(),
             "old-generation viewer cannot see new-layout pixels"
         );
-        let (new_wall, _) = provider
+        let new_wall = provider
             .media_for(&WhepScope::Wall, PreviewCodec::H264, false)
             .unwrap();
         assert!(!Arc::ptr_eq(&new_wall.video, &media.video));
@@ -1942,11 +1854,19 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
     }
 
     fn program_media(opus: bool, tap: bool) -> SlotMediaSource {
-        SlotMediaSource::new(
-            PreviewCodec::H264,
-            SlotReader::Program(crate::preview::program_slot()),
-            tap && opus,
-        )
+        let mut provider = focus_provider();
+        if !tap {
+            provider.program_audio = None;
+        }
+        let media = provider
+            .media_for(
+                &multiview_control::WhepScope::Program,
+                PreviewCodec::H264,
+                opus,
+            )
+            .unwrap();
+        provider.program.store(None);
+        std::sync::Arc::into_inner(media).unwrap()
     }
 
     #[test]
@@ -1990,12 +1910,8 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
             return;
         }
         let slot = crate::preview::program_slot();
-        let media = SlotMediaSource::new(
-            PreviewCodec::H264,
-            SlotReader::Program(slot.clone()),
-            None,
-            false,
-        );
+        let media =
+            SlotMediaSource::new(PreviewCodec::H264, SlotReader::Program(slot.clone()), false);
         let feed = media.feed();
         let epoch = Instant::now();
         media.pump_once(epoch);
@@ -2167,7 +2083,6 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 provider
                     .media_for(&WhepScope::Program, PreviewCodec::H264, true)
                     .unwrap()
-                    .0
             };
             let first = subscribe();
             let second = subscribe();
@@ -2239,7 +2154,6 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 .map(|_| {
                     p.media_for(&WhepScope::Program, PreviewCodec::H264, false)
                         .unwrap()
-                        .0
                 })
                 .collect();
             let a = viewers[0].feed();
@@ -2327,8 +2241,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         let img = std::sync::Arc::new(quadrant_image(640, 360));
         let slot = crate::preview::program_slot();
         slot.store(Some(img));
-        let media =
-            SlotMediaSource::new(PreviewCodec::H264, SlotReader::Program(slot), None, false);
+        let media = SlotMediaSource::new(PreviewCodec::H264, SlotReader::Program(slot), false);
         let feed = media.feed();
         let start = std::time::Instant::now();
         let mut count = 0;
@@ -2394,15 +2307,27 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
     fn fan_program_audio_clones_to_every_audio_session_and_drains_the_shared_tap() {
         let tap = ProgramAudioSlot::new();
         let mut audio = PreviewOpusEncoder::default();
-        let a = program_media(true, true);
-        let b = program_media(true, true);
-        let video = program_media(false, true);
+        use multiview_control::WhepScope;
+        let provider = focus_provider();
+        let a = provider
+            .media_for(&WhepScope::Program, PreviewCodec::H264, true)
+            .unwrap();
+        let b = provider
+            .media_for(
+                &WhepScope::Output("program".into()),
+                PreviewCodec::Vp8,
+                true,
+            )
+            .unwrap();
+        let video = provider
+            .media_for(&WhepScope::Input("camera".into()), PreviewCodec::H264, true)
+            .unwrap();
         let left = a.audio_feed().unwrap();
         let right = b.audio_feed().unwrap();
         for _ in 0..3 {
             assert!(!tap.push(pcm_block(0.1)));
         }
-        audio.drain(&tap, [&a, &video, &b]);
+        audio.drain(&tap, [a.as_ref(), video.as_ref(), b.as_ref()]);
         assert!(tap.is_empty());
         assert!(video.audio_feed().is_none());
         for _ in 0..3 {
