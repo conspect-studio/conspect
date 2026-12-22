@@ -7,6 +7,31 @@
 - **Design note:** [cast-output.md](../architecture/cast-output.md)
 - **Amends:** [ADR-M011](ADR-M011.md) (the media a Cast session plays, the receiver app, the LOAD fields; the session actor and discovery stay), [ADR-0110](ADR-0110-patch-panel.md) (adds the output kind `cast` to the capability table: one video slot, N audio slots, up to 8 WebVTT subtitle slots, #418)
 
+## Amendment: compatible pictures for engine-managed displays
+
+Select a compatible **shared output** before the session obtains a grant. A successful
+parser or WebCodecs probe does not establish that the player can render a particular
+picture. For [Nest Hub and Hub Max](https://developers.google.com/cast/docs/media),
+limit automatic selection to pictures at most 1280 × 720. Apply the limit only for
+a matching address and port in current, caller-visible Cast discovery. The model is
+an untrusted hint, not an identity, permission, or new connection destination.
+Unknown models, absent discovery, explicit output selection and browser-owned
+grants retain the existing policy. A maintained start saves the ceiling, not the
+discovery record. Recovery honors it even before the first scan. Older assignments
+default to no saved ceiling and can still use fresh discovery.
+
+Filter authorized outputs **before** reuse or routing. Prefer a compatible output
+already serving that feed, then a free compatible output already showing it, then
+a free compatible output to route. Prefer the larger picture within each tier.
+Refuse an unavailable profile instead of repeatedly loading a known oversized one.
+The bounded, configured encoder pool avoids per-session transcodes or new work
+on the output clock. A distinct picture format may cost one warm encoder even
+when idle. Receivers share a picture but not grants or teardown. This does not
+change transport negotiation or provide an adaptive master playlist.
+
+Provision and verify the profiles as in the [Cast runbook](../runbooks/cast.md).
+Recover by restoring the prior release and output configuration together.
+
 ## Context
 
 The operator, 13 Nov 2026 (verbatim):

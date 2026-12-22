@@ -501,11 +501,18 @@ async fn start_stream_session(
         feed: request.feed.clone(),
         output: request.output.clone(),
     };
-    let minted =
-        match crate::routes::cast_streams::mint_stream(state, principal, origin, &create).await? {
-            Ok(minted) => minted,
-            Err(refused) => return Ok(refused),
-        };
+    let minted = match crate::routes::cast_streams::mint_stream(
+        state,
+        principal,
+        origin,
+        &create,
+        crate::routes::cast_streams::requires_720p_ceiling(state, principal, &request.address),
+    )
+    .await?
+    {
+        Ok(minted) => minted,
+        Err(refused) => return Ok(refused),
+    };
     register_stream_session(state, principal, request, &base, minted, None).await
 }
 

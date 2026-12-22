@@ -395,6 +395,45 @@ enum Choice {
     Take(Candidate),
 }
 
+/// The DNS-SD model is only a resolution hint, never a dial target or an
+/// authorization. Match a visible, unexpired endpoint including its port.
+/// Both Hub models top out at 720p (developers.google.com/cast/docs/media).
+pub(super) fn requires_720p_ceiling(
+    state: &AppState,
+    principal: &Principal,
+    address: &str,
+) -> bool {
+    use crate::devices::discovery::DiscoveryDriverKind;
+    let Some((host, port)) = crate::devices::cast::media::split_authority(address) else {
+        return false;
+    };
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let endpoint = std::net::SocketAddr::new(ip, port);
+    crate::routes::discovery::visible_discovery_rows(principal, state.discovery.snapshot())
+        .iter()
+        .any(|row| {
+            row.driver_kind == DiscoveryDriverKind::Cast
+                && row
+                    .endpoints
+                    .iter()
+                    .any(|e| e.address.parse().ok() == Some(endpoint))
+                && row.txt.iter().any(|t| {
+                    t.key.eq_ignore_ascii_case("md")
+                        && [
+                            "Google Nest Hub",
+                            "Google Nest Hub Max",
+                            "Nest Hub",
+                            "Nest Hub Max",
+                            "Google Home Hub",
+                        ]
+                        .iter()
+                        .any(|model| t.value.trim().eq_ignore_ascii_case(model))
+                })
+        })
+}
+
 /// The feed choice of design §3: an output that shows the feed and has
 /// streams; else a free output (one already showing the feed first) taken
 /// to it; else `cast-capacity`.
@@ -402,8 +441,9 @@ fn choose(
     state: &AppState,
     principal: &Principal,
     feed: &RoutedFeed,
+    limit_to_720p: bool,
 ) -> Result<Choice, Box<Response>> {
-    let usable: Vec<Candidate> = candidates(state, principal)
+    let mut usable: Vec<Candidate> = candidates(state, principal)
         .into_iter()
         .filter(|(s, _)| s.last_error.is_none())
         .collect();
@@ -411,6 +451,15 @@ fn choose(
         return Err(Box::new(unavailable(
             "No cast output can be used: add an output with kind = \"cast\" (or check that the engine is running)",
         )));
+    }
+    if limit_to_720p {
+        usable.retain(|(s, _)| (1..=1280).contains(&s.width) && (1..=720).contains(&s.height));
+        if usable.is_empty() {
+            return Err(Box::new(unavailable(
+                "This display requires a Cast output at 1280x720 or below",
+            )));
+        }
+        usable.sort_by_key(|(s, _)| std::cmp::Reverse(s.width * s.height));
     }
     let slots = state.cast_streams.slots();
     let streams_on = |config_id: &str| {
@@ -537,13 +586,15 @@ pub(crate) async fn create_cast_stream(
 ) -> ControlResult<Response> {
     principal.role.require(Action::Write)?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    Ok(match mint_stream(&state, &principal, origin, &req).await? {
-        Ok(minted) => {
-            let doc = stream_doc(&state, minted.view, Some(&minted.token));
-            (StatusCode::CREATED, Json(doc)).into_response()
-        }
-        Err(refused) => refused,
-    })
+    Ok(
+        match mint_stream(&state, &principal, origin, &req, false).await? {
+            Ok(minted) => {
+                let doc = stream_doc(&state, minted.view, Some(&minted.token));
+                (StatusCode::CREATED, Json(doc)).into_response()
+            }
+            Err(refused) => refused,
+        },
+    )
 }
 
 /// A stream just created: its view and its token (secret).
@@ -563,6 +614,7 @@ pub(crate) async fn mint_stream(
     principal: &Principal,
     origin: crate::cast_streams::AuthOrigin,
     req: &CreateCastStream,
+    limit_to_720p: bool,
 ) -> ControlResult<Result<Minted, Response>> {
     let state = state.clone();
     let principal = principal.clone();
@@ -611,7 +663,7 @@ pub(crate) async fn mint_stream(
                     )))
                 }
             };
-            match choose(&state, &principal, &routed) {
+            match choose(&state, &principal, &routed, limit_to_720p) {
                 Ok(choice) => (choice, routed, body),
                 Err(response) => return Ok(Err(*response)),
             }

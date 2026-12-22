@@ -310,6 +310,8 @@ pub struct CastSessionActor<C: CastConnector> {
     /// A pending re-LOAD deadline (IDLE / rejected LOAD / vanished media
     /// session), when scheduled.
     reload_due: Option<Instant>,
+    /// Consecutive failed loads for this one-shot session, across reconnects.
+    load_failures: u8,
     /// Another sender took the device: supervise the channel only, never the
     /// media (no re-LAUNCH/re-LOAD), until the operator restarts the session.
     preempted: bool,
@@ -364,6 +366,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
             request_id: 0,
             last_inbound: Instant::now(),
             reload_due: None,
+            load_failures: 0,
             preempted: false,
             mode: "connecting",
             load_accepted: None,
@@ -419,14 +422,26 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         Duration::from_secs(secs)
     }
 
-    /// Schedule the supervised re-LOAD: the flat reload delay, or in
-    /// maintained mode the next backoff step (reported as `receiver`).
+    /// Keep maintained recovery independent. A one-shot session gets three
+    /// retries (normally 5, 10, 20 seconds), not an indefinite LOAD loop.
     fn schedule_reload(&mut self) {
         let delay = if self.maintenance.is_some() {
             self.retry_reason = Some("receiver");
             self.retry_delay()
-        } else {
+        } else if !self.receiver_ladder {
+            // Saved display assignments are persistent, not one-shot streams.
             self.config.reload_delay
+        } else {
+            self.load_failures = self.load_failures.saturating_add(1);
+            if self.load_failures > 3 {
+                self.mode = "load-failed";
+                self.note_reason(Some("Playback failed repeatedly; stop and start again"));
+                return;
+            }
+            self.config
+                .reload_delay
+                .saturating_mul(1 << (self.load_failures - 1))
+                .min(Duration::from_secs(60))
         };
         self.reload_due = Some(Instant::now() + delay);
     }
@@ -647,6 +662,13 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
         {
             tracing::debug!(device = %self.device_id, error = %err, "cast CONNECT failed");
             return self.channel_died();
+        }
+        if self.load_failures > 3 && !self.preempted {
+            // Keep management available, but do not launch or load again.
+            self.channel = Some(channel);
+            self.mode = "load-failed";
+            let _ = self.drive(LifecycleEvent::Reconnect);
+            return self.drive(LifecycleEvent::DeviceFault);
         }
         if self.preempted {
             // Hands-off: management channel up, media left to the other
@@ -1160,7 +1182,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                         device = %self.device_id,
                         kind = %kind,
                         reason = reason.as_deref().unwrap_or("unspecified"),
-                        "cast LOAD rejected; re-LOAD scheduled"
+                        "cast LOAD rejected"
                     );
                     self.media_session_id = None;
                     self.mode = "load-failed";
@@ -1261,18 +1283,18 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
     /// lifecycle from it. Only called established and not preempted.
     fn handle_media_status(&mut self, entries: &[MediaStatusEntry]) -> PollerStep {
         if entries.is_empty() {
+            self.mode = "no-media";
             // Post-LOAD, an empty status array means the media session was
             // torn down receiver-side without a final IDLE: degrade and
             // schedule the bounded re-LOAD.
             if self.reload_due.is_none() {
                 tracing::info!(
                     device = %self.device_id,
-                    "cast media session vanished; re-LOAD scheduled"
+                    "cast media session vanished"
                 );
                 self.schedule_reload();
             }
             self.media_session_id = None;
-            self.mode = "no-media";
             return self.drive(LifecycleEvent::DeviceFault);
         }
         if let Some(ours) = self.media_session_id {
@@ -1330,6 +1352,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                 self.note_reason(None);
                 if state == PlayerState::Playing {
                     self.failures = 0;
+                    self.load_failures = 0;
                 }
                 // Healthy playback cancels any pending IDLE re-LOAD (the
                 // media recovered on its own).
@@ -1342,7 +1365,7 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
                     tracing::info!(
                         device = %self.device_id,
                         idle_reason = idle_reason.unwrap_or("unspecified"),
-                        "cast media went IDLE; re-LOAD scheduled"
+                        "cast media went IDLE"
                     );
                     self.schedule_reload();
                 }

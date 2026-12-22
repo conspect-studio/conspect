@@ -18,6 +18,36 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
 
    A canvas faster than 30 fps cannot carry a cast output yet (#343); validation says so.
 
+   For mixed display sizes, keep the full-resolution output first and append a shared
+   HD output to the accepted configuration, not one output per display. Use a unique
+   id and directory. Copy the intended audio and subtitle slots and check their routes.
+
+   ```toml
+   [[outputs]]
+   kind = "cast"
+   id = "cast-hd"
+   [outputs.format]
+   width = 1280
+   height = 720
+   ```
+
+   This is a Class-2 change. Back up the configuration, validate the candidate with
+   `multiview validate <config>`, check encoder capacity and restart the engine.
+   Scan for displays. Start engine sessions by feed, without an explicit output.
+   Select the discovered endpoint within 120 seconds. A hostname alone does not
+   match the model. Maintained assignments save the ceiling on creation. For an
+   older assignment, stop it, scan and create it again to retain the HD limit.
+   A later unrestricted viewer may share an active HD picture for the same feed.
+   Match the session output ID to the resource `id` in `GET /api/v1/outputs`.
+   Check `body.id` and `body.format` for the configured name and picture size.
+   For a discovered Nest Hub or Hub Max, check that `GET /api/v1/cast/sessions`
+   shows the HD output. Confirm advancing playback time and decoded frames in
+   `GET /api/v1/cast/streams`, not just a successful connection. Three displays
+   on the same feed should have three grants on one output. Stop one and check
+   that the other two continue. Different feeds need separate available outputs.
+   For rollback restore the previous configuration and matching binary, restart
+   and verify the original outputs. No display-specific configuration is needed.
+
    Audio languages and subtitles (#418) are slots of the cast output, declared like on an HLS output; the device
    and the Cast panel's Audio and Subtitles pickers list them:
 
@@ -108,6 +138,7 @@ Read `GET /api/v1/cast/config` and the stream (`GET /api/v1/cast/streams/{id}`),
 | --- | --- | --- |
 | The TV shows the Cast spinner and never the Conspect screen | The TV never loaded the receiver page (`https://cast.conspect.studio/`, or `receiver_last_fetch` stays empty for a self-hosted receiver): DNS, firewall, or the device is not registered for an unpublished app | Open the receiver URL from a phone on the TV's network. Check the device serial in the Console and reboot the device. Check the certificate chain (section 4) |
 | Receiver page fetched, stream `fetches.playlists = 0` | The receiver did not request the stream: the LOAD was rejected (wrong origin or path) | Receiver log (section 5); the page's host must be the host the browser is on |
+| `load-failed` with `Playback failed repeatedly` | The one-shot stream exhausted its three retries (5, 10 and 20 seconds). Only PLAYING resets the budget. Saved devices and maintained sessions retain their recovery policies. | Correct the media or receiver problem. Stop the old session if still listed and start a new one. Idle grants can expire automatically. |
 | Playlists fetched, no `playing` report, report `error` set | Playback fault | The report's sentence and codes (`shaka 1001` = HTTP status, `3016` = decode) |
 | "The cast stream has ended or its link expired" on the TV | The token was revoked (Stop, or a take moved the cast output to a feed the cast's owner may not see) or expired (60 s without a playlist fetch, or 12 h) | Start the cast again; `GET /api/v1/cast/streams/{id}` shows `cast-stream-revoked` and the reason |
 | `409 cast-capacity` | Every cast output is in use with other pictures | Stop a cast or declare another cast output |
