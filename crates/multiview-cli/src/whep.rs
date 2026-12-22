@@ -1931,7 +1931,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
     use multiview_preview::whep::transport::{PreviewMediaSource, SampleKind};
     use multiview_preview::whep::PreviewCodec;
 
-    use super::{fan_program_audio, LiveSession, SlotMediaSource, SlotReader};
+    use super::{PreviewOpusEncoder, SlotMediaSource, SlotReader};
     use crate::preview::ProgramAudioSlot;
 
     /// A 20 ms stereo program block at a steady value (one 20 ms Opus frame's
@@ -1941,12 +1941,11 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         AudioBlock::from_interleaved(fmt, vec![value; 960 * 2]).unwrap()
     }
 
-    fn program_media(opus: bool, tap: Option<ProgramAudioSlot>) -> SlotMediaSource {
+    fn program_media(opus: bool, tap: bool) -> SlotMediaSource {
         SlotMediaSource::new(
             PreviewCodec::H264,
             SlotReader::Program(crate::preview::program_slot()),
-            tap,
-            opus,
+            tap && opus,
         )
     }
 
@@ -2262,12 +2261,8 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
             let tap = ProgramAudioSlot::new();
             let slot = crate::preview::program_slot();
             slot.store(Some(Arc::new(quadrant_image(320, 180))));
-            let media = SlotMediaSource::new(
-                PreviewCodec::H264,
-                SlotReader::Program(slot),
-                Some(tap.clone()),
-                true,
-            );
+            let media = SlotMediaSource::new(PreviewCodec::H264, SlotReader::Program(slot), true);
+            let mut audio = super::PreviewOpusEncoder::default();
             let mut link = Link::new(&media);
             let mut now = Instant::now();
             for _ in 0..500 {
@@ -2282,6 +2277,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                         assert!(!tap.push(pcm_block(0.1)));
                     }
                     if ms % wake_ms == 0 {
+                        audio.drain(&tap, [&media]);
                         media.pump_once(now);
                     }
                 }
@@ -2353,7 +2349,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         // WHEP media source drains the tap, Opus-encodes the post-loudnorm PCM,
         // and the resulting frames reach the audio feed the transport drains.
         let tap = ProgramAudioSlot::new();
-        let media = program_media(true, Some(tap.clone()));
+        let media = program_media(true, true);
         let audio_feed = media
             .audio_feed()
             .expect("an Opus offer wires an audio feed");
@@ -2363,7 +2359,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         for _ in 0..10 {
             let _ = tap.push(pcm_block(0.1));
         }
-        media.pump_once(Instant::now());
+        PreviewOpusEncoder::default().drain(&tap, [&media]);
 
         let mut opus_frames = 0usize;
         while let Some(sample) = audio_feed.pop() {
@@ -2375,76 +2371,149 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
             opus_frames >= 1,
             "the program PCM was Opus-encoded onto the audio feed"
         );
-        assert!(tap.is_empty(), "pump_once drains the per-session tap");
+        assert!(tap.is_empty(), "pump drains the program tap");
     }
 
     #[test]
     fn no_audio_feed_without_opus_or_without_a_tap() {
         // ADR-P006 "no audio source ⇒ audio absent": a feed that can never be fed
         // is never held.
-        let no_opus = program_media(false, Some(ProgramAudioSlot::new()));
+        let no_opus = program_media(false, true);
         assert!(
             no_opus.audio_feed().is_none(),
             "a video-only (no-Opus) offer leaves audio absent"
         );
-        let no_tap = program_media(true, None);
+        let no_tap = program_media(true, false);
         assert!(
             no_tap.audio_feed().is_none(),
             "an Opus offer with no program-audio tap leaves audio absent"
         );
     }
 
-    fn audio_session(tap: ProgramAudioSlot) -> LiveSession {
-        LiveSession {
-            _demand: None,
-            media: std::sync::Arc::new(program_media(true, Some(tap))),
-        }
-    }
-
-    fn video_only_session() -> LiveSession {
-        LiveSession {
-            _demand: None,
-            media: std::sync::Arc::new(program_media(false, None)),
-        }
-    }
-
     #[test]
     fn fan_program_audio_clones_to_every_audio_session_and_drains_the_shared_tap() {
-        // The driver drains the SHARED tap once and fans each block to every audio
-        // session's own ring, so concurrent sessions never steal each other's
-        // blocks; a video-only session gets nothing.
-        let shared = ProgramAudioSlot::new();
-        let a = ProgramAudioSlot::new();
-        let b = ProgramAudioSlot::new();
-        let sessions = [
-            audio_session(a.clone()),
-            audio_session(b.clone()),
-            video_only_session(),
-        ];
+        let tap = ProgramAudioSlot::new();
+        let mut audio = PreviewOpusEncoder::default();
+        let a = program_media(true, true);
+        let b = program_media(true, true);
+        let video = program_media(false, true);
+        let left = a.audio_feed().unwrap();
+        let right = b.audio_feed().unwrap();
         for _ in 0..3 {
-            let _ = shared.push(pcm_block(0.1));
+            assert!(!tap.push(pcm_block(0.1)));
         }
-        fan_program_audio(Some(&shared), sessions.iter().map(|s| &s.media));
-        assert!(shared.is_empty(), "the shared tap is drained once per pass");
-        assert_eq!(a.len(), 3, "session A received every block");
-        assert_eq!(b.len(), 3, "session B received every block (no stealing)");
+        audio.drain(&tap, [&a, &video, &b]);
+        assert!(tap.is_empty());
+        assert!(video.audio_feed().is_none());
+        for _ in 0..3 {
+            let packet = left.pop().unwrap();
+            let other = right.pop().unwrap();
+            assert_eq!(packet.rtp_timestamp, other.rtp_timestamp);
+            assert!(std::sync::Arc::ptr_eq(&packet.data, &other.data));
+        }
+        assert!(left.pop().is_none() && right.pop().is_none());
+        assert_eq!(audio.opens, 1);
     }
 
     #[test]
     fn fan_program_audio_drains_the_tap_even_with_only_video_sessions() {
-        // INVARIANT #10: with no audio consumer the shared tap must still be
-        // drained so it never grows (it is drop-oldest anyway, but draining keeps
-        // it empty while a video-only session is connected).
-        let shared = ProgramAudioSlot::new();
+        let tap = ProgramAudioSlot::new();
+        let mut audio = PreviewOpusEncoder::default();
         for _ in 0..5 {
-            let _ = shared.push(pcm_block(0.2));
+            let _ = tap.push(pcm_block(0.2));
         }
-        let sessions = [video_only_session()];
-        fan_program_audio(Some(&shared), sessions.iter().map(|s| &s.media));
-        assert!(
-            shared.is_empty(),
-            "the tap is drained even with no audio sink"
+        audio.drain(&tap, [&program_media(false, true)]);
+        assert!(tap.is_empty());
+        assert_eq!(audio.opens, 0);
+    }
+
+    #[test]
+    fn shared_opus_decodes_across_partial_join_stall_release_and_idle_reset() {
+        use multiview_core::time::Rational;
+        use multiview_ffmpeg::OpusDecoder;
+        let tap = ProgramAudioSlot::new();
+        let mut audio = PreviewOpusEncoder::default();
+        let first = program_media(true, true);
+        let late = program_media(true, true);
+        let slow = program_media(true, true);
+        let a = first.audio_feed().unwrap();
+        let b = late.audio_feed().unwrap();
+        let stalled = slow.audio_feed().unwrap();
+        let mut decoders = [(); 2].map(|_| OpusDecoder::new(Rational::new(1, 48_000)).unwrap());
+        let mut decoded = [0; 2];
+        let mut energy = [0.0_f32; 2];
+        let half = || {
+            let fmt = AudioFormat::new(48_000, ChannelLayout::Stereo);
+            let pcm = (0..480_u16)
+                .flat_map(|i| [(f32::from(i) * std::f32::consts::PI / 24.0).sin() * 0.4; 2])
+                .collect();
+            AudioBlock::from_interleaved(fmt, pcm).unwrap()
+        };
+        let mut start = None;
+        for i in 0..150_u32 {
+            assert!(!tap.push(half()));
+            audio.drain(
+                &tap,
+                [&first, &slow].into_iter().chain((i > 47).then_some(&late)),
+            );
+            assert!(a.pop().is_none() && b.pop().is_none());
+            assert!(!tap.push(half()));
+            audio.drain(
+                &tap,
+                [&first, &slow]
+                    .into_iter()
+                    .chain((i >= 47).then_some(&late)),
+            );
+            let packet = a.pop().unwrap();
+            let epoch = *start.get_or_insert(packet.rtp_timestamp);
+            assert_eq!(packet.rtp_timestamp.wrapping_sub(epoch), i * 960);
+            let joined = b.pop();
+            assert_eq!(joined.is_some(), i >= 47);
+            if let Some(other) = &joined {
+                assert!(std::sync::Arc::ptr_eq(&packet.data, &other.data));
+                assert_eq!(packet.rtp_timestamp, other.rtp_timestamp);
+            }
+            for (idx, sample) in std::iter::once(packet).chain(joined).enumerate() {
+                decoders[idx]
+                    .push(&sample.data, Some(i64::from(sample.rtp_timestamp)))
+                    .unwrap();
+                while let Some(block) = decoders[idx].receive_block().unwrap() {
+                    decoded[idx] += block.interleaved.len() / 2;
+                    energy[idx] += block.interleaved.iter().map(|x| x * x).sum::<f32>();
+                }
+            }
+        }
+        assert_eq!(decoded, [150 * 960, 103 * 960]);
+        assert!(energy.iter().all(|e| *e > 100.0));
+        let epoch = start.unwrap();
+        for i in 142..150 {
+            assert_eq!(
+                stalled.pop().unwrap().rtp_timestamp,
+                epoch.wrapping_add(i * 960)
+            );
+        }
+        assert!(stalled.pop().is_none());
+        drop(first);
+        assert!(!tap.push(pcm_block(0.1)));
+        audio.drain(&tap, [&late]);
+        assert_eq!(
+            b.pop().unwrap().rtp_timestamp,
+            epoch.wrapping_add(150 * 960)
         );
+        assert!(a.pop().is_none() && stalled.pop().is_none());
+        assert_eq!(audio.opens, 1);
+        assert!(!tap.push(half()));
+        audio.drain(&tap, [&late]);
+        assert!(!tap.push(half()));
+        audio.drain(&tap, []);
+        assert!(tap.is_empty() && audio.inner.is_none());
+        assert!(!tap.push(half()));
+        audio.drain(&tap, [&late]);
+        assert!(b.pop().is_none());
+        assert!(!tap.push(half()));
+        audio.drain(&tap, [&late]);
+        assert_eq!(b.pop().unwrap().rtp_timestamp, epoch);
+        assert_eq!(audio.opens, 2);
     }
 
     #[test]
@@ -2454,12 +2523,14 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         // memory. Push far more program blocks than any ring depth and pump
         // repeatedly WITHOUT draining the audio feed; this stays bounded + fast.
         let tap = ProgramAudioSlot::new();
-        let media = program_media(true, Some(tap.clone()));
+        let media = program_media(true, true);
         // Hold the feed but never pop it (the stalled consumer).
-        let _held_feed = media.audio_feed();
+        let _held_feed = media.audio_feed().unwrap();
+        let mut audio = PreviewOpusEncoder::default();
         let started = std::time::Instant::now();
         for _ in 0..2_000 {
             let _ = tap.push(pcm_block(0.1));
+            audio.drain(&tap, [&media]);
             media.pump_once(Instant::now());
         }
         assert!(
