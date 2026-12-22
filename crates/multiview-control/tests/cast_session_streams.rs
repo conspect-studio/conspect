@@ -83,6 +83,17 @@ const APP: &str = "8E05190C";
 fn keys() -> ApiKeyStore {
     let mut keys = support::seeded_keys();
     keys.register(
+        "full-only",
+        "test-full-only",
+        Principal {
+            key_id: "full-only".to_owned(),
+            role: Role::Operator,
+            scoped_object_ids: None,
+            scoped_output_ids: Some(vec!["output-0".to_owned()]),
+            scoped_discovery_domains: None,
+        },
+    );
+    keys.register(
         "cs-np",
         "cs-np-secret",
         Principal {
@@ -801,6 +812,48 @@ fn the_session_token_never_reaches_an_answer_a_list_the_audit_an_event_or_a_log(
         let logs = capture.0.lock().unwrap().clone();
         assert!(!logs.contains(&token), "token in a log line");
     });
+}
+
+#[tokio::test]
+async fn unavailable_or_busy_hd_never_falls_through_to_full_resolution() {
+    use multiview_control::devices::discovery::{DiscoveredService, RawDiscoveredService};
+    let rig = make_rig(Some(BASE), Some(APP), APP, "PLAYING", true);
+    let raw = RawDiscoveredService::new(
+        "_googlecast._tcp.local.",
+        "hub",
+        "hub.local.",
+        8009,
+        vec!["2001:db8::20".parse().unwrap()],
+        vec![("md".into(), "Google Nest Hub".into())],
+    );
+    rig.state.discovery.upsert(DiscoveredService::from_raw(
+        &raw,
+        None,
+        std::time::Instant::now() + Duration::from_secs(60),
+        None,
+    ));
+    // No authorized compatible profile. Never expose or activate the hidden output.
+    let (status, doc) = start(&rig, "full-only.test-full-only", start_body(None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+    assert_eq!(doc["type"], "/problems/cast-unavailable");
+    assert!(rig.state.cast_streams.list().is_empty());
+    // A different feed already owns the HD output. Leave it alone.
+    let occupied = send(
+        &rig.router,
+        support::post_json(
+            "/api/v1/cast/streams",
+            OPERATOR_TOKEN,
+            &serde_json::json!({"output":"output-1", "feed":{"source":"a"}}),
+        ),
+    )
+    .await;
+    assert_eq!(occupied.status(), StatusCode::CREATED);
+    let before = token_of_only_stream(&rig.state);
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, start_body(None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+    assert_eq!(doc["type"], "/problems/cast-capacity");
+    assert_eq!(token_of_only_stream(&rig.state), before);
+    assert!(rig.state.cast_sessions.list().is_empty());
 }
 
 #[tokio::test]
