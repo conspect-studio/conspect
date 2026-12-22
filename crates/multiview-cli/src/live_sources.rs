@@ -49,7 +49,6 @@ pub struct ProducerStop {
 impl ProducerStop {
     /// The latch this producer's thread sets when it ends, for a caller that
     /// waits on the thread's output and must not outwait the thread.
-    #[cfg(feature = "ffmpeg")]
     pub(crate) fn exit_latch(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.exited)
     }

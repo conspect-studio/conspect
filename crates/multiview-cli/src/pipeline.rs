@@ -15334,9 +15334,8 @@ fn file_audio_ready(store: &multiview_audio::store::AudioStore, exited: &AtomicB
 }
 
 /// Wait — **bounded** — until `count_ready` reports all `total` inputs primed (a
-/// tile's first frame, a file's first audio), so the output clock's very first
-/// tick samples real content instead of the cold last-good placeholder or
-/// silence (the #40 startup-hold fix).
+/// tile's first frame, a file's first audio), so the output clock's very first tick samples primed tiles instead of the
+/// cold last-good placeholder (the #40 startup-hold fix).
 ///
 /// The wait is the heart of why this is safe for invariant #1/#2: it polls
 /// `count_ready` every `poll` and returns the instant all are primed, but
