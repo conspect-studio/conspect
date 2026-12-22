@@ -5192,6 +5192,7 @@ impl Pipeline {
             live: self.live_spawner(),
             registry: Arc::clone(&self.stop_registry),
             catalogue: Arc::clone(&self.catalogue),
+            program_audio: self.encode_cfg.audio.is_some(),
         };
         let rails = crate::source_rails::SourceRails::new(
             Arc::clone(&self.catalogue),
@@ -14076,6 +14077,9 @@ struct DemandSpawner {
     /// yet when this spawner is built): every start re-checks that its
     /// definition is still the catalogued one (review #477).
     catalogue: crate::source_rails::Catalogue,
+    /// The run was built with program audio. Boot audio is adopted before the
+    /// bus is published, so the published bus alone cannot answer that.
+    program_audio: bool,
 }
 
 impl crate::source_rails::RailSpawner for DemandSpawner {
@@ -14166,7 +14170,7 @@ impl crate::source_rails::RailSpawner for DemandSpawner {
     }
 
     fn audio_available(&self) -> bool {
-        self.live.audio_route.load().is_some()
+        self.program_audio || self.live.audio_route.load().is_some()
     }
 }
 
@@ -30609,6 +30613,30 @@ segment_ms = 1000
         assert_eq!(size("news"), Some(req((320, 180))));
     }
 
+    /// #152: the manager is built before the program bus is published. It must
+    /// still adopt the audio boot starts, or it starts every source's audio a
+    /// second time and crossfades onto the copy, up to 2 s ahead of the picture.
+    #[test]
+    fn boot_audio_is_adopted_before_the_program_bus_exists() {
+        let mut config = two_cells_one_source_config();
+        let source = config.sources.first_mut().expect("cam1");
+        source.kind = serde_json::from_value(
+            serde_json::json!({"kind": "file", "path": "/nonexistent/clip.ts"}),
+        )
+        .expect("file kind");
+        let running = |audio: bool| {
+            let mut pipeline = Pipeline::build(&config).expect("pipeline builds");
+            if audio {
+                pipeline.enable_program_audio();
+            }
+            let manager = pipeline.demand();
+            assert!(pipeline.audio_route.load().is_none(), "no bus yet");
+            manager.status("cam1").running
+        };
+        assert_eq!(running(true), Rails::ALL);
+        assert_eq!(running(false), Rails::VIDEO, "no bus will ever exist");
+    }
+
     /// Issue #464 (supersedes the PR 224 restart-only fence): on a switcher
     /// run a media edit retires the old pixels and fences the old producer,
     /// then lets the new definition be catalogued live into the same store; a
@@ -30636,6 +30664,7 @@ segment_ms = 1000
                 live: pipeline.live_spawner(),
                 registry: pipeline.stop_registry(),
                 catalogue: pipeline.catalogue(),
+                program_audio: false,
             }),
         );
         let retained = rails.store("cam1").expect("boot store exists");
@@ -30729,6 +30758,7 @@ segment_ms = 1000
             live: pipeline.live_spawner(),
             registry: pipeline.stop_registry(),
             catalogue: pipeline.catalogue(),
+            program_audio: false,
         };
         assert!(starter.live.demand.is_none(), "the production shape");
         let _manager = pipeline.demand();
