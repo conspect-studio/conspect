@@ -363,9 +363,12 @@ function slowDisplay({ late, hlsPlaysAt, attachAfter = 0 }) {
   check('both pushed rungs fail: HLS is restored once and is never replaced again', events.filter((e) => e[0] === 'hls restored').length === 1 && events[events.length - 1][0] === 'hls restored' && slow.L.rung() === 'hls', seen);
   // CAF holds the old item while it cancels a load in flight (seen with the real SDK behind a slow HLS start).
   const held = slowDisplay({ late: 20, hlsPlaysAt: Infinity, attachAfter: 2800 });
-  held.run(4000); const early = held.L.consume('finished', 'END_OF_STREAM'); held.run(20000);
+  held.run(5250); const early = held.L.consume('finished', 'END_OF_STREAM') && held.when('attached moq') === undefined && 5250 - held.when('swap moq') > 2500; held.run(20000);
   check('slow attachment: the replaced item ending is not the new rung failing', early === true, JSON.stringify(held.events));
   check('slow attachment: MoQ gets 3 s from the attachment', held.when('moq first-frame') - held.when('attached moq') >= 3000, JSON.stringify(held.events));
+  const left = slowDisplay({ late: 20, hlsPlaysAt: Infinity, attachAfter: 2800 });
+  left.run(3500); left.L.setMode('lock', 'hls'); left.run(8500);
+  check('HLS chosen before the attachment: its later errors reach the page again', left.when('swap moq') < 3500 && left.L.rung() === 'hls' && left.L.consume('error') === false, JSON.stringify(left.events));
   const never = slowDisplay({ late: 20, hlsPlaysAt: Infinity, attachAfter: null });
   never.run(30000);
   check('a picture that is never attached is given up after 5 s, and HLS comes back', never.when('moq first-frame') - never.when('swap moq') >= 5000 && never.when('moq first-frame') - never.when('swap moq') < 5500 && never.when('hls restored') < 25000, JSON.stringify(never.events));

@@ -614,6 +614,7 @@
     s.busy = false;
     s.hlsAfter = true;
     s.rung = 'hls';
+    s.swapped = false;                  // HLS's own errors are receiver.js's again
     s.attempt += 1;                     // every pending module load, CAF load or ladder answer of the left rung is stale
     closeRung(s);
     P.onWindow = null; P.onStall = null;
