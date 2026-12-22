@@ -38,24 +38,26 @@ fn any(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
 }
 
-/// The tests here take turns. [`free_port`] releases the port it found, and a
-/// test running beside it can be handed the same one for a socket bound to port
-/// 0 before the first test binds it ("Address already in use").
-fn turn() -> std::sync::MutexGuard<'static, ()> {
-    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    TURN.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// A port free for both TCP and UDP on `[::]`. Call it holding [`turn`].
+/// A port free for both TCP and UDP on `[::]`, never returned twice.
+///
+/// The caller binds it later, so it must not come from the range the kernel
+/// hands out for port 0 and for outgoing connections (32768 and up on Linux,
+/// 49152 and up elsewhere): any other test or process could be given it first.
 fn free_port() -> u16 {
-    loop {
-        let t = TcpListener::bind("[::]:0").unwrap();
-        let port = t.local_addr().unwrap().port();
-        if UdpSocket::bind(any(port)).is_ok() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const FIRST: u32 = 20_000;
+    const COUNT: u32 = 12_000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    // Start each process elsewhere, so two runs do not walk the same ports.
+    let start = std::process::id().wrapping_mul(37);
+    for _ in 0..COUNT {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = u16::try_from(FIRST + start.wrapping_add(step) % COUNT).unwrap();
+        if TcpListener::bind(any(port)).is_ok() && UdpSocket::bind(any(port)).is_ok() {
             return port;
         }
     }
+    panic!("no port in {FIRST}..{} is free", FIRST + COUNT);
 }
 
 /// Start a door on whatever `inherited` holds (binding the rest), the way
@@ -142,7 +144,6 @@ fn activation_child() {
 #[test]
 fn real_systemd_socket_activate_hands_tcp_redirect_and_udp_to_the_door() {
     use std::process::{Command, Stdio};
-    let _turn = turn();
     let tool = [
         "/usr/bin/systemd-socket-activate",
         "/bin/systemd-socket-activate",
@@ -307,7 +308,6 @@ fn manager_sockets(https: u16, redirect: u16) -> (TcpListener, TcpListener, UdpS
 
 #[test]
 fn a_restart_keeps_the_sockets() {
-    let _turn = turn();
     let https = free_port();
     let redirect = free_port();
     let manager = manager_sockets(https, redirect);
@@ -366,7 +366,6 @@ fn a_restart_keeps_the_sockets() {
 
 #[test]
 fn without_activation_the_door_binds_itself() {
-    let _turn = turn();
     let https = free_port();
     let redirect = free_port();
     let (door, udp, tcp, r) = start_door(ListenSockets::empty(), https, redirect);
@@ -385,7 +384,6 @@ fn without_activation_the_door_binds_itself() {
 #[test]
 fn an_inherited_reuseport_pair_keeps_validated_flow_steering() {
     use multiview_frontdoor::{ReuseportGroup, SteeringMode};
-    let _turn = turn();
     // The "service manager": a reuseport pair bound in order, as systemd
     // binds the two ListenDatagram= lines.
     let group = ReuseportGroup::bind(any(0), 0).unwrap();
@@ -471,7 +469,6 @@ fn inherited_pair(rcvbuf: usize) -> (u16, Vec<UdpSocket>) {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_inherited_socket_reports_its_buffer_against_the_configured_target() {
-    let _turn = turn();
     // The "unit" set 64 KiB; the door wants 8 MiB: clamped.
     let (port, pair) = inherited_pair(64 * 1024);
     let door = FrontDoor::start_with(
@@ -519,7 +516,6 @@ fn an_inherited_socket_reports_its_buffer_against_the_configured_target() {
 #[test]
 fn steering_off_closes_the_inherited_established_socket() {
     use multiview_frontdoor::SteeringMode;
-    let _turn = turn();
     let (port, pair) = inherited_pair(0);
     let door = FrontDoor::start_with(
         &FrontDoorConfig {
