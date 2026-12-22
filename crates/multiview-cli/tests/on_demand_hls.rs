@@ -221,18 +221,30 @@ async fn video_pts_steps_exactly_across_a_session() {
     );
     let session = wait_ready(&manager, "clock", dir.path()).await;
     // Long enough to fill the listed window and the retired window, watching
-    // the file count the whole way. The peak is mid-publish: three listed,
-    // three retired, the segment just closed, the playlist and its temp file.
-    let bound = 3 + 3 + 1 + 1 + 1;
+    // the files the whole way. The peak is mid-publish: three listed, three
+    // retired and the one about to be unlinked; the next segment, already open
+    // because the playlist is saved off the packet path; the playlist and its
+    // temp file. Settled, it is three, three, the open one and the playlist.
+    let settled = 3 + 3 + 1 + 1;
     let mut most = 0;
     let until = Instant::now() + Duration::from_secs(9);
     while Instant::now() < until {
-        let files = std::fs::read_dir(&session).unwrap().count();
-        most = most.max(files);
-        assert!(files <= bound, "{files} files in the session");
+        let names: Vec<String> = std::fs::read_dir(&session)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        most = most.max(names.len());
+        let count = |kind: &dyn Fn(&str) -> bool| names.iter().filter(|n| kind(n)).count();
+        let closed = count(&|n| n.ends_with(".ts"));
+        let open = count(&|n| n.ends_with(".ts.tmp"));
+        let playlist = count(&|n| n == PLAYLIST);
+        let saving = count(&|n| n.starts_with(PLAYLIST) && n.ends_with(".tmp"));
+        assert!(closed <= 3 + 3 + 1, "{names:?}");
+        assert!(open <= 1 && playlist == 1 && saving <= 1, "{names:?}");
+        assert_eq!(closed + open + playlist + saving, names.len(), "{names:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(most >= bound - 1, "the window never filled: {most} files");
+    assert!(most >= settled, "the window never filled: {most} files");
     assert!(manager.is_ready("clock"));
     let video: Vec<i64> = packets(&session)
         .into_iter()
