@@ -308,8 +308,11 @@ unsafe fn encode_and_write_cue(
         usize::try_from(RECT_W).map_err(|_| bug())? * usize::try_from(RECT_H).map_err(|_| bug())?;
     // Every pixel -> palette index 1 (opaque white); index 0 is transparent.
     let mut indices = vec![1u8; area];
-    // RGB32 palette (native-endian u32; B,G,R,A on a little-endian host).
-    let mut palette = vec![0u32; 256];
+    // RGB32 palette (native-endian u32; B,G,R,A on a little-endian host). 16
+    // colours select the 4-bit coding: libav's encoder ends 8-bit lines with one
+    // zero too few, which its decoders before the FFmpeg 9 workaround misread as
+    // a two-line bitmap.
+    let mut palette = vec![0u32; 16];
     if let Some(slot) = palette.get_mut(1) {
         *slot = 0xFFFF_FFFF;
     }
@@ -319,7 +322,7 @@ unsafe fn encode_and_write_cue(
         y: RECT_Y,
         w: RECT_W,
         h: RECT_H,
-        nb_colors: 256,
+        nb_colors: 16,
         data: [ptr::null_mut(); 4],
         linesize: [0; 4],
         flags: 0,
@@ -332,7 +335,7 @@ unsafe fn encode_and_write_cue(
     rect.data[0] = indices.as_mut_ptr();
     rect.linesize[0] = RECT_W;
     rect.data[1] = palette.as_mut_ptr().cast::<u8>();
-    rect.linesize[1] = 256 * 4;
+    rect.linesize[1] = 16 * 4;
 
     let mut rect_ptr: *mut ffi::AVSubtitleRect = &raw mut rect;
     // On-screen hold (ms) the encoder records. The `dvbsub` decoder ignores this
