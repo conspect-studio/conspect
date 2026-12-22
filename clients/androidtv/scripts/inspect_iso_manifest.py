@@ -56,7 +56,7 @@ def check_manifest(data):
     require(root.tag == 'manifest' and root.get('package') == APP, 'unexpected application ID')
     sdk, = root.findall('uses-sdk')
     target = sdk.get(A+'targetSdkVersion', '')
-    require(sdk.get(A+'minSdkVersion') == '23' and re.fullmatch('[1-9][0-9]{1,2}', target)
+    require(sdk.get(A+'minSdkVersion') == '24' and re.fullmatch('[1-9][0-9]{1,2}', target)
             and int(target) >= 36, 'unexpected SDK levels')
     optional = set()
     for feature in root.findall('uses-feature'):

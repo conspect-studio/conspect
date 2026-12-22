@@ -171,7 +171,7 @@ To verify a checkout without a write (the ledger commands reset it, so use a new
 export GIT_SSH_COMMAND='ssh -i <key file> -o IdentitiesOnly=yes'
 git clone --branch android-release-ledger git@github.com:conspect-studio/conspect-android-ledger.git <ledger checkout>
 python3 clients/androidtv/release/play_release.py ledger-status --ledger <ledger checkout>/ledger \
-  --package studio.conspect.cast.tv --tag android/v0.1.0   # null before seed-ledger
+   --package studio.conspect.cast.tv --tag android/v0.1.1   # null before seed-ledger
 ```
 
 A global `url.*.insteadOf` rule that rewrites the SSH URL (for example to HTTPS) is refused; remove it for this
@@ -304,7 +304,9 @@ Until the new secret works, a release run fails at the ledger checkout and write
    screenshots, TV banner, contacts. **Setup → Advanced settings → Form factors**: opt in to Android TV.
 4. **Policy and programs → App content**: privacy policy, app access, ads, target audience, content rating,
    data safety.
-5. Build the bootstrap AAB locally from tag `android/v0.1.0` (code `100001000`) and sign it with
+5. Play rejected `android/v0.1.0` (code `100001000`) because automatic protection requires API 24.
+   Never reuse that tag or code. Verify both unsigned artifacts from the protected `android/v0.1.1`
+   tag (code `100001001`) match, then sign one copy locally with
    `release/sign-aab.sh`. In **Test and release → App integrity** enrol in Play App Signing (Google-generated
    key) and register `upload_cert_pem`. Under **Testing → Internal testing** (phone, then the TV form factor)
    create a release with that AAB, add a tester list, roll out. Read back both tracks and record “same code
@@ -313,7 +315,7 @@ Until the new secret works, a release run fails at the ledger checkout and write
    ```sh
    python3 clients/androidtv/release/play_release.py seed-ledger --ledger <ledger checkout>/ledger \
      --ledger-sync "$PWD/clients/androidtv/release/ledger-sync.sh" \
-     --package studio.conspect.cast.tv --tag android/v0.1.0 --sha256 <signed aab sha256> \
+     --package studio.conspect.cast.tv --tag android/v0.1.1 --sha256 <signed aab sha256> \
      --unsigned-sha256 <unsigned sha256> --signer-sha256 24:D2:...:1B:73 --tracks qa,tv:qa \
      --console-state "<observed state>" --tv-same-code accepted
    ```
@@ -328,6 +330,6 @@ Until the new secret works, a release run fails at the ledger checkout and write
    only to this package, testing-track release and read permissions; no production, admin or finance. Validate:
    `PLAY_SERVICE_ACCOUNT_FILE=<file> python3 clients/androidtv/release/play_release.py inventory --package studio.conspect.cast.tv`
    (read-only, disposable edit deleted).
-Tip for step 5: tag `android/v0.1.0` has a bootstrap manifest, so the workflow performs an unsigned, read-only build and artifact comparison only; it does not sign or publish. A tag without a manifest runs the tag check and then no-ops without building or comparing artifacts. There is no signed artifact to upload automatically. A future enabling change may add that behavior only after the isolated durable ledger credential is provisioned and reviewed.
+Tip for step 5: `android/v0.1.1` is bootstrap-only. CI compares unsigned artifacts; it does not sign or publish. A tag without a manifest runs only the tag check.
 
-7. After that credential and reviewed enabling change are in place, merge the `android-v0.1.1` manifest (already in the repo), tag `android/v0.1.1` on main, and validate the then-enabled workflow's publication and idempotent re-run behavior. Until the prerequisite is met, keep runs read-only and do not expect a Play install.
+7. Only after isolated ledger credentials, a verified bootstrap row and a reviewed enabling change, use a new manifest and a higher tag on main for the first automated update. Validate publication and idempotent retry. Until then keep CI read-only.
