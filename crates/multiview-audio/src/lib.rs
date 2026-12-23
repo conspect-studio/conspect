@@ -81,6 +81,7 @@ pub mod store;
 pub mod sync_log;
 pub mod tone;
 pub mod truepeak;
+mod window;
 
 pub use adaptive::{AdaptiveResampler, RatioPpm};
 pub use ballistics::{Ballistics, MeterScale, PeakMode, PpmKind, SampleScale};
