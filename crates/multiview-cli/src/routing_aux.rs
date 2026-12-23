@@ -2340,7 +2340,7 @@ mod tests {
         let (tx, rx) = aux_tick_channel();
         // Only the M/E flag: no routed feed is active.
         tx.me_layout_flag().store(true, Ordering::Release);
-        let handle = spawn_routing_aux(AuxInputs {
+        let mut handle = spawn_routing_aux(AuxInputs {
             rx,
             feeds: Arc::new(SwapCell::from_pointee(Vec::new())),
             stores,
@@ -2385,7 +2385,8 @@ mod tests {
         tx.offer(tick(2));
         tx.offer(tick(3));
         drop(tx);
-        assert!(wait_for(|| handle.failed.load(Ordering::Acquire)));
+        join_ended(&mut handle);
+        assert!(handle.failed.load(Ordering::Acquire));
         assert_eq!(store.sequence(), 2, "a removed key is not fed");
     }
 
@@ -3525,6 +3526,19 @@ mod tests {
         assert_ne!(after[1000 * w + 1800], 16, "the cam is drawn bottom-right");
     }
 
+    /// Join the aux thread, which must be ending. Its exit raises `failed`, so
+    /// the flag is settled afterwards. A panic prints its backtrace first, which
+    /// can take many seconds on a loaded host.
+    fn join_ended(handle: &mut RoutingAuxHandle) {
+        let join = handle.join.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !join.is_finished() {
+            assert!(Instant::now() < deadline, "the aux thread did not end");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        join.join().unwrap();
+    }
+
     fn wait_for(cond: impl Fn() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -3549,8 +3563,8 @@ mod tests {
         let feed = AuxFeed::new(PictureBus::Source("cam".to_owned()));
         let (tx, mut handle) = spawn_with(stores, vec![feed]);
         tx.offer(tick(0));
-        assert!(wait_for(|| handle.failed.load(Ordering::Acquire)));
-        handle.join.take().unwrap().join().unwrap();
+        join_ended(&mut handle);
+        assert!(handle.failed.load(Ordering::Acquire));
     }
 
     #[test]
@@ -3978,7 +3992,7 @@ codec = "h264"
         signals.store(Arc::new(published));
         let (tx, rx) = aux_tick_channel();
         tx.active_flag().store(true, Ordering::Release);
-        let handle = spawn_routing_aux(AuxInputs {
+        let mut handle = spawn_routing_aux(AuxInputs {
             rx,
             feeds: Arc::new(SwapCell::from_pointee(vec![feed])),
             stores,
@@ -4062,7 +4076,8 @@ codec = "h264"
             SourceState::Live
         );
         drop(tx);
-        assert!(wait_for(|| handle.failed.load(Ordering::Acquire)));
+        join_ended(&mut handle);
+        assert!(handle.failed.load(Ordering::Acquire));
     }
 
     /// Spawn the aux thread over `feeds` at 1920x1080 with overlays wired
@@ -4232,8 +4247,8 @@ codec = "h264"
         let clock = crate::wallclock::WallClockSource::new(Arc::new(PanicOnBakeThread));
         let (tx, mut handle) = spawn_baking(feeds, stores, clock);
         tx.offer(tick(0));
-        assert!(wait_for(|| handle.failed.load(Ordering::Acquire)));
-        handle.join.take().unwrap().join().unwrap();
+        join_ended(&mut handle);
+        assert!(handle.failed.load(Ordering::Acquire));
     }
 
     /// A single baking layout never spawns: its bake runs on the aux thread
