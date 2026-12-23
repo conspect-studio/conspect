@@ -107,6 +107,8 @@ pub struct StreamVideoDecoder {
     hw_device: Option<crate::hwframe::HwDeviceContext>,
     /// The NVDEC fused-resize target this decoder was opened with, when live.
     hw_resize: Option<crate::hwdecode::TileSize>,
+    /// The size of the source picture when the decoder scales it.
+    source_size: Option<(u32, u32)>,
     /// Watches the stream for a new picture size (hardware path only).
     shape: Option<ShapeWatch>,
     /// The last frames of a decoder that was replaced, still to be handed out.
@@ -188,6 +190,7 @@ impl StreamVideoDecoder {
             hw_decoder_name: None,
             hw_device: None,
             hw_resize: None,
+            source_size: None,
             shape: None,
             drained: std::collections::VecDeque::new(),
         })
@@ -237,6 +240,7 @@ impl StreamVideoDecoder {
             hw_decoder_name: None,
             hw_device: None,
             hw_resize: None,
+            source_size: None,
             shape: None,
             drained: std::collections::VecDeque::new(),
         }
@@ -435,6 +439,7 @@ impl StreamVideoDecoder {
             cuda_device,
         )?;
         let shape = ShapeWatch::new(&parameters, resident);
+        let source_size = resize.map(|_| Self::coded_size(&parameters));
         let decoder = Self::open_cuvid(parameters, name, &device, resize, resident)?;
         Ok(Self {
             decoder,
@@ -445,6 +450,7 @@ impl StreamVideoDecoder {
             hw_decoder_name: Some(name),
             hw_device: Some(device),
             hw_resize: resize,
+            source_size,
             shape,
             drained: std::collections::VecDeque::new(),
         })
@@ -516,6 +522,9 @@ impl StreamVideoDecoder {
                 .and_then(|ctx| ctx.decoder().video())
                 .map_err(FfmpegError::OpenDecoder)?,
         };
+        if self.source_size.is_some() {
+            self.source_size = Some((shape.width, shape.height));
+        }
         tracing::info!(
             decoder = self.hw_decoder_name.unwrap_or("software"),
             coded_width = shape.width,
@@ -530,6 +539,17 @@ impl StreamVideoDecoder {
     #[must_use]
     pub fn hw_resize(&self) -> Option<crate::hwdecode::TileSize> {
         self.hw_resize
+    }
+
+    /// The colour of `frame`'s pixels, with the axes the stream does not tag
+    /// filled in by the size of the source (ADR-C002), not of a scaled frame.
+    #[must_use]
+    pub fn picture_color(&self, frame: &DecodedVideoFrame) -> ColorInfo {
+        let (width, height) = self
+            .source_size
+            .filter(|(width, height)| *width > 0 && *height > 0)
+            .unwrap_or((frame.meta.width, frame.meta.height));
+        frame.meta.color.resolve_defaults(width, height)
     }
 
     /// The coded `(width, height)` declared by demuxed stream `parameters`
@@ -685,7 +705,7 @@ impl StreamVideoDecoder {
             (decoded, None)
         };
 
-        let color = color_from_ff(
+        let mut color = color_from_ff(
             decoded.color_space(),
             decoded.color_primaries(),
             decoded.color_transfer_characteristic(),
@@ -702,6 +722,12 @@ impl StreamVideoDecoder {
         let a53_cc = crate::caption_decode::extract_a53_cc(&decoded);
         // An alpha format is never a working format, so it always converts;
         // keep the decoded frame (a move, not a copy) as the alpha source.
+        // The tags describe the source. Report what comes out of the conversion
+        // below instead, or a consumer would convert a second time (#310).
+        let format = decoded.format();
+        if !matches!(format, Pixel::NV12 | Pixel::P010LE) {
+            color = crate::scale::color_after_nv12(format, color);
+        }
         let (nv12, alpha) = match crate::alpha::alpha_layout(decoded.format()) {
             Some(layout) => {
                 let nv12 = self.convert_to_nv12(&decoded)?;

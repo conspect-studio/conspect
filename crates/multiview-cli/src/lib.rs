@@ -327,6 +327,9 @@ pub mod rendition_plan;
 #[cfg(feature = "ffmpeg")]
 pub mod rendition_workers;
 
+/// Source pixels to the canvas matrix and range at ingest (#310).
+#[cfg(feature = "ffmpeg")]
+mod source_colour;
 /// Which configured sources have a consumer, derived from the document
 /// (`docs/architecture/demand-driven-sources.md`).
 pub mod source_demand;

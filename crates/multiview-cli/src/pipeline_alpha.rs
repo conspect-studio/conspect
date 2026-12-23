@@ -137,7 +137,7 @@ pub(crate) fn tile_image_with_alpha(
     decoded: &multiview_ffmpeg::DecodedVideoFrame,
     tag: multiview_core::color::ColorInfo,
 ) -> Result<Nv12Image, String> {
-    let image = scaler.convert(&decoded.frame, tag)?;
+    let image = scaler.convert(&decoded.frame, super::own_colour(decoded), tag)?;
     match &decoded.alpha {
         Some(source) => alpha
             .get_or_insert_with(MediaAlpha::default)
@@ -306,7 +306,7 @@ mod tests {
         .unwrap();
         let nv12 = to_nv12.run(frame).unwrap();
         assert_eq!((to_tile_size(to_tile)), tile);
-        let image = to_tile.convert(&nv12, tag()).unwrap();
+        let image = to_tile.convert(&nv12, tag(), tag()).unwrap();
         let layout = alpha_layout(frame.format()).expect("alpha format");
         alpha.attach(image, &checked_source(frame, layout)).unwrap()
     }

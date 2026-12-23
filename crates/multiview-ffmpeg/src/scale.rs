@@ -15,6 +15,7 @@ use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{Context as Sws, Flags};
 use ffmpeg::util::frame::Video;
 use ffmpeg_next as ffmpeg;
+use multiview_core::color::{ColorInfo, ColorRange, MatrixCoefficients};
 
 use crate::error::{FfmpegError, Result};
 use crate::frame::{
@@ -42,6 +43,47 @@ impl ScaleSpec {
             height,
         }
     }
+}
+
+/// The colour of NV12 pixels made from a `format` frame tagged `color`.
+///
+/// Our libswscale contexts are given no colour details, so the format alone
+/// decides: RGB becomes BT.601 limited; the full-range `yuvj` formats and grey of
+/// any integer depth become limited, floating-point grey full; every other
+/// format keeps its matrix and range.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn color_after_nv12(format: Pixel, mut color: ColorInfo) -> ColorInfo {
+    // SAFETY: `av_pix_fmt_desc_get` accepts any format and returns null or a
+    // pointer to a static descriptor; only its plain fields are read.
+    let (flags, components) = unsafe {
+        ffmpeg::ffi::av_pix_fmt_desc_get(format.into())
+            .as_ref()
+            .map_or((0, 0), |descriptor| {
+                (descriptor.flags, descriptor.nb_components)
+            })
+    };
+    // The bindings' integer type of these flags differs between FFmpeg versions.
+    let has = |flag: i64| u64::try_from(flag).is_ok_and(|flag| flags & flag != 0);
+    let bits = has(ffmpeg::ffi::AV_PIX_FMT_FLAG_BITSTREAM.into());
+    let grey = matches!(components, 1 | 2) && !bits;
+    if has(ffmpeg::ffi::AV_PIX_FMT_FLAG_RGB.into()) || has(ffmpeg::ffi::AV_PIX_FMT_FLAG_PAL.into())
+    {
+        color.matrix = MatrixCoefficients::Bt601;
+        color.range = ColorRange::Limited;
+    } else if grey && has(ffmpeg::ffi::AV_PIX_FMT_FLAG_FLOAT.into()) {
+        // Floating-point grey comes out as 0..=255, whatever the tag says.
+        color.range = ColorRange::Full;
+    } else if grey
+        || matches!(
+            format,
+            Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ440P | Pixel::YUVJ444P | Pixel::YUVJ411P
+        )
+    {
+        // Grey of any depth, with or without alpha, counts as full range.
+        color.range = ColorRange::Limited;
+    }
+    color
 }
 
 /// A libswscale conversion context fixed to one source/destination definition.
@@ -887,5 +929,100 @@ mod run_into_tests {
         let err = scale.run_into(&src, &mut out).unwrap_err();
         assert!(matches!(err, FfmpegError::FrameAlloc(_)), "{err}");
         assert_eq!((out.width(), out.height()), (2, 2), "output left intact");
+    }
+}
+
+#[cfg(test)]
+mod colour_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    /// The luma libswscale makes from a `format` frame whose samples are all at
+    /// 200 of 255.
+    fn converted(format: Pixel) -> u8 {
+        let mut frame = alloc_video(format, 64, 64).unwrap();
+        // SAFETY: a static descriptor or null; plain fields are read.
+        #[allow(unsafe_code)]
+        let (depth, shift) = unsafe {
+            let descriptor = ffmpeg::ffi::av_pix_fmt_desc_get(format.into());
+            let first = descriptor.as_ref().unwrap().comp[0];
+            (first.depth, first.shift)
+        };
+        for plane in 0..frame.planes() {
+            if depth == 32 {
+                for sample in frame.data_mut(plane).chunks_exact_mut(4) {
+                    sample.copy_from_slice(&(200.0_f32 / 255.0).to_le_bytes());
+                }
+            } else if depth == 8 {
+                frame.data_mut(plane).fill(200);
+            } else {
+                let sample = (200_u32 * ((1 << depth) - 1) / 255) << shift;
+                let bytes = u16::try_from(sample).unwrap().to_le_bytes();
+                for pair in frame.data_mut(plane).chunks_exact_mut(2) {
+                    pair.copy_from_slice(&bytes);
+                }
+            }
+        }
+        let from = ScaleSpec::new(format, 64, 64);
+        let to = ScaleSpec::new(Pixel::NV12, 64, 64);
+        Scaler::new(from, to).unwrap().run(&frame).unwrap().data(0)[500]
+    }
+
+    /// What is reported about the conversion is what the conversion does.
+    #[test]
+    fn the_reported_range_is_what_libswscale_made() {
+        crate::ensure_initialized().unwrap();
+        let full = ColorInfo {
+            matrix: MatrixCoefficients::Bt709,
+            range: ColorRange::Full,
+            ..ColorInfo::default()
+        };
+        for format in [
+            Pixel::GRAY8,
+            Pixel::GRAY10LE,
+            Pixel::GRAY12LE,
+            Pixel::GRAY16LE,
+            Pixel::GRAYF32LE,
+            Pixel::YA8,
+            Pixel::YA16LE,
+            Pixel::YUVJ420P,
+            Pixel::YUVJ422P,
+            Pixel::YUVJ444P,
+            Pixel::RGB24,
+            Pixel::RGBA,
+            Pixel::GBRP,
+            Pixel::GBRP10LE,
+            Pixel::GBRPF32LE,
+            Pixel::RGB48LE,
+            Pixel::YUV420P,
+            Pixel::YUV422P,
+            Pixel::YUV444P,
+            Pixel::YUVA420P,
+            Pixel::YUV420P10LE,
+            Pixel::YUV422P10LE,
+            Pixel::YUV444P12LE,
+        ] {
+            let luma = converted(format);
+            // Full to limited range: 16 + 200 * 219 / 255 = 188.
+            let compressed = luma.abs_diff(188) <= 1;
+            assert!(compressed || luma.abs_diff(200) <= 1, "{format:?}: {luma}");
+            let reported = color_after_nv12(format, full);
+            assert_eq!(
+                reported.range == ColorRange::Limited,
+                compressed,
+                "{format:?} gives {luma}, reported {reported:?}"
+            );
+        }
+        // Without a tag too: these samples are full range by themselves.
+        let untagged = color_after_nv12(Pixel::GRAYF32LE, ColorInfo::default());
+        assert_eq!(untagged.range, ColorRange::Full);
+        assert_eq!(
+            color_after_nv12(Pixel::RGB24, full).matrix,
+            MatrixCoefficients::Bt601
+        );
+        assert_eq!(
+            color_after_nv12(Pixel::GRAY10LE, full).matrix,
+            MatrixCoefficients::Bt709
+        );
     }
 }
