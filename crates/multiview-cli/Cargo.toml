@@ -555,7 +555,7 @@ ptp = ["multiview-engine/ptp"]
 ffmpeg = [
     "dep:rustix",
     "dep:ffmpeg-next",
-    # #309: the exit watchdog's SIGKILL backstop (safe `rustix::process::kill_process`).
+    # #309: the exit watchdog's raw stderr write (safe `rustix::io::write`).
     "dep:rustix",
     "dep:tempfile",
     "dep:ureq",

@@ -11,13 +11,15 @@
 #   falterstop: a deterministic seam (MULTIVIEW_CHAOS_SHED_AT) makes the hot
 #          queue refuse one tick, as a full queue does (no fatal); then SIGTERM:
 #          the run faltered, so exit code 1 within the bound.
+#   cleanstop: SIGTERM with nothing held: teardown finishes, so the process
+#          returns by itself before the deadline, with exit code 0 (#1031).
 # Asserts for every run: exit code (1 fatal, 0 stop), the binary's own
 # decision -> fire time, the time from the decision (the fatal log line / the
 # signal) to the process exit, and the on-disk HLS manifest is valid and lists only complete
 # segments.
 #
 # Usage: scripts/chaos-bounded-exit.sh <multiview-binary> [runs=20] [mode=both]
-#   mode "both" (or "all") runs the four modes: fatal, stop, stopwedge, falterstop.
+#   mode "both" (or "all") runs every mode: fatal, stop, stopwedge, falterstop, cleanstop.
 set -euo pipefail
 
 BIN="${1:?usage: chaos-bounded-exit.sh <multiview-binary> [runs] [fatal|stop|both]}"
@@ -92,6 +94,59 @@ codec = "${CODEC:-h264}"
 TOML
 }
 
+# #1031: a library whose exit handler blocks for 5 s, loaded into every run.
+# It stands in for a native library torn down while a detached thread is still
+# inside it. The hard exit must not run it: if it does, the backstop ends the
+# process with SIGKILL and the exit code is wrong. It acts only in the engine,
+# not in a process the engine starts. Every run must report that it loaded.
+# A script engine (scripts/test_chaos_bounded_exit.py) gets no library: macOS
+# aborts its arm64e shell when asked to load an arm64 one.
+PRELOAD=""
+build_blocking_exit_handler() {
+  if [ "$(head -c 2 "${BIN}" | tr -d '\0')" = '#!' ]; then return 0; fi
+  cat > "${WORK}/exit.c" <<'C'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static const char *name(void) {
+#ifdef __APPLE__
+  return getprogname();
+#else
+  return program_invocation_short_name;
+#endif
+}
+static int say(const char *line) {
+  if (strncmp(name(), "multiview", 9) != 0) return 0;
+  ssize_t ignored = write(2, line, strlen(line));
+  (void)ignored;
+  return 1;
+}
+__attribute__((constructor)) static void loaded(void) {
+  unsetenv("LD_PRELOAD");
+  unsetenv("DYLD_INSERT_LIBRARIES");
+  say("chaos: C exit handler loaded\n");
+}
+__attribute__((destructor)) static void block(void) {
+  if (say("chaos: C exit handler ran\n")) sleep(5);
+}
+C
+  cc -shared -fPIC -o "${WORK}/exit.so" "${WORK}/exit.c"
+  PRELOAD="${WORK}/exit.so"
+}
+
+# Replace this (sub)shell with the engine. The shell sets the library itself:
+# macOS strips DYLD_* from anything started through /usr/bin/env. One of the two
+# names applies per platform.
+exec_engine() {
+  export RUST_LOG=info
+  if [ -n "${PRELOAD}" ]; then
+    export LD_PRELOAD="${PRELOAD}" DYLD_INSERT_LIBRARIES="${PRELOAD}"
+  fi
+  exec "${BIN}" run "${WORK}/cfg.toml"
+}
+
 check_hls() {
   local m="${WORK}/hls/index.m3u8"
   [ -s "${m}" ] || { echo "no manifest"; return 1; }
@@ -109,6 +164,7 @@ run_once() {
   rm -rf "${WORK}/hls" "${WORK}/.multiview" && mkdir -p "${WORK}/hls"
   export MULTIVIEW_CHAOS_SLOW_TEARDOWN_MS="${HOLD_MS}"
   unset MULTIVIEW_CHAOS_SHED_AT
+  [ "${mode}" != cleanstop ] || unset MULTIVIEW_CHAOS_SLOW_TEARDOWN_MS
   if [ "${mode}" = falterstop ]; then
     # A deterministic shed (#350): the hot queue refuses tick 60 exactly as a
     # full queue does, with no timing dependence (a 200 ms stall sheds
@@ -127,9 +183,9 @@ run_once() {
   else
     unset MULTIVIEW_CHAOS_CONSUMER_STALL_MS MULTIVIEW_CHAOS_CONSUMER_STALL_AT
   fi
-  RUST_LOG=info "${BIN}" run "${WORK}/cfg.toml" > "${log}" 2>&1 &
+  exec_engine > "${log}" 2>&1 &
   pid=$!
-  if [ "${mode}" = stop ] || [ "${mode}" = stopwedge ] || [ "${mode}" = falterstop ]; then
+  if [ "${mode}" != fatal ]; then
     # Signal only once the pipeline runs (its first tick is logged), and only
     # if the process is still alive.
     local waited=0
@@ -225,7 +281,8 @@ PY
   # errexit setting. Otherwise a later return 3 exits before the retry (#902).
   rc=0
   wait "${pid}" || rc=$?
-  local want=$([ "${mode}" = stop ] && echo 0 || echo 1)
+  local want=1
+  case "${mode}" in stop|cleanstop) want=0 ;; esac
   # #350: the watchdog's own monotonic clock, read inside the binary:
   # decision (first arm) -> deadline fired. This is the bound the design
   # promises; it excludes the shell's own observation latency.
@@ -240,6 +297,16 @@ PY
     echo "  FAIL: falterstop hit the fatal envelope (stall too long for this host)"; return 1
   fi
   [ "${rc}" = "${want}" ] || { echo "  FAIL: exit code ${rc}, want ${want}"; tail -20 "${log}"; return 1; }
+  grep -q "chaos: C exit handler loaded" "${log}" || { echo "  FAIL: the blocking C exit handler was not loaded"; return 1; }
+  if grep -q "chaos: C exit handler ran" "${log}"; then echo "  FAIL: the exit ran C exit handlers"; return 1; fi
+  if [ "${mode}" = cleanstop ]; then
+    # The run returned by itself, inside the bound.
+    grep -q 'stage="run-tenants"' "${log}" || { echo "  FAIL: the run did not return"; tail -20 "${log}"; return 1; }
+    if grep -q "teardown overran the" "${log}"; then echo "  FAIL: the watchdog ended a stop with nothing held"; return 1; fi
+    [ "${took}" -lt "${BOUND_MS}" ] || { echo "  FAIL: exit took ${took} ms"; return 1; }
+    check_hls || { echo "  FAIL: HLS invalid"; return 1; }
+    return 0
+  fi
   # The bound must come from the watchdog (the held teardown cannot finish in
   # time on its own): require its armed line and its hard-exit message.
   grep -q "exit deadline armed" "${log}" || { echo "  FAIL: watchdog never armed"; return 1; }
@@ -298,10 +365,11 @@ PY
 }
 
 write_config
+build_blocking_exit_handler
 fails=0
 ran=0
 for i in $(seq 1 "${RUNS}"); do
-  for mode in fatal stop stopwedge falterstop; do
+  for mode in fatal stop stopwedge falterstop cleanstop; do
     if [ "${MODE}" = both ] || [ "${MODE}" = all ] || [ "${MODE}" = "${mode}" ]; then
       set +e
       run_once "${mode}" "${i}"

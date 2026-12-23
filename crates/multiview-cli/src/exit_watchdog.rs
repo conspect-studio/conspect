@@ -236,18 +236,16 @@ const FINAL_STEP: Duration = Duration::from_millis(1);
 /// The longest single wait before the final approach.
 const MAX_PARK: Duration = Duration::from_millis(20);
 
-/// How long the ordinary exit path may take before the process is killed.
+/// How long the hard-exit notice may take before the process ends without it.
 pub const EXIT_PATH_GRACE: Duration = Duration::from_millis(500);
 
-#[allow(clippy::exit)]
-// reason: this IS the bounded hard exit (#309). It runs only after the deadline,
-// when teardown overran; `process::exit` ends the process without running the
-// destructors that overran. The backstop thread starts FIRST: it kills the
-// process with SIGKILL if the notice write or the C runtime exit path (atexit
-// handlers, stdio flush) has not finished within EXIT_PATH_GRACE. The notice is
-// then written on this thread, completely, with a raw write to fd 2 (no std
-// stderr lock, no tracing: either may be the stuck part); a blocked stderr is
-// cut by the backstop.
+/// The bounded hard exit (#309): runs only after the deadline, when teardown
+/// overran. It ends the process with `_exit`, so no destructor and no C exit
+/// handler runs beside threads that are still inside a library; one that
+/// blocked cost the process its exit code (#1031). The backstop thread starts
+/// FIRST and ends the process the same way if the notice has not been written
+/// within [`EXIT_PATH_GRACE`]. The notice is a complete raw write to fd 2 (no
+/// std stderr lock, no tracing: either may be the stuck part).
 fn exit_process(cause: ExitCause) {
     // A stop whose outputs have not finalised by the deadline, or whose run
     // faltered, did not stop cleanly: report it as a failure (#309).
@@ -258,13 +256,13 @@ fn exit_process(cause: ExitCause) {
     );
     let backstop = std::thread::Builder::new()
         .name("multiview-exit-backstop".to_owned())
-        .spawn(|| {
+        .spawn(move || {
             std::thread::sleep(EXIT_PATH_GRACE);
-            kill_self();
+            multiview_clocksys::exit_now(cause.code());
         });
     if backstop.is_err() {
         // No backstop: never risk a blocked stderr write; exit at once.
-        std::process::exit(cause.code());
+        multiview_clocksys::exit_now(cause.code());
     }
     let line = format!(
         "multiview: teardown overran the {} ms exit bound ({cause:?}); exiting with \
@@ -278,7 +276,7 @@ fn exit_process(cause: ExitCause) {
         MAX_STEP_US.load(Ordering::Relaxed).div_ceil(1000)
     );
     write_stderr_raw(line.as_bytes());
-    std::process::exit(cause.code());
+    multiview_clocksys::exit_now(cause.code());
 }
 
 /// The exit code's cause: a stop with outputs still open, or after the run
@@ -317,20 +315,6 @@ fn write_stderr_raw(bytes: &[u8]) {
     if let Ok(mut err) = handle {
         let _ = err.write_all(bytes);
     }
-}
-
-/// End the process unconditionally (no atexit handlers, no stdio flush).
-#[cfg(all(unix, feature = "ffmpeg"))]
-fn kill_self() {
-    use rustix::process::{getpid, kill_process, Signal};
-    let _ = kill_process(getpid(), Signal::KILL);
-}
-
-/// Without `rustix` in this build: `abort` also skips atexit handlers and stdio
-/// flushing (it raises SIGABRT), so the bound still holds.
-#[cfg(not(all(unix, feature = "ffmpeg")))]
-fn kill_self() {
-    std::process::abort();
 }
 
 static WATCHDOG: OnceLock<Watchdog> = OnceLock::new();
@@ -405,6 +389,16 @@ static MAX_STEP_US: AtomicU64 = AtomicU64::new(0);
 #[must_use]
 pub fn remaining() -> Option<Duration> {
     WATCHDOG.get().and_then(Watchdog::remaining)
+}
+
+/// How long before the deadline the source waits end, so that the run tenants
+/// and the return from `main` still fit inside the bound (#1031).
+pub const TEARDOWN_RESERVE: Duration = Duration::from_millis(750);
+
+/// Time source teardown may still take (`None` when no deadline is armed).
+#[must_use]
+pub fn source_budget() -> Option<Duration> {
+    remaining().map(|left| left.saturating_sub(TEARDOWN_RESERVE))
 }
 
 /// Whether the exit deadline is armed.

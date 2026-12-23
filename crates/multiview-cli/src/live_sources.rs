@@ -909,6 +909,17 @@ pub fn stop_rail(
     await_exits(id, &registered);
 }
 
+/// Tell every registered producer to stop, without waiting for any (#1031).
+/// They stay registered: whoever owns each one still waits for it to leave.
+pub fn stop_all_producers(registry: &StopRegistry) {
+    let producers = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for producer in producers.values() {
+        producer.stop.store(true, Ordering::Release);
+    }
+}
+
 /// Bounded-wait until every producer's `exited` latch is set (it left), so a
 /// replacement never races a still-writing predecessor on a reused store.
 fn await_exits(id: &str, producers: &[ProducerStop]) {
@@ -927,11 +938,11 @@ fn await_exits(id: &str, producers: &[ProducerStop]) {
     }
 }
 
-/// The teardown wait budget: [`TEARDOWN_JOIN_GRACE`], never past an armed
-/// process exit deadline (#309) — past it the process is ending anyway, so a
-/// producer still running is detached at once.
+/// The teardown wait budget: [`TEARDOWN_JOIN_GRACE`], never past the time an
+/// armed exit deadline leaves for source teardown (#309, #1031) — past it the
+/// process is ending anyway, so a producer still running is detached at once.
 fn teardown_grace() -> Duration {
-    crate::exit_watchdog::remaining()
+    crate::exit_watchdog::source_budget()
         .map_or(TEARDOWN_JOIN_GRACE, |left| left.min(TEARDOWN_JOIN_GRACE))
 }
 

@@ -20,8 +20,10 @@
 //! (niceness), so it cannot take more CPU than before; it needs no privilege.
 //! Older kernels ignore the field; the read-back reports that honestly.
 //!
+//! [`exit_now`] ends the process without running C exit handlers (#1031).
+//!
 //! This leaf crate owns the `unsafe` FFI calls behind a safe API (the engine
-//! stays `forbid(unsafe_code)`). Elsewhere both functions are no-ops returning
+//! stays `forbid(unsafe_code)`). Elsewhere the two scheduling calls are no-ops returning
 //! `NotApplicable`; Linux niceness and timer slack use rustix's safe wrappers
 //! in the engine itself.
 
@@ -50,7 +52,7 @@ impl std::fmt::Display for Raised {
 /// `QoS` `USER_INTERACTIVE`). Best effort: never fails the caller.
 #[cfg(target_os = "macos")]
 #[must_use]
-#[allow(unsafe_code)] // reason: the crate's single FFI call; see the SAFETY note.
+#[allow(unsafe_code)] // reason: one FFI call; see the SAFETY note.
 pub fn raise_current_thread() -> Raised {
     // SAFETY: `pthread_set_qos_class_self_np` takes two plain values (a QoS
     // class enum and a relative priority in [QOS_MIN_RELATIVE_PRIORITY, 0];
@@ -71,6 +73,27 @@ pub fn raise_current_thread() -> Raised {
 #[must_use]
 pub fn raise_current_thread() -> Raised {
     Raised::NotApplicable
+}
+
+/// End the process at once with exit code `code`, without running C exit
+/// handlers or library destructors and without flushing stdio (`_exit(2)`).
+///
+/// For a process that must end while other threads may still be inside a
+/// library (#1031): `exit` runs that library's handlers beside those threads,
+/// and a handler that blocks holds the process open.
+#[cfg(unix)]
+#[allow(unsafe_code)] // reason: one FFI call; see the SAFETY note.
+pub fn exit_now(code: i32) -> ! {
+    // SAFETY: `_exit` takes a plain integer, may be called from any thread at
+    // any time, touches no caller memory and never returns, so nothing unwinds.
+    unsafe { libc::_exit(code) }
+}
+
+/// Not Unix: the ordinary process exit.
+#[cfg(not(unix))]
+#[allow(clippy::exit)] // reason: this function's whole purpose is to exit.
+pub fn exit_now(code: i32) -> ! {
+    std::process::exit(code)
 }
 
 /// What [`set_current_thread_slice`] did.
@@ -190,6 +213,40 @@ pub fn set_current_thread_slice(_slice_ns: u64) -> Slice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1031: a C exit handler that blocks cannot hold the process open or
+    /// change its exit code. The child is this test binary with
+    /// `EXIT_NOW_CHILD` set.
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)] // reason: registers one C exit handler; see the SAFETY note.
+    fn exit_now_does_not_run_c_exit_handlers() {
+        const CHILD: &str = "EXIT_NOW_CHILD";
+        extern "C" fn blocks() {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: `blocks` is a plain `extern "C"` function with the
+            // signature `atexit` needs; it lives as long as the process and
+            // does not unwind.
+            assert_eq!(unsafe { libc::atexit(blocks) }, 0);
+            exit_now(7);
+        }
+        let started = std::time::Instant::now();
+        let status = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe)
+                .args(["--exact", "tests::exit_now_does_not_run_c_exit_handlers"])
+                .env(CHILD, "1")
+                .stdout(std::process::Stdio::null())
+                .status()
+        });
+        assert_eq!(status.ok().and_then(|status| status.code()), Some(7));
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "the exit handler ran: {took:?}"
+        );
+    }
 
     /// The slice is applied (EEVDF kernels) or honestly reported as
     /// unsupported (older kernels); it keeps the thread's niceness, and it is

@@ -260,6 +260,10 @@ impl Drop for LeaseCleanup {
     }
 }
 
+/// The process exit codes for a command that succeeded or failed.
+const EXIT_SUCCESS: u8 = 0;
+const EXIT_FAILURE: u8 = 1;
+
 fn main() -> ExitCode {
     // Socket activation (slice 6, #292): adopt the sockets systemd passed and
     // clear `LISTEN_FDS`/`LISTEN_PID` BEFORE the runtime starts any thread
@@ -270,7 +274,20 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(async_main()),
+        Ok(runtime) => {
+            let code = runtime.block_on(async_main());
+            // Dropping the runtime waits for blocking-pool work without a
+            // limit. Under an exit deadline, leave it behind after half of
+            // the time left (#1031).
+            if let Some(left) = multiview_cli::exit_watchdog::remaining() {
+                runtime.shutdown_timeout(left / 2);
+                // Threads detached by the teardown may still be inside a
+                // library: do not run its exit handlers beside them. One that
+                // blocked or crashed would cost this exit code.
+                multiview_clocksys::exit_now(i32::from(code));
+            }
+            ExitCode::from(code)
+        }
         Err(err) => {
             eprintln!("multiview: failed to start the async runtime: {err}");
             ExitCode::FAILURE
@@ -278,12 +295,12 @@ fn main() -> ExitCode {
     }
 }
 
-async fn async_main() -> ExitCode {
+async fn async_main() -> u8 {
     if let Err(err) = init_tracing() {
         // Logging failed to initialize; report on stderr (tracing is unavailable)
         // and bail. This is startup code, not the data plane.
         eprintln!("multiview: failed to initialize logging: {err:#}");
-        return ExitCode::FAILURE;
+        return EXIT_FAILURE;
     }
 
     let cli = Cli::parse();
@@ -300,7 +317,7 @@ async fn async_main() -> ExitCode {
             // still running on it is waited for there. Logged so the gap to the
             // process exit is measurable.
             tracing::info!("main returning; runtime shutdown next");
-            ExitCode::FAILURE
+            EXIT_FAILURE
         }
     }
 }
@@ -334,7 +351,7 @@ fn init_tracing() -> anyhow::Result<()> {
 }
 
 /// Dispatch a parsed [`Cli`] to its subcommand, returning the process exit code.
-async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
+async fn dispatch(cli: Cli) -> anyhow::Result<u8> {
     match cli.command {
         Command::Validate(args) => run_validate(&args),
         // Heap-pinned once at startup: the run future owns the whole engine
@@ -345,15 +362,11 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Tls(multiview_cli::cli::TlsCommand::DohCheck(args)) => {
             let (text, seen) = multiview_cli::tls_cli::doh_check(&args).await;
             println!("{text}");
-            Ok(if seen {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            })
+            Ok(if seen { EXIT_SUCCESS } else { EXIT_FAILURE })
         }
         Command::Tls(command) => {
             println!("{}", multiview_cli::tls_cli::run(&command)?);
-            Ok(ExitCode::SUCCESS)
+            Ok(EXIT_SUCCESS)
         }
         Command::AcknowledgeFallback(args) => run_acknowledge_fallback(&args),
     }
@@ -363,7 +376,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
 /// start-up fallback marker, silencing the current `accepted-state-rejected`
 /// alarm. A later start that still cannot use the saved configuration raises
 /// it again. The saved configuration is not touched.
-fn run_acknowledge_fallback(args: &AcknowledgeFallbackArgs) -> anyhow::Result<ExitCode> {
+fn run_acknowledge_fallback(args: &AcknowledgeFallbackArgs) -> anyhow::Result<u8> {
     match multiview_cli::last_good::acknowledge(&args.config).map_err(anyhow::Error::msg)? {
         Some(message) => {
             println!("acknowledged the start-up fallback warning: {message}");
@@ -376,7 +389,7 @@ fn run_acknowledge_fallback(args: &AcknowledgeFallbackArgs) -> anyhow::Result<Ex
         }
         None => println!("no start-up fallback warning is pending"),
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(EXIT_SUCCESS)
 }
 
 /// The `node` subcommand (DEV-B5 / ADR-0045): resolve + validate the display-
@@ -384,28 +397,28 @@ fn run_acknowledge_fallback(args: &AcknowledgeFallbackArgs) -> anyhow::Result<Ex
 /// `--plan-only` software surface; the live ingest → KMS scanout path is a
 /// hardware follow-on, so the plan reports it as not-yet-wired rather than
 /// silently doing nothing.
-fn run_node(args: &NodeArgs) -> anyhow::Result<ExitCode> {
+fn run_node(args: &NodeArgs) -> anyhow::Result<u8> {
     let plan = multiview_cli::node::run_node(args)?;
     println!("{}", plan.render());
-    Ok(ExitCode::SUCCESS)
+    Ok(EXIT_SUCCESS)
 }
 
 /// The `validate` subcommand: validate one config and print its report. Exits
 /// non-zero if the config is invalid.
-fn run_validate(args: &ValidateArgs) -> anyhow::Result<ExitCode> {
+fn run_validate(args: &ValidateArgs) -> anyhow::Result<u8> {
     let report = validate_config(&args.config)?;
     println!("{}", report.render());
     Ok(if report.is_ok() {
-        ExitCode::SUCCESS
+        EXIT_SUCCESS
     } else {
-        ExitCode::FAILURE
+        EXIT_FAILURE
     })
 }
 
 /// The `run` subcommand: validate the config, then either drive the FFmpeg-free
 /// software engine (`--software`), the full libav\* pipeline (default, `ffmpeg`
 /// feature), or — with neither available — report readiness.
-async fn run_run(args: RunArgs) -> anyhow::Result<ExitCode> {
+async fn run_run(args: RunArgs) -> anyhow::Result<u8> {
     let (boot_text, boot) = load_validated(&args.config)?;
 
     // Resolve the starting Running state (ADR-W024 §4): `start = "boot"` (the
@@ -453,7 +466,7 @@ async fn run_run(args: RunArgs) -> anyhow::Result<ExitCode> {
 async fn run_software(
     start: &multiview_cli::boot::StartConfig,
     args: &RunArgs,
-) -> anyhow::Result<ExitCode> {
+) -> anyhow::Result<u8> {
     // Conspect entitlement plane (ADR-0050): assemble the shared lease store +
     // published ladder level from the environment, then gate the NEW engine build
     // (S1). A running engine is NEVER re-gated; this only refuses a *new* start at
@@ -511,11 +524,11 @@ async fn run_software(
 
     println!("{}", report.render());
     Ok(if restarted {
-        ExitCode::from(multiview_cli::restart::RESTART_EXIT_CODE)
+        multiview_cli::restart::RESTART_EXIT_CODE
     } else if report.faltered {
-        ExitCode::FAILURE
+        EXIT_FAILURE
     } else {
-        ExitCode::SUCCESS
+        EXIT_SUCCESS
     })
 }
 
@@ -527,7 +540,7 @@ async fn run_pipeline(
     args: &RunArgs,
     #[cfg(feature = "moq-output")]
     preview_budget: &multiview_cli::preview_vertical::PreviewAdmissionBudget,
-) -> anyhow::Result<ExitCode> {
+) -> anyhow::Result<u8> {
     use multiview_cli::pipeline::Pipeline;
 
     // The pipeline is built from the starting Running document (ADR-W024).
@@ -630,11 +643,11 @@ async fn run_pipeline(
 
     println!("{}", report.render());
     Ok(if restarted {
-        ExitCode::from(multiview_cli::restart::RESTART_EXIT_CODE)
+        multiview_cli::restart::RESTART_EXIT_CODE
     } else if report.faltered {
-        ExitCode::FAILURE
+        EXIT_FAILURE
     } else {
-        ExitCode::SUCCESS
+        EXIT_SUCCESS
     })
 }
 
@@ -1804,7 +1817,7 @@ async fn drive_main_program_in_set(
 async fn run_pipeline(
     start: &multiview_cli::boot::StartConfig,
     args: &RunArgs,
-) -> anyhow::Result<ExitCode> {
+) -> anyhow::Result<u8> {
     let config = &start.running;
     if args.subtitles.is_some() {
         tracing::warn!(
@@ -1840,7 +1853,7 @@ async fn run_pipeline(
         engine.cadence().num,
         engine.cadence().den,
     );
-    Ok(ExitCode::SUCCESS)
+    Ok(EXIT_SUCCESS)
 }
 
 /// Drive the software engine until Ctrl-C, then return the run report.

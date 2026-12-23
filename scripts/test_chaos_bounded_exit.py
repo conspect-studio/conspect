@@ -23,6 +23,7 @@ esac
 mkdir -p "$work/.multiview"
 echo running > "$work/.multiview/active.toml"
 printf '#EXTM3U\\n#EXT-X-ENDLIST\\n' > "$work/hls/index.m3u8"
+echo 'chaos: C exit handler loaded'
 echo 'fatal encoded-output consumer failure: ticks behind the clock'
 echo 'exit deadline armed; exit watchdog scheduling class'
 echo 'stage="egress-joined"'
