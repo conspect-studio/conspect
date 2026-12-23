@@ -20845,15 +20845,17 @@ fn ingest_loop(plan: &IngestPlan, stop: &AtomicBool) {
         }
         let started = Instant::now();
         plan.store.begin_timeline();
-        match open_and_stream(plan, tag, stop, &mut timeline) {
+        let ended = open_and_stream(plan, tag, stop, &mut timeline);
+        match &ended {
             Ok(()) => {}
             Err(reason) => {
-                tracing::warn!(source = %plan.id, reason = %multiview_ffmpeg::sanitize_line(&reason), "ingest stream ended/errored");
+                tracing::warn!(source = %plan.id, reason = %multiview_ffmpeg::sanitize_line(reason), "ingest stream ended/errored");
             }
         }
         // How long THIS connection streamed (before any backoff) — feeds the
         // healthy-reset decision below.
         let ran_for = started.elapsed();
+        timeline.ended(ended.as_ref().err().map(String::as_str), ran_for);
         if !plan.live || stop.load(Ordering::Acquire) {
             // A finite source has played out (its tile now holds its last-good
             // frame forever); a stop was requested. Either way, this thread ends.
@@ -21736,11 +21738,22 @@ struct SourceTimeline {
     start: MediaTime,
     /// The latest picture of any connection.
     latest: Option<MediaTime>,
+    /// Open HLS at its newest segment (see [`Self::ended`]).
+    at_edge: bool,
 }
 
 impl SourceTimeline {
     /// Longer than a caption can lie ahead of the picture it arrived beside.
     const GAP: MediaTime = MediaTime::from_nanos(60_000_000_000);
+
+    /// A connection ended for `reason` after `ran_for`. libav opens a live HLS
+    /// playlist three segments back, which can be before the point where the
+    /// picture moved (#734): the source would play up to it and reconnect again.
+    /// So when a connection made shortly before ends that way, the next one opens
+    /// at the newest segment, which is past that point.
+    fn ended(&mut self, reason: Option<&str>, ran_for: Duration) {
+        self.at_edge = reason == Some(MovedPicture::REASON) && ran_for < INGEST_RECONNECT_HEALTHY;
+    }
 
     /// A new connection is opening.
     fn connect(&mut self) {
@@ -22051,6 +22064,9 @@ fn open_and_stream(
     // instead of hanging this decode thread on open or a blocking read (#45).
     let mut opts = ingest_open_options(&plan.location);
     plan.http_headers.apply(&mut opts);
+    if timeline.at_edge && is_hls_location(&plan.location) {
+        opts.set("live_start_index", "-1");
+    }
     // Kept alive for this connection: the loopback server libav reads from.
     let mut hls_fetcher: Option<crate::hls_fetch::HlsFetcher> = None;
     let mut hls_event_bridge = None;
@@ -22480,9 +22496,7 @@ fn open_and_stream(
             }
             Ok(()) => {
                 if live && moved.other(&input, &packet) {
-                    return Some(ReadItem::Error(
-                        "the picture moved to another stream; reconnecting to it".to_owned(),
-                    ));
+                    return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
                 }
                 if let Some(&(kind, tb, pid)) = metadata_streams.get(&packet.stream()) {
                     if let Some(bytes) = packet.data() {
@@ -23890,6 +23904,8 @@ impl MovedPicture {
         }
     }
 
+    /// Why the connection ended.
+    const REASON: &str = "the picture moved to another stream; reconnecting to it";
     /// How much of another stream it takes. Streams of one source arrive
     /// interleaved, so ours is never this far behind while it is still sent.
     const AFTER_NS: i64 = 4_000_000_000;
@@ -27420,6 +27436,24 @@ mod eng2_timeline_tests {
             let mut moved = super::MovedPicture::beside(&programs, 0);
             let noticed = frames(0).position(|at| moved.video(index, at));
             assert_eq!(noticed, expected, "stream {index}");
+        }
+    }
+
+    #[test]
+    fn only_a_picture_that_moved_again_soon_reopens_at_the_live_edge() {
+        use std::time::Duration;
+        let moved = Some(super::MovedPicture::REASON);
+        let (soon, long) = (Duration::from_secs(5), Duration::from_secs(300));
+        let mut timeline = super::SourceTimeline::default();
+        for (reason, ran_for, at_edge) in [
+            (moved, long, false),
+            (moved, soon, true),
+            (moved, long, false),
+            (Some("connection refused"), soon, false),
+            (None, soon, false),
+        ] {
+            timeline.ended(reason, ran_for);
+            assert_eq!(timeline.at_edge, at_edge, "{reason:?} after {ran_for:?}");
         }
     }
 

@@ -22,6 +22,8 @@ Limits:
 
 - A second video stream in the source's **own** program does count. If the stream we show stops for four seconds while such a stream carries on, the source reconnects. That is what an ad break in the same program looks like, and the two cannot be told apart.
 - The reconnect opens the stream FFmpeg ranks best among those it finds, not the one known to be sending. If a feed still declares the stopped stream, or the live window still starts with it, the source can reconnect again after another four seconds, with the usual backoff. The picture would have been frozen in that case before this change too.
+- FFmpeg opens a live HLS playlist three segments back. When a break has only just begun, that is before it, so the reconnected source would play up to the break and reconnect again. A connection that ended this way within 30 s is therefore followed by one that opens at the newest segment. A test with an encrypted live playlist sees two reconnects per break, one at each end; before this rule a short playlist gave three.
+- Overnight on 22 to 23 December the production feed logged 82 audio moves in about 7.5 hours, so this many reconnects can be expected there.
 - The production log shows the audio move, the late audio and no new picture anchor in the same two minutes. It has no packet trace, so it does not prove which stream the picture was on.
 
 This changes when an ingest connection ends. It runs on the source's own reader thread; the output clock keeps ticking on the last good picture, as for any reconnect (class R2).
