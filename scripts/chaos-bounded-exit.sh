@@ -101,7 +101,7 @@ TOML
 # not in a process the engine starts. Every run must report that it loaded.
 # A script engine (scripts/test_chaos_bounded_exit.py) gets no library: macOS
 # aborts its arm64e shell when asked to load an arm64 one.
-PRELOAD=()
+PRELOAD=""
 build_blocking_exit_handler() {
   if [ "$(head -c 2 "${BIN}" | tr -d '\0')" = '#!' ]; then return 0; fi
   cat > "${WORK}/exit.c" <<'C'
@@ -133,8 +133,18 @@ __attribute__((destructor)) static void block(void) {
 }
 C
   cc -shared -fPIC -o "${WORK}/exit.so" "${WORK}/exit.c"
-  # One name applies per platform.
-  PRELOAD=("LD_PRELOAD=${WORK}/exit.so" "DYLD_INSERT_LIBRARIES=${WORK}/exit.so")
+  PRELOAD="${WORK}/exit.so"
+}
+
+# Replace this (sub)shell with the engine. The shell sets the library itself:
+# macOS strips DYLD_* from anything started through /usr/bin/env. One of the two
+# names applies per platform.
+exec_engine() {
+  export RUST_LOG=info
+  if [ -n "${PRELOAD}" ]; then
+    export LD_PRELOAD="${PRELOAD}" DYLD_INSERT_LIBRARIES="${PRELOAD}"
+  fi
+  exec "${BIN}" run "${WORK}/cfg.toml"
 }
 
 check_hls() {
@@ -173,7 +183,7 @@ run_once() {
   else
     unset MULTIVIEW_CHAOS_CONSUMER_STALL_MS MULTIVIEW_CHAOS_CONSUMER_STALL_AT
   fi
-  env ${PRELOAD[@]+"${PRELOAD[@]}"} RUST_LOG=info "${BIN}" run "${WORK}/cfg.toml" > "${log}" 2>&1 &
+  exec_engine > "${log}" 2>&1 &
   pid=$!
   if [ "${mode}" != fatal ]; then
     # Signal only once the pipeline runs (its first tick is logged), and only
