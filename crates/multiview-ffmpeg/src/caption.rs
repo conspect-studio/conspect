@@ -244,6 +244,18 @@ pub enum CaptionCue {
 }
 
 impl CaptionCue {
+    /// The same cue with its window moved by `ns` nanoseconds.
+    #[must_use]
+    pub fn shifted_by(mut self, ns: i64) -> Self {
+        match &mut self {
+            Self::Text { start, end, .. } | Self::Bitmap { start, end, .. } => {
+                *start = MediaTime::from_nanos(start.as_nanos().saturating_add(ns));
+                *end = MediaTime::from_nanos(end.as_nanos().saturating_add(ns));
+            }
+        }
+        self
+    }
+
     /// Build a text cue, validating the window and that at least one line remains.
     ///
     /// # Errors

@@ -193,3 +193,50 @@ async fn captions_that_cannot_be_shown_are_reported_and_do_not_stop_the_picture(
         );
     }
 }
+
+/// Copy `clip` with every timestamp moved `seconds` later, as in a recording
+/// that starts part-way through a broadcast.
+fn shift_timestamps(clip: &Path, shifted: &Path, seconds: u32) {
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(clip)
+        .args(["-map", "0", "-c", "copy", "-output_ts_offset"])
+        .arg(seconds.to_string())
+        .args(["-f", "mpegts"])
+        .arg(shifted)
+        .status()
+        .expect("spawn ffmpeg remux");
+    assert!(status.success());
+}
+
+/// Broadcast timestamps count from an arbitrary point, not from the start of the
+/// recording. The caption must still appear with its picture.
+#[tokio::test]
+async fn dvbsub_cue_appears_when_the_recording_does_not_start_at_zero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clip = dir.path().join("dvbsub.ts");
+    multiview_ffmpeg::test_fixtures::generate_dvbsub_ts(&clip).expect("generate dvbsub fixture");
+    let shifted = dir.path().join("shifted.ts");
+    shift_timestamps(&clip, &shifted, 5_000);
+
+    let out_dir = dir.path().join("out");
+    let playlist = out_dir.join("index.m3u8");
+    let config = MultiviewConfig::load_from_toml(&config_text(
+        "in_a",
+        &shifted,
+        &playlist,
+        "mode = \"auto\"",
+    ))
+    .expect("parse config");
+    let mut pipeline = Pipeline::build(&config).expect("build real pipeline");
+    let report = pipeline.run_for(125).await.expect("bounded real run");
+    assert_eq!(report.frames, 125);
+
+    let program = out_dir.join("program.ts");
+    let before = caption_band_yavg(&program, 10);
+    let inside = caption_band_yavg(&program, 50);
+    assert!(
+        inside > before + 80.0,
+        "the caption must be drawn (before {before}, inside {inside})"
+    );
+}
