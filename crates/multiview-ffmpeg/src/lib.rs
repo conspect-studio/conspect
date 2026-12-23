@@ -364,4 +364,4 @@ pub use packet::{EncodedPacket, StreamCodecParameters, StreamKind};
 pub use resample::{ResampleSpec, Resampler};
 
 #[cfg(feature = "ffmpeg")]
-pub use scale::{ScaleSpec, Scaler};
+pub use scale::{color_after_nv12, ScaleSpec, Scaler};

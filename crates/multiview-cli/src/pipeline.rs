@@ -21447,7 +21447,7 @@ fn publish_webrtc_video(
         }
         match decoder.receive_frame() {
             Ok(Some(picture)) => {
-                let Ok(image) = to_tile.convert(&picture.frame, tag) else {
+                let Ok(image) = to_tile.convert(&picture.frame, own_colour(&picture), tag) else {
                     tracing::debug!(source = %plan.id, "webrtc tile scale dropped a frame");
                     continue;
                 };
@@ -22610,7 +22610,8 @@ fn open_and_stream(
                 continue;
             }
             last_raw_pts = decoded.raw_pts.or(last_raw_pts);
-            let image = Arc::new(to_tile.convert(&decoded.frame, tag)?);
+            let color = decoder.picture_color(&decoded);
+            let image = Arc::new(to_tile.convert(&decoded.frame, color, tag)?);
             // Match the unchanged identity TileScaler branch. No retag of
             // different primaries/range, interlacing or host resize can enter.
             if let (Some(slot), Some(surface)) = (&cuda_pictures, surface) {
@@ -23117,7 +23118,7 @@ fn stream_player(
             }
             match player.on_decoded(source_frame) {
                 PlayerAction::Publish { at } => {
-                    let image = to_tile.convert(&decoded.frame, tag)?;
+                    let image = to_tile.convert(&decoded.frame, own_colour(&decoded), tag)?;
                     // An alpha asset publishes NV12 plus its full-resolution
                     // straight alpha (same scaler geometry as the luma); an
                     // opaque asset is untouched (`alpha` is `None`).
@@ -24863,20 +24864,23 @@ impl TileScaler {
         }
     }
 
-    /// Scale `frame` (NV12 or P010 host frame) to the tile size as NV12 and wrap
-    /// it as a tagged [`Nv12Image`].
+    /// Scale `frame` (NV12 or P010 host frame) to the tile size as NV12, bring
+    /// its pixels from `color` to the canvas colour `tag`, and wrap it as an
+    /// [`Nv12Image`] of that colour (#310).
     pub(crate) fn convert(
         &mut self,
         frame: &Video,
+        color: multiview_core::color::ColorInfo,
         tag: multiview_core::color::ColorInfo,
     ) -> Result<Nv12Image, String> {
+        let conversion = crate::source_colour::SourceColour::between(color, tag);
         // Packing already handles padded strides. Avoid Scaler's identity deep
         // copy, but retain the cached scaler for subsequent nonidentity frames.
         if frame.format() == Pixel::NV12
             && frame.width() == self.tile_w
             && frame.height() == self.tile_h
         {
-            return video_to_nv12(frame, tag);
+            return video_to_nv12(frame, conversion, tag);
         }
         let src = ScaleSpec::new(frame.format(), frame.width(), frame.height());
         let dst = ScaleSpec::new(Pixel::NV12, self.tile_w, self.tile_h);
@@ -24892,7 +24896,7 @@ impl TileScaler {
             .as_mut()
             .ok_or_else(|| "tile scaler unexpectedly absent".to_owned())?;
         let resized = sws.run(frame).map_err(|e| e.to_string())?;
-        video_to_nv12(&resized, tag)
+        video_to_nv12(&resized, conversion, tag)
     }
 }
 
@@ -24907,6 +24911,89 @@ mod tile_scaler_tests {
         ColorInfo {
             range: ColorRange::Full,
             ..ColorInfo::default().resolve_defaults(1920, 1080)
+        }
+    }
+
+    /// #310: one red, encoded in every way a source may be, gives one tile.
+    #[test]
+    fn a_colour_looks_the_same_from_every_kind_of_source() {
+        let clips: [(&str, &str, &[&str]); 7] = [
+            (
+                "tagged_709",
+                "bt709:out_range=tv,format=yuv420p",
+                &["-colorspace", "bt709"],
+            ),
+            (
+                "tagged_601",
+                "bt601:out_range=tv,format=yuv420p",
+                &["-colorspace", "smpte170m"],
+            ),
+            (
+                "full_709",
+                "bt709:out_range=pc,format=yuv420p",
+                &["-colorspace", "bt709", "-color_range", "pc"],
+            ),
+            // 480 lines without tags: SD, so BT.601 (ADR-C002).
+            ("untagged_sd", "bt601:out_range=tv,format=yuv420p", &[]),
+            (
+                "mjpeg",
+                "bt601:out_range=pc,format=yuvj420p",
+                &["-c:v", "mjpeg", "-q:v", "1"],
+            ),
+            ("png", "bt601,format=rgb24", &["-c:v", "png"]),
+            (
+                "ten_bit_709",
+                "bt709:out_range=tv,format=yuv422p10le",
+                &["-colorspace", "bt709"],
+            ),
+        ];
+        multiview_ffmpeg::ensure_initialized().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, matrix, options) in clips {
+            let path = dir.path().join(format!("{name}.mkv"));
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-loglevel", "error", "-f", "lavfi"])
+                .args(["-i", "color=c=0xC02020:s=720x480:r=25", "-frames:v", "3"])
+                .args(["-vf", &format!("scale=out_color_matrix={matrix}")])
+                .args(["-c:v", "ffv1"])
+                .args(options)
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(made.success(), "{name}");
+            let mut input = ffmpeg::format::input(&path).unwrap();
+            let (index, params, base, _) = best_video_stream_params(&input).unwrap();
+            let mut decoder = StreamVideoDecoder::new(params, base).unwrap();
+            let mut frame = None;
+            for (stream, packet) in input.packets() {
+                if stream.index() == index {
+                    decoder.send_packet(&packet).unwrap();
+                    frame = decoder.receive_frame().unwrap().or(frame);
+                }
+            }
+            decoder.send_eof().unwrap();
+            let frame = decoder.receive_frame().unwrap().or(frame).unwrap();
+            for (w, h) in [(720, 480), (320, 180)] {
+                let color = decoder.picture_color(&frame);
+                let canvas = CanvasColor::default().output_tag();
+                let tile = TileScaler::new(w, h)
+                    .convert(&frame.frame, color, canvas)
+                    .unwrap();
+                assert_eq!(tile.color(), canvas);
+                let at = usize::try_from(w * h / 2 + w / 2).unwrap();
+                let pair = at / 4 * 2;
+                let got = [
+                    tile.y_plane()[at],
+                    tile.uv_plane()[pair],
+                    tile.uv_plane()[pair + 1],
+                ];
+                for (got, want) in got.into_iter().zip([72_u8, 111, 197]) {
+                    assert!(
+                        got.abs_diff(want) <= 2,
+                        "{name} at {w}x{h}: {got} not {want}"
+                    );
+                }
+            }
         }
     }
 
@@ -24944,7 +25031,7 @@ mod tile_scaler_tests {
             ScaleSpec::new(Pixel::NV12, w, h),
         )
         .unwrap();
-        video_to_nv12(&scaler.run(frame).unwrap(), tag()).unwrap()
+        video_to_nv12(&scaler.run(frame).unwrap(), None, tag()).unwrap()
     }
 
     fn same(actual: &Nv12Image, expected: &Nv12Image) {
@@ -24973,7 +25060,7 @@ mod tile_scaler_tests {
     fn tile_scaler_exact_nv12_does_not_create_scaler() {
         let frame = fixture(Pixel::NV12, 18, 10, 7);
         let mut scaler = TileScaler::new(18, 10);
-        let output = scaler.convert(&frame, tag()).unwrap();
+        let output = scaler.convert(&frame, tag(), tag()).unwrap();
         same(&output, &legacy(&frame, 18, 10));
         assert!(
             scaler.scaler.is_none(),
@@ -24988,7 +25075,9 @@ mod tile_scaler_tests {
         assert!(frame.stride(1) > 18);
         let y_before = frame.data(0).to_vec();
         let uv_before = frame.data(1).to_vec();
-        let output = TileScaler::new(18, 10).convert(&frame, tag()).unwrap();
+        let output = TileScaler::new(18, 10)
+            .convert(&frame, tag(), tag())
+            .unwrap();
         assert_eq!(output.y_plane(), active(&frame, 0));
         assert_eq!(output.uv_plane(), active(&frame, 1));
         assert!(output.uv_plane().chunks_exact(2).any(|p| p[0] != p[1]));
@@ -25003,7 +25092,7 @@ mod tile_scaler_tests {
             let mut scaler = TileScaler::new(w, h);
             for seed in [1, 42, 987_654] {
                 let frame = fixture(Pixel::NV12, w, h, seed);
-                let output = scaler.convert(&frame, tag()).unwrap();
+                let output = scaler.convert(&frame, tag(), tag()).unwrap();
                 same(&output, &legacy(&frame, w, h));
                 assert_eq!(output.y_plane(), active(&frame, 0));
                 assert_eq!(output.uv_plane(), active(&frame, 1));
@@ -25020,7 +25109,7 @@ mod tile_scaler_tests {
                 .scaler
                 .as_ref()
                 .map(|s| (s.source(), s.destination()));
-            let output = scaler.convert(&frame, tag()).unwrap();
+            let output = scaler.convert(&frame, tag(), tag()).unwrap();
             same(&output, &legacy(&frame, 18, 10));
             if w == 18 {
                 assert_eq!(
@@ -25046,7 +25135,7 @@ mod tile_scaler_tests {
             let frame = fixture(Pixel::P010LE, w, h, 123);
             let mut scaler = TileScaler::new(18, 10);
             same(
-                &scaler.convert(&frame, tag()).unwrap(),
+                &scaler.convert(&frame, tag(), tag()).unwrap(),
                 &legacy(&frame, 18, 10),
             );
             assert_eq!(
@@ -25057,10 +25146,20 @@ mod tile_scaler_tests {
     }
 }
 
+/// The colour of a frame decoded at the size of its source, with missing tags
+/// filled in (ADR-C002).
+pub(crate) fn own_colour(
+    decoded: &multiview_ffmpeg::DecodedVideoFrame,
+) -> multiview_core::color::ColorInfo {
+    let meta = &decoded.meta;
+    meta.color.resolve_defaults(meta.width, meta.height)
+}
+
 /// Convert a libav NV12 [`Video`] frame into a CPU-reference [`Nv12Image`],
 /// copying its (possibly stride-padded) planes into tightly-packed plane vecs.
 fn video_to_nv12(
     frame: &Video,
+    colour: Option<crate::source_colour::SourceColour>,
     tag: multiview_core::color::ColorInfo,
 ) -> Result<Nv12Image, String> {
     let w = frame.width();
@@ -25072,6 +25171,9 @@ fn video_to_nv12(
     let mut uv_plane = vec![0_u8; wu * hu / 2];
     read_plane(&mut y_plane, frame.data(0), frame.stride(0), wu, hu)?;
     read_plane(&mut uv_plane, frame.data(1), frame.stride(1), wu, hu / 2)?;
+    if let Some(colour) = colour {
+        colour.apply(wu, &mut y_plane, &mut uv_plane);
+    }
 
     Nv12Image::new(w, h, y_plane, uv_plane, tag).map_err(|e| e.to_string())
 }
@@ -29451,7 +29553,9 @@ mod media_player_loop_tests {
         let mut drained = false;
         'outer: loop {
             while let Some(decoded) = decoder.receive_frame().unwrap() {
-                let img = to_tile.convert(&decoded.frame, tag).unwrap();
+                let img = to_tile
+                    .convert(&decoded.frame, super::own_colour(&decoded), tag)
+                    .unwrap();
                 out.push(nv12_fingerprint(&img));
                 if out.len() as u64 >= count {
                     break 'outer;
