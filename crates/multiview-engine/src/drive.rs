@@ -48,10 +48,11 @@ use multiview_compositor::offclock::{FrameJob, JobMeta, SharedKey, SharedTile};
 
 /// The source metadata of one composite, carried with its job so an adopted
 /// late frame reports the sources it actually shows (issue #415).
-#[derive(Debug)]
+#[derive(Debug, Clone, Default)]
 struct FrameMeta {
     source_states: HashMap<String, SourceState>,
     source_times: HashMap<String, multiview_framestore::tile::SourceFrameTime>,
+    source_pictures: SourcePictures,
     mix: Option<MixOverlay>,
 }
 use multiview_compositor::pipeline::{CanvasColor, Nv12Image};
@@ -72,6 +73,10 @@ use crate::slate::{failover_slate_image, FailoverSlate};
 /// keyer, DSKs and USKs), so `scratch_reservations` never depends on keyer
 /// state.
 const KEYER_TILES: usize = 2 * MAX_KEYERS;
+
+/// The picture each cell-bound source contributed to a frame, `None` when it
+/// had none. Shared, so passing it on costs one handle.
+pub type SourcePictures = Arc<HashMap<String, Option<Arc<Nv12Image>>>>;
 
 /// A frame composited for one output tick: the tagged canvas image, its
 /// presentation timestamp, and the per-source states sampled this tick.
@@ -96,6 +101,10 @@ pub struct CompositedFrame {
     /// Original source time of the picture actually selected for each visible tile.
     /// Missing metadata means captions stay hidden rather than follow output time.
     pub source_times: HashMap<String, multiview_framestore::tile::SourceFrameTime>,
+    /// The pictures this frame was made from: every source in `source_states`.
+    /// Whoever judges the picture on air must use these. A store may already
+    /// hold a newer one (#773).
+    pub source_pictures: SourcePictures,
     /// `true` when this is a **last-good repeat** the cadence-hold path re-emitted
     /// under a fresh tick (ADR-T018) rather than a fresh composite. A per-tick
     /// projection with an expensive stage (content-fault probes) should skip that
@@ -1087,6 +1096,7 @@ impl CompositorDrive<Nv12Image> {
             canvas: Arc::new(image),
             source_states: self.sample_states(tick.pts),
             source_times: HashMap::new(),
+            source_pictures: SourcePictures::default(),
             repeat: true,
             mix: None,
         })
@@ -1132,38 +1142,14 @@ impl CompositorDrive<Nv12Image> {
             ..
         } = &mut *scratch;
 
-        // The result `source_states` is the frame's OUTPUT (moved to the consumer
-        // downstream), so it is genuinely produced each tick — not scratch.
-        let mut source_states: HashMap<String, SourceState> = HashMap::new();
-        let mut source_times = HashMap::new();
-
         let (scenes, cell_member) = self.scene_groups(now);
-        for &i in &self.draw_order {
-            let Some(cell) = self.layout.cells.get(i) else {
-                continue;
-            };
-            let sample = self.sample_cell(cell, now, observations, held);
-            if let Some(source) = &cell.source {
-                sample.record(source, &mut source_states, &mut source_times);
-            }
-            let (dst_x, dst_y, dst_w, dst_h) = cell_dst_rect(cell, canvas.width, canvas.height);
-            let image_index = sample.image_index.unwrap_or_else(|| {
-                let index = held.len();
-                held.push(self.slate_for_cell(i));
-                index
-            });
-            placements.push(Placement {
-                image_index,
-                dst_x,
-                dst_y,
-                dst_w,
-                dst_h,
-                opacity: cell.opacity,
-                mask: None,
-                key: None,
-                group: group_of(cell_member, scenes.as_ref()),
-            });
-        }
+        let mut shown = self.place_cells(
+            now,
+            group_of(cell_member, scenes.as_ref()),
+            observations,
+            held,
+            placements,
+        );
         // The AUTO dissolve's incoming picture: one full-canvas tile on top, in
         // this same pass. A missing frame is skipped (the outgoing picture shows
         // through), never a slate blended into Program.
@@ -1201,14 +1187,11 @@ impl CompositorDrive<Nv12Image> {
             // CPU fallback adopts a late result): it needs that job's source
             // metadata. The CPU backend composites this job inline.
             meta: self.backend.is_offclock().then(|| {
-                JobMeta(Arc::new(FrameMeta {
-                    source_states: source_states.clone(),
-                    source_times: source_times.clone(),
-                    mix: self
-                        .mix_overlay
-                        .clone()
-                        .filter(|_| self.transition_background),
-                }))
+                shown.mix = self
+                    .mix_overlay
+                    .clone()
+                    .filter(|_| self.transition_background);
+                JobMeta(Arc::new(shown.clone()))
             }),
         });
 
@@ -1223,8 +1206,9 @@ impl CompositorDrive<Nv12Image> {
             return Ok(CompositedFrame {
                 tick,
                 canvas,
-                source_states,
-                source_times,
+                source_states: shown.source_states,
+                source_times: shown.source_times,
+                source_pictures: shown.source_pictures,
                 repeat: false,
                 mix: None,
             });
@@ -1241,7 +1225,7 @@ impl CompositorDrive<Nv12Image> {
             multiview_compositor::Error::GpuDeadline(why) => Error::ComposeDeadline(why),
             other => Error::Canvas(other.to_string()),
         })?;
-        let mix = self.resolve_mix(&output, &mut source_states, &mut source_times)?;
+        let mix = self.resolve_mix(&output, &mut shown)?;
         let canvas = Arc::new(output.image);
         if reusable {
             self.scratch.borrow_mut().previous.remember(&canvas);
@@ -1250,18 +1234,66 @@ impl CompositorDrive<Nv12Image> {
         Ok(CompositedFrame {
             tick,
             canvas,
-            source_states,
-            source_times,
+            source_states: shown.source_states,
+            source_times: shown.source_times,
+            source_pictures: shown.source_pictures,
             repeat: false,
             mix,
         })
     }
 
+    /// Sample every cell's picture and place it, in drawing order. Returns what
+    /// each bound source showed: the frame's own output, so it is made anew each
+    /// tick and is not scratch.
+    fn place_cells(
+        &self,
+        now: MediaTime,
+        group: Option<(SceneMember, SceneMerge)>,
+        observations: &mut HashMap<usize, CellObservation>,
+        held: &mut Vec<Arc<Nv12Image>>,
+        placements: &mut Vec<Placement>,
+    ) -> FrameMeta {
+        let mut shown = FrameMeta::default();
+        let mut source_pictures = HashMap::new();
+        for &i in &self.draw_order {
+            let Some(cell) = self.layout.cells.get(i) else {
+                continue;
+            };
+            let sample = self.sample_cell(cell, now, observations, held);
+            if let Some(source) = &cell.source {
+                sample.record(source, &mut shown.source_states, &mut shown.source_times);
+                if !source_pictures.contains_key(source) {
+                    let picture = sample.image_index.and_then(|index| held.get(index));
+                    source_pictures.insert(source.clone(), picture.cloned());
+                }
+            }
+            let (dst_x, dst_y, dst_w, dst_h) =
+                cell_dst_rect(cell, self.layout.canvas.width, self.layout.canvas.height);
+            let image_index = sample.image_index.unwrap_or_else(|| {
+                let index = held.len();
+                held.push(self.slate_for_cell(i));
+                index
+            });
+            placements.push(Placement {
+                image_index,
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                opacity: cell.opacity,
+                mask: None,
+                key: None,
+                group,
+            });
+        }
+        shown.source_pictures = Arc::new(source_pictures);
+        shown
+    }
+
     fn resolve_mix(
         &self,
         output: &multiview_compositor::offclock::JobOutput,
-        source_states: &mut HashMap<String, SourceState>,
-        source_times: &mut HashMap<String, multiview_framestore::tile::SourceFrameTime>,
+        shown: &mut FrameMeta,
     ) -> Result<Option<MixOverlay>> {
         // An adopted late result is the picture of an EARLIER job of the same
         // scene: report that job's source states, times and transition step
@@ -1279,8 +1311,7 @@ impl CompositorDrive<Nv12Image> {
                 .ok_or_else(|| {
                     Error::ComposeDeadline("adopted frame has no source metadata".to_owned())
                 })?;
-            source_states.clone_from(&meta.source_states);
-            source_times.clone_from(&meta.source_times);
+            shown.clone_from(meta);
             mix.clone_from(&meta.mix);
         }
         Ok(mix)

@@ -451,6 +451,9 @@ pub mod aux_overlays;
 /// Content-fault probe construction shared by Program and routed layouts.
 #[cfg(feature = "overlay")]
 pub mod fault_probes;
+/// Runs picture fault detection beside the output clock (#773).
+#[cfg(all(feature = "ffmpeg", feature = "overlay"))]
+mod fault_watch;
 /// Per-output format convert with a shared per-tick cache (#342).
 pub mod format_convert;
 /// Stored layouts as M/E sources (#307): the engine side of the registry.

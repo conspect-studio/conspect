@@ -5897,6 +5897,7 @@ input_id = "in_b"
                 multiview_core::traits::SourceState::Live,
             )]),
             source_times: std::collections::HashMap::new(),
+            source_pictures: multiview_engine::SourcePictures::default(),
             repeat: false,
             mix: None,
         }

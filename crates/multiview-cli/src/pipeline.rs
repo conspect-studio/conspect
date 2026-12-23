@@ -5488,6 +5488,21 @@ impl Pipeline {
         }
     }
 
+    /// The audio of each source as it is now. With a program bus that is the
+    /// bus's own list, which follows sources added, edited and removed while
+    /// running (#773). Without one the sources of the start are all there is.
+    #[cfg(feature = "overlay")]
+    fn source_audio(&self) -> SourceAudio {
+        let bus = self.audio_route.load();
+        if let Some(bus) = bus.as_ref().filter(|_| self.encode_cfg.audio.is_some()) {
+            let bus = Arc::clone(bus);
+            Box::new(move |id| bus.source_store(id))
+        } else {
+            let stores = self.audio_stores.clone();
+            Box::new(move |id| stores.get(id).cloned())
+        }
+    }
+
     /// Whether this run carries **program audio** (`enable_program_audio` was
     /// called): the bake consumer mixes + encodes a program-audio stream. The
     /// binary checks this to decide whether to wire a WHEP program-audio tap.
@@ -7161,14 +7176,20 @@ impl Pipeline {
         #[cfg(feature = "overlay")]
         let source_probes = resolve_source_probes(&self.layout, &self.declared_probes);
         #[cfg(feature = "overlay")]
-        let mut fault_detector = FaultDetector::new(
-            self.stores.clone(),
+        let fault_detector = FaultDetector::new(
             self.meter_db_timelines.clone(),
-            self.audio_stores.clone(),
+            self.source_audio(),
             self.cadence,
             Arc::clone(&self.audio_free_sources),
             source_probes,
         );
+        // Live it runs on a thread of its own: the clock never waits for it
+        // (#773, docs/architecture/fault-detection-off-clock.md).
+        #[cfg(feature = "overlay")]
+        let mut fault_watch = match policy {
+            SendPolicy::DropOnOverload => crate::fault_watch::FaultWatch::spawn(fault_detector),
+            SendPolicy::BlockForExact => crate::fault_watch::FaultWatch::in_line(fault_detector),
+        };
         // The last fault verdict, reused on cadence-hold REPEAT frames (#143): a
         // repeat re-emits the unchanged last-good canvas, so re-running the
         // black/freeze probes would only add per-tick cost on exactly the ticks
@@ -7243,7 +7264,7 @@ impl Pipeline {
                 last_faults.clone()
             } else {
                 let faults =
-                    fault_detector.sample(frame.pts(), frame.tick.index, &frame.source_states);
+                    fault_watch.tick(frame.pts(), frame.tick.index, &frame.source_pictures);
                 last_faults.clone_from(&faults);
                 faults
             };
@@ -12569,6 +12590,11 @@ const SILENCE_FLOOR_DB: f64 = -50.0;
 pub(crate) type AudioFreeSources =
     Arc<multiview_framestore::SwapCell<Arc<std::collections::HashSet<String>>>>;
 
+/// Finds a source's decoded audio, before program routing.
+#[cfg(feature = "overlay")]
+pub(crate) type SourceAudio =
+    Box<dyn Fn(&str) -> Option<Arc<multiview_audio::store::AudioStore>> + Send>;
+
 #[cfg(feature = "overlay")]
 fn is_intentionally_audio_free(kind: &SourceKind) -> bool {
     matches!(
@@ -12583,13 +12609,11 @@ fn is_intentionally_audio_free(kind: &SourceKind) -> bool {
 }
 
 #[cfg(feature = "overlay")]
-struct FaultDetector {
-    /// The per-source last-good stores, shared with the engine drive loop.
-    stores: HashMapStores,
+pub(crate) struct FaultDetector {
     /// Build-time per-source per-tick loudness timelines (dBFS) for silence.
     meter_db_timelines: std::collections::HashMap<String, Vec<f64>>,
     /// Source PCM before program routing, gain or mute.
-    audio_stores: std::collections::HashMap<String, Arc<multiview_audio::store::AudioStore>>,
+    audio: SourceAudio,
     cadence: Rational,
     audio_free_sources: AudioFreeSources,
     /// Per-source dwell/hysteresis state machines for each fault class.
@@ -12707,9 +12731,8 @@ impl FaultDetector {
     /// output `cadence` is taken only to make the timeline these dwells run on
     /// explicit at the call site.
     fn new(
-        stores: HashMapStores,
         meter_db_timelines: std::collections::HashMap<String, Vec<f64>>,
-        audio_stores: std::collections::HashMap<String, Arc<multiview_audio::store::AudioStore>>,
+        audio: SourceAudio,
         cadence: Rational,
         audio_free_sources: AudioFreeSources,
         source_probes: std::collections::HashMap<String, SourceProbeOverride>,
@@ -12758,9 +12781,8 @@ impl FaultDetector {
             }
         }
         Self {
-            stores,
             meter_db_timelines,
-            audio_stores,
+            audio,
             cadence,
             audio_free_sources,
             machines: std::collections::HashMap::new(),
@@ -12829,34 +12851,29 @@ impl FaultDetector {
     /// Sample + classify every cell-bound source's content fault for the output
     /// instant `pts` (tick `index`), returning the active fault per source.
     ///
-    /// `source_states` names the cell-bound sources this tick. For each, this
-    /// reads its last-good frame (lock-free), runs the black + freeze probes over
+    /// `pictures` names the cell-bound sources this tick and the picture the
+    /// composite used for each. For each, this runs the black + freeze probes over
     /// its luma, reads its silence condition from the build-time meter timeline,
     /// folds each through the per-source dwell machine, and returns the
     /// highest-precedence active fault (black > freeze > silence). A source with
     /// no usable frame (`NoSignal`) contributes no content fault (its lifecycle
     /// badge already conveys the loss). Errors are logged and treated as no-fault.
-    fn sample(
+    pub(crate) fn sample(
         &mut self,
         pts: MediaTime,
         index: u64,
-        source_states: &std::collections::HashMap<String, multiview_core::traits::SourceState>,
+        pictures: &std::collections::HashMap<String, Option<Arc<Nv12Image>>>,
     ) -> std::collections::HashMap<String, crate::overlays::TileFault> {
         use crate::overlays::TileFault;
         let mut out = std::collections::HashMap::new();
         // Snapshot the source ids this tick (sorted for deterministic logging).
-        let mut ids: Vec<String> = source_states.keys().cloned().collect();
-        ids.sort_unstable();
+        let mut shown: Vec<_> = pictures.iter().collect();
+        shown.sort_unstable_by_key(|(id, _)| *id);
         let audio_free = self.audio_free_sources.load();
-        for id in ids {
-            // Sample this tile's last-good frame (lock-free; never blocks).
-            let frame = self
-                .stores
-                .get(&id)
-                .and_then(|store| store.read_at(pts).frame().map(Arc::clone));
-
+        for (id, frame) in shown {
+            let id = id.clone();
             // Instantaneous black / freeze conditions from the sampled luma.
-            let (black_now, freeze_now) = match &frame {
+            let (black_now, freeze_now) = match frame {
                 Some(img) => self.picture_conditions(&id, img),
                 None => (false, false),
             };
@@ -12864,7 +12881,7 @@ impl FaultDetector {
             // On a missing frame (NoSignal) drop both the previous frame AND the
             // debounce window so a recovered source restarts freeze cleanly rather
             // than inheriting stale frozen votes across the gap.
-            if let Some(img) = &frame {
+            if let Some(img) = frame {
                 self.previous.insert(id.clone(), Arc::clone(img));
             } else {
                 self.previous.remove(&id);
@@ -12986,11 +13003,7 @@ impl FaultDetector {
             .get(id)
             .copied()
             .unwrap_or(SILENCE_FLOOR_DB);
-        if let Some(store) = self
-            .audio_stores
-            .get(id)
-            .filter(|store| store.is_timeline())
-        {
+        if let Some(store) = (self.audio)(id).filter(|store| store.is_timeline()) {
             // Measure exactly this tick on the output sample clock, not a route cursor.
             let rate = store.format().sample_rate();
             let start = multiview_audio::store::output_ns_to_frame(pts.as_nanos(), rate);
@@ -25349,6 +25362,42 @@ mod fault_detector_tests {
     use multiview_audio::{AudioBlock, AudioFormat, ChannelLayout};
     use multiview_core::layout::Cell;
 
+    /// The detector with the stores the composite would read: each sample judges
+    /// the picture on air at that tick.
+    struct FaultDetector {
+        inner: super::FaultDetector,
+        stores: HashMapStores,
+    }
+
+    impl FaultDetector {
+        fn new(
+            stores: HashMapStores,
+            timelines: std::collections::HashMap<String, Vec<f64>>,
+            audio: std::collections::HashMap<String, Arc<multiview_audio::store::AudioStore>>,
+            cadence: Rational,
+            audio_free: AudioFreeSources,
+            probes: std::collections::HashMap<String, SourceProbeOverride>,
+        ) -> Self {
+            let audio: SourceAudio = Box::new(move |id| audio.get(id).cloned());
+            let inner = super::FaultDetector::new(timelines, audio, cadence, audio_free, probes);
+            Self { inner, stores }
+        }
+
+        fn sample(
+            &mut self,
+            pts: MediaTime,
+            index: u64,
+            states: &std::collections::HashMap<String, multiview_core::traits::SourceState>,
+        ) -> std::collections::HashMap<String, TileFault> {
+            let on_air = |id: &String| {
+                let store = self.stores.get(id)?;
+                store.read_at(pts).frame().map(Arc::clone)
+            };
+            let pictures = states.keys().map(|id| (id.clone(), on_air(id))).collect();
+            self.inner.sample(pts, index, &pictures)
+        }
+    }
+
     /// A 25/1 fps cadence (40 ms per tick), so the dwell windows below convert to
     /// a small, deterministic number of ticks.
     fn cadence() -> Rational {
@@ -25607,6 +25656,124 @@ mod fault_detector_tests {
             .unwrap_or(TileFault::None)
     }
 
+    /// A two-cell drive showing `boot`; the second cell is bound later.
+    fn two_cells(boot: &Arc<TileStore<Nv12Image>>) -> multiview_engine::CompositorDrive<Nv12Image> {
+        let color = CanvasColor::default();
+        let card = Nv12Image::solid(64, 32, 16, 128, 128, color.output_tag()).unwrap();
+        multiview_engine::CompositorDrive::new(
+            two_cell_layout(None),
+            HashMapStores::from([("boot".to_owned(), Arc::clone(boot))]),
+            card,
+            color,
+            multiview_compositor::blend::LinearRgba::opaque(0.0, 0.0, 0.0),
+        )
+        .unwrap()
+    }
+
+    fn two_cell_layout(second: Option<&str>) -> Arc<Layout> {
+        let cell = |x: f32, source: Option<&str>| Cell {
+            x,
+            w: 0.5,
+            h: 1.0,
+            source: source.map(str::to_owned),
+            ..Cell::default()
+        };
+        Arc::new(Layout {
+            name: "two".to_owned(),
+            canvas: multiview_core::layout::Canvas {
+                width: 64,
+                height: 32,
+                fps_num: 25,
+                fps_den: 1,
+            },
+            cells: vec![cell(0.0, Some("boot")), cell(0.5, second)],
+        })
+    }
+
+    /// One tick of stereo PCM at `level`, at output tick `index`.
+    fn hear(store: &multiview_audio::store::AudioStore, index: u64, level: f32) {
+        let block = AudioBlock::from_interleaved(store.format(), vec![level; 1_920 * 2]).unwrap();
+        store
+            .publish_at(i64::try_from(index).unwrap() * 1_920, &block)
+            .unwrap();
+    }
+
+    fn timeline_audio() -> Arc<multiview_audio::store::AudioStore> {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        Arc::new(multiview_audio::store::AudioStore::timeline(format, 48_000))
+    }
+
+    /// #773: a source added while the run goes on is watched like one from the
+    /// start: black, frozen and silent. An edit gives it a new audio store, and
+    /// the silence of that one counts.
+    #[test]
+    fn a_source_added_or_edited_while_running_is_watched() {
+        let boot = Arc::new(TileStore::with_defaults("boot"));
+        let mut drive = two_cells(&boot);
+        let bus = Arc::new(crate::audio::AudioControlHandle::new());
+        let of_bus = Arc::clone(&bus);
+        let mut detector = super::FaultDetector::new(
+            std::collections::HashMap::new(),
+            Box::new(move |id| of_bus.source_store(id)),
+            cadence(),
+            Arc::new(multiview_framestore::SwapCell::from_pointee(
+                std::collections::HashSet::new(),
+            )),
+            std::collections::HashMap::new(),
+        );
+        let mut tick = 0_u64;
+        // Runs three seconds with `picture` and `level`, and gives the last fault.
+        let mut run = |drive: &multiview_engine::CompositorDrive<Nv12Image>,
+                       late: Option<&TileStore<Nv12Image>>,
+                       audio: Option<&multiview_audio::store::AudioStore>,
+                       picture: &dyn Fn(u8) -> Nv12Image,
+                       level: f32| {
+            let mut fault = None;
+            for _ in 0..75 {
+                let seed = u8::try_from(tick % 200).unwrap();
+                boot.publish(moving(seed), pts_of(tick));
+                if let Some(late) = late {
+                    late.publish(picture(seed), pts_of(tick));
+                }
+                if let Some(audio) = audio {
+                    hear(audio, tick, level);
+                }
+                let at = multiview_engine::Tick {
+                    index: tick,
+                    pts: pts_of(tick),
+                };
+                let frame = drive.compose(at).unwrap();
+                let faults = detector.sample(at.pts, tick, &frame.source_pictures);
+                fault = faults.get("late").copied();
+                tick += 1;
+            }
+            fault
+        };
+        assert_eq!(run(&drive, None, None, &moving, 0.5), None);
+
+        let late = Arc::new(TileStore::with_defaults("late"));
+        let first = timeline_audio();
+        drive.insert_store("late", Arc::clone(&late));
+        drive.set_layout(two_cell_layout(Some("late"))).unwrap();
+        let _ = bus.set_source_audio("late", Some(Arc::clone(&first)));
+        let late = Some(late.as_ref());
+        assert_eq!(run(&drive, late, Some(&first), &moving, 0.5), None);
+        let silent = run(&drive, late, Some(&first), &moving, 0.0);
+        assert_eq!(silent, Some(TileFault::Silent));
+        assert_eq!(run(&drive, late, Some(&first), &moving, 0.5), None);
+        let black = run(&drive, late, Some(&first), &|_| solid(16), 0.5);
+        assert_eq!(black, Some(TileFault::Black));
+        let frozen = run(&drive, late, Some(&first), &|_| solid(120), 0.5);
+        assert_eq!(frozen, Some(TileFault::Frozen));
+
+        // The edit: a new store. The old one goes quiet and must not count.
+        let second = timeline_audio();
+        let _ = bus.set_source_audio("late", Some(Arc::clone(&second)));
+        assert_eq!(run(&drive, late, Some(&second), &moving, 0.5), None);
+        let silent = run(&drive, late, Some(&second), &moving, 0.0);
+        assert_eq!(silent, Some(TileFault::Silent), "after the edit");
+    }
+
     fn live_audio_detector() -> (
         FaultDetector,
         Arc<TileStore<Nv12Image>>,
@@ -25636,11 +25803,11 @@ mod fault_detector_tests {
     #[test]
     fn fractional_tick_requires_its_final_sample_for_measured_silence() {
         let (mut det, video, audio) = live_audio_detector();
-        det.cadence = Rational::new(30_000, 1_001);
+        det.inner.cadence = Rational::new(30_000, 1_001);
         let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
         let index = 14;
-        let pts = MediaTime::from_tick(index, det.cadence);
-        let next = MediaTime::from_tick(index + 1, det.cadence);
+        let pts = MediaTime::from_tick(index, det.inner.cadence);
+        let next = MediaTime::from_tick(index + 1, det.inner.cadence);
         let start = multiview_audio::store::output_ns_to_frame(pts.as_nanos(), 48_000);
         let end = multiview_audio::store::output_ns_to_frame(next.as_nanos(), 48_000);
         assert_eq!((start, end), (22_422, 24_024));
@@ -25648,18 +25815,18 @@ mod fault_detector_tests {
             .publish_at(start, &AudioBlock::silence(format, 1601))
             .unwrap();
         video.publish(moving(14), pts);
-        assert_eq!(det.silence_now("live-hls", 14, pts), None);
+        assert_eq!(det.inner.silence_now("live-hls", 14, pts), None);
         audio
             .publish_at(end - 1, &AudioBlock::silence(format, 1))
             .unwrap();
-        assert_eq!(det.silence_now("live-hls", 14, pts), Some(true));
+        assert_eq!(det.inner.silence_now("live-hls", 14, pts), Some(true));
         audio
             .publish_at(
                 end - 1,
                 &AudioBlock::from_interleaved(format, vec![0.01; 2]).unwrap(),
             )
             .unwrap();
-        assert_eq!(det.silence_now("live-hls", 14, pts), Some(false));
+        assert_eq!(det.inner.silence_now("live-hls", 14, pts), Some(false));
     }
 
     #[test]
@@ -25676,7 +25843,7 @@ mod fault_detector_tests {
                 .publish_at(at, &AudioBlock::from_interleaved(format, samples).unwrap())
                 .unwrap();
             video.publish(moving(u8::try_from(i).unwrap()), pts_of(i));
-            assert_eq!(det.silence_now("live-hls", i, pts_of(i)), Some(false));
+            assert_eq!(det.inner.silence_now("live-hls", i, pts_of(i)), Some(false));
             assert_ne!(
                 det.sample(pts_of(i), i, &live_states("live-hls"))
                     .get("live-hls")
@@ -25961,7 +26128,7 @@ mod fault_detector_tests {
         );
         for tick in 0..20 {
             video.publish(moving(u8::try_from(tick).unwrap()), pts_of(tick));
-            assert_eq!(no_store.silence_now("hls", tick, pts_of(tick)), None);
+            assert_eq!(no_store.inner.silence_now("hls", tick, pts_of(tick)), None);
             assert_ne!(
                 no_store
                     .sample(pts_of(tick), tick, &live_states("hls"))
