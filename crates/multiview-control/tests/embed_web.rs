@@ -95,6 +95,37 @@ async fn spa_fallback_does_not_shadow_the_api() {
     );
 }
 
+/// An unknown machine path is a `404`, not the UI with `200`: an MCP client that
+/// probes OAuth discovery would otherwise take HTML for server metadata.
+#[tokio::test]
+async fn unknown_machine_paths_are_not_the_ui() {
+    let h = harness();
+    for path in [
+        "/.well-known",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+        "/api/mcp",
+        "/api/v1/nope",
+        "/mcp/nope",
+        "/x-nmos/nope",
+    ] {
+        let response = send(&h.router, raw_get(path)).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    // Real discovery documents still win over the fallback.
+    for path in ["/.well-known/ai-catalog.json", "/.well-known/api-catalog"] {
+        let response = send(&h.router, raw_get(path)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    // Only the first segment decides: these are client-side routes.
+    for path in ["/help/api", "/apiary", "/mcp-notes"] {
+        let response = send(&h.router, raw_get(path)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn spa_does_not_shadow_the_openapi_docs() {
     let h = harness();
