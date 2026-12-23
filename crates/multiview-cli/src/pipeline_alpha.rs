@@ -715,7 +715,7 @@ mod player_tests {
             lifecycle: 0,
             live: false,
             #[cfg(feature = "overlay")]
-            incontainer_sub: None,
+            caption_route: None,
             #[cfg(feature = "overlay")]
             embedded_cc: None,
             canvas_color: super::super::CanvasColor::default(),

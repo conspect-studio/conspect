@@ -25,6 +25,9 @@ use multiview_config::MultiviewConfig;
 use multiview_core::time::MediaTime;
 use multiview_ffmpeg::caption::CaptionCue;
 
+/// The default caption setting.
+const AUTO: &str = "mode = \"auto\"";
+
 /// The caption text both fixtures burn into the subtitle track.
 const CUE_TEXT: &str = "HELLO SUBTITLE";
 
@@ -64,7 +67,7 @@ fn build_text_subtitle_clip(path: &Path, srt: &Path, subtitle_codec: &str, conta
 
 /// A single-cell config over `clip` with `captions = {mode="auto"}` (auto selects
 /// the in-container text subtitle track) and an HLS output.
-fn config_text(clip: &Path, playlist: &Path) -> String {
+fn config_text(clip: &Path, playlist: &Path, captions: &str) -> String {
     format!(
         r##"
 schema_version = 1
@@ -89,7 +92,7 @@ id = "in_a"
 kind = "file"
 path = "{clip}"
 [sources.captions]
-mode = "auto"
+{captions}
 
 [[cells]]
 id = "cell_a"
@@ -110,10 +113,10 @@ segment_ms = 1000
 
 /// Drive the real pipeline over `clip` and return the text cue that reached the
 /// source's caption store inside the cue window (≈t1.5 s), or `None`.
-async fn cue_reaching_store(clip: &Path, out_dir: &Path) -> Option<CaptionCue> {
+async fn cue_reaching_store(clip: &Path, out_dir: &Path, captions: &str) -> Option<CaptionCue> {
     const TICKS: u64 = 75; // 3 s @ 25 fps — spans the 1..3 s cue window.
     let playlist = out_dir.join("index.m3u8");
-    let toml = config_text(clip, &playlist);
+    let toml = config_text(clip, &playlist, captions);
     let config = MultiviewConfig::load_from_toml(&toml).expect("parse config");
     config.validate().expect("config validates");
 
@@ -156,7 +159,12 @@ async fn in_container_mov_text_drives_a_text_cue_into_the_cue_store() {
     let srt = dir.path().join("sub.srt");
     build_text_subtitle_clip(&clip, &srt, "mov_text", "mp4");
 
-    let cue = Box::pin(cue_reaching_store(&clip, &dir.path().join("out_movtext"))).await;
+    let cue = Box::pin(cue_reaching_store(
+        &clip,
+        &dir.path().join("out_movtext"),
+        AUTO,
+    ))
+    .await;
     assert_text_cue(cue, "mov_text");
 }
 
@@ -167,6 +175,74 @@ async fn in_container_ass_drives_a_text_cue_into_the_cue_store() {
     let srt = dir.path().join("sub.srt");
     build_text_subtitle_clip(&clip, &srt, "ass", "matroska");
 
-    let cue = Box::pin(cue_reaching_store(&clip, &dir.path().join("out_ass"))).await;
+    let cue = Box::pin(cue_reaching_store(&clip, &dir.path().join("out_ass"), AUTO)).await;
     assert_text_cue(cue, "ass");
+}
+
+/// #1039: a caption file named on a `file` source is shown at its own times, with
+/// a clip that has no subtitle track and does not start at time zero.
+#[tokio::test]
+async fn a_caption_file_beside_a_clip_reaches_the_cue_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clip = dir.path().join("plain.ts");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg("testsrc=size=320x240:rate=25:duration=4")
+        .args([
+            "-c:v",
+            "mpeg2video",
+            "-output_ts_offset",
+            "5000",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&clip)
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(status.success());
+    for (name, text) in [
+        (
+            "talk.srt",
+            "1\n00:00:01,000 --> 00:00:03,000\nHELLO SUBTITLE\n",
+        ),
+        (
+            "talk.vtt",
+            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHELLO SUBTITLE\n",
+        ),
+    ] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, text).expect("write captions");
+        let captions = format!("mode = \"sidecar\"\npath = \"{}\"", file.display());
+        let cue =
+            cue_reaching_store(&clip, &dir.path().join(format!("{name}.out")), &captions).await;
+        assert_text_cue(cue, name);
+        assert_eq!(multiview_cli::caption_status::reason("in_a"), None);
+    }
+}
+
+/// A caption file that cannot be used is reported, and the picture carries on.
+#[tokio::test]
+async fn a_missing_caption_file_is_reported() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clip = dir.path().join("clip.mp4");
+    build_text_subtitle_clip(&clip, &dir.path().join("a.srt"), "mov_text", "mp4");
+    let captions = "mode = \"sidecar\"\npath = \"/nonexistent/private-name.srt\"";
+    let config = config_text(&clip, &dir.path().join("out/index.m3u8"), captions)
+        .replace("in_a", "missing_file");
+    let config = MultiviewConfig::load_from_toml(&config).expect("parse config");
+    let mut pipeline = Pipeline::build(&config).expect("build real pipeline");
+    let report = pipeline.run_for(10).await.expect("bounded real run");
+    assert_eq!(report.frames, 10);
+    assert_eq!(
+        multiview_cli::caption_status::reason("missing_file").as_deref(),
+        Some("the caption file could not be read")
+    );
 }
