@@ -35,7 +35,7 @@ use multiview_core::color::ColorInfo;
 
 use crate::blend::{over, LinearRgba, PremulRgba};
 use crate::error::{Error, Result};
-use crate::overlay::color_memo::{decode_table, with_encode_cache, EncodeCache};
+use crate::overlay::color_memo::{decode_table, with_encode_cache, DecodeTable, EncodeCache};
 use crate::overlay::text::{RasterizedGlyph, RasterizedRun};
 use crate::pipeline::{
     canvas_linear_to_output_yuv, tile_yuv_to_canvas_linear, CanvasColor, Nv12Image,
@@ -687,7 +687,7 @@ impl LinearCanvasBuffer {
             r: slot[0],
             g: slot[1],
             b: slot[2],
-            a: slot[3],
+            a: seeded_alpha(slot[3]),
         };
         let out = over(src, dst);
         *slot = [out.r, out.g, out.b, out.a];
@@ -931,7 +931,7 @@ fn blend_filled_rect(
                                 r: slot[0],
                                 g: slot[1],
                                 b: slot[2],
-                                a: slot[3],
+                                a: seeded_alpha(slot[3]),
                             },
                         );
                         *slot = [out.r, out.g, out.b, out.a];
@@ -1825,7 +1825,7 @@ fn bake_rect_band_into(
                         Some(lin) => lin,
                         None => tile_yuv_to_canvas_linear(y8, cb8, cr8, color, canvas)?,
                     };
-                    *slot = [lin[0], lin[1], lin[2], 1.0];
+                    *slot = [lin[0], lin[1], lin[2], UNTOUCHED];
                 }
             }
         }
@@ -1849,9 +1849,10 @@ fn bake_rect_band_into(
     // distinct pool slots (a busy slot is skipped with `try_lock`, never
     // waited on).
     let hint = usize::try_from(band_y0.saturating_sub(rect.y0) / 2).unwrap_or(0);
+    let reversible = table.is_some_and(DecodeTable::reversible);
     with_encode_cache(hint, canvas, |cache| {
         encode_band(
-            &buffer, band, band_y0, members, canvas, w, out_y, out_uv, cache,
+            &buffer, image, reversible, band, band_y0, members, canvas, w, out_y, out_uv, cache,
         )
     })?;
     if let Some(slot) = spare.filter(|_| buffer.pixels.capacity() <= MAX_SPARE_PIXELS) {
@@ -1864,12 +1865,29 @@ fn bake_rect_band_into(
     Ok(())
 }
 
+/// The alpha a band is seeded with. It means opaque, and marks a pixel that no
+/// primitive has blended yet: blending over an opaque pixel stores an opaque
+/// result, so the mark never survives a blend.
+const UNTOUCHED: f32 = -1.0;
+
+/// An accumulator alpha with the [`UNTOUCHED`] mark read as opaque.
+fn seeded_alpha(alpha: f32) -> f32 {
+    if alpha.to_bits() == UNTOUCHED.to_bits() {
+        1.0
+    } else {
+        alpha
+    }
+}
+
 /// Re-encode `band`'s member-covered 2×2 blocks of `buffer` into `out_y` /
-/// `out_uv` (rows rebased to `band_y0`), through the exact encode memo when
-/// one is available, otherwise the oracle.
+/// `out_uv` (rows rebased to `band_y0`). A pixel still exactly as decoded keeps
+/// its bytes; any other goes through the exact encode memo when one is
+/// available, otherwise the oracle.
 #[allow(clippy::too_many_arguments)]
 fn encode_band(
     buffer: &LinearCanvasBuffer,
+    image: &Nv12Image,
+    reversible: bool,
     band: DirtyRect,
     band_y0: u32,
     members: &[DirtyRect],
@@ -1895,9 +1913,16 @@ fn encode_band(
                 (x + 1, local_y + 1),
             ] {
                 let global_py = band_y0.saturating_add(local_py);
-                let premul = buffer
+                let mut premul = buffer
                     .pixel(px, global_py)
                     .unwrap_or(PremulRgba::TRANSPARENT);
+                if reversible && premul.a.to_bits() == UNTOUCHED.to_bits() {
+                    if let Some((y8, cb8, cr8)) = image.sample(px, global_py) {
+                        write_nv12_pixel(out_y, out_uv, w, px, local_py, [y8, cb8, cr8]);
+                        continue;
+                    }
+                }
+                premul.a = seeded_alpha(premul.a);
                 let straight = premul.unpremultiplied();
                 let lin = [straight.r, straight.g, straight.b];
                 let out = match cache.as_deref_mut() {

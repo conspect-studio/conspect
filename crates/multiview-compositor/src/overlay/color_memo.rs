@@ -15,6 +15,12 @@
 //! hit returns exactly what a fresh call would (exact by construction — no
 //! approximation, no re-derived math, no factorisation argument).
 //!
+//! The table build also checks, for every one of its 2^24 inputs, that encoding
+//! the decoded value gives the input back. Where that holds, a pixel no overlay
+//! changed keeps its bytes without being encoded ([`DecodeTable::reversible`]). A
+//! caption's box is mostly such pixels, and detailed video has far more distinct
+//! colours than the encode cache holds.
+//!
 //! # Memory (explicit, bounded)
 //!
 //! - [`DecodeTable`]: one dense table for **one** `(tile, canvas)` colour pair
@@ -56,6 +62,9 @@ pub struct DecodeTable {
     /// `None` when the oracle rejects this colour pair (unsupported axis):
     /// callers then use the oracle, which reports the same error.
     values: Option<Box<[[f32; 3]]>>,
+    /// Whether encoding every entry gives back the `(y8, cb8, cr8)` it was
+    /// decoded from (checked for all of them at build).
+    reversible: bool,
 }
 
 impl DecodeTable {
@@ -71,30 +80,42 @@ impl DecodeTable {
         let mut values = vec![[0.0_f32; 3]; DECODE_TABLE_ENTRIES].into_boxed_slice();
         // Each chunk is a whole number of 256-entry `y8` runs.
         let chunk = DECODE_TABLE_ENTRIES.div_ceil(workers.max(1)).div_ceil(256) * 256;
-        let ok = std::thread::scope(|scope| {
+        let parts = std::thread::scope(|scope| {
             let handles: Vec<_> = values
                 .chunks_mut(chunk)
                 .enumerate()
                 .map(|(part, slots)| {
-                    scope.spawn(move || -> Result<()> {
+                    scope.spawn(move || -> Result<bool> {
                         let base = part * chunk;
+                        let mut reversible = true;
                         for (offset, slot) in slots.iter_mut().enumerate() {
                             let key = base + offset;
                             let [_, cb8, cr8, y8] = u32::try_from(key).unwrap_or(0).to_be_bytes();
                             *slot = tile_yuv_to_canvas_linear(y8, cb8, cr8, tile, canvas)?;
+                            reversible = reversible
+                                && canvas_linear_to_output_yuv(*slot, canvas)? == [y8, cb8, cr8];
                         }
-                        Ok(())
+                        Ok(reversible)
                     })
                 })
                 .collect();
-            handles
+            // Join every worker, then take the parts only if all succeeded.
+            let joined: Vec<_> = handles
                 .into_iter()
-                .all(|handle| matches!(handle.join(), Ok(Ok(()))))
+                .map(std::thread::ScopedJoinHandle::join)
+                .collect();
+            joined
+                .into_iter()
+                .map(|part| part.ok()?.ok())
+                .collect::<Option<Vec<bool>>>()
         });
         Self {
             tile,
             canvas,
-            values: ok.then_some(values),
+            reversible: parts
+                .as_ref()
+                .is_some_and(|parts| parts.iter().all(|part| *part)),
+            values: parts.is_some().then_some(values),
         }
     }
 
@@ -106,6 +127,13 @@ impl DecodeTable {
             .as_deref()
             .and_then(|values| values.get(Self::index(y8, cb8, cr8)))
             .copied()
+    }
+
+    /// Whether encoding any value from this table gives back exactly the code
+    /// values it was decoded from.
+    #[must_use]
+    pub fn reversible(&self) -> bool {
+        self.reversible
     }
 
     /// Whether this table serves the `(tile, canvas)` colour pair.
