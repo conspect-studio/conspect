@@ -1442,7 +1442,9 @@ jobs:
           --test demand_production_shape
           --test decode_placement
           --test live_decode_chroma
+          --test live_hls_ad_break
           --test live_network_apply
+          --test live_stream_change
           --test streaming_ingest
           --test pipeline_ingest
           --test live_media_player_source

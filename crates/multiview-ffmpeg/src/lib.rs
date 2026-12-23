@@ -329,9 +329,9 @@ pub use decode_stream::{
 
 #[cfg(feature = "ffmpeg")]
 pub use demux::{
-    bounded_extradata, discard_unrouted_subtitles, open_device_input, stream_framing,
-    subtitle_tracks, video_stream_facts, CancelToken, DemuxOptions, Demuxer, HttpHeaders,
-    ReadPacket, StreamParams, SubtitleTrack, VideoStreamFacts, MAX_FACTS_EXTRADATA,
+    bounded_extradata, discard_unrouted_subtitles, open_device_input, program_streams,
+    stream_framing, subtitle_tracks, video_stream_facts, CancelToken, DemuxOptions, Demuxer,
+    HttpHeaders, ReadPacket, StreamParams, SubtitleTrack, VideoStreamFacts, MAX_FACTS_EXTRADATA,
 };
 
 #[cfg(feature = "ffmpeg")]

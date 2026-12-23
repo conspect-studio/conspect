@@ -1,0 +1,231 @@
+//! A live, encrypted HLS source with an ad break on other PIDs and an earlier
+//! clock, as the production feed of #734 has: the picture follows into the break
+//! and back, with at most two reconnects at each end. Feature `ffmpeg`.
+//!
+//! Encrypted on purpose: the engine's own segment fetcher declines such a
+//! playlist, so libav reads it, as it does in production.
+#![cfg(feature = "ffmpeg")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use multiview_cli::pipeline::Pipeline;
+use multiview_config::MultiviewConfig;
+
+const SEGMENT_S: u64 = 5;
+/// Segments of the break; the programme is on either side.
+const BREAK: std::ops::Range<u64> = 5..11;
+const SEGMENTS: u64 = 18;
+/// Segments listed at once.
+const WINDOW: u64 = 6;
+const KEY: [u8; 16] = *b"multiview-test-k";
+
+fn segment(path: &Path, n: u64) -> Vec<u8> {
+    let (colour, pid, at) = if BREAK.contains(&n) {
+        ("white", "0x200", 40 + (n - BREAK.start) * SEGMENT_S)
+    } else {
+        ("black", "0x100", 7_000 + n * SEGMENT_S)
+    };
+    let hex = |bytes: &[u8]| {
+        bytes.iter().fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+    };
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!(
+            "color={colour}:size=160x120:rate=25:duration={SEGMENT_S}"
+        ))
+        .args(["-c:v", "mpeg2video", "-g", "25", "-mpegts_start_pid", pid])
+        .args(["-output_ts_offset", &at.to_string(), "-f", "mpegts"])
+        .args([
+            "-encryption_key",
+            &hex(&KEY),
+            "-encryption_iv",
+            &hex(&[0; 16]),
+        ])
+        .arg(format!("crypto:{}", path.display()))
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(status.success());
+    std::fs::read(path).expect("read segment")
+}
+
+/// The live window `elapsed` after the start: a segment appears each time one
+/// would have played.
+fn playlist(elapsed: Duration) -> String {
+    // Only one segment ahead of the picture, the hard case: a new connection starts
+    // three back, before the break, when the break has only just begun.
+    let end = (1 + elapsed.as_secs() / SEGMENT_S).min(SEGMENTS);
+    let first = end.saturating_sub(WINDOW);
+    let crossed = |n: u64| u64::from(n > BREAK.start) + u64::from(n > BREAK.end);
+    let mut out = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{SEGMENT_S}\n\
+         #EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-DISCONTINUITY-SEQUENCE:{}\n\
+         #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x{:032x}\n",
+        crossed(first),
+        0
+    );
+    for n in first..end {
+        if n == BREAK.start || n == BREAK.end {
+            out.push_str("#EXT-X-DISCONTINUITY\n");
+        }
+        let _ = write!(out, "#EXTINF:{SEGMENT_S}.0,\n{n}.ts\n");
+    }
+    out
+}
+
+fn serve(listener: TcpListener, segments: Arc<Vec<Vec<u8>>>) {
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        while let Ok((mut socket, _)) = listener.accept() {
+            let segments = Arc::clone(&segments);
+            std::thread::spawn(move || {
+                let mut request = [0_u8; 4096];
+                let read = socket.read(&mut request).unwrap_or(0);
+                let head = String::from_utf8_lossy(request.get(..read).unwrap_or_default());
+                let path = head.split_whitespace().nth(1).unwrap_or("/");
+                let name = path.trim_start_matches('/').trim_end_matches(".ts");
+                let number = name.parse::<usize>();
+                let body = match (path, number) {
+                    ("/live.m3u8", _) => playlist(start.elapsed()).into_bytes(),
+                    ("/key.bin", _) => KEY.to_vec(),
+                    (_, Ok(n)) => segments.get(n).cloned().unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(&body);
+            });
+        }
+    });
+}
+
+/// Collects the log, which says when a source moved.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_picture_follows_an_hls_ad_break_there_and_back() {
+    const TICKS: u64 = 2_000; // 80 s @ 25 fps.
+    let log = Log::default();
+    let writer = log.clone();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .init();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let segments = (0..SEGMENTS)
+        .map(|n| segment(&dir.path().join(format!("{n}.ts")), n))
+        .collect();
+    let listener = TcpListener::bind("[::1]:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    serve(listener, Arc::new(segments));
+
+    let playlist = dir.path().join("out/index.m3u8");
+    let config = format!(
+        r##"
+schema_version = 1
+[canvas]
+width = 160
+height = 120
+fps = "25/1"
+pixel_format = "nv12"
+background = "#101014"
+[canvas.color]
+profile = "sdr-bt709-limited"
+[layout]
+kind = "grid"
+columns = ["1fr"]
+rows = ["1fr"]
+areas = ["a"]
+[[sources]]
+id = "ad_break"
+kind = "hls"
+url = "http://[::1]:{port}/live.m3u8"
+[[cells]]
+id = "cell_a"
+area = "a"
+[cells.source]
+input_id = "ad_break"
+[[outputs]]
+kind = "hls"
+path = "{}"
+codec = "mpeg2video"
+segment_ms = 1000
+"##,
+        playlist.display()
+    );
+    let config = MultiviewConfig::load_from_toml(&config).expect("config");
+    let mut pipeline = Pipeline::build(&config).expect("pipeline");
+    let report = pipeline.run_for(TICKS).await.expect("run");
+    assert_eq!(report.frames, TICKS);
+
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(dir.path().join("out/program.ts"))
+        .args(["-vf", "crop=80:40:40:20,signalstats,metadata=print:file=-"])
+        .args(["-an", "-f", "null", "-"])
+        .output()
+        .expect("spawn ffmpeg signalstats");
+    let mut shown: Vec<(bool, usize)> = Vec::new();
+    for bright in String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            line.split("signalstats.YAVG=")
+                .nth(1)?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .map(|luma| luma > 120.0)
+    {
+        match shown.last_mut() {
+            Some((last, frames)) if *last == bright => *frames += 1,
+            _ => shown.push((bright, 1)),
+        }
+    }
+    let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let moves: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("the picture moved"))
+        .collect();
+    let summary = format!("(break shown, frames): {shown:?}; moves: {moves:#?}");
+    assert!(
+        matches!(shown.as_slice(), [(false, _), (true, 400..), (false, _)]),
+        "into the break once and back once; {summary}"
+    );
+    assert!(
+        (2..=4).contains(&moves.len()),
+        "one or two reconnects at each end; {summary}"
+    );
+}

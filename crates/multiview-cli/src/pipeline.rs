@@ -20845,15 +20845,17 @@ fn ingest_loop(plan: &IngestPlan, stop: &AtomicBool) {
         }
         let started = Instant::now();
         plan.store.begin_timeline();
-        match open_and_stream(plan, tag, stop, &mut timeline) {
+        let ended = open_and_stream(plan, tag, stop, &mut timeline);
+        match &ended {
             Ok(()) => {}
             Err(reason) => {
-                tracing::warn!(source = %plan.id, reason = %multiview_ffmpeg::sanitize_line(&reason), "ingest stream ended/errored");
+                tracing::warn!(source = %plan.id, reason = %multiview_ffmpeg::sanitize_line(reason), "ingest stream ended/errored");
             }
         }
         // How long THIS connection streamed (before any backoff) — feeds the
         // healthy-reset decision below.
         let ran_for = started.elapsed();
+        timeline.ended(ended.as_ref().err().map(String::as_str), ran_for);
         if !plan.live || stop.load(Ordering::Acquire) {
             // A finite source has played out (its tile now holds its last-good
             // frame forever); a stop was requested. Either way, this thread ends.
@@ -21736,11 +21738,22 @@ struct SourceTimeline {
     start: MediaTime,
     /// The latest picture of any connection.
     latest: Option<MediaTime>,
+    /// Open HLS at its newest segment (see [`Self::ended`]).
+    at_edge: bool,
 }
 
 impl SourceTimeline {
     /// Longer than a caption can lie ahead of the picture it arrived beside.
     const GAP: MediaTime = MediaTime::from_nanos(60_000_000_000);
+
+    /// A connection ended for `reason` after `ran_for`. libav opens a live HLS
+    /// playlist three segments back, which can be before the point where the
+    /// picture moved (#734): the source would play up to it and reconnect again.
+    /// So when a connection made shortly before ends that way, the next one opens
+    /// at the newest segment, which is past that point.
+    fn ended(&mut self, reason: Option<&str>, ran_for: Duration) {
+        self.at_edge = reason == Some(MovedPicture::REASON) && ran_for < INGEST_RECONNECT_HEALTHY;
+    }
 
     /// A new connection is opening.
     fn connect(&mut self) {
@@ -22051,6 +22064,9 @@ fn open_and_stream(
     // instead of hanging this decode thread on open or a blocking read (#45).
     let mut opts = ingest_open_options(&plan.location);
     plan.http_headers.apply(&mut opts);
+    if timeline.at_edge && is_hls_location(&plan.location) {
+        opts.set("live_start_index", "-1");
+    }
     // Kept alive for this connection: the loopback server libav reads from.
     let mut hls_fetcher: Option<crate::hls_fetch::HlsFetcher> = None;
     let mut hls_event_bridge = None;
@@ -22444,6 +22460,8 @@ fn open_and_stream(
         None
     };
     let track_arrival = managed.is_some();
+    let live = plan.live;
+    let mut moved = MovedPicture::beside(&multiview_ffmpeg::program_streams(&input), stream_index);
     let reader = spawn_packet_reader(&plan.id, READ_AHEAD_PACKETS, move || {
         let mut packet = ffmpeg::codec::packet::Packet::empty();
         match packet.read(&mut input) {
@@ -22464,6 +22482,7 @@ fn open_and_stream(
             Ok(()) if packet.stream() == stream_index || Some(packet.stream()) == sub_index => {
                 last_device_frame = Instant::now();
                 if packet.stream() == stream_index {
+                    moved.ours();
                     video_fence = video_fence.saturating_add(1);
                     if let (Some(writer), Some(bytes)) = (tap_writer.as_mut(), packet.data()) {
                         writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
@@ -22476,6 +22495,9 @@ fn open_and_stream(
                 )))
             }
             Ok(()) => {
+                if live && moved.other(&input, &packet) {
+                    return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
+                }
                 if let Some(&(kind, tb, pid)) = metadata_streams.get(&packet.stream()) {
                     if let Some(bytes) = packet.data() {
                         let evidence = crate::event_journal::DemuxPacket {
@@ -23844,6 +23866,93 @@ impl PtsWallClock {
             Some((_, base_pts)) => pts.saturating_sub(base_pts),
             None => MediaTime::ZERO,
         }
+    }
+}
+
+/// Notices when a live stream stops sending the picture on the video stream it
+/// opened with and sends it on another, as an ad break with its own PIDs does
+/// (#734). The decoder, scaler and timeline are all bound to one stream, so the
+/// connection ends and the reconnect opens the stream that is there.
+#[derive(Debug, Default)]
+struct MovedPicture {
+    /// Media time other video streams have sent since ours last did, in ns.
+    span_ns: i64,
+    /// Each other video stream seen since then, with its last timestamp in ns.
+    last: Vec<(usize, i64)>,
+    /// Streams of other programs there when the source opened: other channels of
+    /// the same multiplex, never where our picture went.
+    others: Vec<usize>,
+}
+
+impl MovedPicture {
+    /// Watch over stream `ours` of an input that opened with `programs`.
+    fn beside(programs: &[Vec<usize>], ours: usize) -> Self {
+        let has_ours = |program: &&Vec<usize>| program.contains(&ours);
+        let others = if programs.iter().any(|program| has_ours(&program)) {
+            programs
+                .iter()
+                .filter(|program| !has_ours(program))
+                .flatten()
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            others,
+            ..Self::default()
+        }
+    }
+
+    /// Why the connection ended.
+    const REASON: &str = "the picture moved to another stream; reconnecting to it";
+    /// How much of another stream it takes. Streams of one source arrive
+    /// interleaved, so ours is never this far behind while it is still sent.
+    const AFTER_NS: i64 = 4_000_000_000;
+    /// A longer step between two packets is a jump, not elapsed media.
+    const STEP_NS: i64 = 1_000_000_000;
+
+    /// Our own video stream sent a packet.
+    fn ours(&mut self) {
+        self.span_ns = 0;
+        self.last.clear();
+    }
+
+    /// A packet of another stream arrived: whether the picture has moved.
+    fn other(
+        &mut self,
+        input: &ffmpeg::format::context::Input,
+        packet: &ffmpeg::codec::packet::Packet,
+    ) -> bool {
+        let Some(stream) = input
+            .stream(packet.stream())
+            .filter(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
+        else {
+            return false;
+        };
+        let time_base = multiview_ffmpeg::from_ff_rational(stream.time_base());
+        packet
+            .dts()
+            .or_else(|| packet.pts())
+            .and_then(|ticks| ticks_to_ns(ticks, time_base))
+            .is_some_and(|at| self.video(packet.stream(), at))
+    }
+
+    /// Another video stream reached `at_ns`: whether the picture has moved.
+    fn video(&mut self, index: usize, at_ns: i64) -> bool {
+        if self.others.contains(&index) {
+            return false;
+        }
+        if let Some((_, last)) = self.last.iter_mut().find(|(other, _)| *other == index) {
+            let step = at_ns.saturating_sub(*last);
+            if (0..=Self::STEP_NS).contains(&step) {
+                self.span_ns = self.span_ns.saturating_add(step);
+            }
+            *last = at_ns;
+        } else {
+            self.last.push((index, at_ns));
+        }
+        self.span_ns >= Self::AFTER_NS
     }
 }
 
@@ -27301,6 +27410,52 @@ mod eng2_timeline_tests {
     use multiview_input::normalize::{PtsNormalizer, WrapBits};
 
     use super::timeline_pts;
+
+    #[test]
+    fn a_picture_has_moved_only_when_ours_stops_and_another_carries_on() {
+        const MS: i64 = 1_000_000;
+        let frames = |from: i64| (0..200).map(move |n| from + n * 40 * MS);
+        // Two programs side by side: ours keeps arriving.
+        let mut moved = super::MovedPicture::default();
+        for at in frames(0) {
+            moved.ours();
+            assert!(!moved.video(3, at));
+        }
+        // Ours stops: noticed at the 100th 40 ms step, 4 s of the other stream.
+        let noticed = frames(8_000 * MS).position(|at| moved.video(3, at));
+        assert_eq!(noticed, Some(99));
+        // Jumps in the other stream's clock are not elapsed time.
+        let mut moved = super::MovedPicture::default();
+        for n in 0..500 {
+            assert!(!moved.video(3, n * 90_000 * MS));
+        }
+        // Another channel of the same multiplex is not where ours went; a stream
+        // that appeared since, or one of our own program, is.
+        let programs = [vec![0, 1, 2], vec![3, 4]];
+        for (index, expected) in [(3, None), (2, Some(100)), (7, Some(100))] {
+            let mut moved = super::MovedPicture::beside(&programs, 0);
+            let noticed = frames(0).position(|at| moved.video(index, at));
+            assert_eq!(noticed, expected, "stream {index}");
+        }
+    }
+
+    #[test]
+    fn only_a_picture_that_moved_again_soon_reopens_at_the_live_edge() {
+        use std::time::Duration;
+        let moved = Some(super::MovedPicture::REASON);
+        let (soon, long) = (Duration::from_secs(5), Duration::from_secs(300));
+        let mut timeline = super::SourceTimeline::default();
+        for (reason, ran_for, at_edge) in [
+            (moved, long, false),
+            (moved, soon, true),
+            (moved, long, false),
+            (Some("connection refused"), soon, false),
+            (None, soon, false),
+        ] {
+            timeline.ended(reason, ran_for);
+            assert_eq!(timeline.at_edge, at_edge, "{reason:?} after {ran_for:?}");
+        }
+    }
 
     /// Each connection continues the source's timeline well past the last picture
     /// of the one before, whatever its own timestamps are.

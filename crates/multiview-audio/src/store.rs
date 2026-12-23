@@ -1399,22 +1399,29 @@ impl EpochLog {
     /// it, with a small margin. An anchor outside every span is usually not on
     /// another clock: it can be older than this connection's first audio (video
     /// anchored long ago and has been healthy since) or newer than the audio
-    /// decoded so far (audio reads behind video). So it belongs to the nearest
-    /// end: before all spans the oldest, otherwise the newest.
+    /// decoded so far (audio reads behind video). So it belongs to the span it is
+    /// nearest to, the latest on a tie. Audio that moves to a clock far away
+    /// leaves the anchor with the span it already had (#734).
     fn epoch_of(&self, raw_ns: i64) -> Option<u64> {
-        let inside = self.epochs.iter().rev().find(|e| {
-            raw_ns >= e.min_ns.saturating_sub(EPOCH_MARGIN_NS)
-                && raw_ns <= e.max_ns.saturating_add(EPOCH_MARGIN_NS)
-        });
-        let before_all = self.epochs.iter().all(|e| raw_ns < e.min_ns);
+        let outside = |e: &Epoch| {
+            let before = e.min_ns.saturating_sub(raw_ns);
+            let after = raw_ns.saturating_sub(e.max_ns);
+            before.max(after).max(0)
+        };
+        // The picture can be unwrapped onto another 33-bit cycle than the audio
+        // (#602), so nearness ignores whole cycles.
+        let apart = |e: &Epoch| {
+            let to =
+                |edge: i64| wrap_reduce_ns(i128::from(raw_ns) - i128::from(edge)).unsigned_abs();
+            to(e.min_ns).min(to(e.max_ns))
+        };
+        let inside = self
+            .epochs
+            .iter()
+            .rev()
+            .find(|e| outside(e) <= EPOCH_MARGIN_NS);
         inside
-            .or_else(|| {
-                if before_all {
-                    self.epochs.front()
-                } else {
-                    self.epochs.back()
-                }
-            })
+            .or_else(|| self.epochs.iter().rev().min_by_key(|e| apart(e)))
             .map(|e| e.id)
     }
 }
@@ -2375,6 +2382,60 @@ mod resync_tests {
     impl Drop for StopOnExit<'_> {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// #734: audio opens after the picture last anchored, then moves to a clock
+    /// that starts far lower. The old anchor says nothing about the new clock, so
+    /// it must not place the new audio thousands of seconds in the past.
+    #[test]
+    fn an_anchor_older_than_the_audio_does_not_follow_it_onto_a_lower_clock() {
+        const S: i64 = 1_000_000_000;
+        let mut epochs = super::EpochLog::default();
+        let mut anchors = super::AnchorMap::new(48_000, 30 * 48_000);
+        anchors.observe(Some(super::PtsAnchor {
+            generation: 1,
+            out0_ns: 100 * S,
+            raw_pts0_ns: 7_000 * S,
+        }));
+        let cursor = 110 * 48_000;
+        let first = epochs.push(7_010 * S, 7_011 * S);
+        let on_time = super::Mapped::Video(110 * 48_000);
+        assert_eq!(anchors.map(7_010 * S, first, &epochs, cursor), on_time);
+
+        let second = epochs.push(40 * S, 41 * S);
+        assert_ne!(second, first);
+        assert_eq!(
+            anchors.map(40 * S, second, &epochs, cursor),
+            super::Mapped::None,
+            "no picture has anchored the new clock yet"
+        );
+        assert_eq!(anchors.map(7_010 * S, first, &epochs, cursor), on_time);
+
+        // The picture anchors the new clock: its audio is placed.
+        anchors.observe(Some(super::PtsAnchor {
+            generation: 2,
+            out0_ns: 111 * S,
+            raw_pts0_ns: 40 * S,
+        }));
+        assert_eq!(
+            anchors.map(40 * S, second, &epochs, cursor),
+            super::Mapped::Video(111 * 48_000)
+        );
+    }
+
+    /// As above when the demuxer unwrapped the picture onto a later 33-bit cycle
+    /// than the audio (#602): each anchor still goes with its own clock.
+    #[test]
+    fn an_anchor_on_another_wrap_cycle_goes_to_the_span_of_its_own_clock() {
+        const S: i64 = 1_000_000_000;
+        let mut epochs = super::EpochLog::default();
+        let first = epochs.push(7_010 * S, 7_011 * S);
+        let second = epochs.push(40 * S, 41 * S);
+        for cycles in [-3, -1, 1, 3] {
+            let picture = |raw_s: i64| raw_s * S + cycles * super::TS_WRAP_NS;
+            assert_eq!(epochs.epoch_of(picture(7_000)), Some(first), "{cycles}");
+            assert_eq!(epochs.epoch_of(picture(43)), Some(second), "{cycles}");
         }
     }
 
