@@ -16,9 +16,16 @@ The projection that runs on the output clock's thread looked for black, frozen a
 - **Offline the detection stays in line,** so a render gives the same result every time. There is no live clock to protect.
 - **The rules do not change:** thresholds, zones, dwell, debounce, and black before frozen before silent. The same detector code runs, only its input and its thread differ.
 
+## Sources that come and go
+
+The detector used to copy the lists of pictures and audio when the run started. A source added later was never checked, and an edited one was checked against its old audio.
+
+- Pictures come with each frame, so they are always current.
+- Audio is looked up at each tick in the program bus's own list, which follows sources added, edited and removed. A run without program audio has no such list. There only the sources of the start are checked for silence.
+
 ## What happens when it falls behind
 
-- Dwell runs on output time, so a skipped tick does not shorten or lengthen it. Freeze compares the pictures it did see. Silence needs neighbouring ticks and gathers no evidence over a gap, as before with repeated frames.
+- Dwell runs on output time, so a skipped tick does not shorten or lengthen it. Freeze compares the pictures it did see. Silence needs neighbouring ticks and gathers no evidence over a gap, as before with repeated frames. So if detection took longer than a tick all the time, a silent source would never be reported. It is far from that: about 5 ms for 3840x2160 against 16 to 40 ms.
 - The last verdict stays, as it does for repeated frames. After two seconds without a new one a warning is logged, once per stall. The verdict is not cleared: that would report a black source as healthy.
 - A verdict only counts for sources that are in the frame.
 - Pictures held at most: one tick queued, one in work, and the previous picture of each source, which freeze needs anyway.

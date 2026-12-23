@@ -471,7 +471,7 @@ impl AudioControlHandle {
     }
 
     /// Secondary source read: only peek, never move the program consumer.
-    #[cfg(feature = "ffmpeg")]
+    #[cfg(any(feature = "ffmpeg", feature = "overlay"))]
     pub(crate) fn source_store(&self, id: &str) -> Option<Arc<AudioStore>> {
         self.sources.load().get(id).cloned()
     }
