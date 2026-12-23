@@ -85,6 +85,8 @@ use crate::rendition_workers::{
 };
 use multiview_compositor::blend::LinearRgba;
 use multiview_compositor::pipeline::{CanvasColor, Nv12Image};
+#[cfg(feature = "overlay")]
+use multiview_config::schema::CaptionSelector;
 #[cfg(feature = "rist")]
 use multiview_config::{lower_rist_url, RistOptions};
 use multiview_config::{MultiviewConfig, Output, Source, SourceKind, SrtBackend, SrtOptions};
@@ -3228,7 +3230,7 @@ struct IngestPlan {
     /// Phase 2 + SUR-3c). `None` ⇒ this source carries no in-container subtitle
     /// decode. Only built under `overlay` (the burn-in renderer consumes cues).
     #[cfg(feature = "overlay")]
-    incontainer_sub: Option<InContainerSubRoute>,
+    caption_route: Option<CaptionRoute>,
     /// An optional **embedded CEA-608 route**: the `cc_dec` field/channel + the
     /// per-source cue store. When present, the video ingest loop pulls the
     /// `AV_FRAME_DATA_A53_CC` side data off each decoded video frame and feeds it
@@ -3311,7 +3313,7 @@ struct IngestPlan {
 impl IngestPlan {
     /// Where captions decoded from this source's own stream go, if it has any.
     fn caption_store(&self) -> Option<&Arc<crate::captions::CueStore>> {
-        self.incontainer_sub
+        self.caption_route
             .as_ref()
             .map(|route| &route.store)
             .or_else(|| self.embedded_cc.as_ref().map(|route| &route.store))
@@ -3444,14 +3446,15 @@ fn resolve_aes67_source(
     Ok((session, group))
 }
 
-/// The in-container subtitle route stashed on an [`IngestPlan`]: what the
-/// operator asked for and where decoded cues go. The track itself is chosen each
+/// The caption route stashed on an [`IngestPlan`] for a subtitle track inside the
+/// source or a caption file beside it: what the operator asked for and where cues
+/// go. The track or file is opened each
 /// time the source opens (see [`open_caption_track`]), because a live stream can
 /// return from a reconnect with different tracks.
 #[cfg(feature = "overlay")]
-struct InContainerSubRoute {
+struct CaptionRoute {
     /// The source's caption setting.
-    selector: multiview_config::schema::CaptionSelector,
+    selector: CaptionSelector,
     /// The lock-free store the decoded cues (bitmap or text) are published into.
     store: Arc<crate::captions::CueStore>,
 }
@@ -13931,18 +13934,15 @@ impl LiveIngestSpawner {
                             next.insert(id.clone(), Arc::clone(&store));
                             next
                         });
-                    } else if matches!(
-                        selector,
-                        multiview_config::schema::CaptionSelector::EmbeddedCc { .. }
-                    ) {
+                    } else if matches!(selector, CaptionSelector::EmbeddedCc { .. }) {
                         let reason = crate::caption_status::field_reason();
                         crate::caption_status::record(&id, lifecycle, Some(reason));
-                    } else if crate::captions::incontainer_selector_active(&source.kind, selector) {
+                    } else if crate::captions::route_active(&source.kind, selector) {
                         let store = existing
                             .clone()
                             .unwrap_or_else(|| Arc::new(crate::captions::CueStore::new()));
                         store.begin_generation(generation);
-                        plan.incontainer_sub = Some(InContainerSubRoute {
+                        plan.caption_route = Some(CaptionRoute {
                             selector: selector.clone(),
                             store: Arc::clone(&store),
                         });
@@ -13981,7 +13981,7 @@ impl LiveIngestSpawner {
                 }) {
                     tracing::warn!(%id, %error, "caption reader spawn failed; video continues");
                 }
-            } else if plan.embedded_cc.is_none() && plan.incontainer_sub.is_none() {
+            } else if plan.embedded_cc.is_none() && plan.caption_route.is_none() {
                 crate::caption_status::nothing_connected(&source, lifecycle);
                 // An edited source with captions off must not retain its former
                 // layer, even if the old selected picture is still held.
@@ -17951,7 +17951,7 @@ fn ingest_plan_for(
         tap: Some(crate::passthrough_tap::source_tap(&source.id)),
         live,
         #[cfg(feature = "overlay")]
-        incontainer_sub: None,
+        caption_route: None,
         #[cfg(feature = "overlay")]
         embedded_cc: None,
         canvas_color,
@@ -18371,7 +18371,7 @@ fn build_media_player_boot_with_state(
             // its own loop/hold lifecycle.
             live: false,
             #[cfg(feature = "overlay")]
-            incontainer_sub: None,
+            caption_route: None,
             #[cfg(feature = "overlay")]
             embedded_cc: None,
             canvas_color,
@@ -18689,25 +18689,22 @@ fn wire_source_captions(
             caption_stores.insert(source.id.clone(), Arc::clone(&store));
             plan.embedded_cc = Some(EmbeddedCcRoute { channel, store });
             tracing::info!(source = %source.id, "native embedded CEA-608 caption route wired");
-        } else if matches!(
-            selector,
-            multiview_config::schema::CaptionSelector::EmbeddedCc { .. }
-        ) {
+        } else if matches!(selector, CaptionSelector::EmbeddedCc { .. }) {
             let reason = crate::caption_status::field_reason();
             crate::caption_status::record(&source.id, plan.lifecycle, Some(reason));
         }
     }
 
-    // In-container subtitle path: a muxed subtitle track is decoded on THIS
-    // source's video-ingest thread, beside the video packets. Only the store is
-    // made here; the track is chosen when the source opens.
-    if crate::captions::incontainer_selector_active(&source.kind, selector)
+    // A subtitle track inside the source, or a caption file beside it: read on
+    // THIS source's video-ingest thread, beside the video packets. Only the store
+    // is made here; the track or file is opened when the source is.
+    if crate::captions::route_active(&source.kind, selector)
         && !caption_stores.contains_key(&source.id)
     {
         let store = Arc::new(crate::captions::CueStore::new());
         store.begin_generation(plan.lifecycle);
         caption_stores.insert(source.id.clone(), Arc::clone(&store));
-        plan.incontainer_sub = Some(InContainerSubRoute {
+        plan.caption_route = Some(CaptionRoute {
             selector: selector.clone(),
             store,
         });
@@ -22307,11 +22304,13 @@ fn open_and_stream(
         declared_fps,
     );
 
-    // Choose this connection's subtitle track and open its decoder. Its packets
-    // are pumped beside the video packets below. No track or no decoder leaves
-    // the picture alone.
+    // Choose this connection's subtitle track and open its decoder, or read the
+    // source's caption file. Both are fed to the store beside the video packets
+    // below. When neither can be used the picture is left alone.
     #[cfg(feature = "overlay")]
     let mut caption_track = open_caption_track(plan, &input);
+    #[cfg(feature = "overlay")]
+    let mut caption_file = open_caption_file(plan);
     #[cfg(feature = "overlay")]
     let sub_index = caption_track.as_ref().map(|track| track.stream_index);
     #[cfg(not(feature = "overlay"))]
@@ -22576,6 +22575,9 @@ fn open_and_stream(
             if let Some(store) = plan.caption_store() {
                 let raw_ns = decoded.raw_pts.and_then(|raw| ticks_to_ns(raw, time_base));
                 cue_clock.picture(raw_ns, pts, store, plan.lifecycle);
+                if let Some(cues) = caption_file.as_mut() {
+                    cues.publish_near(pts, timeline.start, store, plan.lifecycle);
+                }
             }
             // Embedded CEA-608: feed this frame's A53 cc-data side data (extracted
             // off the RAW decoded frame before NV12 conversion) to `cc_dec`,
@@ -23605,6 +23607,28 @@ fn discard_unrouted_subtitle_streams(
     }
 }
 
+/// Read the caption file `plan`'s source names, if it names one. A file that
+/// cannot be used is reported to the operator and leaves the picture alone.
+#[cfg(feature = "overlay")]
+fn open_caption_file(plan: &IngestPlan) -> Option<crate::captions::FileCues> {
+    let route = plan.caption_route.as_ref()?;
+    let CaptionSelector::Sidecar { path } = &route.selector else {
+        return None;
+    };
+    match crate::captions::FileCues::read(std::path::Path::new(path)) {
+        Ok(cues) => {
+            crate::caption_status::record(&plan.id, plan.lifecycle, None);
+            tracing::info!(source = %plan.id, cues = cues.len(), "caption file opened");
+            Some(cues)
+        }
+        Err(reason) => {
+            tracing::warn!(source = %plan.id, reason, "caption file not used");
+            crate::caption_status::record(&plan.id, plan.lifecycle, Some(reason.to_owned()));
+            None
+        }
+    }
+}
+
 /// Choose the subtitle track `plan`'s caption setting asks for in the opened
 /// `input` and build its decoder. `None` when the source has no such route, the
 /// track is not there, or it cannot be decoded; the reason is recorded for the
@@ -23614,7 +23638,10 @@ fn open_caption_track(
     plan: &IngestPlan,
     input: &ffmpeg::format::context::Input,
 ) -> Option<CaptionTrack> {
-    let route = plan.incontainer_sub.as_ref()?;
+    let route = plan
+        .caption_route
+        .as_ref()
+        .filter(|route| !matches!(route.selector, CaptionSelector::Sidecar { .. }))?;
     let report = |reason| crate::caption_status::record(&plan.id, plan.lifecycle, reason);
     let tracks = multiview_ffmpeg::subtitle_tracks(input);
     let (track, source) = match crate::captions::choose_track(&route.selector, &tracks) {
@@ -23664,7 +23691,7 @@ fn pump_incontainer_sub(
     clock: &mut crate::captions::CueClock,
     packet: &ffmpeg::codec::packet::Packet,
 ) {
-    let (Some(route), Some(track)) = (plan.incontainer_sub.as_ref(), track) else {
+    let (Some(route), Some(track)) = (plan.caption_route.as_ref(), track) else {
         return;
     };
     if packet.stream() != track.stream_index {
@@ -29216,7 +29243,7 @@ mod media_player_loop_tests {
             tap: None,
             live: false,
             #[cfg(feature = "overlay")]
-            incontainer_sub: None,
+            caption_route: None,
             #[cfg(feature = "overlay")]
             embedded_cc: None,
             canvas_color: super::CanvasColor::default(),
@@ -29391,7 +29418,7 @@ mod media_player_loop_tests {
             tap: None,
             live: false,
             #[cfg(feature = "overlay")]
-            incontainer_sub: None,
+            caption_route: None,
             #[cfg(feature = "overlay")]
             embedded_cc: None,
             canvas_color: super::CanvasColor::default(),
@@ -29510,7 +29537,7 @@ mod media_player_loop_tests {
             tap: None,
             live: false,
             #[cfg(feature = "overlay")]
-            incontainer_sub: None,
+            caption_route: None,
             #[cfg(feature = "overlay")]
             embedded_cc: None,
             canvas_color: super::CanvasColor::default(),

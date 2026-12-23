@@ -98,9 +98,14 @@ present but blank. Picture and sound are not affected.
 Caption tracks inside a stream are read from files and from `ts` and `srt` sources. The track is chosen
 each time the source connects, so a stream that reconnects with other tracks is followed. On `track`,
 the id is a language tag (`eng`) or a transport-stream PID (`pid:0x812`). A track added while the source
-stays connected is not picked up until it reconnects. `rtsp` and `rtmp` sources, and a source's own
-`sidecar` file, are not read yet ([#1039](https://github.com/conspect-studio/conspect/issues/1039));
-choosing a track or file there is reported as above.
+stays connected is not picked up until it reconnects. Tracks in `rtsp` and `rtmp` sources are not
+read yet ([#1039](https://github.com/conspect-studio/conspect/issues/1039)); choosing one is reported as
+above.
+
+A `sidecar` file (`.vtt` or `.webvtt`, otherwise read as SRT; UTF-8, at most 8 MiB) works on `file`
+sources. Its times count from the first picture of the clip. It is read again each time the source
+starts, on the engine host, so the engine's user must be able to read it. A live source has no agreed
+start for the file's times to count from, so a file chosen there is reported instead.
 
 The caption decode lives in **`multiview-ffmpeg`** behind the `ffmpeg` feature, wrapped in safe RAII
 like the rest of the libav surface.
@@ -211,7 +216,7 @@ language = "eng"         # optional preference used by `auto`
 | `teletext_page` | `libzvbi_teletextdec` on the teletext PID, decoding the given `page`. | 1 |
 | `track` | A discovered `CaptionTrack` id (DVB-sub PID, HLS rendition, mov_text track). | 2, 4, 6 |
 | `embedded_cc` | `cc_dec` over the video A53 side data, the given 608 `field` (CC1–CC4). A 708 `service:N` is refused (the linked `cc_dec` has no 708 service text decode). | 3 |
-| `sidecar` | An external SRT/WebVTT file (existing `--subtitles`). | 5 |
+| `sidecar` | An external SRT/WebVTT file beside a `file` source. The older `--subtitles` option is separate. | 5 |
 
 `auto` is intentionally conservative: it never promotes a *declared-but-silent* track over one actually
 producing cues, and a tile with no resolvable caption source simply shows none.

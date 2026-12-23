@@ -2100,19 +2100,10 @@ async fn run_software_until_ctrl_c(
 /// is chosen by the extension (`.vtt`/`.webvtt` ⇒ `WebVTT`, otherwise `SubRip`).
 #[cfg(feature = "ffmpeg")]
 fn load_subtitles(path: &Path) -> anyhow::Result<multiview_overlay::subtitle::CueTrack> {
-    use multiview_overlay::subtitle::CueTrack;
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading subtitles {}", path.display()))?;
-    let is_vtt = path
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|e| e.eq_ignore_ascii_case("vtt") || e.eq_ignore_ascii_case("webvtt"));
-    let track = if is_vtt {
-        CueTrack::parse_vtt(&text)
-    } else {
-        CueTrack::parse_srt(&text)
-    }
-    .with_context(|| format!("parsing subtitles {}", path.display()))?;
+    let track = multiview_cli::captions::parse_caption_file(path, &text)
+        .with_context(|| format!("parsing subtitles {}", path.display()))?;
     Ok(track)
 }
 

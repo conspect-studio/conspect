@@ -643,6 +643,130 @@ pub fn incontainer_caption_source(
     }
 }
 
+/// Whether captions for this source and setting are read while its pictures are
+/// decoded: a track inside the source ([`incontainer_selector_active`]), or a
+/// caption file beside a `file` source. A live source has no agreed start that a
+/// file's times could count from.
+#[must_use]
+pub fn route_active(kind: &multiview_config::SourceKind, selector: &CaptionSelector) -> bool {
+    incontainer_selector_active(kind, selector)
+        || matches!(
+            (kind, selector),
+            (
+                multiview_config::SourceKind::File { .. },
+                CaptionSelector::Sidecar { .. }
+            )
+        )
+}
+
+/// Parse a caption file's `text`: `WebVTT` for a `.vtt` or `.webvtt` name,
+/// otherwise `SubRip`.
+///
+/// # Errors
+/// When a cue's timing line is malformed.
+pub fn parse_caption_file(
+    path: &std::path::Path,
+    text: &str,
+) -> multiview_overlay::Result<multiview_overlay::subtitle::CueTrack> {
+    use multiview_overlay::subtitle::CueTrack;
+    let is_vtt = path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("vtt") || e.eq_ignore_ascii_case("webvtt"));
+    if is_vtt {
+        CueTrack::parse_vtt(text)
+    } else {
+        CueTrack::parse_srt(text)
+    }
+}
+
+/// The cues of a caption file, handed to the store as the pictures reach them:
+/// the store holds only a few at a time.
+#[derive(Debug)]
+pub struct FileCues {
+    /// In start order, counted from the start of the source.
+    cues: std::collections::VecDeque<multiview_overlay::subtitle::Cue>,
+}
+
+impl FileCues {
+    /// The largest caption file read.
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    /// How far ahead of the picture a cue is published.
+    const AHEAD_NS: i64 = 2_000_000_000;
+
+    /// Read and parse `path`.
+    ///
+    /// # Errors
+    /// An operator-facing reason. It never quotes the file or its path.
+    pub fn read(path: &std::path::Path) -> Result<Self, &'static str> {
+        use std::io::Read as _;
+        const UNREADABLE: &str = "the caption file could not be read";
+        // Only a regular file: opening a pipe would wait for its writer.
+        let facts = std::fs::metadata(path).map_err(|_| UNREADABLE)?;
+        if !facts.is_file() {
+            return Err("the caption file is not a regular file");
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(Self::MAX_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(|_| UNREADABLE)?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > Self::MAX_BYTES {
+            return Err("the caption file is larger than 8 MiB");
+        }
+        let text = String::from_utf8(bytes).map_err(|_| "the caption file is not UTF-8 text")?;
+        let track = parse_caption_file(path, &text)
+            .map_err(|_| "the caption file has a timing line that cannot be read")?;
+        if track.is_empty() {
+            return Err("the caption file has no captions");
+        }
+        Ok(Self {
+            cues: track.cues().to_vec().into(),
+        })
+    }
+
+    /// How many cues are still to be published.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cues.len()
+    }
+
+    /// Whether every cue has been published.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cues.is_empty()
+    }
+
+    /// Publish the cues due by the picture shown at `now`, on a timeline where
+    /// the source starts at `start`.
+    pub fn publish_near(
+        &mut self,
+        now: MediaTime,
+        start: MediaTime,
+        store: &CueStore,
+        generation: u64,
+    ) {
+        let due = now
+            .saturating_sub(start)
+            .as_nanos()
+            .saturating_add(Self::AHEAD_NS);
+        while self
+            .cues
+            .front()
+            .is_some_and(|cue| cue.start.as_nanos() <= due)
+        {
+            let Some(cue) = self.cues.pop_front() else {
+                break;
+            };
+            let (from, to) = (cue.start, cue.end);
+            // A cue with no lines or no duration has nothing to show.
+            if let Ok(cue) = CaptionCue::try_text(from, to, cue.lines, None) {
+                let cue = cue.shifted_by(start.as_nanos());
+                publish_window_cues_for_generation(store, generation, vec![cue]);
+            }
+        }
+    }
+}
+
 /// Choose the subtitle track `selector` asks for among a stream's `tracks`.
 ///
 /// `track` names a language tag, or a transport-stream PID as `pid:0x812` (or
@@ -2203,6 +2327,49 @@ mod tests {
         ));
         // HLS takes the WebVTT-rendition path, not the in-container path.
         assert!(!incontainer_selector_active(&hls, &CaptionSelector::Auto));
+    }
+
+    #[test]
+    fn a_caption_files_cues_reach_the_store_as_the_pictures_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("talk.srt");
+        let blocks: Vec<String> = (0..200)
+            .map(|n| {
+                let (m, s) = (n / 6, n % 6 * 10);
+                format!("{n}\n00:{m:02}:{s:02},000 --> 00:{m:02}:{s:02},900\nline {n}\n")
+            })
+            .collect();
+        std::fs::write(&path, blocks.join("\n")).unwrap();
+        let mut cues = FileCues::read(&path).unwrap();
+        assert_eq!(cues.len(), 200);
+        let store = CueStore::new();
+        let start = 1_000;
+        for second in 0..2_000 {
+            let now = MediaTime::from_nanos((start + second) * SECOND);
+            let origin = MediaTime::from_nanos(start * SECOND);
+            cues.publish_near(now, origin, &store, store.generation());
+            let expected = (second % 10 == 0).then(|| format!("line {}", second / 10));
+            assert_eq!(shown_at(&store, start + second), expected);
+        }
+        assert!(cues.is_empty());
+    }
+
+    #[test]
+    fn an_unusable_caption_file_says_why_without_quoting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let reason = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            FileCues::read(&path).map(|cues| cues.len()).unwrap_err()
+        };
+        assert!(reason("a.srt", b"secret --> value\nx\n").contains("timing line"));
+        assert!(reason("b.vtt", b"WEBVTT\n").contains("no captions"));
+        assert!(reason("c.srt", &[0xff, 0xfe, 0x00]).contains("UTF-8"));
+        assert!(reason("d.srt", &vec![b'a'; 8 * 1024 * 1024 + 1]).contains("8 MiB"));
+        let folder = FileCues::read(dir.path()).unwrap_err();
+        assert!(folder.contains("not a regular file"));
+        let missing = FileCues::read(&dir.path().join("none.srt")).unwrap_err();
+        assert!(missing.contains("could not be read"));
     }
 
     #[test]

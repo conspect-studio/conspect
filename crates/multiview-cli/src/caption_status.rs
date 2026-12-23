@@ -122,7 +122,7 @@ pub fn nothing_connected(source: &multiview_config::Source, lifecycle: u64) {
     }
     let reason = match source.kind {
         _ if matches!(source.captions, Some(CaptionSelector::Sidecar { .. })) => {
-            "caption files chosen on a source are not read yet"
+            "caption files are read only for file sources"
         }
         SourceKind::Hls { .. } => missing_track_reason(),
         _ => "caption tracks inside this kind of source are not read yet",
@@ -196,7 +196,7 @@ mod tests {
         nothing_connected(&sidecar, 1);
         assert_eq!(
             reason(&sidecar.id).as_deref(),
-            Some("caption files chosen on a source are not read yet")
+            Some("caption files are read only for file sources")
         );
         forget(&sidecar.id);
 
