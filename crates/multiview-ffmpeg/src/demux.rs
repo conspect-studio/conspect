@@ -933,38 +933,9 @@ impl Demuxer {
     /// A multi-program HLS master (one program per variant) or a multi-program
     /// TS reports one row per program; a single-program input reports one row
     /// (or none when the container declares no programs).
-    #[allow(unsafe_code)]
     #[must_use]
     pub fn program_stream_indices(&self) -> Vec<Vec<usize>> {
-        // SAFETY: `Input::as_ptr` is the live `AVFormatContext` this `Input`
-        // owns, valid for the borrow of `self`. `programs` is an array of
-        // `nb_programs` valid `AVProgram*` and each `stream_index` an array of
-        // `nb_stream_indexes` `u32`; we read them (never write) and null-check
-        // every pointer before dereferencing.
-        unsafe {
-            let ctx = self.input.as_ptr();
-            if ctx.is_null() || (*ctx).programs.is_null() {
-                return Vec::new();
-            }
-            let count = usize::try_from((*ctx).nb_programs).unwrap_or(0);
-            (0..count)
-                .filter_map(|i| {
-                    let program = *(*ctx).programs.add(i);
-                    if program.is_null() || (*program).stream_index.is_null() {
-                        return None;
-                    }
-                    let n = usize::try_from((*program).nb_stream_indexes).unwrap_or(0);
-                    Some(
-                        (0..n)
-                            .map(|j| {
-                                usize::try_from(*(*program).stream_index.add(j))
-                                    .unwrap_or(usize::MAX)
-                            })
-                            .collect(),
-                    )
-                })
-                .collect()
-        }
+        program_streams(&self.input)
     }
 
     /// The first audio stream of the first program that has one, but only when
@@ -1182,6 +1153,41 @@ pub fn discard_unrouted_subtitles(
         discarded = discarded.saturating_add(1);
     }
     discarded
+}
+
+/// The stream indices of every program of `input`, in program order (see
+/// [`Demuxer::program_stream_indices`]).
+#[allow(unsafe_code)]
+#[must_use]
+pub fn program_streams(input: &ffmpeg::format::context::Input) -> Vec<Vec<usize>> {
+    // SAFETY: `Input::as_ptr` is the live `AVFormatContext` this `Input`
+    // owns, valid for the borrow of `input`. `programs` is an array of
+    // `nb_programs` valid `AVProgram*` and each `stream_index` an array of
+    // `nb_stream_indexes` `u32`; we read them (never write) and null-check
+    // every pointer before dereferencing.
+    unsafe {
+        let ctx = input.as_ptr();
+        if ctx.is_null() || (*ctx).programs.is_null() {
+            return Vec::new();
+        }
+        let count = usize::try_from((*ctx).nb_programs).unwrap_or(0);
+        (0..count)
+            .filter_map(|i| {
+                let program = *(*ctx).programs.add(i);
+                if program.is_null() || (*program).stream_index.is_null() {
+                    return None;
+                }
+                let n = usize::try_from((*program).nb_stream_indexes).unwrap_or(0);
+                Some(
+                    (0..n)
+                        .map(|j| {
+                            usize::try_from(*(*program).stream_index.add(j)).unwrap_or(usize::MAX)
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
 }
 
 /// One subtitle stream of an opened input.
