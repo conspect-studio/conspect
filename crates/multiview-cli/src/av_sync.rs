@@ -12,6 +12,10 @@
 //! 5 s and published per source as `av_offset_ms` (the latest window median)
 //! for the status API.
 //!
+//! When the picture reconnects at an ad break, the new sound starts while the last
+//! picture still stands, for about the jitter hold (#734). Such ticks are counted
+//! as `other_item`, not measured: the two have no common clock.
+//!
 //! Everything here is lock-free on the per-tick path; the registry mutex is
 //! taken only by producers on connection setup and by lifecycle retirement.
 
@@ -20,6 +24,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use multiview_audio::sync_log::SyncLog;
+
+/// A larger difference is no lip-sync error: picture and sound are on different
+/// clocks, as an ad and the programme around it. It is the jump that counts as a
+/// splice when audio is placed.
+const SAME_CLOCK_MS: i64 = 10_000;
 
 /// Sentinel for "no offset measured" in [`AvProbe::offset_ms`].
 const NO_OFFSET: i64 = i64::MIN;
@@ -127,6 +136,8 @@ pub struct AvMeter {
 struct Window {
     probe: Arc<AvProbe>,
     values: Vec<i64>,
+    /// Ticks with the sound of one item over the picture of another.
+    other_item: u32,
     seen: bool,
     missing: bool,
 }
@@ -172,12 +183,14 @@ impl AvMeter {
                 None => self.window.entry(id.to_owned()).or_insert_with(|| Window {
                     probe: Arc::clone(p),
                     values: Vec::new(),
+                    other_item: 0,
                     seen: false,
                     missing: false,
                 }),
             };
             if !Arc::ptr_eq(&w.probe, p) {
                 w.values.clear();
+                w.other_item = 0;
                 w.missing = false;
                 w.probe = Arc::clone(p);
             }
@@ -189,8 +202,14 @@ impl AvMeter {
             ) else {
                 continue;
             };
-            if values.len() < 1_000 {
-                values.push(v.saturating_sub(a) / 1_000_000);
+            // Picture and sound of one item can sit whole 33-bit clock cycles
+            // apart (#602). That is no offset.
+            let apart = multiview_audio::store::wrap_reduce_ns(i128::from(v) - i128::from(a));
+            let offset = i64::try_from(apart / 1_000_000).unwrap_or(i64::MAX);
+            if offset.saturating_abs() > SAME_CLOCK_MS {
+                w.other_item = w.other_item.saturating_add(1);
+            } else if values.len() < 1_000 {
+                values.push(offset);
             }
         }
         self.window.retain(|_, window| {
@@ -214,13 +233,14 @@ impl AvMeter {
         for (id, window) in &mut self.window {
             let p = &window.probe;
             let values = &mut window.values;
+            let other_item = std::mem::take(&mut window.other_item);
             if values.is_empty() {
                 p.offset_ms.store(NO_OFFSET, Ordering::Relaxed);
                 if window.missing {
                     continue;
                 }
                 window.missing = true;
-                tracing::info!(source = %id, "a/v offset: not measurable (no locked audio or no video)");
+                tracing::info!(source = %id, other_item, "a/v offset: not measurable (no locked audio or no video)");
                 continue;
             }
             window.missing = false;
@@ -235,6 +255,7 @@ impl AvMeter {
                 av_offset_ms_median = median,
                 av_offset_ms_max = max,
                 samples = values.len(),
+                other_item,
                 "a/v offset (video raw pts - audio raw pts at the same output instant; + = audio late)"
             );
             values.clear();
@@ -316,6 +337,54 @@ mod tests {
         m.flush();
         assert!(!offsets().contains_key(a));
         remove_live_lifecycle(a);
+    }
+
+    /// #734: at the end of a break the programme's sound starts while the ad's
+    /// last picture still stands. That is no lip-sync error of minus 23 hours.
+    #[test]
+    fn sound_over_the_picture_of_another_item_is_counted_not_measured() {
+        let id = "av-other-item";
+        let mut meter = AvMeter::new(multiview_core::time::Rational::new(30, 1), 48_000);
+        let probe = probe(id);
+        // The picture stands on the ad (raw 30 s) up to tick 60, then the
+        // programme (raw 83 000 s) shows. Its sound is there from tick 0.
+        probe.video.push(0, 30_000_000_000, 0);
+        probe.video.push(2_000_000_000, 83_002_010_000_000, 0);
+        probe.audio.placed(0, 480_000, 83_000_000_000_000);
+        let ids = [id.to_owned()];
+        for tick in 0..60 {
+            meter.sample(&ids, tick, i64::try_from(tick).unwrap() * 1_600);
+        }
+        assert_eq!(meter.window[id].other_item, 60);
+        meter.flush();
+        assert!(!offsets().contains_key(id), "nothing measurable yet");
+
+        meter.sample(&ids, 60, 96_000);
+        assert_eq!(meter.window[id].other_item, 0);
+        meter.flush();
+        assert_eq!(offsets().get(id), Some(&10));
+        retire(id);
+    }
+
+    /// #602: after a clock wrap the picture and the sound of one item can be
+    /// numbered whole cycles apart. The offset is still the small one.
+    #[test]
+    fn a_whole_clock_cycle_between_picture_and_sound_is_no_offset() {
+        const CYCLE_NS: i64 = 95_443_717_688_889;
+        let id = "av-wrapped";
+        let mut meter = AvMeter::new(multiview_core::time::Rational::new(30, 1), 48_000);
+        let probe = probe(id);
+        for cycles in [-3, -1, 1, 3] {
+            probe.video.push(0, 60_040_000_000, 0);
+            probe
+                .audio
+                .placed(0, 480_000, 60_000_000_000 + cycles * CYCLE_NS);
+            meter.sample(&[id.to_owned()], 0, 0);
+            assert_eq!(meter.window[id].other_item, 0, "{cycles} cycles");
+            meter.flush();
+            assert_eq!(offsets().get(id), Some(&40), "{cycles} cycles");
+        }
+        retire(id);
     }
 
     #[test]
