@@ -19263,11 +19263,11 @@ fn resolve_hls_variant_url_with(
 
 /// The URL the main video/audio demuxer should actually open for `url`.
 ///
-/// For an HLS location ([`is_hls_location`]) this is the variant media-playlist URL
+/// For an HLS location, the only kind this is called for, this is the variant media-playlist URL
 /// resolved by [`resolve_hls_variant_url`] (so the master's `WebVTT` rendition is
 /// never folded into the main demuxer's shared context — ADR-T011); the
 /// `target_height` is the displayed tile height (decode-at-display-resolution,
-/// invariant #6). For any non-HLS URL, or when the variant resolve is a no-op (the
+/// invariant #6). When the variant resolve is a no-op (the
 /// URL is already a media playlist, or the master could not be fetched/parsed), the
 /// original `url` is returned unchanged. Best-effort: this never fails the open
 /// (invariants #1/#10) — a fall-through to the original URL still has the post-open
@@ -19278,14 +19278,10 @@ fn resolve_hls_variant_url_with(
 /// cannot be pinned.
 fn main_demuxer_open_url(
     url: &str,
-    location: &SourceLocation,
     tile_h: u32,
     headers: &HttpHeaders,
     ip: crate::hls_fetch::IpPin,
 ) -> String {
-    if !is_hls_location(location) {
-        return url.to_owned();
-    }
     let resolved = if headers.is_empty() && ip == crate::hls_fetch::IpPin::Any {
         resolve_hls_variant_url(url, Some(tile_h))
     } else {
@@ -20762,7 +20758,7 @@ fn player_runtime_loop(plan: &IngestPlan, handle: &crate::player::PlayerHandle, 
     }
 }
 
-fn ingest_loop(plan: &IngestPlan, stop: &AtomicBool) {
+fn ingest_loop(plan: &IngestPlan, stop: &Arc<AtomicBool>) {
     #[cfg(not(feature = "ffmpeg"))]
     if let Some(handle) = &plan.player {
         player_runtime_loop(plan, handle, stop);
@@ -20848,6 +20844,8 @@ fn ingest_loop(plan: &IngestPlan, stop: &AtomicBool) {
         let ended = open_and_stream(plan, tag, stop, &mut timeline);
         match &ended {
             Ok(()) => {}
+            // A stop aborts a blocked open or read: not a fault of the source.
+            Err(_) if stop.load(Ordering::Acquire) => {}
             Err(reason) => {
                 tracing::warn!(source = %plan.id, reason = %multiview_ffmpeg::sanitize_line(reason), "ingest stream ended/errored");
             }
@@ -21998,7 +21996,7 @@ fn youtube_reresolve_thread(
 fn open_and_stream(
     plan: &IngestPlan,
     tag: multiview_core::color::ColorInfo,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     timeline: &mut SourceTimeline,
 ) -> Result<(), String> {
     multiview_ffmpeg::ensure_initialized().map_err(|e| e.to_string())?;
@@ -22074,17 +22072,17 @@ fn open_and_stream(
     // before `input` so libav closes its duplicate first.
     #[cfg(feature = "srt-libsrt")]
     let mut _srt_reader: Option<crate::srt_ingest::SrtReader> = None;
-    let mut input = match open_location {
-        SourceLocation::Path(p) => {
-            ffmpeg::format::input_with_dictionary(p, opts).map_err(|e| e.to_string())?
-        }
+    let mut input: multiview_ffmpeg::StoppableInput = match open_location {
+        SourceLocation::Path(p) => ffmpeg::format::input_with_dictionary(p, opts)
+            .map_err(|e| e.to_string())?
+            .into(),
         SourceLocation::Device {
             format,
             device,
             options,
         } => {
             drop(opts);
-            open_device_bounded(format, device, options)?
+            open_device_bounded(format, device, options)?.into()
         }
         SourceLocation::Url(u) => {
             // HLS WebVTT-rendition isolation (ADR-T011, FFmpeg-8.x-robust): if this
@@ -22098,13 +22096,17 @@ fn open_and_stream(
             // (invariants #1/#10). A non-master / non-HLS URL is unchanged.
             // Operator `user_agent`/`referrer` headers ride the variant-pin
             // request and the loopback fetcher (and libav's own opts).
-            let open_url = main_demuxer_open_url(
-                u.as_str(),
-                &plan.location,
-                variant_height(plan),
-                &plan.http_headers,
-                ip_pin,
-            );
+            // It runs on a helper thread, so a stop does not wait for it.
+            let open_url = if is_hls_location(&plan.location) {
+                let (url, height) = (u.clone(), variant_height(plan));
+                let headers = plan.http_headers.clone();
+                crate::audio::run_until_stop(stop, move || {
+                    main_demuxer_open_url(&url, height, &headers, ip_pin)
+                })
+                .ok_or("the variant request was abandoned")?
+            } else {
+                u.clone()
+            };
             // libav cannot bind a dual-stack SRT listener: read the shared
             // bridge through a private socketpair (no listening socket). Without `srt-libsrt` a listener URL never reaches here —
             // `ingest_plan_for`'s `srt_resolved_url` already failed the build
@@ -22190,7 +22192,7 @@ fn open_and_stream(
             } else {
                 open_url
             };
-            ffmpeg::format::input_with_dictionary(&open_url.as_str(), opts)
+            multiview_ffmpeg::StoppableInput::open(&open_url, opts, stop)
                 .map_err(|e| e.to_string())?
         }
         // Unreachable: a `YouTube` source opens through the `Url` arm above with
@@ -33458,6 +33460,116 @@ segment_ms = 1000
     }
 }
 
+/// #1031: a stop ends a live source's threads while their network calls are
+/// blocked, instead of after libav's own timeout.
+#[cfg(all(test, feature = "ffmpeg"))]
+mod blocked_read_stop_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::{audio_ingest_plan_for, ingest_loop, ingest_plan_for, Source};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// How soon a thread must leave. libav's own timeouts are 10 s and more.
+    const LEAVES_WITHIN: Duration = Duration::from_secs(2);
+
+    /// A server that accepts connections and never answers. Returns its
+    /// authority and a channel that reports each connection.
+    fn silent_server() -> (String, std::sync::mpsc::Receiver<()>) {
+        let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming().flatten() {
+                held.push(conn);
+                let _ = tx.send(());
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Run `rail` against a silent server, stop it once it has connected, and
+    /// return how long it took to leave.
+    fn time_to_leave(
+        kind: &str,
+        url: impl Fn(&str) -> String,
+        rail: impl FnOnce(&Source, &Arc<AtomicBool>) + Send + 'static,
+    ) -> Duration {
+        let (addr, connected) = silent_server();
+        let source: Source = serde_json::from_value(serde_json::json!({
+            "id": format!("blocked-{kind}"), "kind": kind, "url": url(&addr),
+        }))
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || rail(&source, &thread_stop));
+        connected
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the rail connects");
+        // Let it block waiting for the answer.
+        std::thread::sleep(Duration::from_millis(200));
+        let raised = Instant::now();
+        stop.store(true, Ordering::Release);
+        while !thread.is_finished() && raised.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let took = raised.elapsed();
+        thread.join().unwrap();
+        took
+    }
+
+    fn video(source: &Source, stop: &Arc<AtomicBool>) {
+        let store = Arc::new(multiview_framestore::TileStore::with_defaults(
+            source.id.as_str(),
+        ));
+        let plan = ingest_plan_for(
+            source,
+            64,
+            64,
+            store,
+            multiview_compositor::pipeline::CanvasColor::default(),
+            multiview_core::time::Rational::new(25, 1),
+        )
+        .unwrap();
+        ingest_loop(&plan, stop);
+    }
+
+    /// The audio rail with no video to share a fetch with or lock to.
+    fn audio(source: &Source, stop: &Arc<AtomicBool>) {
+        let mut plan = audio_ingest_plan_for(source).unwrap();
+        plan.audio_only = true;
+        let store = multiview_audio::store::AudioStore::new(
+            multiview_audio::format::AudioFormat::new(
+                multiview_audio::format::AudioFormat::CANONICAL_RATE,
+                multiview_audio::format::ChannelLayout::Stereo,
+            ),
+            48_000,
+        );
+        crate::audio::audio_ingest_loop(&plan, &store, stop);
+    }
+
+    #[test]
+    fn a_stop_ends_a_video_rail_blocked_on_the_network() {
+        for (kind, scheme) in [("ts", "tcp"), ("rtsp", "rtsp"), ("rtmp", "rtmp")] {
+            let took = time_to_leave(kind, |addr| format!("{scheme}://{addr}/live"), video);
+            assert!(took < LEAVES_WITHIN, "{kind}: {took:?}");
+        }
+        let took = time_to_leave("hls", |addr| format!("http://{addr}/m.m3u8"), video);
+        assert!(took < LEAVES_WITHIN, "hls: {took:?}");
+    }
+
+    #[test]
+    fn a_stop_ends_an_audio_rail_blocked_on_the_network() {
+        for (kind, scheme) in [("ts", "tcp"), ("rtsp", "rtsp"), ("rtmp", "rtmp")] {
+            let took = time_to_leave(kind, |addr| format!("{scheme}://{addr}/live"), audio);
+            assert!(took < LEAVES_WITHIN, "{kind}: {took:?}");
+        }
+        let took = time_to_leave("hls", |addr| format!("http://{addr}/m.m3u8"), audio);
+        assert!(took < LEAVES_WITHIN, "hls: {took:?}");
+    }
+}
+
 #[cfg(test)]
 mod http_headers_tests {
     use super::{
@@ -33653,7 +33765,7 @@ segment_ms = 1000
         )
         .unwrap();
         plan.display = Some(DisplayFollow::new(Arc::clone(&slot), None));
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
         let width = || {
             store
                 .read_at(MediaTime::from_nanos(i64::MAX))
@@ -33708,7 +33820,7 @@ segment_ms = 1000
         let rehearsal = Arc::new(crate::display_size::Rehearsal::default());
         plan.display =
             Some(DisplayFollow::new(Arc::clone(&slot), None).rehearsing(Arc::clone(&rehearsal)));
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
         let count = |counter: &AtomicUsize| counter.load(Ordering::Acquire);
         let wait = |done: &dyn Fn() -> bool| {
             let end = Instant::now() + Duration::from_secs(8);

@@ -120,6 +120,34 @@ impl AudioFileDecoder {
         })
     }
 
+    /// [`open_live_with_headers`](Self::open_live_with_headers) for a reader that
+    /// can be told to stop: raising `stop` aborts the open or a blocked read.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub fn open_live_stoppable(
+        path: impl AsRef<std::path::Path>,
+        layout: ChannelLayout,
+        headers: &multiview_ffmpeg::HttpHeaders,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        let channels = u16::try_from(layout.channel_count())
+            .map_err(|_| AudioError::InvalidFormat("channel count exceeds u16"))?;
+        let inner = FfDecoder::open_live_stoppable(
+            path.as_ref(),
+            AudioFormat::CANONICAL_RATE,
+            channels,
+            headers,
+            std::sync::Arc::clone(stop),
+        )
+        .map_err(|e| map_ffmpeg_error(&e))?;
+        Ok(Self {
+            inner,
+            format: AudioFormat::new(AudioFormat::CANONICAL_RATE, layout),
+        })
+    }
+
     /// The canonical format every block this decoder yields is in
     /// (48 kHz / the chosen layout).
     #[must_use]

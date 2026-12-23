@@ -157,6 +157,14 @@ restarting.
      producer still running then is detached, as it would be at the deadline. The rest of the
      bound is for the run tenants and the return from `main`. The runtime drop then waits for
      blocking-pool work for at most half of the time left.
+   - **A stop interrupts a blocked live read.** libav polls the source's stop flag while it opens
+     or reads a live input, so a video or audio rail leaves at once, not after a libav timeout of
+     10 to 30 s. Playlist requests that cannot be interrupted run on a helper thread, which the
+     rail abandons; the request ends by its own timeout. This also applies when a source is
+     edited or removed while the engine runs.
+     - Closing the input is never interrupted, so an RTSP session still ends at the server with
+       `TEARDOWN`. A server that does not answer it can hold the close for the libav timeout.
+     - Not covered: files and capture devices.
    - A stop can still use the whole 2 s, for example while a browser holds a control-plane
      connection open. It then exits with its own code, not `SIGKILL`.
    - The output clock has already returned when any of this runs, so invariant #1 is not touched.
@@ -265,7 +273,5 @@ change shortens dead output after a fault; it does not change the tick path.
 
 ## Not in scope
 
-- Faster source teardown, for example cancellable libav reads. This is a separate improvement:
-  the deadline makes it a speed-up, not a correctness need.
 - Moving the output clock to its own thread (front-door lane #287).
 - The cause of the falls themselves (PR 223, PR 237 and the WHEP lead on #309).
