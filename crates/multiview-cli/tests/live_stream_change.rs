@@ -123,6 +123,11 @@ segment_ms = 1000
         .args(["-an", "-f", "null", "-"])
         .output()
         .expect("spawn ffmpeg signalstats");
+    assert!(
+        out.status.success(),
+        "ffmpeg could not measure the picture (it needs signalstats and metadata): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let luma: Vec<f64> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| line.split("signalstats.YAVG=").nth(1)?.trim().parse().ok())

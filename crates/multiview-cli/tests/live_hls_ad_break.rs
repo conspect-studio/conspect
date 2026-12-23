@@ -289,6 +289,11 @@ fn break_shown(program: &Path, x: u32) -> Vec<(bool, usize)> {
         .args(["-an", "-f", "null", "-"])
         .output()
         .expect("spawn ffmpeg signalstats");
+    assert!(
+        out.status.success(),
+        "ffmpeg could not measure the picture (it needs signalstats and metadata): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let mut shown: Vec<(bool, usize)> = Vec::new();
     for luma in String::from_utf8_lossy(&out.stdout)
         .lines()
