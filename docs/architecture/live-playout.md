@@ -39,6 +39,26 @@ reader channel. Do not drop, block the clock, wait for EOF, or alter
 subsequent packet, error or stop handling. Stress a tiny channel with many
 windows of untimed packets and verify exact order through termination.
 
+## Read-ahead queue bytes (R3, #775)
+
+The reader channel holds 1024 packets, whatever their size. A 4K intra-only file has packets of
+several MB, so one such source could queue gigabytes. Bound the bytes as well:
+
+- **Per source:** 64 MiB. At 20 Mbit/s that is about 27 s of media, so an ordinary live source
+  still reaches its live edge first.
+- **All sources together:** 512 MiB. A source always keeps a floor of 8 MiB (about 11 s at
+  6 Mbit/s) whatever the others hold, so one heavy source cannot starve the rest.
+- **One packet always fits an empty queue,** so a picture larger than the bound still plays.
+
+A full queue makes the reader thread wait, exactly as a full channel does today. Nothing is
+dropped, so no reference picture is lost and no recovery is needed. The transport then applies its
+own back-pressure. The reader wakes when the consumer pulls, and polls every 50 ms for room that
+other sources free. Dropping the consumer ends the wait at once and gives the bytes back.
+
+The output clock is not involved: only the reader and decode threads of a source touch the counts,
+and neither ever waits on another source's thread. The packet limit stays. The bound counts
+payload bytes, not side data, and is separate from the 32 MiB startup watermark above.
+
 ## Opt-in live HLS wiring (R3, before production code)
 
 Set `MULTIVIEW_LIVE_BUFFER_TARGET_MS='{"news":"auto","sports":9000}'`
