@@ -41,11 +41,11 @@ restarting.
      - It starts a backstop thread. That thread ends the process if the rest has not
        finished within 500 ms: `SIGKILL` in builds with `rustix` (every `ffmpeg` build),
        `abort()` otherwise. Both skip atexit handlers. If the backstop cannot start, the
-       watchdog calls `exit` at once, without the notice; the C exit path is then not
-       bounded (a thread that cannot start is a far worse fault than a slow exit).
+       watchdog calls `_exit` at once, without the notice.
      - It writes one line to fd 2 itself, with raw complete writes (no std stderr lock, no
        tracing: either may be the stuck part). A blocked stderr is cut by the backstop.
-     - It calls `std::process::exit` with the cause's code: 1 for a fatal, 0 for a stop.
+     - It ends the process with `_exit` (no C exit handlers, #1031) and the cause's code: 1 for a
+        fatal, 0 for a stop.
        A stop exits 1 instead when outputs are still open, or when the run's own verdict
        is a failure (it faltered: frames were shed). That is the same code a normal return
        would give.
@@ -98,8 +98,9 @@ restarting.
          wait; with 20 ms waits, 121–156 ms in every run of two
          40-run series, and 143 ms in another.
          The cause is outside the process (the VM's scheduling under load).
-     - **The exit path:** after the fire, the backstop starts, the notice is written and the
-       C runtime exit runs; the backstop cuts any of them at 500 ms (`EXIT_PATH_GRACE`).
+     - **The exit path:** after the fire, the backstop starts, the notice is written and
+        `_exit` ends the process; the backstop cuts a blocked notice at 500 ms
+        (`EXIT_PATH_GRACE`).
    - **What the design promises:** decision → process gone ≤ 2 s + the host's single-wait
      wake latency + 550 ms. On a host whose wake latency is at most 50 ms that is **2.6 s**;
      measured 2.00–2.03 s on the Apple-silicon host, idle or loaded. It is not a hard
@@ -136,6 +137,28 @@ restarting.
        "exit-time running-state persist written" line.
 
      The bound takes priority over these steps: they are cut, never waited for.
+
+5. **A stop reports its own exit code (#1031).** Eight of eight service stops in one production
+   journal ended in `SIGKILL`, 2.5 s after the stop, so systemd recorded each as failed. Changes:
+   - **The hard exit skips C exit handlers.** The watchdog used `std::process::exit`, which runs
+     `atexit` handlers and library destructors while detached threads are still inside those
+     libraries. If one blocks for 500 ms, the backstop kills the process and the exit code is
+     lost. It now calls `_exit` after the notice. The backstop already skipped the same handlers,
+     so nothing new is lost. The backstop stays, for a blocked notice write. Which handler blocks
+     in production is not known, and the fix does not depend on it.
+   - **Every producer is told to stop at once.** After the egress join, one pass over the stop
+     registry raises every flag: demand-managed sources, startup producers, media players,
+     captions and hub-owned producers. Teardown then waits for each in turn, as before, but they
+     all stop during the same wait. Before, a source late in the list was told to stop only after
+     the earlier ones had left or used their grace.
+   - **Source waits end 750 ms before the deadline** (`TEARDOWN_RESERVE`). They all share that one
+     instant: the demand worker, in-flight starts, producer joins and the ingest supervisor. A
+     producer still running then is detached, as it would be at the deadline. The rest of the
+     bound is for the run tenants and the return from `main`. The runtime drop then waits for
+     blocking-pool work for at most half of the time left.
+   - A stop can still use the whole 2 s, for example while a browser holds a control-plane
+     connection open. It then exits with its own code, not `SIGKILL`.
+   - The output clock has already returned when any of this runs, so invariant #1 is not touched.
 
 ## Why the outputs stay valid at a hard exit
 
@@ -227,6 +250,8 @@ change shortens dead output after a fault; it does not change the tick path.
   CI (macOS job) runs 10 × each mode. One green CI series (40 runs): fire 2001–2141 ms, worst
   single wait 121–151 ms late, gone 2.01–2.16 s. A second (c3ecda44): fire 2000–2133 ms, worst
   single wait 126–156 ms late, longest wait 20 ms.
+- **C exit handlers (#1031):** every run preloads a small library whose exit handler sleeps 5 s.
+  With `process::exit` such a run ends in `SIGKILL`; it must end with the expected exit code.
 - The script also proves that the watchdog ended the process:
   - no normal-return stage (`run-tenants`) is logged;
   - the exit code equals the code in the watchdog's line;
