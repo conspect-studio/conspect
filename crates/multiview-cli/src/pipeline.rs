@@ -22462,65 +22462,70 @@ fn open_and_stream(
     let track_arrival = managed.is_some();
     let live = plan.live;
     let mut moved = MovedPicture::beside(&multiview_ffmpeg::program_streams(&input), stream_index);
-    let reader = spawn_packet_reader(&plan.id, READ_AHEAD_PACKETS, move || {
-        let mut packet = ffmpeg::codec::packet::Packet::empty();
-        match packet.read(&mut input) {
-            Err(ffmpeg::Error::Other { errno })
-                if is_device && errno == ffmpeg::util::error::EAGAIN =>
-            {
-                // A device that stops delivering frames (unplugged, revoked,
-                // asleep) must not idle here forever: past the no-frame
-                // deadline it is an error and the reconnect supervisor runs.
-                if last_device_frame.elapsed() >= DEVICE_NO_FRAME_DEADLINE {
-                    return Some(ReadItem::Error(format!(
-                        "capture device delivered no frame for {DEVICE_NO_FRAME_DEADLINE:?}"
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(2));
-                None
-            }
-            Ok(()) if packet.stream() == stream_index || Some(packet.stream()) == sub_index => {
-                last_device_frame = Instant::now();
-                if packet.stream() == stream_index {
-                    moved.ours();
-                    video_fence = video_fence.saturating_add(1);
-                    if let (Some(writer), Some(bytes)) = (tap_writer.as_mut(), packet.data()) {
-                        writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
+    let reader = spawn_packet_reader(
+        &plan.id,
+        READ_AHEAD_PACKETS,
+        move || {
+            let mut packet = ffmpeg::codec::packet::Packet::empty();
+            match packet.read(&mut input) {
+                Err(ffmpeg::Error::Other { errno })
+                    if is_device && errno == ffmpeg::util::error::EAGAIN =>
+                {
+                    // A device that stops delivering frames (unplugged, revoked,
+                    // asleep) must not idle here forever: past the no-frame
+                    // deadline it is an error and the reconnect supervisor runs.
+                    if last_device_frame.elapsed() >= DEVICE_NO_FRAME_DEADLINE {
+                        return Some(ReadItem::Error(format!(
+                            "capture device delivered no frame for {DEVICE_NO_FRAME_DEADLINE:?}"
+                        )));
                     }
+                    std::thread::sleep(Duration::from_millis(2));
+                    None
                 }
-                Some(ReadItem::Packet((
-                    video_fence,
-                    track_arrival.then_some(last_device_frame),
-                    packet,
-                )))
-            }
-            Ok(()) => {
-                if live && moved.other(&input, &packet) {
-                    return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
-                }
-                if let Some(&(kind, tb, pid)) = metadata_streams.get(&packet.stream()) {
-                    if let Some(bytes) = packet.data() {
-                        let evidence = crate::event_journal::DemuxPacket {
-                            source: &journal_source,
-                            kind,
-                            bytes,
-                            pid,
-                            pts: packet.pts(),
-                            time_base_num: tb.numerator(),
-                            time_base_den: tb.denominator(),
-                            video_fence,
-                        };
-                        if !evidence.offer(event_journal.as_ref(), &metadata_tx) {
-                            demux_overflow.store(true, Ordering::Release);
+                Ok(()) if packet.stream() == stream_index || Some(packet.stream()) == sub_index => {
+                    last_device_frame = Instant::now();
+                    if packet.stream() == stream_index {
+                        moved.ours();
+                        video_fence = video_fence.saturating_add(1);
+                        if let (Some(writer), Some(bytes)) = (tap_writer.as_mut(), packet.data()) {
+                            writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
                         }
                     }
+                    Some(ReadItem::Packet((
+                        video_fence,
+                        track_arrival.then_some(last_device_frame),
+                        packet,
+                    )))
                 }
-                None
+                Ok(()) => {
+                    if live && moved.other(&input, &packet) {
+                        return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
+                    }
+                    if let Some(&(kind, tb, pid)) = metadata_streams.get(&packet.stream()) {
+                        if let Some(bytes) = packet.data() {
+                            let evidence = crate::event_journal::DemuxPacket {
+                                source: &journal_source,
+                                kind,
+                                bytes,
+                                pid,
+                                pts: packet.pts(),
+                                time_base_num: tb.numerator(),
+                                time_base_den: tb.denominator(),
+                                video_fence,
+                            };
+                            if !evidence.offer(event_journal.as_ref(), &metadata_tx) {
+                                demux_overflow.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    None
+                }
+                Err(ffmpeg::Error::Eof) => Some(ReadItem::Eof),
+                Err(other) => Some(ReadItem::Error(other.to_string())),
             }
-            Err(ffmpeg::Error::Eof) => Some(ReadItem::Eof),
-            Err(other) => Some(ReadItem::Error(other.to_string())),
-        }
-    })?;
+        },
+        |(_, _, packet)| packet.size(),
+    )?;
     // A live source queues about a segment before pacing starts (see
     // `LIVE_PREBUFFER`); a file/VOD starts at once.
     let mut pending = if plan.live {
@@ -23962,6 +23967,95 @@ impl MovedPicture {
 /// how far ahead the reader runs. A few MB at news bitrates; bounded.
 const READ_AHEAD_PACKETS: usize = 1024;
 
+/// Bytes a source's read-ahead queue holds (#775). Packets of an intra-only 4K
+/// file are several MB each, so the packet count alone allowed gigabytes. At
+/// 20 Mbit/s this is ~27 s of media, so an ordinary live source meets its live
+/// edge first. A full queue makes the reader wait; no packet is dropped.
+const READ_AHEAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bytes a source may queue whatever other sources hold: ~11 s at 6 Mbit/s.
+const READ_AHEAD_FLOOR_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bytes all sources' read-ahead queues share. Beyond its floor
+/// ([`READ_AHEAD_FLOOR_BYTES`]) a source queues more only while the total is
+/// below this.
+const READ_AHEAD_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
+/// The bytes queued in every read-ahead queue drawing on it.
+struct ReadAheadBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl ReadAheadBudget {
+    const fn new(limit: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    /// The process's budget.
+    fn shared() -> &'static Arc<Self> {
+        static SHARED: std::sync::OnceLock<Arc<ReadAheadBudget>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Arc::new(Self::new(READ_AHEAD_TOTAL_BYTES)))
+    }
+}
+
+/// One source's queued bytes.
+struct QueuedBytes {
+    budget: Arc<ReadAheadBudget>,
+    own: AtomicUsize,
+}
+
+impl QueuedBytes {
+    /// Take `bytes` when they fit. One packet always fits an empty queue. Only
+    /// the source's reader thread takes, so its own count cannot grow between
+    /// the check and the take; the shared count may overshoot by one packet per
+    /// source.
+    fn try_take(self: &Arc<Self>, bytes: usize) -> Option<QueuedCredit> {
+        let own = self.own.load(Ordering::Acquire);
+        let after = own.saturating_add(bytes);
+        let shared = self
+            .budget
+            .used
+            .load(Ordering::Acquire)
+            .saturating_add(bytes);
+        let fits = own == 0
+            || after <= READ_AHEAD_FLOOR_BYTES
+            || (after <= READ_AHEAD_BYTES && shared <= self.budget.limit);
+        fits.then(|| {
+            self.own.fetch_add(bytes, Ordering::AcqRel);
+            self.budget.used.fetch_add(bytes, Ordering::AcqRel);
+            QueuedCredit {
+                queue: Arc::clone(self),
+                bytes,
+            }
+        })
+    }
+}
+
+/// The bytes of one queued packet, given back when it leaves the queue.
+struct QueuedCredit {
+    queue: Arc<QueuedBytes>,
+    bytes: usize,
+}
+
+impl Drop for QueuedCredit {
+    fn drop(&mut self) {
+        self.queue.own.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.queue
+            .budget
+            .used
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// One result of a demuxer read, handed from the read-ahead thread to the
 /// decode/pace loop.
 enum ReadItem<P> {
@@ -23987,8 +24081,10 @@ enum ReadItem<P> {
 /// blocked inside libav returns within `rw_timeout`. The thread is detached so
 /// a reconnect never waits on a stalled read (it only touches its own `Input`).
 struct PacketReader<P> {
-    rx: Receiver<ReadItem<P>>,
+    rx: Receiver<(ReadItem<P>, Option<QueuedCredit>)>,
     cancel: Arc<AtomicBool>,
+    /// The reader thread, woken when a packet leaves the queue.
+    thread: std::thread::Thread,
 }
 
 impl<P> PacketReader<P> {
@@ -23996,7 +24092,11 @@ impl<P> PacketReader<P> {
     /// thread that exited without a terminal item reads as an error.
     fn next(&self, timeout: Duration) -> Option<ReadItem<P>> {
         match self.rx.recv_timeout(timeout) {
-            Ok(item) => Some(item),
+            Ok((item, credit)) => {
+                drop(credit);
+                self.thread.unpark();
+                Some(item)
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Some(ReadItem::Error("live read-ahead thread exited".to_owned()))
@@ -24008,40 +24108,95 @@ impl<P> PacketReader<P> {
 impl<P> Drop for PacketReader<P> {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        self.thread.unpark();
     }
 }
 
 /// Spawn the read-ahead thread. `read` performs one blocking demuxer read and
 /// returns `None` for a packet that is not routed (skipped, not queued). The
-/// thread stops after a terminal item, on cancel, or once the consumer is gone.
-fn spawn_packet_reader<P, F>(
+/// queue holds at most `capacity` packets and, by `size`, a bounded number of
+/// bytes ([`READ_AHEAD_BYTES`]). The thread stops after a terminal item, on
+/// cancel, or once the consumer is gone.
+fn spawn_packet_reader<P, F, S>(
     source_id: &str,
     capacity: usize,
-    mut read: F,
+    read: F,
+    size: S,
 ) -> Result<PacketReader<P>, String>
 where
     P: Send + 'static,
     F: FnMut() -> Option<ReadItem<P>> + Send + 'static,
+    S: Fn(&P) -> usize + Send + 'static,
+{
+    spawn_packet_reader_in(ReadAheadBudget::shared(), source_id, capacity, read, size)
+}
+
+/// [`spawn_packet_reader`] drawing on `budget`.
+fn spawn_packet_reader_in<P, F, S>(
+    budget: &Arc<ReadAheadBudget>,
+    source_id: &str,
+    capacity: usize,
+    mut read: F,
+    size: S,
+) -> Result<PacketReader<P>, String>
+where
+    P: Send + 'static,
+    F: FnMut() -> Option<ReadItem<P>> + Send + 'static,
+    S: Fn(&P) -> usize + Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
     let cancel = Arc::new(AtomicBool::new(false));
     let thread_cancel = Arc::clone(&cancel);
     let id = source_id.to_owned();
-    std::thread::Builder::new()
+    let queue = Arc::new(QueuedBytes {
+        budget: Arc::clone(budget),
+        own: AtomicUsize::new(0),
+    });
+    let thread = std::thread::Builder::new()
         .name(format!("multiview-read-{source_id}"))
         .spawn(move || {
             // Attribute libav's log lines on this thread to the source (ADR-0060).
             let _resource = ingest_resource_scope(&id);
             while !thread_cancel.load(Ordering::Acquire) {
                 let Some(item) = read() else { continue };
-                let terminal = !matches!(item, ReadItem::Packet(_));
-                if tx.send(item).is_err() || terminal {
+                let credit = match &item {
+                    ReadItem::Packet(packet) => {
+                        let bytes = size(packet);
+                        let Some(credit) = wait_for_room(&queue, bytes, &thread_cancel) else {
+                            return;
+                        };
+                        Some(credit)
+                    }
+                    ReadItem::Eof | ReadItem::Error(_) => None,
+                };
+                let terminal = credit.is_none();
+                if tx.send((item, credit)).is_err() || terminal {
                     return;
                 }
             }
         })
-        .map_err(|e| format!("spawn live read-ahead thread: {e}"))?;
-    Ok(PacketReader { rx, cancel })
+        .map_err(|e| format!("spawn live read-ahead thread: {e}"))?
+        .thread()
+        .clone();
+    Ok(PacketReader { rx, cancel, thread })
+}
+
+/// Wait until `queue` has room for `bytes`; `None` once cancelled. The consumer
+/// wakes this thread as it pulls; the timeout covers room other sources free.
+fn wait_for_room(
+    queue: &Arc<QueuedBytes>,
+    bytes: usize,
+    cancel: &AtomicBool,
+) -> Option<QueuedCredit> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(credit) = queue.try_take(bytes) {
+            return Some(credit);
+        }
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
 }
 
 /// Media a live source queues before its first frame is paced. The pacer anchors
@@ -32152,7 +32307,10 @@ mod packet_reader_tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{prebuffer, spawn_packet_reader, ReadItem};
+    use super::{
+        prebuffer, spawn_packet_reader, spawn_packet_reader_in, ReadAheadBudget, ReadItem,
+        READ_AHEAD_BYTES, READ_AHEAD_FLOOR_BYTES,
+    };
 
     fn wait_until(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
         let end = Instant::now() + deadline;
@@ -32172,9 +32330,12 @@ mod packet_reader_tests {
     fn reads_ahead_of_an_idle_consumer_up_to_the_bound() {
         let reads = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&reads);
-        let reader = spawn_packet_reader("t", 8, move || {
-            Some(ReadItem::Packet(counter.fetch_add(1, Ordering::SeqCst)))
-        })
+        let reader = spawn_packet_reader(
+            "t",
+            8,
+            move || Some(ReadItem::Packet(counter.fetch_add(1, Ordering::SeqCst))),
+            |_| 1,
+        )
         .expect("spawn");
         assert!(
             wait_until(Duration::from_secs(2), || reads.load(Ordering::SeqCst) >= 8),
@@ -32200,10 +32361,15 @@ mod packet_reader_tests {
         let n = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&n);
         // One packet per 100 ms of media; packet 3 carries no timestamp.
-        let reader = spawn_packet_reader("t", 64, move || {
-            let i = c.fetch_add(1, Ordering::SeqCst);
-            Some(ReadItem::Packet(i))
-        })
+        let reader = spawn_packet_reader(
+            "t",
+            64,
+            move || {
+                let i = c.fetch_add(1, Ordering::SeqCst);
+                Some(ReadItem::Packet(i))
+            },
+            |_| 1,
+        )
         .expect("spawn");
         let stop = AtomicBool::new(false);
         let got = prebuffer(
@@ -32236,15 +32402,20 @@ mod packet_reader_tests {
     #[test]
     fn prebuffer_bounds_untimed_flood_and_preserves_every_packet_through_error() {
         let mut next = 0;
-        let reader = spawn_packet_reader("untimed", 3, move || {
-            let id = next;
-            next += 1;
-            Some(if id == 16 * super::READ_AHEAD_PACKETS {
-                ReadItem::Error("end of burst".into())
-            } else {
-                ReadItem::Packet(id)
-            })
-        })
+        let reader = spawn_packet_reader(
+            "untimed",
+            3,
+            move || {
+                let id = next;
+                next += 1;
+                Some(if id == 16 * super::READ_AHEAD_PACKETS {
+                    ReadItem::Error("end of burst".into())
+                } else {
+                    ReadItem::Packet(id)
+                })
+            },
+            |_| 1,
+        )
         .expect("spawn");
         let mut pending = prebuffer(
             &reader,
@@ -32280,9 +32451,12 @@ mod packet_reader_tests {
             vec![17, usize::MAX],
         ] {
             let mut packets = sizes.clone().into_iter().chain([42]);
-            let reader = spawn_packet_reader("payload", 2, move || {
-                Some(packets.next().map_or(ReadItem::Eof, ReadItem::Packet))
-            })
+            let reader = spawn_packet_reader(
+                "payload",
+                2,
+                move || Some(packets.next().map_or(ReadItem::Eof, ReadItem::Packet)),
+                |_| 1,
+            )
             .expect("spawn");
             let got = prebuffer(
                 &reader,
@@ -32309,10 +32483,15 @@ mod packet_reader_tests {
 
     #[test]
     fn prebuffer_gives_up_at_the_deadline_or_a_terminal_item() {
-        let reader = spawn_packet_reader("t", 4, move || {
-            std::thread::sleep(Duration::from_millis(20));
-            None::<ReadItem<u8>>
-        })
+        let reader = spawn_packet_reader(
+            "t",
+            4,
+            move || {
+                std::thread::sleep(Duration::from_millis(20));
+                None::<ReadItem<u8>>
+            },
+            |_| 1,
+        )
         .expect("spawn");
         let stop = AtomicBool::new(false);
         let t0 = Instant::now();
@@ -32332,13 +32511,18 @@ mod packet_reader_tests {
 
         let n = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&n);
-        let eof = spawn_packet_reader("t", 4, move || {
-            if c.fetch_add(1, Ordering::SeqCst) == 0 {
-                Some(ReadItem::Packet(1_u8))
-            } else {
-                Some(ReadItem::Eof)
-            }
-        })
+        let eof = spawn_packet_reader(
+            "t",
+            4,
+            move || {
+                if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Some(ReadItem::Packet(1_u8))
+                } else {
+                    Some(ReadItem::Eof)
+                }
+            },
+            |_| 1,
+        )
         .expect("spawn");
         let got = prebuffer(
             &eof,
@@ -32356,11 +32540,16 @@ mod packet_reader_tests {
     fn unrouted_reads_are_skipped_and_eof_is_terminal() {
         let n = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&n);
-        let reader = spawn_packet_reader("t", 4, move || match c.fetch_add(1, Ordering::SeqCst) {
-            0 | 2 => None,
-            1 => Some(ReadItem::Packet(7_u8)),
-            _ => Some(ReadItem::Eof),
-        })
+        let reader = spawn_packet_reader(
+            "t",
+            4,
+            move || match c.fetch_add(1, Ordering::SeqCst) {
+                0 | 2 => None,
+                1 => Some(ReadItem::Packet(7_u8)),
+                _ => Some(ReadItem::Eof),
+            },
+            |_| 1,
+        )
         .expect("spawn");
         assert!(matches!(
             reader.next(Duration::from_secs(1)),
@@ -32384,14 +32573,141 @@ mod packet_reader_tests {
 
     #[test]
     fn a_slow_read_times_out_without_blocking_the_consumer() {
-        let reader = spawn_packet_reader("t", 4, move || {
-            std::thread::sleep(Duration::from_millis(300));
-            Some(ReadItem::Packet(1_u8))
-        })
+        let reader = spawn_packet_reader(
+            "t",
+            4,
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                Some(ReadItem::Packet(1_u8))
+            },
+            |_| 1,
+        )
         .expect("spawn");
         let t0 = Instant::now();
         assert!(reader.next(Duration::from_millis(20)).is_none());
         assert!(t0.elapsed() < Duration::from_millis(200));
+    }
+
+    /// #775: the queue is bounded in bytes too. A 4K intra-only file has
+    /// packets of several MB, so 1024 of them were gigabytes.
+    #[test]
+    fn reads_ahead_up_to_the_byte_bound_and_resumes_as_the_consumer_pulls() {
+        const PACKET: usize = 5 * 1024 * 1024;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let reader = spawn_packet_reader(
+            "t",
+            1024,
+            move || Some(ReadItem::Packet(counter.fetch_add(1, Ordering::SeqCst))),
+            |_| PACKET,
+        )
+        .expect("spawn");
+        let fits = READ_AHEAD_BYTES / PACKET;
+        assert!(wait_until(Duration::from_secs(5), || {
+            reads.load(Ordering::SeqCst) > fits
+        }));
+        std::thread::sleep(Duration::from_millis(200));
+        // The packets that fit, and the one waiting for room.
+        assert_eq!(reads.load(Ordering::SeqCst), fits + 1);
+        for want in 0..fits * 3 {
+            match reader.next(Duration::from_secs(1)) {
+                Some(ReadItem::Packet(got)) => assert_eq!(got, want, "in order, none lost"),
+                _ => panic!("expected packet {want}"),
+            }
+        }
+    }
+
+    /// A packet larger than the whole bound still goes through, alone.
+    #[test]
+    fn a_packet_larger_than_the_byte_bound_is_delivered() {
+        let mut n = 0_u8;
+        let reader = spawn_packet_reader(
+            "t",
+            8,
+            move || {
+                n += 1;
+                Some(if n <= 3 {
+                    ReadItem::Packet(n)
+                } else {
+                    ReadItem::Eof
+                })
+            },
+            |_| READ_AHEAD_BYTES * 2,
+        )
+        .expect("spawn");
+        for want in 1..=3 {
+            assert!(
+                matches!(reader.next(Duration::from_secs(2)), Some(ReadItem::Packet(got)) if got == want)
+            );
+        }
+        assert!(matches!(
+            reader.next(Duration::from_secs(2)),
+            Some(ReadItem::Eof)
+        ));
+    }
+
+    /// Dropping the consumer releases a reader that is waiting for room, and
+    /// the bytes it had queued.
+    #[test]
+    fn dropping_a_full_reader_releases_its_thread_and_bytes() {
+        let budget = Arc::new(ReadAheadBudget::new(READ_AHEAD_BYTES));
+        let alive = Arc::new(());
+        let held = Arc::clone(&alive);
+        let reader = spawn_packet_reader_in(
+            &budget,
+            "t",
+            1024,
+            move || {
+                assert!(Arc::strong_count(&held) >= 1);
+                Some(ReadItem::Packet(0_u8))
+            },
+            |_| 1024 * 1024,
+        )
+        .expect("spawn");
+        assert!(wait_until(Duration::from_secs(5), || {
+            budget.used() >= READ_AHEAD_BYTES
+        }));
+        drop(reader);
+        assert!(wait_until(Duration::from_secs(2), || {
+            Arc::strong_count(&alive) == 1 && budget.used() == 0
+        }));
+    }
+
+    /// Sources share one budget, and a source that fills it cannot take the
+    /// share every other source is promised.
+    #[test]
+    fn a_full_shared_budget_still_leaves_every_source_its_floor() {
+        const PACKET: usize = 1024 * 1024;
+        let budget = Arc::new(ReadAheadBudget::new(READ_AHEAD_BYTES));
+        let spawn = |reads: &Arc<AtomicUsize>| {
+            let counter = Arc::clone(reads);
+            spawn_packet_reader_in(
+                &budget,
+                "t",
+                1024,
+                move || Some(ReadItem::Packet(counter.fetch_add(1, Ordering::SeqCst))),
+                |_| PACKET,
+            )
+            .expect("spawn")
+        };
+        let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let _greedy = spawn(&first);
+        assert!(wait_until(Duration::from_secs(5), || {
+            budget.used() >= READ_AHEAD_BYTES
+        }));
+        let peer = spawn(&second);
+        let floor = READ_AHEAD_FLOOR_BYTES / PACKET;
+        assert!(wait_until(Duration::from_secs(5), || {
+            second.load(Ordering::SeqCst) > floor
+        }));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(second.load(Ordering::SeqCst), floor + 1, "its floor only");
+        // It keeps running at its floor.
+        for want in 0..floor * 4 {
+            assert!(
+                matches!(peer.next(Duration::from_secs(1)), Some(ReadItem::Packet(got)) if got == want)
+            );
+        }
     }
 
     #[test]
@@ -32404,10 +32720,15 @@ mod packet_reader_tests {
         }
         let done = Arc::new(AtomicBool::new(false));
         let flag = Flag(Arc::clone(&done));
-        let reader = spawn_packet_reader("t", 2, move || {
-            let _keep = &flag;
-            Some(ReadItem::Packet(0_u8))
-        })
+        let reader = spawn_packet_reader(
+            "t",
+            2,
+            move || {
+                let _keep = &flag;
+                Some(ReadItem::Packet(0_u8))
+            },
+            |_| 1,
+        )
         .expect("spawn");
         drop(reader);
         assert!(
