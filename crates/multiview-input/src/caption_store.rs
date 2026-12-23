@@ -91,6 +91,23 @@ impl<C: Clone> CaptionCueStore<C> {
         });
     }
 
+    /// Drop every cue `generation` published. A source that reconnects restarts
+    /// its timeline, so cues from the connection before would match new pictures.
+    /// Does nothing once another generation has begun.
+    pub fn clear_generation(&self, generation: u64) {
+        self.window.rcu(|current| {
+            if current.generation == generation {
+                CueWindow {
+                    generation,
+                    entries: Vec::new(),
+                    next_seq: current.next_seq,
+                }
+            } else {
+                current.as_ref().clone()
+            }
+        });
+    }
+
     /// The active source lifecycle token.
     #[must_use]
     pub fn generation(&self) -> u64 {
@@ -213,6 +230,20 @@ mod tests {
     /// Build a `MediaTime` from a nanosecond count (test ergonomics).
     fn mt(ns: i64) -> MediaTime {
         MediaTime::from_nanos(ns)
+    }
+
+    #[test]
+    fn clearing_drops_only_the_named_generations_cues() {
+        let at = MediaTime::from_nanos;
+        let store = CaptionCueStore::new();
+        let old = store.generation();
+        store.publish(at(0), at(10), "old");
+        store.clear_generation(old);
+        assert_eq!(store.active_at(at(5)), None);
+        store.begin_generation(old + 1);
+        store.publish(at(0), at(10), "new");
+        store.clear_generation(old);
+        assert_eq!(store.active_at(at(5)), Some("new"));
     }
 
     #[test]
