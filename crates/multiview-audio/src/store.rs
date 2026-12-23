@@ -1397,9 +1397,19 @@ impl Epoch {
 
     /// Whether `raw_ns` is in this span, or just outside it.
     fn holds(&self, raw_ns: i64) -> bool {
+        self.apart(raw_ns) == 0
+    }
+
+    /// How far `raw_ns` is outside this span: zero in it, or just outside.
+    fn apart(&self, raw_ns: i64) -> i128 {
         let into = wrap_reduce_ns(i128::from(raw_ns) - i128::from(self.min_ns));
-        let margin = i128::from(EPOCH_MARGIN_NS);
-        into >= -margin && into <= i128::from(self.max_ns) - i128::from(self.min_ns) + margin
+        let length = i128::from(self.max_ns) - i128::from(self.min_ns);
+        let outside = (-into).max(into - length);
+        if outside <= i128::from(EPOCH_MARGIN_NS) {
+            0
+        } else {
+            outside
+        }
     }
 }
 
@@ -1506,7 +1516,7 @@ impl EpochLog {
             let delay_ns = e.delay_ns(anchor)?;
             let possible = -i128::from(EARLY_NS)..=i128::from(MAX_DELAY_NS);
             possible.contains(&delay_ns).then_some((
-                e.holds(raw),
+                e.apart(raw),
                 Owner {
                     epoch: e.id,
                     delay_ns,
@@ -1516,11 +1526,12 @@ impl EpochLog {
         let picked = if let Some(usual) = usual_ns {
             let off = |o: &Owner| (o.delay_ns - usual).unsigned_abs();
             // The programme's clock runs on through a break, so the spans on
-            // either side of it fit alike: the one with this raw time is meant.
+            // either side of it fit alike: the one with this raw time is meant,
+            // or the one next to it when the audio there is missing.
             fits.filter(|(_, o)| off(o) <= u128::from(STEADY_NS.unsigned_abs()))
-                .min_by_key(|(holds, o)| (!holds, off(o)))
+                .min_by_key(|(apart, o)| (*apart, off(o)))
         } else {
-            fits.min_by_key(|(holds, o)| (!o.typical(), !holds, o.delay_ns))
+            fits.min_by_key(|(apart, o)| (!o.typical(), *apart, o.delay_ns))
         };
         picked.map(|(_, owner)| owner)
     }
@@ -2870,6 +2881,44 @@ mod resync_tests {
             anchors.map(16 * S, second, &epochs, 51 * 48_000),
             super::Mapped::Video(58 * 48_000)
         );
+    }
+
+    /// The end of a recorded break (#734): the programme's clock runs on through
+    /// it, 90 s for 93 s of ads, so both sides of it fit the picture that comes
+    /// back. The audio's first seconds are missing, so neither has its raw time.
+    /// It goes with the side it is next to, whatever the reconnect did to its
+    /// delay.
+    #[test]
+    fn a_picture_back_in_the_programme_goes_with_the_audio_after_the_break() {
+        const S: i64 = 1_000_000_000;
+        for later in -6..9 {
+            let mut epochs = super::EpochLog::default();
+            let mut anchors = super::AnchorMap::new(48_000, 30 * 48_000);
+            let _ = epochs.push(60_800 * S, 60_849 * S);
+            anchors.settle(&mut epochs, 49 * 48_000);
+            anchors.observe(Some(super::PtsAnchor {
+                generation: 1,
+                out0_ns: 58 * S,
+                raw_pts0_ns: 60_848 * S,
+            }));
+            anchors.settle(&mut epochs, 56 * 48_000);
+            // Back 93 s later; the first 10 s of audio were thrown away.
+            let after = epochs.push(60_949 * S, 60_954 * S);
+            anchors.settle(&mut epochs, 157 * 48_000);
+            anchors.observe(Some(super::PtsAnchor {
+                generation: 2,
+                out0_ns: (155 + later) * S,
+                raw_pts0_ns: 60_942 * S,
+            }));
+            for second in 157..190 {
+                anchors.settle(&mut epochs, second * 48_000);
+            }
+            assert_eq!(
+                anchors.map(60_950 * S, after, &epochs, 160 * 48_000),
+                super::Mapped::Video((163 + later) * 48_000),
+                "shown {later} s later"
+            );
+        }
     }
 
     /// Audio that opens again after the feed moved into a break knows only the
