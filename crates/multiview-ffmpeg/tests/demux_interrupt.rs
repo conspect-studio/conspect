@@ -189,3 +189,125 @@ fn read_packet_on_a_healthy_file_returns_packets_under_the_interrupt_path() {
         .expect("at least one packet");
     assert!(first.size() > 0, "the first packet must carry payload");
 }
+
+/// An RTSP server for one session that sends 60 ms of audio, enough for the
+/// probe, and then goes silent. Reports each request
+/// method it receives.
+fn silent_rtsp_server() -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = TcpListener::bind("[::1]:0").unwrap();
+    let url = format!("rtsp://{}/live", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
+        while let Some(Ok(request)) = lines.next() {
+            let mut cseq = String::new();
+            for header in lines.by_ref().map_while(Result::ok) {
+                if header.is_empty() {
+                    break;
+                }
+                if header.starts_with("CSeq") {
+                    cseq = header;
+                }
+            }
+            let method = request.split(' ').next().unwrap_or_default().to_owned();
+            let sdp = "v=0\r\no=- 1 1 IN IP6 ::1\r\ns=t\r\nt=0 0\r\n\
+                       m=audio 0 RTP/AVP 0\r\na=control:a\r\n";
+            let (extra, body) = match method.as_str() {
+                "DESCRIBE" => ("Content-Type: application/sdp\r\n", sdp),
+                "SETUP" => (
+                    "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nSession: 1\r\n",
+                    "",
+                ),
+                "OPTIONS" => ("Public: DESCRIBE, SETUP, PLAY, TEARDOWN\r\n", ""),
+                _ => ("Session: 1\r\n", ""),
+            };
+            let _ = write!(
+                conn,
+                "RTSP/1.0 200 OK\r\n{cseq}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            if method == "PLAY" {
+                for n in 0..3_u8 {
+                    // Interleaved framing (channel 0, 172 bytes), RTP, 20 ms PCMU.
+                    let mut packet = vec![b'$', 0, 0, 172, 0x80, 0, 0, n, 0, 0];
+                    packet.extend_from_slice(&(u16::from(n) * 160).to_be_bytes());
+                    packet.extend_from_slice(&[0, 0, 0, 1]);
+                    packet.resize(4 + 172, 0xff);
+                    let _ = conn.write_all(&packet);
+                }
+            }
+            let _ = tx.send(method);
+        }
+    });
+    (url, rx)
+}
+
+fn received(requests: &std::sync::mpsc::Receiver<String>, method: &str) -> bool {
+    let end = Instant::now() + Duration::from_secs(5);
+    while let Ok(got) = requests.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        if got == method {
+            return true;
+        }
+    }
+    false
+}
+
+/// #1031: a stop aborts a read that waits for media, and closing afterwards
+/// still ends the session at the server. A camera that is not told keeps the
+/// session until its own timeout, and many allow only a few.
+#[test]
+fn a_stop_aborts_the_read_and_still_ends_the_rtsp_session() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (url, requests) = silent_rtsp_server();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut options = ffmpeg_next::Dictionary::new();
+    options.set("rtsp_transport", "tcp");
+    let mut input = multiview_ffmpeg::StoppableInput::open(&url, options, &stop).unwrap();
+    assert!(received(&requests, "PLAY"));
+
+    let raise = Arc::clone(&stop);
+    let raised = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        raise.store(true, Ordering::Release);
+        Instant::now()
+    });
+    let mut packet = ffmpeg_next::codec::packet::Packet::empty();
+    // The packets sent, then a blocked read.
+    while packet.read(&mut input).is_ok() {}
+    let took = raised.join().unwrap().elapsed();
+    assert!(
+        took < Duration::from_secs(2),
+        "the read ended after {took:?}"
+    );
+
+    drop(input);
+    assert!(received(&requests, "TEARDOWN"), "the session was not ended");
+}
+
+/// The same for the [`Demuxer`] the audio rail and media players read with.
+#[test]
+fn a_cancelled_demuxer_still_ends_the_rtsp_session() {
+    use multiview_ffmpeg::demux::CancelToken;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (url, requests) = silent_rtsp_server();
+    let stop = Arc::new(AtomicBool::new(false));
+    let options = DemuxOptions::new()
+        .with_rw_timeout(Duration::from_secs(20))
+        .with_options(&[("rtsp_transport", "tcp")]);
+    let token = CancelToken::new(Arc::default(), 0, Arc::clone(&stop));
+    let started = Instant::now();
+    let mut demux = Demuxer::open_cancellable(Path::new(&url), &options, token).unwrap();
+    assert!(received(&requests, "PLAY"));
+    stop.store(true, Ordering::Release);
+    while demux.read_packet().is_ok() {}
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the stop ended it"
+    );
+    drop(demux);
+    assert!(received(&requests, "TEARDOWN"), "the session was not ended");
+}

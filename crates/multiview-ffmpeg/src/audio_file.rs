@@ -27,6 +27,8 @@
 //! the input codec; nothing here pulls a GPL encoder.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use ffmpeg::format::sample::Type as SampleType;
 use ffmpeg::format::Sample;
@@ -219,6 +221,28 @@ impl AudioFileDecoder {
             target_rate,
             target_channels,
         )?;
+        decoder.live = true;
+        Ok(decoder)
+    }
+
+    /// [`open_live_with_headers`](Self::open_live_with_headers) for a reader that
+    /// can be told to stop: raising `stop` aborts the open or a blocked read at
+    /// once instead of after [`LIVE_READ_TIMEOUT`].
+    ///
+    /// # Errors
+    /// As [`open_live_with_headers`](Self::open_live_with_headers), plus
+    /// [`FfmpegError::Cancelled`].
+    pub fn open_live_stoppable(
+        path: &Path,
+        target_rate: u32,
+        target_channels: u16,
+        headers: &HttpHeaders,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let options = Self::live_demux_options(path, headers);
+        let token = CancelToken::new(Arc::default(), 0, stop);
+        let mut decoder =
+            Self::open_cancellable(path, target_rate, target_channels, &options, token)?;
         decoder.live = true;
         Ok(decoder)
     }

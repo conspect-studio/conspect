@@ -198,6 +198,10 @@ struct ReadDeadline {
     /// priming, cleared before the clip is staged so a later generation can never
     /// abort reads of a committed clip.
     armed: AtomicBool,
+    /// The context is being closed: nothing cancels it any more, so a stop does
+    /// not keep libav from ending the session with its peer (an RTSP
+    /// `TEARDOWN`, an RTMP `deleteStream`).
+    closing: AtomicBool,
 }
 
 impl ReadDeadline {
@@ -215,6 +219,7 @@ impl ReadDeadline {
             phase_deadline_ns: AtomicU64::new(DEADLINE_DISARMED),
             cancel,
             armed: AtomicBool::new(armed),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -267,14 +272,78 @@ impl ReadDeadline {
 
     /// Whether the cancellation input alone asks for an abort.
     fn cancelled(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .is_some_and(|c| c.is_cancelled(self.armed.load(Ordering::Acquire)))
+        !self.closing.load(Ordering::Acquire)
+            && self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.is_cancelled(self.armed.load(Ordering::Acquire)))
     }
 
     /// The full callback decision: deadline, generation or stop.
     fn should_abort(&self) -> bool {
         self.expired() || self.cancelled()
+    }
+}
+
+/// An opened libav input for a caller that drives its own read loop. When opened
+/// with [`StoppableInput::open`], raising the stop flag aborts a blocked open or
+/// read. Closing it is never aborted, so libav can still end the session with
+/// its peer (an RTSP `TEARDOWN`).
+pub struct StoppableInput {
+    input: ffmpeg::format::context::Input,
+    open: Arc<AtomicBool>,
+}
+
+impl StoppableInput {
+    /// Open `url` with `options`; `stop` aborts this open and every later read.
+    ///
+    /// # Errors
+    /// The libav error of the open or the stream probe ([`ffmpeg::Error::Exit`]
+    /// when `stop` aborted it).
+    pub fn open(
+        url: &str,
+        options: ffmpeg::Dictionary<'_>,
+        stop: &Arc<AtomicBool>,
+    ) -> core::result::Result<Self, ffmpeg::Error> {
+        let open = Arc::new(AtomicBool::new(true));
+        let (callback_stop, callback_open) = (Arc::clone(stop), Arc::clone(&open));
+        // libav polls this from its own threads: two atomic loads, no panic.
+        // `ffmpeg_next` frees the closure when the context itself is closed.
+        let input = ffmpeg::format::input_with_interrupt_and_dictionary(
+            url,
+            move || callback_stop.load(Ordering::Acquire) && callback_open.load(Ordering::Acquire),
+            options,
+        )?;
+        Ok(Self { input, open })
+    }
+}
+
+/// An input opened elsewhere, which no stop flag interrupts.
+impl From<ffmpeg::format::context::Input> for StoppableInput {
+    fn from(input: ffmpeg::format::context::Input) -> Self {
+        Self {
+            input,
+            open: Arc::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for StoppableInput {
+    type Target = ffmpeg::format::context::Input;
+    fn deref(&self) -> &Self::Target {
+        &self.input
+    }
+}
+
+impl std::ops::DerefMut for StoppableInput {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.input
+    }
+}
+
+impl Drop for StoppableInput {
+    fn drop(&mut self) {
+        self.open.store(false, Ordering::Release);
     }
 }
 
@@ -524,6 +593,14 @@ pub struct Demuxer {
     /// Opened through a libavdevice input format: EAGAIN ("no frame yet") is
     /// retried within the read deadline instead of failing the read.
     device: bool,
+}
+
+impl Drop for Demuxer {
+    fn drop(&mut self) {
+        if let Some(state) = self.deadline.as_ref() {
+            state.closing.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl Demuxer {

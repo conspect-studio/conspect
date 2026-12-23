@@ -1106,7 +1106,7 @@ pub fn audio_decode_loop(
     path: impl AsRef<std::path::Path>,
     layout: crate::format::ChannelLayout,
     store: &AudioStore,
-    stop: &std::sync::atomic::AtomicBool,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     audio_decode_loop_with_headers(
         path,
@@ -1125,7 +1125,7 @@ pub fn audio_decode_loop_with_headers(
     path: impl AsRef<std::path::Path>,
     layout: crate::format::ChannelLayout,
     store: &AudioStore,
-    stop: &std::sync::atomic::AtomicBool,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     headers: &multiview_ffmpeg::HttpHeaders,
 ) {
     // Honour an already-raised stop before doing any (potentially blocking) open.
@@ -1135,10 +1135,12 @@ pub fn audio_decode_loop_with_headers(
     let opened = if headers.is_empty() {
         crate::decode::AudioFileDecoder::open(path.as_ref(), layout)
     } else {
-        crate::decode::AudioFileDecoder::open_live_with_headers(path.as_ref(), layout, headers)
+        crate::decode::AudioFileDecoder::open_live_stoppable(path.as_ref(), layout, headers, stop)
     };
     let mut decoder = match opened {
         Ok(decoder) => decoder,
+        // A stop aborted the open: not a fault of the source.
+        Err(_) if stop.load(Ordering::Acquire) => return,
         Err(error) => {
             tracing::warn!(%error, "audio decode loop: open failed; source rides silence");
             return;
@@ -1164,13 +1166,20 @@ pub fn audio_decode_loop_live(
     path: impl AsRef<std::path::Path>,
     layout: crate::format::ChannelLayout,
     store: &AudioStore,
-    stop: &std::sync::atomic::AtomicBool,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     if stop.load(Ordering::Acquire) {
         return;
     }
-    let mut decoder = match crate::decode::AudioFileDecoder::open_live(path.as_ref(), layout) {
+    let mut decoder = match crate::decode::AudioFileDecoder::open_live_stoppable(
+        path.as_ref(),
+        layout,
+        &multiview_ffmpeg::HttpHeaders::default(),
+        stop,
+    ) {
         Ok(decoder) => decoder,
+        // A stop aborted the open: not a fault of the source.
+        Err(_) if stop.load(Ordering::Acquire) => return,
         Err(error) => {
             tracing::warn!(%error, "audio decode loop: open failed; source rides silence");
             return;
@@ -1295,7 +1304,7 @@ pub fn audio_decode_loop_anchored(
     path: impl AsRef<std::path::Path>,
     layout: crate::format::ChannelLayout,
     store: &AudioStore,
-    stop: &std::sync::atomic::AtomicBool,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     anchor: &(dyn Fn() -> Option<PtsAnchor> + Sync),
     log: Option<std::sync::Arc<crate::sync_log::SyncLog>>,
     source: &str,
@@ -1304,12 +1313,15 @@ pub fn audio_decode_loop_anchored(
     if stop.load(Ordering::Acquire) {
         return;
     }
-    let mut decoder = match crate::decode::AudioFileDecoder::open_live_with_headers(
+    let mut decoder = match crate::decode::AudioFileDecoder::open_live_stoppable(
         path.as_ref(),
         layout,
         headers,
+        stop,
     ) {
         Ok(decoder) => decoder,
+        // A stop aborted the open: not a fault of the source.
+        Err(_) if stop.load(Ordering::Acquire) => return,
         Err(error) => {
             tracing::warn!(%error, "audio decode loop: open failed; source rides silence");
             return;
@@ -2159,6 +2171,8 @@ pub fn anchored_publish_loop_with_stall(
                     tracing::info!(source, "live audio: end of stream; ending connection");
                     break;
                 }
+                // A stop aborted the read: not a fault of the source.
+                Err(_) if stop.load(Ordering::Acquire) => break,
                 Err(AudioError::Stalled(reason)) => {
                     tracing::warn!(%reason, "audio decode loop: input stalled; ending connection");
                     producer_failed.store(true, Ordering::Release);
@@ -2347,6 +2361,8 @@ pub fn paced_publish_loop(
                     });
                 }
                 Ok(None) => break, // end-of-stream: the pacer drains the queue
+                // A stop aborted the read: not a fault of the source.
+                Err(_) if stop.load(Ordering::Acquire) => break,
                 Err(AudioError::Stalled(reason)) => {
                     tracing::warn!(%reason, "audio decode loop: input stalled; ending connection");
                     break;

@@ -1755,15 +1755,18 @@ fn youtube_cached_master_failed(
 /// `None` when `stop` was raised first (the helper is detached; it finishes
 /// its own bounded work and its result is dropped) or the helper could not
 /// start; else `Some(result)`.
-fn run_until_stop<T, F>(stop: &AtomicBool, work: F) -> Option<T>
+pub(crate) fn run_until_stop<T, F>(stop: &AtomicBool, work: F) -> Option<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // The helper's libav log lines name the source this thread works for.
+    let resource = multiview_ffmpeg::current_resource();
     std::thread::Builder::new()
-        .name("multiview-audio-pin".to_owned())
+        .name("multiview-source-fetch".to_owned())
         .spawn(move || {
+            let _resource = resource.map(multiview_ffmpeg::ResourceGuard::enter);
             let _ = tx.send(work());
         })
         .ok()?;
@@ -1870,7 +1873,11 @@ fn audio_srt_reader(plan: &AudioIngestPlan) -> Option<crate::srt_ingest::SrtRead
 #[allow(clippy::too_many_lines)]
 // reason: one supervised reconnect bracket; the audio-only branch added here
 // keeps the decode choice next to the loop that owns it.
-pub(crate) fn audio_ingest_loop(plan: &AudioIngestPlan, store: &AudioStore, stop: &AtomicBool) {
+pub(crate) fn audio_ingest_loop(
+    plan: &AudioIngestPlan,
+    store: &AudioStore,
+    stop: &Arc<AtomicBool>,
+) {
     // Name this source on every line the audio thread emits: our own (the span)
     // and libav's synchronous lines (the thread-local resource context the log
     // bridge resolves), exactly as the video `ingest_loop` does (ADR-0060). The
@@ -2004,7 +2011,13 @@ pub(crate) fn audio_ingest_loop(plan: &AudioIngestPlan, store: &AudioStore, stop
                 other => other,
             }
         } else if plan.live && is_hls && !skip_connection {
-            crate::pipeline::resolve_hls_audio_url_with_headers(origin, &plan.http_headers)
+            // As above: a stop does not wait for a master that never answers.
+            let origin = origin.to_owned();
+            let headers = plan.http_headers.clone();
+            run_until_stop(stop, move || {
+                crate::pipeline::resolve_hls_audio_url_with_headers(&origin, &headers)
+            })
+            .flatten()
         } else {
             None
         };

@@ -995,7 +995,14 @@ impl HlsFetcher {
         let agent = agent_with(headers);
         // Probe the playlist once synchronously so an unsupported one falls back
         // before any thread starts.
-        let (first, _) = fetch_playlist(&agent, base.as_str(), &st.throttle)?;
+        // On a helper thread, so a stop does not wait for an origin that never
+        // answers.
+        let probe = (agent.clone(), base.clone(), Arc::clone(&st));
+        let (first, _) = crate::audio::run_until_stop(stop, move || {
+            let (agent, base, st) = probe;
+            fetch_playlist(&agent, base.as_str(), &st.throttle)
+        })
+        .ok_or("the playlist request was abandoned")??;
         // A playlist can switch to encrypted media on any reload. Require a
         // fresh unguessable path for both the manifest and its clear segments.
         let mut nonce = [0u8; 16];
