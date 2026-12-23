@@ -17,9 +17,11 @@
 //! protocol exists to prevent: an encoder may emit zero to many packets per
 //! call, may hold packets back, and may return them on later calls.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use multiview_compositor::pipeline::Nv12Image;
 use multiview_core::time::Rational;
@@ -314,6 +316,62 @@ pub struct RenditionWorker {
     progress: Arc<WorkerProgress>,
 }
 
+/// Hand every worker its ticks, in order, before one shared `deadline`.
+///
+/// The bake consumer (OFF the hot path) calls this once per tick it received,
+/// with that tick and the ones it missed. The deadline covers all of them and
+/// all workers, so the longest wait does not grow with the number of encoders
+/// (#770). While it lasts the hot queue absorbs engine ticks and nothing is
+/// shed. A worker with a full queue does not hold up the others: each takes
+/// what it has room for.
+///
+/// `relieve` runs between attempts. It must empty the channel the workers
+/// send their events to, or a worker blocked there could never make room.
+///
+/// # Errors
+/// The key index of the first worker that ended, or that still had no room at
+/// the deadline: a wedged encoder, on which the run fails explicitly.
+pub fn offer_all(
+    lanes: &mut [(&RenditionWorker, VecDeque<BakedTick>)],
+    deadline: Instant,
+    mut relieve: impl FnMut(),
+) -> Result<(), (usize, OfferRejection)> {
+    loop {
+        let mut full = None;
+        for (worker, ticks) in &mut *lanes {
+            while let Some(item) = ticks.pop_front() {
+                match worker.input.try_send(item) {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        worker.accepted();
+                    }
+                    Err(TrySendError::Full(item)) => {
+                        ticks.push_front(item);
+                        full = full.or(Some(worker.key_index));
+                        break;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        return Err((worker.key_index, OfferRejection::Ended));
+                    }
+                }
+            }
+        }
+        let Some(key_index) = full else {
+            return Ok(());
+        };
+        if Instant::now() >= deadline {
+            return Err((key_index, OfferRejection::Overloaded));
+        }
+        relieve();
+        // No timed send exists for several channels, so this polls. Coarse, but
+        // an encoder takes about a tick per frame anyway.
+        thread::sleep(OFFER_POLL);
+    }
+}
+
+/// How often a waiting offer tries again.
+const OFFER_POLL: Duration = Duration::from_millis(1);
+
 impl RenditionWorker {
     /// Spawn the encoder thread for one rendition key.
     ///
@@ -453,51 +511,6 @@ impl RenditionWorker {
         Ok(())
     }
 
-    /// Offer one baked tick, waiting up to `bound` for the worker to take it.
-    ///
-    /// The bake consumer (OFF the hot path) uses this with a CADENCE-DERIVED
-    /// bound — one hot-queue drain horizon — so that while the consumer waits
-    /// inside the real-time envelope, the hot queue keeps absorbing engine
-    /// ticks and NOTHING is shed (no-falter). A momentarily-full worker queue
-    /// (a burst or a transient encode stall) back-pressures the consumer only
-    /// within that horizon; only a worker that cannot drain even one tick
-    /// within it — a genuinely wedged encoder, beyond the real-time envelope
-    /// — fails explicitly, so the fatal signal stops the run and the
-    /// supervisor restarts a fresh process. This is not an unbounded wait:
-    /// the bound is fixed by the output cadence, not by back-pressure growing
-    /// with load.
-    ///
-    /// # Errors
-    /// Returns [`OfferRejection::Overloaded`] when the bound elapsed without a
-    /// slot (wedged encoder), or [`OfferRejection::Ended`] when the worker ended.
-    pub fn offer_within(
-        &self,
-        mut item: BakedTick,
-        bound: std::time::Duration,
-    ) -> Result<(), OfferRejection> {
-        // `SyncSender::send_timeout` is still unstable, so the bound is a
-        // 1 ms poll — coarse, but this is the OFF-hot-path consumer waiting on
-        // an encoder that takes a tick span per frame anyway.
-        let deadline = std::time::Instant::now() + bound;
-        loop {
-            match self.input.try_send(item) {
-                Ok(()) => {
-                    #[cfg(test)]
-                    self.accepted();
-                    return Ok(());
-                }
-                Err(TrySendError::Full(returned)) => {
-                    item = returned;
-                    if std::time::Instant::now() >= deadline {
-                        return Err(OfferRejection::Overloaded);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(TrySendError::Disconnected(_)) => return Err(OfferRejection::Ended),
-            }
-        }
-    }
-
     /// Stop the worker: drop the input, wait for `finish()` and the terminal
     /// event, and surface the encoder error if the thread failed.
     ///
@@ -622,31 +635,33 @@ impl AudioEncodeWorker {
         Ok(Self { input, thread })
     }
 
-    /// Offer one tick's audio, waiting up to `bound` for a queue slot — the
-    /// same cadence-derived horizon as the video workers. Audio cannot be shed
-    /// (a missing block would break the PTS-from-tick lock), so a worker that
-    /// cannot drain within the horizon fails the run explicitly; it never
+    /// Offer one tick's audio, waiting until `deadline` for a queue slot: the
+    /// one the tick's video had ([`offer_all`], which also says what `relieve`
+    /// is for). A slot that is free is taken even when that has passed. Audio
+    /// cannot be shed (a missing block would break the PTS-from-tick lock), so
+    /// a worker that cannot drain in time fails the run explicitly; it never
     /// waits without bound (invariants #1/#10).
     ///
     /// # Errors
-    /// [`OfferRejection::Overloaded`] when the bound elapsed, or
+    /// [`OfferRejection::Overloaded`] when there was no slot by the deadline, or
     /// [`OfferRejection::Ended`] when the worker ended (its error surfaces at
     /// [`join`](Self::join)).
-    pub fn offer_within(
+    pub fn offer_until(
         &self,
         mut job: AudioJob,
-        bound: std::time::Duration,
+        deadline: Instant,
+        mut relieve: impl FnMut(),
     ) -> Result<(), OfferRejection> {
-        let deadline = std::time::Instant::now() + bound;
         loop {
             match self.input.try_send(job) {
                 Ok(()) => return Ok(()),
                 Err(TrySendError::Full(returned)) => {
                     job = returned;
-                    if std::time::Instant::now() >= deadline {
+                    if Instant::now() >= deadline {
                         return Err(OfferRejection::Overloaded);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    relieve();
+                    thread::sleep(OFFER_POLL);
                 }
                 Err(TrySendError::Disconnected(_)) => return Err(OfferRejection::Ended),
             }
@@ -675,7 +690,7 @@ mod audio_worker_tests {
     use crate::pipeline::PipelineError;
     use multiview_ffmpeg::EncodedPacket;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Records the (tick, frames, track count) of every job in arrival order.
     struct Recorder {
@@ -735,7 +750,7 @@ mod audio_worker_tests {
         .unwrap();
         for tick in 0..100 {
             worker
-                .offer_within(job(tick), Duration::from_secs(5))
+                .offer_until(job(tick), Instant::now() + Duration::from_secs(5), || {})
                 .unwrap();
         }
         worker.join().unwrap();
@@ -767,7 +782,8 @@ mod audio_worker_tests {
         let mut outcome = Ok(());
         let started = std::time::Instant::now();
         for tick in 0..=u64::try_from(super::AUDIO_WORKER_QUEUE_TICKS).unwrap() + 1 {
-            outcome = worker.offer_within(job(tick), Duration::from_millis(50));
+            outcome =
+                worker.offer_until(job(tick), Instant::now() + Duration::from_millis(50), || {});
             if outcome.is_err() {
                 break;
             }
@@ -807,7 +823,7 @@ mod audio_worker_tests {
         .unwrap();
         for tick in 0..6 {
             worker
-                .offer_within(job(tick), Duration::from_secs(5))
+                .offer_until(job(tick), Instant::now() + Duration::from_secs(5), || {})
                 .unwrap();
         }
         // Join on a helper while this thread drains (the pipeline's EOF shape).
@@ -842,11 +858,13 @@ mod audio_worker_tests {
             }
         }
         let worker = AudioEncodeWorker::spawn(Failing, |_, _| Ok(()), |_| Ok(())).unwrap();
-        worker.offer_within(job(0), Duration::from_secs(1)).unwrap();
+        worker
+            .offer_until(job(0), Instant::now() + Duration::from_secs(1), || {})
+            .unwrap();
         // The thread exits on the error; later offers see Ended (or fill-then-Ended).
         let mut ended = false;
         for tick in 1..50 {
-            if worker.offer_within(job(tick), Duration::from_millis(20))
+            if worker.offer_until(job(tick), Instant::now() + Duration::from_millis(20), || {})
                 == Err(OfferRejection::Ended)
             {
                 ended = true;
@@ -863,7 +881,7 @@ mod audio_worker_tests {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::{
-        next_frame_lower_bound_ns, next_tick_lower_bound_ns, BakedTick, DispatchEvent,
+        next_frame_lower_bound_ns, next_tick_lower_bound_ns, offer_all, BakedTick, DispatchEvent,
         OfferRejection, RenditionWorker, ReorderBound, VideoEncodeWorker, WatermarkTracker,
         WORKER_QUEUE_TICKS,
     };
@@ -871,6 +889,7 @@ mod tests {
     use multiview_compositor::pipeline::Nv12Image;
     use multiview_core::time::Rational;
     use multiview_ffmpeg::EncodedPacket;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
@@ -1232,6 +1251,240 @@ mod tests {
         drop(release);
         // The worker unblocks on the closed gate and finishes cleanly.
         worker.join().expect("join");
+    }
+
+    /// The ticks `from..to` for each of `workers`.
+    fn lanes(
+        workers: &[RenditionWorker],
+        ticks: std::ops::Range<u64>,
+    ) -> Vec<(&RenditionWorker, VecDeque<BakedTick>)> {
+        let canvas = canvas();
+        let of = |tick| BakedTick {
+            tick,
+            canvas: Arc::clone(&canvas),
+        };
+        workers
+            .iter()
+            .map(|worker| (worker, ticks.clone().map(of).collect()))
+            .collect()
+    }
+
+    /// The ticks encoder `key` reported, in order.
+    fn ticks_of(events: &[DispatchEvent], key: usize) -> Vec<u64> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DispatchEvent::Video {
+                    key_index, tick, ..
+                } if *key_index == key => Some(*tick),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #770: several wedged encoders cost one wait together, not one each, and
+    /// the healthy one still gets every tick meanwhile.
+    #[test]
+    fn several_wedged_encoders_share_one_deadline() {
+        let frames = Arc::new(AtomicUsize::new(0));
+        let mut releases = Vec::new();
+        let mut workers = Vec::new();
+        for key in 0..5 {
+            let encoder: Box<dyn VideoEncodeWorker> = if key == 4 {
+                Box::new(Counter {
+                    frames: Arc::clone(&frames),
+                    bound: ReorderBound::NoReorder,
+                })
+            } else {
+                let (release, gate) = mpsc::channel();
+                releases.push(release);
+                Box::new(Stalled { gate })
+            };
+            workers.push(
+                RenditionWorker::spawn(key, CADENCE, TIMEBASE, encoder, |_| Ok(()))
+                    .expect("worker"),
+            );
+        }
+        let bound = Duration::from_millis(200);
+        let started = Instant::now();
+        let refused = offer_all(&mut lanes(&workers, 0..9), started + bound, || {});
+        let took = started.elapsed();
+        assert_eq!(refused, Err((0, OfferRejection::Overloaded)));
+        assert!(took >= bound, "gave up after {took:?}");
+        assert!(took < bound * 3, "waited {took:?}");
+        drop(releases);
+        for worker in workers {
+            worker.join().expect("join");
+        }
+        assert_eq!(frames.load(Ordering::SeqCst), 9, "the healthy encoder");
+    }
+
+    /// #770: encoders blocked on a full event channel make room only when the
+    /// waiting side empties it. Every tick arrives, in order.
+    #[test]
+    fn a_full_event_channel_never_wedges_the_offer() {
+        const TICKS: u64 = 60;
+        let (events_tx, events) = mpsc::sync_channel(1);
+        let mut workers = Vec::new();
+        for key in 0..3 {
+            let tx = events_tx.clone();
+            workers.push(
+                RenditionWorker::spawn(
+                    key,
+                    CADENCE,
+                    TIMEBASE,
+                    Box::new(Counter {
+                        frames: Arc::default(),
+                        bound: ReorderBound::NoReorder,
+                    }),
+                    move |event| {
+                        let _ = tx.send(event);
+                        Ok(())
+                    },
+                )
+                .expect("worker"),
+            );
+        }
+        drop(events_tx);
+        let mut seen = Vec::new();
+        offer_all(
+            &mut lanes(&workers, 0..TICKS),
+            Instant::now() + Duration::from_secs(20),
+            || seen.extend(events.try_iter()),
+        )
+        .expect("all ticks taken");
+        let closing: Vec<_> = workers
+            .into_iter()
+            .map(RenditionWorker::close_input)
+            .collect();
+        seen.extend(events.iter());
+        for worker in closing {
+            worker.join().expect("join");
+        }
+        for key in 0..3 {
+            let ticks = ticks_of(&seen, key);
+            assert_eq!(ticks, (0..TICKS).collect::<Vec<_>>(), "key {key}");
+        }
+    }
+
+    /// Takes `every` nth frame slowly.
+    struct Hiccup {
+        every: u64,
+        pause: Duration,
+    }
+
+    impl VideoEncodeWorker for Hiccup {
+        fn encode(&mut self, item: BakedTick) -> Result<Vec<EncodedPacket>, PipelineError> {
+            if item.tick % self.every == 0 {
+                std::thread::sleep(self.pause);
+            }
+            Ok(vec![packet(i64::try_from(item.tick).unwrap_or(i64::MAX))])
+        }
+
+        fn reorder_bound(&self) -> ReorderBound {
+            ReorderBound::NoReorder
+        }
+
+        fn finish(&mut self) -> Result<Vec<EncodedPacket>, PipelineError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// #770, everything at once: encoders that stall at different times, a
+    /// full event channel and bursts of missed ticks. Every encoder
+    /// gets every tick in order. Then one encoder stops for good: the fan-out
+    /// reports it by the deadline, and the others lose nothing.
+    #[test]
+    fn mixed_stalls_lose_no_tick_and_a_stuck_encoder_is_named() {
+        const SPAN: Duration = Duration::from_millis(5);
+        const TICKS: u64 = 300;
+        const STUCK: usize = 4;
+        let (events_tx, events) = mpsc::sync_channel(2);
+        let (release, gate) = mpsc::channel::<()>();
+        let mut workers = Vec::new();
+        for (key, every) in [7, 11, 13, 17].into_iter().enumerate() {
+            let tx = events_tx.clone();
+            let encoder = Box::new(Hiccup {
+                every,
+                pause: SPAN * 3,
+            });
+            workers.push(
+                RenditionWorker::spawn(key, CADENCE, TIMEBASE, encoder, move |event| {
+                    let _ = tx.send(event);
+                    Ok(())
+                })
+                .expect("worker"),
+            );
+        }
+        drop(events_tx);
+        let mut seen = Vec::new();
+        let mut next = 0;
+        while next < TICKS {
+            // Every tenth round fills in eight missed ticks.
+            let end = (next + if next % 10 == 0 { 9 } else { 1 }).min(TICKS);
+            offer_all(
+                &mut lanes(&workers, next..end),
+                Instant::now() + Duration::from_secs(10),
+                || seen.extend(events.try_iter()),
+            )
+            .expect("every encoder keeps up");
+            next = end;
+        }
+        let stuck = Box::new(Stalled { gate });
+        workers.push(
+            RenditionWorker::spawn(STUCK, CADENCE, TIMEBASE, stuck, |_| Ok(())).expect("worker"),
+        );
+        let bound = Duration::from_millis(300);
+        let started = Instant::now();
+        let refused = offer_all(
+            &mut lanes(&workers, TICKS..TICKS + 9),
+            started + bound,
+            || seen.extend(events.try_iter()),
+        );
+        assert_eq!(refused, Err((STUCK, OfferRejection::Overloaded)));
+        assert!(started.elapsed() < bound * 3, "{:?}", started.elapsed());
+        drop(release);
+        let closing: Vec<_> = workers
+            .into_iter()
+            .map(RenditionWorker::close_input)
+            .collect();
+        seen.extend(events.iter());
+        for worker in closing {
+            worker.join().expect("join");
+        }
+        for key in 0..STUCK {
+            let ticks = ticks_of(&seen, key);
+            assert_eq!(ticks, (0..TICKS + 9).collect::<Vec<_>>(), "key {key}");
+        }
+    }
+
+    #[test]
+    fn an_ended_encoder_is_reported_at_once() {
+        let worker = RenditionWorker::spawn(
+            3,
+            CADENCE,
+            TIMEBASE,
+            Box::new(Counter {
+                frames: Arc::default(),
+                bound: ReorderBound::NoReorder,
+            }),
+            |_| {
+                Err(PipelineError::Output {
+                    kind: "test",
+                    reason: "gone".to_owned(),
+                })
+            },
+        )
+        .expect("worker");
+        let workers = [worker];
+        let started = Instant::now();
+        let refused = offer_all(
+            &mut lanes(&workers, 0..50),
+            started + Duration::from_secs(20),
+            || {},
+        );
+        assert_eq!(refused, Err((3, OfferRejection::Ended)));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

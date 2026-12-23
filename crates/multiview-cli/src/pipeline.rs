@@ -200,7 +200,34 @@ impl SendPolicy {
             Self::DropOnOverload => LIVE_QUEUE_CAP,
         }
     }
+
+    /// How long the bake consumer may wait, for one tick it received, until
+    /// every base encoder has taken it and the `filled` ticks missed before it.
+    /// One bound for all encoders together, however many there are (#770).
+    ///
+    /// Live it is one drain of the hot queue, which absorbs engine ticks
+    /// meanwhile so that nothing is shed. Each filled tick adds a period, so an
+    /// encoder that only just keeps up can still take them all. Offline nothing
+    /// is late, so only an encoder that has stopped is a fault.
+    fn offer_bound(self, media_span: Duration, filled: u32) -> Duration {
+        let live = media_span.saturating_mul(filled.saturating_add(4));
+        match self {
+            Self::BlockForExact => live.max(OFFLINE_OFFER_BOUND),
+            Self::DropOnOverload => live,
+        }
+    }
 }
+
+/// Until when a tick's audio may wait for its encoder: as long as its video
+/// (`video_deadline`), and at least `bound` from `now`. Without that a slow
+/// video encoder could use up the time, and a healthy audio encoder whose queue
+/// happens to be full would end the run.
+fn audio_deadline(video_deadline: Instant, now: Instant, bound: Duration) -> Instant {
+    video_deadline.max(now + bound)
+}
+
+/// As long as the dispatcher waits for a stage that delivers nothing.
+const OFFLINE_OFFER_BOUND: Duration = Duration::from_secs(2);
 
 /// The pure, change-driven, rate-limited shed-load emission decision (invariant
 /// #9 emission) for the live encode/egress drop-on-overload shed.
@@ -8739,6 +8766,7 @@ impl StreamEgress {
                     hot_source.hot(),
                     delivery,
                     media_span,
+                    policy,
                     cadence,
                     video_encoders,
                     audio_encoder,
@@ -9079,6 +9107,32 @@ mod egress_fatal_tests {
             in_flight: Arc::new(AtomicI64::new(0)),
             peak_occupancy: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// #770: slow video that used up its time leaves the audio encoder its own.
+    #[test]
+    fn slow_video_never_uses_up_the_time_of_the_audio_encoder() {
+        let passed = std::time::Instant::now();
+        let now = passed + Duration::from_millis(50);
+        let bound = Duration::from_millis(160);
+        assert_eq!(super::audio_deadline(passed, now, bound), now + bound);
+        let later = now + Duration::from_millis(400);
+        assert_eq!(super::audio_deadline(later, now, bound), later);
+    }
+
+    /// #770: the wait for full encoder queues depends on the cadence and the
+    /// ticks to fill in, never on how many encoders there are. An offline render
+    /// is not late, so a slow encoder slows it instead of ending it.
+    #[test]
+    fn the_encoder_wait_is_one_queue_drain_live_and_patient_offline() {
+        let span = Duration::from_millis(40);
+        let live = super::SendPolicy::DropOnOverload;
+        assert_eq!(live.offer_bound(span, 0), Duration::from_millis(160));
+        assert_eq!(live.offer_bound(span, 8), Duration::from_millis(480));
+        let offline = super::SendPolicy::BlockForExact;
+        assert_eq!(offline.offer_bound(span, 0), Duration::from_secs(2));
+        let slow = Duration::from_secs(1);
+        assert_eq!(offline.offer_bound(slow, 0), Duration::from_secs(4));
     }
 
     /// #309: after a consumer error the sinks are still finalising; the join
@@ -10396,9 +10450,10 @@ mod switcher_shed_audio_tests {
                 drive_selected_audio_for_item(&mut bus, Some(&handle), &survivor, &mut last)
                     .expect("audio");
             worker
-                .offer_within(
+                .offer_until(
                     program_audio_job(&survivor, &block, Vec::new()),
-                    std::time::Duration::from_secs(5),
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    || {},
                 )
                 .expect("queue slot");
         }
@@ -10587,6 +10642,7 @@ fn consumer_main<D: WindowDelivery>(
     hot_rx: &Receiver<StreamItem>,
     mut delivery: D,
     media_span: Duration,
+    policy: SendPolicy,
     cadence: Rational,
     video_encoders: Vec<VideoRenditionEncoder>,
     mut audio_encoder: Option<AudioRenditionEncoder>,
@@ -10899,12 +10955,6 @@ fn consumer_main<D: WindowDelivery>(
     let mut av_meter = audio_bus
         .as_ref()
         .map(|bus| crate::av_sync::AvMeter::new(bus.cadence(), bus.format().sample_rate()));
-    // The encoder-work admission horizon (no-falter): the consumer may wait
-    // for a momentarily-full worker queue up to ONE hot-queue drain horizon —
-    // cadence-derived, fixed — so the hot queue keeps absorbing engine ticks
-    // while the consumer waits and nothing is shed. Beyond the horizon the
-    // encoder is wedged past the real-time envelope and fails explicitly.
-    let offer_horizon = media_span.saturating_mul(4);
     // The last processed tick and the last good BAKED canvas — the source for
     // frame substitution (no-falter: a transient consumer stall sheds ticks
     // from the hot queue; the encoded stream still gets a restamped frame for
@@ -10913,6 +10963,11 @@ fn consumer_main<D: WindowDelivery>(
     let mut last_tick: Option<u64> = None;
     let mut last_baked: Option<Arc<Nv12Image>> = None;
     let mut last_audio_tick = None;
+    // Encoder events taken off the channel while waiting for a queue, so that no
+    // worker can be stuck sending to a consumer that waits for it. They are
+    // dispatched where the others are, on the next tick. Bounded by the ticks
+    // the workers hold.
+    let mut waiting_events: Vec<DispatchEvent> = Vec::new();
     // `recv()` returns `Err` only when the hot sender drops = end-of-program
     // (clean stop / EOF), which ends the loop.
     #[cfg(feature = "_chaos-test-seams")]
@@ -10942,7 +10997,7 @@ fn consumer_main<D: WindowDelivery>(
         // binding. Never waits: a full or stale binding loses that whole window
         // with an explicit reason while every other binding and this consumer
         // continue (invariants #1/#10, no queue-size-only bandaid).
-        while let Ok(event) = event_rx.try_recv() {
+        for event in waiting_events.drain(..).chain(event_rx.try_iter()) {
             if let Err(e) = dispatcher.dispatch(event, Instant::now(), &mut delivery) {
                 if !e.is_contained() {
                     return Err(PipelineError::Output {
@@ -11074,6 +11129,11 @@ fn consumer_main<D: WindowDelivery>(
         // deployed continuity contract is untouched) and the muxed stream has
         // a frame for EVERY output tick. A gap beyond the admitted envelope
         // fails the run explicitly (never silently skips forward).
+        let filled = u32::try_from(missing.clone().count()).unwrap_or(0);
+        let mut lanes: Vec<_> = workers
+            .iter()
+            .map(|(worker, _)| (worker, std::collections::VecDeque::new()))
+            .collect();
         for missing_tick in missing {
             let canvas = last_baked.as_ref().unwrap_or(&overlaid);
             // #343: the rate lanes latch substituted ticks too (wait-free).
@@ -11084,47 +11144,39 @@ fn consumer_main<D: WindowDelivery>(
             );
             convert_stages.offer(missing_tick, canvas);
             convert_stages.latch(missing_tick);
-            for (worker, binding) in &workers {
-                worker
-                    .offer_within(
-                        BakedTick {
-                            tick: missing_tick,
-                            canvas: convert_stages.canvas_for(*binding, canvas),
-                        },
-                        offer_horizon,
-                    )
-                    .map_err(|e| PipelineError::Output {
-                        kind: "video-worker",
-                        reason: format!("{e:?}"),
-                    })?;
+            for ((_, ticks), (_, binding)) in lanes.iter_mut().zip(&workers) {
+                ticks.push_back(BakedTick {
+                    tick: missing_tick,
+                    canvas: convert_stages.canvas_for(*binding, canvas),
+                });
             }
         }
         // One immutable baked allocation is offered to each independent video
-        // rendition. A momentarily-full worker queue back-pressures this
-        // consumer for up to one queue drain horizon (the hot queue keeps
-        // absorbing engine ticks meanwhile — nothing is shed inside the
-        // envelope); only a worker wedged beyond the horizon fails
-        // explicitly, never pacing the program clock.
+        // rendition, after the missed ticks. Full worker queues back-pressure
+        // this consumer for one shared horizon (the hot queue keeps absorbing
+        // engine ticks meanwhile — nothing is shed inside the envelope); only a
+        // worker wedged beyond it fails explicitly, never pacing the program
+        // clock.
         // #342: the non-canvas base formats' convert threads get it first
         // (try_send, never blocks; a full queue drops and counts).
         convert_stages.offer(item.tick_index, &overlaid);
         // #343: one wait-free latch publish for the rate lanes (no-op without).
         lane_taps.publish(item.tick_index, tick_pts, &overlaid);
         convert_stages.latch(item.tick_index);
-        for (worker, binding) in &workers {
-            worker
-                .offer_within(
-                    BakedTick {
-                        tick: item.tick_index,
-                        canvas: convert_stages.canvas_for(*binding, &overlaid),
-                    },
-                    offer_horizon,
-                )
-                .map_err(|e| PipelineError::Output {
-                    kind: "video-worker",
-                    reason: format!("{e:?}"),
-                })?;
+        for ((_, ticks), (_, binding)) in lanes.iter_mut().zip(&workers) {
+            ticks.push_back(BakedTick {
+                tick: item.tick_index,
+                canvas: convert_stages.canvas_for(*binding, &overlaid),
+            });
         }
+        let offer_deadline = Instant::now() + policy.offer_bound(media_span, filled);
+        crate::rendition_workers::offer_all(&mut lanes, offer_deadline, || {
+            waiting_events.extend(event_rx.try_iter());
+        })
+        .map_err(|(key, e)| PipelineError::Output {
+            kind: "video-worker",
+            reason: format!("{e:?} (rendition {key})"),
+        })?;
         if let Some(preview) = optional.as_ref() {
             preview.offer(item.tick_index, &overlaid);
         }
@@ -11292,7 +11344,15 @@ fn consumer_main<D: WindowDelivery>(
             let offered = audio_worker.as_ref().map_or(
                 Err(crate::rendition_workers::OfferRejection::Ended),
                 |worker| {
-                    worker.offer_within(program_audio_job(&item, &block, tracks), offer_horizon)
+                    worker.offer_until(
+                        program_audio_job(&item, &block, tracks),
+                        audio_deadline(
+                            offer_deadline,
+                            Instant::now(),
+                            policy.offer_bound(media_span, 0),
+                        ),
+                        || waiting_events.extend(event_rx.try_iter()),
+                    )
                 },
             );
             match offered {
@@ -11369,7 +11429,7 @@ fn consumer_main<D: WindowDelivery>(
             kind: "worker-join",
             reason: e.to_string(),
         })?;
-    while let Ok(event) = event_rx.recv() {
+    for event in waiting_events.into_iter().chain(event_rx.iter()) {
         if let Err(e) = dispatcher.dispatch(event, Instant::now(), &mut delivery) {
             if !e.is_contained() {
                 return Err(PipelineError::Output {
