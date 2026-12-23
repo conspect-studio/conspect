@@ -2,8 +2,9 @@
 //! clock, as the production feed of #734 has: the picture follows into the break
 //! and back, with at most two reconnects at each end. Feature `ffmpeg`.
 //!
-//! Encrypted on purpose: the engine's own segment fetcher declines such a
-//! playlist, so libav reads it, as it does in production.
+//! Two sources play it at once. One is read through the engine's own segment
+//! fetcher. The other's playlist has a tag the fetcher does not take, so libav
+//! reads the origin itself, as the production log of #734 shows.
 #![cfg(feature = "ffmpeg")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -68,7 +69,9 @@ fn segment(path: &Path, n: u64) -> Vec<u8> {
 
 /// The live window `elapsed` after the start: a segment appears each time one
 /// would have played.
-fn playlist(elapsed: Duration) -> String {
+///
+/// `direct` adds a delta-update tag: the fetcher declines it, libav ignores it.
+fn playlist(elapsed: Duration, direct: bool) -> String {
     // Only one segment ahead of the picture, the hard case: a new connection starts
     // three back, before the break, when the break has only just begun.
     let end = (1 + elapsed.as_secs() / SEGMENT_S).min(SEGMENTS);
@@ -81,6 +84,9 @@ fn playlist(elapsed: Duration) -> String {
         crossed(first),
         0
     );
+    if direct {
+        out.push_str("#EXT-X-SKIP:SKIPPED-SEGMENTS=0\n");
+    }
     for n in first..end {
         if n == BREAK.start || n == BREAK.end {
             out.push_str("#EXT-X-DISCONTINUITY\n");
@@ -103,7 +109,8 @@ fn serve(listener: TcpListener, segments: Arc<Vec<Vec<u8>>>) {
                 let name = path.trim_start_matches('/').trim_end_matches(".ts");
                 let number = name.parse::<usize>();
                 let body = match (path, number) {
-                    ("/live.m3u8", _) => playlist(start.elapsed()).into_bytes(),
+                    ("/fetched.m3u8", _) => playlist(start.elapsed(), false).into_bytes(),
+                    ("/direct.m3u8", _) => playlist(start.elapsed(), true).into_bytes(),
                     ("/key.bin", _) => KEY.to_vec(),
                     (_, Ok(n)) => segments.get(n).cloned().unwrap_or_default(),
                     _ => Vec::new(),
@@ -156,7 +163,7 @@ async fn the_picture_follows_an_hls_ad_break_there_and_back() {
         r##"
 schema_version = 1
 [canvas]
-width = 160
+width = 320
 height = 120
 fps = "25/1"
 pixel_format = "nv12"
@@ -165,18 +172,27 @@ background = "#101014"
 profile = "sdr-bt709-limited"
 [layout]
 kind = "grid"
-columns = ["1fr"]
+columns = ["1fr", "1fr"]
 rows = ["1fr"]
-areas = ["a"]
+areas = ["a b"]
 [[sources]]
-id = "ad_break"
+id = "fetched"
 kind = "hls"
-url = "http://[::1]:{port}/live.m3u8"
+url = "http://[::1]:{port}/fetched.m3u8"
+[[sources]]
+id = "direct"
+kind = "hls"
+url = "http://[::1]:{port}/direct.m3u8"
 [[cells]]
 id = "cell_a"
 area = "a"
 [cells.source]
-input_id = "ad_break"
+input_id = "fetched"
+[[cells]]
+id = "cell_b"
+area = "b"
+[cells.source]
+input_id = "direct"
 [[outputs]]
 kind = "hls"
 path = "{}"
@@ -190,42 +206,57 @@ segment_ms = 1000
     let report = pipeline.run_for(TICKS).await.expect("run");
     assert_eq!(report.frames, TICKS);
 
+    let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    for (source, x) in [("fetched", 40), ("direct", 200)] {
+        let lines = |what: &str| -> Vec<&str> {
+            let of_source = format!("source={source} ");
+            log.lines()
+                .filter(|line| line.contains(what) && line.contains(&of_source))
+                .collect()
+        };
+        assert_eq!(
+            lines("hls fetch: not used").is_empty(),
+            source == "fetched",
+            "{source} is read the way this test means it to be"
+        );
+        let shown = break_shown(&dir.path().join("out/program.ts"), x);
+        let moves = lines("the picture moved");
+        let summary = format!("{source}: (break shown, frames): {shown:?}; moves: {moves:#?}");
+        assert!(
+            matches!(shown.as_slice(), [(false, _), (true, 400..), (false, _)]),
+            "into the break once and back once; {summary}"
+        );
+        assert!(
+            (2..=4).contains(&moves.len()),
+            "one or two reconnects at each end; {summary}"
+        );
+    }
+}
+
+/// Whether the break's bright picture shows in the tile whose middle starts at
+/// `x`, as runs of frames.
+fn break_shown(program: &Path, x: u32) -> Vec<(bool, usize)> {
     let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-i"])
-        .arg(dir.path().join("out/program.ts"))
-        .args(["-vf", "crop=80:40:40:20,signalstats,metadata=print:file=-"])
+        .arg(program)
+        .arg("-vf")
+        .arg(format!(
+            "crop=80:40:{x}:20,signalstats,metadata=print:file=-"
+        ))
         .args(["-an", "-f", "null", "-"])
         .output()
         .expect("spawn ffmpeg signalstats");
     let mut shown: Vec<(bool, usize)> = Vec::new();
-    for bright in String::from_utf8_lossy(&out.stdout)
+    for luma in String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|line| {
-            line.split("signalstats.YAVG=")
-                .nth(1)?
-                .trim()
-                .parse::<f64>()
-                .ok()
-        })
-        .map(|luma| luma > 120.0)
+        .filter_map(|line| line.split("signalstats.YAVG=").nth(1))
+        .filter_map(|luma| luma.trim().parse::<f64>().ok())
     {
+        let bright = luma > 120.0;
         match shown.last_mut() {
             Some((last, frames)) if *last == bright => *frames += 1,
             _ => shown.push((bright, 1)),
         }
     }
-    let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
-    let moves: Vec<&str> = log
-        .lines()
-        .filter(|line| line.contains("the picture moved"))
-        .collect();
-    let summary = format!("(break shown, frames): {shown:?}; moves: {moves:#?}");
-    assert!(
-        matches!(shown.as_slice(), [(false, _), (true, 400..), (false, _)]),
-        "into the break once and back once; {summary}"
-    );
-    assert!(
-        (2..=4).contains(&moves.len()),
-        "one or two reconnects at each end; {summary}"
-    );
+    shown
 }
