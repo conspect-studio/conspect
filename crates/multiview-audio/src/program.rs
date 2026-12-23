@@ -108,9 +108,9 @@ pub struct ProgramBus {
     /// Outgoing strips that are fading out during a cross-fade (RT-9). Each is a
     /// temporary route reading the *old* store at a declining (`cos`) ramp; once
     /// its ramp completes it is reclaimed from the mixer and dropped from
-    /// `routes`. Tracked here so [`mix`](ProgramBus::mix) can retire it on the
-    /// tick the ramp finishes.
-    fading_out: Vec<RoutePoint>,
+    /// `routes`. Tracked here, with the channel it fades out of, so
+    /// [`mix`](ProgramBus::mix) can retire it on the tick the ramp finishes.
+    fading_out: Vec<(RoutePoint, RoutePoint)>,
     format: AudioFormat,
 }
 
@@ -169,7 +169,8 @@ impl ProgramBus {
     /// source. To keep the switch **sample-aligned at the seam** (no silence gap,
     /// no climb from frame 0 through a warm store's evicted history), the new
     /// store's read cursor is seeked to its live edge
-    /// ([`AudioStore::seek_to_live_edge`]) as part of the re-point.
+    /// ([`AudioStore::seek_to_live_edge`]) as part of the re-point — unless the
+    /// bus is already playing it, when it continues from where it is (#772).
     ///
     /// # Errors
     ///
@@ -181,6 +182,7 @@ impl ProgramBus {
         point: RoutePoint,
         store: Arc<AudioStore>,
     ) -> crate::error::Result<()> {
+        let on_bus = self.plays(&store);
         let slot = self
             .routes
             .iter_mut()
@@ -189,9 +191,17 @@ impl ProgramBus {
             .ok_or(crate::error::AudioError::UnknownInput(point.index()))?;
         // Align the warm store to its live edge so the seam reads fresh audio,
         // not silence climbing from frame 0 through evicted history.
-        store.seek_to_live_edge();
+        if !on_bus {
+            store.seek_to_live_edge();
+        }
         *slot = store;
         Ok(())
+    }
+
+    /// Whether any strip reads `store`. Its one cursor is then in use, and
+    /// moving it would make that strip skip.
+    fn plays(&self, store: &Arc<AudioStore>) -> bool {
+        self.routes.iter().any(|(_, s)| Arc::ptr_eq(s, store))
     }
 
     /// Re-point an existing route point onto a new store with an **equal-power
@@ -215,6 +225,11 @@ impl ProgramBus {
     ///   ([`Mixer::remove_input`]) so the old source no longer contributes (no
     ///   lingering double-count) and its mixer slot is returned for reuse (the
     ///   strip storage stays bounded across cross-fades — invariant #9).
+    ///
+    /// Two cases do not add a second copy of audio the channel already plays,
+    /// which would add up to more than its level (#772). Taking the store the
+    /// channel is on changes nothing. Taking back the store it is still fading
+    /// out fades that one up again from the gain it had reached.
     ///
     /// Returns the [`SwitchTier`] applied: [`SwitchTier::ClickFree`] for a real
     /// cross-fade (`ramp_frames > 0`), or [`SwitchTier::SoftStep`] when
@@ -249,8 +264,29 @@ impl ProgramBus {
             .find(|(p, _)| *p == point)
             .map(|(_, s)| Arc::clone(s))
             .ok_or(crate::error::AudioError::UnknownInput(point.index()))?;
-        // The channel's steady gain is the base both tapers ride on.
-        let base_gain = self.mixer.program_gain(point).unwrap_or(1.0);
+        if Arc::ptr_eq(&old_store, &store) {
+            return Ok(SwitchTier::ClickFree);
+        }
+        // The gain the channel is at now, and the one it settles at: they
+        // differ while a fade is running.
+        let current = self.current_gain(point);
+        let settled = self.program_gain(point).unwrap_or(1.0);
+        let on_bus = self.plays(&store);
+        // The store coming back, if this channel is still fading it out.
+        let returning = self.fading_out.iter().position(|&(out, of)| {
+            of == point
+                && self
+                    .routes
+                    .iter()
+                    .any(|(p, s)| *p == out && Arc::ptr_eq(s, &store))
+        });
+        let from = returning.map_or(0.0, |index| {
+            let (out, _) = self.fading_out.remove(index);
+            let gain = self.current_gain(out);
+            self.mixer.remove_input(out);
+            self.routes.retain(|(p, _)| *p != out);
+            gain
+        });
 
         // OUTGOING strip: a fresh route reading the OLD store, faded out on a
         // `cos` taper from the channel's current gain to silence. Its cursor is
@@ -261,16 +297,16 @@ impl ProgramBus {
             .input_id(point)
             .map_or_else(|| "xfade-out".to_owned(), str::to_owned);
         let out_point = self.mixer.add_input(out_id);
-        self.mixer.route_to_program(out_point, base_gain);
-        self.mixer
-            .set_gain_ramp(out_point, GainRamp::down(ramp_frames));
+        self.ramp_gain(out_point, current, 0.0, ramp_frames);
         self.routes.push((out_point, old_store));
-        self.fading_out.push(out_point);
+        self.fading_out.push((out_point, point));
 
         // INCOMING: re-point the channel onto the NEW store (live-edge seek, as
         // in `repoint`) and fade it in on a `sin` taper. The channel keeps its
         // identity (`point`), so subsequent re-points still address it.
-        store.seek_to_live_edge();
+        if !on_bus {
+            store.seek_to_live_edge();
+        }
         if let Some(slot) = self
             .routes
             .iter_mut()
@@ -279,7 +315,7 @@ impl ProgramBus {
         {
             *slot = store;
         }
-        self.mixer.set_gain_ramp(point, GainRamp::up(ramp_frames));
+        self.ramp_gain(point, from, settled, ramp_frames);
 
         Ok(SwitchTier::ClickFree)
     }
@@ -310,16 +346,28 @@ impl ProgramBus {
             return Err(crate::error::AudioError::UnknownInput(point.index()));
         }
         let target = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
+        let current = self.current_gain(point);
+        self.ramp_gain(point, current, target, ramp_frames);
+        Ok(())
+    }
+
+    /// The gain of a strip right now, part-way through any fade.
+    fn current_gain(&self, point: RoutePoint) -> f64 {
         let base = self.mixer.program_gain(point).unwrap_or(0.0);
-        let current = match self.mixer.gain_ramp(point) {
+        match self.mixer.gain_ramp(point) {
             Some(ramp) => base * f64::from(ramp.envelope_at(ramp.frames_done)),
             None => base,
-        };
+        }
+    }
+
+    /// Fade a strip from gain `current` to `target` over `ramp_frames`, or set
+    /// `target` at once when there is nothing to fade.
+    fn ramp_gain(&mut self, point: RoutePoint, current: f64, target: f64, ramp_frames: usize) {
         let hi = current.max(target);
         if ramp_frames == 0 || hi <= 0.0 || (current - target).abs() < 1e-9 {
             self.mixer.clear_gain_ramp(point);
             self.mixer.route_to_program(point, target);
-            return Ok(());
+            return;
         }
         self.mixer.route_to_program(point, hi);
         self.mixer.set_gain_ramp(
@@ -331,7 +379,6 @@ impl ProgramBus {
                 frames_done: 0,
             },
         );
-        Ok(())
     }
 
     /// The in-flight program-gain ramp of a route, if one is running.
@@ -475,6 +522,10 @@ impl ProgramBus {
     /// frames, locked to vision) is read at `start` — the bus clock's own
     /// absolute frame — so it can never drift from, or re-sync away from, the
     /// output timeline.
+    ///
+    /// A store on several strips is read once and every strip gets that block:
+    /// each read advances its one cursor, so reading it per strip would make
+    /// all of them skip (#772).
     fn mix(&mut self, start: i64, frames: usize) -> AudioBlock {
         // Pull-and-submit + mix with the PRE-advance envelope position (so this
         // tick's block uses the ramp values for its own frames), then advance the
@@ -487,7 +538,16 @@ impl ProgramBus {
                 format,
                 ..
             } = self;
-            for (point, store) in routes.iter() {
+            for (index, (point, store)) in routes.iter().enumerate() {
+                let earlier = routes
+                    .iter()
+                    .take(index)
+                    .find(|(_, s)| Arc::ptr_eq(s, store))
+                    .and_then(|(p, _)| mixer.discrete_track(*p).cloned());
+                if let Some(block) = earlier {
+                    let _ = mixer.submit(*point, block);
+                    continue;
+                }
                 // `read` always returns exactly `frames` frames at the store
                 // format (= the bus format), so `submit` cannot fail on a format
                 // mismatch; a (impossible) error degrades to dropping that input
@@ -536,7 +596,7 @@ impl ProgramBus {
             fading_out,
             ..
         } = self;
-        fading_out.retain(|&out_point| {
+        fading_out.retain(|&(out_point, _)| {
             if mixer.gain_ramp(out_point).is_some() {
                 return true; // still fading
             }
