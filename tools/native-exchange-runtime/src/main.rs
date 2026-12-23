@@ -35,11 +35,37 @@ struct Parked {
     id: conspect_media_crypto::ObjectId,
     track: usize,
     n: u64,
+    /// The window it was sealed in.
+    window: usize,
 }
 #[derive(Clone, Default)]
 struct DecodeBatch {
     bytes: Vec<u8>,
     objects: usize,
+    /// Objects of this window that are accounted for: opened, gone stale, or never
+    /// sealed because the range was cut at an epoch boundary. One that was parked
+    /// in the last window is not among them, though its media is decoded here.
+    accounted: usize,
+}
+impl DecodeBatch {
+    /// Whether so few objects are left that the decoder cannot give the frames
+    /// it must, although nothing is wrong with them: every one of the `expected`
+    /// is accounted for, or is `parked` still. If even one is missing for no known
+    /// reason, the batch is decoded, and fails. An empty one is for
+    /// [`decoder_input`].
+    fn too_short(&self, expected: usize, parked: usize) -> bool {
+        self.objects > 0
+            && self.objects < conspect_native_exchange_runtime::media::MIN_FRAMES
+            && self.objects < expected
+            && self.accounted + parked >= expected
+    }
+}
+/// The publisher stopped before the last `unsealed` objects of a range, so no
+/// receiver gets them.
+fn cut_range(received: &mut [Vec<DecodeBatch>], track: usize, unsealed: usize) {
+    for batches in received {
+        batches[track].accounted += unsealed;
+    }
 }
 fn accept_plain(
     received: &mut [DecodeBatch],
@@ -73,6 +99,7 @@ fn drain_parked(
     slot: &Mutex<(ReceiverRuntime, Output)>,
     queue: &mut conspect_native_exchange_runtime::media::ParkQueue<Parked>,
     received: &mut [DecodeBatch],
+    window: usize,
 ) -> Result<()> {
     let mut slot = slot.lock().map_err(|_| "receiver lock")?;
     let (receiver, output) = &mut *slot;
@@ -81,6 +108,7 @@ fn drain_parked(
         let at = now();
         if stale(receiver, &p, at) {
             queue.stale += 1;
+            received[p.track].accounted += usize::from(p.window == window);
             continue;
         }
         let Some(epoch) = wire_epoch(&p.wire) else {
@@ -97,10 +125,14 @@ fn drain_parked(
         match receiver.open(&p.wire, &p.id, at, output) {
             Ok(plain) => {
                 queue.drained += 1;
-                accept_plain(received, p.track, p.n, plain, output)?
+                accept_plain(received, p.track, p.n, plain, output)?;
+                received[p.track].accounted += usize::from(p.window == window);
             }
             Err(_) if receiver.is_denied() => return Err("decrypt denied"),
-            Err(_) if stale(receiver, &p, now()) => queue.stale += 1,
+            Err(_) if stale(receiver, &p, now()) => {
+                queue.stale += 1;
+                received[p.track].accounted += usize::from(p.window == window);
+            }
             Err(_) => return Err("decrypt"),
         }
     }
@@ -576,6 +608,7 @@ fn connected(
 
     let mut received = vec![vec![DecodeBatch::default(); 6]; 2];
     let mut expected_objects = [0usize; 6];
+    let mut window = 0;
     let mut intervals = [[0u64; 6]; 2];
     let mut last_media = [[None; 6]; 2];
     let media_started = Instant::now();
@@ -588,6 +621,7 @@ fn connected(
     let mut late_drops = 0u64;
     let mut sealing_skipped = 0u64;
     let mut empty_decode_skips = [0u64; 2];
+    let mut short_decode_skips = [0u64; 2];
     let mut parked: Vec<conspect_native_exchange_runtime::media::ParkQueue<Parked>> = (0..2)
         .map(|_| conspect_native_exchange_runtime::media::ParkQueue::new(256))
         .collect();
@@ -601,6 +635,7 @@ fn connected(
     } {
         if scenario == "credit-cutoff" && phase > 0 && phase % 2 == 0 {
             captured = now();
+            window += 1;
             received = vec![vec![DecodeBatch::default(); 6]; 2];
             expected_objects.fill(0);
         }
@@ -709,6 +744,7 @@ fn connected(
                 split..f.packets.len()
             };
             expected_objects[track] += range.len();
+            let range_end = range.end;
             for n in range {
                 // One wall sample decides the epoch check AND the seal, so a
                 // boundary cannot fall between them.
@@ -717,6 +753,7 @@ fn connected(
                     // The range outlasted its epoch on a loaded host: never seal across
                     // the boundary. The next phase re-admits into the new epoch.
                     sealing_skipped += 1;
+                    cut_range(&mut received, track, range_end - n);
                     break;
                 }
                 let id = publish(
@@ -767,6 +804,7 @@ fn connected(
                             id: id.clone(),
                             track,
                             n: n as u64,
+                            window,
                         });
                         continue;
                     }
@@ -783,6 +821,7 @@ fn connected(
                             id: id.clone(),
                             track,
                             n: n as u64,
+                            window,
                         });
                         continue;
                     }
@@ -802,6 +841,7 @@ fn connected(
                         plain.map_err(|_| "decrypt")?,
                         output,
                     )?;
+                    received[i][track].accounted += 1;
                 }
             }
             // Late grant: wait (bounded) for it to land, then open the parked
@@ -813,7 +853,7 @@ fn connected(
                 }
                 let until = Instant::now() + Duration::from_secs(4);
                 while !parked[i].is_empty() {
-                    drain_parked(&slots[i], &mut parked[i], &mut received[i])?;
+                    drain_parked(&slots[i], &mut parked[i], &mut received[i], window)?;
                     if parked[i].is_empty() || Instant::now() >= until || !control.healthy() {
                         break;
                     }
@@ -832,6 +872,14 @@ fn connected(
                     }
                 }
                 let batch = &received[i][track];
+                let still_parked = parked[i]
+                    .iter()
+                    .filter(|p| p.track == track && p.window == window)
+                    .count();
+                if batch.too_short(expected_objects[track], still_parked) {
+                    short_decode_skips[i] += 1;
+                    continue;
+                }
                 let decoded = decoder_input(&batch.bytes, |bytes| decode(dir, f, i, bytes));
                 if decoded.is_err() {
                     let queue = &parked[i];
@@ -1023,15 +1071,15 @@ fn connected(
     if !cutoff {
         return Err("decoded receipt exhaustion timeout");
     }
-    // Skipped empty decoder inputs are counted and reported for every scenario.
+    // Skipped decoder inputs are counted and reported for every scenario.
     println!(
-        "decoder input report: empty_inputs_skipped A={} B={}",
-        empty_decode_skips[0], empty_decode_skips[1]
+        "decoder input report: empty_inputs_skipped A={} B={} short_inputs_skipped A={} B={}",
+        empty_decode_skips[0], empty_decode_skips[1], short_decode_skips[0], short_decode_skips[1]
     );
     if let Err(e) = decode_evidence(scenario, &intervals, &b_at_expiry) {
         // Counts only (no ids, keys or media): why the evidence is missing.
         diagnostic!(
-            "decode evidence: intervals A={:?} B={:?} B_at_expiry={b_at_expiry:?} empty={empty_decode_skips:?} late_drops={late_drops} ranges_cut={sealing_skipped} B_parked={} B_stale={} B_drained={} B_overflow={}",
+            "decode evidence: intervals A={:?} B={:?} B_at_expiry={b_at_expiry:?} empty={empty_decode_skips:?} short={short_decode_skips:?} late_drops={late_drops} ranges_cut={sealing_skipped} B_parked={} B_stale={} B_drained={} B_overflow={}",
             intervals[0], intervals[1], parked[1].parked_total, parked[1].stale, parked[1].drained, parked[1].dropped
         );
         return Err(e);
@@ -1290,15 +1338,14 @@ mod startup_grant_tests {
         });
         assert_eq!((r, calls), (Ok(()), 2));
     }
-    /// D2, deterministically and below the scenario: a taker whose parked
-    /// objects for a track ALL went stale ends the phase with zero accepted
-    /// bytes. The production drain (`drain_parked`) drops them as stale, the
-    /// decoder-input rule skips the empty buffer, and the real decoder is
-    /// never handed it. Handing it over is exactly what aborted the run before
-    /// the fix: FFmpeg rejects an empty input ("FFmpeg command failed").
-    #[test]
-    fn all_stale_parked_objects_give_an_empty_input_that_is_skipped_not_decoded() {
-        use conspect_native_exchange_runtime::media::{Fixture, ParkQueue};
+    /// Five objects sealed in epoch 20 and parked, and a receiver whose next
+    /// accepted grant is for epoch 21: none of them can ever open.
+    fn five_parked_behind_their_epoch() -> (
+        tempfile::TempDir,
+        ReceiverRuntime,
+        conspect_native_exchange_runtime::media::ParkQueue<Parked>,
+    ) {
+        use conspect_native_exchange_runtime::media::ParkQueue;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1328,6 +1375,7 @@ mod startup_grant_tests {
                 id,
                 track: 0,
                 n,
+                window: 0,
             });
         }
         // The receiver's next accepted grant is for epoch 21: every parked
@@ -1341,15 +1389,27 @@ mod startup_grant_tests {
             dir.path().join("receiver"),
         )
         .unwrap();
+        (dir, receiver, queue)
+    }
+    /// D2, deterministically and below the scenario: a taker whose parked
+    /// objects for a track ALL went stale ends the phase with zero accepted
+    /// bytes. The production drain (`drain_parked`) drops them as stale, the
+    /// decoder-input rule skips the empty buffer, and the real decoder is
+    /// never handed it. Handing it over is exactly what aborted the run before
+    /// the fix: FFmpeg rejects an empty input ("FFmpeg command failed").
+    #[test]
+    fn all_stale_parked_objects_give_an_empty_input_that_is_skipped_not_decoded() {
+        use conspect_native_exchange_runtime::media::Fixture;
+        let (dir, receiver, mut queue) = five_parked_behind_their_epoch();
         let slot = Mutex::new((receiver, Output::default()));
         let mut received = vec![DecodeBatch::default(); 6];
-        drain_parked(&slot, &mut queue, &mut received).unwrap();
+        drain_parked(&slot, &mut queue, &mut received, 0).unwrap();
         assert_eq!((queue.stale, queue.drained, queue.len()), (5, 0, 0));
         assert!(
             received[0].bytes.is_empty(),
             "no accepted bytes for the track"
         );
-        assert_eq!(received[0].objects, 0);
+        assert_eq!((received[0].objects, received[0].accounted), (0, 5));
         let fixture = Fixture {
             name: "video".into(),
             format: "hevc",
@@ -1368,6 +1428,64 @@ mod startup_grant_tests {
         })
         .unwrap();
         assert!(skipped.is_none() && !called);
+    }
+    /// #351: an object counts in the window it was sealed in, and only there.
+    #[test]
+    fn objects_count_in_their_own_window() {
+        for (window, accounted) in [(0, 5), (1, 0)] {
+            let (_dir, receiver, mut queue) = five_parked_behind_their_epoch();
+            let slot = Mutex::new((receiver, Output::default()));
+            let mut received = vec![vec![DecodeBatch::default(); 6]; 2];
+            // Two of this window's five came. Nothing is known of the others but
+            // that five objects of window 0 are stale.
+            received[1][0].objects = 2;
+            drain_parked(&slot, &mut queue, &mut received[1], window).unwrap();
+            assert_eq!((queue.stale, queue.len()), (5, 0));
+            assert_eq!(received[1][0].accounted, accounted);
+            assert_eq!(received[1][0].too_short(5, 0), window == 0);
+        }
+        // A cut counts for both receivers, and for no other track.
+        let mut received = vec![vec![DecodeBatch::default(); 6]; 2];
+        cut_range(&mut received, 0, 3);
+        for batches in &received {
+            assert_eq!((batches[0].accounted, batches[1].accounted), (3, 0));
+        }
+    }
+    /// #351: the end of an epoch can leave two of five objects: here one went
+    /// stale and two were never sealed. Two frames show no advancing media, but
+    /// nothing is wrong with them, so the batch is skipped and the run goes on.
+    #[test]
+    fn a_batch_cut_short_at_an_epoch_boundary_is_skipped_not_failed() {
+        use conspect_native_exchange_runtime::media::{decode, fixture};
+        let dir = tempfile::tempdir().unwrap();
+        let video = fixture(dir.path(), None).unwrap();
+        let batch = |objects: usize, lost: usize| DecodeBatch {
+            bytes: video.packets[..objects].concat(),
+            objects,
+            accounted: objects + lost,
+        };
+        let short = "insufficient advancing decoded frames";
+        assert_eq!(
+            decode(dir.path(), &video, 1, &batch(2, 3).bytes).unwrap_err(),
+            short
+        );
+        assert!(batch(2, 3).too_short(5, 0), "stale or never sealed");
+        assert!(batch(2, 0).too_short(5, 3), "their grant is still to come");
+
+        // Short for no known reason, or not short of what was sent: it is decoded.
+        assert!(!batch(2, 0).too_short(5, 0));
+        assert!(!batch(2, 1).too_short(5, 1), "one is unaccounted for");
+        assert!(!batch(2, 3).too_short(2, 0));
+        // Three frames are enough, whatever was lost.
+        assert!(!batch(3, 2).too_short(5, 0));
+        assert_eq!(
+            decode(dir.path(), &video, 1, &batch(3, 2).bytes)
+                .unwrap()
+                .len(),
+            3
+        );
+        // Nothing at all is the empty rule's.
+        assert!(!batch(0, 5).too_short(5, 0));
     }
     /// Review finding 3 of PR #312: the single root retry is not skipped once
     /// the startup deadline has passed (it is bounded by being single).
