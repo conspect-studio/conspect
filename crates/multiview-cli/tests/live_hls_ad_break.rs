@@ -246,7 +246,8 @@ segment_ms = 1000
 /// Most of the sound of `source` went on air, by its placement log `lines`.
 ///
 /// The fetcher ends with the picture's connection, so that source's audio opens
-/// again too, a few seconds behind the picture: that much is late.
+/// again too, a few seconds behind the picture: that much is late. So is the
+/// sound of a break from before its picture has reconnected.
 fn check_sound(source: &str, lines: &[&str]) {
     // Seconds of one field over the log's 5 s windows.
     let sound = |field: &str| -> u64 {
@@ -264,8 +265,13 @@ fn check_sound(source: &str, lines: &[&str]) {
             / 48_000
     };
     let (placed, late) = (sound(" placed="), sound(" late="));
+    let (least, most) = if source == "direct" {
+        (58, 10)
+    } else {
+        (45, 18)
+    };
     assert!(
-        placed >= 45 && late <= 10,
+        placed >= least && late <= most,
         "{source}: sound placed {placed} s, late {late} s; {lines:#?}"
     );
 }
