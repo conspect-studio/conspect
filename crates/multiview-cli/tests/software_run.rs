@@ -638,7 +638,9 @@ async fn stored_layout_apply_storm_swaps_live_and_never_falters() {
 /// kind that must be driven by a generator thread (one bake/sec), not primed as
 /// a single static placeholder. The canvas runs at 25 fps so a real second is a
 /// whole number of ticks.
-fn clock_config() -> MultiviewConfig {
+/// Each test names its own source: a process has one producer per source name,
+/// so a second one stops the first (#346).
+fn clock_config(source: &str) -> MultiviewConfig {
     let toml = r##"
 schema_version = 1
 
@@ -658,21 +660,22 @@ rows = ["1fr"]
 areas = ["a"]
 
 [[sources]]
-id = "clk"
+id = "SOURCE"
 kind = "clock"
 
 [[cells]]
 id = "cell_a"
 area = "a"
 [cells.source]
-input_id = "clk"
+input_id = "SOURCE"
 
 [[outputs]]
 kind = "rtsp_server"
 mount = "/multiview"
 codec = "h264"
-"##;
-    let cfg = MultiviewConfig::load_from_toml(toml).expect("parse clock config");
+"##
+    .replace("SOURCE", source);
+    let cfg = MultiviewConfig::load_from_toml(&toml).expect("parse clock config");
     cfg.validate().expect("clock config validates");
     cfg
 }
@@ -689,11 +692,14 @@ codec = "h264"
 async fn clock_source_generator_animates_the_tile_store() {
     use multiview_core::time::MediaTime;
 
-    let cfg = clock_config();
+    let cfg = clock_config("clock-animated");
     let engine = SoftwareEngine::build(&cfg).expect("build clock engine");
 
     let stores = engine.preview_stores();
-    let clock = stores.get("clk").expect("clock store wired").clone();
+    let clock = stores
+        .get("clock-animated")
+        .expect("clock store wired")
+        .clone();
 
     // Read latched far in the future so HoldForever always hands back the latest
     // published frame (we assert content change, not the freshness ladder).
@@ -746,7 +752,7 @@ async fn clock_source_generator_animates_the_tile_store() {
 async fn clock_run_emits_n_frames_for_n_ticks_without_faltering() {
     const TICKS: u64 = 10;
 
-    let cfg = clock_config();
+    let cfg = clock_config("clock-ticks");
     let mut engine = SoftwareEngine::build(&cfg).expect("build clock engine");
 
     let report = engine
@@ -774,7 +780,7 @@ async fn clock_run_emits_n_frames_for_n_ticks_without_faltering() {
 async fn clock_run_without_overlay_still_produces_a_frame_per_tick() {
     const TICKS: u64 = 8;
 
-    let cfg = clock_config();
+    let cfg = clock_config("clock-slate");
     let mut engine = SoftwareEngine::build(&cfg).expect("build clock engine");
 
     let report = engine
