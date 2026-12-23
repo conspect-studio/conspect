@@ -46,6 +46,7 @@ use multiview_framestore::SwapCell;
 
 use crate::error::{AudioError, Result};
 use crate::format::{AudioBlock, AudioFormat};
+use crate::window::Window;
 
 /// The number of preallocated snapshot buffers the [`AudioStore::publish_window`]
 /// **replace** path rotates through — the audio analogue of the video tile store's
@@ -55,24 +56,6 @@ use crate::format::{AudioBlock, AudioFormat};
 /// fill in place (reused via `Arc::get_mut`, never reallocated on the steady path —
 /// rule 22 / ADR-T019 §2.2).
 const WINDOW_POOL_SIZE: usize = 3;
-
-/// An immutable snapshot of the bounded sample window.
-///
-/// `base_frame` is the absolute frame index of the first frame held in
-/// `samples`; the window therefore covers absolute frames
-/// `[base_frame, base_frame + frames)`. Snapshots are produced only by the
-/// writer and are never mutated after publication, so a reader that loads one is
-/// race-free.
-#[derive(Debug)]
-struct RingSnapshot {
-    /// Absolute frame index of the first frame in `samples`.
-    base_frame: i64,
-    /// Interleaved PCM for `[base_frame, base_frame + frames)`. Length is always
-    /// a whole multiple of the format's channel count.
-    samples: Vec<f32>,
-    /// Non-overlapping published spans, excluding zero-filled holes.
-    covered: Vec<(i64, i64)>,
-}
 
 /// A bounded, non-consuming measurement of source PCM at output sample positions.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,67 +71,6 @@ pub enum PcmMeasurement {
     },
 }
 
-impl RingSnapshot {
-    /// Absolute frame index just past the last buffered frame, for the given
-    /// channel count.
-    fn head_frame(&self, channels: usize) -> i64 {
-        let frames = i64::try_from(self.samples.len() / channels.max(1)).unwrap_or(i64::MAX);
-        self.base_frame.saturating_add(frames)
-    }
-}
-
-/// Copy `src` interleaved samples into `dst` starting at frame offset
-/// `dst_frame` (in frames; `channels` samples per frame). Bounds-checked and
-/// panic-free: a copy that would run past `dst` is clamped (never indexes out of
-/// range), and a negative/oversized offset places nothing.
-fn copy_into(dst: &mut [f32], src: &[f32], dst_frame: i64, channels: usize) {
-    if channels == 0 || src.is_empty() {
-        return;
-    }
-    let Ok(dst_frame) = usize::try_from(dst_frame) else {
-        return; // a negative offset cannot be placed.
-    };
-    let dst_off = dst_frame.saturating_mul(channels);
-    let Some(region) = dst.get_mut(dst_off..) else {
-        return; // the offset is past the destination buffer.
-    };
-    let run = region.len().min(src.len());
-    if let (Some(d), Some(s)) = (region.get_mut(..run), src.get(..run)) {
-        d.copy_from_slice(s);
-    }
-}
-
-/// Overlay `src` interleaved samples — whose first frame is absolute index
-/// `src_base` — into `dst`, whose first frame is absolute index `dst_base`.
-///
-/// Frames of `src` below `dst_base` are **skipped** (they fall outside the
-/// bounded window — drop-oldest applied *during* the copy, so the caller never
-/// has to allocate space for them); frames past the end of `dst` are clamped by
-/// [`copy_into`]. Panic-free and bounds-checked. Reduces to a plain
-/// [`copy_into`] at `src_base - dst_base` when the whole source is at or above
-/// `dst_base`.
-fn overlay_from(dst: &mut [f32], src: &[f32], src_base: i64, dst_base: i64, channels: usize) {
-    if channels == 0 || src.is_empty() {
-        return;
-    }
-    // Whole frames of `src` that precede the destination base and are therefore
-    // dropped. Non-negative; zero when `src_base >= dst_base`.
-    let skip_frames = dst_base.saturating_sub(src_base).max(0);
-    let skip_samples = usize::try_from(skip_frames)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(channels);
-    let Some(src_tail) = src.get(skip_samples..) else {
-        return; // the whole source precedes the window — nothing survives.
-    };
-    // The first surviving source frame sits `src_base + skip_frames - dst_base`
-    // frames into `dst`: `src_base - dst_base` (>= 0) when nothing was skipped, or
-    // exactly 0 when `skip_frames` consumed the below-base prefix.
-    let dst_frame = src_base
-        .saturating_add(skip_frames)
-        .saturating_sub(dst_base);
-    copy_into(dst, src_tail, dst_frame, channels);
-}
-
 /// A bounded, lock-free, gap-free last-good audio store for one source.
 ///
 /// Construct with [`AudioStore::new`]; a decode thread feeds it with
@@ -160,7 +82,7 @@ pub struct AudioStore {
     /// Maximum number of frames retained in the ring (drop-oldest beyond this).
     capacity_frames: usize,
     /// The current immutable sample window. Swapped wholesale on each publish.
-    window: SwapCell<Arc<RingSnapshot>>,
+    window: SwapCell<Arc<Window>>,
     /// The consumer's absolute read cursor (next frame to be read). Only the
     /// single consumer advances it.
     read_frame: AtomicI64,
@@ -208,7 +130,7 @@ pub struct AudioStore {
 /// size during the first few publishes (warm-up) and are stable thereafter.
 #[derive(Debug)]
 struct WindowPool {
-    buffers: Vec<Arc<RingSnapshot>>,
+    buffers: Vec<Arc<Window>>,
 }
 
 impl Default for WindowPool {
@@ -219,11 +141,7 @@ impl Default for WindowPool {
         // reader holds an in-flight clone (the classic triple-buffer count).
         let mut buffers = Vec::with_capacity(WINDOW_POOL_SIZE);
         for _ in 1..WINDOW_POOL_SIZE {
-            buffers.push(Arc::new(RingSnapshot {
-                base_frame: 0,
-                samples: Vec::new(),
-                covered: Vec::new(),
-            }));
+            buffers.push(Arc::new(Window::empty()));
         }
         Self { buffers }
     }
@@ -235,26 +153,23 @@ impl WindowPool {
     /// free pooled buffer (reused, no allocation); allocates a fresh empty snapshot
     /// only if every pooled buffer is still referenced (never observed under the
     /// single-producer/single-consumer hand-off with three buffers).
-    fn take_reusable(&mut self) -> Arc<RingSnapshot> {
+    fn take_reusable(&mut self) -> Arc<Window> {
         if let Some(pos) = self.buffers.iter().position(|b| Arc::strong_count(b) == 1) {
             return self.buffers.swap_remove(pos);
         }
-        Arc::new(RingSnapshot {
-            base_frame: 0,
-            samples: Vec::new(),
-            covered: Vec::new(),
-        })
+        Arc::new(Window::empty())
     }
 
     /// Return a displaced window to the pool for future reuse. Bounded: never holds
     /// more than [`WINDOW_POOL_SIZE`] buffers (a surplus — only possible after a
     /// fresh-allocation fallback — is dropped, keeping the resident set bounded).
-    fn return_buffer(&mut self, snapshot: Arc<RingSnapshot>) {
-        if self.buffers.len() < WINDOW_POOL_SIZE {
+    fn return_buffer(&mut self, snapshot: Arc<Window>) {
+        if self.buffers.len() < WINDOW_POOL_SIZE && snapshot.is_flat() {
             self.buffers.push(snapshot);
         }
-        // else: drop it — the pool is already at its bound (the steady set is
-        // restored; this only happens transiently after a contention fallback).
+        // else: drop it. Either the pool is already at its bound (only transiently,
+        // after a contention fallback), or the window is made of pages, which
+        // cannot be refilled in place and would only be kept alive here.
     }
 }
 
@@ -281,11 +196,7 @@ impl AudioStore {
         Self {
             format,
             capacity_frames: capacity_frames.max(1),
-            window: SwapCell::from_pointee(RingSnapshot {
-                base_frame: 0,
-                samples: Vec::new(),
-                covered: Vec::new(),
-            }),
+            window: SwapCell::from_pointee(Window::empty()),
             read_frame: AtomicI64::new(0),
             publishes: std::sync::atomic::AtomicU64::new(0),
             live_append: std::sync::atomic::AtomicBool::new(false),
@@ -353,8 +264,7 @@ impl AudioStore {
         if !self.is_finite_file() {
             return true;
         }
-        let channels = self.format.channel_count().max(1);
-        let head = self.window.load().head_frame(channels);
+        let head = self.window.load().head();
         let cursor = self.read_cursor();
         let capacity = i64::try_from(self.capacity_frames).unwrap_or(i64::MAX);
         head.saturating_sub(cursor)
@@ -373,23 +283,20 @@ impl AudioStore {
     /// configured capacity). Lock-free; primarily for tests/telemetry.
     #[must_use]
     pub fn buffered_frames(&self) -> usize {
-        let channels = self.format.channel_count().max(1);
-        self.window.load().samples.len() / channels
+        let window = self.window.load();
+        usize::try_from(window.head().saturating_sub(window.base())).unwrap_or(0)
     }
 
-    /// The **allocated capacity** (in frames) of the current window's backing
-    /// buffer — the size of the last transient allocation a publish made, which
-    /// [`publish_at`](AudioStore::publish_at) bounds to `capacity_frames` by
-    /// applying drop-oldest *before* it allocates. This exposes the transient the
-    /// live length ([`buffered_frames`](AudioStore::buffered_frames)) hides:
-    /// `Vec::drain` shifts elements but never reclaims capacity, so an
-    /// over-allocated union span would remain visible here even after the
-    /// post-merge clamp. For the bounded-memory regression test (inv #2/#5/#9).
+    /// The PCM storage (in frames) allocated for the current window. Dropping the
+    /// oldest frames happens before anything is allocated, so this stays within
+    /// `capacity_frames` plus two partly used pages however far apart two writes
+    /// are. For the bounded-memory regression test (inv #2/#5/#9).
     #[must_use]
     #[doc(hidden)]
     pub fn window_backing_capacity_frames(&self) -> usize {
-        let channels = self.format.channel_count().max(1);
-        self.window.load().samples.capacity() / channels
+        self.window
+            .load()
+            .backing_frames(self.format.channel_count())
     }
 
     /// How many publishes this store has taken. Wait-free.
@@ -431,8 +338,7 @@ impl AudioStore {
     /// sample-aligned at the seam (RT-8a, decoupled-routing §5 "seek `read_frame`
     /// to the live edge"). Only the single consumer calls this.
     pub fn seek_to_live_edge(&self) {
-        let channels = self.format.channel_count();
-        let head = self.window.load().head_frame(channels.max(1));
+        let head = self.window.load().head();
         self.read_frame.store(head, Ordering::Relaxed);
     }
 
@@ -470,9 +376,8 @@ impl AudioStore {
     /// store's channel count); a length that is not a whole number of frames is
     /// rejected so the ring never tears mid-frame.
     ///
-    /// O(window) copy-on-write like [`publish`](AudioStore::publish), on the
-    /// sampled decode thread — never the output clock; the reader sees a stable
-    /// snapshot.
+    /// Copies the samples and the pages they touch, not the window, on the sampled
+    /// decode thread — never the output clock; the reader sees a stable snapshot.
     ///
     /// # Errors
     ///
@@ -490,50 +395,15 @@ impl AudioStore {
                 channels,
             });
         }
-        let cap_samples = self.capacity_frames.saturating_mul(channels);
-
-        // Build the next immutable window from the current one: append the new
-        // samples, then drop the oldest beyond capacity (advancing `base_frame`
-        // by however many frames were evicted). This is O(window) copy-on-write
-        // by design — it runs on the *sampled decode thread*, never the output
-        // clock — and gives the wait-free reader a stable snapshot.
+        // The writer runs on the *sampled decode thread*, never the output clock.
         let current = self.window.load();
-        let mut next = Vec::with_capacity((current.samples.len() + samples.len()).min(cap_samples));
-        next.extend_from_slice(&current.samples);
-        next.extend_from_slice(samples);
-
-        let mut base_frame = current.base_frame;
-        let overflow_samples = next.len().saturating_sub(cap_samples);
-        if overflow_samples > 0 {
-            // Drop whole frames only (overflow is a multiple of `channels` here
-            // because both `next.len()` and `cap_samples` are).
-            let evicted_frames = i64::try_from(overflow_samples / channels).unwrap_or(i64::MAX);
-            next.drain(0..overflow_samples);
-            base_frame = base_frame.saturating_add(evicted_frames);
-        }
-
-        let head =
-            base_frame.saturating_add(i64::try_from(next.len() / channels).unwrap_or(i64::MAX));
-        let mut covered: Vec<(i64, i64)> = current
-            .covered
-            .iter()
-            .filter_map(|&(lo, hi)| (hi > base_frame).then_some((lo.max(base_frame), hi.min(head))))
-            .filter(|(lo, hi)| lo < hi)
-            .collect();
-        let appended_start = current.head_frame(channels).max(base_frame);
-        if appended_start < head {
-            if let Some(last) = covered.last_mut().filter(|last| last.1 == appended_start) {
-                last.1 = head;
-            } else {
-                covered.push((appended_start, head));
-            }
-        }
         self.publishes.fetch_add(1, Ordering::Relaxed);
-        self.window.store(Arc::new(RingSnapshot {
-            base_frame,
-            samples: next,
-            covered,
-        }));
+        self.window.store(Arc::new(current.placed(
+            current.head(),
+            samples,
+            channels,
+            self.capacity_frames,
+        )));
         Ok(())
     }
 
@@ -553,9 +423,10 @@ impl AudioStore {
     /// occupied its frames (last write at an index wins). A negative `at` is
     /// clamped to frame `0`.
     ///
-    /// This is O(window) copy-on-write like [`publish`](AudioStore::publish) and
-    /// runs on the *sampled* ingest/decode thread, never the output clock — it is
-    /// non-blocking and gives the wait-free reader a stable snapshot.
+    /// Like [`publish`](AudioStore::publish) it copies the block and the pages it
+    /// touches, not the window, and runs on the *sampled* ingest/decode thread,
+    /// never the output clock — it is non-blocking and gives the wait-free reader
+    /// a stable snapshot.
     ///
     /// # Errors
     ///
@@ -574,81 +445,17 @@ impl AudioStore {
         if channels == 0 {
             return Ok(());
         }
-        let incoming = block.interleaved();
-        let incoming_frames = i64::try_from(incoming.len() / channels).unwrap_or(i64::MAX);
-        if incoming_frames == 0 {
+        if block.frame_count() == 0 {
             return Ok(());
         }
-        let at = at.max(0);
-        let block_end = at.saturating_add(incoming_frames);
-
         let current = self.window.load();
-        let old_head = current.head_frame(channels);
-        // The new window covers the union of the existing window and the placed
-        // block, so neither already-buffered frames nor the new block are lost
-        // and any hole between them is silence.
-        let union_base = current.base_frame.min(at);
-        let new_head = old_head.max(block_end);
-        // Apply drop-oldest UP FRONT — clamp the working base so the span never
-        // exceeds `capacity_frames` *before* allocating. Frames older than
-        // `new_head - capacity_frames` are dropped either way, so allocating them
-        // would only be zero-then-copy-then-drain busywork. A late/reordered packet
-        // whose index lands far below the head (the RTP rebaser only re-anchors on
-        // jumps past its discontinuity threshold, which is much larger than this
-        // capacity) would otherwise size `merged` to the ~discontinuity-wide union
-        // span — a per-packet zero+memcpy amplification vector that violates "queues
-        // drop, never grow" (invariant #2/#5/#9). Clamping here bounds the transient
-        // allocation to `capacity_frames`, never the union span.
-        let cap_frames = i64::try_from(self.capacity_frames).unwrap_or(i64::MAX);
-        let new_base = union_base.max(new_head.saturating_sub(cap_frames));
-        let span_frames = usize::try_from(new_head.saturating_sub(new_base)).unwrap_or(0);
-        let mut merged = vec![0.0f32; span_frames.saturating_mul(channels)];
-
-        // Overlay the existing window first, then the new block (last write wins on
-        // overlap — a re-sent packet replaces the stale one at that index).
-        // `overlay_from` skips any source frames below `new_base`: that is the
-        // drop-oldest, now applied during the copy instead of by a post-merge
-        // `drain`, so `merged` is never larger than capacity and no evicted frame is
-        // ever allocated. `merged.len() <= capacity_frames * channels` by
-        // construction (`new_head - new_base <= cap_frames`), so no trailing clamp
-        // is needed.
-        overlay_from(
-            &mut merged,
-            &current.samples,
-            current.base_frame,
-            new_base,
-            channels,
-        );
-        overlay_from(&mut merged, incoming, at, new_base, channels);
-
-        let mut covered = current
-            .covered
-            .iter()
-            .copied()
-            .chain(std::iter::once((at, block_end)))
-            .filter_map(|(start, end)| {
-                let start = start.max(new_base);
-                let end = end.min(new_head);
-                (start < end).then_some((start, end))
-            })
-            .collect::<Vec<_>>();
-        covered.sort_unstable();
-        let mut joined: Vec<(i64, i64)> = Vec::with_capacity(covered.len());
-        for (start, end) in covered {
-            if let Some(last) = joined.last_mut() {
-                if start <= last.1 {
-                    last.1 = last.1.max(end);
-                    continue;
-                }
-            }
-            joined.push((start, end));
-        }
         self.publishes.fetch_add(1, Ordering::Relaxed);
-        self.window.store(Arc::new(RingSnapshot {
-            base_frame: new_base,
-            samples: merged,
-            covered: joined,
-        }));
+        self.window.store(Arc::new(current.placed(
+            at.max(0),
+            block.interleaved(),
+            channels,
+            self.capacity_frames,
+        )));
         Ok(())
     }
 
@@ -710,28 +517,13 @@ impl AudioStore {
         // buffer or a fresh one), so `get_mut` succeeds and the fill is in place —
         // no reallocation (the `Vec` keeps its capacity across reuse).
         if let Some(inner) = Arc::get_mut(&mut snapshot) {
-            inner.base_frame = base_frame;
-            inner.samples.clear();
-            inner.samples.extend_from_slice(samples);
-            inner.covered.clear();
-            inner.covered.push((
-                base_frame,
-                base_frame
-                    .saturating_add(i64::try_from(samples.len() / channels).unwrap_or(i64::MAX)),
-            ));
+            inner.replace(base_frame, samples, channels);
         } else {
             // Defensive (never reached in SPSC — `take_reusable` guarantees count 1):
             // build a fresh snapshot rather than corrupt a shared one.
-            snapshot = Arc::new(RingSnapshot {
-                base_frame,
-                samples: samples.to_vec(),
-                covered: vec![(
-                    base_frame,
-                    base_frame.saturating_add(
-                        i64::try_from(samples.len() / channels).unwrap_or(i64::MAX),
-                    ),
-                )],
-            });
+            let mut fresh = Window::empty();
+            fresh.replace(base_frame, samples, channels);
+            snapshot = Arc::new(fresh);
         }
         // Publish the new window; the displaced window returns to the pool for reuse
         // (the reader may still hold a clone of it — `take_reusable` only reuses a
@@ -748,7 +540,7 @@ impl AudioStore {
     #[doc(hidden)]
     #[allow(clippy::as_conversions)] // reason: a pointer→usize identity cast for a test-only buffer-reuse probe; `ptr::addr`/`expose_provenance` are unstable, and no arithmetic is done on the value.
     pub fn window_backing_ptr(&self) -> usize {
-        self.window.load().samples.as_ptr() as usize
+        self.window.load().backing_ptr() as usize
     }
 
     /// Copy at most `max_frames` of the newest interleaved PCM and its exclusive
@@ -765,25 +557,21 @@ impl AudioStore {
             return None;
         }
         let snapshot = self.window.load();
-        let (&(mut start, end), earlier) = snapshot.covered.split_last()?;
+        let (&(mut start, end), earlier) = snapshot.covered().split_last()?;
         let limit = end
             .saturating_sub(i64::try_from(max_frames.min(self.capacity_frames)).ok()?)
-            .max(snapshot.base_frame);
+            .max(snapshot.base());
         for &(lo, hi) in earlier.iter().rev() {
             if start <= limit || usize::try_from(start.checked_sub(hi)?).ok()? > max_gap_frames {
                 break;
             }
             start = lo;
         }
-        let offset = |frame: i64| {
-            usize::try_from(frame.checked_sub(snapshot.base_frame)?)
-                .ok()?
-                .checked_mul(channels)
-        };
-        let samples = snapshot
-            .samples
-            .get(offset(start.max(limit))?..offset(end)?)?;
-        (!samples.is_empty()).then(|| (end, samples.to_vec()))
+        let start = start.max(limit);
+        let frames = usize::try_from(end.checked_sub(start)?).ok()?;
+        let mut samples = vec![0.0f32; frames.checked_mul(channels)?];
+        snapshot.copy_to(start, &mut samples, channels);
+        (!samples.is_empty()).then_some((end, samples))
     }
 
     /// Measure a bounded span of published PCM without moving the read cursor.
@@ -806,7 +594,7 @@ impl AudioStore {
         };
         let snapshot = self.window.load();
         let mut cursor = start;
-        for &(lo, hi) in &snapshot.covered {
+        for &(lo, hi) in snapshot.covered() {
             if lo > cursor {
                 return PcmMeasurement::Unknown;
             }
@@ -817,26 +605,21 @@ impl AudioStore {
                 break;
             }
         }
-        if cursor < end || start < snapshot.base_frame || end > snapshot.head_frame(channels) {
+        if cursor < end || start < snapshot.base() || end > snapshot.head() {
             return PcmMeasurement::Unknown;
         }
-        let Ok(offset) = usize::try_from(start.saturating_sub(snapshot.base_frame)) else {
-            return PcmMeasurement::Unknown;
-        };
-        let Some(samples) = snapshot.samples.get(
-            offset.saturating_mul(channels)..offset.saturating_add(frames).saturating_mul(channels),
-        ) else {
-            return PcmMeasurement::Unknown;
-        };
-        let power = samples
-            .iter()
-            .map(|sample| f64::from(*sample).powi(2))
-            .sum::<f64>()
-            / f64::from(u32::try_from(samples.len()).unwrap_or(u32::MAX));
-        let peak = samples
-            .iter()
-            .map(|sample| f64::from(*sample).abs())
-            .fold(0.0_f64, f64::max);
+        // The span is fully covered, so the runs hold every sample of it.
+        let mut power = 0.0_f64;
+        let mut peak = 0.0_f64;
+        snapshot.runs(start, end, channels, |_, run| {
+            for sample in run {
+                let sample = f64::from(*sample);
+                power += sample.powi(2);
+                peak = peak.max(sample.abs());
+            }
+        });
+        let samples = frames.saturating_mul(channels);
+        let power = power / f64::from(u32::try_from(samples).unwrap_or(u32::MAX));
         PcmMeasurement::Measured {
             rms_dbfs: if power > 0.0 {
                 10.0 * power.log10()
@@ -872,7 +655,6 @@ impl AudioStore {
                 .next_block(frames)
                 .unwrap_or_else(|_| AudioBlock::silence(self.format, frames));
         }
-        let channels = self.format.channel_count();
         let mut start = self.read_frame.load(Ordering::Relaxed);
         // Re-sync a cursor that has fallen entirely behind the retained window:
         // a live decode publishes faster than real time (connect burst, segment
@@ -882,7 +664,7 @@ impl AudioStore {
         // source plays again at the next read instead of staying mute.
         {
             let snapshot = self.window.load();
-            let head = snapshot.head_frame(channels.max(1));
+            let head = snapshot.head();
             let want = i64::try_from(frames).unwrap_or(i64::MAX);
             // ...or that has run ahead of the write head by more than the ring
             // (a reconnect restarts the producer's absolute frames, or the
@@ -892,17 +674,17 @@ impl AudioStore {
             let ahead_by = start.saturating_sub(head);
             let capacity = i64::try_from(self.capacity_frames).unwrap_or(i64::MAX);
             let finite_file = self.finite_file.load(Ordering::Relaxed);
-            let behind_retained = start.saturating_add(want) <= snapshot.base_frame;
+            let behind_retained = start.saturating_add(want) <= snapshot.base();
             let finite_started_late = finite_file && start > head;
             let stranded_live = !finite_file && ahead_by > capacity;
             if self.live_append.load(Ordering::Relaxed)
-                && head > snapshot.base_frame
+                && head > snapshot.base()
                 && (behind_retained || finite_started_late || stranded_live)
             {
                 start = if finite_file {
-                    snapshot.base_frame
+                    snapshot.base()
                 } else {
-                    head.saturating_sub(want).max(snapshot.base_frame)
+                    head.saturating_sub(want).max(snapshot.base())
                 };
             }
         }
@@ -912,11 +694,11 @@ impl AudioStore {
         // cushion behind the head, not to the head itself.
         if self.prebuffer_frames > 0 {
             let snapshot = self.window.load();
-            let head = snapshot.head_frame(channels.max(1));
-            if start < snapshot.base_frame || start > head {
+            let head = snapshot.head();
+            if start < snapshot.base() || start > head {
                 start = head
                     .saturating_sub(self.prebuffer_frames)
-                    .max(snapshot.base_frame);
+                    .max(snapshot.base());
             }
             let available = head.saturating_sub(start);
             if self.buffering.load(Ordering::Relaxed) {
@@ -970,49 +752,18 @@ impl AudioStore {
             return position;
         }
         let snapshot = self.window.load();
-        let head = snapshot.head_frame(self.format.channel_count().max(1));
-        position.clamp(snapshot.base_frame, head.max(snapshot.base_frame))
+        let head = snapshot.head();
+        position.clamp(snapshot.base(), head.max(snapshot.base()))
     }
 
     /// The span `[start, start + frames)` of the live window, silence elsewhere.
     fn copy_span(&self, start: i64, frames: usize) -> AudioBlock {
         let channels = self.format.channel_count();
-        let want = i64::try_from(frames).unwrap_or(i64::MAX);
         // Start fully silent, then overlay whatever the live window provides.
         let mut out = vec![0.0f32; frames.saturating_mul(channels)];
-        if channels == 0 || frames == 0 {
-            // `from_interleaved` only fails on a ragged length; `out` is exact.
-            return AudioBlock::from_interleaved(self.format, out)
-                .unwrap_or_else(|_| AudioBlock::silence(self.format, frames));
+        if channels > 0 {
+            self.window.load().copy_to(start, &mut out, channels);
         }
-
-        let snapshot = self.window.load();
-        let base = snapshot.base_frame;
-        let head = snapshot.head_frame(channels);
-        let end = start.saturating_add(want);
-
-        // Overlap of the requested span [start, end) with the live window
-        // [base, head). Everything outside the overlap stays silence.
-        let copy_from = start.max(base);
-        let copy_to = end.min(head);
-        if copy_to > copy_from {
-            // Offsets are non-negative and within their buffers by construction.
-            let dst_frame = usize::try_from(copy_from.saturating_sub(start)).unwrap_or(0);
-            let src_frame = usize::try_from(copy_from.saturating_sub(base)).unwrap_or(0);
-            let run_frames = usize::try_from(copy_to.saturating_sub(copy_from)).unwrap_or(0);
-
-            let dst_off = dst_frame.saturating_mul(channels);
-            let src_off = src_frame.saturating_mul(channels);
-            let run = run_frames.saturating_mul(channels);
-
-            if let (Some(dst), Some(src)) = (
-                out.get_mut(dst_off..dst_off.saturating_add(run)),
-                snapshot.samples.get(src_off..src_off.saturating_add(run)),
-            ) {
-                dst.copy_from_slice(src);
-            }
-        }
-
         AudioBlock::from_interleaved(self.format, out)
             .unwrap_or_else(|_| AudioBlock::silence(self.format, frames))
     }
@@ -3202,7 +2953,7 @@ mod resync_tests {
                 .unwrap();
         }
         assert_eq!(store.read_cursor(), 0);
-        assert_eq!(store.window.load().base_frame, TICK25_I64);
+        assert_eq!(store.window.load().base(), TICK25_I64);
         // File stores resume at the first contiguous retained sample, not the edge.
         let first = store.read(TICK25);
         assert_eq!(first.interleaved().first().copied(), Some(0.02));
