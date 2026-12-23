@@ -77,7 +77,8 @@
 //!   enough to hide a door-induced regression failing the original two
 //!   repeats versus zero case;
 //! * the door's `open_connections` gauge never exceeds `max_connections`;
-//! * RSS growth during the door-on attack stays under [`RSS_BOUND_KB`];
+//! * Linux: resident memory after a further attack, in a child process, is within
+//!   [`RSS_BOUND_KB`] of what it was before;
 //! * Linux: the process fd count returns to its baseline (+ slack) after the
 //!   attack stops (every refused / timed-out connection was really closed);
 //! * every door defence fired, stuck ICE-TCP writers included.
@@ -118,7 +119,14 @@ use witness::{
     ClockRun, TickRecord, WITNESS_RELIABLE,
 };
 
-const RSS_BOUND_KB: u64 = 64 * 1024;
+/// Growth allowed once an attack has stopped (see [`check_memory`]): it was
+/// 64 MiB when it also had to cover memory glibc had kept.
+#[cfg(target_os = "linux")]
+const RSS_BOUND_KB: u64 = 32 * 1024;
+/// Growth allowed at any moment of the attack, the attacker's own memory
+/// included: 30-46 MB was seen.
+#[cfg(target_os = "linux")]
+const RSS_PEAK_BOUND_KB: u64 = 128 * 1024;
 const MAX_CONNECTIONS: usize = 512;
 const FD_SLACK: usize = 32;
 /// Attack tasks: six kinds x four lanes.
@@ -471,10 +479,9 @@ fn assert_macos_on_vs_control(on: &ClockRun, off: &ClockRun) {
     );
 }
 
-#[test]
-fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
-    let duration = Duration::from_secs(secs());
-
+/// The door under attack: short deadlines, a small connection cap, and a
+/// consumer that pushes at stuck ICE-TCP readers. Returns its loopback address.
+fn start_attacked_door() -> (FrontDoor, SocketAddr) {
     let mut door = FrontDoor::start(&FrontDoorConfig {
         port: 0,
         workers: 2,
@@ -526,10 +533,90 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
             }
         }
     });
+    (door, target)
+}
+
+/// Set in the child process that measures memory (see [`check_memory`]).
+#[cfg(target_os = "linux")]
+const MEMORY_CHILD: &str = "FRONTDOOR_TCP_CHAOS_MEMORY_CHILD";
+
+/// The memory still held once an attack stops, measured in a child process.
+/// Linux only: it reads `/proc` and relies on a glibc setting.
+///
+/// During the attack tens of MB are in use by design: queued output for stuck
+/// peers, and the attacker itself. Afterwards that is freed, but glibc keeps much
+/// of it for reuse, and how much differs from run to run, so resident memory in
+/// this process hid what was still held (#491: growth of 47-57 MB here and up to
+/// 72 MB on CI, of which 8-12 MB was held). The child makes glibc return every
+/// block of 8 KiB and over when it is freed.
+#[cfg(target_os = "linux")]
+fn check_memory() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "memory_child", "--ignored", "--nocapture"])
+        .env(MEMORY_CHILD, "1")
+        .env("MALLOC_MMAP_THRESHOLD_", "8192")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    eprintln!("{text}");
+    assert!(output.status.success(), "the memory check failed: {text}");
+    assert!(text.contains("tcp chaos memory:"), "it did not run: {text}");
+}
+
+/// The child half of [`check_memory`]; does nothing when run directly.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run by tcp_attack_does_not_slip_the_output_clock_and_stays_bounded in a child process"]
+fn memory_child() {
+    if std::env::var_os(MEMORY_CHILD).is_none() {
+        return;
+    }
+    let (door, target) = start_attacked_door();
+    let rss_before = rss_kb();
+    let attack = start_attack(target, cps());
+    let end = std::time::Instant::now() + Duration::from_secs(secs() + 1);
+    let mut rss_peak = rss_before;
+    while std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+        rss_peak = rss_peak.max(rss_kb());
+    }
+    let connects = attack.stop();
+    // The door's own deadlines close what the attack left open.
+    let stats = door.stats();
+    for _ in 0..200 {
+        if stats.tcp_open_connections.load(Ordering::Relaxed) == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let rss_after = rss_kb();
+    let snap = stats.snapshot();
+    door.shutdown_blocking();
+    eprintln!(
+        "tcp chaos memory: {connects} connects, rss {rss_before} -> peak {rss_peak} -> {rss_after} kB"
+    );
+    assert!(connects > 1000, "the attack really ran: {connects}");
+    assert!(snap.ice_tcp_closed_stuck > 0, "stuck writers: {snap:?}");
+    assert_eq!(snap.tcp_open_connections, 0, "{snap:?}");
+    assert!(
+        rss_after.saturating_sub(rss_before) < RSS_BOUND_KB,
+        "RSS grew {rss_before} -> {rss_after} kB (peak {rss_peak})"
+    );
+    assert!(
+        rss_peak.saturating_sub(rss_before) < RSS_PEAK_BOUND_KB,
+        "RSS peaked {rss_before} -> {rss_peak} kB"
+    );
+}
+
+#[test]
+fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
+    let duration = Duration::from_secs(secs());
+
+    let (door, target) = start_attacked_door();
+    let port = target.port();
     let stats = door.stats();
 
     let cps = cps();
-    let port = addr.port();
 
     // 1. Idle: door up, no attack.
     let idle = run_clock(duration, |_| {});
@@ -653,10 +740,6 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
         snap.ice_tcp_closed_stuck > 0,
         "stuck writers closed: {snap:?}"
     );
-    assert!(
-        rss_after.saturating_sub(rss_before) < RSS_BOUND_KB,
-        "RSS grew {rss_before} -> {rss_after} kB"
-    );
     if let (Some(before), Some(after)) = (fds_before, fds_after) {
         assert!(
             after <= before + FD_SLACK,
@@ -664,6 +747,9 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
         );
     }
     assert_eq!(snap.tcp_open_connections, 0, "{snap:?}");
+    // Last and alone: the clock legs above need the machine to themselves.
+    #[cfg(target_os = "linux")]
+    check_memory();
 }
 
 /// Deterministic, synthetic `ClockRun` fixtures and oracle tests (repair,
