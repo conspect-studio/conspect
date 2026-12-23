@@ -52,6 +52,59 @@ fn decode_table_equals_the_oracle_bit_for_bit_on_a_dense_grid() {
     }
 }
 
+/// Every code value a picture can hold survives decode and encode, so a pixel no
+/// overlay touched may keep its bytes. The build checks all 2^24 of them.
+#[test]
+fn the_default_canvas_decodes_and_encodes_back_to_the_same_values() {
+    let canvas = CanvasColor::default();
+    assert!(prewarm_overlay_decode_table(canvas));
+    assert!(decode_table(canvas.output_tag(), canvas)
+        .expect("table ready after prewarm")
+        .reversible());
+}
+
+/// A caption box is mostly clear pixels over detailed video. Clear, faint and
+/// opaque caption pixels must all match the full-canvas oracle.
+#[test]
+fn a_mostly_clear_image_over_detailed_video_equals_the_reference() {
+    let canvas = CanvasColor::default();
+    assert!(prewarm_overlay_decode_table(canvas));
+    let mut rgba = vec![0_u8; 40 * 12 * 4];
+    for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+        match index % 11 {
+            0 => pixel.copy_from_slice(&[255; 4]),
+            1 => pixel.copy_from_slice(&[0, 0, 0, 1]),
+            2 => pixel.copy_from_slice(&[90, 10, 0, 128]),
+            // Colour with no alpha is not drawn.
+            3 => pixel.copy_from_slice(&[255, 255, 255, 0]),
+            _ => {}
+        }
+    }
+    let mut list = OverlayDrawList::new();
+    for y in [5, 47] {
+        list.push(OverlayPrimitive::Image {
+            dest: OverlayRect::new(3, y, 151, 39),
+            src_width: 40,
+            src_height: 12,
+            rgba: rgba.clone().into(),
+            alpha: 1.0,
+        });
+    }
+    // Overlaps both images, so some pixels are blended more than once.
+    list.push(OverlayPrimitive::FilledRect {
+        rect: OverlayRect::new(20, 30, 60, 30),
+        corner_radius: 4,
+        color: OverlayColor::new(0.2, 0.4, 0.1, 0.5),
+    });
+    for seed in 0..16 {
+        let image = random_frame(seed);
+        let fast = apply_overlays_to_nv12(&image, &list, canvas).unwrap();
+        let oracle = apply_overlays_to_nv12_reference(&image, &list, canvas).unwrap();
+        assert_eq!(fast.y_plane(), oracle.y_plane());
+        assert_eq!(fast.uv_plane(), oracle.uv_plane());
+    }
+}
+
 #[test]
 fn decode_table_does_not_serve_another_colour_pair() {
     let canvas = CanvasColor::default();
