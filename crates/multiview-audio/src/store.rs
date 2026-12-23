@@ -1276,6 +1276,10 @@ pub const ANCHOR_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// `require_video_anchor` set [`ANCHOR_WAIT`] is no escape hatch for such a hold.
 pub const HELD_STALL: std::time::Duration = std::time::Duration::from_secs(25);
 
+/// The same once the input has ended: what is left of it is a few seconds at
+/// most, and the next connection starts further back than that.
+const ENDED_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A held head that a video anchor of its own clock maps no further ahead of
 /// the bus cursor than this is only early (audio runs ahead of the picture
 /// after a splice or a late video open): it is placed as the cursor reaches it,
@@ -2352,6 +2356,11 @@ pub fn anchored_publish_loop_with_stall(
                     }
                     let now = Instant::now();
                     placer.step(store, &mut q, anchor(), store.read_cursor(), now);
+                    let ended = producer_done.load(Ordering::Acquire);
+                    if ended && placer.held_for(now) >= ENDED_HOLD {
+                        // Placed audio stays: its picture is on the way.
+                        return;
+                    }
                     if placer.held_for(now) >= held_stall {
                         tracing::warn!(
                             source,
@@ -4515,6 +4524,44 @@ mod resync_tests {
             false,
         );
         assert_eq!(raw_at(&store, 0), 0.5);
+    }
+
+    /// #734: an input that ended while its audio waits for a picture is opened
+    /// again soon, not after the whole [`HELD_STALL`]: the picture that comes is
+    /// that of a new connection, and so must the audio be.
+    #[test]
+    fn an_ended_input_does_not_hold_the_rail_for_audio_without_a_picture() {
+        use std::sync::atomic::AtomicBool;
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let stop = AtomicBool::new(false);
+        let mut blocks = 0;
+        let started = std::time::Instant::now();
+        anchored_publish_loop(
+            || {
+                blocks += 1;
+                Ok((blocks <= 10).then(|| {
+                    (
+                        AudioBlock::from_interleaved(format, vec![0.5; 9_600]).unwrap(),
+                        multiview_core::time::MediaTime::from_nanos(blocks * 100_000_000),
+                    )
+                }))
+            },
+            &store,
+            &stop,
+            // The picture is still on the clock before the move.
+            &|| Some(anchor(1, 0, 7_000_000_000_000)),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(20),
+            None,
+            "test",
+            true,
+        );
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "held for {took:?}"
+        );
     }
 
     /// A stalled decoder ends the connection instead of retrying 32 read

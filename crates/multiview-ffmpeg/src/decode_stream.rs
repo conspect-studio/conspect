@@ -697,6 +697,10 @@ pub struct DecodedAudioFrame {
 pub struct StreamAudioDecoder {
     decoder: ffmpeg::decoder::Audio,
     time_base: Rational,
+    /// Where the last frame ended (ns): the time of the next one if it carries
+    /// no timestamp. Several audio frames can share one MPEG-TS packet, and
+    /// only the first is stamped.
+    next_ns: i64,
 }
 
 impl StreamAudioDecoder {
@@ -708,7 +712,11 @@ impl StreamAudioDecoder {
         let ctx = ffmpeg::codec::context::Context::from_parameters(parameters)
             .map_err(FfmpegError::OpenDecoder)?;
         let decoder = ctx.decoder().audio().map_err(FfmpegError::OpenDecoder)?;
-        Ok(Self { decoder, time_base })
+        Ok(Self {
+            decoder,
+            time_base,
+            next_ns: 0,
+        })
     }
 
     /// Build a decoder for the stream an opened encoder produces (its
@@ -761,7 +769,11 @@ impl StreamAudioDecoder {
             (*raw).ch_layout.nb_channels = i32::from(channels);
         }
         let decoder = ctx.decoder().audio().map_err(FfmpegError::OpenDecoder)?;
-        Ok(Self { decoder, time_base })
+        Ok(Self {
+            decoder,
+            time_base,
+            next_ns: 0,
+        })
     }
 
     /// Decode one coded packet and return every frame it releases as
@@ -831,14 +843,17 @@ impl StreamAudioDecoder {
             ) => return Ok(None),
             Err(other) => return Err(FfmpegError::Decode(other)),
         }
-        let pts = match decoded.pts() {
-            Some(ticks) => MediaTime::from_nanos(rescale(
-                ticks,
-                self.time_base,
-                Rational::new(1, 1_000_000_000),
-            )),
-            None => MediaTime::ZERO,
-        };
+        let at = decoded.pts().map_or(self.next_ns, |ticks| {
+            rescale(ticks, self.time_base, Rational::new(1, 1_000_000_000))
+        });
+        let samples = i64::try_from(decoded.samples()).unwrap_or(0);
+        let length = rescale(
+            samples,
+            Rational::new(1, i64::from(decoded.rate().max(1))),
+            Rational::new(1, 1_000_000_000),
+        );
+        self.next_ns = at.saturating_add(length);
+        let pts = MediaTime::from_nanos(at);
         Ok(Some(DecodedAudioFrame {
             frame: decoded,
             pts,

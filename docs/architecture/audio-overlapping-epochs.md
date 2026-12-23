@@ -24,7 +24,6 @@ Limits:
 
 - Two ads on the same clock that start less than about 9 s apart cannot be told apart. An ad that restarts its clock less than 8 s after the last one is not seen as a splice at all.
 - A delay under 2 s was measured on audio that arrived late, as after an audio reconnect. It is not used for the next picture.
-- The audio rail still takes 10 s to notice that a stream has moved, so the first seconds of a break stay silent.
 - The first picture of a connection has nothing to compare with, and goes by raw time and the shortest believable delay.
 
 This runs on the audio placement thread, on at most 128 anchors and 16 epochs. The output clock is not involved.
@@ -38,6 +37,10 @@ The production path is `multiview-cli::audio` â†’ `audio_decode_loop_anchored` â
 An ad break can carry its own PIDs and timestamps. In the production log of 22 December 2026, the audio rail followed the feed to another stream after its ten-second check, and the video rail did not: it kept waiting for the stream it had opened, so the picture froze and nothing anchored the new clock.
 
 The video rail now ends its connection when a live source sends four seconds of another video stream and none of its own, and the ordinary reconnect opens the stream that is there. Other channels of the same multiplex that were there when the source opened never count: a pause in ours must not put another channel on air. Its new anchor belongs to the new clock, so audio is placed again. Until then, audio on the new clock is held, and the stall watchdog is unchanged. The same happens when the feed moves back.
+
+The audio rail follows a stream that was not there when the source opened, nor heard between its own packets, after four seconds too. For a stream that was, it still takes ten: that can be another track arriving in a burst. It keeps the packets of the other streams while it decides (at most 2 MB), so a move loses no audio. Of a track heard beside ours it keeps only the newest packet, because that track's past was never ours. The sound from before the picture has reconnected is then decoded too, and dropped as late: its picture never showed.
+
+An audio connection that has ended, while what is left of it waits for a picture, is closed after two seconds. It used to hold the rail for up to 25.
 
 The cost is a frozen picture for about four seconds plus the reconnect. Following in place would be shorter, but the decoder, scaler, caption track and timeline are all bound to one stream.
 

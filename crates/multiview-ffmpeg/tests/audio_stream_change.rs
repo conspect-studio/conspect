@@ -63,6 +63,34 @@ fn live_audio_follows_a_change_of_audio_stream() {
     );
 }
 
+/// #734: the move is only certain seconds after it happened. The audio of
+/// those seconds is decoded then, in order: an ad has sound from its start.
+#[test]
+fn no_audio_is_lost_while_a_move_is_uncertain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.ts"), dir.path().join("b.ts"));
+    clip(&a, 4, 10, 256, true);
+    clip(&b, 40, 100, 400, true);
+    let path = joined(dir.path(), &[&a, &b]);
+    let mut decoder = AudioFileDecoder::open_live(&path, RATE, 2).unwrap();
+    let mut starts = Vec::new();
+    let mut samples = 0;
+    while let Some(block) = decoder.next_block().unwrap() {
+        starts.push(block.pts_nanos);
+        samples += block.frame_count();
+    }
+    let seconds = f64::from(u32::try_from(samples).unwrap()) / f64::from(RATE);
+    assert!(seconds > 43.8, "only {seconds:.2} s of 44 s decoded");
+    let back = starts.windows(2).find(|pair| pair[0] >= pair[1]);
+    assert_eq!(back, None, "blocks are in order");
+    let first = starts.iter().find(|at| **at > 50_000_000_000).unwrap();
+    // The mpegts muxer adds 1.4 s to the offset.
+    assert!(
+        (101_300_000_000..101_500_000_000).contains(first),
+        "the new stream starts at its first packet, not at {first}"
+    );
+}
+
 /// Audio stops while video carries on: the connection must end with an error
 /// the caller reconnects on, not ride on silently.
 #[test]
