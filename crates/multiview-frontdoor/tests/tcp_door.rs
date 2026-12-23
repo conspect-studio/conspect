@@ -355,6 +355,13 @@ fn redirect_ignores_the_host_header() {
             "{out}"
         );
         assert!(!out.contains("evil"));
+        // The door counts the redirect after it closed the connection.
+        for _ in 0..500 {
+            if door.stats().snapshot().redirect_served > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     });
     assert_eq!(door.stats().snapshot().redirect_served, 1);
     door.shutdown_blocking();
