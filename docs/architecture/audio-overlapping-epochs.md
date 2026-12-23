@@ -4,7 +4,30 @@ The audio decode queue can contain distinct epochs whose raw timestamps overlap 
 
 The placer discards an unmapped head only when a strictly later queued epoch has a video mapping. It does not infer an anchor, unlock audio, or discard an already mapped older block. Without a video-mapped successor, the existing bounded hold policy remains. Discards count as skipped frames and reduce queue occupancy. The successor scan is cached once per placement pass; the pass remains linear in the bounded queue, with no additional heap allocation, blocking operation, or output-clock dependency.
 
-This policy inherits the existing raw-clock identity limitation: raw timestamps alone cannot distinguish two overlapping epochs. If video subsequently advances beyond the replay span into a range that uniquely identifies the old epoch, previously discarded old samples cannot be recovered. The policy trades that bounded recovery opportunity for progress of currently video-mapped PCM; it does not establish stronger cross-rail epoch identity. A future explicit shared epoch identity must be designed across both rails, not inferred from wall-clock timing.
+If video subsequently advances beyond the replay span into a range that uniquely identifies the old epoch, previously discarded old samples cannot be recovered. The policy trades that bounded recovery opportunity for progress of currently video-mapped PCM.
+
+## Which epoch a picture belongs to
+
+Raw timestamps alone cannot tell two overlapping epochs apart, and in an ad break they overlap all the time. The production feed of #734 was recorded for two breaks on 23 December 2026: four ads and then three, every one starting its clock at 1.0 s, most 30 s long. After #1048 the picture followed the break, but the audio of each ad was placed by an earlier ad's picture and dropped as seconds to minutes late.
+
+An earlier version of this note asked for an epoch identity shared by both rails and ruled out inferring one from timing. The rails have nothing to share: they open the feed separately, at different segments, and a reconnect of either starts its own count. So the epoch is now chosen by delay:
+
+- **Live edge.** For each epoch the audio rail keeps the smallest `output time - raw time` at which its newest audio had arrived: where the live edge is on that clock. A stall of more than 9 s moves the edge.
+- **Delay.** A picture anchor's `output time - raw time`, minus that, is how long after reaching the live edge the picture shows. For the right epoch it is about the same from one picture to the next (prebuffer plus jitter hold). For another ad on the same clock it is off by the time between the two ads.
+- **Choice.** An anchor goes with the epoch whose delay is within 9 s of the previous picture's. Of epochs that fit alike, the one that holds the raw time wins: the programme's clock runs on through a break, so both sides of it fit.
+- **Stalls.** When none fits but the picture is further on the same clock than the one before it, the feed stalled and carries on: it stays with that epoch. An ad that starts the clock again is not further on.
+- **Waiting.** Otherwise, when none fits, the audio is still to come and the anchor maps nothing for now. After 10 s it falls back to raw time, as before, but only to an epoch within two minutes: audio that opens again inside a break knows only the programme's picture, which is on another clock.
+- **Keeping.** An anchor keeps its epoch as soon as that epoch holds its raw time, and in any case once its picture has been on for 10 s. So the next ad does not take it over, and an old picture never maps the audio of a later ad.
+- **Splices.** A backwards jump of more than 8 s starts an epoch (it was 10 s), so 10 s ads are told apart.
+
+Limits:
+
+- Two ads on the same clock that start less than about 9 s apart cannot be told apart. An ad that restarts its clock less than 8 s after the last one is not seen as a splice at all.
+- A delay under 2 s was measured on audio that arrived late, as after an audio reconnect. It is not used for the next picture.
+- The audio rail still takes 10 s to notice that a stream has moved, so the first seconds of a break stay silent.
+- The first picture of a connection has nothing to compare with, and goes by raw time and the shortest believable delay.
+
+This runs on the audio placement thread, on at most 128 anchors and 16 epochs. The output clock is not involved.
 
 Regression coverage checks replay progress, preservation of mapped older audio, no discard without a video anchor, and frame accounting. The original CI silence failure is a separate causal claim: a local integration-test pass after this repair does not by itself prove that intermittent failure's root cause.
 

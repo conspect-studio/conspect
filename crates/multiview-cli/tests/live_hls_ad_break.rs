@@ -1,6 +1,8 @@
 //! A live, encrypted HLS source with an ad break on other PIDs and an earlier
 //! clock, as the production feed of #734 has: the picture follows into the break
-//! and back, with at most two reconnects at each end. Feature `ffmpeg`.
+//! and back, with at most two reconnects at each end, and the sound plays
+//! through. The break holds two ads that start the same clock again. Feature
+//! `ffmpeg`.
 //!
 //! Two sources play it at once. One is read through the engine's own segment
 //! fetcher. The other's playlist has a tag the fetcher does not take, so libav
@@ -23,13 +25,15 @@ const SEGMENT_S: u64 = 5;
 /// Segments of the break; the programme is on either side.
 const BREAK: std::ops::Range<u64> = 5..11;
 const SEGMENTS: u64 = 18;
+/// Segments of one ad.
+const AD: u64 = 3;
 /// Segments listed at once.
 const WINDOW: u64 = 6;
 const KEY: [u8; 16] = *b"multiview-test-k";
 
 fn segment(path: &Path, n: u64) -> Vec<u8> {
     let (colour, pid, at) = if BREAK.contains(&n) {
-        ("white", "0x200", 40 + (n - BREAK.start) * SEGMENT_S)
+        ("white", "0x200", 10 + (n - BREAK.start) % AD * SEGMENT_S)
     } else {
         ("black", "0x100", 7_000 + n * SEGMENT_S)
     };
@@ -52,7 +56,10 @@ fn segment(path: &Path, n: u64) -> Vec<u8> {
         .arg(format!(
             "color={colour}:size=160x120:rate=25:duration={SEGMENT_S}"
         ))
-        .args(["-c:v", "mpeg2video", "-g", "25", "-mpegts_start_pid", pid])
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("sine=frequency=440:duration={SEGMENT_S}"))
+        .args(["-c:v", "mpeg2video", "-g", "25", "-c:a", "mp2", "-ac", "2"])
+        .args(["-mpegts_start_pid", pid])
         .args(["-output_ts_offset", &at.to_string(), "-f", "mpegts"])
         .args([
             "-encryption_key",
@@ -76,7 +83,8 @@ fn playlist(elapsed: Duration, direct: bool) -> String {
     // three back, before the break, when the break has only just begun.
     let end = (1 + elapsed.as_secs() / SEGMENT_S).min(SEGMENTS);
     let first = end.saturating_sub(WINDOW);
-    let crossed = |n: u64| u64::from(n > BREAK.start) + u64::from(n > BREAK.end);
+    let splice = |n: u64| (BREAK.start..=BREAK.end).step_by(3).any(|at| at == n);
+    let crossed = |n: u64| (0..n).filter(|n| splice(*n)).count();
     let mut out = format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{SEGMENT_S}\n\
          #EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-DISCONTINUITY-SEQUENCE:{}\n\
@@ -88,7 +96,7 @@ fn playlist(elapsed: Duration, direct: bool) -> String {
         out.push_str("#EXT-X-SKIP:SKIPPED-SEGMENTS=0\n");
     }
     for n in first..end {
-        if n == BREAK.start || n == BREAK.end {
+        if splice(n) {
             out.push_str("#EXT-X-DISCONTINUITY\n");
         }
         let _ = write!(out, "#EXTINF:{SEGMENT_S}.0,\n{n}.ts\n");
@@ -203,6 +211,7 @@ segment_ms = 1000
     );
     let config = MultiviewConfig::load_from_toml(&config).expect("config");
     let mut pipeline = Pipeline::build(&config).expect("pipeline");
+    pipeline.enable_program_audio();
     let report = pipeline.run_for(TICKS).await.expect("run");
     assert_eq!(report.frames, TICKS);
 
@@ -230,7 +239,35 @@ segment_ms = 1000
             (2..=4).contains(&moves.len()),
             "one or two reconnects at each end; {summary}"
         );
+        check_sound(source, &lines("multiview_audio::store"));
     }
+}
+
+/// Most of the sound of `source` went on air, by its placement log `lines`.
+///
+/// The fetcher ends with the picture's connection, so that source's audio opens
+/// again too, a few seconds behind the picture: that much is late.
+fn check_sound(source: &str, lines: &[&str]) {
+    // Seconds of one field over the log's 5 s windows.
+    let sound = |field: &str| -> u64 {
+        lines
+            .iter()
+            .filter_map(|line| {
+                line.split(field)
+                    .nth(1)?
+                    .split(' ')
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .sum::<u64>()
+            / 48_000
+    };
+    let (placed, late) = (sound(" placed="), sound(" late="));
+    assert!(
+        placed >= 45 && late <= 10,
+        "{source}: sound placed {placed} s, late {late} s; {lines:#?}"
+    );
 }
 
 /// Whether the break's bright picture shows in the tile whose middle starts at
