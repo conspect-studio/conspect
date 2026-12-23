@@ -598,6 +598,10 @@ pub fn incontainer_selector_active(
     )
 }
 
+/// What a teletext stream is called: the format's name when the linked `FFmpeg`
+/// has no decoder for it, or that decoder's own name when it has one.
+const TELETEXT_NAMES: [&str; 3] = ["dvb_teletext", "teletext", "libzvbi_teletextdec"];
+
 /// Resolve the [`CaptionSource`] for an in-container subtitle stream from the
 /// source's `selector` and the actual subtitle stream's libav `codec_name`, or
 /// `None` when this path does not decode that combination (the tile then shows no
@@ -617,7 +621,7 @@ pub fn incontainer_caption_source(
 ) -> Option<CaptionSource> {
     match selector {
         CaptionSelector::TeletextPage { page } => {
-            if matches!(codec_name, "dvb_teletext" | "teletext") {
+            if TELETEXT_NAMES.contains(&codec_name) {
                 Some(CaptionSource::Teletext { page: Some(*page) })
             } else {
                 None
@@ -628,7 +632,7 @@ pub fn incontainer_caption_source(
             "ass" | "ssa" => Some(CaptionSource::Ass),
             "subrip" | "srt" | "text" => Some(CaptionSource::SubRip),
             "mov_text" | "tx3g" => Some(CaptionSource::MovText),
-            "dvb_teletext" | "teletext" => Some(CaptionSource::Teletext { page: None }),
+            name if TELETEXT_NAMES.contains(&name) => Some(CaptionSource::Teletext { page: None }),
             _ => None,
         },
         // Off / embedded-cc / sidecar are not the in-container subtitle path.
@@ -2020,6 +2024,33 @@ mod tests {
         ));
         // HLS takes the WebVTT-rendition path, not the in-container path.
         assert!(!incontainer_selector_active(&hls, &CaptionSelector::Auto));
+    }
+
+    /// The demuxer names a stream after the decoder it found, so an `FFmpeg` that
+    /// has the decoder must be recognised as well as one that lacks it (#1025).
+    #[test]
+    fn a_stream_named_after_its_decoder_is_recognised() {
+        use multiview_ffmpeg::CaptionSource;
+        for source in [
+            CaptionSource::DvbSubtitle,
+            CaptionSource::Teletext { page: None },
+            CaptionSource::Ass,
+            CaptionSource::SubRip,
+            CaptionSource::MovText,
+        ] {
+            assert_eq!(
+                incontainer_caption_source(&CaptionSelector::Auto, source.decoder_name()),
+                Some(source)
+            );
+        }
+        let teletext = CaptionSource::Teletext { page: Some(801) };
+        assert_eq!(
+            incontainer_caption_source(
+                &CaptionSelector::TeletextPage { page: 801 },
+                teletext.decoder_name()
+            ),
+            Some(teletext)
+        );
     }
 
     #[test]

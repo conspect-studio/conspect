@@ -59,6 +59,7 @@
   padding: 2px 7px; border-radius: 3px; border: 1px solid var(--line-2); color: var(--text-2); width: fit-content;
 }
 [data-approved-page="sources"] .src-fail-reason { font-size: 12px; color: #ff8a8e; margin: 4px 0 0; }
+[data-approved-page="sources"] .src-captions { font-size: 12px; color: var(--amber); margin: 4px 0 0; }
 [data-approved-page="sources"] .src-muted { font-size: 12px; color: var(--text-3); }
 [data-approved-page="sources"] .src-activation { font-size: 13px; text-transform: uppercase; color: var(--text-2); }
 [data-approved-page="sources"] .src-actions-cell { display: flex; gap: 6px; flex-wrap: wrap; align-items: flex-start; }

@@ -144,6 +144,14 @@ export function SourcesSurface(props: SourcesSurfaceProps): JSX.Element {
     });
   };
 
+  // The picture is fine, so this is a note on the source, not a failure (#1025).
+  const captions = (id: string): JSX.Element | null => {
+    const reason = demandOf(id)?.captions_unavailable;
+    return reason ? (
+      <p className="src-captions" data-testid={`source-captions-${id}`}><Trans>Captions unavailable: {reason}</Trans></p>
+    ) : null;
+  };
+
   const identity = (source: SourceView, heading: boolean): JSX.Element => (
     <div className="src-name">
       <span className="src-head">
@@ -158,6 +166,7 @@ export function SourcesSurface(props: SourcesSurfaceProps): JSX.Element {
       <span className="src-ep">
         <code lang="" dir="auto" className="break-all">{source.locator ?? t`No locator configured`}</code>
       </span>
+      {captions(source.id)}
     </div>
   );
 

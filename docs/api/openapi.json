@@ -4778,7 +4778,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Active health warnings, code-sorted. Wanted failed sources appear individually as source-failed warnings scoped to authorized source IDs; they clear on recovery without changing liveness.",
+            "description": "Active health warnings, code-sorted. Wanted failed sources appear individually as source-failed warnings scoped to authorized source IDs; they clear on recovery without changing liveness. A wanted source whose captions cannot be decoded appears as captions-unavailable.",
             "content": {
               "application/json": {
                 "schema": {
@@ -28468,6 +28468,13 @@
             "type": "boolean",
             "description": "Whether consumers want its audio."
           },
+          "captions_unavailable": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the captions it is set to show cannot be shown, when known. The\npicture and sound are not affected. Operator-safe: never a URL."
+          },
           "consumers": {
             "type": "array",
             "items": {
@@ -32107,6 +32114,7 @@
           "tls-certificate",
           "config-file-removed-accepted",
           "source-failed",
+          "captions-unavailable",
           "iso-disk-pressure",
           "program-disk-pressure",
           "recording-write-failing",

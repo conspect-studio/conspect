@@ -319,6 +319,17 @@ fn with_youtube_reason(detail: Option<String>, youtube: Option<String>) -> Optio
     }
 }
 
+/// Why the source's captions cannot be shown, when known (#1025).
+#[cfg(all(feature = "ffmpeg", feature = "overlay"))]
+fn captions_unavailable(id: &str) -> Option<String> {
+    crate::caption_status::reason(id)
+}
+
+#[cfg(not(all(feature = "ffmpeg", feature = "overlay")))]
+fn captions_unavailable(_id: &str) -> Option<String> {
+    None
+}
+
 /// Map an engine status onto the control-plane view.
 #[must_use]
 pub fn view_of(status: &multiview_engine::DemandStatus) -> multiview_control::SourceDemandView {
@@ -338,6 +349,7 @@ pub fn view_of(status: &multiview_engine::DemandStatus) -> multiview_control::So
         audio_running: status.running.audio,
         consumers: status.consumers.iter().map(consumer_view).collect(),
         detail: with_youtube_reason(status.detail.clone(), youtube_reason(&status.id)),
+        captions_unavailable: captions_unavailable(&status.id),
         starting_phase: status.starting.map(|phase| match phase {
             multiview_engine::StartingPhase::Queued => {
                 multiview_control::SourceStartingPhase::Queued

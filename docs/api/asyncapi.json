@@ -2626,6 +2626,7 @@
           "tls-certificate",
           "config-file-removed-accepted",
           "source-failed",
+          "captions-unavailable",
           "iso-disk-pressure",
           "program-disk-pressure",
           "recording-write-failing",

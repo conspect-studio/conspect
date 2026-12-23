@@ -29,7 +29,7 @@ use multiview_config::MultiviewConfig;
 /// A single-cell config over the DVB-sub fixture with `captions = auto` and an
 /// HLS output (so `program.ts` is written). The canvas matches the fixture so
 /// the tile is a 1:1 placement and the caption band maps predictably.
-fn config_text(clip: &Path, playlist: &Path) -> String {
+fn config_text(id: &str, clip: &Path, playlist: &Path, captions: &str) -> String {
     format!(
         r##"
 schema_version = 1
@@ -50,17 +50,17 @@ rows = ["1fr"]
 areas = ["a"]
 
 [[sources]]
-id = "in_a"
+id = "{id}"
 kind = "file"
 path = "{clip}"
 [sources.captions]
-mode = "auto"
+{captions}
 
 [[cells]]
 id = "cell_a"
 area = "a"
 [cells.source]
-input_id = "in_a"
+input_id = "{id}"
 
 [[outputs]]
 kind = "hls"
@@ -121,7 +121,7 @@ async fn dvbsub_cue_burns_into_the_tile_during_its_window() {
 
     let out_dir = dir.path().join("out");
     let playlist = out_dir.join("index.m3u8");
-    let toml = config_text(&clip, &playlist);
+    let toml = config_text("in_a", &clip, &playlist, "mode = \"auto\"");
 
     let config = MultiviewConfig::load_from_toml(&toml).expect("parse config");
     config.validate().expect("config validates");
@@ -132,6 +132,11 @@ async fn dvbsub_cue_burns_into_the_tile_during_its_window() {
     let report = pipeline.run_for(TICKS).await.expect("bounded real run");
     assert_eq!(report.frames, TICKS, "N ticks → N frames (invariant #1)");
     assert!(!report.faltered, "output must never falter (invariant #1)");
+    assert_eq!(
+        multiview_cli::caption_status::reason("in_a"),
+        None,
+        "captions that decode are not reported as unavailable"
+    );
 
     let program = out_dir.join("program.ts");
     assert!(program.exists(), "no program.ts written");
@@ -153,4 +158,38 @@ async fn dvbsub_cue_burns_into_the_tile_during_its_window() {
         "inside the cue window the caption band must brighten markedly from the \
          burned-in DVB-sub bitmap (before {before}, inside {inside})"
     );
+}
+
+/// #1025: captions the source is set to show but cannot decode are reported, and
+/// the picture carries on. A teletext page over a DVB subtitle track fails the
+/// same way on every `FFmpeg` build, so this needs no missing decoder.
+#[tokio::test]
+async fn captions_that_cannot_be_shown_are_reported_and_do_not_stop_the_picture() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clip = dir.path().join("dvbsub.ts");
+    multiview_ffmpeg::test_fixtures::generate_dvbsub_ts(&clip).expect("generate dvbsub fixture");
+    let playlist = dir.path().join("out/index.m3u8");
+
+    for (id, captions, expected) in [
+        (
+            "wrong_page",
+            "mode = \"teletext_page\"\npage = 801",
+            "the subtitle track is dvbsub, which this caption setting cannot show",
+        ),
+        (
+            "wrong_field",
+            "mode = \"embedded_cc\"\nfield = \"service:1\"",
+            "the chosen caption field cannot be decoded; CEA-608 fields cc1 to cc4 can",
+        ),
+    ] {
+        let toml = config_text(id, &clip, &playlist, captions);
+        let config = MultiviewConfig::load_from_toml(&toml).expect("parse config");
+        let mut pipeline = Pipeline::build(&config).expect("build real pipeline");
+        let report = pipeline.run_for(10).await.expect("bounded real run");
+        assert_eq!(report.frames, 10);
+        assert_eq!(
+            multiview_cli::caption_status::reason(id).as_deref(),
+            Some(expected)
+        );
+    }
 }

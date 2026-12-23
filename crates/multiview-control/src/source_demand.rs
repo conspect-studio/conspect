@@ -141,6 +141,10 @@ pub struct SourceDemandView {
     /// Why it is failed. Operator-safe: never a URL or credential.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Why the captions it is set to show cannot be shown, when known. The
+    /// picture and sound are not affected. Operator-safe: never a URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captions_unavailable: Option<String>,
     /// While `starting`: where it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starting_phase: Option<SourceStartingPhase>,
@@ -165,6 +169,7 @@ impl SourceDemandView {
             audio_running: false,
             consumers: Vec::new(),
             detail: None,
+            captions_unavailable: None,
             starting_phase: None,
             deadline_in_ms: None,
             activation: SourceActivationView::AlwaysOn,

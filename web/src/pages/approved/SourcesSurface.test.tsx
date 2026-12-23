@@ -60,6 +60,23 @@ describe('SourcesSurface', () => {
     expect(screen.queryByText(/on air/i, { selector: '.src-pill-host *' })).toBeNull();
   });
 
+  it.each([true, false])('says why captions cannot be shown on a source that is otherwise fine (table: %s)', (table) => {
+    setTable(table);
+    const reason = 'this build of FFmpeg has no decoder for DVB teletext';
+    renderWithProviders(
+      <MemoryRouter>
+        <SourcesSurface
+          rows={rows}
+          demand={new Map([...status, ['ok', demand('ok', 'ready', { captions_unavailable: reason })]])}
+          tileFor={() => undefined} linkFor={() => undefined} onEdit={vi.fn()} onDelete={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId('source-captions-ok')).toHaveTextContent(`Captions unavailable: ${reason}`);
+    expect(screen.getAllByTestId(/^source-captions-/)).toHaveLength(1);
+    expect(screen.queryByTestId('source-failure-box-ok')).toBeNull();
+  });
+
   it('filters by search and Needs me; On air is unavailable with a reason', async () => {
     setTable(true);
     mount();

@@ -86,8 +86,18 @@ Which forms work depends on the FFmpeg the engine is linked to. The FFmpeg we sh
 ([`ffmpeg-build.sh`](../../deploy/ffmpeg-build.sh)) decodes embedded CC, WebVTT, SubRip, mov_text and
 ASS, and DVB subtitles from build revision `r2` on. It does **not** decode **teletext**: that needs
 `libzvbi`, which has not had a licence review ([#1025](https://github.com/conspect-studio/conspect/issues/1025)).
-A distribution's own FFmpeg usually includes both. When the decoder is missing, the engine logs
-"could not build in-container subtitle decoder" for the source and shows no captions.
+A distribution's own FFmpeg usually includes both.
+
+When a source in use is set to show captions that cannot be decoded, `GET /api/v1/health` lists a
+`captions-unavailable` warning for it with the reason, and the source status carries the same text in
+`captions_unavailable`. This covers a missing decoder, a subtitle track the chosen setting does not
+match, an embedded field other than `cc1` to `cc4`, and a `teletext_page` or `track` setting for which
+no track was opened. It does not cover `auto` on a source with no captions, or captions that are
+present but blank. Picture and sound are not affected.
+
+Caption tracks inside a transport stream are read only from **files** today. On a network source
+(`ts`, `srt`, `rtsp`, `rtmp`), `teletext_page` and `track` show nothing and are reported this way. So
+is a source's own `sidecar` file, which is not read yet.
 
 The caption decode lives in **`multiview-ffmpeg`** behind the `ffmpeg` feature, wrapped in safe RAII
 like the rest of the libav surface.
