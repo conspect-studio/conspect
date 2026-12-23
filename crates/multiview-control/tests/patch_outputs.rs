@@ -541,10 +541,12 @@ async fn original_tracks_are_searchable_by_codec_language_and_exact_format() {
         {"id":{"kind_scope":"a","key":"pid:257","tier":"hard"},"kind":"audio","codec":"aac","language":"eng","default":true,
         "detail":{"detail":"audio","params":{"channels":6,"sample_rate":48000}}}
     ]);
-    rig.state.engine.publish_state(json!({"inputs":{
-        "bars":{"streams":{"input_id":"bars","streams":streams}},
-        "secret-cam":{"streams":{"input_id":"secret-cam","streams":streams}}
-    }}));
+    rig.state
+        .engine
+        .publish_state(EngineStateSnapshot::from(json!({"inputs":{
+            "bars":{"streams":{"input_id":"bars","streams":streams}},
+            "secret-cam":{"streams":{"input_id":"secret-cam","streams":streams}}
+        }})));
     let inventory = body_json(send(&rig.router, get("/api/v1/buses", TRACK_ONLY)).await).await;
     assert!(!inventory.to_string().contains("secret-cam"));
     let originals: Vec<_> = inventory["buses"]

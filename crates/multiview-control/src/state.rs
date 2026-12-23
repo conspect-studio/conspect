@@ -139,13 +139,83 @@ impl Default for LicenceState {
     }
 }
 
-/// The engine state-snapshot type the realtime layer republishes.
+/// What the output clock publishes about one tick: numbers and a shared map, so
+/// that publishing neither locks nor builds JSON (#769).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineTick {
+    /// The output tick.
+    pub tick: u64,
+    /// Its output timestamp in ns.
+    pub pts_ns: i64,
+    /// Canvas width in pixels.
+    pub width: u32,
+    /// Canvas height in pixels.
+    pub height: u32,
+    /// The state of every source on the canvas at this tick.
+    pub sources: Arc<std::collections::HashMap<String, multiview_core::traits::SourceState>>,
+}
+
+/// Builds the state document of a tick, on the thread of whoever reads it.
+pub type EngineProjection = Arc<dyn Fn(&EngineTick) -> serde_json::Value + Send + Sync>;
+
+/// The newest engine state, published into the wait-free latest-state slot
+/// (`EnginePublisher::state`).
 ///
-/// The engine publishes its newest snapshot into the wait-free latest-state slot
-/// (`EnginePublisher::state`); the control plane reads it to build the
-/// subscribe-time snapshot frame. It is intentionally an opaque JSON value here
-/// so this crate does not couple to the engine's internal state shape.
-pub type EngineStateSnapshot = serde_json::Value;
+/// The document itself is opaque JSON, so this crate does not depend on what
+/// the engine reports. It is built when read ([`Self::to_json`]), never on the
+/// output clock (`docs/architecture/clock-state-projection.md`).
+#[derive(Clone)]
+pub struct EngineStateSnapshot(SnapshotBody);
+
+#[derive(Clone)]
+enum SnapshotBody {
+    Tick(EngineTick, EngineProjection),
+    Json(serde_json::Value),
+}
+
+impl EngineStateSnapshot {
+    /// The state of `tick`, built by `projection` when read.
+    #[must_use]
+    pub fn new(tick: EngineTick, projection: &EngineProjection) -> Self {
+        Self(SnapshotBody::Tick(tick, Arc::clone(projection)))
+    }
+
+    /// The state document. Never call this on the output clock.
+    #[must_use]
+    pub fn to_json(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        match &self.0 {
+            SnapshotBody::Tick(tick, projection) => std::borrow::Cow::Owned(projection(tick)),
+            SnapshotBody::Json(value) => std::borrow::Cow::Borrowed(value),
+        }
+    }
+
+    /// The tick this state was published for (`None` for a ready document).
+    #[must_use]
+    pub const fn tick(&self) -> Option<&EngineTick> {
+        match &self.0 {
+            SnapshotBody::Tick(tick, _) => Some(tick),
+            SnapshotBody::Json(_) => None,
+        }
+    }
+}
+
+/// A ready document, for an engine that has no ticks of its own (tests).
+impl From<serde_json::Value> for EngineStateSnapshot {
+    fn from(value: serde_json::Value) -> Self {
+        Self(SnapshotBody::Json(value))
+    }
+}
+
+impl std::fmt::Debug for EngineStateSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            SnapshotBody::Tick(tick, _) => {
+                f.debug_tuple("EngineStateSnapshot").field(tick).finish()
+            }
+            SnapshotBody::Json(value) => f.debug_tuple("EngineStateSnapshot").field(value).finish(),
+        }
+    }
+}
 
 /// The control-plane resource stores seeded from a loaded [`MultiviewConfig`].
 ///

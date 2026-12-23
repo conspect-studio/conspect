@@ -683,7 +683,8 @@ pub(crate) async fn get_output_link(
     let versioned = accepted_output(&state, &id)?;
     let snapshot = state.engine.state.latest().ok_or_else(not_found)?;
     let runtime_id = runtime_output_id(&versioned.resource.body, &id);
-    let mut link = output_link_from_snapshot(&snapshot, &runtime_id).ok_or_else(not_found)?;
+    let mut link =
+        output_link_from_snapshot(&snapshot.to_json(), &runtime_id).ok_or_else(not_found)?;
     redact_link_for_read(&mut link);
     Ok((StatusCode::OK, Json(link)).into_response())
 }
@@ -719,10 +720,7 @@ fn redact_link_for_read(link: &mut serde_json::Value) {
 }
 
 /// `outputs.<id>.link` from the conflated snapshot, if present.
-fn output_link_from_snapshot(
-    snapshot: &crate::state::EngineStateSnapshot,
-    id: &str,
-) -> Option<serde_json::Value> {
+fn output_link_from_snapshot(snapshot: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
     snapshot
         .get("outputs")
         .and_then(|outputs| outputs.get(id))

@@ -92,7 +92,7 @@ mod tests {
     use super::{tally_ingest_step, TallyIngestStep};
     use crate::tally_state::TallyMirror;
 
-    type Publisher = EnginePublisher<serde_json::Value, Event>;
+    type Publisher = EnginePublisher<crate::EngineStateSnapshot, Event>;
 
     fn tally(index: u32, state: TallyState) -> Event {
         Event::TallyState(TallyEvent {

@@ -30,7 +30,7 @@ use multiview_telemetry::retention::{
     IncidentKind, RetentionStore, RetentionWindow, ShedReason as StoreShedReason,
 };
 
-type Publisher = EnginePublisher<serde_json::Value, Event>;
+type Publisher = EnginePublisher<multiview_control::EngineStateSnapshot, Event>;
 
 fn system_metrics(cpu: f32, gpu: f32) -> SystemMetrics {
     SystemMetrics {

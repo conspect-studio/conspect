@@ -1006,7 +1006,7 @@ async fn serve_control_plane(
     // shared per-input store map — read-only for control (invariant #10).
     let emitted = Arc::clone(publisher);
     let mut provider = multiview_cli::preview::CliPreviewProvider::new(program_slot, shared_stores)
-        .with_emitted_clock(move || emitted.state.latest()?.get("pts_ns")?.as_i64());
+        .with_emitted_clock(move || Some(emitted.state.latest()?.tick()?.pts_ns));
     if let Some(preview) = switcher_preview {
         provider = provider.with_switcher_preview(preview);
     }

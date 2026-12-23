@@ -27,7 +27,7 @@ use multiview_control::SessionStream;
 use multiview_engine::EnginePublisher;
 use multiview_events::{DeviceState, Event};
 
-type Publisher = EnginePublisher<serde_json::Value, Event>;
+type Publisher = EnginePublisher<multiview_control::EngineStateSnapshot, Event>;
 
 #[tokio::test]
 async fn resume_after_gap_replays_lifecycle_losslessly() {

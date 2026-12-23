@@ -37,7 +37,10 @@ fn wiring() -> (
     Arc<DeviceStatusRegistry>,
     Arc<DeviceDriverRegistry>,
 ) {
-    let engine = Arc::new(EnginePublisher::<serde_json::Value, multiview_events::Event>::new(64));
+    let engine = Arc::new(EnginePublisher::<
+        multiview_control::EngineStateSnapshot,
+        multiview_events::Event,
+    >::new(64));
     let status = Arc::new(DeviceStatusRegistry::new());
     let drivers = Arc::new(DeviceDriverRegistry::new());
     let wiring = PollerWiring {

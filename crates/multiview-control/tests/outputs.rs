@@ -426,7 +426,7 @@ mod output_link {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         h.engine
-            .publish_state(json!({ "v": 1, "outputs": { "srt-main": link() } }));
+            .publish_state(json!({ "v": 1, "outputs": { "srt-main": link() } }).into());
         let resp = send(
             &h.router,
             get("/api/v1/outputs/srt-main/link", VIEWER_TOKEN),
@@ -447,7 +447,7 @@ mod output_link {
 
         // An id that is not an accepted output is 404 even if the blob has it.
         h.engine
-            .publish_state(json!({ "v": 1, "outputs": { "ghost": link() } }));
+            .publish_state(json!({ "v": 1, "outputs": { "ghost": link() } }).into());
         let resp = send(&h.router, get("/api/v1/outputs/ghost/link", VIEWER_TOKEN)).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
@@ -499,12 +499,14 @@ mod output_link {
                 "{kind}: {}",
                 created.status()
             );
-            h.engine
-                .publish_state(json!({ "v": 1, "outputs": { "push-out": { "link": {
+            h.engine.publish_state(
+                json!({ "v": 1, "outputs": { "push-out": { "link": {
                     "state": "connected", "mode": "caller", "transport": kind,
                     "url": raw, "clients": 1, "sessions": 1, "dropped": 0, "written": 0,
                     "peers": [raw, "[::1]:5000"]
-                }}}}));
+                }}}})
+                .into(),
+            );
             let resp = send(
                 &h.router,
                 get("/api/v1/outputs/push-out/link", VIEWER_TOKEN),

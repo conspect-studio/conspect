@@ -1746,15 +1746,49 @@ pub fn cast_delivery(
     Some(std::sync::Arc::new(delivery))
 }
 
-/// Project a composited program frame into the compact JSON snapshot the control
-/// plane republishes from the wait-free latest-state slot (`EngineStateSnapshot`
-/// is an opaque `serde_json::Value`, so the engine state shape stays decoupled
-/// from the control plane). Kept intentionally small — schema tag, tick, output
-/// PTS, and canvas geometry — so the per-tick serialization stays cheap on the
-/// hot loop. Richer per-tile state is fed sparsely over the event stream as it
-/// changes, not dumped here every frame.
+/// What the output clock publishes per tick (#769): it neither locks nor builds
+/// JSON. The document is built by `projection` on the reader's thread.
+pub(crate) struct TickPublisher {
+    projection: multiview_control::EngineProjection,
+    sources: std::sync::Arc<std::collections::HashMap<String, multiview_core::traits::SourceState>>,
+}
+
+impl TickPublisher {
+    /// Publish documents holding the tick, its tiles and what `extend` adds.
+    pub(crate) fn new(extend: impl Fn(&mut serde_json::Value) + Send + Sync + 'static) -> Self {
+        Self {
+            projection: std::sync::Arc::new(move |tick: &multiview_control::EngineTick| {
+                let mut document = state_snapshot(tick.tick, tick.pts_ns, tick.width, tick.height);
+                fold_tile_states(&mut document, tick.sources.as_ref());
+                extend(&mut document);
+                document
+            }),
+            sources: std::sync::Arc::default(),
+        }
+    }
+
+    /// The state of `frame`. Copies the source states only when they changed.
+    pub(crate) fn of(&mut self, frame: &multiview_engine::CompositedFrame) -> EngineStateSnapshot {
+        if *self.sources != frame.source_states {
+            self.sources = std::sync::Arc::new(frame.source_states.clone());
+        }
+        EngineStateSnapshot::new(
+            multiview_control::EngineTick {
+                tick: frame.tick.index,
+                pts_ns: frame.pts().as_nanos(),
+                width: frame.canvas.width(),
+                height: frame.canvas.height(),
+                sources: std::sync::Arc::clone(&self.sources),
+            },
+            &self.projection,
+        )
+    }
+}
+
+/// The base of the state document: schema tag, tick, output PTS and canvas
+/// geometry. Built by a reader, never on the output clock.
 #[must_use]
-pub fn state_snapshot(tick: u64, pts_ns: i64, width: u32, height: u32) -> EngineStateSnapshot {
+pub fn state_snapshot(tick: u64, pts_ns: i64, width: u32, height: u32) -> serde_json::Value {
     serde_json::json!({
         "v": 1,
         "tick": tick,
@@ -1780,7 +1814,7 @@ pub fn state_snapshot(tick: u64, pts_ns: i64, width: u32, height: u32) -> Engine
 /// non-object value is left unchanged (defensive — the caller always passes the
 /// base blob).
 pub fn fold_input_inventories(
-    snapshot: &mut EngineStateSnapshot,
+    snapshot: &mut serde_json::Value,
     inventories: &std::collections::BTreeMap<String, multiview_core::stream::StreamInventory>,
 ) {
     let Some(fragment) = input_inventories_fragment(inventories) else {
@@ -1795,10 +1829,7 @@ pub fn fold_input_inventories(
 /// snapshot carries (`{ "<id>": { "streams": <StreamInventory> }, … }`), or
 /// `None` when the map is empty.
 ///
-/// Built **once** off the hot loop so the per-tick projection only has to
-/// clone-and-insert this immutable fragment rather than re-serialise every
-/// inventory each frame (the inventory is static after open). The control plane
-/// reads `inputs.<id>.streams` straight back out as a [`StreamInventory`].
+/// The control plane reads `inputs.<id>.streams` straight back out as a [`StreamInventory`].
 #[must_use]
 pub fn input_inventories_fragment(
     inventories: &std::collections::BTreeMap<String, multiview_core::stream::StreamInventory>,
@@ -1816,24 +1847,6 @@ pub fn input_inventories_fragment(
         inputs.insert(id.clone(), serde_json::json!({ "streams": streams }));
     }
     Some(serde_json::Value::Object(inputs))
-}
-
-/// Insert a **pre-built** [`input_inventories_fragment`] into a snapshot blob
-/// under `inputs` (the per-tick hot-loop projection path).
-///
-/// Cheaper than [`fold_input_inventories`] on the hot loop: the fragment is
-/// serialised once at build time and only **cloned + inserted** here, so the
-/// per-tick cost is one map clone of a tiny static value (no inventory
-/// re-serialisation). A `None` fragment (no inputs probed) is a no-op, leaving
-/// the blob unchanged (inv #10 — the publish never blocks anything).
-pub fn insert_input_fragment(
-    snapshot: &mut EngineStateSnapshot,
-    fragment: Option<&serde_json::Value>,
-) {
-    let (Some(fragment), Some(obj)) = (fragment, snapshot.as_object_mut()) else {
-        return;
-    };
-    obj.insert("inputs".to_owned(), fragment.clone());
 }
 
 /// Serialise the live push-output link records into the `outputs` snapshot
@@ -1888,15 +1901,17 @@ pub fn push_links_fragment(
     Some(serde_json::Value::Object(outputs))
 }
 
-/// Insert a pre-built [`push_links_fragment`] under `outputs` (no-op on `None`).
-pub fn insert_output_fragment(
-    snapshot: &mut EngineStateSnapshot,
-    fragment: Option<&serde_json::Value>,
+/// Add the push-output link states under `outputs` (nothing for an empty list).
+pub fn fold_push_links(
+    snapshot: &mut serde_json::Value,
+    links: &[(
+        String,
+        std::sync::Arc<multiview_output::push_link::PushLinkStatus>,
+    )],
 ) {
-    let (Some(fragment), Some(obj)) = (fragment, snapshot.as_object_mut()) else {
-        return;
-    };
-    obj.insert("outputs".to_owned(), fragment.clone());
+    if let (Some(fragment), Some(obj)) = (push_links_fragment(links), snapshot.as_object_mut()) {
+        obj.insert("outputs".to_owned(), fragment);
+    }
 }
 
 /// Fold each source's current lifecycle state into the conflated engine-state
@@ -1908,14 +1923,12 @@ pub fn insert_output_fragment(
 /// the `tiles` `$snapshot` baseline (realtime-api §5), so a fresh page shows
 /// the current per-tile state without waiting for the next sparse delta.
 ///
-/// Per-tick cost: one small Vec build + sort over the source map (tiles are
-/// few) into the wait-free, conflated latest-state slot — never a channel a
-/// client can fill (inv #10). An empty map still inserts `tiles: []` so a
+/// Built by a reader, never on the output clock. An empty map still inserts `tiles: []` so a
 /// connected client rebuilds to an EMPTY cache, never a stale one. A
 /// non-object `snapshot` is left unchanged (defensive — the caller always
 /// passes the base [`state_snapshot`] blob).
 pub fn fold_tile_states<S: std::hash::BuildHasher>(
-    snapshot: &mut EngineStateSnapshot,
+    snapshot: &mut serde_json::Value,
     source_states: &std::collections::HashMap<String, multiview_core::traits::SourceState, S>,
 ) {
     let Some(obj) = snapshot.as_object_mut() else {
@@ -5869,31 +5882,94 @@ input_id = "in_b"
         assert_eq!(snap["canvas"]["width"], 1920);
     }
 
+    /// The state of a tick with one live source `id`.
+    fn frame_with(id: &str, tick: u64) -> multiview_engine::CompositedFrame {
+        let color = CanvasColor::default().output_tag();
+        let canvas = Nv12Image::solid(2, 2, 16, 128, 128, color).unwrap();
+        multiview_engine::CompositedFrame {
+            tick: multiview_engine::Tick {
+                index: tick,
+                pts: multiview_core::time::MediaTime::from_nanos(40),
+            },
+            canvas: std::sync::Arc::new(canvas),
+            source_states: std::collections::HashMap::from([(
+                id.to_owned(),
+                multiview_core::traits::SourceState::Live,
+            )]),
+            source_times: std::collections::HashMap::new(),
+            repeat: false,
+            mix: None,
+        }
+    }
+
+    /// #769: publishing a tick builds nothing. A reader gets the document, with
+    /// what the run adds to it as it is when read.
     #[test]
-    fn prebuilt_fragment_inserts_identically_to_a_direct_fold() {
-        // The hot-loop path (pre-build once + insert) must produce a snapshot
-        // byte-identical to the direct fold, so the cheaper per-tick path can't
-        // drift from the tested fold.
-        let mut inventories = std::collections::BTreeMap::new();
-        inventories.insert("cam1".to_owned(), fixture_inventory("cam1"));
-        inventories.insert("cam2".to_owned(), fixture_inventory("cam2"));
+    fn the_state_document_is_built_by_its_reader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let built = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&built);
+        let mut publisher = super::TickPublisher::new(move |document| {
+            document["builds"] = (count.fetch_add(1, Ordering::SeqCst) + 1).into();
+        });
+        let states: Vec<_> = (0..100)
+            .map(|tick| publisher.of(&frame_with("cam", tick)))
+            .collect();
+        assert_eq!(
+            built.load(Ordering::SeqCst),
+            0,
+            "nothing read, nothing built"
+        );
+        assert_eq!(
+            *states[7].to_json(),
+            serde_json::json!({
+                "v": 1, "tick": 7, "pts_ns": 40,
+                "canvas": { "width": 2, "height": 2 },
+                "tiles": [{ "id": "cam", "state": "LIVE" }],
+                "builds": 1,
+            })
+        );
+    }
 
-        let fragment = input_inventories_fragment(&inventories);
-        assert!(fragment.is_some(), "a non-empty map yields a fragment");
+    /// Unchanged source states are published again, not copied.
+    #[test]
+    fn source_states_are_copied_only_when_they_change() {
+        let mut publisher = super::TickPublisher::new(|_| {});
+        let mut of = |id: &str, tick| {
+            let state = publisher.of(&frame_with(id, tick));
+            std::sync::Arc::clone(&state.tick().unwrap().sources)
+        };
+        let (first, same, other) = (of("a", 0), of("a", 1), of("b", 2));
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
+        assert_eq!(other.keys().collect::<Vec<_>>(), ["b"]);
+    }
 
-        let mut via_fold = state_snapshot(5, 1, 16, 16);
-        fold_input_inventories(&mut via_fold, &inventories);
-
-        let mut via_insert = state_snapshot(5, 1, 16, 16);
-        insert_input_fragment(&mut via_insert, fragment.as_ref());
-
-        assert_eq!(via_fold, via_insert);
-        // And an absent fragment is a no-op.
-        let mut untouched = state_snapshot(5, 1, 16, 16);
-        let before = untouched.clone();
-        insert_input_fragment(&mut untouched, None);
-        assert_eq!(untouched, before);
-        assert!(input_inventories_fragment(&std::collections::BTreeMap::new()).is_none());
+    /// The reason registry held by another thread holds up a reader, never the
+    /// publisher (#769).
+    #[cfg(feature = "youtube")]
+    #[test]
+    fn a_held_reason_registry_never_delays_publishing() {
+        use std::sync::mpsc::channel;
+        let mut publisher = super::TickPublisher::new(|_| {});
+        let (ticks_done, on_ticks) = channel();
+        let (document, on_document) = channel();
+        let held = crate::youtube_status::hold_reasons();
+        std::thread::spawn(move || {
+            let states: Vec<_> = (0..100)
+                .map(|tick| publisher.of(&frame_with("held", tick)))
+                .collect();
+            ticks_done.send(()).unwrap();
+            document.send(states[99].to_json()["tick"].clone()).unwrap();
+        });
+        on_ticks
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("100 ticks are published while the registry is held");
+        assert!(on_document.try_recv().is_err(), "the reader waits for it");
+        drop(held);
+        let tick = on_document
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the reader continues");
+        assert_eq!(tick, 99);
     }
 
     #[test]

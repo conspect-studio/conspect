@@ -321,7 +321,7 @@ mod tests {
     use super::{warning_ingest_step, warning_transition, WarningIngestStep};
     use crate::warning_store::{InMemoryWarningStore, WarningFilter, WarningRepository};
 
-    type Publisher = EnginePublisher<serde_json::Value, Event>;
+    type Publisher = EnginePublisher<crate::EngineStateSnapshot, Event>;
 
     fn warning(active: bool) -> HealthWarning {
         HealthWarning {

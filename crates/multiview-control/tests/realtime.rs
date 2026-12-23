@@ -21,7 +21,7 @@ use multiview_events::{
     Topic,
 };
 
-type Publisher = EnginePublisher<serde_json::Value, Event>;
+type Publisher = EnginePublisher<multiview_control::EngineStateSnapshot, Event>;
 
 fn alert(key: &str) -> Event {
     Event::AlertRaised(Alert {

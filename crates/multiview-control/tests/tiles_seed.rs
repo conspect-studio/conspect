@@ -21,7 +21,7 @@ use multiview_events::{Event, FrameKind, LifecycleState, Topic};
 use serde_json::json;
 use support::{get, harness, send, VIEWER_TOKEN};
 
-type Publisher = EnginePublisher<serde_json::Value, Event>;
+type Publisher = EnginePublisher<multiview_control::EngineStateSnapshot, Event>;
 
 /// An engine snapshot blob carrying per-tile lifecycle state, exactly as the
 /// run loop's `state_snapshot` + `fold_tile_states` projection publishes it.
@@ -41,9 +41,9 @@ fn engine_blob_with_tiles() -> serde_json::Value {
 #[tokio::test]
 async fn tiles_snapshot_frame_is_built_from_the_engine_blob() {
     let engine: Arc<Publisher> = Arc::new(EnginePublisher::new(64));
-    engine.publish_state(engine_blob_with_tiles());
+    engine.publish_state(engine_blob_with_tiles().into());
     let seq = engine.state.sequence();
-    let snapshot = engine.state.latest().map(|arc| (*arc).clone()).unwrap();
+    let snapshot = engine.state.latest().unwrap().to_json().into_owned();
 
     let mut session = SessionStream::new(engine.subscribe(), "sess-tiles", None);
     let hello = session.snapshot_frame(seq);
@@ -121,7 +121,7 @@ async fn tiles_snapshot_frame_tolerates_absent_or_malformed_tiles() {
 #[tokio::test]
 async fn sse_connect_emits_the_tiles_snapshot_after_hello() {
     let h = harness();
-    h.engine.publish_state(engine_blob_with_tiles());
+    h.engine.publish_state(engine_blob_with_tiles().into());
 
     let resp = send(&h.router, get("/api/v1/events", VIEWER_TOKEN)).await;
     assert_eq!(resp.status(), StatusCode::OK);

@@ -294,7 +294,7 @@ async fn software_run_serves_the_control_api_while_running() {
         .latest()
         .expect("the engine published a state snapshot");
     assert_eq!(
-        snap.as_ref()["canvas"]["width"].as_u64(),
+        snap.to_json()["canvas"]["width"].as_u64(),
         Some(320),
         "the snapshot carries the canvas geometry"
     );

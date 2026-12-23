@@ -24,7 +24,10 @@ use support::{body_json, get, harness, send, OPERATOR_TOKEN, VIEWER_TOKEN};
 /// inventory is folded into the conflated `EngineStateSnapshot` blob, not a new
 /// typed snapshot stream).
 fn seed_snapshot_with_inventory(
-    engine: &multiview_engine::EnginePublisher<serde_json::Value, multiview_events::Event>,
+    engine: &multiview_engine::EnginePublisher<
+        multiview_control::EngineStateSnapshot,
+        multiview_events::Event,
+    >,
 ) {
     let snapshot = json!({
         "v": 1,
@@ -59,7 +62,7 @@ fn seed_snapshot_with_inventory(
             }
         }
     });
-    engine.publish_state(snapshot);
+    engine.publish_state(snapshot.into());
 }
 
 #[tokio::test]
