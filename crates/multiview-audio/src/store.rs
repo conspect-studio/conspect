@@ -1204,7 +1204,8 @@ const TS_WRAP_NS: i64 = 95_443_717_688_889;
 /// Reduce a clock delta by whole 33-bit PTS wrap periods when it exceeds
 /// half a period. Video and audio of one source can be unwrapped by the
 /// demuxer onto different cycles (#602: audio 3 periods behind its video).
-fn wrap_reduce_ns(delta: i128) -> i128 {
+#[must_use]
+pub fn wrap_reduce_ns(delta: i128) -> i128 {
     let w = i128::from(TS_WRAP_NS);
     if delta.abs() <= w / 2 {
         return delta;
