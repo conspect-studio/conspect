@@ -110,7 +110,9 @@ fn caption_band(path: &Path) -> Vec<f64> {
 
 #[tokio::test]
 async fn captions_in_a_live_stream_survive_reconnects_and_track_changes() {
-    const TICKS: u64 = 800; // 32 s @ 25 fps: three connections and the gaps.
+    // 48 s @ 25 fps. The third caption shows at about 26 s on the development
+    // host; on a CI runner it had not shown by 32 s.
+    const TICKS: u64 = 1_200;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let path = |name: &str| dir.path().join(name).display().to_string();
@@ -155,10 +157,12 @@ async fn captions_in_a_live_stream_survive_reconnects_and_track_changes() {
             _ => shown.push((bright, 1)),
         }
     }
-    // The second connection plays for 5 s and has no captions. A cue left from the
-    // first one would show there, because each connection's timeline restarts.
-    let [(false, _), (true, _), (false, between), (true, _), ..] = shown.as_slice() else {
-        panic!("expected a caption, a gap and a caption; (caption shown, frames): {shown:?}");
+    // The second connection plays for 5 s and has no captions. Each connection's
+    // timeline restarts, so a cue left from the first would show on it, and a cue
+    // from the third could show on its last picture while that is still held.
+    // Either would add a stretch to this list.
+    let [(false, _), (true, _), (false, between), (true, _)] = shown.as_slice() else {
+        panic!("expected exactly two captions; (caption shown, frames): {shown:?}");
     };
     assert!(
         *between > 125,

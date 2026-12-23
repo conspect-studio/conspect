@@ -20841,13 +20841,14 @@ fn ingest_loop(plan: &IngestPlan, stop: &AtomicBool) {
     let tag = CanvasColor::default().output_tag();
     let mut attempt: u32 = 0;
     let mut jitter = JitterRng::seeded(&plan.id);
+    let mut timeline = SourceTimeline::default();
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
         let started = Instant::now();
         plan.store.begin_timeline();
-        match open_and_stream(plan, tag, stop) {
+        match open_and_stream(plan, tag, stop, &mut timeline) {
             Ok(()) => {}
             Err(reason) => {
                 tracing::warn!(source = %plan.id, reason = %multiview_ffmpeg::sanitize_line(&reason), "ingest stream ended/errored");
@@ -21427,7 +21428,12 @@ fn publish_webrtc_video(
                 // Normalize the verbatim 32-bit RTP PTS onto the unified ns
                 // timeline (anchored to the source's ingest start). A frame with
                 // no usable PTS falls back to the decoder's own rescaled time.
-                let pts = timeline_pts(normalizer, picture.raw_pts, picture.meta.pts);
+                let pts = timeline_pts(
+                    normalizer,
+                    MediaTime::ZERO,
+                    picture.raw_pts,
+                    picture.meta.pts,
+                );
                 // Stamp publish with the source-relative instant; the OUTPUT clock
                 // paces emission, never this stamp (inputs are sampled, inv #1).
                 let _ = start;
@@ -21701,9 +21707,9 @@ fn interleave_to_stereo(samples: &[f32], channels: usize) -> Vec<f32> {
 /// [`PtsNormalizer`](multiview_input::normalize::PtsNormalizer): unwrap a 33-bit
 /// MPEG-TS wrap, synthesize a genpts fallback from the declared cadence when the
 /// raw PTS is absent, smooth a discontinuity, and enforce a strict monotonic
-/// guard — yielding one clean nanosecond timeline (invariant #3). Anchoring at
-/// `master_now = 0` places the first frame at the source-relative origin; the
-/// wall-clock pacer handles real-time release and `publish_time` stamps
+/// guard — yielding one clean nanosecond timeline (invariant #3). The first
+/// frame sits at `start` (zero, or past an earlier connection: see
+/// [`SourceTimeline`]); the wall-clock pacer handles real-time release and `publish_time` stamps
 /// source-relative media time for latch-on-tick.
 ///
 /// A degenerate input timebase (a zero denominator — impossible for a real
@@ -21711,10 +21717,52 @@ fn interleave_to_stereo(samples: &[f32], channels: usize) -> Vec<f32> {
 /// to `fallback` (the decoder's own rescaled PTS) so ingest never drops a frame.
 fn timeline_pts(
     normalizer: &mut multiview_input::normalize::PtsNormalizer,
+    start: MediaTime,
     raw_pts: Option<i64>,
     fallback: MediaTime,
 ) -> MediaTime {
-    normalizer.normalize(raw_pts, 0).unwrap_or(fallback)
+    normalizer
+        .normalize(raw_pts, start.as_nanos())
+        .unwrap_or_else(|_| start.saturating_add(fallback))
+}
+
+/// The timeline one source's pictures sit on, across reconnects.
+///
+/// Every connection has its own normalizer, which places its first picture where
+/// this says. The first connection starts at zero. A later one starts
+/// [`Self::GAP`] past the last picture before it, so no two pictures of a source
+/// share a time: the last picture stays on screen while a new connection
+/// buffers, and must not pick up that connection's captions (#1039).
+#[derive(Debug, Default)]
+struct SourceTimeline {
+    /// Where the current connection starts.
+    start: MediaTime,
+    /// The latest picture of any connection.
+    latest: Option<MediaTime>,
+}
+
+impl SourceTimeline {
+    /// Longer than a caption can lie ahead of the picture it arrived beside.
+    const GAP: MediaTime = MediaTime::from_nanos(60_000_000_000);
+
+    /// A new connection is opening.
+    fn connect(&mut self) {
+        if let Some(latest) = self.latest {
+            self.start = latest.saturating_add(Self::GAP);
+        }
+    }
+
+    /// The next picture's time (see [`timeline_pts`]).
+    fn next(
+        &mut self,
+        normalizer: &mut multiview_input::normalize::PtsNormalizer,
+        raw_pts: Option<i64>,
+        fallback: MediaTime,
+    ) -> MediaTime {
+        let pts = timeline_pts(normalizer, self.start, raw_pts, fallback);
+        self.latest = Some(self.latest.map_or(pts, |latest| latest.max(pts)));
+        pts
+    }
 }
 
 /// Build the [`ResolverConfig`](multiview_input::youtube::ResolverConfig) this
@@ -21941,6 +21989,7 @@ fn open_and_stream(
     plan: &IngestPlan,
     tag: multiview_core::color::ColorInfo,
     stop: &AtomicBool,
+    timeline: &mut SourceTimeline,
 ) -> Result<(), String> {
     multiview_ffmpeg::ensure_initialized().map_err(|e| e.to_string())?;
 
@@ -22243,6 +22292,7 @@ fn open_and_stream(
         DisplayDriver::<StreamVideoDecoder>::new(follow, &plan.id, tile, state, resize_env)
     });
 
+    timeline.connect();
     // Per-input PTS normalizer (invariant #3, the unified timing model): unwrap a
     // 33-bit MPEG-TS wrap, synthesize a genpts fallback from the declared cadence
     // when a frame carries no PTS, smooth discontinuities, and enforce a strict
@@ -22521,7 +22571,7 @@ fn open_and_stream(
             // nanosecond timeline (invariant #3) before pacing/publish; a frame
             // with no usable PTS or a degenerate timebase falls back to the
             // decoder's own rescaled time so ingest never drops a frame.
-            let pts = timeline_pts(&mut normalizer, decoded.raw_pts, decoded.meta.pts);
+            let pts = timeline.next(&mut normalizer, decoded.raw_pts, decoded.meta.pts);
             #[cfg(feature = "overlay")]
             if let Some(store) = plan.caption_store() {
                 let raw_ns = decoded.raw_pts.and_then(|raw| ticks_to_ns(raw, time_base));
@@ -27225,6 +27275,44 @@ mod eng2_timeline_tests {
 
     use super::timeline_pts;
 
+    /// Each connection continues the source's timeline well past the last picture
+    /// of the one before, whatever its own timestamps are.
+    #[test]
+    fn a_reconnect_never_reuses_a_time_an_earlier_picture_had() {
+        let connection = || {
+            PtsNormalizer::new(
+                WrapBits::Mpeg33,
+                Rational::new(1, 90_000),
+                Rational::new(25, 1),
+            )
+        };
+        let mut timeline = super::SourceTimeline::default();
+        timeline.connect();
+        let mut first = connection();
+        let shown: Vec<i64> = [90_000, 93_600, 97_200]
+            .into_iter()
+            .map(|raw| timeline.next(&mut first, Some(raw), MediaTime::ZERO))
+            .map(MediaTime::as_nanos)
+            .collect();
+        assert_eq!(
+            shown,
+            [0, 40_000_000, 80_000_000],
+            "the first starts at zero"
+        );
+
+        // A connection that never shows a picture moves nothing.
+        timeline.connect();
+        for raw in [0, 8_000_000_000] {
+            timeline.connect();
+            let before = timeline.latest.unwrap();
+            let mut next = connection();
+            let start = timeline.next(&mut next, Some(raw), MediaTime::ZERO);
+            assert_eq!(start, before.saturating_add(super::SourceTimeline::GAP));
+            let second = timeline.next(&mut next, Some(raw + 3_600), MediaTime::ZERO);
+            assert_eq!(second.saturating_sub(start).as_nanos(), 40_000_000);
+        }
+    }
+
     /// A long-running live MPEG-TS source wraps its 33-bit PTS at the 90 kHz
     /// clock; the published timeline must stay strictly monotonic across the wrap.
     /// The `fallback` (the decoder's rescaled PTS) is deliberately `ZERO` every
@@ -27245,7 +27333,7 @@ mod eng2_timeline_tests {
 
         let out: Vec<MediaTime> = raws
             .into_iter()
-            .map(|raw| timeline_pts(&mut normalizer, Some(raw), MediaTime::ZERO))
+            .map(|raw| timeline_pts(&mut normalizer, MediaTime::ZERO, Some(raw), MediaTime::ZERO))
             .collect();
 
         for pair in out.windows(2) {
@@ -27265,7 +27353,7 @@ mod eng2_timeline_tests {
         let mut normalizer = PtsNormalizer::new(WrapBits::Mpeg33, time_base, cadence);
 
         let out: Vec<MediaTime> = (0..4)
-            .map(|_| timeline_pts(&mut normalizer, None, MediaTime::ZERO))
+            .map(|_| timeline_pts(&mut normalizer, MediaTime::ZERO, None, MediaTime::ZERO))
             .collect();
 
         for pair in out.windows(2) {
