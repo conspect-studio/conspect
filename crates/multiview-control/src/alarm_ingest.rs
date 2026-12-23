@@ -124,7 +124,7 @@ mod tests {
     use crate::alarm_store::{AlarmRepository, InMemoryAlarmStore};
     use crate::notify::AlarmTransitionKind;
 
-    type Publisher = EnginePublisher<serde_json::Value, Event>;
+    type Publisher = EnginePublisher<crate::EngineStateSnapshot, Event>;
 
     fn record(id: &str, severity: PerceivedSeverity) -> AlarmRecord {
         AlarmRecord::new(

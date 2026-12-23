@@ -28,7 +28,7 @@ use multiview_events::{
 use serde_json::json;
 use support::{body_json, post_json, seeded_keys, send, OPERATOR_TOKEN};
 
-type Publisher = EnginePublisher<serde_json::Value, Event>;
+type Publisher = EnginePublisher<multiview_control::EngineStateSnapshot, Event>;
 
 fn alert(key: &str) -> Event {
     Event::AlertRaised(Alert {

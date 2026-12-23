@@ -28,7 +28,7 @@ use multiview_events::{
     DeviceStatus, Event, FrameKind, ImpactClass, LifecycleState, ModePhase, TileState,
 };
 
-type Publisher = EnginePublisher<serde_json::Value, Event>;
+type Publisher = EnginePublisher<multiview_control::EngineStateSnapshot, Event>;
 
 /// An `alert.raised` event keyed by `key`.
 fn alert(key: &str) -> Event {

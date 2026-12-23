@@ -539,7 +539,7 @@ async fn the_recorder_follows_the_engine_state_slot() {
         !last_good_path_for(&path).exists(),
         "frozen clock: nothing written"
     );
-    publisher.publish_state(serde_json::json!({"tick": 1}));
+    publisher.publish_state(serde_json::json!({"tick": 1}).into());
     tokio::time::timeout(std::time::Duration::from_secs(5), task)
         .await
         .expect("recorder finishes after the first tick")

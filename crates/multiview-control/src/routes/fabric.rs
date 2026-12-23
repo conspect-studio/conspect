@@ -148,7 +148,8 @@ fn track_label(id: &str, stream: &multiview_core::stream::StreamDescriptor) -> S
 
 fn source_entries(state: &AppState, principal: &Principal) -> ControlResult<Inventory> {
     let mut entries = Inventory::new();
-    let snapshot = state.engine.state.latest();
+    let latest = state.engine.state.latest();
+    let snapshot = latest.as_ref().map(|latest| latest.to_json());
     for id in super::patch::configured_sources(state)? {
         if authorize_object(principal, &id).is_err() {
             continue;

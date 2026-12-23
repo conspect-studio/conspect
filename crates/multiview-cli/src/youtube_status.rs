@@ -21,6 +21,12 @@ fn registry() -> &'static Mutex<HashMap<String, String>> {
     LAST_ERROR.get_or_init(Default::default)
 }
 
+/// Hold the reason registry, as a descheduled writer would.
+#[cfg(test)]
+pub(crate) fn hold_reasons() -> impl Drop {
+    registry().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Record the outcome of a `youtube` source's resolve attempt for `id`:
 /// `Some(reason)` stores the operator-facing failure text (already run through
 /// [`multiview_input::youtube::YoutubeError::operator_message`] by the caller);

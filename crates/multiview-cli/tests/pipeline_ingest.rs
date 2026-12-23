@@ -571,7 +571,7 @@ async fn pipeline_serves_control_api_and_live_preview_while_ingesting() {
         .latest()
         .expect("the engine published a state snapshot");
     assert_eq!(
-        snap.as_ref()["canvas"]["width"].as_u64(),
+        snap.to_json()["canvas"]["width"].as_u64(),
         Some(320),
         "the snapshot carries the canvas geometry"
     );
@@ -723,7 +723,8 @@ async fn pipeline_publishes_input_stream_inventory_and_one_delta() {
         .state
         .latest()
         .expect("the engine published a state snapshot");
-    let streams = &snap.as_ref()["inputs"]["in_file"]["streams"];
+    let snap = snap.to_json();
+    let streams = &snap["inputs"]["in_file"]["streams"];
     let inventory: multiview_core::stream::StreamInventory =
         serde_json::from_value(streams.clone()).expect("a valid StreamInventory in the snapshot");
     assert_eq!(inventory.input_id.as_deref(), Some("in_file"));
@@ -732,7 +733,7 @@ async fn pipeline_publishes_input_stream_inventory_and_one_delta() {
         "the probed inventory exposes the clip's video stream"
     );
     assert!(
-        snap.as_ref()["inputs"].get("in_b").is_none(),
+        snap["inputs"].get("in_b").is_none(),
         "a synthetic source has no container, so no inventory is published"
     );
 

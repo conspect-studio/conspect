@@ -43,7 +43,7 @@ use multiview_events::{
 use crate::auth::{scope_permits, Action, ApiKeyStore, AuthzScopes, Principal, Role};
 use crate::command::{Command, MediaTransportVerb, OperationId};
 use crate::devices::DeviceStatusRegistry;
-use crate::state::{AppState, EngineStateSnapshot};
+use crate::state::AppState;
 
 /// How often an otherwise-idle realtime session re-samples the authorization
 /// generation (ADR-RT010). On an active stream re-authorization is effectively
@@ -947,7 +947,7 @@ impl SessionStream {
     #[must_use]
     pub fn tiles_snapshot_frame(
         &mut self,
-        snapshot: &EngineStateSnapshot,
+        snapshot: &serde_json::Value,
         snapshot_seq: u64,
     ) -> Option<RealtimeFrame> {
         let mut tiles = tiles_from_engine_snapshot(snapshot)?;
@@ -1300,7 +1300,7 @@ impl SessionStream {
 /// engine, or nothing published yet). Malformed entries are skipped — a partial
 /// baseline from a well-formed remainder beats none — and a blob whose entries
 /// are ALL malformed yields an empty (still well-formed) baseline.
-fn tiles_from_engine_snapshot(snapshot: &EngineStateSnapshot) -> Option<Vec<TileSnapshotEntry>> {
+fn tiles_from_engine_snapshot(snapshot: &serde_json::Value) -> Option<Vec<TileSnapshotEntry>> {
     let tiles = snapshot.get("tiles")?.as_array()?;
     Some(
         tiles
@@ -1473,13 +1473,15 @@ pub fn topic_for_event(event: &Event) -> Topic {
 /// Read the engine's latest state snapshot, defaulting to JSON `null` when the
 /// engine has not published yet.
 #[must_use]
-fn current_engine_snapshot(state: &AppState) -> (EngineStateSnapshot, u64) {
+fn current_engine_snapshot(state: &AppState) -> (serde_json::Value, u64) {
     let seq = state.engine.state.sequence();
     let snapshot = state
         .engine
         .state
         .latest()
-        .map_or(serde_json::Value::Null, |arc| (*arc).clone());
+        .map_or(serde_json::Value::Null, |latest| {
+            latest.to_json().into_owned()
+        });
     (snapshot, seq)
 }
 

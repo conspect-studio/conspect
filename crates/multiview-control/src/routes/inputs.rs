@@ -24,7 +24,7 @@ use multiview_core::stream::StreamInventory;
 
 use crate::auth::{Action, Principal};
 use crate::error::{ControlError, ControlResult};
-use crate::state::{AppState, EngineStateSnapshot};
+use crate::state::AppState;
 
 /// The resource kind label used in `404` problem documents for this surface.
 const INPUT_KIND: &str = "input";
@@ -47,7 +47,7 @@ const INPUT_KIND: &str = "input";
 /// Pure projection over an immutable snapshot value: no engine, no I/O, no lock
 /// the engine holds (inv #10).
 pub(super) fn inventory_from_snapshot(
-    snapshot: &EngineStateSnapshot,
+    snapshot: &serde_json::Value,
     id: &str,
 ) -> Result<StreamInventory, ControlError> {
     let entry = snapshot
@@ -105,7 +105,7 @@ pub(crate) async fn get_input_streams(
             kind: INPUT_KIND,
             id: id.clone(),
         })
-        .and_then(|snapshot| inventory_from_snapshot(&snapshot, &id));
+        .and_then(|snapshot| inventory_from_snapshot(&snapshot.to_json(), &id));
     match inventory {
         Ok(inventory) => Ok((StatusCode::OK, Json(inventory)).into_response()),
         // A demand-managed source that is not running has never been probed:

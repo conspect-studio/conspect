@@ -334,7 +334,8 @@ fn source_inventory(state: &AppState, req: &RouteTakeRequest) -> StreamInventory
 /// Pull one input's inventory out of the conflated engine snapshot blob (the same
 /// projection `routes/inputs.rs` uses), or [`None`] when absent / malformed.
 fn snapshot_inventory(state: &AppState, input_id: &str) -> Option<StreamInventory> {
-    let snapshot = state.engine.state.latest()?;
+    let latest = state.engine.state.latest()?;
+    let snapshot = latest.to_json();
     let entry = snapshot
         .get("inputs")
         .and_then(|inputs| inputs.get(input_id))

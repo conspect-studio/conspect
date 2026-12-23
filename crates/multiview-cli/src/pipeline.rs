@@ -246,10 +246,6 @@ type PushLinkRegistry = Arc<
     >,
 >;
 
-/// Refresh the push-link snapshot fragment every this many ticks (≈0.5 s at
-/// 30 fps): the per-tick projection then only clones a cached value.
-const PUSH_LINK_REFRESH_TICKS: u64 = 15;
-
 /// The egress plan for one [`Pipeline::drive_streaming`] call: the send
 /// policy, the per-sink runners, and an optional hot-loop tick observer (test
 /// only). Bundled so the streaming core keeps a small argument list.
@@ -7171,14 +7167,13 @@ impl Pipeline {
             set_live_inventory(id, Some(inventory));
         }
         let inventory_cell = live_inventories();
-        let mut inventory_seen = Arc::clone(&inventory_cell.load());
-        let mut input_fragment = crate::control::input_inventories_fragment(&inventory_seen);
-        // Push-output link states (listening / connected / reconnecting /
-        // drops), re-serialised every `PUSH_LINK_REFRESH_TICKS` from atomics +
-        // a lock-free load and otherwise cloned (a handful of small objects).
-        // Boxed: the per-tick closure lives in the run's future, which must stay
-        // under clippy's `large_futures` bound.
-        let mut push_links = Box::new((Arc::clone(&self.push_links), None::<serde_json::Value>));
+        // The state document adds the input inventories and the push-output link
+        // states as they are when it is read (#769).
+        let push_links = Arc::clone(&self.push_links);
+        let mut tick_state = crate::control::TickPublisher::new(move |document| {
+            crate::control::fold_input_inventories(document, &inventory_cell.load());
+            crate::control::fold_push_links(document, &push_links.load());
+        });
         // (The DRM/KMS display heads — and their DEV-B4 audio sinks — were
         // started above, before the egress spawn, so the bake consumer received
         // the audio publishers; `display_publishers` feeds the video mailboxes
@@ -7339,34 +7334,8 @@ impl Pipeline {
                     }
                 },
             }
-            let mut snapshot = crate::control::state_snapshot(
-                frame.tick.index,
-                frame.pts().as_nanos(),
-                frame.canvas.width(),
-                frame.canvas.height(),
-            );
-            // Thread the per-input stream inventories into the conflated blob so
-            // the control plane's read-only `GET /inputs/{id}/streams` can show
-            // every stream (RT-3). The fragment is pre-built (a tiny static clone
-            // per tick); a `None` fragment (no inputs probed) is a no-op.
-            // Re-fold only when a demand start changed the map (a pointer compare
-            // per tick; the rebuild is rare and off every input).
-            let latest = inventory_cell.load();
-            if !Arc::ptr_eq(&latest, &inventory_seen) {
-                input_fragment = crate::control::input_inventories_fragment(&latest);
-                inventory_seen = latest;
-            }
-            crate::control::insert_input_fragment(&mut snapshot, input_fragment.as_ref());
-            // And the per-tile lifecycle states, so a connecting client is
-            // seeded with the CURRENT tile states (the `tiles` `$snapshot`)
-            // instead of waiting for the next sparse `tile.state` delta.
-            crate::control::fold_tile_states(&mut snapshot, &frame.source_states);
-            let (links, fragment) = &mut *push_links;
-            if fragment.is_none() || frame.tick.index % PUSH_LINK_REFRESH_TICKS == 0 {
-                *fragment = crate::control::push_links_fragment(&links.load());
-            }
-            crate::control::insert_output_fragment(&mut snapshot, fragment.as_ref());
-            snapshot
+            // Numbers and a shared map only: the reader builds the document.
+            tick_state.of(frame)
         };
         // Sparse tile-state events: emit at most one `tile.state` change per tick
         // (seed each tile once, then on transitions), keyed by the source id, so

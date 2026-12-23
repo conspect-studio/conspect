@@ -26,7 +26,7 @@ use serde_json::json;
 
 /// A broadcaster + the registries a driver drives, all control-plane.
 fn harness() -> (
-    Arc<EnginePublisher<serde_json::Value, Event>>,
+    Arc<EnginePublisher<multiview_control::EngineStateSnapshot, Event>>,
     DeviceBroadcaster,
     Arc<DeviceDriverRegistry>,
 ) {

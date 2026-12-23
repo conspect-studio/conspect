@@ -813,6 +813,7 @@ impl SoftwareEngine {
         // sets the envelope id to the source id, so the monitoring UI keys each
         // tile by it. This is change-driven — not a per-tick flood (inv #10).
         let mut last_states: HashMap<String, multiview_core::traits::SourceState> = HashMap::new();
+        let mut tick_state = crate::control::TickPublisher::new(|_| {});
         // Real time elapses on the forever path, so an animated `clock` source
         // animates: its generator re-bakes once a second into the lock-free store
         // the engine samples. The generators share their own stop flag; raising
@@ -834,18 +835,7 @@ impl SoftwareEngine {
                     if f.tick.index % PREVIEW_CAPTURE_EVERY == 0 {
                         preview.store(Some(Arc::clone(&f.canvas)));
                     }
-                    let mut snapshot = crate::control::state_snapshot(
-                        f.tick.index,
-                        f.pts().as_nanos(),
-                        f.canvas.width(),
-                        f.canvas.height(),
-                    );
-                    // Thread the per-tile lifecycle states into the conflated
-                    // blob so a connecting client is seeded with the CURRENT
-                    // tile states (the `tiles` `$snapshot`) instead of waiting
-                    // for the next sparse `tile.state` delta.
-                    crate::control::fold_tile_states(&mut snapshot, &f.source_states);
-                    snapshot
+                    tick_state.of(f)
                 },
                 move |f: &multiview_engine::CompositedFrame| -> Option<Event> {
                     for (source, &state) in &f.source_states {

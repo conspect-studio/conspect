@@ -34,7 +34,7 @@ use serde_json::json;
 
 /// A broadcaster + the registries a poller drives, all control-plane.
 fn harness() -> (
-    Arc<EnginePublisher<serde_json::Value, Event>>,
+    Arc<EnginePublisher<multiview_control::EngineStateSnapshot, Event>>,
     DeviceBroadcaster,
     Arc<DeviceStatusRegistry>,
     Arc<DeviceDriverRegistry>,

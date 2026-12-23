@@ -27,7 +27,7 @@ use multiview_control::{
 use multiview_engine::EnginePublisher;
 use multiview_events::{DeviceState, DeviceStatus, Event, FrameKind, ResyncReason, Topic};
 
-type Publisher = EnginePublisher<serde_json::Value, Event>;
+type Publisher = EnginePublisher<multiview_control::EngineStateSnapshot, Event>;
 
 /// A `device.status` event scoped (by `object_authz_scope_id`) to `device_id`.
 fn device_status(device_id: &str) -> Event {
