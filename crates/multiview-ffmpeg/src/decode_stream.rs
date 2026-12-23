@@ -29,8 +29,10 @@ use multiview_core::frame::FrameMeta;
 use multiview_core::pixel::PixelFormat;
 use multiview_core::time::{rescale, MediaTime, Rational};
 
+use crate::codec_metadata::{PictureShape, ShapeCodec};
 use crate::convert::{color_from_ff, from_ff_rational};
 use crate::error::{FfmpegError, Result};
+use crate::idr::NalFraming;
 use crate::scale::{ScaleSpec, Scaler};
 
 /// One decoded video frame: the NV12 (or P010) host pixels plus its pure
@@ -105,6 +107,57 @@ pub struct StreamVideoDecoder {
     hw_device: Option<crate::hwframe::HwDeviceContext>,
     /// The NVDEC fused-resize target this decoder was opened with, when live.
     hw_resize: Option<crate::hwdecode::TileSize>,
+    /// Watches the stream for a new picture size (hardware path only).
+    shape: Option<ShapeWatch>,
+    /// The last frames of a decoder that was replaced, still to be handed out.
+    drained: std::collections::VecDeque<Video>,
+}
+
+/// What is needed to replace a decoder when the picture size changes.
+struct ShapeWatch {
+    codec: ShapeCodec,
+    seen: Option<PictureShape>,
+    /// The stream's parameters without extradata: its sequence header is the
+    /// one of the old size, and the packets carry their own.
+    parameters: ffmpeg::codec::Parameters,
+    resident: bool,
+}
+
+impl ShapeWatch {
+    /// Watch the stream `parameters` describe, when its packets carry their
+    /// own sequence headers in a form [`PictureShape`] reads.
+    fn new(parameters: &ffmpeg::codec::Parameters, resident: bool) -> Option<Self> {
+        let codec = match (
+            parameters.id(),
+            crate::demux::stream_framing(parameters).map(|(_, framing)| framing),
+        ) {
+            (ffmpeg::codec::Id::H264, Some(NalFraming::AnnexB)) => ShapeCodec::H264,
+            (ffmpeg::codec::Id::HEVC, Some(NalFraming::AnnexB)) => ShapeCodec::Hevc,
+            (ffmpeg::codec::Id::MPEG2VIDEO, _) => ShapeCodec::Mpeg2,
+            _ => return None,
+        };
+        let seen = PictureShape::of(
+            &crate::demux::video_stream_facts(parameters).extradata,
+            codec,
+        );
+        Some(Self {
+            codec,
+            seen,
+            parameters: crate::hwframe::without_extradata(parameters),
+            resident,
+        })
+    }
+
+    /// The new shape when `packet` starts pictures of another shape than the
+    /// ones before it.
+    fn changed(&mut self, packet: &ffmpeg::codec::packet::Packet) -> Option<PictureShape> {
+        if !packet.is_key() {
+            return None;
+        }
+        let shape = PictureShape::of(packet.data()?, self.codec)?;
+        let before = self.seen.replace(shape)?;
+        (before != shape).then_some(shape)
+    }
 }
 
 impl StreamVideoDecoder {
@@ -135,6 +188,8 @@ impl StreamVideoDecoder {
             hw_decoder_name: None,
             hw_device: None,
             hw_resize: None,
+            shape: None,
+            drained: std::collections::VecDeque::new(),
         })
     }
 
@@ -182,6 +237,8 @@ impl StreamVideoDecoder {
             hw_decoder_name: None,
             hw_device: None,
             hw_resize: None,
+            shape: None,
+            drained: std::collections::VecDeque::new(),
         }
     }
 
@@ -368,11 +425,6 @@ impl StreamVideoDecoder {
         resize: Option<crate::hwdecode::TileSize>,
         resident: bool,
     ) -> Result<Self> {
-        let codec =
-            ffmpeg::decoder::find_by_name(name).ok_or(FfmpegError::CodecNotFound("cuvid"))?;
-        let mut ctx = ffmpeg::codec::context::Context::from_parameters(parameters)
-            .map_err(FfmpegError::OpenDecoder)?;
-
         // A CUDA device context the cuvid decoder runs on, pinned to the
         // admission-chosen ordinal (`cuda_device`) so decode co-locates with the
         // compositor on one GPU (affinity). Requires a working driver/GPU at run
@@ -382,6 +434,35 @@ impl StreamVideoDecoder {
             crate::hwdecode::HwDeviceKind::Cuda,
             cuda_device,
         )?;
+        let shape = ShapeWatch::new(&parameters, resident);
+        let decoder = Self::open_cuvid(parameters, name, &device, resize, resident)?;
+        Ok(Self {
+            decoder,
+            time_base,
+            to_nv12: None,
+            last_pts_ns: None,
+            fallback_step_ns: Self::DEFAULT_FALLBACK_STEP_NS,
+            hw_decoder_name: Some(name),
+            hw_device: Some(device),
+            hw_resize: resize,
+            shape,
+            drained: std::collections::VecDeque::new(),
+        })
+    }
+
+    /// Open the named `*_cuvid` decoder on `device`.
+    fn open_cuvid(
+        parameters: ffmpeg::codec::Parameters,
+        name: &'static str,
+        device: &crate::hwframe::HwDeviceContext,
+        resize: Option<crate::hwdecode::TileSize>,
+        resident: bool,
+    ) -> Result<ffmpeg::decoder::Video> {
+        let codec =
+            ffmpeg::decoder::find_by_name(name).ok_or(FfmpegError::CodecNotFound("cuvid"))?;
+        let mut ctx = ffmpeg::codec::context::Context::from_parameters(parameters)
+            .map_err(FfmpegError::OpenDecoder)?;
+
         // Must be set BEFORE the decoder is opened — libav reads `hw_device_ctx`
         // only during `avcodec_open2`.
         device.attach_to_decoder(&mut ctx)?;
@@ -401,18 +482,47 @@ impl StreamVideoDecoder {
             .decoder()
             .open_as_with(codec, options)
             .map_err(FfmpegError::OpenDecoder)?;
-        let decoder = opened.video().map_err(FfmpegError::OpenDecoder)?;
+        opened.video().map_err(FfmpegError::OpenDecoder)
+    }
 
-        Ok(Self {
-            decoder,
-            time_base,
-            to_nv12: None,
-            last_pts_ns: None,
-            fallback_step_ns: Self::DEFAULT_FALLBACK_STEP_NS,
-            hw_decoder_name: Some(name),
-            hw_device: Some(device),
-            hw_resize: resize,
-        })
+    /// Replace the decoder: `packet` starts pictures of another shape.
+    ///
+    /// libav's `*_cuvid` decoders do not survive a new picture size. With a
+    /// fused resize they miss it and keep a decoder of the old size, which the
+    /// driver refuses to put a larger picture in; without one a larger picture
+    /// does not fit the frame pool (#1057). The packet carries its own sequence
+    /// header, so nothing of the old decoder is needed: its last frames are
+    /// kept for [`Self::receive_frame`], and the new one opens on the same GPU.
+    /// Both exist for the length of that open, as in a layout change.
+    fn replace_for(&mut self, shape: PictureShape) -> Result<()> {
+        let Some(watch) = &self.shape else {
+            return Ok(());
+        };
+        if self.decoder.send_eof().is_ok() {
+            loop {
+                let mut frame = Video::empty();
+                if self.decoder.receive_frame(&mut frame).is_err() {
+                    break;
+                }
+                self.drained.push_back(frame);
+            }
+        }
+        let parameters = watch.parameters.clone();
+        self.decoder = match (self.hw_decoder_name, &self.hw_device) {
+            (Some(name), Some(device)) => {
+                Self::open_cuvid(parameters, name, device, self.hw_resize, watch.resident)?
+            }
+            _ => ffmpeg::codec::context::Context::from_parameters(parameters)
+                .and_then(|ctx| ctx.decoder().video())
+                .map_err(FfmpegError::OpenDecoder)?,
+        };
+        tracing::info!(
+            decoder = self.hw_decoder_name.unwrap_or("software"),
+            coded_width = shape.width,
+            coded_height = shape.height,
+            "the picture size changed; opened a new decoder"
+        );
+        Ok(())
     }
 
     /// The NVDEC fused-resize target this decoder emits at, or [`None`] when
@@ -459,11 +569,17 @@ impl StreamVideoDecoder {
         self
     }
 
-    /// Send one coded packet to the decoder.
+    /// Send one coded packet to the decoder. On the hardware path a packet that
+    /// starts another picture size first replaces the decoder.
     ///
     /// # Errors
-    /// Returns [`FfmpegError::Decode`] on a libav send error.
+    /// Returns [`FfmpegError::Decode`] on a libav send error, or
+    /// [`FfmpegError::OpenDecoder`] when a replacement decoder does not open.
     pub fn send_packet(&mut self, packet: &ffmpeg::codec::packet::Packet) -> Result<()> {
+        let changed = self.shape.as_mut().and_then(|watch| watch.changed(packet));
+        if let Some(shape) = changed {
+            self.replace_for(shape)?;
+        }
         self.decoder
             .send_packet(packet)
             .map_err(FfmpegError::Decode)
@@ -515,6 +631,7 @@ impl StreamVideoDecoder {
     /// leaves room for a future fallible flush without a breaking change.
     pub fn flush(&mut self) -> Result<()> {
         self.decoder.flush();
+        self.drained.clear();
         // A seek is a deliberate timeline discontinuity: drop the genpts origin
         // so a post-seek frame with no PTS re-bases from the new position.
         self.last_pts_ns = None;
@@ -544,17 +661,21 @@ impl StreamVideoDecoder {
         &mut self,
         retain: impl FnOnce(Option<crate::hwframe::CudaDecodedSurface>) -> T,
     ) -> Result<Option<(DecodedVideoFrame, T)>> {
-        let mut decoded = Video::empty();
-        match self.decoder.receive_frame(&mut decoded) {
-            Ok(()) => {}
-            Err(
-                ffmpeg::Error::Other {
-                    errno: ffmpeg::util::error::EAGAIN,
-                }
-                | ffmpeg::Error::Eof,
-            ) => return Ok(None),
-            Err(other) => return Err(FfmpegError::Decode(other)),
-        }
+        let decoded = if let Some(frame) = self.drained.pop_front() {
+            frame
+        } else {
+            let mut decoded = Video::empty();
+            match self.decoder.receive_frame(&mut decoded) {
+                Ok(()) => decoded,
+                Err(
+                    ffmpeg::Error::Other {
+                        errno: ffmpeg::util::error::EAGAIN,
+                    }
+                    | ffmpeg::Error::Eof,
+                ) => return Ok(None),
+                Err(other) => return Err(FfmpegError::Decode(other)),
+            }
+        };
 
         let (decoded, resident) = if crate::hwframe::is_cuda_frame(&decoded) {
             let mut host = Video::empty();
@@ -869,7 +990,83 @@ pub fn nanos_from_ticks(ticks: i64, time_base: ffmpeg::Rational) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// An MPEG-2 clip of `frames` frames with B-frames, as its parameters, time
+    /// base and packets.
+    fn clip(
+        dir: &std::path::Path,
+        size: &str,
+        frames: u32,
+    ) -> (
+        ffmpeg::codec::Parameters,
+        Rational,
+        Vec<ffmpeg::codec::packet::Packet>,
+    ) {
+        let path = dir.join(format!("{size}.ts"));
+        let source = format!("testsrc=size={size}:rate=25");
+        let count = frames.to_string();
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source])
+            .args(["-frames:v", &count, "-c:v", "mpeg2video", "-bf", "2"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut input = ffmpeg::format::input(&path).unwrap();
+        let stream = input.streams().best(ffmpeg::media::Type::Video).unwrap();
+        let (index, parameters) = (stream.index(), stream.parameters());
+        let time_base = from_ff_rational(stream.time_base());
+        let packets = input
+            .packets()
+            .filter(|(stream, _)| stream.index() == index)
+            .map(|(_, packet)| packet)
+            .collect();
+        (parameters, time_base, packets)
+    }
+
+    /// #1057: a stream that changes picture size gets a new decoder, and no
+    /// frame of either size is lost. Run on the software decoder: the switch is
+    /// the same code, and CI has no GPU.
+    #[test]
+    fn a_new_picture_size_replaces_the_decoder_without_losing_a_frame() {
+        crate::ensure_initialized().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (parameters, time_base, small) = clip(dir.path(), "160x96", 20);
+        let (_, _, large) = clip(dir.path(), "320x240", 20);
+        let mut decoder = StreamVideoDecoder::new(parameters.clone(), time_base).unwrap();
+        decoder.shape = ShapeWatch::new(&parameters, false);
+        assert!(decoder.shape.is_some());
+
+        let (mut sizes, mut replaced) = (Vec::new(), 0);
+        for packet in small.iter().chain(&large).chain(&small) {
+            decoder.send_packet(packet).unwrap();
+            replaced += u32::from(!decoder.drained.is_empty());
+            while let Some(frame) = decoder.receive_frame().unwrap() {
+                sizes.push((frame.meta.width, frame.meta.height));
+            }
+        }
+        decoder.send_eof().unwrap();
+        while let Some(frame) = decoder.receive_frame().unwrap() {
+            sizes.push((frame.meta.width, frame.meta.height));
+        }
+        let mut expected = vec![(160, 96); 20];
+        expected.extend([(320, 240); 20]);
+        expected.extend([(160, 96); 20]);
+        assert_eq!(sizes, expected);
+        assert_eq!(replaced, 2, "each change drains one old decoder");
+    }
+
+    #[test]
+    fn a_steady_picture_size_keeps_the_decoder() {
+        crate::ensure_initialized().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (parameters, _, packets) = clip(dir.path(), "160x96", 60);
+        let mut watch = ShapeWatch::new(&parameters, false).unwrap();
+        assert!(packets.iter().filter(|packet| packet.is_key()).count() > 2);
+        assert!(packets.iter().all(|packet| watch.changed(packet).is_none()));
+    }
 
     #[test]
     fn fallback_step_matches_declared_cadence() {

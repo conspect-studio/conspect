@@ -469,6 +469,8 @@ struct HevcSps {
     chroma_format: u8,
     luma_depth: u8,
     chroma_depth: u8,
+    width: u32,
+    height: u32,
 }
 
 impl HevcDecoderConfig {
@@ -679,7 +681,144 @@ fn parse_hevc_sps(sps: &[u8]) -> Option<HevcSps> {
         chroma_format,
         luma_depth,
         chroma_depth,
+        width,
+        height,
     })
+}
+
+/// The facts of a coded video sequence that a hardware decoder allocates its
+/// surfaces for. A decoder made for one picture shape cannot be relied on for
+/// another (#1057).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureShape {
+    /// Coded width in luma samples, before cropping.
+    pub width: u32,
+    /// Coded height in luma samples, before cropping.
+    pub height: u32,
+    chroma_format: u32,
+    luma_depth: u32,
+}
+
+impl PictureShape {
+    /// The shape an Annex-B H.264 or HEVC access unit, or an MPEG-2 one,
+    /// declares. `None` when it carries no (readable) sequence header.
+    #[must_use]
+    pub fn of(au: &[u8], codec: ShapeCodec) -> Option<Self> {
+        match codec {
+            ShapeCodec::H264 => {
+                h264_shape(crate::idr::h264_nal_of_type(au, NalFraming::AnnexB, 7)?)
+            }
+            ShapeCodec::Hevc => {
+                let sets =
+                    crate::idr::parameter_sets(au, crate::idr::CodecKind::Hevc, NalFraming::AnnexB);
+                let sps = parse_hevc_sps(
+                    sets.into_iter()
+                        .find(|nal| hevc_nal_header_type(nal) == Some(33))?,
+                )?;
+                Some(Self {
+                    width: sps.width,
+                    height: sps.height,
+                    chroma_format: u32::from(sps.chroma_format),
+                    luma_depth: u32::from(sps.luma_depth),
+                })
+            }
+            ShapeCodec::Mpeg2 => {
+                let mut bits = Bits::new(crate::idr::mpeg2_sequence_header(au)?.get(4..)?);
+                Some(Self {
+                    width: bits.read(12)?,
+                    height: bits.read(12)?,
+                    chroma_format: 1,
+                    luma_depth: 0,
+                })
+            }
+        }
+    }
+}
+
+/// The codecs [`PictureShape`] can read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeCodec {
+    /// H.264 in Annex-B framing.
+    H264,
+    /// HEVC in Annex-B framing.
+    Hevc,
+    /// MPEG-2 video.
+    Mpeg2,
+}
+
+/// Read an H.264 SPS up to its picture size. Unlike [`validate_sps`] this
+/// steps over scaling matrices, which broadcast encoders do send.
+fn h264_shape(sps: &[u8]) -> Option<PictureShape> {
+    if sps.len() > MAX_CONFIG {
+        return None;
+    }
+    // Zero bytes may follow a NAL unit; they are not part of it.
+    let end = sps.iter().rposition(|byte| *byte != 0)? + 1;
+    let bytes = rbsp(sps.get(1..end)?)?;
+    let mut b = Bits::new(&bytes);
+    let profile = b.read(8)?;
+    b.read(16)?; // constraint flags, level
+    b.ue()?; // seq_parameter_set_id
+    let (mut chroma_format, mut luma_depth) = (1, 0);
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format = b.ue()?;
+        if chroma_format == 3 {
+            b.read(1)?;
+        }
+        luma_depth = b.ue()?;
+        b.ue()?; // chroma depth
+        b.read(1)?;
+        if b.read(1)? != 0 {
+            let lists = if chroma_format == 3 { 12 } else { 8 };
+            for list in 0..lists {
+                if b.read(1)? != 0 {
+                    skip_scaling_list(&mut b, if list < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    b.ue()?; // log2_max_frame_num
+    match b.ue()? {
+        0 => {
+            b.ue()?;
+        }
+        1 => {
+            b.read(1)?;
+            b.se()?;
+            b.se()?;
+            for _ in 0..b.ue().filter(|count| *count <= 255)? {
+                b.se()?;
+            }
+        }
+        _ => {}
+    }
+    b.ue()?; // max_num_ref_frames: may vary at one size
+    b.read(1)?;
+    let width = b.ue()?.checked_add(1)?.checked_mul(16)?;
+    let map_units = b.ue()?.checked_add(1)?;
+    let units_per_frame = 2 - b.read(1)?; // frame_mbs_only_flag
+    Some(PictureShape {
+        width,
+        height: map_units.checked_mul(16)?.checked_mul(units_per_frame)?,
+        chroma_format,
+        luma_depth,
+    })
+}
+
+fn skip_scaling_list(b: &mut Bits<'_>, size: u32) -> Option<()> {
+    let (mut last, mut next) = (8_i32, 8_i32);
+    for _ in 0..size {
+        if next != 0 {
+            next = last.checked_add(b.se()?)?.rem_euclid(256);
+        }
+        if next != 0 {
+            last = next;
+        }
+    }
+    Some(())
 }
 
 /// Actual description sample framing, not the framing of an encoder packet.
@@ -693,6 +832,116 @@ mod tests {
     use super::*;
     fn real_rap() -> Vec<u8> {
         include_bytes!("../test-fixtures/codec-metadata/libx264-64x64-idr.h264").to_vec()
+    }
+
+    /// Writes SPS fields for the shape tests.
+    #[derive(Default)]
+    struct BitWriter {
+        bytes: Vec<u8>,
+        used: usize,
+    }
+    impl BitWriter {
+        fn bits(&mut self, value: u32, count: usize) -> &mut Self {
+            for shift in (0..count).rev() {
+                if self.used % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                if (value >> shift) & 1 == 1 {
+                    if let Some(byte) = self.bytes.last_mut() {
+                        *byte |= 0x80 >> (self.used % 8);
+                    }
+                }
+                self.used += 1;
+            }
+            self
+        }
+        fn ue(&mut self, value: u32) -> &mut Self {
+            let width = usize::try_from((value + 1).ilog2()).unwrap_or(0);
+            self.bits(0, width).bits(value + 1, width + 1)
+        }
+    }
+
+    /// An access unit with a High profile SPS of `mbs` macroblocks.
+    fn high_profile_au(mbs: (u32, u32), scaling: bool, interlaced: bool) -> Vec<u8> {
+        sps_au(mbs, scaling, interlaced, 4)
+    }
+    fn sps_au(mbs: (u32, u32), scaling: bool, interlaced: bool, references: u32) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.bits(100, 8).bits(0, 8).bits(31, 8).ue(0);
+        w.ue(1).ue(0).ue(0).bits(0, 1).bits(u32::from(scaling), 1);
+        if scaling {
+            // One 4x4 list that ends early (8 - 1 - 7 = 0: the rest repeats),
+            // then one 8x8 list sent in full.
+            w.bits(1, 1).ue(2).ue(14);
+            w.bits(0, 5);
+            w.bits(1, 1);
+            for _ in 0..64 {
+                w.ue(1);
+            }
+            w.bits(0, 1);
+        }
+        w.ue(0).ue(0).ue(0).ue(references).bits(0, 1);
+        let map_units = if interlaced { mbs.1 / 2 } else { mbs.1 };
+        w.ue(mbs.0 - 1).ue(map_units - 1);
+        w.bits(u32::from(!interlaced), 1).bits(0, 1);
+        w.bits(1, 1).bits(0, 2).bits(1, 1);
+        let mut au = vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 0, 1, 0x67];
+        let mut zeros = 0;
+        for byte in w.bytes {
+            if zeros >= 2 && byte <= 3 {
+                au.push(3);
+                zeros = 0;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            au.push(byte);
+        }
+        au.extend([0, 0, 1, 0x65, 0x88, 0x80]);
+        au
+    }
+
+    fn size(au: &[u8], codec: ShapeCodec) -> Option<(u32, u32)> {
+        PictureShape::of(au, codec).map(|shape| (shape.width, shape.height))
+    }
+
+    #[test]
+    fn picture_shape_reads_the_coded_size() {
+        assert_eq!(size(&real_rap(), ShapeCodec::H264), Some((64, 64)));
+        // The two sizes of the #1057 ad breaks: 1216x684 is coded as 1216x688.
+        for scaling in [false, true] {
+            let small = high_profile_au((76, 43), scaling, false);
+            let large = high_profile_au((80, 45), scaling, false);
+            assert_eq!(size(&small, ShapeCodec::H264), Some((1216, 688)));
+            assert_eq!(size(&large, ShapeCodec::H264), Some((1280, 720)));
+        }
+        let interlaced = high_profile_au((120, 68), false, true);
+        assert_eq!(size(&interlaced, ShapeCodec::H264), Some((1920, 1088)));
+        let mpeg2 = [0, 0, 1, 0xb3, 0x2d, 0x02, 0x40, 0x33, 0, 0, 1, 0];
+        assert_eq!(size(&mpeg2, ShapeCodec::Mpeg2), Some((720, 576)));
+    }
+
+    /// Encoders may change this at every keyframe. It must not cost a new
+    /// decoder each time.
+    #[test]
+    fn picture_shape_ignores_the_number_of_reference_frames() {
+        let shape =
+            |refs| PictureShape::of(&sps_au((80, 45), false, false, refs), ShapeCodec::H264);
+        assert!(shape(1).is_some());
+        assert_eq!(shape(1), shape(4));
+    }
+
+    #[test]
+    fn picture_shape_is_absent_without_a_readable_header() {
+        for codec in [ShapeCodec::H264, ShapeCodec::Hevc, ShapeCodec::Mpeg2] {
+            assert_eq!(PictureShape::of(&[], codec), None);
+            assert_eq!(PictureShape::of(&[0, 0, 0, 1, 0x65, 0x88], codec), None);
+        }
+        let au = high_profile_au((80, 45), true, false);
+        for len in 0..24 {
+            assert_eq!(
+                PictureShape::of(au.get(..len).unwrap_or(&[]), ShapeCodec::H264),
+                None
+            );
+        }
     }
 
     #[cfg(all(feature = "ffmpeg", feature = "gpl-codecs"))]
@@ -856,6 +1105,8 @@ mod tests {
     #[test]
     fn hevc_codec_strings_follow_iso_14496_15() {
         let main10 = HevcSps {
+            width: 64,
+            height: 64,
             profile_byte: 0x22, // Main tier? no: tier bit 0x20 = High, profile 2
             compatibility: 0x2000_0000,
             constraints: [0xb0, 0, 0, 0, 0, 0],

@@ -327,6 +327,64 @@ fn cuda_resident_nvdec_resize_nvenc_hardware_witness() {
     }
 }
 
+/// #1057: a stream whose picture grows and shrinks again, as at the end of the
+/// ad breaks that failed, with and without the fused resize. Set
+/// `CONSPECT_TEST_CUDA_ORDINAL` to run it on a GPU host.
+#[cfg(feature = "cuda")]
+#[test]
+fn picture_size_change_keeps_every_frame_hardware_witness() {
+    use multiview_ffmpeg::TileSize;
+    let Ok(ordinal) = std::env::var("CONSPECT_TEST_CUDA_ORDINAL") else {
+        return;
+    };
+    multiview_ffmpeg::ensure_initialized().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let clips = [(1216_u32, 684_u32), (1280, 720)].map(|(w, h)| {
+        let path = dir.path().join(format!("{w}x{h}.ts"));
+        assert!(Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size={w}x{h}:rate=25"))
+            .args(["-frames:v", "50", "-c:v", "h264_nvenc", "-gpu", &ordinal])
+            .args(["-bf", "2", "-g", "25", "-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        ((w, h), path)
+    });
+    let order = [&clips[0], &clips[1], &clips[0]];
+    for resize in [Some(TileSize::new(640, 360)), None] {
+        let (params, time_base, _) = video_params(&clips[0].1);
+        let (mut decoder, used_hw) = StreamVideoDecoder::new_preferring_hw_at(
+            params,
+            time_base,
+            true,
+            Some(&ordinal),
+            resize,
+        )
+        .unwrap();
+        assert!(used_hw);
+        let (mut sizes, mut expected) = (Vec::new(), Vec::new());
+        for (size, path) in order {
+            let size = resize.map_or(*size, |to| (to.width, to.height));
+            expected.extend([size; 50]);
+            let (_, _, vidx) = video_params(path);
+            let mut demux = Demuxer::open(path).unwrap();
+            while let Some(pkt) = demux.read_packet_for(vidx).unwrap() {
+                decoder.send_packet(&pkt.packet).unwrap();
+                while let Some(frame) = decoder.receive_frame().unwrap() {
+                    sizes.push((frame.meta.width, frame.meta.height));
+                }
+            }
+        }
+        decoder.send_eof().unwrap();
+        while let Some(frame) = decoder.receive_frame().unwrap() {
+            sizes.push((frame.meta.width, frame.meta.height));
+        }
+        assert_eq!(sizes, expected, "resize {resize:?}");
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn paired_uhd_avc_to_hd_hevc_hardware_witness() {

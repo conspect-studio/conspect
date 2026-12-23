@@ -437,6 +437,21 @@ pub(crate) fn parameters_size(params: &ffmpeg::codec::Parameters) -> (u32, u32) 
     (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0))
 }
 
+/// A copy of `params` without its extradata.
+pub(crate) fn without_extradata(params: &ffmpeg::codec::Parameters) -> ffmpeg::codec::Parameters {
+    let mut copy = params.clone();
+    // SAFETY: `copy` is a deep copy (`avcodec_parameters_copy`) that this
+    // function alone holds. Its `extradata` was allocated by libav or is null,
+    // which `av_freep` allows; `av_freep` frees it and nulls the pointer, and
+    // the size is cleared with it, so nothing reads or frees it again.
+    unsafe {
+        let raw = copy.as_mut_ptr();
+        ffi::av_freep(std::ptr::addr_of_mut!((*raw).extradata).cast());
+        (*raw).extradata_size = 0;
+    }
+    copy
+}
+
 /// Download a hardware (e.g. CUDA/NVDEC) `src` frame into the host `dst` frame
 /// via `av_hwframe_transfer_data` — the **budgeted CPU↔GPU copy** at the decode
 /// boundary (core-engine §8.1). `dst` is left as a host frame in the surface
