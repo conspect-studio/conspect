@@ -7161,14 +7161,20 @@ impl Pipeline {
         #[cfg(feature = "overlay")]
         let source_probes = resolve_source_probes(&self.layout, &self.declared_probes);
         #[cfg(feature = "overlay")]
-        let mut fault_detector = FaultDetector::new(
-            self.stores.clone(),
+        let fault_detector = FaultDetector::new(
             self.meter_db_timelines.clone(),
             self.audio_stores.clone(),
             self.cadence,
             Arc::clone(&self.audio_free_sources),
             source_probes,
         );
+        // Live it runs on a thread of its own: the clock never waits for it
+        // (#773, docs/architecture/fault-detection-off-clock.md).
+        #[cfg(feature = "overlay")]
+        let mut fault_watch = match policy {
+            SendPolicy::DropOnOverload => crate::fault_watch::FaultWatch::spawn(fault_detector),
+            SendPolicy::BlockForExact => crate::fault_watch::FaultWatch::in_line(fault_detector),
+        };
         // The last fault verdict, reused on cadence-hold REPEAT frames (#143): a
         // repeat re-emits the unchanged last-good canvas, so re-running the
         // black/freeze probes would only add per-tick cost on exactly the ticks
@@ -7243,7 +7249,7 @@ impl Pipeline {
                 last_faults.clone()
             } else {
                 let faults =
-                    fault_detector.sample(frame.pts(), frame.tick.index, &frame.source_states);
+                    fault_watch.tick(frame.pts(), frame.tick.index, &frame.source_pictures);
                 last_faults.clone_from(&faults);
                 faults
             };
@@ -12583,9 +12589,7 @@ fn is_intentionally_audio_free(kind: &SourceKind) -> bool {
 }
 
 #[cfg(feature = "overlay")]
-struct FaultDetector {
-    /// The per-source last-good stores, shared with the engine drive loop.
-    stores: HashMapStores,
+pub(crate) struct FaultDetector {
     /// Build-time per-source per-tick loudness timelines (dBFS) for silence.
     meter_db_timelines: std::collections::HashMap<String, Vec<f64>>,
     /// Source PCM before program routing, gain or mute.
@@ -12707,7 +12711,6 @@ impl FaultDetector {
     /// output `cadence` is taken only to make the timeline these dwells run on
     /// explicit at the call site.
     fn new(
-        stores: HashMapStores,
         meter_db_timelines: std::collections::HashMap<String, Vec<f64>>,
         audio_stores: std::collections::HashMap<String, Arc<multiview_audio::store::AudioStore>>,
         cadence: Rational,
@@ -12758,7 +12761,6 @@ impl FaultDetector {
             }
         }
         Self {
-            stores,
             meter_db_timelines,
             audio_stores,
             cadence,
@@ -12829,34 +12831,29 @@ impl FaultDetector {
     /// Sample + classify every cell-bound source's content fault for the output
     /// instant `pts` (tick `index`), returning the active fault per source.
     ///
-    /// `source_states` names the cell-bound sources this tick. For each, this
-    /// reads its last-good frame (lock-free), runs the black + freeze probes over
+    /// `pictures` names the cell-bound sources this tick and the picture the
+    /// composite used for each. For each, this runs the black + freeze probes over
     /// its luma, reads its silence condition from the build-time meter timeline,
     /// folds each through the per-source dwell machine, and returns the
     /// highest-precedence active fault (black > freeze > silence). A source with
     /// no usable frame (`NoSignal`) contributes no content fault (its lifecycle
     /// badge already conveys the loss). Errors are logged and treated as no-fault.
-    fn sample(
+    pub(crate) fn sample(
         &mut self,
         pts: MediaTime,
         index: u64,
-        source_states: &std::collections::HashMap<String, multiview_core::traits::SourceState>,
+        pictures: &std::collections::HashMap<String, Option<Arc<Nv12Image>>>,
     ) -> std::collections::HashMap<String, crate::overlays::TileFault> {
         use crate::overlays::TileFault;
         let mut out = std::collections::HashMap::new();
         // Snapshot the source ids this tick (sorted for deterministic logging).
-        let mut ids: Vec<String> = source_states.keys().cloned().collect();
-        ids.sort_unstable();
+        let mut shown: Vec<_> = pictures.iter().collect();
+        shown.sort_unstable_by_key(|(id, _)| *id);
         let audio_free = self.audio_free_sources.load();
-        for id in ids {
-            // Sample this tile's last-good frame (lock-free; never blocks).
-            let frame = self
-                .stores
-                .get(&id)
-                .and_then(|store| store.read_at(pts).frame().map(Arc::clone));
-
+        for (id, frame) in shown {
+            let id = id.clone();
             // Instantaneous black / freeze conditions from the sampled luma.
-            let (black_now, freeze_now) = match &frame {
+            let (black_now, freeze_now) = match frame {
                 Some(img) => self.picture_conditions(&id, img),
                 None => (false, false),
             };
@@ -12864,7 +12861,7 @@ impl FaultDetector {
             // On a missing frame (NoSignal) drop both the previous frame AND the
             // debounce window so a recovered source restarts freeze cleanly rather
             // than inheriting stale frozen votes across the gap.
-            if let Some(img) = &frame {
+            if let Some(img) = frame {
                 self.previous.insert(id.clone(), Arc::clone(img));
             } else {
                 self.previous.remove(&id);
@@ -25349,6 +25346,41 @@ mod fault_detector_tests {
     use multiview_audio::{AudioBlock, AudioFormat, ChannelLayout};
     use multiview_core::layout::Cell;
 
+    /// The detector with the stores the composite would read: each sample judges
+    /// the picture on air at that tick.
+    struct FaultDetector {
+        inner: super::FaultDetector,
+        stores: HashMapStores,
+    }
+
+    impl FaultDetector {
+        fn new(
+            stores: HashMapStores,
+            timelines: std::collections::HashMap<String, Vec<f64>>,
+            audio: std::collections::HashMap<String, Arc<multiview_audio::store::AudioStore>>,
+            cadence: Rational,
+            audio_free: AudioFreeSources,
+            probes: std::collections::HashMap<String, SourceProbeOverride>,
+        ) -> Self {
+            let inner = super::FaultDetector::new(timelines, audio, cadence, audio_free, probes);
+            Self { inner, stores }
+        }
+
+        fn sample(
+            &mut self,
+            pts: MediaTime,
+            index: u64,
+            states: &std::collections::HashMap<String, multiview_core::traits::SourceState>,
+        ) -> std::collections::HashMap<String, TileFault> {
+            let on_air = |id: &String| {
+                let store = self.stores.get(id)?;
+                store.read_at(pts).frame().map(Arc::clone)
+            };
+            let pictures = states.keys().map(|id| (id.clone(), on_air(id))).collect();
+            self.inner.sample(pts, index, &pictures)
+        }
+    }
+
     /// A 25/1 fps cadence (40 ms per tick), so the dwell windows below convert to
     /// a small, deterministic number of ticks.
     fn cadence() -> Rational {
@@ -25636,11 +25668,11 @@ mod fault_detector_tests {
     #[test]
     fn fractional_tick_requires_its_final_sample_for_measured_silence() {
         let (mut det, video, audio) = live_audio_detector();
-        det.cadence = Rational::new(30_000, 1_001);
+        det.inner.cadence = Rational::new(30_000, 1_001);
         let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
         let index = 14;
-        let pts = MediaTime::from_tick(index, det.cadence);
-        let next = MediaTime::from_tick(index + 1, det.cadence);
+        let pts = MediaTime::from_tick(index, det.inner.cadence);
+        let next = MediaTime::from_tick(index + 1, det.inner.cadence);
         let start = multiview_audio::store::output_ns_to_frame(pts.as_nanos(), 48_000);
         let end = multiview_audio::store::output_ns_to_frame(next.as_nanos(), 48_000);
         assert_eq!((start, end), (22_422, 24_024));
@@ -25648,18 +25680,18 @@ mod fault_detector_tests {
             .publish_at(start, &AudioBlock::silence(format, 1601))
             .unwrap();
         video.publish(moving(14), pts);
-        assert_eq!(det.silence_now("live-hls", 14, pts), None);
+        assert_eq!(det.inner.silence_now("live-hls", 14, pts), None);
         audio
             .publish_at(end - 1, &AudioBlock::silence(format, 1))
             .unwrap();
-        assert_eq!(det.silence_now("live-hls", 14, pts), Some(true));
+        assert_eq!(det.inner.silence_now("live-hls", 14, pts), Some(true));
         audio
             .publish_at(
                 end - 1,
                 &AudioBlock::from_interleaved(format, vec![0.01; 2]).unwrap(),
             )
             .unwrap();
-        assert_eq!(det.silence_now("live-hls", 14, pts), Some(false));
+        assert_eq!(det.inner.silence_now("live-hls", 14, pts), Some(false));
     }
 
     #[test]
@@ -25676,7 +25708,7 @@ mod fault_detector_tests {
                 .publish_at(at, &AudioBlock::from_interleaved(format, samples).unwrap())
                 .unwrap();
             video.publish(moving(u8::try_from(i).unwrap()), pts_of(i));
-            assert_eq!(det.silence_now("live-hls", i, pts_of(i)), Some(false));
+            assert_eq!(det.inner.silence_now("live-hls", i, pts_of(i)), Some(false));
             assert_ne!(
                 det.sample(pts_of(i), i, &live_states("live-hls"))
                     .get("live-hls")
@@ -25961,7 +25993,7 @@ mod fault_detector_tests {
         );
         for tick in 0..20 {
             video.publish(moving(u8::try_from(tick).unwrap()), pts_of(tick));
-            assert_eq!(no_store.silence_now("hls", tick, pts_of(tick)), None);
+            assert_eq!(no_store.inner.silence_now("hls", tick, pts_of(tick)), None);
             assert_ne!(
                 no_store
                     .sample(pts_of(tick), tick, &live_states("hls"))

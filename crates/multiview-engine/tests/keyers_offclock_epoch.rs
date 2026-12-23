@@ -21,7 +21,7 @@ use multiview_compositor::key::KeyKind;
 use multiview_compositor::pipeline::{CanvasColor, Nv12Image};
 use multiview_compositor::readback::SimulatedGpuControl;
 use multiview_core::color::ColorInfo;
-use multiview_core::layout::{Canvas, Layout};
+use multiview_core::layout::{Canvas, Cell, Layout};
 use multiview_core::time::Rational;
 use multiview_engine::keyer::{
     DrawRole, KeyerDraw, KeyerFamily, KeyerFly, KeyerParams, MAX_KEYERS,
@@ -59,6 +59,36 @@ fn drive(backend: RunBackend) -> CompositorDrive<Nv12Image> {
             cells: Vec::new(),
         }),
         HashMap::new(),
+        image(16),
+        CanvasColor::default(),
+        LinearRgba::opaque(0.0, 0.0, 0.0),
+    )
+    .unwrap()
+    .with_backend(backend)
+}
+
+/// A drive whose one full-canvas cell shows `store` as source `cam`.
+fn drive_showing(
+    backend: RunBackend,
+    store: &Arc<multiview_framestore::TileStore<Nv12Image>>,
+) -> CompositorDrive<Nv12Image> {
+    CompositorDrive::new(
+        Arc::new(Layout {
+            name: "one-source".to_owned(),
+            canvas: Canvas {
+                width: SIDE,
+                height: SIDE,
+                fps_num: Rational::FPS_30.num,
+                fps_den: Rational::FPS_30.den,
+            },
+            cells: vec![Cell {
+                w: 1.0,
+                h: 1.0,
+                source: Some("cam".to_owned()),
+                ..Cell::default()
+            }],
+        }),
+        HashMap::from([("cam".to_owned(), Arc::clone(store))]),
         image(16),
         CanvasColor::default(),
         LinearRgba::opaque(0.0, 0.0, 0.0),
@@ -141,6 +171,17 @@ fn first_delivered(drive: &CompositorDrive<Nv12Image>, from: u64) -> CompositedF
     panic!("no keyed frame delivered within the bound");
 }
 
+/// The first frame delivered for tick `index` (bounded).
+fn first_delivered_at(drive: &CompositorDrive<Nv12Image>, index: u64) -> CompositedFrame {
+    for _ in 0..400 {
+        if let Ok(frame) = drive.compose(tick(index)) {
+            return frame;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("no frame delivered within the bound");
+}
+
 #[test]
 fn a_late_keyed_result_under_other_keyer_draws_is_never_adopted() {
     let fill = Arc::new(image(235));
@@ -190,4 +231,39 @@ fn a_late_keyed_result_with_the_same_keyer_draws_is_adopted() {
         old_picture,
         "the late result of the same keyer scene is adopted"
     );
+}
+
+/// #773: a late result is the picture of an earlier tick, so its frame names
+/// the source pictures of that tick, not the newer ones in the stores.
+#[test]
+fn a_late_result_names_the_pictures_it_was_made_from() {
+    let (backend, gpu) = RunBackend::simulated_gpu(Duration::ZERO).unwrap();
+    gpu.set_cpu_fallback_cost(SLOW);
+    let store = Arc::new(multiview_framestore::TileStore::with_defaults("cam"));
+    let first = Arc::new(image(200));
+    store.publish_arc(Arc::clone(&first), tick(0).pts);
+    let drive = drive_showing(backend, &store);
+    // Without a GPU every frame takes the slow fallback. The tick that finds
+    // the loss may have no time left to start it, so wait for the loss first.
+    // All on one tick: the source must not grow old while this waits.
+    gpu.lose_device();
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    let waiting = || {
+        assert!(std::time::Instant::now() < end, "gave up waiting");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    while !gpu.is_lost() {
+        let _ = drive.compose(tick(0));
+        waiting();
+    }
+    // A miss from here on leaves a fallback job of the first picture running.
+    while drive.compose(tick(0)).is_ok() {
+        waiting();
+    }
+    store.publish_arc(Arc::new(image(60)), tick(1).pts);
+    std::thread::sleep(SLOW * 2);
+    // Late or not, the result of that job comes first.
+    let frame = first_delivered_at(&drive, 1);
+    let named = frame.source_pictures["cam"].as_ref().unwrap();
+    assert!(Arc::ptr_eq(named, &first), "the earlier tick's picture");
 }

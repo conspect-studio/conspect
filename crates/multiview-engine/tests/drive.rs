@@ -398,6 +398,49 @@ fn displayed_picture_retains_source_time_across_hold_and_layout_rebind() {
     assert_eq!(held.source_times.get("cam-b"), Some(&source_b));
 }
 
+/// #773: a frame names the very pictures it was made from. One published after
+/// the composite is not among them, though the store already holds it.
+#[test]
+fn a_frame_carries_the_pictures_it_was_made_from() {
+    let (w, h) = (64, 48);
+    let store = Arc::new(TileStore::with_defaults("cam-a"));
+    let shown = Arc::new(solid(w / 2, h, 200));
+    store.publish_arc(Arc::clone(&shown), MediaTime::ZERO);
+    let stores = HashMap::from([
+        ("cam-a".to_owned(), Arc::clone(&store)),
+        (
+            "cam-b".to_owned(),
+            Arc::new(TileStore::with_defaults("cam-b")),
+        ),
+    ]);
+    let drive = make_drive(two_cell_layout(w, h), stores, w, h);
+    let frame = drive.compose(tick_at(1)).unwrap();
+    store.publish_arc(Arc::new(solid(w / 2, h, 16)), tick_at(1).pts);
+
+    let named = frame.source_pictures["cam-a"].as_ref().unwrap();
+    assert!(Arc::ptr_eq(named, &shown));
+    assert!(
+        frame.source_pictures["cam-b"].is_none(),
+        "a source without a picture is named"
+    );
+    let ids = |keys: Vec<&String>| -> std::collections::BTreeSet<String> {
+        keys.into_iter().cloned().collect()
+    };
+    assert_eq!(
+        ids(frame.source_pictures.keys().collect()),
+        ids(frame.source_states.keys().collect())
+    );
+    // The same picture composed again is not a repeat: it is named too.
+    let store_now = drive.compose(tick_at(2)).unwrap();
+    let newer = store_now.source_pictures["cam-a"].as_ref().unwrap();
+    assert!(!Arc::ptr_eq(newer, &shown));
+    let again = drive.compose(tick_at(3)).unwrap();
+    assert!(Arc::ptr_eq(
+        again.source_pictures["cam-a"].as_ref().unwrap(),
+        newer
+    ));
+}
+
 #[test]
 fn hot_swapping_layout_takes_effect_between_ticks() {
     let (w, h) = (640, 480);
