@@ -523,6 +523,17 @@ mod tests {
         drop(r);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+    /// Wait for the lease's own expiry to have run its fence, however late a busy
+    /// machine wakes it.
+    async fn wait_for_calls(calls: &AtomicUsize, expected: usize) {
+        for _ in 0..2_000 {
+            if calls.load(Ordering::SeqCst) == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the lease did not expire within 10 s");
+    }
     #[tokio::test]
     async fn finite_expiry_releases_abandoned_subscription_and_capacity() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -537,8 +548,8 @@ mod tests {
             r.open(&p, &WhepScope::Program),
             Err(MoqReject::Capacity)
         ));
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "not before it expires");
+        wait_for_calls(&calls, 1).await;
         assert!(r.open(&p, &WhepScope::Program).is_ok());
         drop(r);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -553,8 +564,8 @@ mod tests {
         ));
         let owner = principal("owner");
         let lease = registry.open(&owner, &WhepScope::Program).unwrap();
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "not before it expires");
+        wait_for_calls(&calls, 1).await;
         assert!(matches!(
             registry.revoke(&principal("other"), &WhepScope::Program, &lease.lease_id, 7),
             Err(MoqReject::Forbidden)
