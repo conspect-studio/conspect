@@ -11,12 +11,17 @@
 #![cfg(all(feature = "ffmpeg", feature = "overlay"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use multiview_cli::pipeline::Pipeline;
 use multiview_config::MultiviewConfig;
+
+/// How long each clip lasts.
+const CLIP: Duration = Duration::from_secs(5);
 
 fn ffmpeg(args: &[&str]) {
     let status = Command::new("ffmpeg")
@@ -27,22 +32,25 @@ fn ffmpeg(args: &[&str]) {
     assert!(status.success(), "ffmpeg {args:?}");
 }
 
-/// Play one clip to each connection in turn, in real time, then close it.
+/// Send one clip to each connection in turn, evenly over [`CLIP`], then close it.
+///
+/// Paced here and not by `ffmpeg -re`: 8.0.1, which CI runners have, counts a
+/// subtitle stream with no packets yet as being at time zero, and then waits
+/// until the clock reaches its first packet, hours away in the third clip.
 fn serve(listener: TcpListener, clips: Vec<String>) {
     std::thread::spawn(move || {
         for clip in clips {
+            let bytes = std::fs::read(clip).expect("read clip");
             let (mut socket, _) = listener.accept().expect("accept");
-            let mut player = Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-re", "-i", &clip])
-                .args(["-map", "0", "-c", "copy", "-copyts", "-f", "mpegts"])
-                .args(["-mpegts_copyts", "1", "-flush_packets", "1", "pipe:1"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("spawn player");
-            // The engine may leave first; that ends this connection too.
-            let _ = std::io::copy(player.stdout.as_mut().expect("stdout"), &mut socket);
-            let _ = player.kill();
-            let _ = player.wait();
+            let start = Instant::now();
+            for (index, slice) in bytes.chunks(bytes.len().div_ceil(100)).enumerate() {
+                let due = CLIP / 100 * u32::try_from(index).expect("100 slices");
+                std::thread::sleep(due.saturating_sub(start.elapsed()));
+                // The engine may leave first; that ends this connection too.
+                if socket.write_all(slice).is_err() {
+                    break;
+                }
+            }
         }
     });
 }
@@ -110,8 +118,7 @@ fn caption_band(path: &Path) -> Vec<f64> {
 
 #[tokio::test]
 async fn captions_in_a_live_stream_survive_reconnects_and_track_changes() {
-    // 48 s @ 25 fps. The third caption shows at about 26 s on the development
-    // host; on a CI runner it had not shown by 32 s.
+    // 48 s @ 25 fps. The third caption shows at about 26 s on the development host.
     const TICKS: u64 = 1_200;
 
     let dir = tempfile::tempdir().expect("tempdir");
