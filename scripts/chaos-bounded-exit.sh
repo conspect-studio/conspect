@@ -98,8 +98,12 @@ TOML
 # It stands in for a native library torn down while a detached thread is still
 # inside it. The hard exit must not run it: if it does, the backstop ends the
 # process with SIGKILL and the exit code is wrong. It acts only in the engine,
-# not in a wrapper script.
+# not in a process the engine starts. Every run must report that it loaded.
+# A script engine (scripts/test_chaos_bounded_exit.py) gets no library: macOS
+# aborts its arm64e shell when asked to load an arm64 one.
+PRELOAD=()
 build_blocking_exit_handler() {
+  if [ "$(head -c 2 "${BIN}" | tr -d '\0')" = '#!' ]; then return 0; fi
   cat > "${WORK}/exit.c" <<'C'
 #define _GNU_SOURCE
 #include <errno.h>
@@ -120,6 +124,8 @@ static int say(const char *line) {
   return 1;
 }
 __attribute__((constructor)) static void loaded(void) {
+  unsetenv("LD_PRELOAD");
+  unsetenv("DYLD_INSERT_LIBRARIES");
   say("chaos: C exit handler loaded\n");
 }
 __attribute__((destructor)) static void block(void) {
@@ -127,6 +133,8 @@ __attribute__((destructor)) static void block(void) {
 }
 C
   cc -shared -fPIC -o "${WORK}/exit.so" "${WORK}/exit.c"
+  # One name applies per platform.
+  PRELOAD=("LD_PRELOAD=${WORK}/exit.so" "DYLD_INSERT_LIBRARIES=${WORK}/exit.so")
 }
 
 check_hls() {
@@ -165,9 +173,7 @@ run_once() {
   else
     unset MULTIVIEW_CHAOS_CONSUMER_STALL_MS MULTIVIEW_CHAOS_CONSUMER_STALL_AT
   fi
-  # Set for this one process only (one name applies per platform).
-  LD_PRELOAD="${WORK}/exit.so" DYLD_INSERT_LIBRARIES="${WORK}/exit.so" \
-    RUST_LOG=info "${BIN}" run "${WORK}/cfg.toml" > "${log}" 2>&1 &
+  env ${PRELOAD[@]+"${PRELOAD[@]}"} RUST_LOG=info "${BIN}" run "${WORK}/cfg.toml" > "${log}" 2>&1 &
   pid=$!
   if [ "${mode}" != fatal ]; then
     # Signal only once the pipeline runs (its first tick is logged), and only
