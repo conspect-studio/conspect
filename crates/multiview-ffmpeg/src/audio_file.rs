@@ -114,6 +114,19 @@ pub struct AudioFileDecoder {
     /// media time (ns) it has advanced by (small forward PTS steps only) and its
     /// latest PTS (ns).
     other_audio: Vec<(usize, u32, i64, i64)>,
+    /// The packets of those streams, in arrival order, at most
+    /// [`MAX_HELD_BYTES`]. A move is only certain seconds after it happened;
+    /// the audio of those seconds is decoded once it is (#734).
+    held: std::collections::VecDeque<crate::demux::ReadPacket>,
+    held_bytes: usize,
+    /// Audio streams there when the source opened: they may be other tracks, so
+    /// a move to one takes [`VANISHED_AFTER_NS`].
+    known: Vec<usize>,
+    /// Audio streams heard in between ours: other tracks of the same feed. One
+    /// can replace ours when it vanishes, but its past audio is not ours.
+    beside: Vec<usize>,
+    /// The held packets of the stream just moved to, still to be decoded.
+    moved: std::collections::VecDeque<crate::demux::ReadPacket>,
     /// Media time (ns) elapsed on non-audio streams since the last audio
     /// packet, with the latest PTS per stream it was measured from.
     quiet_ns: i64,
@@ -133,6 +146,15 @@ const SWITCH_AFTER: u32 = 100;
 /// 58-76 times per 3 h), and a flip is a re-open of the resampler/decoder.
 const VANISHED_AFTER_NS: i64 = 10_000_000_000;
 
+/// The same for a stream that was not there when the source opened nor heard
+/// between our packets. It is not another track, so there is no burst to mistake
+/// for a move. The video side decides after as long.
+const MOVED_AFTER_NS: i64 = 4_000_000_000;
+
+/// Most coded audio held while a move is not certain yet: well over
+/// [`VANISHED_AFTER_NS`] of several streams at any usual rate.
+const MAX_HELD_BYTES: usize = 2 * 1024 * 1024;
+
 /// Stream time (other streams' packet PTS) with no audio on any stream before a
 /// live input counts as having lost its audio. Measured in media time, not
 /// wall time or packet count, so a slow origin or a low frame rate cannot
@@ -146,6 +168,12 @@ const STARVED_AFTER_WALL: std::time::Duration = std::time::Duration::from_secs(3
 /// The largest PTS step between two packets of one stream that still counts
 /// as elapsed time (well over a frame at any rate; far under a splice).
 const MAX_PTS_STEP_NS: i64 = 1_000_000_000;
+
+/// `ticks` of `time_base` in nanoseconds.
+fn nanos(ticks: i64, time_base: multiview_core::time::Rational) -> i64 {
+    let ns = multiview_core::time::Rational::new(1, 1_000_000_000);
+    multiview_core::time::rescale(ticks, time_base, ns)
+}
 
 fn audio_starved(media_ns: i64, elapsed: std::time::Duration) -> bool {
     media_ns >= STARVED_AFTER_NS || elapsed >= STARVED_AFTER_WALL
@@ -320,6 +348,12 @@ impl AudioFileDecoder {
         let decoder = StreamAudioDecoder::new(parameters, time_base)?;
 
         let target_layout = ChannelLayout::default(i32::from(target_channels));
+        let known = demuxer
+            .streams()
+            .into_iter()
+            .filter(|s| s.kind == MediaKind::Audio)
+            .map(|s| s.index)
+            .collect();
 
         Ok(Self {
             demuxer,
@@ -336,6 +370,11 @@ impl AudioFileDecoder {
             live: false,
             since_ours: 0,
             other_audio: Vec::new(),
+            held: std::collections::VecDeque::new(),
+            held_bytes: 0,
+            known,
+            beside: Vec::new(),
+            moved: std::collections::VecDeque::new(),
             quiet_ns: 0,
             quiet_last: Vec::new(),
             last_audio_packet: std::time::Instant::now(),
@@ -348,16 +387,15 @@ impl AudioFileDecoder {
         if !self.live {
             return self.demuxer.read_packet_for(self.stream_index);
         }
+        if let Some(pkt) = self.moved.pop_front() {
+            return Ok(Some(pkt));
+        }
         loop {
             let Some(pkt) = self.demuxer.read_packet()? else {
                 return Ok(None);
             };
             if pkt.stream_index == self.stream_index {
-                self.since_ours = 0;
-                self.other_audio.clear();
-                self.quiet_ns = 0;
-                self.quiet_last.clear();
-                self.last_audio_packet = std::time::Instant::now();
+                self.ours_arrived();
                 return Ok(Some(pkt));
             }
             self.since_ours = self.since_ours.saturating_add(1);
@@ -381,45 +419,23 @@ impl AudioFileDecoder {
                     .pts()
                     .or_else(|| pkt.dts())
                     .zip(stream.as_ref())
-                    .map(|(pts, st)| {
-                        multiview_core::time::rescale(
-                            pts,
-                            st.time_base,
-                            multiview_core::time::Rational::new(1, 1_000_000_000),
-                        )
-                    });
-                let (count, span) = if let Some((_, n, span, last)) = self
-                    .other_audio
-                    .iter_mut()
-                    .find(|(i, ..)| *i == pkt.stream_index)
-                {
-                    *n = n.saturating_add(1);
-                    if let Some(ns) = ns {
-                        let step = ns.saturating_sub(*last);
-                        if (0..=MAX_PTS_STEP_NS).contains(&step) {
-                            *span = span.saturating_add(step);
-                        }
-                        *last = ns;
-                    }
-                    (*n, *span)
+                    .map(|(pts, st)| nanos(pts, st.time_base));
+                let (count, span) = self.heard(pkt.stream_index, ns);
+                let index = pkt.stream_index;
+                self.hold(pkt);
+                let after = if self.known.contains(&index) || self.beside.contains(&index) {
+                    VANISHED_AFTER_NS
                 } else {
-                    self.other_audio
-                        .push((pkt.stream_index, 1, 0, ns.unwrap_or(0)));
-                    (1, 0)
+                    MOVED_AFTER_NS
                 };
-                if count >= SWITCH_AFTER
-                    && span >= VANISHED_AFTER_NS
-                    && self.switch_to(pkt.stream_index)
-                {
+                if count >= SWITCH_AFTER && span >= after && self.switch_to(index) {
                     self.last_audio_packet = std::time::Instant::now();
-                    return Ok(Some(pkt));
+                    if let Some(first) = self.moved.pop_front() {
+                        return Ok(Some(first));
+                    }
                 }
             } else if let (Some(st), Some(pts)) = (stream, pkt.pts()) {
-                let ns = multiview_core::time::rescale(
-                    pts,
-                    st.time_base,
-                    multiview_core::time::Rational::new(1, 1_000_000_000),
-                );
+                let ns = nanos(pts, st.time_base);
                 // Count only small forward steps: a PTS jump (a splice, a
                 // wrap, the next segment's offset) is not elapsed media time.
                 match self
@@ -442,6 +458,58 @@ impl AudioFileDecoder {
                     path: self.demuxer.source().to_owned(),
                     packets: self.since_ours,
                 });
+            }
+        }
+    }
+
+    /// A packet of our stream arrived: it has not moved.
+    fn ours_arrived(&mut self) {
+        self.since_ours = 0;
+        for (index, ..) in self.other_audio.drain(..) {
+            if !self.beside.contains(&index) {
+                self.beside.push(index);
+            }
+        }
+        self.held.clear();
+        self.held_bytes = 0;
+        self.quiet_ns = 0;
+        self.quiet_last.clear();
+        self.last_audio_packet = std::time::Instant::now();
+    }
+
+    /// Count a packet at `ns` of audio stream `index`, not ours: its packets
+    /// and media time since our last.
+    fn heard(&mut self, index: usize, ns: Option<i64>) -> (u32, i64) {
+        let Some((_, count, span, last)) = self.other_audio.iter_mut().find(|(i, ..)| *i == index)
+        else {
+            self.other_audio.push((index, 1, 0, ns.unwrap_or(0)));
+            return (1, 0);
+        };
+        *count = count.saturating_add(1);
+        if let Some(ns) = ns {
+            let step = ns.saturating_sub(*last);
+            if (0..=MAX_PTS_STEP_NS).contains(&step) {
+                *span = span.saturating_add(step);
+            }
+            *last = ns;
+        }
+        (*count, *span)
+    }
+
+    /// Keep a packet of another audio stream, dropping the oldest over the
+    /// bound. The newest always stays, so a move has a packet to start with.
+    /// Of a track beside ours only the newest is kept.
+    fn hold(&mut self, pkt: crate::demux::ReadPacket) {
+        if self.beside.contains(&pkt.stream_index) {
+            self.held
+                .retain(|held| held.stream_index != pkt.stream_index);
+            self.held_bytes = self.held.iter().map(crate::demux::ReadPacket::size).sum();
+        }
+        self.held_bytes = self.held_bytes.saturating_add(pkt.size());
+        self.held.push_back(pkt);
+        while self.held_bytes > MAX_HELD_BYTES && self.held.len() > 1 {
+            if let Some(oldest) = self.held.pop_front() {
+                self.held_bytes = self.held_bytes.saturating_sub(oldest.size());
             }
         }
     }
@@ -500,6 +568,10 @@ impl AudioFileDecoder {
         self.source_spec = None;
         self.since_ours = 0;
         self.other_audio.clear();
+        self.moved = std::mem::take(&mut self.held);
+        self.moved.retain(|pkt| pkt.stream_index == index);
+        self.held_bytes = 0;
+        self.beside.clear();
         true
     }
 
