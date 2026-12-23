@@ -1873,6 +1873,31 @@ impl MultiviewConfig {
             routing.validate(&source_ids, &selectable)?;
         }
 
+        // Mix-minus returns (#1070): every excluded id is a declared source and
+        // the distinct exclusion sets stay bounded. (`audio` with `slots.audio`
+        // is already refused by `validate_outputs`.)
+        let source_ids: Vec<&str> = self.sources.iter().map(|s| s.id.as_str()).collect();
+        let mut returns: Vec<Vec<String>> = Vec::new();
+        for output in &self.outputs {
+            let Some(declared) = output.audio() else {
+                continue;
+            };
+            declared.validate_exclude(&output.label(), &source_ids)?;
+            let Some(set) = declared.exclusion_set() else {
+                continue;
+            };
+            if !returns.contains(&set) {
+                returns.push(set);
+            }
+            if returns.len() > audio::MAX_MIX_MINUS_RETURNS {
+                return Err(ConfigError::Validation(format!(
+                    "output {:?}: more than {} distinct audio `exclude` sets",
+                    output.label(),
+                    audio::MAX_MIX_MINUS_RETURNS
+                )));
+            }
+        }
+
         for output in &self.outputs {
             // `slots.audio`, when declared, is the output's selection (#342).
             if let Some(selection) = output.effective_audio().as_ref() {

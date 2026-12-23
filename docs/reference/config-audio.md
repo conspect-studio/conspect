@@ -54,6 +54,31 @@ Output medium limits apply independently: for example WebRTC, WHIP, NDI,
 display and AES67 allow one audio slot, while Cast allows up to 16. A selected
 track unsupported by the output capability is rejected.
 
+### Mix-minus returns
+
+`exclude` turns the output's program audio into a return feed for remote
+contributors: the program mix without the named sources, so a contributor does
+not hear itself delayed.
+
+```toml
+[outputs.audio]
+mode = "program"
+exclude = ["phone_a"]
+```
+
+The return is summed from the same sources, gains, mutes, live routing changes
+and crossfades as the program, on the same samples; it is never computed by
+subtracting from the encoded program. It gets its own loudness normaliser.
+Each id must be a declared source and may appear once, the selection must carry
+the program bus (`program`, `auto`, or `tracks` naming `prog`), and `exclude`
+cannot be combined with `slots.audio`. Outputs naming the same set (in any
+order) share one mix and encoder; a document may declare at most 8 distinct
+sets. Excluding a source that is not on the program bus gives exactly the
+program. The return replaces the program on every muxed stream of that output
+and on its MoQ and WHEP previews (`/preview/outputs/{id}/moq`, `.../whep`),
+which keep the output's per-object authorization. Adding or changing `exclude`
+takes effect on the next run. Design: [mix-minus-returns.md](../architecture/mix-minus-returns.md).
+
 ## Output subtitle slots
 
 `[[outputs.slots.subtitle]]` declares one subtitle rendition. Fields are:
