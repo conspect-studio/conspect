@@ -240,14 +240,18 @@ segment_ms = 1000
             "one or two reconnects at each end; {summary}"
         );
         check_sound(source, &lines("multiview_audio::store"));
+        assert_eq!(
+            lines("live audio: opening").len(),
+            1,
+            "{source}: its audio stays connected while the picture reconnects"
+        );
     }
 }
 
 /// Most of the sound of `source` went on air, by its placement log `lines`.
 ///
-/// The fetcher ends with the picture's connection, so that source's audio opens
-/// again too, a few seconds behind the picture: that much is late. So is the
-/// sound of a break from before its picture has reconnected.
+/// The sound of a break from before its picture has reconnected is late. The
+/// picture of the fetched source can take two reconnects.
 fn check_sound(source: &str, lines: &[&str]) {
     // Seconds of one field over the log's 5 s windows.
     let sound = |field: &str| -> u64 {
@@ -268,7 +272,7 @@ fn check_sound(source: &str, lines: &[&str]) {
     let (least, most) = if source == "direct" {
         (58, 10)
     } else {
-        (45, 18)
+        (50, 10)
     };
     assert!(
         placed >= least && late <= most,

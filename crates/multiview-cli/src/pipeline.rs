@@ -20864,13 +20864,18 @@ fn ingest_loop(plan: &IngestPlan, stop: &Arc<AtomicBool>) {
     let mut attempt: u32 = 0;
     let mut jitter = JitterRng::seeded(&plan.id);
     let mut timeline = SourceTimeline::default();
+    // The loopback HLS server of the current connection (see `keeps_fetcher`).
+    let mut fetcher: Option<crate::hls_fetch::HlsFetcher> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
         let started = Instant::now();
         plan.store.begin_timeline();
-        let ended = open_and_stream(plan, tag, stop, &mut timeline);
+        let ended = open_and_stream(plan, tag, stop, &mut timeline, &mut fetcher);
+        if !keeps_fetcher(ended.as_ref().err().map(String::as_str)) {
+            fetcher = None;
+        }
         match &ended {
             Ok(()) => {}
             // A stop aborts a blocked open or read: not a fault of the source.
@@ -21752,6 +21757,16 @@ fn timeline_pts(
         .unwrap_or_else(|_| start.saturating_add(fallback))
 }
 
+/// Whether the next connection reads from the same HLS fetcher (#734).
+///
+/// The source's audio reads from it too. When only the picture moved to another
+/// stream the origin is healthy, and stopping the fetcher would cut the audio
+/// off and make it load everything again. After any other end the source starts
+/// over from the origin.
+fn keeps_fetcher(reason: Option<&str>) -> bool {
+    reason == Some(MovedPicture::REASON)
+}
+
 /// The timeline one source's pictures sit on, across reconnects.
 ///
 /// Every connection has its own normalizer, which places its first picture where
@@ -22027,6 +22042,7 @@ fn open_and_stream(
     tag: multiview_core::color::ColorInfo,
     stop: &Arc<AtomicBool>,
     timeline: &mut SourceTimeline,
+    hls_fetcher: &mut Option<crate::hls_fetch::HlsFetcher>,
 ) -> Result<(), String> {
     multiview_ffmpeg::ensure_initialized().map_err(|e| e.to_string())?;
 
@@ -22094,8 +22110,6 @@ fn open_and_stream(
     if timeline.at_edge && is_hls_location(&plan.location) {
         opts.set("live_start_index", "-1");
     }
-    // Kept alive for this connection: the loopback server libav reads from.
-    let mut hls_fetcher: Option<crate::hls_fetch::HlsFetcher> = None;
     let mut hls_event_bridge = None;
     // An SRT listener's private in-process stream (`pipe:<fd>`), declared
     // before `input` so libav closes its duplicate first.
@@ -22126,7 +22140,8 @@ fn open_and_stream(
             // Operator `user_agent`/`referrer` headers ride the variant-pin
             // request and the loopback fetcher (and libav's own opts).
             // It runs on a helper thread, so a stop does not wait for it.
-            let open_url = if is_hls_location(&plan.location) {
+            let kept = hls_fetcher.take().filter(|kept| !kept.has_failed());
+            let open_url = if is_hls_location(&plan.location) && kept.is_none() {
                 let (url, height) = (u.clone(), variant_height(plan));
                 let headers = plan.http_headers.clone();
                 crate::audio::run_until_stop(stop, move || {
@@ -22175,7 +22190,11 @@ fn open_and_stream(
                     (None, None)
                 };
                 let fetch_headers = plan.http_headers.request_headers().with_ip(ip_pin);
-                let start_result = if observer.is_some() {
+                let start_result = if let Some(kept) = kept {
+                    observer
+                        .map_or(Ok(()), |observer| kept.observe(observer))
+                        .map(|()| kept)
+                } else if observer.is_some() {
                     crate::hls_fetch::HlsFetcher::start_with_observer(
                         &plan.id,
                         &open_url,
@@ -22197,7 +22216,7 @@ fn open_and_stream(
                     Ok(fetcher) => {
                         let local = fetcher.local_url().to_owned();
                         hls_event_bridge = bridge;
-                        hls_fetcher = Some(fetcher);
+                        *hls_fetcher = Some(fetcher);
                         local
                     }
                     Err(err) if ip_pin != crate::hls_fetch::IpPin::Any => {
@@ -22252,8 +22271,6 @@ fn open_and_stream(
         }
     };
 
-    // The fetcher lives for this connection (it stops when this returns).
-    let connection_fetcher = hls_fetcher;
     let (stream_index, params, time_base, declared_fps) = best_video_stream_params(&input)?;
 
     // Prefer NVDEC hardware decode (`*_cuvid`) so 4K H.264/HEVC decode runs on
@@ -22486,7 +22503,7 @@ fn open_and_stream(
     // costs one atomic load per video packet; it never blocks this thread.
     let mut tap_writer = tap_writer_for(plan, &input, stream_index, declared_fps);
     let mut managed = if plan.live {
-        live_playout::Worker::selected(&plan.id, connection_fetcher.as_ref(), declared_fps)
+        live_playout::Worker::selected(&plan.id, hls_fetcher.as_ref(), declared_fps)
     } else {
         None
     };
@@ -27743,6 +27760,15 @@ mod eng2_timeline_tests {
             timeline.ended(reason, ran_for);
             assert_eq!(timeline.at_edge, at_edge, "{reason:?} after {ran_for:?}");
         }
+    }
+
+    /// #734: only a picture that moved keeps the fetcher its audio reads from.
+    /// After an error or the end of the stream the source starts over.
+    #[test]
+    fn only_a_moved_picture_keeps_the_fetcher() {
+        assert!(super::keeps_fetcher(Some(super::MovedPicture::REASON)));
+        assert!(!super::keeps_fetcher(Some("decode failed")));
+        assert!(!super::keeps_fetcher(None));
     }
 
     /// Each connection continues the source's timeline well past the last picture
