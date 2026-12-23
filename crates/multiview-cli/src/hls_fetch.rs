@@ -897,6 +897,39 @@ impl HlsFetcher {
         Duration::try_from_secs_f64(self.shared.lock().target_duration).ok()
     }
 
+    /// Whether the origin was given up on. Such a fetcher serves nothing more.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.shared.lock().failed.is_some()
+    }
+
+    /// Give a kept fetcher the observer of a new connection. The old one is
+    /// retired, so no observation reaches a connection that has ended.
+    ///
+    /// # Errors
+    /// The source was replaced: its successor has an observer of its own.
+    pub(crate) fn observe(
+        &self,
+        observer: crate::hls_event_observer::HlsEventObserver,
+    ) -> Result<(), String> {
+        let map = urls().lock().unwrap_or_else(PoisonError::into_inner);
+        if map
+            .get(&self.source_id)
+            .is_none_or(|entry| entry.generation != self.generation)
+        {
+            return Err("source replaced before observer attachment".to_owned());
+        }
+        let old = self
+            .observation_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(observer);
+        drop(map);
+        if let Some(mut old) = old {
+            old.retire();
+        }
+        Ok(())
+    }
+
     /// Start fetching `playlist_url` (a live MEDIA playlist) and wait until its
     /// first segment is in memory. Returns `Err` when the playlist cannot be
     /// handled this way (the caller opens the origin with libav instead), when
@@ -3859,6 +3892,71 @@ mod tests {
         drop(old);
         assert_eq!(shared_url(id, b), Some(b_url));
         assert!(shared.stop.load(Ordering::Acquire));
+        urls().lock().expect("lock").remove(id);
+    }
+
+    /// #734: a kept fetcher reports to the connection that reads from it now,
+    /// and to none once its source was replaced.
+    #[test]
+    fn a_kept_fetcher_reports_only_to_its_current_connection() {
+        use crate::hls_event_observer::{HlsEventObserver, HlsEvidenceSink};
+        use multiview_core::source_event::SourceEventObservation;
+        struct Counting(Arc<AtomicU64>);
+        impl HlsEvidenceSink for Counting {
+            fn try_observe(&mut self, _: SourceEventObservation) -> bool {
+                true
+            }
+            fn mark_degraded(&mut self) {}
+            fn retire(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let id = "kept-fetcher-observer-test";
+        let generation = begin_generation(id);
+        let fetcher = HlsFetcher {
+            shared: Arc::new(Shared {
+                prefix: String::new(),
+                reader_bytes: AtomicUsize::new(0),
+                window: Mutex::new(Window {
+                    target_duration: 6.0,
+                    segments: VecDeque::new(),
+                    budget: WindowBudget::default(),
+                    next_local: 0,
+                    failed: None,
+                }),
+                ready: Condvar::new(),
+                stop: AtomicBool::new(false),
+            }),
+            source_id: id.to_owned(),
+            local_url: "http://[::1]:1/live.m3u8".to_owned(),
+            generation,
+            observation_gate: Arc::new(Mutex::new(None)),
+        };
+        assert!(!fetcher.has_failed());
+        fetcher.shared.fail("gone".to_owned());
+        assert!(fetcher.has_failed());
+
+        let observer = |retired: &Arc<AtomicU64>| {
+            HlsEventObserver::new(
+                id.to_owned(),
+                generation,
+                Counting(Arc::clone(retired)),
+                8,
+                64,
+            )
+        };
+        let (first, second, late) = (Arc::default(), Arc::default(), Arc::default());
+        fetcher.observe(observer(&first)).expect("first connection");
+        assert_eq!(first.load(Ordering::Acquire), 0);
+        fetcher.observe(observer(&second)).expect("next connection");
+        assert!(first.load(Ordering::Acquire) > 0, "the old one is retired");
+        assert_eq!(second.load(Ordering::Acquire), 0, "the new one is live");
+
+        let _successor = begin_generation(id);
+        assert!(fetcher.observe(observer(&late)).is_err());
+        drop(fetcher);
+        assert!(second.load(Ordering::Acquire) > 0);
         urls().lock().expect("lock").remove(id);
     }
 

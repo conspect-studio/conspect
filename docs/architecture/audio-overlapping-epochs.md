@@ -42,6 +42,8 @@ The audio rail follows a stream that was not there when the source opened, nor h
 
 An audio connection that has ended, while what is left of it waits for a picture, is closed after two seconds. It used to hold the rail for up to 25.
 
+A source read through the engine's own HLS fetcher has one more link: the fetcher belonged to the picture's connection, and the audio reads from it. So the reconnect to the moved picture stopped the audio too, and it had to load everything again. Now that reconnect keeps the fetcher. Each connection still gets an event observer of its own, and the last one's is retired. After any other end, such as an error, the source starts over from the origin.
+
 The cost is a frozen picture for about four seconds plus the reconnect. Following in place would be shorter, but the decoder, scaler, caption track and timeline are all bound to one stream.
 
 Limits:
