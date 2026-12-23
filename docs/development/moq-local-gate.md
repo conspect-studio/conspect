@@ -112,6 +112,11 @@ work, under the same guard as the gate: free-space floor and target cap before t
 start and every five seconds, a 20-minute limit, and the same worktree lock. It
 accepts uncommitted changes. A denial or failure exits non-zero, so `&&` stops.
 
+Two crates outside the workspace can be named by their manifest, written exactly
+as `--manifest-path tools/native-exchange-runtime/Cargo.toml` or
+`--manifest-path tools/media-crypto/Cargo.toml`. Their own `target` directories count
+toward the same cap. Any other manifest path is refused.
+
 It is never gate evidence. Its record goes to `targeted.jsonl`, not `commands.jsonl`,
 and it writes no push receipt. It refuses options that move build output, a full
 workspace test, and `cargo test` without a package.
