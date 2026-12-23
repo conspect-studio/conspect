@@ -240,6 +240,9 @@ jobs:
           set -o pipefail
           cargo test --locked -p multiview-h3 --features browser-integration --test chrome_webtransport -- --nocapture 2>&1 | tee h3-chrome-wt.log
           grep -F 'test result: ok. 1 passed; 0 failed;' h3-chrome-wt.log
+      - name: site over HTTP/3 (multiview-control, no browser)
+        # Here because this job already builds multiview-control with MoQ (#1017).
+        run: cargo test --locked -p multiview-control --features moq-browser-integration --test h3_site
       - name: Chrome plays MoQ from the h3 front door (multiview-control)
         shell: bash
         run: |
@@ -329,6 +332,7 @@ jobs:
           --test source_output_durable
           --test boot_config_model
           --test sqlite_repo
+          --test rc3_families_projection_fault
       - name: disk after the step above (ubuntu)
         if: always() && matrix.os == 'ubuntu-latest'
         run: df -h /
@@ -517,6 +521,22 @@ jobs:
           # (same rationale as the `overlay` legs above).
           - crate: multiview-compositor
             feature: wgpu
+          # Both together: the GPU overlay pass exists only with the pair (#1017).
+          # The adapter-free tests run here; GPU parity stays #[ignore]d.
+          - crate: multiview-compositor
+            feature: overlay wgpu
+          # Targets that ran nowhere until #1017. `ndi` needs no SDK: it is the
+          # licence gate, frame conversion and typed "no runtime" result.
+          - crate: multiview-telemetry
+            feature: snmp
+          - crate: multiview-preview
+            feature: webrtc
+          - crate: multiview-control
+            feature: catalogue
+          - crate: multiview-input
+            feature: ndi
+          - crate: multiview-output
+            feature: ndi aes67 rist-stats
           # The `multiview-cli` umbrella `overlay` feature gates
           # `multiview-compositor/overlay` (it does NOT imply `ffmpeg` — it is the
           # GPU-free, LGPL-clean overlay tier the `nvidia`/`apple`/`linux-vaapi`/
@@ -572,7 +592,7 @@ jobs:
           cargo clippy
           --locked
           -p ${{ matrix.crate }}
-          --features ${{ matrix.feature }}
+          --features "${{ matrix.feature }}"
           --all-targets
           -- -D warnings
       - name: test (${{ matrix.feature }})
@@ -597,7 +617,7 @@ jobs:
           cargo test
           --locked
           -p ${{ matrix.crate }}
-          --features ${{ matrix.feature }}
+          --features "${{ matrix.feature }}"
           -- --skip tile_driven_meets_budget
 
   # ── multiview-overlay libass clippy + test (closes a #134/#141 gap) ──────────
@@ -734,9 +754,9 @@ jobs:
   # point pkg-config + the loader at it — the identical mechanism deploy/Dockerfile
   # uses (`COPY --from=ffmpeg /opt/multiview-ffmpeg` + PKG_CONFIG_PATH, ADR-0031).
   avc-metadata-native-gpl:
-    name: AVC metadata native GPL encoder
+    name: GPL FFmpeg encoder and output tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     needs: changes
     if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.code == 'true' }}
     permissions:
@@ -774,7 +794,8 @@ jobs:
           toolchain_bin="$(dirname "$(rustup which cargo)")"
           "${toolchain_bin}/rustc" -vV
           "${toolchain_bin}/cargo" --version
-          docker run --rm -i \
+          # Host network: the SRT tests use [::1], which Docker's bridge lacks.
+          docker run --rm -i --network host \
             -v "$PWD:$PWD" -w "$PWD" \
             -v "$HOME/.cargo:/cargo" -v "$HOME/.rustup:/rustup:ro" \
             -v "${FFMPEG_PREFIX}:${FFMPEG_PREFIX}:ro" \
@@ -789,7 +810,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates build-essential pkg-config clang libclang-dev nasm \
             libva2 libva-drm2 libopus0 libssl3t64 libvpl2 libx264-dev libx265-dev \
-            libnuma1 libdrm2 libgnutls30t64
+            libnuma1 libdrm2 libgnutls30t64 ffmpeg procps
           export PKG_CONFIG_PATH="${FFMPEG_PREFIX}/lib/pkgconfig"
           export LD_LIBRARY_PATH="${FFMPEG_PREFIX}/lib"
           version="$(pkg-config --modversion libavcodec)"
@@ -805,6 +826,25 @@ jobs:
             codec_metadata::tests::native_libx264_encoder_emission_yields_actual_decoder_metadata -- --exact \
             2>&1 | tee native-avc-metadata.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' native-avc-metadata.log
+          # Targets behind features no other leg enables (#1017). The `ffmpeg`
+          # and `ffprobe` commands they run are Debian's own.
+          # This script arrives on stdin, which ffmpeg reads: close it, or a test
+          # could swallow the commands after it and the job would still pass.
+          {
+            cargo test --locked -p multiview-ffmpeg --features gpl-codecs,test-fixtures \
+              --test caption_a53_frame --test color_tags --test demux_subtitle --test discard_subtitles
+            cargo test --locked -p multiview-output --features gpl-codecs --test slate_baker_idr
+            cargo test --locked -p multiview-input --features ffmpeg --test ingest_ffmpeg --test ingest_inventory
+            cargo test --locked -p multiview-input --features st2110 --test aes67_ffmpeg_interop -- --ignored
+            cargo test --locked -p multiview-engine --features ffmpeg --test failover_mapping
+            # HEVC and H.264 SRT listeners beside HLS, with a suspended SRT peer
+            # and an IPv6 one. libsrt.so.1.5 comes from the pinned prefix.
+            # Optimised: these run in real time and fail on one shed frame. On
+            # 4 vCPU the debug engine shed 2 of 891 beside three encoders.
+            CARGO_PROFILE_DEV_OPT_LEVEL=2 \
+              cargo test --locked -p multiview-cli --features gpl-codecs,srt-libsrt,webrtc-native \
+              --test broadcast_mixed_output --test broadcast_live_isolation --test whip_ingest
+          } </dev/null
           TRIXIE
 
   # Monitor-wall worker regressions are isolated from the GPL cast proof so
@@ -1984,6 +2024,20 @@ jobs:
         # placeholders. Catches the common docs-PR breakage (renamed/moved brief
         # or ADR) without pulling a Node/Ruby link-checker toolchain.
         run: ./scripts/check-markdown-links.sh
+
+  gated-test-targets:
+    name: every feature-gated test target runs
+    runs-on: ubuntu-latest
+    # Reads manifests, test files and workflows; builds nothing (seconds).
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: test the check, then run it
+        # A test file behind a feature compiles to nothing without it and still
+        # passes, so a target no command enables looks green forever (#1017).
+        run: |
+          python3 -B scripts/test_check_gated_test_targets.py
+          python3 -B scripts/check-gated-test-targets.py
 
   # Blast-radius classification (docs/standards/engineering.md Part B). Prints the
   # class this PR owes gates for, so the class is visible on the PR rather than

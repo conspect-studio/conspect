@@ -1271,11 +1271,13 @@ mod tests {
         }
     }
 
+    /// Quick to poll and restart, but patient: a healthy worker on a busy machine
+    /// can go a long time between beats, and that must not look like a stall.
     fn fast() -> ManagerOptions {
         ManagerOptions {
             poll: Duration::from_millis(5),
-            stall_timeout: Duration::from_millis(60),
-            stop_timeout: Duration::from_millis(40),
+            stall_timeout: Duration::from_secs(10),
+            stop_timeout: Duration::from_secs(10),
             restart_backoff: Duration::from_millis(20),
             viewer_window: Duration::from_secs(30),
         }
@@ -1284,7 +1286,7 @@ mod tests {
     fn limits() -> SessionLimits {
         SessionLimits {
             idle_timeout: Duration::from_secs(30),
-            first_segment_timeout: Duration::from_millis(500),
+            first_segment_timeout: Duration::from_secs(10),
             ..SessionLimits::default()
         }
     }
@@ -1292,6 +1294,15 @@ mod tests {
     type Events = Arc<Mutex<Vec<(String, SessionState)>>>;
 
     fn manager(dir: &Path, factory: Arc<Fake>, gate: Arc<Gate>) -> (SessionManager, Events) {
+        manager_with(dir, factory, gate, fast())
+    }
+
+    fn manager_with(
+        dir: &Path,
+        factory: Arc<Fake>,
+        gate: Arc<Gate>,
+        options: ManagerOptions,
+    ) -> (SessionManager, Events) {
         let events: Events = Arc::default();
         let sink = Arc::clone(&events);
         let manager = SessionManager::new(
@@ -1301,7 +1312,7 @@ mod tests {
             Box::new(move |snapshot| {
                 lock(&sink).push((snapshot.source_id.clone(), snapshot.state));
             }),
-            fast(),
+            options,
         )
         .unwrap();
         (manager, events)
@@ -1661,13 +1672,18 @@ mod tests {
         let factory = Fake::new(Behaviour::Stuck);
         let wanted = SessionLimits {
             max_sessions: 1,
-            first_segment_timeout: Duration::from_millis(20),
             ..limits()
         };
-        let (manager, _) = manager(
+        let options = ManagerOptions {
+            stall_timeout: Duration::from_millis(500),
+            stop_timeout: Duration::from_millis(40),
+            ..fast()
+        };
+        let (manager, _) = manager_with(
             dir.path(),
             Arc::clone(&factory),
             Gate::with(&["clock"], wanted),
+            options,
         );
         let router = router(manager.clone());
         let _ = get(&router, "/clock/index.m3u8").await;

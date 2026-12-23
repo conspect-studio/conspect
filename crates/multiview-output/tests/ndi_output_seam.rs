@@ -63,7 +63,7 @@ fn invalid_frame_is_rejected_not_panicked() {
     let frame = uyvy_frame(4, 2, 0, &tiny);
     let err = out.send(&frame).expect_err("short buffer must be refused");
     assert!(matches!(err, NdiSendError::InvalidFrame { .. }));
-    assert!(out.api().sent.is_empty());
+    assert_eq!(out.api().sent.len(), 0);
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn invalid_audio_is_rejected_not_panicked() {
         .send_audio_planar(48_000, 0, 4, 0, &tiny)
         .expect_err("zero channels must be refused");
     assert!(matches!(err, NdiSendError::InvalidFrame { .. }));
-    assert!(out.api().sent_audio.is_empty());
+    assert_eq!(out.api().sent_audio.len(), 0);
 }
 
 #[test]
