@@ -9,22 +9,19 @@ authors.workspace = true
 # Workspace-internal implementation crate; never published (matches
 # multiview-ntpsys / xtask).
 publish = false
-description = "Minimal safe wrappers for the output-clock thread's scheduling: macOS QoS USER_INTERACTIVE, Linux EEVDF request size."
+description = "Minimal safe wrappers for the output-clock thread's scheduling: macOS QoS USER_INTERACTIVE, Linux EEVDF request size, and process exit without C exit handlers."
 
 [dependencies]
-# macOS only: `pthread_set_qos_class_self_np` + `qos_class_t`. Pure FFI
-# declarations; no transitive deps. License: MIT OR Apache-2.0 (LGPL-clean).
-# Every other target compiles this crate to a no-op and links nothing.
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2.186"
-# Linux: `sched_setattr`/`sched_getattr` (#311 reopen: the clock thread's
-# EEVDF request size). Same crate, same licence; pure FFI declarations.
-[target.'cfg(target_os = "linux")'.dependencies]
+# macOS: `pthread_set_qos_class_self_np` + `qos_class_t`. Linux:
+# `sched_setattr`/`sched_getattr` (#311 reopen: the clock thread's EEVDF request
+# size). Every Unix: `_exit` (#1031). Pure FFI declarations; no transitive deps.
+# License: MIT OR Apache-2.0 (LGPL-clean). Not used on other targets.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2.186"
 
 # FFI crate exception (mirrors multiview-ntpsys): the workspace forbids
 # `unsafe_code` and a `forbid` cannot be relaxed downstream, so this crate
-# restates the workspace lint set with `unsafe_code` lowered to `deny`; the one
+# restates the workspace lint set with `unsafe_code` lowered to `deny`; each
 # FFI call carries a `// SAFETY:` justification. Keep in sync with the root
 # Cargo.toml `[workspace.lints]`.
 [lints.rust]

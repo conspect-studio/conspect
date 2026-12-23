@@ -7559,9 +7559,9 @@ impl Pipeline {
         // Then tear ingest down (signal + bounded join per producer). Producers
         // blocked in libav network reads use their full grace here; the exit
         // watchdog bounds the total.
-        // #663: bounded by half of any armed exit deadline, so a wedged source
-        // worker / in-flight start cannot spend the whole bound (19:39Z, 1982 ms).
-        demand.stop_all_within(crate::exit_watchdog::remaining().map(|left| left / 2));
+        // #663: a wedged source worker or in-flight start gets half of the
+        // source budget, never all of it (19:39Z, 1982 ms).
+        crate::source_rails::stop_sources(&demand, &self.stop_registry);
         stage("demand-stop-all");
         supervisor.shutdown();
         stage("ingest-supervisor");
@@ -13311,7 +13311,7 @@ impl IngestSupervisor {
             stop.store(true, Ordering::Release);
         }
         // #309: never past an armed process exit deadline.
-        let grace = crate::exit_watchdog::remaining()
+        let grace = crate::exit_watchdog::source_budget()
             .map_or(INGEST_JOIN_GRACE, |left| left.min(INGEST_JOIN_GRACE));
         let deadline = Instant::now() + grace;
         for (_, handle) in self.producers.drain(..) {

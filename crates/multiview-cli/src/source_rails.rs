@@ -270,6 +270,16 @@ pub struct SourceRails {
     aliases: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
+/// Stop every source of the run, for run teardown off the output clock: every
+/// producer in `registry` is told to stop before any is waited for (#1031).
+pub fn stop_sources(
+    demand: &multiview_engine::DemandManager<Nv12Image>,
+    registry: &crate::live_sources::StopRegistry,
+) {
+    crate::live_sources::stop_all_producers(registry);
+    demand.stop_all_within(crate::exit_watchdog::source_budget().map(|left| left / 2));
+}
+
 /// Producer handles a rail owns, for a bounded join on stop.
 #[derive(Default)]
 struct Owned {
@@ -574,6 +584,91 @@ mod tests {
         fn audio_available(&self) -> bool {
             false
         }
+    }
+
+    /// Producers that take [`SlowStop::LEAVE`] to leave once told to stop.
+    struct SlowStop(crate::live_sources::StopRegistry);
+    impl SlowStop {
+        const LEAVE: Duration = Duration::from_millis(500);
+    }
+    impl RailSpawner for SlowStop {
+        fn start_video(
+            &self,
+            source: &Source,
+            _: &Arc<TileStore<Nv12Image>>,
+            _: Option<RequestedSize>,
+            _: bool,
+        ) -> Result<Vec<JoinHandle<()>>, String> {
+            let stop = register(&self.0, &source.id);
+            Ok(vec![std::thread::spawn(move || {
+                while !stop.stopped() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(Self::LEAVE);
+            })])
+        }
+        fn start_audio(&self, _: &Source, _: bool) -> Result<Vec<JoinHandle<()>>, String> {
+            Ok(Vec::new())
+        }
+        fn audio_stopped(&self, _: &str) {}
+        fn audio_available(&self) -> bool {
+            false
+        }
+    }
+
+    /// #1031: at teardown the sources stop during the same wait, so eight slow
+    /// ones take about as long as one. One after another they took 4 s, twice
+    /// the whole exit bound. A producer outside the demand manager (a startup
+    /// ingest thread, a player) is told to stop in the same pass.
+    #[test]
+    fn a_run_teardown_stops_every_source_during_one_wait() {
+        const SOURCES: usize = 8;
+        let sources: Vec<Source> = (0..SOURCES)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("slow{i}"), "kind": "bars", "activation": "on_demand"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let registry = crate::live_sources::stop_registry();
+        let manager = DemandManager::new(
+            multiview_engine::SourceRegistry::<Nv12Image>::new(),
+            Arc::new(SourceRails::new(
+                catalogue(sources.iter(), &HashMap::new()),
+                Arc::clone(&registry),
+                Arc::new(SlowStop(Arc::clone(&registry))),
+            )),
+            DemandConfig {
+                max_concurrent_starts: SOURCES,
+                ..DemandConfig::default()
+            },
+        );
+        manager.start();
+        let leases: Vec<_> = sources
+            .iter()
+            .map(|source| {
+                let tag = ConsumerTag::new(ConsumerClass::Preview, "pvw");
+                manager.acquire(&source.id, Rails::VIDEO, tag, None)
+            })
+            .collect();
+        assert!(wait(|| sources
+            .iter()
+            .all(|source| manager.status(&source.id).running.video)));
+        let outside = register(&registry, "startup");
+        let started = Instant::now();
+        stop_sources(&manager, &registry);
+        let took = started.elapsed();
+        assert!(outside.stopped(), "told to stop in the same pass");
+        assert!(sources
+            .iter()
+            .all(|source| manager.status(&source.id).running.is_empty()));
+        assert!(
+            took >= SlowStop::LEAVE,
+            "producers were waited for: {took:?}"
+        );
+        assert!(took < SlowStop::LEAVE * 4, "one after another: {took:?}");
+        drop(leases);
     }
 
     fn alias(id: &str, player: &str) -> Source {
