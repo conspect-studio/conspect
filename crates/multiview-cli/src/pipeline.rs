@@ -3444,21 +3444,23 @@ fn resolve_aes67_source(
     Ok((session, group))
 }
 
-/// The in-container subtitle decode route stashed on an [`IngestPlan`]: which
-/// muxed subtitle stream to decode (index + its time-base), the decoder kind
-/// (DVB-sub bitmap or `ass`/`subrip`/`mov_text` text), and the per-source cue
-/// store the decoded cues are published into (shared with the baker).
+/// The in-container subtitle route stashed on an [`IngestPlan`]: what the
+/// operator asked for and where decoded cues go. The track itself is chosen each
+/// time the source opens (see [`open_caption_track`]), because a live stream can
+/// return from a reconnect with different tracks.
 #[cfg(feature = "overlay")]
 struct InContainerSubRoute {
-    /// The subtitle stream index within the source container.
-    stream_index: usize,
-    /// The subtitle stream time-base (for the caption decoder's PTS rebase).
-    time_base: Rational,
-    /// The decoder this subtitle stream needs (`DvbSubtitle` for bitmap, or
-    /// `Ass`/`SubRip`/`MovText` for in-container text).
-    source: multiview_ffmpeg::CaptionSource,
+    /// The source's caption setting.
+    selector: multiview_config::schema::CaptionSelector,
     /// The lock-free store the decoded cues (bitmap or text) are published into.
     store: Arc<crate::captions::CueStore>,
+}
+
+/// The subtitle track of one open connection and its decoder.
+#[cfg(feature = "overlay")]
+struct CaptionTrack {
+    stream_index: usize,
+    decoder: multiview_ffmpeg::CaptionDecoder,
 }
 
 /// The embedded CEA-608 (A53 side-data) decode route stashed on an [`IngestPlan`]:
@@ -13936,22 +13938,19 @@ impl LiveIngestSpawner {
                         let reason = crate::caption_status::field_reason();
                         crate::caption_status::record(&id, lifecycle, Some(reason));
                     } else if crate::captions::incontainer_selector_active(&source.kind, selector) {
-                        if let Some((mut route, fresh)) = resolve_incontainer_sub_route(
-                            &source,
-                            selector,
-                            &plan.location,
-                            lifecycle,
-                        ) {
-                            let store = existing.clone().unwrap_or(fresh);
-                            store.begin_generation(generation);
-                            route.store = Arc::clone(&store);
-                            plan.incontainer_sub = Some(route);
-                            self.caption_stores.rcu(|current| {
-                                let mut next = current.as_ref().clone();
-                                next.insert(id.clone(), Arc::clone(&store));
-                                next
-                            });
-                        }
+                        let store = existing
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(crate::captions::CueStore::new()));
+                        store.begin_generation(generation);
+                        plan.incontainer_sub = Some(InContainerSubRoute {
+                            selector: selector.clone(),
+                            store: Arc::clone(&store),
+                        });
+                        self.caption_stores.rcu(|current| {
+                            let mut next = current.as_ref().clone();
+                            next.insert(id.clone(), Arc::clone(&store));
+                            next
+                        });
                     }
                 }
             }
@@ -18699,114 +18698,23 @@ fn wire_source_captions(
         }
     }
 
-    // In-container subtitle path (DVB-sub bitmap, `ass`/`subrip`/`mov_text` text,
-    // or teletext): the muxed subtitle stream is decoded on THIS source's
-    // video-ingest thread (a sibling of the video packets), so the route is
-    // stashed on the plan and its store registered for the baker. Only when the
-    // selector takes the in-container path, the source has not already taken the
-    // WebVTT/embedded-CC path, and the container actually carries a subtitle
-    // stream this path decodes (else best-effort decline).
+    // In-container subtitle path: a muxed subtitle track is decoded on THIS
+    // source's video-ingest thread, beside the video packets. Only the store is
+    // made here; the track is chosen when the source opens.
     if crate::captions::incontainer_selector_active(&source.kind, selector)
         && !caption_stores.contains_key(&source.id)
     {
-        if let Some((route, cue_store)) =
-            resolve_incontainer_sub_route(source, selector, &plan.location, plan.lifecycle)
-        {
-            cue_store.begin_generation(plan.lifecycle);
-            caption_stores.insert(source.id.clone(), cue_store);
-            plan.incontainer_sub = Some(route);
-        }
+        let store = Arc::new(crate::captions::CueStore::new());
+        store.begin_generation(plan.lifecycle);
+        caption_stores.insert(source.id.clone(), Arc::clone(&store));
+        plan.incontainer_sub = Some(InContainerSubRoute {
+            selector: selector.clone(),
+            store,
+        });
     }
     if !caption_stores.contains_key(&source.id) {
         crate::caption_status::nothing_connected(source, plan.lifecycle);
     }
-}
-
-/// Resolve the in-container **subtitle route** for a source whose selector takes
-/// the native in-container path ([`crate::captions::incontainer_text_selector`]):
-/// open the source container once, find its subtitle stream, map its codec to a
-/// [`CaptionSource`](multiview_ffmpeg::CaptionSource) (DVB-sub bitmap, or
-/// `ass`/`subrip`/`mov_text` text), and build the cue store. Returns `(route,
-/// store)` so the caller can both stash the route on the ingest plan AND register
-/// the store for the baker to sample. Best-effort: an open failure, no subtitle
-/// stream, or an unsupported subtitle codec logs and returns `None` (the tile
-/// simply shows no caption — it must never fail the pipeline build, #1/#10).
-#[cfg(feature = "overlay")]
-fn resolve_incontainer_sub_route(
-    source: &Source,
-    selector: &multiview_config::schema::CaptionSelector,
-    location: &SourceLocation,
-    lifecycle: u64,
-) -> Option<(InContainerSubRoute, Arc<crate::captions::CueStore>)> {
-    use multiview_ffmpeg::convert::MediaKind;
-    use multiview_ffmpeg::Demuxer;
-
-    // Only a local-path container can be opened by `Demuxer` here; a `Ts` URL
-    // source is decoded by the URL ingest path and is out of this MVP's scope.
-    let path = match location {
-        SourceLocation::Path(p) => p.as_path(),
-        // A capture device has no in-container subtitles.
-        SourceLocation::Url(_) | SourceLocation::Synthetic(_) | SourceLocation::Device { .. } => {
-            return None
-        }
-        #[cfg(feature = "youtube")]
-        SourceLocation::Youtube { .. } => return None,
-        // NDI ingest carries no in-container subtitle stream (it is a raw
-        // host-memory video receive); there is no container to open here.
-        #[cfg(feature = "ndi")]
-        SourceLocation::Ndi { .. } => return None,
-        // A WHIP/webrtc source is a depacketized RTP video receive (no libav
-        // container to open here), so it carries no in-container subtitle
-        // stream — mirroring the NDI arm. Pre-existing #181-era cross-feature
-        // gap (the overlay-gated match lacked the webrtc-native variant arm, so
-        // `--features overlay,webrtc-native` failed E0004); folded in here as the
-        // `pipeline.rs` owner (task #137), not a media-player change.
-        #[cfg(feature = "webrtc-native")]
-        SourceLocation::Webrtc { .. } => return None,
-    };
-    let demux = match Demuxer::open(path) {
-        Ok(d) => d,
-        Err(err) => {
-            tracing::warn!(source = %source.id, error = %err, "could not open container for in-container captions");
-            return None;
-        }
-    };
-    let stream_index = demux.best_stream(MediaKind::Subtitle)?;
-    let params = demux.streams();
-    let stream = params.iter().find(|s| s.index == stream_index)?;
-    // Choose the decoder from (selector, actual stream codec). A combination this
-    // path does not decode (e.g. a `teletext_page` selector over a non-teletext
-    // stream, or `hdmv_pgs_subtitle`) declines, so the tile shows no caption
-    // rather than building a wrong/empty decoder.
-    let Some(caption_source) =
-        crate::captions::incontainer_caption_source(selector, &stream.codec_name)
-    else {
-        tracing::info!(
-            source = %source.id,
-            codec = %stream.codec_name,
-            "in-container subtitle (selector, codec) not decoded by this path; no in-container captions"
-        );
-        let reason = crate::caption_status::track_reason(&stream.codec_name);
-        crate::caption_status::record(&source.id, lifecycle, Some(reason));
-        return None;
-    };
-    let time_base = stream.time_base;
-    let store = Arc::new(crate::captions::CueStore::new());
-    tracing::info!(
-        source = %source.id,
-        stream_index,
-        codec = %stream.codec_name,
-        "native in-container subtitle caption route resolved"
-    );
-    Some((
-        InContainerSubRoute {
-            stream_index,
-            time_base,
-            source: caption_source,
-            store: Arc::clone(&store),
-        },
-        store,
-    ))
 }
 
 /// Operator-set HTTP request headers for an HLS source (libav `user_agent` /
@@ -20933,13 +20841,14 @@ fn ingest_loop(plan: &IngestPlan, stop: &AtomicBool) {
     let tag = CanvasColor::default().output_tag();
     let mut attempt: u32 = 0;
     let mut jitter = JitterRng::seeded(&plan.id);
+    let mut timeline = SourceTimeline::default();
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
         let started = Instant::now();
         plan.store.begin_timeline();
-        match open_and_stream(plan, tag, stop) {
+        match open_and_stream(plan, tag, stop, &mut timeline) {
             Ok(()) => {}
             Err(reason) => {
                 tracing::warn!(source = %plan.id, reason = %multiview_ffmpeg::sanitize_line(&reason), "ingest stream ended/errored");
@@ -21519,7 +21428,12 @@ fn publish_webrtc_video(
                 // Normalize the verbatim 32-bit RTP PTS onto the unified ns
                 // timeline (anchored to the source's ingest start). A frame with
                 // no usable PTS falls back to the decoder's own rescaled time.
-                let pts = timeline_pts(normalizer, picture.raw_pts, picture.meta.pts);
+                let pts = timeline_pts(
+                    normalizer,
+                    MediaTime::ZERO,
+                    picture.raw_pts,
+                    picture.meta.pts,
+                );
                 // Stamp publish with the source-relative instant; the OUTPUT clock
                 // paces emission, never this stamp (inputs are sampled, inv #1).
                 let _ = start;
@@ -21793,9 +21707,9 @@ fn interleave_to_stereo(samples: &[f32], channels: usize) -> Vec<f32> {
 /// [`PtsNormalizer`](multiview_input::normalize::PtsNormalizer): unwrap a 33-bit
 /// MPEG-TS wrap, synthesize a genpts fallback from the declared cadence when the
 /// raw PTS is absent, smooth a discontinuity, and enforce a strict monotonic
-/// guard — yielding one clean nanosecond timeline (invariant #3). Anchoring at
-/// `master_now = 0` places the first frame at the source-relative origin; the
-/// wall-clock pacer handles real-time release and `publish_time` stamps
+/// guard — yielding one clean nanosecond timeline (invariant #3). The first
+/// frame sits at `start` (zero, or past an earlier connection: see
+/// [`SourceTimeline`]); the wall-clock pacer handles real-time release and `publish_time` stamps
 /// source-relative media time for latch-on-tick.
 ///
 /// A degenerate input timebase (a zero denominator — impossible for a real
@@ -21803,10 +21717,52 @@ fn interleave_to_stereo(samples: &[f32], channels: usize) -> Vec<f32> {
 /// to `fallback` (the decoder's own rescaled PTS) so ingest never drops a frame.
 fn timeline_pts(
     normalizer: &mut multiview_input::normalize::PtsNormalizer,
+    start: MediaTime,
     raw_pts: Option<i64>,
     fallback: MediaTime,
 ) -> MediaTime {
-    normalizer.normalize(raw_pts, 0).unwrap_or(fallback)
+    normalizer
+        .normalize(raw_pts, start.as_nanos())
+        .unwrap_or_else(|_| start.saturating_add(fallback))
+}
+
+/// The timeline one source's pictures sit on, across reconnects.
+///
+/// Every connection has its own normalizer, which places its first picture where
+/// this says. The first connection starts at zero. A later one starts
+/// [`Self::GAP`] past the last picture before it, so no two pictures of a source
+/// share a time: the last picture stays on screen while a new connection
+/// buffers, and must not pick up that connection's captions (#1039).
+#[derive(Debug, Default)]
+struct SourceTimeline {
+    /// Where the current connection starts.
+    start: MediaTime,
+    /// The latest picture of any connection.
+    latest: Option<MediaTime>,
+}
+
+impl SourceTimeline {
+    /// Longer than a caption can lie ahead of the picture it arrived beside.
+    const GAP: MediaTime = MediaTime::from_nanos(60_000_000_000);
+
+    /// A new connection is opening.
+    fn connect(&mut self) {
+        if let Some(latest) = self.latest {
+            self.start = latest.saturating_add(Self::GAP);
+        }
+    }
+
+    /// The next picture's time (see [`timeline_pts`]).
+    fn next(
+        &mut self,
+        normalizer: &mut multiview_input::normalize::PtsNormalizer,
+        raw_pts: Option<i64>,
+        fallback: MediaTime,
+    ) -> MediaTime {
+        let pts = timeline_pts(normalizer, self.start, raw_pts, fallback);
+        self.latest = Some(self.latest.map_or(pts, |latest| latest.max(pts)));
+        pts
+    }
 }
 
 /// Build the [`ResolverConfig`](multiview_input::youtube::ResolverConfig) this
@@ -22033,6 +21989,7 @@ fn open_and_stream(
     plan: &IngestPlan,
     tag: multiview_core::color::ColorInfo,
     stop: &AtomicBool,
+    timeline: &mut SourceTimeline,
 ) -> Result<(), String> {
     multiview_ffmpeg::ensure_initialized().map_err(|e| e.to_string())?;
 
@@ -22335,6 +22292,7 @@ fn open_and_stream(
         DisplayDriver::<StreamVideoDecoder>::new(follow, &plan.id, tile, state, resize_env)
     });
 
+    timeline.connect();
     // Per-input PTS normalizer (invariant #3, the unified timing model): unwrap a
     // 33-bit MPEG-TS wrap, synthesize a genpts fallback from the declared cadence
     // when a frame carries no PTS, smooth discontinuities, and enforce a strict
@@ -22349,14 +22307,15 @@ fn open_and_stream(
         declared_fps,
     );
 
-    // Build the in-container subtitle decoder once, from the SAME open container's
-    // subtitle stream parameters — DVB-sub bitmap or `ass`/`subrip`/`mov_text`
-    // text (#36 Phase 2 + SUR-3c). Its packets are pumped as a sibling of the
-    // video packets below — they never go through the video `receive_frame` pump.
-    // A build failure logs and disables the route for this open (best-effort; the
-    // video still streams). Only under `overlay`.
+    // Choose this connection's subtitle track and open its decoder. Its packets
+    // are pumped beside the video packets below. No track or no decoder leaves
+    // the picture alone.
     #[cfg(feature = "overlay")]
-    let mut incontainer_sub = build_incontainer_sub_decoder(plan, &input);
+    let mut caption_track = open_caption_track(plan, &input);
+    #[cfg(feature = "overlay")]
+    let sub_index = caption_track.as_ref().map(|track| track.stream_index);
+    #[cfg(not(feature = "overlay"))]
+    let sub_index: Option<usize> = None;
 
     // Build the embedded CEA-608 (`cc_dec`) decoder once, bound to the VIDEO
     // stream's time-base (the A53 cc-data rides on the video frames, so its PTS is
@@ -22367,6 +22326,10 @@ fn open_and_stream(
     let mut embedded_cc = build_embedded_cc_decoder(plan, time_base);
     #[cfg(feature = "overlay")]
     let mut cue_clock = crate::captions::CueClock::default();
+    #[cfg(feature = "overlay")]
+    if let Some(store) = plan.caption_store() {
+        store.clear_generation(plan.lifecycle);
+    }
 
     // HLS WebVTT-rendition isolation (ADR-T011), DEFENCE-IN-DEPTH: the variant-pin
     // pre-open ([`main_demuxer_open_url`]) already stops the master's SUBTITLES
@@ -22406,7 +22369,7 @@ fn open_and_stream(
             _ => None,
         })
         .collect();
-    discard_unrouted_subtitle_streams(plan, &mut input);
+    discard_unrouted_subtitle_streams(plan, &mut input, sub_index);
 
     // The wall-clock pacer: maps the first frame's PTS to "now" and releases
     // each subsequent frame when wall-clock catches up to its PTS (invariant #4).
@@ -22440,10 +22403,6 @@ fn open_and_stream(
     // so a slow segment fetch drains a queued backlog instead of stalling the
     // tile (see `PacketReader`). Only the video and routed subtitle packets are
     // queued.
-    #[cfg(feature = "overlay")]
-    let sub_index = plan.incontainer_sub.as_ref().map(|r| r.stream_index);
-    #[cfg(not(feature = "overlay"))]
-    let sub_index: Option<usize> = None;
     let mut packet_gate = crate::source_event_packet::PacketGate::default();
     let mut video_fence = 0_u64;
     let mut source_events = (!metadata_streams.is_empty() || hls_event_bridge.is_some())
@@ -22612,7 +22571,7 @@ fn open_and_stream(
             // nanosecond timeline (invariant #3) before pacing/publish; a frame
             // with no usable PTS or a degenerate timebase falls back to the
             // decoder's own rescaled time so ingest never drops a frame.
-            let pts = timeline_pts(&mut normalizer, decoded.raw_pts, decoded.meta.pts);
+            let pts = timeline.next(&mut normalizer, decoded.raw_pts, decoded.meta.pts);
             #[cfg(feature = "overlay")]
             if let Some(store) = plan.caption_store() {
                 let raw_ns = decoded.raw_pts.and_then(|raw| ticks_to_ns(raw, time_base));
@@ -22814,7 +22773,7 @@ fn open_and_stream(
                     // logged and skipped: captions are intermittent and must never
                     // stall ingest.
                     #[cfg(feature = "overlay")]
-                    pump_incontainer_sub(plan, incontainer_sub.as_mut(), &mut cue_clock, &packet);
+                    pump_incontainer_sub(plan, caption_track.as_mut(), &mut cue_clock, &packet);
                 }
             }
             ReadItem::Eof => {
@@ -23634,11 +23593,8 @@ fn best_video_stream_params(
 fn discard_unrouted_subtitle_streams(
     plan: &IngestPlan,
     input: &mut ffmpeg::format::context::Input,
+    keep_subtitle: Option<usize>,
 ) {
-    #[cfg(feature = "overlay")]
-    let keep_subtitle = plan.incontainer_sub.as_ref().map(|d| d.stream_index);
-    #[cfg(not(feature = "overlay"))]
-    let keep_subtitle = None;
     let discarded = multiview_ffmpeg::discard_unrouted_subtitles(input, keep_subtitle);
     if discarded > 0 {
         tracing::info!(
@@ -23649,29 +23605,49 @@ fn discard_unrouted_subtitle_streams(
     }
 }
 
-/// Build the in-container subtitle [`CaptionDecoder`] for `plan`'s route (DVB-sub
-/// bitmap or `ass`/`subrip`/`mov_text` text), from the open container's subtitle
-/// stream parameters. Returns `None` when the source has no in-container route or
-/// the decoder cannot be built (logged, best-effort).
+/// Choose the subtitle track `plan`'s caption setting asks for in the opened
+/// `input` and build its decoder. `None` when the source has no such route, the
+/// track is not there, or it cannot be decoded; the reason is recorded for the
+/// operator unless the setting is `auto` and there is simply no track.
 #[cfg(feature = "overlay")]
-fn build_incontainer_sub_decoder(
+fn open_caption_track(
     plan: &IngestPlan,
     input: &ffmpeg::format::context::Input,
-) -> Option<multiview_ffmpeg::CaptionDecoder> {
+) -> Option<CaptionTrack> {
     let route = plan.incontainer_sub.as_ref()?;
-    let params = input.stream(route.stream_index)?.parameters();
-    match multiview_ffmpeg::CaptionDecoder::from_parameters(
-        route.source.clone(),
-        params,
-        route.time_base,
-    ) {
-        Ok(dec) => {
-            crate::caption_status::record(&plan.id, plan.lifecycle, None);
-            Some(dec)
+    let report = |reason| crate::caption_status::record(&plan.id, plan.lifecycle, reason);
+    let tracks = multiview_ffmpeg::subtitle_tracks(input);
+    let (track, source) = match crate::captions::choose_track(&route.selector, &tracks) {
+        Ok(Some(chosen)) => chosen,
+        Ok(None) => {
+            report(None);
+            return None;
+        }
+        Err(reason) => {
+            tracing::info!(source = %plan.id, %reason, "no captions from this stream");
+            report(Some(reason));
+            return None;
+        }
+    };
+    let params = input.stream(track.index)?.parameters();
+    match multiview_ffmpeg::CaptionDecoder::from_parameters(source.clone(), params, track.time_base)
+    {
+        Ok(decoder) => {
+            report(None);
+            tracing::info!(
+                source = %plan.id,
+                stream_index = track.index,
+                codec = %track.codec_name,
+                language = track.language.as_deref().unwrap_or("unknown"),
+                "in-container caption track opened"
+            );
+            Some(CaptionTrack {
+                stream_index: track.index,
+                decoder,
+            })
         }
         Err(err) => {
-            let reason = crate::caption_status::decoder_reason(&route.source, &err);
-            crate::caption_status::record(&plan.id, plan.lifecycle, Some(reason));
+            report(Some(crate::caption_status::decoder_reason(&source, &err)));
             tracing::warn!(source = %plan.id, error = %err, "could not build in-container subtitle decoder; no in-container captions");
             None
         }
@@ -23684,17 +23660,17 @@ fn build_incontainer_sub_decoder(
 #[cfg(feature = "overlay")]
 fn pump_incontainer_sub(
     plan: &IngestPlan,
-    decoder: Option<&mut multiview_ffmpeg::CaptionDecoder>,
+    track: Option<&mut CaptionTrack>,
     clock: &mut crate::captions::CueClock,
     packet: &ffmpeg::codec::packet::Packet,
 ) {
-    let (Some(route), Some(decoder)) = (plan.incontainer_sub.as_ref(), decoder) else {
+    let (Some(route), Some(track)) = (plan.incontainer_sub.as_ref(), track) else {
         return;
     };
-    if packet.stream() != route.stream_index {
+    if packet.stream() != track.stream_index {
         return;
     }
-    match decoder.decode(packet) {
+    match track.decoder.decode(packet) {
         Ok(cues) => {
             clock.publish(&route.store, plan.lifecycle, cues);
         }
@@ -27299,6 +27275,44 @@ mod eng2_timeline_tests {
 
     use super::timeline_pts;
 
+    /// Each connection continues the source's timeline well past the last picture
+    /// of the one before, whatever its own timestamps are.
+    #[test]
+    fn a_reconnect_never_reuses_a_time_an_earlier_picture_had() {
+        let connection = || {
+            PtsNormalizer::new(
+                WrapBits::Mpeg33,
+                Rational::new(1, 90_000),
+                Rational::new(25, 1),
+            )
+        };
+        let mut timeline = super::SourceTimeline::default();
+        timeline.connect();
+        let mut first = connection();
+        let shown: Vec<i64> = [90_000, 93_600, 97_200]
+            .into_iter()
+            .map(|raw| timeline.next(&mut first, Some(raw), MediaTime::ZERO))
+            .map(MediaTime::as_nanos)
+            .collect();
+        assert_eq!(
+            shown,
+            [0, 40_000_000, 80_000_000],
+            "the first starts at zero"
+        );
+
+        // A connection that never shows a picture moves nothing.
+        timeline.connect();
+        for raw in [0, 8_000_000_000] {
+            timeline.connect();
+            let before = timeline.latest.unwrap();
+            let mut next = connection();
+            let start = timeline.next(&mut next, Some(raw), MediaTime::ZERO);
+            assert_eq!(start, before.saturating_add(super::SourceTimeline::GAP));
+            let second = timeline.next(&mut next, Some(raw + 3_600), MediaTime::ZERO);
+            assert_eq!(second.saturating_sub(start).as_nanos(), 40_000_000);
+        }
+    }
+
     /// A long-running live MPEG-TS source wraps its 33-bit PTS at the 90 kHz
     /// clock; the published timeline must stay strictly monotonic across the wrap.
     /// The `fallback` (the decoder's rescaled PTS) is deliberately `ZERO` every
@@ -27319,7 +27333,7 @@ mod eng2_timeline_tests {
 
         let out: Vec<MediaTime> = raws
             .into_iter()
-            .map(|raw| timeline_pts(&mut normalizer, Some(raw), MediaTime::ZERO))
+            .map(|raw| timeline_pts(&mut normalizer, MediaTime::ZERO, Some(raw), MediaTime::ZERO))
             .collect();
 
         for pair in out.windows(2) {
@@ -27339,7 +27353,7 @@ mod eng2_timeline_tests {
         let mut normalizer = PtsNormalizer::new(WrapBits::Mpeg33, time_base, cadence);
 
         let out: Vec<MediaTime> = (0..4)
-            .map(|_| timeline_pts(&mut normalizer, None, MediaTime::ZERO))
+            .map(|_| timeline_pts(&mut normalizer, MediaTime::ZERO, None, MediaTime::ZERO))
             .collect();
 
         for pair in out.windows(2) {

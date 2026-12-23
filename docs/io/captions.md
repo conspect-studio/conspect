@@ -95,9 +95,12 @@ match, an embedded field other than `cc1` to `cc4`, and a `teletext_page` or `tr
 no track was opened. It does not cover `auto` on a source with no captions, or captions that are
 present but blank. Picture and sound are not affected.
 
-Caption tracks inside a transport stream are read only from **files** today. On a network source
-(`ts`, `srt`, `rtsp`, `rtmp`), `teletext_page` and `track` show nothing and are reported this way. So
-is a source's own `sidecar` file, which is not read yet.
+Caption tracks inside a stream are read from files and from `ts` and `srt` sources. The track is chosen
+each time the source connects, so a stream that reconnects with other tracks is followed. On `track`,
+the id is a language tag (`eng`) or a transport-stream PID (`pid:0x812`). A track added while the source
+stays connected is not picked up until it reconnects. `rtsp` and `rtmp` sources, and a source's own
+`sidecar` file, are not read yet ([#1039](https://github.com/conspect-studio/conspect/issues/1039));
+choosing a track or file there is reported as above.
 
 The caption decode lives in **`multiview-ffmpeg`** behind the `ffmpeg` feature, wrapped in safe RAII
 like the rest of the libav surface.

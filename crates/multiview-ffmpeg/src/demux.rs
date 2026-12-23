@@ -1184,6 +1184,37 @@ pub fn discard_unrouted_subtitles(
     discarded
 }
 
+/// One subtitle stream of an opened input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    /// The stream index within the container.
+    pub index: usize,
+    /// The container's own stream id: the PID in an MPEG transport stream.
+    pub id: i32,
+    /// The codec name, as in [`StreamParams::codec_name`].
+    pub codec_name: String,
+    /// The language tag, when the container gives one.
+    pub language: Option<String>,
+    /// The stream time-base.
+    pub time_base: Rational,
+}
+
+/// The subtitle streams of `input`, in container order.
+#[must_use]
+pub fn subtitle_tracks(input: &ffmpeg::format::context::Input) -> Vec<SubtitleTrack> {
+    input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Subtitle)
+        .map(|stream| SubtitleTrack {
+            index: stream.index(),
+            id: stream.id(),
+            codec_name: codec_id_name(stream.parameters().id()),
+            language: stream.metadata().get("language").map(str::to_owned),
+            time_base: from_ff_rational(stream.time_base()),
+        })
+        .collect()
+}
+
 /// The address of an opened input's `AVFormatContext`, as a `usize` map key.
 ///
 /// libav logs against the `AVFormatContext` (and child contexts whose

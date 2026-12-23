@@ -587,7 +587,10 @@ pub fn incontainer_selector_active(
     selector: &CaptionSelector,
 ) -> bool {
     use multiview_config::SourceKind;
-    if !matches!(kind, SourceKind::Ts { .. } | SourceKind::File { .. }) {
+    if !matches!(
+        kind,
+        SourceKind::Ts { .. } | SourceKind::Srt { .. } | SourceKind::File { .. }
+    ) {
         return false;
     }
     matches!(
@@ -637,6 +640,52 @@ pub fn incontainer_caption_source(
         },
         // Off / embedded-cc / sidecar are not the in-container subtitle path.
         _ => None,
+    }
+}
+
+/// Choose the subtitle track `selector` asks for among a stream's `tracks`.
+///
+/// `track` names a language tag, or a transport-stream PID as `pid:0x812` (or
+/// decimal). `auto` and `teletext_page` take the first track they can decode.
+/// `Ok(None)` means `auto` found no subtitle track, which is normal.
+///
+/// # Errors
+/// The operator-facing reason when what was asked for is not there or not
+/// decodable.
+pub fn choose_track<'a>(
+    selector: &CaptionSelector,
+    tracks: &'a [multiview_ffmpeg::SubtitleTrack],
+) -> Result<Option<(&'a multiview_ffmpeg::SubtitleTrack, CaptionSource)>, String> {
+    let wanted = |track: &&multiview_ffmpeg::SubtitleTrack| match selector {
+        CaptionSelector::Track { id } => match parse_pid(id) {
+            Some(pid) => track.id == pid,
+            None => track
+                .language
+                .as_deref()
+                .is_some_and(|language| language.eq_ignore_ascii_case(id.trim())),
+        },
+        _ => true,
+    };
+    let mut other = None;
+    for track in tracks.iter().filter(wanted) {
+        if let Some(source) = incontainer_caption_source(selector, &track.codec_name) {
+            return Ok(Some((track, source)));
+        }
+        other.get_or_insert(track);
+    }
+    match other {
+        Some(track) => Err(crate::caption_status::track_reason(&track.codec_name)),
+        None if matches!(selector, CaptionSelector::Auto) => Ok(None),
+        None => Err(crate::caption_status::missing_track_reason().to_owned()),
+    }
+}
+
+/// Parse `pid:0x812` or `pid:2066`.
+fn parse_pid(id: &str) -> Option<i32> {
+    let value = id.trim().strip_prefix("pid:")?;
+    match value.strip_prefix("0x") {
+        Some(hex) => i32::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
     }
 }
 
@@ -2154,6 +2203,39 @@ mod tests {
         ));
         // HLS takes the WebVTT-rendition path, not the in-container path.
         assert!(!incontainer_selector_active(&hls, &CaptionSelector::Auto));
+    }
+
+    #[test]
+    fn a_track_is_chosen_by_language_or_pid_and_a_missing_one_is_said() {
+        let track =
+            |index, id, codec: &str, language: Option<&str>| multiview_ffmpeg::SubtitleTrack {
+                index,
+                id,
+                codec_name: codec.to_owned(),
+                language: language.map(str::to_owned),
+                time_base: multiview_core::time::Rational::new(1, 90_000),
+            };
+        let tracks = [
+            track(2, 0x810, "hdmv_pgs_subtitle", Some("eng")),
+            track(3, 0x811, "dvbsub", Some("deu")),
+            track(4, 0x812, "dvbsub", None),
+        ];
+        let pick = |selector: &CaptionSelector| {
+            choose_track(selector, &tracks).map(|chosen| chosen.map(|(track, _)| track.index))
+        };
+        let by_id = |id: &str| CaptionSelector::Track { id: id.to_owned() };
+        assert_eq!(pick(&CaptionSelector::Auto), Ok(Some(3)));
+        assert_eq!(pick(&by_id("DEU")), Ok(Some(3)));
+        assert_eq!(pick(&by_id("pid:0x812")), Ok(Some(4)));
+        assert_eq!(pick(&by_id("pid:2066")), Ok(Some(4)));
+        assert!(pick(&by_id("eng"))
+            .unwrap_err()
+            .contains("hdmv_pgs_subtitle"));
+        assert!(pick(&by_id("fra")).unwrap_err().contains("no matching"));
+        assert!(pick(&by_id("pid:nonsense")).is_err());
+        assert!(pick(&CaptionSelector::TeletextPage { page: 801 }).is_err());
+        assert_eq!(choose_track(&CaptionSelector::Auto, &[]), Ok(None));
+        assert!(choose_track(&by_id("eng"), &[]).is_err());
     }
 
     /// The demuxer names a stream after the decoder it found, so an `FFmpeg` that

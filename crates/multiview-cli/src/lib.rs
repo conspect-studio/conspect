@@ -373,7 +373,7 @@ pub mod audio;
 pub mod captions;
 
 /// Why a source that asks for captions can show none, for the health page (#1025).
-#[cfg(all(feature = "ffmpeg", feature = "overlay"))]
+#[cfg(feature = "ffmpeg")]
 pub mod caption_status;
 
 /// Pure-Rust parsing of an HLS `WebVTT` subtitle rendition (#526): the media

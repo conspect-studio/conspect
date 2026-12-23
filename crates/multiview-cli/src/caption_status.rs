@@ -92,6 +92,12 @@ pub fn track_reason(codec: &str) -> String {
     format!("the subtitle track is {codec}, which this caption setting cannot show")
 }
 
+/// The reason when no subtitle track is the one asked for.
+#[must_use]
+pub const fn missing_track_reason() -> &'static str {
+    "no matching subtitle track was found"
+}
+
 /// The reason for an embedded-caption field that cannot be shown.
 #[must_use]
 pub fn field_reason() -> String {
@@ -118,9 +124,8 @@ pub fn nothing_connected(source: &multiview_config::Source, lifecycle: u64) {
         _ if matches!(source.captions, Some(CaptionSelector::Sidecar { .. })) => {
             "caption files chosen on a source are not read yet"
         }
-        SourceKind::File { .. } => "the file has no subtitle track that could be opened",
-        SourceKind::Hls { .. } => "no matching subtitle track was found",
-        _ => "caption tracks inside this kind of source are not read yet, only those in files",
+        SourceKind::Hls { .. } => missing_track_reason(),
+        _ => "caption tracks inside this kind of source are not read yet",
     };
     record(&source.id, lifecycle, Some(reason.to_owned()));
 }
@@ -169,7 +174,7 @@ mod tests {
     fn a_chosen_track_that_connects_to_nothing_is_reported_but_auto_is_not() {
         let source = |id: &str, captions: serde_json::Value| -> multiview_config::Source {
             serde_json::from_value(serde_json::json!({
-                "id": id, "kind": "ts", "url": "udp://[::1]:5000", "captions": captions
+                "id": id, "kind": "rtsp", "url": "rtsp://[::1]/live", "captions": captions
             }))
             .expect("source")
         };
@@ -179,7 +184,7 @@ mod tests {
         nothing_connected(&chosen, 1);
         assert_eq!(
             reason(&chosen.id).as_deref(),
-            Some("caption tracks inside this kind of source are not read yet, only those in files")
+            Some("caption tracks inside this kind of source are not read yet")
         );
         record(&chosen.id, 1, Some("specific".to_owned()));
         nothing_connected(&chosen, 1);

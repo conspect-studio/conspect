@@ -1470,6 +1470,7 @@ jobs:
           --test embedded_cc_ingest
           --test hls_webvtt_isolation
           --test incontainer_text_ingest
+          --test live_caption_tracks
           --test overlay_fallback_hls
           --test overlay_pipeline
           --test subtitle_meter_pipeline
