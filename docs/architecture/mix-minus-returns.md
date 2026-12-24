@@ -61,15 +61,24 @@ the output's `Audio` stream. The effective-output registry therefore
 describes and leases the return for that output, and MoQ preview of the
 output (`/preview/outputs/{id}/moq`) carries it with no further change; every
 other AAC mux of that output (HLS, SRT, cast) carries it too. Outputs sharing
-an exclusion set share the stream. A return combined with a slot-0
-`bitrate_kbps` is rejected (one stream per set, at the primary rate).
+an exclusion set share the stream. `exclude` lives on `[outputs.audio]`, and
+an output may not declare both `audio` and `slots.audio`, so a return never
+combines with a slot-0 `bitrate_kbps`: there is one stream per set, at the
+primary rate. A return output's effective binding names its own bus
+(`main/return-<n>`), so a MoQ family, which groups by bus, never offers a
+return as a rung of the programme ladder, and the Program scope never
+resolves to it.
 
 **WebRTC / Opus (fallback).** The WHEP preview of an output
-(`/preview/outputs/{id}/whep`) today gets the shared programme Opus. With
-returns, the bake consumer also pushes each return block into its own bounded
-drop-oldest `ProgramAudioSlot`; the WHEP provider keeps one lazily opened
-Opus encoder per slot and fans it only to sessions of outputs with that
-exclusion set. Programme sessions are unchanged.
+(`/preview/outputs/{id}/whep`) otherwise gets the shared programme Opus. With
+returns, the run publishes one bounded drop-oldest `ProgramAudioSlot` per set
+into a `ReturnAudioTaps` registry that the cli shares with the WHEP provider.
+The registry is keyed by configured output id and covers fixed and rate-lane
+outputs. The bake consumer pushes each return's post-loudnorm block into its
+slot next to the programme-tap push. The encode pump drains every return slot
+and opens one Opus encoder per return only while a session hears it. An
+`Output(id)` session whose output declares `exclude` hears that return.
+Programme sessions are unchanged.
 
 ## Invariants
 
@@ -90,12 +99,16 @@ exclusion set. Programme sessions are unchanged.
 A live config edit that adds or removes an `exclude` is a restart, like a new
 bit-rate stage. A `media_player` alias in `exclude` is resolved to its player
 channel at run start only. `webrtc`/`whip_push` programme outputs still carry
-no audio stream (unchanged; separate gap).
+no audio stream (unchanged; separate gap). A `WhepScope::Program` session
+always hears the programme, never a return. The WHEP preview's picture is the
+programme canvas for every output scope (unchanged); only its audio is the
+return. The WHEP tests prove the tap and Opus boundary plus the provider's
+selection, not a full ICE/DTLS peer.
 
 ## Tests
 
-Distinct tones per source; Goertzel energy per frequency on decoded audio at
-the window-registry lease converted by the MoQ window converter (AAC), and on
-the WHEP Opus encoder output. Two returns at once, mute and gain change,
+Distinct tones per source; Goertzel energy per frequency on decoded audio
+from windows delivered through the production MoQ `AuthorizedFeedFactory`
+(AAC), and on the WHEP return taps after an Opus encode/decode. Two returns at once, mute and gain change,
 source loss and return, programme equality when excluding an absent source,
 bounded memory and unchanged output-tick count with a stalled viewer.
