@@ -46,7 +46,7 @@ To disconnect every app that used one key, change that key's secret or remove th
 |---|---|
 | The client says the server does not support sign-in | Check that `/.well-known/oauth-protected-resource/mcp` answers on the public host. If it is 404, check the requirements above and the log for "browser sign-in". |
 | "Conspect could not verify this app" | The server could not read the app's description, or the return address is not registered in it. Check outbound HTTPS. The log gives the reason. |
-| "This request cannot be used" | The client asked for something that Conspect does not accept. Check that the URL in the client is exactly `https://<your Conspect host>/mcp`. |
+| "This app sent a request Conspect cannot use" | The client asked for something that Conspect does not accept. Check that the URL in the client is exactly `https://<your Conspect host>/mcp`. |
 | "This request has expired" | Pages last 5 minutes and work once. Start again from the app. |
 | "Too many attempts" | Wait for the time shown, then start again from the app. |
 | The app asks you to sign in again | It was disconnected, its key changed, or a sign-in answer was lost. |
