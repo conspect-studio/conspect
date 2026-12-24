@@ -404,6 +404,8 @@ pub fn router_with(state: AppState, surface: Surface) -> Router {
     let app = Router::new()
         .nest("/api/v1", api.layer(axum::middleware::from_fn(audit::correlate)))
         .merge(mcp)
+        // Browser sign-in for MCP clients: front door only (#1072).
+        .merge(oauth::http::router(&state, surface))
         // The NMOS Node API lives under its own standardised `/x-nmos` base, not
         // under `/api/v1` — it is a separate, AMWA-specified surface.
         .merge(nmos::nmos_router())

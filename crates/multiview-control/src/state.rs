@@ -842,6 +842,9 @@ pub struct AppState {
     /// API name the claim's grant is read against when mapping to a role. Unused
     /// when [`AppState::jwt`] is `None`.
     pub jwt_api_name: String,
+    /// Browser sign-in for MCP clients (#1072). `None` keeps it off: every
+    /// OAuth path is then 404. Control plane only (invariant #10).
+    pub oauth: Option<Arc<crate::oauth::OAuth>>,
     /// The change audit log: every successful mutation is recorded here
     /// (who/what/when) and queryable read-only over HTTP.
     pub audit: Arc<dyn AuditRepository>,
@@ -1244,6 +1247,7 @@ impl AppState {
             limiters: Arc::new(Limiters::disabled()),
             jwt: None,
             jwt_api_name: "multiview".to_owned(),
+            oauth: None,
             audit: Arc::new(InMemoryAuditLog::new()),
             account_audit: Arc::new(InMemoryAccountAudit::new()),
             pending_actions: Arc::new(InMemoryPendingActions::new()),
@@ -1971,6 +1975,15 @@ impl AppState {
     #[must_use]
     pub fn auth_required(&self) -> bool {
         !self.auth_disabled
+    }
+
+    /// Turn on browser sign-in for MCP clients (#1072). It is served on the
+    /// front door only, and only with a trusted HTTPS origin and
+    /// authentication enabled.
+    #[must_use]
+    pub fn with_oauth(mut self, oauth: Arc<crate::oauth::OAuth>) -> Self {
+        self.oauth = Some(oauth);
+        self
     }
 
     /// Replace the audit log (e.g. to share one store with a test or a

@@ -1,7 +1,7 @@
 //! Stateless Streamable HTTP transport; only the reviewed operations in
 //! `operations` can reach the control router. No client-selected URL or service identity.
 
-mod discovery;
+pub(crate) mod discovery;
 mod operations;
 
 use std::time::Duration;

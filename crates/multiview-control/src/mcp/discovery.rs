@@ -17,7 +17,7 @@ use super::{DESCRIPTION, NAME, TITLE, VERSION, VERSIONS};
 const API_CATALOG: &str = "/.well-known/api-catalog";
 const AI_CATALOG: &str = "/.well-known/ai-catalog.json";
 const CARD: &str = "/mcp/server-card";
-const DOC_PATH: &str = "/mcp/docs";
+pub(crate) const DOC_PATH: &str = "/mcp/docs";
 const SKILL_PATH: &str = "/mcp/skills/conspect-control/SKILL.md";
 const DOC_URI: &str = "conspect://mcp/docs";
 pub(super) const SKILL_URI: &str = "skill://conspect-control/SKILL.md";
@@ -29,7 +29,7 @@ const SKILL: &str = include_str!("../../../../docs/skills/conspect-control/SKILL
 const MARKDOWN: &str = "text/markdown; charset=utf-8";
 const CARD_TYPE: &str = "application/mcp-server-card+json";
 
-pub(super) fn origin(state: &AppState) -> Option<String> {
+pub(crate) fn origin(state: &AppState) -> Option<String> {
     let network = state
         .base_document
         .as_deref()
@@ -93,7 +93,7 @@ pub(super) fn origin(state: &AppState) -> Option<String> {
     Some(format!("{scheme}://{host}{port}"))
 }
 
-fn public(media: &'static str, body: impl IntoResponse) -> Response {
+pub(crate) fn public(media: &'static str, body: impl IntoResponse) -> Response {
     (
         [
             (header::CONTENT_TYPE, media),

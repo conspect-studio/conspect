@@ -9,6 +9,8 @@
 //!   HTTPS fetcher needs the `catalogue` feature (every release preset has it);
 //!   without it sign-in stays off.
 //! * [`redirect`]: which redirect URIs are allowed, and the answer URL.
+//! * `http`: the endpoints, mounted on the front door only.
+//! * [`page`]: the HTML the operator sees.
 //! * `limits`: per-IP limits.
 //!
 //! Only `/mcp` accepts a token issued here. Everything runs on the control
@@ -20,7 +22,9 @@ pub mod client;
 #[cfg(feature = "catalogue")]
 pub mod fetch;
 mod flow;
+pub(crate) mod http;
 mod limits;
+pub mod page;
 pub mod redirect;
 mod secret;
 pub mod service;
