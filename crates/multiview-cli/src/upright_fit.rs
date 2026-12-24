@@ -118,7 +118,7 @@ impl UprightFit {
             let row = (oy + dy) * tw + ox;
             for dx in 0..dw {
                 let (sx, sy) = map(dx, dy, sw, sh);
-                y[row + dx] = *src_y.get(sy * sw + sx)?;
+                *y.get_mut(row + dx)? = *src_y.get(sy * sw + sx)?;
             }
         }
         let (cw, ch, scw, sch) = (dw / 2, dh / 2, sw / 2, sh / 2);
@@ -127,8 +127,8 @@ impl UprightFit {
             for dx in 0..cw {
                 let (sx, sy) = map(dx, dy, scw, sch);
                 let s = sy * sw + sx * 2;
-                uv[row + dx * 2] = *src_uv.get(s)?;
-                uv[row + dx * 2 + 1] = *src_uv.get(s + 1)?;
+                *uv.get_mut(row + dx * 2)? = *src_uv.get(s)?;
+                *uv.get_mut(row + dx * 2 + 1)? = *src_uv.get(s + 1)?;
             }
         }
         Nv12Image::new(self.tile_w, self.tile_h, y, uv, color).ok()
@@ -137,7 +137,7 @@ impl UprightFit {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::as_conversions)]
 
     use super::*;
 

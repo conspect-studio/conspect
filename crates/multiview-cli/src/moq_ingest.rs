@@ -280,15 +280,14 @@ impl<'a> Session<'a> {
     }
 
     fn audio(&mut self, unit: &IngestUnit) {
+        use multiview_audio::format::{AudioBlock, AudioFormat, ChannelLayout};
         let (Some(path), Some(store)) = (self.audio.as_mut(), self.drive.audio) else {
             return;
         };
         // The 48 kHz tick count of the unit's µs timestamp, on a 32-bit
-        // wrap (the rebaser unwraps it).
-        let ticks = (u128::from(unit.pts_us) * 48_000 / 1_000_000) as u64;
-        #[allow(clippy::cast_possible_truncation)]
-        // reason: the rebaser consumes a wrapping 32-bit clock by design.
-        let wire = ticks as u32;
+        // wrap (the rebaser unwraps it by design): keep the low 32 bits.
+        let ticks = u128::from(unit.pts_us) * 48_000 / 1_000_000;
+        let wire = u32::try_from(ticks & u128::from(u32::MAX)).unwrap_or(0);
         let anchor = path.rebaser.rebase(wire, self.ssrc, unit.discontinuity);
         let pcm = match &mut path.decoder {
             AudioDecoder::Opus(decoder) => {
@@ -319,7 +318,6 @@ impl<'a> Session<'a> {
         if pcm.is_empty() {
             return;
         }
-        use multiview_audio::format::{AudioBlock, AudioFormat, ChannelLayout};
         let Ok(block) =
             AudioBlock::from_interleaved(AudioFormat::new(48_000, ChannelLayout::Stereo), pcm)
         else {
@@ -413,11 +411,11 @@ impl VideoPath {
             let Some(size) = self.fit.scaled_size(w, h) else {
                 continue;
             };
-            let scaler = match &mut self.scaler {
-                Some((at, scaler)) if *at == size => scaler,
+            let tile_scaler = match &mut self.scaler {
+                Some((at, current)) if *at == size => current,
                 slot => &mut slot.insert((size, TileScaler::new(size.0, size.1))).1,
             };
-            let Ok(scaled) = scaler.convert(&picture.frame, own_colour(&picture), tag) else {
+            let Ok(scaled) = tile_scaler.convert(&picture.frame, own_colour(&picture), tag) else {
                 continue;
             };
             let image = if self.fit.is_identity(w, h) {
@@ -431,7 +429,7 @@ impl VideoPath {
             let pts = self
                 .normalizer
                 .normalize(picture.raw_pts, 0)
-                .unwrap_or_else(|_| picture.meta.pts);
+                .unwrap_or(picture.meta.pts);
             drive.store.publish_arc_with_source_time(
                 Arc::new(image),
                 pts,
@@ -504,7 +502,9 @@ mod tests {
         clippy::indexing_slicing,
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
-        clippy::cast_possible_wrap
+        clippy::cast_possible_wrap,
+        clippy::as_conversions,
+        clippy::too_many_lines
     )]
 
     use super::*;

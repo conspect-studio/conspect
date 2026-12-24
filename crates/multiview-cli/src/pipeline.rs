@@ -18503,10 +18503,6 @@ fn build_media_player_boot_with_state(
             moq_ingest: None,
             #[cfg(feature = "moq-output")]
             moq_audio_store: None,
-            #[cfg(feature = "moq-output")]
-            moq_ingest: None,
-            #[cfg(feature = "moq-output")]
-            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -30325,10 +30321,6 @@ mod media_player_loop_tests {
             moq_ingest: None,
             #[cfg(feature = "moq-output")]
             moq_audio_store: None,
-            #[cfg(feature = "moq-output")]
-            moq_ingest: None,
-            #[cfg(feature = "moq-output")]
-            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -30508,10 +30500,6 @@ mod media_player_loop_tests {
             moq_ingest: None,
             #[cfg(feature = "moq-output")]
             moq_audio_store: None,
-            #[cfg(feature = "moq-output")]
-            moq_ingest: None,
-            #[cfg(feature = "moq-output")]
-            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -30631,10 +30619,6 @@ mod media_player_loop_tests {
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_audio_store: None,
-            #[cfg(feature = "moq-output")]
-            moq_ingest: None,
-            #[cfg(feature = "moq-output")]
-            moq_audio_store: None,
             #[cfg(feature = "moq-output")]
             moq_ingest: None,
             #[cfg(feature = "moq-output")]

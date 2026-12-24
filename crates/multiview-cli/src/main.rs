@@ -805,12 +805,12 @@ async fn start_moq_listener(
         // endpoint under /moq/ingest/{id}; only when a `moq` source exists.
         let (provider, wt) = match ingest {
             Some((hub, tokens)) => {
-                let (provider, wt, wiring) = multiview_control::moq_startup::start_h3_with_ingest(
+                let started = multiview_control::moq_startup::start_h3_with_ingest(
                     &endpoint, &protocol, factory, hub, tokens, None,
                 )
                 .map_err(|_| anyhow::anyhow!("MoQ startup on the front door failed"))?;
-                multiview_cli::moq_ingest::install(Some(wiring));
-                (provider, wt)
+                multiview_cli::moq_ingest::install(Some(started.wiring));
+                (started.provider, started.wt)
             }
             None => multiview_control::moq_startup::start_h3(&endpoint, &protocol, factory)
                 .map_err(|_| anyhow::anyhow!("MoQ startup on the front door failed"))?,
@@ -1382,7 +1382,7 @@ async fn run_pipeline_until_ctrl_c(
                 moq_ingest: {
                     let tokens = multiview_cli::moq_ingest::source_tokens(&start.running);
                     let hub = pipeline.moq_ingest();
-                    hub.has_sources().then(|| (hub, tokens))
+                    hub.has_sources().then_some((hub, tokens))
                 },
                 #[cfg(feature = "moq-output")]
                 moq_slot: Some(pipeline.window_subscriptions()),
