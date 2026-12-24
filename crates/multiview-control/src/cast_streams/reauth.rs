@@ -281,7 +281,7 @@ fn carried_tracks(
         .into_iter()
         .filter(|t| *t != multiview_config::PROGRAM_TRACK)
         .collect();
-    let (_, tracks) = output.carried_audio(&declared);
+    let (_, tracks) = config.carried_audio(output, &declared);
     tracks
         .into_iter()
         .filter_map(|track| {
@@ -719,7 +719,7 @@ fn carried_track_needs(
             .into_iter()
             .filter(|t| *t != multiview_config::PROGRAM_TRACK)
             .collect();
-        let (_, tracks) = output.carried_audio(&declared);
+        let (_, tracks) = config.carried_audio(output, &declared);
         for track in tracks {
             for bound in views {
                 if let Some(input) = crate::routes::output_routing::track_input(bound, track) {

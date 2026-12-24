@@ -192,3 +192,88 @@ fn rejects_an_unknown_field_still() {
     )]);
     assert!(MultiviewConfig::load_from_toml(&text).is_err());
 }
+
+/// Review F3 (#1070): one `[audio]` block with a discrete track per phone.
+fn with_tracks(mut text: String) -> String {
+    text.push_str(
+        "[audio]\nsample_rate_hz = 48000\n\
+         [[audio.routes]]\ninput_id = \"phone_a\"\nchannels = { kind = \"stereo\" }\ntarget_track = \"trk_a\"\n\
+         [[audio.routes]]\ninput_id = \"phone_b\"\nchannels = { kind = \"stereo\" }\ntarget_track = \"trk_b\"\n",
+    );
+    text
+}
+
+/// A return never carries the excluded source by its discrete track: an
+/// explicit selection of that track is refused.
+#[test]
+fn rejects_an_explicit_track_fed_by_an_excluded_source() {
+    invalid(
+        &with_tracks(doc(&[output(
+            "r",
+            "[outputs.audio]\nmode = \"tracks\"\ntracks = [\"prog\", \"trk_a\"]\nexclude = [\"phone_a\"]",
+        )])),
+        "track \"trk_a\" carries excluded source \"phone_a\"",
+    );
+    // Another contributor's track stays selectable.
+    let text = with_tracks(doc(&[output(
+        "r",
+        "[outputs.audio]\nmode = \"tracks\"\ntracks = [\"prog\", \"trk_b\"]\nexclude = [\"phone_a\"]",
+    )]));
+    let config = MultiviewConfig::load_from_toml(&text).unwrap();
+    config.validate().unwrap();
+}
+
+/// `auto` resolves every declared track except one fed by an excluded
+/// source, on every path that asks what the output carries.
+#[test]
+fn auto_omits_a_track_fed_by_an_excluded_source() {
+    let text = with_tracks(doc(&[output(
+        "r",
+        "[outputs.audio]\nmode = \"auto\"\nexclude = [\"phone_a\"]",
+    )]));
+    let config = MultiviewConfig::load_from_toml(&text).unwrap();
+    config.validate().unwrap();
+    let output = &config.outputs[0];
+    assert_eq!(config.excluded_tracks(output), vec!["trk_a"]);
+    let (program, tracks) = config.carried_audio(output, &["trk_a", "trk_b"]);
+    assert!(program);
+    assert_eq!(tracks, vec!["trk_b"]);
+}
+
+/// Two `media_player` sources bound to one player are one strip on the
+/// bus: excluding either excludes a track routed from the other.
+#[test]
+fn an_alias_of_the_same_player_excludes_its_track() {
+    let players = "[[media_players]]\nid = \"vt\"\n\
+                   [[sources]]\nid = \"vt_a\"\nkind = \"media_player\"\nplayer = \"vt\"\n\
+                   [[sources]]\nid = \"vt_b\"\nkind = \"media_player\"\nplayer = \"vt\"\n";
+    for (excluded, routed) in [("vt_a", "vt_b"), ("vt_b", "vt_a"), ("vt_a", "vt_a")] {
+        let mut text = doc(&[output(
+            "r",
+            &format!(
+                "[outputs.audio]\nmode = \"tracks\"\ntracks = [\"prog\", \"trk_vt\"]\nexclude = [\"{excluded}\"]"
+            ),
+        )]);
+        text.push_str(players);
+        write!(
+            text,
+            "[audio]\nsample_rate_hz = 48000\n[[audio.routes]]\ninput_id = \"{routed}\"\n\
+             channels = {{ kind = \"stereo\" }}\ntarget_track = \"trk_vt\"\n"
+        )
+        .unwrap();
+        invalid(&text, "carries excluded source");
+    }
+}
+
+/// `slots.audio` cannot bypass the rule: it cannot carry `exclude` at all.
+#[test]
+fn slots_audio_cannot_reach_an_excluded_track() {
+    invalid(
+        &with_tracks(doc(&[output(
+            "r",
+            "[outputs.audio]\nmode = \"program\"\nexclude = [\"phone_a\"]\n\
+             [[outputs.slots.audio]]\n[[outputs.slots.audio]]\ntrack = \"trk_a\"",
+        )])),
+        "declares both an `audio` selection and `slots.audio`",
+    );
+}

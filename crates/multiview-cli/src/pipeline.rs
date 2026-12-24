@@ -4094,7 +4094,7 @@ impl Pipeline {
             discrete_tracks.iter().map(|t| t.input_id.clone()).collect();
         let discrete_track_names: Vec<String> =
             discrete_tracks.iter().map(|t| t.name.clone()).collect();
-        apply_output_audio_selections(&mut outputs, &config.outputs, &discrete_tracks);
+        apply_output_audio_selections(&mut outputs, config, &discrete_tracks);
         // #343: an output at a rate other than Program's leaves the Program
         // egress (its runner, key and binding) and runs in a rate lane.
         let (outputs, rate_runnables) = output_lanes::split_rate_outputs(outputs, config);
@@ -17529,13 +17529,18 @@ fn declared_discrete_tracks(
 fn output_audio_selection(
     output: &Output,
     tracks: &[DeclaredTrack],
+    excluded: &[&str],
 ) -> multiview_output::AudioSelection {
     // `slots.audio`, when declared, is the output's selection (#342); the
     // resolution is shared with the control plane's cast-token authorization
     // (#418 review ABUSE-2), so both agree on what an output carries.
     // No selection resolves to the program only (the default).
     let names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
-    let (program, chosen) = output.carried_audio(&names);
+    let (program, mut chosen) = output.carried_audio(&names);
+    // #1070 review F3: a mix-minus return never carries a track fed by one of
+    // its excluded sources (`auto` omits it; an explicit one is refused at
+    // validation). Same rule as `MultiviewConfig::carried_audio`.
+    chosen.retain(|t| !excluded.contains(t));
     let slots = output.slots().map_or(&[][..], |s| s.audio.as_slice());
     multiview_output::AudioSelection {
         program,
@@ -17567,8 +17572,9 @@ fn output_audio_selection(
 fn cast_audio_selection(
     output: &Output,
     tracks: &[DeclaredTrack],
+    excluded: &[&str],
 ) -> (multiview_output::AudioSelection, Option<String>) {
-    let mut selection = output_audio_selection(output, tracks);
+    let mut selection = output_audio_selection(output, tracks, excluded);
     let slots = output.slots().map_or(&[][..], |s| s.audio.as_slice());
     for slot in slots.iter().skip(1) {
         let (Some(name), Some(language)) = (slot.track.as_deref(), slot.language.as_ref()) else {
@@ -17591,9 +17597,10 @@ fn cast_audio_selection(
 /// (matched by stable output id).
 fn apply_output_audio_selections(
     runnable: &mut [RunnableOutput],
-    outputs: &[Output],
+    config: &MultiviewConfig,
     tracks: &[DeclaredTrack],
 ) {
+    let outputs = &config.outputs;
     for r in runnable {
         let (id, sink) = match r {
             RunnableOutput::File { id, sink, .. }
@@ -17608,7 +17615,8 @@ fn apply_output_audio_selections(
                 ..
             } => {
                 if let Some(output) = outputs.iter().find(|o| o.id() == *id) {
-                    (*audio, *program_language) = cast_audio_selection(output, tracks);
+                    (*audio, *program_language) =
+                        cast_audio_selection(output, tracks, &config.excluded_tracks(output));
                 }
                 continue;
             }
@@ -17620,7 +17628,11 @@ fn apply_output_audio_selections(
             RunnableOutput::Aes67 { .. } => continue,
         };
         if let Some(output) = outputs.iter().find(|o| o.id() == id) {
-            sink.set_audio_selection(output_audio_selection(output, tracks));
+            sink.set_audio_selection(output_audio_selection(
+                output,
+                tracks,
+                &config.excluded_tracks(output),
+            ));
         }
     }
 }
@@ -37527,19 +37539,33 @@ mod audio_slot_name_tests {
         let out = output(
             r#"[{"language":"en","name":"Main mix"},{"track":"eng","language":"en","name":"Commentary"}]"#,
         );
-        let (sel, _) = cast_audio_selection(&out, &tracks());
+        let (sel, _) = cast_audio_selection(&out, &tracks(), &[]);
         assert_eq!(sel.program_name.as_deref(), Some("Main mix"));
         assert_eq!(sel.tracks[0].title.as_deref(), Some("Commentary"));
         // Plain HLS resolves the same names.
-        let hls = output_audio_selection(&out, &tracks());
+        let hls = output_audio_selection(&out, &tracks(), &[]);
         assert_eq!(hls.program_name.as_deref(), Some("Main mix"));
         assert_eq!(hls.tracks[0].title.as_deref(), Some("Commentary"));
+    }
+
+    /// #1070 review F3: a return's muxer never opens a track fed by one of
+    /// its excluded sources, even under `auto`.
+    #[test]
+    fn a_return_never_opens_an_excluded_sources_track() {
+        let out: Output = serde_json::from_str(
+            r#"{"kind":"hls","id":"r","path":"/tmp/r/index.m3u8","codec":"h264","segment_ms":1000,"audio":{"mode":"auto","exclude":["a"]}}"#,
+        )
+        .unwrap();
+        let open = output_audio_selection(&out, &tracks(), &["eng"]);
+        assert!(open.program);
+        assert!(open.tracks.is_empty(), "excluded track opened");
+        assert_eq!(output_audio_selection(&out, &tracks(), &[]).tracks.len(), 1);
     }
 
     #[test]
     fn absent_names_fall_back_to_existing_behaviour() {
         let out = output(r#"[{"language":"en"},{"track":"eng"}]"#);
-        let (sel, _) = cast_audio_selection(&out, &tracks());
+        let (sel, _) = cast_audio_selection(&out, &tracks(), &[]);
         assert_eq!(sel.program_name, None);
         assert_eq!(sel.tracks[0].title.as_deref(), Some("Route title"));
     }

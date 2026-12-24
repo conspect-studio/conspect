@@ -71,7 +71,10 @@ and crossfades as the program, on the same samples; it is never computed by
 subtracting from the encoded program. It gets its own loudness normaliser.
 Each id must be a declared source and may appear once, the selection must carry
 the program bus (`program`, `auto`, or `tracks` naming `prog`), and `exclude`
-cannot be combined with `slots.audio`. Outputs naming the same set (in any
+cannot be combined with `slots.audio`. A discrete track fed by an excluded
+source (a `media_player` source matches every source bound to the same player)
+is never carried: listing it in `tracks` is refused, and `auto` leaves it out.
+Outputs naming the same set (in any
 order) share one mix and encoder; a document may declare at most 8 distinct
 sets. Excluding a source that is not on the program bus gives exactly the
 program. The return replaces the program on every muxed stream of that output
