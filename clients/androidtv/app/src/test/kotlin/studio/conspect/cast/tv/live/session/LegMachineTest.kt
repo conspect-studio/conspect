@@ -1,0 +1,138 @@
+package studio.conspect.cast.tv.live.session
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class LegMachineTest {
+    private fun machine(vararg t: Transport = arrayOf(Transport.MOQ, Transport.WEBRTC)) = LegMachine(TransportPolicy(t.toList()))
+    private val net = LegFailure.Network("quic timeout")
+
+    @Test fun startDialsMoqFirstAndLiveOnlyAfterMedia() {
+        val m = machine()
+        assertEquals(listOf(LegEffect.Dial(Transport.MOQ, 1)), m.on(LegEvent.Start))
+        assertFalse(m.state.sending)
+        m.on(LegEvent.Flowing(10))
+        assertEquals(LegState.Live(Transport.MOQ, 10), m.state)
+        assertTrue(m.state.sending)
+        assertEquals(emptyList<LegEffect>(), m.on(LegEvent.Start))
+    }
+
+    @Test fun dropWhileLiveReconnectsOnSameTransportAndIsNeverShownLive() {
+        val m = machine()
+        m.on(LegEvent.Start); m.on(LegEvent.Flowing(0))
+        val fx = m.on(LegEvent.Lost(LegFailure.Stalled, 5_000))
+        assertEquals(listOf(LegEffect.Teardown, LegEffect.ScheduleRetry(1, 500)), fx)
+        assertEquals(LegState.Reconnecting(Transport.MOQ, 1, 5_000), m.state)
+        assertFalse(m.state.sending)
+        // MoQ worked in this session: a later drop never moves to WebRTC.
+        m.on(LegEvent.RetryDue(1))
+        m.on(LegEvent.Lost(net, 6_000))
+        m.on(LegEvent.RetryDue(2))
+        assertEquals(LegState.Connecting(Transport.MOQ, 2), m.state)
+    }
+
+    @Test fun moqThatNeverConnectsFallsBackToWebRtc() {
+        val m = machine()
+        m.on(LegEvent.Start)
+        m.on(LegEvent.Lost(net, 0)); m.on(LegEvent.RetryDue(1))
+        val fx = m.on(LegEvent.Lost(net, 1))
+        assertEquals(LegEffect.ScheduleRetry(1, 0), fx.last())
+        m.on(LegEvent.RetryDue(1))
+        assertEquals(LegState.Connecting(Transport.WEBRTC, 1), m.state)
+        m.on(LegEvent.Flowing(2))
+        assertEquals(Transport.WEBRTC, (m.state as LegState.Live).transport)
+    }
+
+    @Test fun moqNotOfferedFallsBackAtOnce() {
+        val m = machine()
+        m.on(LegEvent.Start)
+        m.on(LegEvent.Lost(LegFailure.fromHttp(503, "https://conspect.studio/problems/moq-unavailable"), 0))
+        m.on(LegEvent.RetryDue(1))
+        assertEquals(LegState.Connecting(Transport.WEBRTC, 1), m.state)
+    }
+
+    @Test fun authCapacityCodecAndSessionEndNeverFallBack() {
+        for (f in listOf(LegFailure.fromHttp(401), LegFailure.fromHttp(403), LegFailure.fromHttp(409),
+            LegFailure.fromHttp(503, "https://conspect.studio/problems/moq-capacity"), LegFailure.fromHttp(410),
+            LegFailure.Codec("avc1.640033 not decodable"))) {
+            val m = machine()
+            m.on(LegEvent.Start)
+            assertEquals(listOf(LegEffect.Teardown), m.on(LegEvent.Lost(f, 0)))
+            assertEquals(LegState.Failed(f), m.state)
+            assertEquals(emptyList<LegEffect>(), m.on(LegEvent.RetryDue(1)))
+        }
+    }
+
+    @Test fun unavailableWithoutAlternativeFails() {
+        val m = machine(Transport.MOQ)
+        m.on(LegEvent.Start)
+        m.on(LegEvent.Lost(LegFailure.fromHttp(404), 0))
+        assertTrue(m.state is LegState.Failed)
+    }
+
+    @Test fun retriesAreBoundedWithBackoff() {
+        val m = machine(Transport.MOQ)
+        m.on(LegEvent.Start)
+        val delays = ArrayList<Long>()
+        for (a in 1..5) {
+            val fx = m.on(LegEvent.Lost(net, a.toLong()))
+            delays += (fx.last() as LegEffect.ScheduleRetry).delayMs
+            m.on(LegEvent.RetryDue(a))
+        }
+        assertEquals(listOf(500L, 1_000L, 2_000L, 4_000L, 8_000L), delays)
+        m.on(LegEvent.Lost(net, 9))
+        assertTrue(m.state is LegState.Failed)
+    }
+
+    @Test fun staleRetryTimerIsIgnored() {
+        val m = machine(Transport.MOQ)
+        m.on(LegEvent.Start)
+        m.on(LegEvent.Lost(net, 0))
+        assertEquals(emptyList<LegEffect>(), m.on(LegEvent.RetryDue(7)))
+        assertTrue(m.state is LegState.Reconnecting)
+    }
+
+    @Test fun stopIsFinalFromEveryState() {
+        val starts = listOf<(LegMachine) -> Unit>(
+            {}, { it.on(LegEvent.Start) }, { it.on(LegEvent.Start); it.on(LegEvent.Flowing(0)) },
+            { it.on(LegEvent.Start); it.on(LegEvent.Lost(net, 0)) })
+        for (prep in starts) {
+            val m = machine()
+            prep(m)
+            assertEquals(listOf(LegEffect.Teardown), m.on(LegEvent.Stop))
+            assertEquals(LegState.Stopped, m.state)
+            for (e in listOf(LegEvent.Start, LegEvent.Flowing(1), LegEvent.RetryDue(1), LegEvent.Lost(net, 1))) {
+                assertEquals(emptyList<LegEffect>(), m.on(e))
+            }
+            assertEquals(LegState.Stopped, m.state)
+        }
+    }
+
+    @Test fun leaseTimerFollowsTheWebPlayer() {
+        val t = LeaseTimer(requestStartedMs = 1_000, expiresInMs = 60_000)
+        assertEquals(61_000L, t.deadlineMs)
+        assertEquals(53_000L, t.renewAtMs)
+        assertEquals(56_000L, t.stopAtMs)
+        assertTrue(t.canRenew(54_500)); assertFalse(t.canRenew(54_501))
+        assertEquals(54_500L, t.retryRenewAt(53_500)); assertNull(t.retryRenewAt(54_000))
+        val short = LeaseTimer(0, 10_000)
+        assertEquals(6_000L, short.renewAtMs)
+        assertEquals(9_000L, short.stopAtMs)
+        assertThrows(IllegalArgumentException::class.java) { LeaseTimer(0, 0) }
+        assertThrows(IllegalArgumentException::class.java) { LeaseTimer(0, 3_000_000_000L) }
+    }
+
+    @Test fun handoverStartsFifteenMinutesEarlyAndWarnsOnlyAfterFailure() {
+        val endsAt = 4 * 3_600_000L
+        val h = SessionHandover(endsAt)
+        assertFalse(h.due(endsAt - 15 * 60_000L - 1))
+        assertTrue(h.due(endsAt - 15 * 60_000L))
+        assertFalse(h.warn(endsAt - 10 * 60_000L))
+        h.attemptFailed(endsAt - 15 * 60_000L)
+        assertTrue(h.warn(endsAt - 14 * 60_000L))
+        assertFalse(h.due(endsAt - 15 * 60_000L + 59_999))
+        assertTrue(h.due(endsAt - 14 * 60_000L))
+        assertEquals(60_000L, h.msLeft(endsAt - 60_000L))
+        assertTrue(h.ended(endsAt)); assertFalse(h.due(endsAt))
+    }
+}
