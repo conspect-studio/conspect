@@ -362,6 +362,9 @@ struct KeyRecord {
     epoch: std::sync::Arc<()>,
     digest: Vec<u8>,
     principal: Principal,
+    /// Digest of the secret under the OAuth pepper (#1072): tells a restarted
+    /// process whether a connected app's parent key still has its secret.
+    verifier: Option<crate::oauth::Digest>,
 }
 
 /// Lock-free liveness of one exact key authorization. Only the key store
@@ -400,6 +403,20 @@ pub struct ApiKeyStore {
     /// Bumped on every authorization mutation (revoke / re-scope / role change);
     /// a realtime session that observes a higher value re-resolves its principal.
     generation: AtomicU64,
+    /// The persisted OAuth pepper, when browser sign-in is on.
+    oauth_pepper: Option<crate::oauth::MacKey>,
+}
+
+/// A connected app acts with its parent key's current authority.
+impl crate::oauth::table::Parents for ApiKeyStore {
+    fn parent(&self, key_id: &str) -> Option<crate::oauth::table::Parent> {
+        let keys = self.read_keys();
+        let record = keys.get(key_id)?;
+        Some(crate::oauth::table::Parent {
+            principal: record.principal.clone(),
+            verifier: record.verifier?,
+        })
+    }
 }
 
 impl ApiKeyStore {
@@ -410,7 +427,17 @@ impl ApiKeyStore {
             pepper: pepper.into(),
             keys: RwLock::new(HashMap::new()),
             generation: AtomicU64::new(0),
+            oauth_pepper: None,
         }
+    }
+
+    /// Keep an OAuth verifier for every key registered **after** this call
+    /// (#1072). The plaintext secret is in hand only inside
+    /// [`register`](Self::register), so set this before the first key.
+    #[must_use]
+    pub fn with_oauth_pepper(mut self, pepper: Option<crate::oauth::MacKey>) -> Self {
+        self.oauth_pepper = pepper;
+        self
     }
 
     /// Read-lock the key map, recovering the guard if a writer poisoned it. The
@@ -452,6 +479,10 @@ impl ApiKeyStore {
     pub fn register(&mut self, key_id: impl Into<String>, secret: &str, principal: Principal) {
         let key_id = key_id.into();
         let digest = self.digest(secret);
+        let verifier = self
+            .oauth_pepper
+            .as_ref()
+            .and_then(|pepper| pepper.verifier(secret));
         // Recover a poisoned lock rather than silently dropping the insert (rule 37,
         // no swallowed errors). The writers only insert/remove/reassign whole
         // `KeyRecord` values, so a guard poisoned by an unrelated prior panic still
@@ -466,6 +497,7 @@ impl ApiKeyStore {
                 KeyRecord {
                     digest,
                     principal,
+                    verifier,
                     epoch: std::sync::Arc::new(()),
                 },
             );
@@ -618,10 +650,20 @@ pub(crate) const GRANT_KEY_PREFIX: &str = "oauth:";
 /// process. Additional non-admin keys/roles are a follow-up (config-declared).
 #[must_use]
 pub fn provision_admin_keys(admin_secret: Option<String>) -> (ApiKeyStore, Option<String>) {
+    provision_admin_keys_with(admin_secret, None)
+}
+
+/// [`provision_admin_keys`] with the persisted OAuth pepper, so this key and
+/// every key registered after it can be the parent of a connected app (#1072).
+#[must_use]
+pub fn provision_admin_keys_with(
+    admin_secret: Option<String>,
+    oauth_pepper: Option<crate::oauth::MacKey>,
+) -> (ApiKeyStore, Option<String>) {
     // A per-process random pepper binds the digests to this run; it is never
     // persisted or logged. `uuid::Uuid::new_v4()` is CSPRNG-backed (getrandom).
     let pepper = uuid::Uuid::new_v4().into_bytes().to_vec();
-    let mut store = ApiKeyStore::new(pepper);
+    let mut store = ApiKeyStore::new(pepper).with_oauth_pepper(oauth_pepper);
 
     let (secret, bootstrap_token) = if let Some(secret) = admin_secret {
         (secret, None)

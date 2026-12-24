@@ -90,12 +90,15 @@ pub mod moq_provider;
 pub mod moq_startup;
 pub mod nmos;
 pub mod notify;
+pub mod oauth;
 pub mod output_routing;
 pub mod patch;
 pub mod patch_set;
 pub mod pending_actions;
 pub mod player_load;
 pub mod preview;
+#[cfg(unix)]
+pub mod private_files;
 pub mod problem;
 pub mod program_metrics;
 pub mod realtime;
