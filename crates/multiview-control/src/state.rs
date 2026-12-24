@@ -2470,6 +2470,10 @@ impl AppState {
         let claims = validator
             .validate(token, now_secs)
             .map_err(|_| crate::error::ControlError::Unauthenticated)?;
+        // The grant namespace is not a JWT subject's to claim (#1072).
+        if claims.sub.starts_with(crate::auth::GRANT_KEY_PREFIX) {
+            return Err(crate::error::ControlError::Unauthenticated);
+        }
         // The subject is the audit/authz identity; the NMOS grant for the
         // configured API maps to a role. A token granting no usable access is
         // forbidden (authenticated but unauthorized).

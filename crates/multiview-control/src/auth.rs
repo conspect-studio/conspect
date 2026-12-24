@@ -591,6 +591,11 @@ impl ApiKeyStore {
 /// declared key silently overwrite the administrator (ADR-W026).
 pub(crate) const BOOTSTRAP_ADMIN_KEY_ID: &str = "admin";
 
+/// The key-id namespace of browser sign-in grants (`oauth:<grant id>`, #1072).
+/// Audit entries, idempotency scopes and rate-limit buckets use that id, so no
+/// config key and no JWT subject may use it.
+pub(crate) const GRANT_KEY_PREFIX: &str = "oauth:";
+
 /// Build the control plane's API-key store with a bootstrap **admin** key.
 ///
 /// Secure-by-default access for the management API/UI without shipping a secret
@@ -705,6 +710,13 @@ where
             return Err(format!(
                 "api.keys[{}]: key_id is reserved for the bootstrap administrator and \
                  cannot be declared in config",
+                key.key_id
+            ));
+        }
+        if key.key_id.starts_with(GRANT_KEY_PREFIX) {
+            return Err(format!(
+                "api.keys[{}]: key ids starting {GRANT_KEY_PREFIX:?} are reserved for apps \
+                 connected by browser sign-in",
                 key.key_id
             ));
         }
@@ -948,6 +960,19 @@ mod tests {
             err.contains("dup"),
             "the error names the colliding id: {err}"
         );
+    }
+
+    #[test]
+    fn register_config_api_keys_refuses_the_grant_id_namespace() {
+        use multiview_config::{ApiKeyConfig, ApiKeyRole};
+        // `oauth:<id>` names a browser sign-in in audit entries, idempotency
+        // scopes and rate-limit buckets (#1072); a config key may not pose as one.
+        let mut store = ApiKeyStore::new(b"pepper".to_vec());
+        let keys = vec![ApiKeyConfig::new("oauth:abc", "ENV", ApiKeyRole::Viewer)];
+        let err = register_config_api_keys(&mut store, &keys, |_| Some("secret".to_owned()))
+            .expect_err("the grant namespace is reserved");
+        assert!(err.contains("oauth:"), "{err}");
+        assert!(store.principal_for_key("oauth:abc").is_none());
     }
 
     #[test]
