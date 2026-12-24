@@ -167,9 +167,11 @@ impl FakeSource {
                 assert_eq!(req.source, "cam");
                 opens.fetch_add(1, Ordering::Relaxed);
                 if !bake {
-                    return Err(bake_error.lock().unwrap().clone());
+                    return Err(bake_error.lock().unwrap().clone().into());
                 }
-                let reader = tap.subscribe().ok_or_else(|| "tap full".to_owned())?;
+                let reader = tap
+                    .subscribe()
+                    .ok_or_else(|| OpenError::Failed("tap full".to_owned()))?;
                 let clock = Arc::clone(&now);
                 let live = PassthroughLive::new(
                     PassthroughSpec {
@@ -1008,7 +1010,10 @@ fn a_wedged_passthrough_worker_falls_back_and_never_stalls_the_router() {
     let wedge = Arc::new(AtomicBool::new(false));
     let w = Arc::clone(&wedge);
     let mut hooks = src.hooks(true);
-    let mut inner = std::mem::replace(&mut hooks.open, Box::new(|_| Err(String::new())));
+    let mut inner = std::mem::replace(
+        &mut hooks.open,
+        Box::new(|_| Err(OpenError::Failed(String::new()))),
+    );
     hooks.open = Box::new(move |req| {
         let (live, status) = inner(req)?;
         let live: Box<dyn LiveEncoder> = Box::new(Wedgeable {
@@ -1073,7 +1078,7 @@ fn a_wedged_passthrough_open_never_stalls_the_router() {
     let hooks = PassHooks {
         open: Box::new(move |_| {
             let _ = wait.lock().unwrap().recv(); // never returns while the test runs
-            Err("unreachable".to_owned())
+            Err(OpenError::Failed("unreachable".to_owned()))
         }),
         traits: Arc::new(|id: &str| (id == "cam").then(traits)),
     };

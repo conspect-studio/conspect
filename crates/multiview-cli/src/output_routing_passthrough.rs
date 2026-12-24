@@ -105,7 +105,9 @@ pub struct PassRequest {
 /// Opens a passthrough key (subscribes the source's tap, bakes the format
 /// slate) on the `routing-open` thread.
 pub type PassOpenFn = Box<
-    dyn FnMut(&PassRequest) -> Result<(Box<dyn LiveEncoder>, Arc<PassthroughStatus>), String>
+    dyn FnMut(
+            &PassRequest,
+        ) -> Result<(Box<dyn LiveEncoder>, Arc<PassthroughStatus>), super::OpenError>
         + Send,
 >;
 

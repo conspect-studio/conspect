@@ -55,10 +55,12 @@ pub fn load_gpu_sample() -> Option<Arc<Vec<GpuMetrics>>> {
 /// Whether `extra` new encodes fit the latest GPU sample (ADR-0122).
 ///
 /// No sample, an empty GPU list, a missing session count, or a missing
-/// ceiling is not proof the encoder is full: the open result stands. The
-/// encode does not fit only when every GPU that reports a session count is
-/// at a known ceiling, or would pass that ceiling if these encodes opened.
-/// One GPU with room, or with no ceiling, is enough.
+/// ceiling is not proof the encoder is full. Current drivers report no
+/// session ceiling, so this admits, and the open stands: the driver refuses
+/// a full encoder and that refusal is capacity (ADR-0122). The encode does
+/// not fit only when every GPU that reports a session count is at a known
+/// ceiling, or would pass that ceiling if these encodes opened. One GPU
+/// with room, or with no ceiling, is enough.
 #[must_use]
 pub fn gpu_encode_fits(extra: usize) -> bool {
     let Some(gpus) = load_gpu_sample() else {

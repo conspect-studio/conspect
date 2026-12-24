@@ -378,7 +378,11 @@ pub struct PlanCost {
     pub sessions_max: Option<usize>,
     /// `true` when the latest GPU sample shows every reporting GPU at its
     /// encoder ceiling. `false` when there is no sample, no ceiling, or a
-    /// GPU with room. The open result stands when this is `false`.
+    /// GPU with room.
+    ///
+    /// Current drivers report no session ceiling, so this stays `false` and
+    /// the plan admits. The open is the refusal: the driver answers a full
+    /// encoder, and that answer is `refused:capacity` (ADR-0122).
     pub encoder_full: bool,
     /// `true` when the take starts a new layout canvas (+1 aux canvas).
     pub needs_aux_canvas: bool,

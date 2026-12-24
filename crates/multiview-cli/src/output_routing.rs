@@ -1499,17 +1499,36 @@ impl OpenError {
     /// The operator sentence for a GPU encoder that has no free session.
     /// The same words as [`multiview_control::output_routing::GPU_ENCODER_FULL`].
     pub const GPU_FULL: &'static str = multiview_control::output_routing::GPU_ENCODER_FULL;
+
+    /// An NVENC open that the driver refused for lack of a session.
+    ///
+    /// `FFmpeg` maps `NV_ENC_ERR_OUT_OF_MEMORY` to `Cannot allocate memory` and
+    /// `NV_ENC_ERR_NO_ENCODE_DEVICE` to `Generic error in an external library`.
+    /// `OpenError::classify` matches those two strings.
+    /// Those two strings are the driver's own refusal. A missing codec, a lost
+    /// device, or a bad setting does not contain them, so it stays a failed
+    /// open. The NVML session ceiling is not used: current drivers report none.
+    #[must_use]
+    pub fn classify(reason: &str) -> Self {
+        if reason.contains("Cannot allocate memory")
+            || reason.contains("Generic error in an external library")
+        {
+            Self::GpuFull
+        } else {
+            Self::Failed(reason.to_owned())
+        }
+    }
 }
 
 impl From<String> for OpenError {
     fn from(reason: String) -> Self {
-        Self::Failed(reason)
+        Self::classify(&reason)
     }
 }
 
 impl From<&str> for OpenError {
     fn from(reason: &str) -> Self {
-        Self::Failed(reason.to_owned())
+        Self::classify(reason)
     }
 }
 
@@ -5687,14 +5706,18 @@ fn spawn_opener(
                 if let Some(pass) = req.passthrough.as_ref() {
                     let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         pass_open.as_mut().map_or_else(
-                            || Err("no passthrough opener".to_owned()),
+                            || Err(OpenError::Failed("no passthrough opener".to_owned())),
                             |open| open(pass),
                         )
                     }))
-                    .unwrap_or_else(|_| Err("passthrough open panicked".to_owned()));
+                    .unwrap_or_else(|_| {
+                        Err(OpenError::Failed("passthrough open panicked".to_owned()))
+                    });
                     let (encoder, status) = match opened {
                         Ok((encoder, status)) => (Ok(encoder), Some(status)),
-                        Err(e) => (Err(OpenError::Failed(e)), None),
+                        // A full GPU stays GpuFull. The clock maps only that
+                        // variant to a capacity refusal (ADR-0122).
+                        Err(error) => (Err(error), None),
                     };
                     if open_res_tx
                         .send(OpenResult {

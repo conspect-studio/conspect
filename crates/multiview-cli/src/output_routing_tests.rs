@@ -3350,6 +3350,43 @@ fn three_callers_open_while_the_encoder_has_room_and_the_next_is_refused() {
     assert_eq!(x.r.dynamic.len(), 3, "the refused open added no key");
 }
 
+/// The driver names a full encoder in the open error. Current drivers report
+/// no session ceiling, so that text is the capacity decision (ADR-0122). A
+/// missing codec uses neither string and stays encoder-not-ready.
+#[test]
+fn the_drivers_own_refusal_is_capacity_and_a_missing_codec_is_not() {
+    let memory = "failed to open encoder: Cannot allocate memory";
+    let device = "failed to open encoder: Generic error in an external library";
+    let missing = "failed to open encoder: codec not found";
+    assert_eq!(OpenError::classify(memory), OpenError::GpuFull);
+    assert_eq!(OpenError::classify(device), OpenError::GpuFull);
+    assert!(matches!(OpenError::classify(missing), OpenError::Failed(_)));
+    // The same words through the opener's string boundary.
+    assert_eq!(OpenError::from(memory.to_owned()), OpenError::GpuFull);
+
+    let reason = Arc::new(memory.to_owned());
+    let open: OpenFn = Box::new(move |_| Err(OpenError::classify(&reason)));
+    let mut x = harness(1, 6, Some(open));
+    x.h.try_take(take("cast", 0, src())).unwrap();
+    let mut refused = None;
+    for t in 0..80 {
+        x.tick(t);
+        refused = x
+            .results()
+            .into_iter()
+            .find(|r| *r == TakeResult::Refused(RefuseReason::Capacity));
+        if refused.is_some() {
+            break;
+        }
+    }
+    assert!(
+        refused.is_some(),
+        "the driver's out-of-memory answer is capacity, got {:?}",
+        x.results()
+    );
+    assert!(x.r.dynamic.is_empty(), "the refused open added no key");
+}
+
 #[test]
 fn the_plan_counts_a_lingering_encoder_as_plus_zero() {
     use multiview_control::output_routing::{OutputRouting, RoutedFeed};

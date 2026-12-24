@@ -9673,7 +9673,7 @@ fn reformat_opener(
         cfg.audio = None;
         let slot = gate.reserve(&cfg)?;
         let encoder = VideoRenditionEncoder::new(&cfg)
-            .map_err(|e| crate::output_routing::OpenError::Failed(e.to_string()))?;
+            .map_err(|e| crate::output_routing::OpenError::classify(&e.to_string()))?;
         let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(PipelineVideoWorker {
             encoder,
             pictures: None,
@@ -9824,24 +9824,27 @@ fn passthrough_opener(
     use multiview_ffmpeg::idr::CodecKind;
     let mut slates = crate::passthrough_live::SlateCache::default();
     Box::new(move |req| {
-        let cfg = configs
-            .get(req.settings)
-            .ok_or_else(|| "unknown rendition settings".to_owned())?;
-        let tap = crate::passthrough_tap::lookup(&req.source)
-            .ok_or_else(|| "source has no compressed tap".to_owned())?;
+        let cfg = configs.get(req.settings).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("unknown rendition settings".to_owned())
+        })?;
+        let tap = crate::passthrough_tap::lookup(&req.source).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("source has no compressed tap".to_owned())
+        })?;
         let codec = match req.slot.codec {
             multiview_output::passthrough::match_rules::PassCodec::H264 => CodecKind::H264,
             multiview_output::passthrough::match_rules::PassCodec::Hevc => CodecKind::Hevc,
-            _ => return Err("slot codec has no passthrough".to_owned()),
+            _ => {
+                return Err(crate::output_routing::OpenError::Failed(
+                    "slot codec has no passthrough".to_owned(),
+                ))
+            }
         };
-        let slate = slates.get_or_bake(req.settings, codec, || {
-            // Only a cold bake needs a slot. Release after the encoder closes.
-            let _slot = gate.reserve(cfg).map_err(|error| match error {
-                crate::output_routing::OpenError::GpuFull => {
-                    crate::output_routing::OpenError::GPU_FULL.to_owned()
-                }
-                crate::output_routing::OpenError::Failed(reason) => reason,
-            })?;
+        // A cached slate opens nothing. A cold bake reserves first, so a
+        // full GPU is capacity before the cache stores the slate.
+        let slate = if let Some(slate) = slates.recall(req.settings, codec) {
+            slate
+        } else {
+            let _slot = gate.reserve(cfg)?;
             let black = Nv12Image::solid(
                 cfg.width,
                 cfg.height,
@@ -9850,13 +9853,16 @@ fn passthrough_opener(
                 128,
                 multiview_core::color::ColorInfo::default(),
             )
-            .map_err(|e| e.to_string())?;
-            crate::passthrough_live::bake_slate(cfg, &black, codec)
+            .map_err(|e| crate::output_routing::OpenError::Failed(e.to_string()))?;
+            let baked = crate::passthrough_live::bake_slate(cfg, &black, codec)
+                .map_err(|reason| crate::output_routing::OpenError::classify(&reason))?;
+            slates.store(req.settings, codec, baked)
+        };
+        let reader = tap.tap().subscribe().ok_or_else(|| {
+            crate::output_routing::OpenError::Failed(
+                "the source's tap has no free consumer".to_owned(),
+            )
         })?;
-        let reader = tap
-            .tap()
-            .subscribe()
-            .ok_or_else(|| "the source's tap has no free consumer".to_owned())?;
         let origin = Arc::clone(&origin);
         let now: crate::passthrough_live::NowNs = Box::new(move || {
             origin
@@ -9875,7 +9881,7 @@ fn passthrough_opener(
             &slate,
             now,
         )
-        .ok_or_else(|| "empty slate".to_owned())?
+        .ok_or_else(|| crate::output_routing::OpenError::Failed("empty slate".to_owned()))?
         .with_matcher(
             req.slot.clone(),
             Box::new(move || traits_tap.stream().map(|s| s.traits.clone())),
@@ -10168,7 +10174,7 @@ fn live_opener(
             Some((encoder, pictures)) => (encoder, Some(Arc::downgrade(&pictures))),
             None => (
                 VideoRenditionEncoder::new(cfg)
-                    .map_err(|e| crate::output_routing::OpenError::Failed(e.to_string()))?,
+                    .map_err(|e| crate::output_routing::OpenError::classify(&e.to_string()))?,
                 None,
             ),
         };
