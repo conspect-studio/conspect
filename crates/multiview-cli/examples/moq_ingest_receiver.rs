@@ -11,7 +11,12 @@
 //! Environment (all optional):
 //! * `MOQ_RECEIVER_BIND`: QUIC bind, default `[::]:4443` (an emulator reaches
 //!   the host at `10.0.2.2`).
-//! * `MOQ_RECEIVER_HTTP`: lease-route bind, default `[::]:4445`.
+//! * `MOQ_RECEIVER_HTTP`: lease-route bind (plain HTTP), default `[::]:4445`.
+//! * `MOQ_RECEIVER_HTTPS`: lease-route bind over TLS with the SAME
+//!   certificate as QUIC (the `cert_sha256` in `READY`), default `[::]:4446`;
+//!   `off` disables it. For a client that refuses cleartext (Android): pin
+//!   that hash. TLS is terminated here and piped to the plain listener, so
+//!   the routes are byte-for-byte the same.
 //! * `MOQ_RECEIVER_HOST`: the host name or IP leases point at (default
 //!   `localhost`; an emulator wants `10.0.2.2`). Also a certificate SAN.
 //! * `MOQ_RECEIVER_SOURCES`: comma-separated source ids, default `phone`.
@@ -89,6 +94,42 @@ fn app_state() -> (
     (state, rx)
 }
 
+/// Accept TLS on `listener` and pipe each connection's plaintext to the
+/// lease routes at `plain` (loopback). Example-only: the routes then see a
+/// loopback peer, so per-IP limits count every HTTPS client as one.
+async fn terminate_tls(
+    listener: tokio::net::TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    plain: SocketAddr,
+) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let upstream = SocketAddr::new(
+        if plain.is_ipv6() {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        },
+        plain.port(),
+    );
+    loop {
+        let Ok((tcp, _)) = listener.accept().await else {
+            continue;
+        };
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let handshake =
+                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await;
+            let Ok(Ok(mut tls)) = handshake else {
+                return;
+            };
+            let Ok(mut inner) = tokio::net::TcpStream::connect(upstream).await else {
+                return;
+            };
+            let _ = tokio::io::copy_bidirectional(&mut tls, &mut inner).await;
+        });
+    }
+}
+
 struct Tracker {
     source: String,
     session: u64,
@@ -115,6 +156,7 @@ async fn main() {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
+    let tls_lease_bind = env("MOQ_RECEIVER_HTTPS", "[::]:4446");
     let secs: Option<u64> = std::env::var("MOQ_RECEIVER_SECS")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -144,17 +186,22 @@ async fn main() {
         use sha2::Digest;
         hex(&sha2::Sha256::digest(cert.der()))
     };
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![cert.der().clone()],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-    )
-    .unwrap();
+    let server_tls = || {
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap()
+    };
+    let tls = server_tls();
+    let mut lease_tls = server_tls();
+    lease_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     let hub = Arc::new(IngestHub::new(
         sources
@@ -255,8 +302,20 @@ async fn main() {
             .unwrap();
     }
 
+    let tls_lease_addr = if tls_lease_bind == "off" {
+        None
+    } else {
+        let bind: SocketAddr = tls_lease_bind.parse().expect("MOQ_RECEIVER_HTTPS");
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .expect("bind HTTPS");
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(terminate_tls(listener, Arc::new(lease_tls), http_addr));
+        Some(addr)
+    };
+    let tls_lease_shown = tls_lease_addr.map_or("off".to_owned(), |a| a.to_string());
     println!(
-        "READY http={http_addr} quic={quic_addr} host={host} cert_sha256={fingerprint} sources={} token={token}",
+        "READY https={tls_lease_shown} http={http_addr} quic={quic_addr} host={host} cert_sha256={fingerprint} sources={} token={token}",
         sources.join(",")
     );
     eprintln!(
