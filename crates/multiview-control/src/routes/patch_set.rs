@@ -244,24 +244,18 @@ fn encoder_key(state: &AppState, config_id: &str, feed: &RoutedFeed) -> String {
         )
 }
 
-/// Whether a set's `delta` new encoders fit `principal`'s cap (when the
-/// engine reports it) and the global sessions `(in_use, max)`.
-fn delta_fits(
-    state: &AppState,
-    principal: &Principal,
-    delta: usize,
-    global: Option<(usize, usize)>,
-) -> bool {
+/// Whether a set's `delta` new encoders fit the latest GPU sample (ADR-0122).
+/// A shared set (`delta == 0`) always fits. No routing control, and a sample
+/// that cannot prove the encoder is full, admits. There is no per-caller cap.
+fn delta_fits(state: &AppState, principal: &Principal, delta: usize) -> bool {
+    let _ = principal;
     if delta == 0 {
         return true;
     }
-    let mine = state
+    state
         .output_routing
         .as_ref()
-        .and_then(|c| c.routing.principal_sessions(&principal.key_id))
-        .is_none_or(|p| p.held.saturating_add(delta) <= p.max);
-    let all = global.is_none_or(|(in_use, max)| in_use.saturating_add(delta) <= max);
-    mine && all
+        .is_none_or(|c| c.routing.encode_fits(delta))
 }
 
 /// `POST /patch/plan` for a set (after role, count, layout reads and
@@ -308,7 +302,6 @@ pub(crate) fn plan_set(
     }
     let mut encoders: Vec<String> = Vec::new();
     let mut writers = std::collections::BTreeMap::new();
-    let mut global = None;
     for (sub, patch) in &shaped.outputs {
         let layout = patch.video.as_ref().and_then(|v| layout_for(v, layouts));
         let slot = match super::patch_output::plan(state, principal, sub, patch, layout)? {
@@ -323,7 +316,7 @@ pub(crate) fn plan_set(
             {
                 writers.insert(id.clone(), history.bytes);
             }
-            if let Some(cost) = member.cost.as_ref().filter(|c| c.new_encoders == 1) {
+            if let Some(_cost) = member.cost.as_ref().filter(|c| c.new_encoders == 1) {
                 let feed = slot.feed.as_ref();
                 let output = output_of(state, &patch.output)?;
                 if let (Some(feed), Some(output)) = (feed, output) {
@@ -332,19 +325,13 @@ pub(crate) fn plan_set(
                         encoders.push(key);
                     }
                 }
-                if let (Some(in_use), Some(max)) = (cost.sessions_in_use, cost.sessions_max) {
-                    global = Some((in_use, max));
-                }
             }
             planned.push((xp.clone(), member.clone()));
-        }
-        if global.is_none() {
-            global = live_sessions(state);
         }
     }
     let delta = encoders.len();
     let history = set_history(state, &writers);
-    let fits = delta_fits(state, principal, delta, global) && history.is_none_or(|h| h.fits);
+    let fits = delta_fits(state, principal, delta) && history.is_none_or(|h| h.fits);
     can_take &= fits;
     // Request order.
     let mut crosspoints = Vec::with_capacity(req.crosspoints.len());
@@ -406,12 +393,6 @@ pub struct SetPlan {
     pub set: SetCost,
 }
 
-/// The global live sessions from the routing readback.
-fn live_sessions(state: &AppState) -> Option<(usize, usize)> {
-    let live = state.output_routing.as_ref()?.routing.snapshot()?;
-    Some((live.sessions_in_use, live.sessions_max))
-}
-
 /// One output member after existence and its plan gate.
 struct ReadyOutput {
     api_id: String,
@@ -430,7 +411,6 @@ fn ready_output(
     principal: &Principal,
     patch: &OutputPatch,
     layouts: &[LayoutRead],
-    global: &mut Option<(usize, usize)>,
 ) -> ControlResult<Result<ReadyOutput, Response>> {
     let Some(control) = state.output_routing.as_ref() else {
         return Ok(Err(routing_unavailable()));
@@ -480,11 +460,11 @@ fn ready_output(
     };
     let cost = match control.routing.plan(&config_id, video) {
         Ok(cost) if cost.fits() => cost,
-        Ok(cost) => {
+        Ok(_cost) => {
             return Ok(Err(refusal_problem(
                 409,
                 "capacity",
-                capacity_text(principal, cost.sessions_in_use, cost.sessions_max),
+                capacity_text(principal),
             )))
         }
         Err(PlanRefusal::SwitcherRequired) => {
@@ -517,7 +497,6 @@ fn ready_output(
             )))
         }
     };
-    *global = Some((cost.sessions_in_use, cost.sessions_max));
     Ok(Ok(ReadyOutput {
         api_id: patch.output.clone(),
         new_encoder: cost
@@ -614,9 +593,8 @@ pub(crate) fn take_set(
         });
     }
     let mut outputs = Vec::with_capacity(shaped.outputs.len());
-    let mut global = None;
     for (_, patch) in &shaped.outputs {
-        match ready_output(state, principal, patch, layouts, &mut global)? {
+        match ready_output(state, principal, patch, layouts)? {
             Ok(ready) => outputs.push(ready),
             Err(response) => return Ok(Err(response)),
         }
@@ -675,32 +653,20 @@ pub(crate) fn take_set(
         }
     };
     // The set's NEW encoder delta (members with one encoder identity share
-    // one) against the principal's cap and the global sessions (rule 1).
+    // one) against the latest GPU sample (ADR-0122). No per-caller cap.
     let mut encoders: Vec<&String> = Vec::new();
     for key in outputs.iter().filter_map(|o| o.new_encoder.as_ref()) {
         if !encoders.contains(&key) {
             encoders.push(key);
         }
     }
-    if global.is_none() {
-        global = live_sessions(state);
-    }
-    if !delta_fits(state, principal, encoders.len(), global) {
+    if !delta_fits(state, principal, encoders.len()) {
         // The charge guard drops here and refunds: this set never reaches
         // the engine.
-        let (in_use, max) = global.unwrap_or((0, 0));
         return Ok(Err(refusal_problem(
             409,
             "capacity",
-            if principal.is_global() {
-                format!(
-                    "This set needs {} new encoders; the encoder budget does not fit them \
-                     ({in_use} of {max} sessions in use, or the caller's own cap)",
-                    encoders.len()
-                )
-            } else {
-                capacity_text(principal, in_use, max)
-            },
+            capacity_text(principal),
         )));
     }
     // The key record and the pending slot in one atomic reservation,

@@ -5,8 +5,8 @@
 //! tick). Then the router opens a **passthrough candidate** for (source,
 //! output): a [`crate::passthrough_live::PassthroughLive`] key opened and
 //! slate-baked on the `routing-open` thread, fed one tick per Program tick
-//! like any live key, never charged to `max_encoders` or a principal (its
-//! own cap is [`MAX_PASSTHROUGH_KEYS`]). Once the key's own meter passes the
+//! like any live key, never an encoder session (its own cap is
+//! [`MAX_PASSTHROUGH_KEYS`]). Once the key's own meter passes the
 //! shared match rules (`evaluate`, at least 10 s of history), the router lets
 //! the key start a run and asks the dispatcher for an ordinary unforced move
 //! whose gate is the run-start strict IDR. The encoded key then has no
@@ -15,7 +15,7 @@
 //! Faults: when the key bridges to its slate while an output reads it, the
 //! router moves that output onto an on-demand picture bridge (the encoded
 //! source key, reused or opened against the principal that patched the
-//! output; at cap it stays on the slate and says so). The key is held off
+//! output; a full open queue leaves it on the slate and says so). The key is held off
 //! runs while the output is away and is let back once its probe shows 30
 //! (or, after a parameter change, 300) on-time ticks and it still matches;
 //! the move back lands at the next run-start IDR.
@@ -42,8 +42,7 @@ use crate::passthrough_live::{PassthroughState, PassthroughStatus};
 use crate::rendition_dispatch::{DtsTimeBase, RenditionDispatcher};
 use crate::rendition_workers::{BakedTick, OfferRejection, RenditionWorker};
 
-/// Passthrough keys open at once (#344 D2b). They hold no encoder session,
-/// so they are not counted against `routing.max_encoders`.
+/// Passthrough keys open at once (#344 D2b). They hold no encoder session.
 pub const MAX_PASSTHROUGH_KEYS: usize = 8;
 
 /// Passthrough candidates one principal's takes may hold at once (review
@@ -611,7 +610,7 @@ impl OutputRouter {
     pub(super) fn passthrough_opened(
         &mut self,
         id: u64,
-        encoder: Result<Box<dyn LiveEncoder>, String>,
+        encoder: Result<Box<dyn LiveEncoder>, super::OpenError>,
         status: Option<Arc<PassthroughStatus>>,
         tick: u64,
         dispatcher: &mut RenditionDispatcher,
@@ -635,7 +634,11 @@ impl OutputRouter {
                 self.pass_open_failed(pos, "passthrough key without status");
                 return;
             }
-            (Err(e), _) => {
+            (Err(super::OpenError::GpuFull), _) => {
+                self.pass_open_failed(pos, super::OpenError::GPU_FULL);
+                return;
+            }
+            (Err(super::OpenError::Failed(e)), _) => {
                 self.pass_open_failed(pos, &e);
                 return;
             }
@@ -1191,12 +1194,10 @@ impl OutputRouter {
                         .dynamic
                         .iter()
                         .any(|d| d.key == key && d.principal != principal && !d.reformat);
-                    if unheld && foreign && !self.adoption_fits(&principal) {
-                        self.bridge_refused(pos, tick);
-                        return;
-                    }
-                    // Clears the linger; an adoption also re-attributes the
-                    // key and marks the holdings changed (#308).
+                    // An unheld foreign linger is +0 encoders (ADR-0122): the
+                    // adoption does not open, so a caller count cannot
+                    // refuse it. Clears the linger; an adoption also
+                    // re-attributes the key and marks the holdings changed.
                     let adopt = (unheld && foreign).then_some(principal.as_str());
                     self.adopt_key(key, adopt);
                     let warm = self.dynamic.iter().any(|d| d.key == key && d.seen_event);
@@ -1207,12 +1208,7 @@ impl OutputRouter {
                     }
                     return;
                 }
-                while !self.has_capacity(&principal) {
-                    if !self.close_oldest_linger(dispatcher, None) {
-                        break;
-                    }
-                }
-                if !self.has_capacity(&principal) {
+                if !self.has_capacity() {
                     self.bridge_refused(pos, tick);
                     return;
                 }
@@ -1267,14 +1263,6 @@ impl OutputRouter {
             k.status.allow_runs_from(0);
         }
         self.dirty = true;
-    }
-
-    /// Whether `principal` may take one more encoder session by adopting a
-    /// lingering key (it does not grow the global count).
-    fn adoption_fits(&self, principal: &str) -> bool {
-        // The canonical accounting (review R2-A-2): live keys, opens in
-        // flight and the principal's sets' unissued reservations.
-        self.principal_held(principal) < self.cfg.max_per_principal
     }
 
     /// A forced move onto the warm bridge `key` (an IDR within the floor).

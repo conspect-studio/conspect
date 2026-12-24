@@ -21,8 +21,8 @@ use multiview_control::output_routing::{
 
 use crate::output_routing::{
     FallbackReason, OutputRoutingHandle, OutputRoutingSlot, OutputTake, ReformatRefusal,
-    RefuseReason, SubtitleRepoint, TakeOutcome, TakeResult, TakeSet, DEFAULT_MAX_ENCODERS,
-    MAX_SET_MEMBERS, MAX_TAKE_ID_BYTES,
+    RefuseReason, SubtitleRepoint, TakeOutcome, TakeResult, TakeSet, MAX_SET_MEMBERS,
+    MAX_TAKE_ID_BYTES,
 };
 use crate::routing_audio::AudioChoice;
 use crate::routing_aux::PictureBus;
@@ -263,7 +263,6 @@ const RELAY_CAPACITY: usize = 64;
 pub struct OutputRoutingAdapter {
     slot: OutputRoutingSlot,
     windows: Option<crate::output_window_registry::WindowSubscriptionSlot>,
-    max_encoders: usize,
     outcome_tx: SyncSender<OutputOutcome>,
     outcome_rx: Mutex<Option<Receiver<OutputOutcome>>>,
     /// The handle whose outcome stream the pump already took.
@@ -285,7 +284,6 @@ impl OutputRoutingAdapter {
         Self {
             slot,
             windows: None,
-            max_encoders: DEFAULT_MAX_ENCODERS,
             outcome_tx,
             outcome_rx: Mutex::new(Some(outcome_rx)),
             pumped: Mutex::new(None),
@@ -474,10 +472,14 @@ impl OutputRouting for OutputRoutingAdapter {
         }
         let shared = *feed == RoutedFeed::Program
             || carried_by_live_key(&handle, &snapshot, run_output, feed);
+        let needs_encoder = !shared;
         Ok(PlanCost {
-            needs_encoder: !shared,
+            needs_encoder,
             sessions_in_use: handle.sessions_in_use(&snapshot),
-            sessions_max: self.max_encoders,
+            sessions_max: crate::system_metrics::sampled_encoder_ceiling(),
+            // A shared encode is +0 and fits even when the sample is full.
+            // A missing sample, or a sample with no ceiling, is not full.
+            encoder_full: needs_encoder && !self.encode_fits(1),
             needs_aux_canvas,
         })
     }
@@ -852,10 +854,11 @@ impl OutputRouting for OutputRoutingAdapter {
             .iter()
             .find(|(p, _)| p == principal)
             .map_or(0, |(_, held)| *held);
-        Some(PrincipalSessions {
-            held,
-            max: snapshot.max_per_principal,
-        })
+        Some(PrincipalSessions { held, max: None })
+    }
+
+    fn encode_fits(&self, extra: usize) -> bool {
+        crate::system_metrics::gpu_encode_fits(extra)
     }
 
     fn snapshot(&self) -> Option<RoutingLive> {
@@ -967,7 +970,7 @@ impl OutputRoutingAdapter {
             outputs,
             encoders: snapshot.video_keys,
             sessions_in_use: handle.sessions_in_use(&snapshot),
-            sessions_max: self.max_encoders,
+            sessions_max: crate::system_metrics::sampled_encoder_ceiling(),
             dropped_ticks: snapshot.dropped_aux_ticks,
             passthrough: {
                 let p = snapshot.passthrough;

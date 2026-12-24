@@ -20,13 +20,92 @@
 //! feature is on, else the always-compiled
 //! [`NullLoadPoller`](multiview_hal::NullLoadPoller)).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use multiview_framestore::SwapCell;
 
 use multiview_control::EngineStateSnapshot;
 use multiview_engine::{EnginePublisher, StopSignal};
 use multiview_events::{Event, GpuMetrics, GpuVendor, SystemMetrics};
 use multiview_hal::{DeviceLoad, LoadSource, SelfShare, Vendor};
+
+/// The latest GPU list from the metrics task (ADR-0122). The plan loads it.
+/// The output clock does not. Empty until the first sample: a missing sample
+/// admits, and the open result stands.
+pub type GpuSampleSlot = Arc<SwapCell<Option<Arc<Vec<GpuMetrics>>>>>;
+
+fn gpu_sample_slot() -> &'static GpuSampleSlot {
+    static SLOT: OnceLock<GpuSampleSlot> = OnceLock::new();
+    SLOT.get_or_init(|| Arc::new(SwapCell::empty()))
+}
+
+/// Store the latest GPU list. The metrics task calls this after each sample.
+/// A plan that loads before the first store sees no sample and admits.
+pub fn store_gpu_sample(gpus: Vec<GpuMetrics>) {
+    gpu_sample_slot().store(Some(Arc::new(gpus)));
+}
+
+/// The latest GPU list, if a sample has been stored. Never calls NVML.
+#[must_use]
+pub fn load_gpu_sample() -> Option<Arc<Vec<GpuMetrics>>> {
+    gpu_sample_slot().load()
+}
+
+/// Whether `extra` new encodes fit the latest GPU sample (ADR-0122).
+///
+/// No sample, an empty GPU list, a missing session count, or a missing
+/// ceiling is not proof the encoder is full: the open result stands. The
+/// encode does not fit only when every GPU that reports a session count is
+/// at a known ceiling, or would pass that ceiling if these encodes opened.
+/// One GPU with room, or with no ceiling, is enough.
+#[must_use]
+pub fn gpu_encode_fits(extra: usize) -> bool {
+    let Some(gpus) = load_gpu_sample() else {
+        return true;
+    };
+    gpu_list_fits(&gpus, extra)
+}
+
+/// The sampled encoder ceiling, when any GPU reported one. The smallest
+/// known ceiling, so the readback does not claim a larger cap. `None` when
+/// the driver reported none — not a stand-in for 6.
+#[must_use]
+pub fn sampled_encoder_ceiling() -> Option<usize> {
+    let gpus = load_gpu_sample()?;
+    gpus.iter()
+        .filter_map(|gpu| gpu.encoder_session_ceiling)
+        .min()
+        .map(|ceiling| usize::try_from(ceiling).unwrap_or(usize::MAX))
+}
+
+/// Pure form of [`gpu_encode_fits`] for a sample the caller already holds.
+#[must_use]
+pub fn gpu_list_fits(gpus: &[GpuMetrics], extra: usize) -> bool {
+    if extra == 0 || gpus.is_empty() {
+        return true;
+    }
+    let mut saw_count = false;
+    for gpu in gpus {
+        let Some(sessions) = gpu.encoder_sessions else {
+            continue;
+        };
+        saw_count = true;
+        let Some(ceiling) = gpu.encoder_session_ceiling else {
+            return true;
+        };
+        let used = u64::from(sessions);
+        let room = u64::from(ceiling);
+        let add = u64::try_from(extra).unwrap_or(u64::MAX);
+        if used.saturating_add(add) <= room {
+            return true;
+        }
+    }
+    // Every GPU that reported a count is at (or past) its ceiling: the
+    // encode does not fit. A sample that reported no count cannot prove
+    // the encoder is full, so it admits.
+    !saw_count
+}
 
 /// The system-metrics sampling period: 750 ms ≈ 1.3 Hz — inside the ADR-0017
 /// ~1-4 Hz envelope and matching the "conflated, a couple of samples a second"
@@ -494,6 +573,9 @@ pub(crate) async fn run(
             fps,
             hz,
         );
+        // The plan reads this slot. The clock does not, and this task does
+        // not call NVML a second time (ADR-0122).
+        store_gpu_sample(metrics.gpus.clone());
         // Non-blocking, drop-oldest: never awaits a subscriber (invariant #10).
         publisher.publish_event(Event::SystemMetrics(metrics));
     }

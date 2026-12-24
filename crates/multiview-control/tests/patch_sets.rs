@@ -164,8 +164,11 @@ struct FakeState {
     offered: Vec<OutputTakeSet>,
     /// The set mailbox is full.
     busy: bool,
-    /// Encoder sessions held per principal (cap 2).
+    /// Encoder sessions held per principal. Attribution only: it does not
+    /// refuse a set (ADR-0122).
     held: HashMap<String, usize>,
+    /// The latest GPU sample says the encoder is full.
+    encoder_full: bool,
     /// The fake engine's bounded set mailbox (never drained).
     mailbox_cap: usize,
 }
@@ -196,10 +199,12 @@ impl Fake {
 
 impl OutputRouting for Fake {
     fn plan(&self, _output: &str, feed: &RoutedFeed) -> Result<PlanCost, PlanRefusal> {
+        let full = self.state.lock().unwrap().encoder_full;
         Ok(PlanCost {
             needs_encoder: *feed != RoutedFeed::Program,
             sessions_in_use: 1,
-            sessions_max: 6,
+            sessions_max: None,
+            encoder_full: full,
             needs_aux_canvas: false,
         })
     }
@@ -233,7 +238,7 @@ impl OutputRouting for Fake {
             .get(principal)
             .copied()
             .unwrap_or(0);
-        Some(PrincipalSessions { held, max: 2 })
+        Some(PrincipalSessions { held, max: None })
     }
     /// The engine's encoder-sharing identity: the feed and the output's
     /// encoder settings. Every output has the same format; output-2 alone
