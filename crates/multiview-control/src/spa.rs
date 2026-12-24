@@ -11,6 +11,9 @@
 //! * a `GET` whose path maps to an embedded asset returns that asset with its
 //!   guessed `Content-Type` (and a long immutable cache for the content-hashed
 //!   `/assets/*` bundles Vite emits);
+//! * a `GET` in a machine namespace ([`MACHINE_NAMESPACES`]) that no route or
+//!   asset matched is a `404`: an API, NMOS, MCP or discovery client must never
+//!   read the UI's HTML as a successful answer;
 //! * any other `GET` returns `index.html` (HTTP 200) so the client-side router
 //!   (`BrowserRouter`, HTML5 history) owns deep links like `/layouts/new`;
 //! * a non-`GET` unmatched request is a genuine `404` (the SPA only serves
@@ -145,6 +148,18 @@ fn lookup(key: &str) -> Option<(bytes::Bytes, [u8; 32])> {
 
 /// The SPA index document, served for client-routed paths.
 const INDEX_HTML: &str = "index.html";
+
+/// First path segments that belong to machine clients, never to the client-side
+/// router. RFC 9728/8414 discovery probes `/.well-known/oauth-*`: a `200` there
+/// makes an MCP client believe that an authorization server exists.
+const MACHINE_NAMESPACES: [&str; 4] = [".well-known", "api", "mcp", "x-nmos"];
+
+/// Whether an asset key lies in one of the [`MACHINE_NAMESPACES`].
+fn is_machine_path(key: &str) -> bool {
+    key.split('/')
+        .next()
+        .is_some_and(|first| MACHINE_NAMESPACES.contains(&first))
+}
 
 /// Normalize a request path to an embedded-asset key: strip the leading `/`, and
 /// map the site root to `index.html`.
@@ -361,8 +376,9 @@ pub async fn spa_fallback(method: Method, uri: Uri, headers: HeaderMap) -> Respo
 
     // A missing hashed bundle is a real 404 (a stale tab asking for a
     // previous build's chunk must fail loudly, not get index.html as
-    // JavaScript); everything else is a client-side route.
-    if key.starts_with("assets/") {
+    // JavaScript), and so is an unknown machine path; everything else is a
+    // client-side route.
+    if key.starts_with("assets/") || is_machine_path(key) {
         return StatusCode::NOT_FOUND.into_response();
     }
 

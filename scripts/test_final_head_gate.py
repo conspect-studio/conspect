@@ -257,6 +257,40 @@ class GateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, reason):
                 gate.targeted_command(argv)
 
+    def test_only_the_listed_standalone_crates_may_be_named_by_manifest(self):
+        for manifest in gate.STANDALONE_MANIFESTS:
+            self.assertTrue((gate.ROOT / manifest).is_file(), manifest)
+            # Its output is sampled like every other target of this worktree.
+            self.assertIn((gate.ROOT / manifest).parent / 'target', gate.target_directories())
+            for argv in (['cargo', 'test', '--manifest-path', manifest, '--', '--test-threads=1'],
+                         ['cargo', 'clippy', f'--manifest-path={manifest}', '--all-targets']):
+                self.assertEqual(gate.targeted_command(argv), argv)
+        good = gate.STANDALONE_MANIFESTS[0]
+        for options in (['--manifest-path'], ['--manifest-path='],
+                        ['--manifest-path', '--', good],
+                        ['--manifest-path', '/x/Cargo.toml'],
+                        ['--manifest-path', './' + good],
+                        ['--manifest-path', str(gate.ROOT / good)],
+                        ['--manifest-path', good.replace('tools/', 'tools/../tools/')],
+                        ['--manifest-path', good, '--manifest-path', '/x/Cargo.toml'],
+                        ['--manifest-path', good, '--manifest-path=/x/Cargo.toml']):
+            with self.subTest(options=options), self.assertRaisesRegex(RuntimeError, '--manifest-path'):
+                gate.targeted_command(['cargo', 'test', *options])
+        # cargo's short form of the option, alone, attached or behind other flags.
+        for options in (['-m', '/x/Cargo.toml'], ['-m/x/Cargo.toml'], ['-m=/x/Cargo.toml'],
+                        ['-qm', '/x/Cargo.toml'], ['-vvm/x/Cargo.toml'], ['-m', good]):
+            for command in gate.TARGETED:
+                argv = ['cargo', command, '-p', 'multiview-config', *options]
+                with self.subTest(argv=argv), self.assertRaisesRegex(RuntimeError, '^-m is refused'):
+                    gate.targeted_command(argv)
+        # An m in the value of another short option names no manifest.
+        for options in (['-pmultiview-config'], ['-p', 'multiview-config', '-Fmoq-output', '-qj2']):
+            argv = ['cargo', 'test', *options]
+            self.assertEqual(gate.targeted_command(argv), argv)
+        for options, reason in ((['--target-dir', '/tmp/x'], '--target-dir'), (['--workspace'], 'full suite')):
+            with self.subTest(options=options), self.assertRaisesRegex(RuntimeError, reason):
+                gate.targeted_command(['cargo', 'test', '--manifest-path', good, *options])
+
     def test_targeted_run_never_writes_gate_evidence(self):
         with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp:
             directory = pathlib.Path(tmp)

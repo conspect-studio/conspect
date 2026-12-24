@@ -324,7 +324,7 @@ pub use decode::{ensure_initialized, DecodedFrameInfo, VideoDecoder};
 
 #[cfg(feature = "ffmpeg")]
 pub use decode_stream::{
-    DecodedAudioFrame, DecodedVideoFrame, StreamAudioDecoder, StreamVideoDecoder,
+    in_band_headers, DecodedAudioFrame, DecodedVideoFrame, StreamAudioDecoder, StreamVideoDecoder,
 };
 
 #[cfg(feature = "ffmpeg")]
