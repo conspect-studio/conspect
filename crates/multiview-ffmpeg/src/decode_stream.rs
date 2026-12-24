@@ -125,19 +125,32 @@ struct ShapeWatch {
     resident: bool,
 }
 
+/// The codec of a video stream whose packets carry their own sequence headers in
+/// a form [`PictureShape`] reads.
+fn in_band_codec(parameters: &ffmpeg::codec::Parameters) -> Option<ShapeCodec> {
+    match (
+        parameters.id(),
+        crate::demux::stream_framing(parameters).map(|(_, framing)| framing),
+    ) {
+        (ffmpeg::codec::Id::H264, Some(NalFraming::AnnexB)) => Some(ShapeCodec::H264),
+        (ffmpeg::codec::Id::HEVC, Some(NalFraming::AnnexB)) => Some(ShapeCodec::Hevc),
+        (ffmpeg::codec::Id::MPEG2VIDEO, _) => Some(ShapeCodec::Mpeg2),
+        _ => None,
+    }
+}
+
+/// Whether the packets of this video stream describe the picture themselves, so
+/// a decoder can start at any keyframe without the stream's own parameters.
+#[must_use]
+pub fn in_band_headers(parameters: &ffmpeg::codec::Parameters) -> bool {
+    in_band_codec(parameters).is_some()
+}
+
 impl ShapeWatch {
     /// Watch the stream `parameters` describe, when its packets carry their
     /// own sequence headers in a form [`PictureShape`] reads.
     fn new(parameters: &ffmpeg::codec::Parameters, resident: bool) -> Option<Self> {
-        let codec = match (
-            parameters.id(),
-            crate::demux::stream_framing(parameters).map(|(_, framing)| framing),
-        ) {
-            (ffmpeg::codec::Id::H264, Some(NalFraming::AnnexB)) => ShapeCodec::H264,
-            (ffmpeg::codec::Id::HEVC, Some(NalFraming::AnnexB)) => ShapeCodec::Hevc,
-            (ffmpeg::codec::Id::MPEG2VIDEO, _) => ShapeCodec::Mpeg2,
-            _ => return None,
-        };
+        let codec = in_band_codec(parameters)?;
         let seen = PictureShape::of(
             &crate::demux::video_stream_facts(parameters).extradata,
             codec,
@@ -491,6 +504,43 @@ impl StreamVideoDecoder {
         opened.video().map_err(FfmpegError::OpenDecoder)
     }
 
+    /// Start decoding another stream of the same codec at `keyframe`, which the
+    /// caller sends next. What is left of the old stream still comes out first:
+    /// the number of those frames is returned.
+    ///
+    /// Only for streams with [`in_band_headers`].
+    ///
+    /// # Errors
+    /// Returns [`FfmpegError::OpenDecoder`] when a new decoder does not open.
+    pub fn start_stream(&mut self, keyframe: &ffmpeg::codec::packet::Packet) -> Result<usize> {
+        if let Some(watch) = self.shape.as_mut() {
+            let shape = keyframe
+                .data()
+                .and_then(|data| PictureShape::of(data, watch.codec));
+            if let Some(shape) = shape.or(watch.seen) {
+                watch.seen = Some(shape);
+                self.replace_for(shape)?;
+                return Ok(self.drained.len());
+            }
+        }
+        self.drain();
+        self.decoder.flush();
+        Ok(self.drained.len())
+    }
+
+    /// Keep the frames the decoder still holds for [`Self::receive_frame`].
+    fn drain(&mut self) {
+        if self.decoder.send_eof().is_ok() {
+            loop {
+                let mut frame = Video::empty();
+                if self.decoder.receive_frame(&mut frame).is_err() {
+                    break;
+                }
+                self.drained.push_back(frame);
+            }
+        }
+    }
+
     /// Replace the decoder: `packet` starts pictures of another shape.
     ///
     /// libav's `*_cuvid` decoders do not survive a new picture size. With a
@@ -501,18 +551,10 @@ impl StreamVideoDecoder {
     /// kept for [`Self::receive_frame`], and the new one opens on the same GPU.
     /// Both exist for the length of that open, as in a layout change.
     fn replace_for(&mut self, shape: PictureShape) -> Result<()> {
+        self.drain();
         let Some(watch) = &self.shape else {
             return Ok(());
         };
-        if self.decoder.send_eof().is_ok() {
-            loop {
-                let mut frame = Video::empty();
-                if self.decoder.receive_frame(&mut frame).is_err() {
-                    break;
-                }
-                self.drained.push_back(frame);
-            }
-        }
         let parameters = watch.parameters.clone();
         self.decoder = match (self.hw_decoder_name, &self.hw_device) {
             (Some(name), Some(device)) => {
@@ -529,7 +571,7 @@ impl StreamVideoDecoder {
             decoder = self.hw_decoder_name.unwrap_or("software"),
             coded_width = shape.width,
             coded_height = shape.height,
-            "the picture size changed; opened a new decoder"
+            "opened a new decoder; the picture size or its stream changed"
         );
         Ok(())
     }
@@ -1097,6 +1139,45 @@ mod tests {
         expected.extend([(160, 96); 20]);
         assert_eq!(sizes, expected);
         assert_eq!(replaced, 2, "each change drains one old decoder");
+    }
+
+    /// #734: another stream carries on in the same decoder, with every frame of
+    /// both, whether or not its pictures have another size.
+    #[test]
+    fn another_stream_starts_without_losing_a_frame_of_the_old_one() {
+        crate::ensure_initialized().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (parameters, time_base, ours) = clip(dir.path(), "160x96", 20);
+        assert!(in_band_headers(&parameters));
+        for (size, width) in [("160x96", 160), ("320x240", 320)] {
+            let (_, _, theirs) = clip(dir.path(), size, 20);
+            for watched in [false, true] {
+                let mut decoder = StreamVideoDecoder::new(parameters.clone(), time_base).unwrap();
+                if watched {
+                    decoder.shape = ShapeWatch::new(&parameters, false);
+                }
+                let mut widths = Vec::new();
+                for (stream, packets) in [&ours, &theirs].into_iter().enumerate() {
+                    for (index, packet) in packets.iter().enumerate() {
+                        if stream == 1 && index == 0 {
+                            let left = decoder.start_stream(packet).unwrap();
+                            assert_eq!(widths.len() + left, 20);
+                        }
+                        decoder.send_packet(packet).unwrap();
+                        while let Some(frame) = decoder.receive_frame().unwrap() {
+                            widths.push(frame.meta.width);
+                        }
+                    }
+                }
+                decoder.send_eof().unwrap();
+                while let Some(frame) = decoder.receive_frame().unwrap() {
+                    widths.push(frame.meta.width);
+                }
+                let mut expected = vec![160; 20];
+                expected.extend([width; 20]);
+                assert_eq!(widths, expected, "to {size}, shape watched: {watched}");
+            }
+        }
     }
 
     #[test]
