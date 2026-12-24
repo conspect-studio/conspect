@@ -32,7 +32,7 @@ drive_moq (ingest thread, std, per source)
   3. The source's configured `token` (constant-time compare).
   With auth disabled (local mode), the request is a local admin.
 * Granted tracks: a key or token grants camera and mic (the mic only when the source has `audio = true`). An account session grants exactly its `camera`/`mic`. Publishing an ungranted kind closes the session.
-* Publisher identity is installation (session) / key id / `token`. A new ticket for the same identity replaces that identity's live session at once (its half-open leg is cancelled). A different identity gets `409` while a session is live.
+* Publisher identity is installation (session) / key id / `token`. A new ticket for the same identity replaces that identity's live session at once (its half-open leg is cancelled). The replaced session ends `superseded` with no person-code. A different identity gets `409` while a session is live or reserved.
 * Revocation: the ticket claim calls `bind_session(grant_id, closer)` for account sessions. The closer is a sync, idempotent fence: an atomic flag plus a `watch` send, which the session task selects on. `DELETE …/moq-publish/{lease_id}` fires the same fence. Revoking ends the **live** session, not only future tickets.
 
 ## Nothing stops a broadcast but an explicit stop (owner decision)
@@ -87,7 +87,21 @@ The picture is shown upright with contain fit: black bars, never stretched or cr
 
 ## Status and close codes
 
-`GET …/moq-publish/{lease_id}` returns `state` (`waiting`/`connected`/`receiving`/`ended`), `receiving.{video,audio}` (decoded media in the last 2 s), `last_media_ms_ago`, `decoded_keyframe`, `dropped_units`, `degraded` (above, while live), `end_reason`, `reserved_ms` (after a loss) and, for `refused`, `refusal` (`wrong_namespace`, `ungranted_track`, `unsupported_codec`, `bad_catalog`, `frame_too_large` (flood), `resolution_too_high` (declared), `frame_rate_too_high` (declared or flood)). Ended leases are kept for 60 s. The session is closed with application code 403 (revoked or operator end), 409 (taken over by the same publisher's newer lease) or 422 (refused). 408 is reserved and never sent: expiry no longer closes a session. The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not.
+`GET …/moq-publish/{lease_id}` returns `state` (`waiting`/`connected`/`receiving`/`ended`), `receiving.{video,audio}` (decoded media in the last 2 s), `last_media_ms_ago`, `decoded_keyframe`, `dropped_units`, `degraded` (above, while live), `end_reason`, `reserved_ms` (after a loss) and, for `refused`, `refusal` (`wrong_namespace`, `ungranted_track`, `unsupported_codec`, `bad_catalog`, `frame_too_large` (flood), `resolution_too_high` (declared), `frame_rate_too_high` (declared or flood)). Ended leases are kept for 60 s.
+
+| `end_reason` | Close code | Waits for a person | Frees the source |
+|---|---|---|---|
+| `superseded` (same publisher's newer lease) | none (plain cancel) | no | no (new session holds it) |
+| `stopped` (own `DELETE`) | none | no | yes |
+| `closed` (transport loss, idle) / `shutdown` | none | no | no: reserved 15 min |
+| `revoked` (deliberate revoke) | 403 | no | yes |
+| `refused` | 422 | no (fix the stream) | yes |
+| `taken_over` (another installation) | 409 | yes | n/a |
+| `operator_ended` (`IngestHub::end_source`) | 410 | yes | yes |
+| `member_removed` (account) | 423 | yes | yes |
+| `engine_unlinked` (account) | 424 | yes | yes |
+
+408 is reserved and never sent: expiry no longer closes a session. `taken_over` is not produced today (another identity is refused at lease time). Lease-route refusals are `application/problem+json` with `type: /problems/<slug>`: `forbidden`, `unauthorized`, `member-removed`, `engine-unlinked` (403/401), `not-found`, `moq-publisher-conflict` (409), `moq-capacity` (429), `moq-unavailable`/`account-unavailable` (503). 409, 429 and 503 carry `Retry-After` (delta-seconds: the reservation left or 30 s while live; the oldest pending ticket; 30 s or 5 s). The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not. The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not.
 
 ## Codec acceptance
 
