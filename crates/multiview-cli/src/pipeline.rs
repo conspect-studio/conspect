@@ -11043,18 +11043,13 @@ fn consumer_main<D: WindowDelivery>(
             encoder.codec_params().codec_config_bytes(),
             route_gain,
         );
-        // Stage 0 is the encoder's own rate, later stages the extra ones.
-        let bit_rates = encoder.program_bit_rates();
-        let tracks = encoder.track_streams().len();
+        // Each output's private buses open at the rate of the program-shaped
+        // stage it reads: the primary, a #151 bit-rate rendition, or its #1070
+        // mix-minus return (#1070 review F2: explicit, no fallback).
         router.set_audio_bit_rates(
             &output_program_stages
                 .iter()
-                .map(|stage| {
-                    bit_rates
-                        .get(stage.saturating_sub(tracks))
-                        .copied()
-                        .unwrap_or(encoder.config().bit_rate)
-                })
+                .map(|&stage| program_stage_bit_rate(encoder, stage))
                 .collect::<Vec<_>>(),
         );
         // #1070 review F1: a return output's routed audio reads its return as
@@ -11830,6 +11825,16 @@ fn program_shaped_index(encoder: &AudioRenditionEncoder, stage: usize) -> Option
         s if s > tracks => Some(s - tracks),
         _ => None,
     }
+}
+
+/// The AAC bit rate the program-shaped `stage` was opened at (#151 renditions
+/// and #1070 returns included). A routed output's private buses open at this
+/// rate so their stream matches the one the output reads (#1070 review F2).
+/// An unknown stage keeps the encoder's own rate.
+fn program_stage_bit_rate(encoder: &AudioRenditionEncoder, stage: usize) -> usize {
+    program_shaped_index(encoder, stage)
+        .and_then(|i| encoder.program_bit_rates().get(i).copied())
+        .unwrap_or(encoder.config().bit_rate)
 }
 
 /// The mix-minus return a binding's program `stage` is, if any (#1070).
@@ -37547,6 +37552,54 @@ mod media_url_for_log_tests {
             assert!(!logged.contains(secret), "{secret} leaked: {logged}");
         }
         assert_eq!(media_url_for_log("/media/clip.mp4"), "/media/clip.mp4");
+    }
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod program_stage_bit_rate_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{program_stage_bit_rate, return_index, AudioRenditionEncoder};
+
+    /// #1070 review F2: stages are [program, track 1, rendition 64k, return].
+    /// Each program-shaped stage reports the rate it was opened at, a return
+    /// reports the primary's (it opens at it) and is identified as return 0;
+    /// a discrete track is no program stage.
+    #[test]
+    fn every_program_shaped_stage_reports_its_own_rate_and_kind() {
+        let config = multiview_output::AudioEncodeConfig::aac(48_000, 2, 128_000);
+        let mut encoder = AudioRenditionEncoder::new(&config).unwrap();
+        encoder.open_tracks(1).unwrap();
+        encoder.open_program_renditions(&[64_000]).unwrap();
+        encoder.open_program_returns(1).unwrap();
+        assert_eq!(program_stage_bit_rate(&encoder, 0), 128_000);
+        assert_eq!(program_stage_bit_rate(&encoder, 2), 64_000);
+        assert_eq!(program_stage_bit_rate(&encoder, 3), 128_000);
+        // The review's question: the former `bit_rates[stage - tracks]`
+        // lookup indexed the same list, so a return got its own (primary)
+        // rate, not by a fallback. Recorded so the two never diverge.
+        let rates = encoder.program_bit_rates();
+        assert_eq!(rates, vec![128_000, 64_000, 128_000]);
+        for stage in [2_usize, 3] {
+            assert_eq!(
+                rates.get(stage - 1).copied(),
+                Some(program_stage_bit_rate(&encoder, stage))
+            );
+        }
+        assert_eq!(return_index(&encoder, 3), Some(0));
+        for stage in [0, 1, 2, 4] {
+            assert_eq!(return_index(&encoder, stage), None, "stage {stage}");
+        }
+        // The stage it reads and the private bus opened at its rate share
+        // one AudioSpecificConfig (a move needs it byte for byte).
+        let program_asc = encoder.codec_params().codec_config_bytes();
+        let return_params = &encoder.program_streams()[2].0;
+        assert_eq!(return_params.codec_config_bytes(), program_asc);
+        let private = AudioRenditionEncoder::new(&multiview_output::AudioEncodeConfig {
+            bit_rate: program_stage_bit_rate(&encoder, 3),
+            ..config
+        })
+        .unwrap();
+        assert_eq!(private.codec_params().codec_config_bytes(), program_asc);
     }
 }
 
