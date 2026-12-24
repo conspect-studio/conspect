@@ -136,6 +136,7 @@ pub mod whip;
 pub mod event_journal;
 pub mod source_demand;
 pub mod source_events;
+pub mod source_tally;
 #[cfg(feature = "embed-web")]
 pub mod spa;
 pub use source_demand::{

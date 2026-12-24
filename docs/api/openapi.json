@@ -13274,6 +13274,78 @@
         }
       }
     },
+    "/api/v1/sources/{id}/tally": {
+      "get": {
+        "tags": [
+          "sources"
+        ],
+        "summary": "`GET /api/v1/sources/{id}/tally`: a server-sent-event stream of the\nsource's tally. On connect (with or without `Last-Event-ID`) a `tally`\nsnapshot; then a `tally` event on every change, a `: hb` comment every\nsecond, and `unknown` whenever the readback goes stale. A contributor\nsession is re-checked every [`REAUTH_EVERY`]: when it ends the stream sends\n`ended {reason}` and closes; when it is revoked it closes (the next\nconnect gets 401).",
+        "operationId": "stream_tally",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Source id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-sent events: `tally` (a SourceTally; snapshot on connect, then on change), `: hb` every second, `ended {reason}` when the contributor session ends.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceTally"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not this session's source, or not authorized to read it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The contributor session ended.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The session authority is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/speech/{id}": {
       "post": {
         "tags": [
@@ -29440,6 +29512,47 @@
           "queued",
           "opening",
           "awaiting_media"
+        ]
+      },
+      "SourceTally": {
+        "type": "object",
+        "description": "One source's tally, as the stream delivers it.",
+        "required": [
+          "source_id",
+          "state",
+          "audible",
+          "programmes"
+        ],
+        "properties": {
+          "audible": {
+            "type": "boolean",
+            "description": "Heard in programme `main`'s mix (or a routed output's own audio);\nmeaningless when `state` is `unknown` (always `false` then)."
+          },
+          "programmes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The programmes / outputs carrying its picture (`main`, `output:<id>`),\nnames only; empty unless `on_programme`."
+          },
+          "source_id": {
+            "type": "string",
+            "description": "The source id (echoed so a client can assert it)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/SourceTallyState",
+            "description": "The state."
+          }
+        }
+      },
+      "SourceTallyState": {
+        "type": "string",
+        "description": "A contributor's tally state.",
+        "enum": [
+          "on_programme",
+          "on_preview",
+          "not_used",
+          "unknown"
         ]
       },
       "SourceWallClockDoc": {

@@ -810,6 +810,12 @@ pub struct AppState {
     pub salvos: Arc<dyn SalvoRepository>,
     /// The resolved-tally mirror (latest-wins, fed from the engine event stream).
     pub tally: Arc<TallyMirror>,
+    /// Per-source contributor tally (#1070), derived off the clock from what
+    /// the engine composites and mixes (`source_tally::run_sampler`).
+    pub source_tally: Arc<crate::source_tally::SourceTallyBoard>,
+    /// The contributor-session check for the tally stream; `None`: only
+    /// control-plane principals may read it.
+    pub contributor_authority: Option<Arc<dyn crate::source_tally::ContributorAuthority>>,
     /// The operator manual-tally-override registry (the control-plane record of
     /// override requests submitted to the engine).
     pub tally_overrides: Arc<OverrideRegistry>,
@@ -1233,6 +1239,8 @@ impl AppState {
             warnings: Arc::new(InMemoryWarningStore::new()),
             salvos: Arc::new(InMemorySalvoStore::new()),
             tally: Arc::new(TallyMirror::new()),
+            source_tally: Arc::new(crate::source_tally::SourceTallyBoard::new()),
+            contributor_authority: None,
             tally_overrides: Arc::new(OverrideRegistry::new()),
             tally_profiles: Arc::new(InMemoryProfileStore::new()),
             nmos: Arc::new(NmosRegistry::new()),
@@ -1582,6 +1590,16 @@ impl AppState {
     #[must_use]
     pub fn with_weather(mut self, weather: multiview_weather::service::WeatherService) -> Self {
         self.weather = weather;
+        self
+    }
+
+    /// Install the contributor-session check of the source tally stream.
+    #[must_use]
+    pub fn with_contributor_authority(
+        mut self,
+        authority: Arc<dyn crate::source_tally::ContributorAuthority>,
+    ) -> Self {
+        self.contributor_authority = Some(authority);
         self
     }
 

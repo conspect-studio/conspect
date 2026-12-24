@@ -778,9 +778,16 @@ where
         .map(crate::on_demand::delivery::Delivery::routes);
     #[cfg(not(feature = "ffmpeg"))]
     let source_routes = None;
+    // #1070: the per-source contributor tally, sampled off the clock from the
+    // engine's published state; it stops with the server.
+    let source_tally = AbortTask(tokio::spawn(multiview_control::source_tally::run_sampler(
+        state.clone(),
+        Arc::clone(&state.source_tally),
+    )));
     let shutdown = async move {
         let _reconciler = reconciler;
         let _fill_refresh = fill_refresh;
+        let _source_tally = source_tally;
         #[cfg(feature = "moq-output")]
         let outgoing = outgoing;
         shutdown.await;
