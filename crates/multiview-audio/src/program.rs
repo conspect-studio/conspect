@@ -174,6 +174,12 @@ impl ProgramBus {
         self.returns.len()
     }
 
+    /// The strips mix-minus return `index` leaves out (sorted), as registered.
+    #[must_use]
+    pub fn return_exclusion(&self, index: usize) -> Option<&[String]> {
+        self.returns.get(index).map(|r| r.exclude.as_slice())
+    }
+
     /// Take every return's samples mixed since the last take, each fitted to
     /// exactly `frames` frames: the latest `frames` are kept, and a shortfall is
     /// silence at the front. The consumer passes the frame count of the program

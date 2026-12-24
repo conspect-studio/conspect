@@ -49,6 +49,33 @@ the same frame count as the programme block of that tick. The accumulator is
 capped at one second of frames and drops oldest; in production it is drained
 every tick.
 
+## Takes and routed audio on a return output (review F1)
+
+A take, route change or explicit audio choice gives an output a private AAC
+bus (ADR-0108 §5). On a return output that bus must never deliver an excluded
+source, so the routed-audio manager knows each return output's return index
+and its excluded bus strips (`set_audio_mix_minus`), and resolves every choice
+against them:
+
+- `Program` (also reached through `Follow` on Program/Clean, a layout whose
+  audio is the programme, fallbacks, failure exits and the return path) reads
+  that output's **return** PCM: the same post-loudnorm block its return stage
+  encodes that tick. A crossfade from or to Program mixes the return. When the
+  return PCM is missing or not one tick long, the bus gets **silence**, never
+  the programme.
+- `Source(id)`, `Preview`, `Track` and `Follow` on a source or cell are
+  **silence** when the resolved strip is excluded. Aliases are compared on the
+  bus strip, so a `media_player` source matches its player. Other sources are
+  unchanged. The choice is accepted rather than refused: an operator take of a
+  whole picture must not fail because its audio is the contributor's own, and
+  silence is what a mix-minus implies for that contribution.
+- Settling and the move back target the binding's own stage (dispatcher key
+  `None`), which for a return output is its return stage, not stage 0. Because
+  the private bus coded the return PCM, the "both encoders coded the same
+  signal" rule of the return at `G'` still holds.
+- A return output's private bus is never shared as a steady encoder (#783):
+  its PCM depends on its exclusion set.
+
 ## Encoding and transport
 
 **MoQ / AAC (primary).** Each return is one more stream of the single program

@@ -11057,6 +11057,18 @@ fn consumer_main<D: WindowDelivery>(
                 })
                 .collect::<Vec<_>>(),
         );
+        // #1070 review F1: a return output's routed audio reads its return as
+        // its Program and never carries an excluded strip by any route.
+        let return_bus = audio_bus.as_ref();
+        for (output, &stage) in output_program_stages.iter().enumerate() {
+            if let Some(index) = return_index(encoder, stage) {
+                let excluded = return_bus
+                    .and_then(|bus| bus.return_exclusion(index))
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default();
+                router.set_audio_mix_minus(output, index, excluded);
+            }
+        }
         if let Some(handle) = audio_route.clone() {
             router.set_audio_aliases(Arc::new(move || handle.aliases()));
         }
@@ -11463,23 +11475,6 @@ fn consumer_main<D: WindowDelivery>(
                 // intentionally ignore here (drop-oldest; inv #10).
                 let _ = slot.push(block.clone());
             }
-            // ADR-0108 §5.2: feed routed outputs' private audio buses from
-            // this same tick's program block and per-source clean blocks
-            // (no second store read). Never blocks; no take = no work.
-            if router.has_private_audio() {
-                #[cfg(not(feature = "overlay"))]
-                let feed_bus: &multiview_audio::program::ProgramBus = bus;
-                #[cfg(feature = "overlay")]
-                let feed_bus = audio_bus
-                    .as_ref()
-                    .ok_or_else(|| PipelineError::Engine("audio bus missing".to_owned()))?;
-                router.feed_audio(
-                    item.tick_index,
-                    &block,
-                    &feed_bus.input_tracks(),
-                    &mut dispatcher,
-                );
-            }
             if audio_worker.is_none() {
                 return Err(PipelineError::Output {
                     kind: "encode-audio",
@@ -11516,6 +11511,27 @@ fn consumer_main<D: WindowDelivery>(
                     })
                     .collect()
             };
+            // ADR-0108 §5.2: feed routed outputs' private audio buses from
+            // this same tick's program block and per-source clean blocks
+            // (no second store read). Never blocks; no take = no work.
+            if router.has_private_audio() {
+                #[cfg(not(feature = "overlay"))]
+                let feed_bus: &multiview_audio::program::ProgramBus = bus;
+                #[cfg(feature = "overlay")]
+                let feed_bus = audio_bus
+                    .as_ref()
+                    .ok_or_else(|| PipelineError::Engine("audio bus missing".to_owned()))?;
+                // #1070 review F1: a mix-minus return output's Program is
+                // its own return, never this program block.
+                let return_pcm: Vec<&[f32]> = returns.iter().map(Vec::as_slice).collect();
+                router.feed_audio(
+                    item.tick_index,
+                    &block,
+                    &feed_bus.input_tracks(),
+                    &return_pcm,
+                    &mut dispatcher,
+                );
+            }
             // #152: discrete tracks, same tick, same sample budget (inv #3). The
             // per-track blocks are copied into the owned job; the encode runs on
             // the worker.
@@ -11802,6 +11818,27 @@ fn bus_exclusion_set(
     on_bus.sort();
     on_bus.dedup();
     Some(on_bus)
+}
+
+/// The program-shaped stage a binding's program slot reads, as an index into
+/// [`AudioRenditionEncoder::program_streams`]: stage 0 is the primary; the
+/// discrete tracks (`1..=tracks`) are not program-shaped.
+fn program_shaped_index(encoder: &AudioRenditionEncoder, stage: usize) -> Option<usize> {
+    let tracks = encoder.track_streams().len();
+    match stage {
+        0 => Some(0),
+        s if s > tracks => Some(s - tracks),
+        _ => None,
+    }
+}
+
+/// The mix-minus return a binding's program `stage` is, if any (#1070).
+fn return_index(encoder: &AudioRenditionEncoder, stage: usize) -> Option<usize> {
+    let program = encoder.program_streams().len();
+    let first = program.checked_sub(encoder.return_count())?;
+    program_shaped_index(encoder, stage)
+        .and_then(|i| i.checked_sub(first))
+        .filter(|&i| i < encoder.return_count())
 }
 
 /// The distinct mix-minus exclusion sets (#1070) in first-declared order:

@@ -129,6 +129,8 @@ fn two_contributors_each_get_the_program_minus_themselves() {
     let (mut bus, _) = three_sources();
     let ra = bus.add_return(&["phone_a".to_owned()]).unwrap();
     let rb = bus.add_return(&["phone_b".to_owned()]).unwrap();
+    assert_eq!(bus.return_exclusion(ra), Some(&["phone_a".to_owned()][..]));
+    assert_eq!(bus.return_exclusion(rb + 1), None);
     let (program, returns) = ticks(&mut bus, 10);
     for hz in [A_HZ, B_HZ, C_HZ] {
         present(&program, hz, f64::from(AMP));
