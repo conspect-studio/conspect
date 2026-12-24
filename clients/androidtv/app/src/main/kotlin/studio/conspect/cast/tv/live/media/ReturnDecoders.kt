@@ -16,11 +16,54 @@ import java.util.concurrent.TimeUnit
 /** One compressed frame from the network, already in decoder form (Annex-B for H.264, raw AU for AAC). */
 internal class Coded(val data: ByteArray, val ptsUs: Long, val key: Boolean)
 
+/** What a codec error looked like, for diagnosis: no media bytes, no URL. */
+internal data class CodecFault(
+    val kind: String,
+    val codecName: String?,
+    val errorCode: Int?,
+    val diagnostic: String?,
+    val recoverable: Boolean?,
+    val transient: Boolean?,
+    val lastInputSize: Int?,
+    val lastInputKey: Boolean?,
+    val lastInputPtsUs: Long?,
+) {
+    override fun toString() = "CodecFault(kind=$kind, codec=$codecName, code=$errorCode, diag=$diagnostic, " +
+        "recoverable=$recoverable, transient=$transient, lastIn=$lastInputSize/${if (lastInputKey == true) "key" else "delta"}/$lastInputPtsUs)"
+
+    companion object {
+        fun of(e: Exception, codecName: String?, last: Coded?): CodecFault {
+            val ce = e as? MediaCodec.CodecException
+            return CodecFault(e.javaClass.simpleName, codecName,
+                if (ce != null && Build.VERSION.SDK_INT >= 23) ce.errorCode else null,
+                ce?.diagnosticInfo, ce?.isRecoverable, ce?.isTransient, last?.data?.size, last?.key, last?.ptsUs)
+        }
+    }
+}
+
+/** What to do after a codec error. Pure so the rule is testable: rebuild at once, a backoff only after repeats. */
+internal class DecoderRecovery(private val windowMs: Long = 10_000, private val freeRebuilds: Int = 3,
+    private val backoffMs: LongArray = longArrayOf(250, 1_000, 2_000, 5_000)) {
+    private val recent = ArrayDeque<Long>()
+    /** Delay before rebuilding; never gives up. */
+    fun nextDelayMs(nowMs: Long): Long {
+        while (recent.isNotEmpty() && nowMs - recent.first() > windowMs) recent.removeFirst()
+        recent.addLast(nowMs)
+        val extra = recent.size - freeRebuilds
+        return if (extra <= 0) 0 else backoffMs[minOf(extra - 1, backoffMs.lastIndex)]
+    }
+    val inWindow: Int get() = recent.size
+}
+
 /**
  * H.264 decoder to a Surface (#1070 slice 1). Low latency: `KEY_LOW_LATENCY` where offered, frames released with
  * their render time from the [PlaybackClock], late frames dropped, never queued without bound. Input is pushed
  * through a bounded queue; a full queue means the decoder fell behind, so the owner flushes and resyncs at the next
  * keyframe instead of growing latency (the same rule as the engine: bounded queues drop, never grow).
+ *
+ * A codec error never ends playback: the codec is rebuilt at once on the same thread (with a short backoff only
+ * after repeated errors), the owner resyncs at the next keyframe, and the details go to [Listener.onFault]. Callbacks
+ * from a flushed or replaced codec are recognised by [generation] and ignored.
  *
  * Runs on its own HandlerThread with the async MediaCodec callback. Never blocks the caller.
  */
@@ -32,13 +75,19 @@ internal class VideoDecoder(
     private val clock: PlaybackClock,
     private val clockLock: Any,
     private val listener: Listener,
+    private val lowLatency: Boolean = true,
+    private val nowMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) {
     interface Listener {
         fun onConfigured() {}
         fun onFirstDecoded() {}
         fun onFirstFrame()
         fun onRendered(ptsUs: Long)
+        /** Input fell behind or a frame could not be fed: resync at the next keyframe. */
         fun onBacklog()
+        /** A codec error; the decoder is already rebuilding. The owner resyncs at the next keyframe. */
+        fun onFault(fault: CodecFault) {}
+        /** Could not create a decoder at all (no AVC decoder): retried by the owner, never fatal to publishing. */
         fun onError(e: Exception)
     }
 
@@ -46,29 +95,48 @@ internal class VideoDecoder(
     private val handler = Handler(thread.looper)
     private val input = ArrayBlockingQueue<Coded>(INPUT_CAPACITY)
     private val freeInputs = ArrayDeque<Int>()
+    private val recovery = DecoderRecovery()
     private var codec: MediaCodec? = null
+    /** Bumped on every flush and rebuild; a callback carrying an older value is stale. */
+    private var generation = 0
+    private var lastInput: Coded? = null
     @Volatile private var released = false
     private var first = true
-    var dropped = 0L
+    private var everFirst = false
+    @Volatile var dropped = 0L
         private set
-    var rendered = 0L
+    @Volatile var rendered = 0L
+        private set
+    @Volatile var rebuilds = 0L
+        private set
+    @Volatile var lastFault: CodecFault? = null
+        private set
+    @Volatile var codecName: String? = null
         private set
 
-    fun start() = handler.post {
+    fun start() = handler.post { build() }
+
+    private fun build() {
+        if (released) return
         try {
             val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
             f.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(config.csd0))
             f.setByteBuffer("csd-1", java.nio.ByteBuffer.wrap(config.csd1))
-            if (Build.VERSION.SDK_INT >= 30) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize(width, height))
+            if (lowLatency && Build.VERSION.SDK_INT >= 30) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             f.setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
-            c.setCallback(callback, handler)
+            val gen = ++generation
+            freeInputs.clear()
+            c.setCallback(Callback(gen), handler)
             c.configure(f, surface, null, 0)
             c.start()
             codec = c
+            codecName = runCatching { c.name }.getOrNull()
+            first = true
             listener.onConfigured()
         } catch (e: Exception) {
-            listener.onError(e)
+            if (codec == null) listener.onError(e) else fault(e)
         }
     }
 
@@ -84,7 +152,15 @@ internal class VideoDecoder(
     fun flush() = handler.post {
         input.clear()
         freeInputs.clear()
-        runCatching { codec?.flush(); codec?.start() } // async mode: start() re-arms input callbacks after flush
+        generation++ // input indexes from before the flush are stale
+        val c = codec
+        if (c != null) {
+            try {
+                c.flush()
+                c.setCallback(Callback(generation), handler)
+                c.start() // async mode: start() re-arms input callbacks after flush
+            } catch (e: Exception) { fault(e) }
+        }
         first = true
     }
 
@@ -94,20 +170,51 @@ internal class VideoDecoder(
             val frame = input.poll() ?: return
             val index = freeInputs.removeFirst()
             try {
-                val buf = c.getInputBuffer(index) ?: continue
+                val buf = c.getInputBuffer(index) ?: { freeInputs.addFirst(index); null }() ?: continue
                 buf.clear()
-                if (frame.data.size > buf.capacity()) { dropped++; freeInputs.addFirst(index); continue }
+                if (frame.data.size > buf.capacity()) {
+                    // Feeding the rest would decode against a missing reference until the next IDR: resync instead.
+                    dropped++
+                    freeInputs.addFirst(index)
+                    input.clear()
+                    listener.onBacklog()
+                    return
+                }
                 buf.put(frame.data)
+                lastInput = frame
                 c.queueInputBuffer(index, 0, frame.data.size, frame.ptsUs, if (frame.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
-            } catch (e: Exception) { listener.onError(e); return }
+            } catch (e: Exception) { fault(e); return }
         }
     }
 
-    private val callback = object : MediaCodec.Callback() {
-        override fun onInputBufferAvailable(c: MediaCodec, index: Int) { freeInputs.addLast(index); feed() }
+    /** Thread: [handler]. Rebuild now (or after a short backoff when errors repeat); the owner resyncs. */
+    private fun fault(e: Exception) {
+        if (released) return
+        val f = CodecFault.of(e, codecName, lastInput)
+        lastFault = f
+        val old = codec
+        codec = null
+        generation++
+        freeInputs.clear()
+        input.clear()
+        runCatching { old?.stop() }
+        runCatching { old?.release() }
+        rebuilds++
+        listener.onFault(f)
+        val delay = recovery.nextDelayMs(nowMs())
+        if (delay == 0L) build() else handler.postDelayed({ build() }, delay)
+    }
+
+    private inner class Callback(private val gen: Int) : MediaCodec.Callback() {
+        private fun stale() = released || gen != generation
+
+        override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
+            if (stale()) return
+            freeInputs.addLast(index); feed()
+        }
 
         override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-            if (released) return
+            if (stale()) { runCatching { c.releaseOutputBuffer(index, false) }; return }
             if (first) listener.onFirstDecoded()
             val now = System.nanoTime()
             val at: Long = synchronized(clockLock) {
@@ -118,12 +225,15 @@ internal class VideoDecoder(
                 if (videoAction(at, now) == FrameAction.DROP) { dropped++; c.releaseOutputBuffer(index, false); return }
                 c.releaseOutputBuffer(index, at)
                 rendered++
-                if (first) { first = false; listener.onFirstFrame() }
+                if (first) {
+                    first = false
+                    if (!everFirst) { everFirst = true; listener.onFirstFrame() }
+                }
                 listener.onRendered(info.presentationTimeUs)
-            } catch (e: Exception) { listener.onError(e) }
+            } catch (e: Exception) { fault(e) }
         }
 
-        override fun onError(c: MediaCodec, e: MediaCodec.CodecException) { listener.onError(e) }
+        override fun onError(c: MediaCodec, e: MediaCodec.CodecException) { if (!stale()) fault(e) }
         override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {}
     }
 
@@ -138,7 +248,12 @@ internal class VideoDecoder(
         }
     }
 
-    companion object { const val INPUT_CAPACITY = 12 }
+    companion object {
+        const val INPUT_CAPACITY = 12
+
+        /** Worst-case compressed AVC frame: uncompressed 4:2:0 size, at least 1 MiB (an IDR at a high rate). */
+        fun maxInputSize(width: Int, height: Int): Int = maxOf(1 shl 20, width * height * 3 / 2)
+    }
 }
 
 /**

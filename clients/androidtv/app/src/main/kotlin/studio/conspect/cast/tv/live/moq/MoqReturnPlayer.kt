@@ -15,6 +15,7 @@ import kotlinx.coroutines.withTimeout
 import studio.conspect.cast.tv.live.media.AudioDecoder
 import studio.conspect.cast.tv.live.media.AvcConfig
 import studio.conspect.cast.tv.live.media.Coded
+import studio.conspect.cast.tv.live.media.CodecFault
 import studio.conspect.cast.tv.live.media.FeedGate
 import studio.conspect.cast.tv.live.media.Nal
 import studio.conspect.cast.tv.live.media.PlaybackClock
@@ -55,6 +56,10 @@ internal class MoqReturnPlayer(
     /** Diagnostic progress (no URLs or tickets): lease, dialled, announced, catalog, decoder-configured,
      *  first-decoded, first-rendered, first-audio. Each name is reported once per player. */
     private val stage: (String) -> Unit = {},
+    /** Every video codec fault with its details (diagnostics; the decoder has already rebuilt). */
+    private val faults: (CodecFault) -> Unit = {},
+    /** KEY_LOW_LATENCY on the video decoder (API 30+). A diagnostic switch for the probe; true in the app. */
+    private val videoLowLatency: Boolean = true,
 ) {
     private val stagesSeen = java.util.Collections.synchronizedSet(HashSet<String>())
     private fun reached(name: String) { if (stagesSeen.add(name)) stage(name) }
@@ -98,6 +103,8 @@ internal class MoqReturnPlayer(
     /** Local counters (decoder side). Not evidence of anything the engine did. */
     val videoRendered: Long get() = video?.rendered ?: 0
     val videoDropped: Long get() = video?.dropped ?: 0
+    val videoRebuilds: Long get() = video?.rebuilds ?: 0
+    val videoCodecName: String? get() = video?.codecName
     val audioPlayedFrames: Long get() = audio?.playedFrames ?: 0
     val audioPeak: Int get() = audio?.lastPeak ?: 0
     val renewalCount: Int get() = renewals
@@ -213,8 +220,10 @@ internal class MoqReturnPlayer(
                 override fun onFirstFrame() { reached("first-rendered"); mediaFlowing() }
                 override fun onRendered(ptsUs: Long) {}
                 override fun onBacklog() = resync()
+                // The decoder rebuilds itself; playback only resyncs at the next keyframe. Never a leg failure.
+                override fun onFault(fault: CodecFault) { faults(fault); resyncGateOnly() }
                 override fun onError(e: Exception) = lost(LegFailure.Codec("video decoder: ${e.javaClass.simpleName}"))
-            }).also { it.start() }
+            }, lowLatency = videoLowLatency).also { it.start() }
         }
         if (a != null && audio == null) {
             val asc = checkNotNull(a.description) { "audio without AudioSpecificConfig" }
@@ -230,6 +239,12 @@ internal class MoqReturnPlayer(
         if (flowing) return
         flowing = true
         post(LegEvent.Flowing(nowMs()))
+    }
+
+    private fun resyncGateOnly() {
+        synchronized(lock) { gate?.resync() }
+        audio?.flush()
+        synchronized(clockLock) { clock.reset() }
     }
 
     private fun resync() {
