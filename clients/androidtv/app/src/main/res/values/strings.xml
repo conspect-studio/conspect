@@ -80,4 +80,23 @@
     <string name="shell_start_confirm_title">Start sharing?</string>
     <string name="shell_start_confirm_sources">Sharing: %1$s. Nothing else on this device is used.</string>
     <string name="shell_start_confirm_target">To: %1$s\nID: %2$s</string>
+    <!-- Live broadcast notifications (#1070). No engine host, token or URL in any of these. -->
+    <string name="live_channel">Live broadcast</string>
+    <string name="live_alert_channel">Live broadcast alerts</string>
+    <string name="live_title_trying">Not sending · still trying</string>
+    <string name="live_title_sending">Still live</string>
+    <string name="live_mic_on">Camera + mic on air</string>
+    <string name="live_mic_off">Camera on air · mic not used</string>
+    <string name="live_mic_muted">Mic muted · camera still on air</string>
+    <string name="live_mic_in_call">Mic in call · picture still being sent</string>
+    <string name="live_mute">Mute</string>
+    <string name="live_unmute">Unmute</string>
+    <string name="live_stop">Stop live</string>
+    <string name="live_stop_confirm">Stop live now</string>
+    <string name="live_keep_sending">Keep sending</string>
+    <string name="live_interrupted_title">Broadcast interrupted</string>
+    <string name="live_interrupted_text">Android closed Conspect. Tap to resume sending.</string>
+    <string name="live_signin_title">Sign in again</string>
+    <string name="live_signin_text">Sending continues. Sign in when you can.</string>
+    <string name="live_keeps_broadcasting">Conspect keeps broadcasting when you leave the app or lock the phone. Only Stop ends it.</string>
 </resources>

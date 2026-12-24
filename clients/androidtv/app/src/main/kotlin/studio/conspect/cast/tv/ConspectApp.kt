@@ -16,5 +16,8 @@ class ConspectApp : Application() {
         // feature. Initialise exactly as before, but a failure here no longer kills the process (the TV path, where
         // the receiver is provided by the platform, is unchanged).
         runCatching { CastReceiverContext.initInstance(this) }
+        // A live broadcast that the system killed: offer "Broadcast interrupted, tap to resume" (#1070). Holds no
+        // credential; never starts capture by itself.
+        runCatching { studio.conspect.cast.tv.live.service.LiveService.checkInterrupted(this) }
     }
 }

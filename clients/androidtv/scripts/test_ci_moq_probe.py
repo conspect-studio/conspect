@@ -135,6 +135,42 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertTrue(mp.diagnostics(out)[1].startswith('moq_codec_fault: asserted:'))
 
 
+class BackgroundTest(unittest.TestCase):
+    def ticks(self, silent=()):
+        ev = mp.bg_events(net_loss_s=60)
+        off = next(t for t, l, _ in ev if l == 'network-off')
+        lines = []
+        for t in range(mp.bg_seconds(ev)):
+            flowing = t >= 3 and not (off <= t < off + 70) and t not in silent
+            lines.append(f'INSTRUMENTATION_STATUS: moq_bg_tick=t={t},video={30 if flowing else 0},audio={47 if flowing else 0},leases=1')
+        return '\n'.join(lines), ev
+
+    def test_events_cover_the_owner_list_in_order(self):
+        labels = [l for _, l, _ in mp.bg_events(60)]
+        for want in ('lock', 'home', 'rotate', 'doze', 'thermal-critical', 'battery-12', 'low-storage', 'call', 'network-off', 'network-on'):
+            self.assertIn(want, labels)
+        times = [t for t, _, _ in mp.bg_events(60)]
+        self.assertEqual(times, sorted(times))
+        self.assertLess(labels.index('lock'), labels.index('network-off'))
+
+    def test_verdict_passes_continuous_media_and_allows_only_the_network_gap(self):
+        out, ev = self.ticks()
+        v = mp.bg_verdict(out, ev, 60)
+        self.assertEqual(v['silent_seconds'], [])
+        self.assertTrue(v['recovered'])
+
+    def test_verdict_names_a_silent_second_after_lock(self):
+        lock = next(t for t, l, _ in mp.bg_events(60) if l == 'lock')
+        out, ev = self.ticks(silent={lock + 2})
+        self.assertEqual(mp.bg_verdict(out, ev, 60)['silent_seconds'], [lock + 2])
+
+    def test_background_args_carry_class_and_seconds(self):
+        args = mp.instrument_args('background', 'f' * 64, [])
+        self.assertEqual(args[args.index('class') + 1], mp.BG_CLASS)
+        self.assertEqual(int(args[args.index('moqSeconds') + 1]), mp.bg_seconds(mp.bg_events()))
+        self.assertNotIn('moqTickets', args)
+
+
 class RedactTest(unittest.TestCase):
     def test_tickets_are_redacted(self):
         self.assertEqual(mp.redact('x ticket=abc123&y=1, ticket=zz'), 'x ticket=<redacted>&y=1, ticket=<redacted>')

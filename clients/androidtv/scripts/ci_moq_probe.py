@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -101,7 +102,7 @@ def ffprobe_frames(path: Path, stream: str) -> int:
 def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subprocess.Popen, str, list[str], Path]:
     tickets, dump, log = work / 'tickets.txt', work / 'dump', work / 'probe.log'
     dump.mkdir()
-    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='600', MOQ_INTEROP_TICKETS='6',
+    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='1800', MOQ_INTEROP_TICKETS='6',
                MOQ_INTEROP_DUMP=str(dump))
     proc = subprocess.Popen([str(binary), str(h264), str(tickets), str(aac)], stdout=log.open('w'),
                             stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -119,13 +120,77 @@ def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subpro
     raise cc.fail('probe not ready')
 
 
+BG_CLASS = 'studio.conspect.cast.tv.live.LiveServiceBackgroundTest'
+# Device events for the background leg, (start second, label, adb shell commands). Network loss defaults to 120 s
+# in CI; MOQ_BG_NET_LOSS_S=600 gives the 10-minute case (needs the longer job). The recents swipe is not scripted:
+# the instrumented process has no task of its own; LiveService.onTaskRemoved does nothing and is unit-tested.
+NET_LOSS_S = int(os.environ.get('MOQ_BG_NET_LOSS_S', '120'))
+
+
+def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[str]]]]:
+    t, out = 20, []
+
+    def add(gap, label, *cmds):
+        nonlocal t
+        out.append((t, label, [list(c) for c in cmds]))
+        t += gap
+    add(20, 'lock', ['input', 'keyevent', 'KEYCODE_SLEEP'])
+    add(10, 'unlock', ['input', 'keyevent', 'KEYCODE_WAKEUP'], ['wm', 'dismiss-keyguard'])
+    add(20, 'home', ['input', 'keyevent', 'KEYCODE_HOME'])
+    add(20, 'rotate', ['settings', 'put', 'system', 'accelerometer_rotation', '0'],
+        ['settings', 'put', 'system', 'user_rotation', '1'])
+    add(10, 'rotate-back', ['settings', 'put', 'system', 'user_rotation', '0'])
+    add(40, 'doze', ['dumpsys', 'battery', 'unplug'], ['input', 'keyevent', 'KEYCODE_SLEEP'],
+        ['dumpsys', 'deviceidle', 'force-idle'])
+    add(10, 'doze-end', ['dumpsys', 'deviceidle', 'unforce'], ['dumpsys', 'battery', 'reset'],
+        ['input', 'keyevent', 'KEYCODE_WAKEUP'])
+    add(30, 'thermal-critical', ['cmd', 'thermalservice', 'override-status', '4'])
+    add(30, 'thermal-reset', ['cmd', 'thermalservice', 'reset'])
+    add(20, 'battery-12', ['dumpsys', 'battery', 'unplug'], ['dumpsys', 'battery', 'set', 'level', '12'])
+    add(10, 'battery-reset', ['dumpsys', 'battery', 'reset'])
+    add(20, 'low-storage', ['cmd', 'devicestoragemonitor', 'force-low'])
+    add(10, 'storage-reset', ['cmd', 'devicestoragemonitor', 'reset'])
+    out.append((t, 'call', [['__emu__', 'gsm', 'call', '5551234']]))
+    t += 20
+    out.append((t, 'call-end', [['__emu__', 'gsm', 'cancel', '5551234']]))
+    t += 20
+    add(net_loss_s, 'network-off', ['cmd', 'connectivity', 'airplane-mode', 'enable'])
+    add(60, 'network-on', ['cmd', 'connectivity', 'airplane-mode', 'disable'])
+    return out
+
+
+def bg_seconds(events) -> int:
+    return events[-1][0] + 60
+
+
+def bg_verdict(output: str, events, net_loss_s: int) -> dict:
+    """Per-second sender ticks: media must flow in every second outside the network loss and 30 s after it."""
+    ticks = {}
+    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=t=(-?\d+),video=(\d+),audio=(\d+),leases=(\d+)', output, re.M):
+        ticks[int(m.group(1))] = (int(m.group(2)), int(m.group(3)))
+    if not ticks:
+        raise cc.fail('background leg reported no ticks')
+    off = next(t for t, label, _ in events if label == 'network-off')
+    allowed = set(range(off, off + net_loss_s + 30))
+    first = min(t for t, (v, _) in ticks.items() if v > 0) if any(v for v, _ in ticks.values()) else None
+    if first is None or first > 15:
+        raise cc.fail('background leg never started sending')
+    silent = sorted(t for t, (v, a) in ticks.items() if t >= first and t not in allowed and (v == 0 or a == 0))
+    by_event = {label: sum(ticks.get(s, (0, 0))[0] for s in range(t, t + 10)) for t, label, _ in events}
+    return dict(seconds=len(ticks), silent_seconds=silent, video_in_10s_after=by_event,
+                recovered=any(ticks.get(s, (0, 0))[0] > 0 for s in range(off + net_loss_s, off + net_loss_s + 30)))
+
+
 def instrument_args(mode: str, fingerprint: str, tickets: list[str]) -> list[str]:
     """`am instrument` arguments. No empty value is ever passed: adb shell joins arguments into one command line, so
     an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
-    args = ['am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS, '-e', 'moqProbe', 'ci-avd',
+    args = ['am', 'instrument', '-w', '-r', '-e', 'class', BG_CLASS if mode == 'background' else TEST_CLASS,
+            '-e', 'moqProbe', 'ci-avd',
             '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
     if tickets:
         args += ['-e', 'moqTickets', ','.join(tickets)]
+    if mode == 'background':
+        args += ['-e', 'moqSeconds', str(bg_seconds(bg_events()))]
     args.append(f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner')
     if any(a == '' or any(c.isspace() for c in a) for a in args):
         raise cc.fail('instrumentation argument would be split or lost by the device shell')
@@ -162,7 +227,45 @@ class Probe:
             self.proc.kill()
 
 
-def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settle: float = 2.0) -> tuple:
+def run_background(device, fingerprint: str, logs: Path, run_instrument=None, events=None, sleep=time.sleep) -> dict:
+    """Start the live service publishing, then drive the device through the events while it runs."""
+    run_instrument = run_instrument or instrument
+    events = events if events is not None else bg_events()
+    # Android 14+ refuses a camera/microphone foreground service without the runtime grants, as on a phone where the
+    # user already allowed them. The test opens the launcher first (am instrument restarts the app process, so the
+    # script cannot), so the start comes from a visible app as after the user's tap.
+    for perm in ('CAMERA', 'RECORD_AUDIO', 'POST_NOTIFICATIONS'):
+        device.raw('shell', 'pm', 'grant', es.APP_ID,
+                   'android.permission.' + perm, timeout=30)
+    result: dict = {}
+    worker = threading.Thread(target=lambda: result.setdefault('out', run_instrument(device, 'background', fingerprint, [])),
+                              daemon=True)
+    began = time.monotonic()
+    worker.start()
+    done = []
+    for at, label, cmds in events:
+        sleep(max(0.0, at - (time.monotonic() - began)))
+        codes = []
+        for cmd in cmds:
+            if cmd[0] == '__emu__':
+                r = device.raw('emu', *cmd[1:], timeout=30)
+            else:
+                r = device.raw('shell', *cmd, timeout=30)
+            codes.append(r.returncode)
+        done.append(dict(t=at, event=label, exit=codes))
+        print(f'background event t={at}s {label} exit={codes}', file=sys.stderr)
+    worker.join(timeout=bg_seconds(events) + 240)
+    out = result.get('out', '')
+    (logs / 'background-instrumentation.log').write_text(redact(out))
+    verdict = bg_verdict(out, events, NET_LOSS_S)
+    verdict['events'] = done
+    if verdict['silent_seconds'] or not verdict['recovered'] or 'OK (1 test)' not in out:
+        raise cc.fail(f'background leg: media stopped outside the network loss: {verdict["silent_seconds"][:20]} '
+                      f'recovered={verdict["recovered"]}')
+    return verdict
+
+
+def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settle: float = 2.0, background=None) -> tuple:
     """Play then publish on one booted device. Publish runs whatever play did, and both results are reported;
     any failure fails the run. `start()` starts the probe (fresh tickets) and returns (fingerprint, tickets)."""
     run_instrument = run_instrument or instrument
@@ -191,7 +294,13 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
         require_publish(summary)
     except es.Fail as exc:
         failures.append(f'probe: {exc}')
-    print('results:', json.dumps(dict(play=play, publish=publish, probe_summary=summary,
+    bg = None
+    if background is not None:
+        try:
+            bg = background(fingerprint)
+        except es.Fail as exc:
+            failures.append(f'background: {exc}')
+    print('results:', json.dumps(dict(play=play, publish=publish, probe_summary=summary, background=bg,
                                       failures=failures)), file=sys.stderr)
     if failures:
         raise cc.fail('; '.join(failures))
@@ -224,7 +333,8 @@ def collect(binary: Path, work: Path, logs: Path) -> dict:
         if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
             raise cc.fail('instrumentation install failed')
         device.shell('logcat', '-c')
-        play, publish, summary = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs)
+        play, publish, summary = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs,
+                                          background=lambda fp: run_background(device, fp, logs))
         dumps = sorted((work / 'dump').iterdir())
         video = [p for p in dumps if p.suffix == '.h264']
         audio = [p for p in dumps if p.suffix == '.aac']

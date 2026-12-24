@@ -49,6 +49,21 @@ open class ShellActivity : Activity() {
             }) { dispatch(it) }
         setContentView(screen.root)
         draw()
+        resumeIfTapped(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        resumeIfTapped(intent)
+    }
+
+    /** "Broadcast interrupted, tap to resume": the tap is the user's start, made from this visible activity (#1070). */
+    private fun resumeIfTapped(i: Intent?) {
+        if (i?.action != studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP) return
+        i.action = null
+        val svc = Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
+            .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP)
+        runCatching { if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc) }
     }
 
     private fun draw() {
