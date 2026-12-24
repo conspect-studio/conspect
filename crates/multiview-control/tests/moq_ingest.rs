@@ -370,7 +370,7 @@ async fn a_leased_publisher_reaches_the_ring_without_end_of_group_markers() {
         .unwrap();
     let taken = take_publisher(&door.hub).await;
     assert_eq!(
-        taken.tracks.video.as_ref().unwrap().coded,
+        taken.tracks.get().video.unwrap().coded,
         Some((1280, 720))
     );
     // A MoQ subscription joins at the latest group, so the second group is
@@ -901,7 +901,7 @@ async fn an_ungranted_audio_track_is_refused() {
 
 /// The ticket never reaches a log line: every tracing event during a lease,
 /// a CONNECT, a reused-ticket refusal and a revoke is captured and searched.
-/// (current_thread: the capture subscriber is thread-local.)
+/// (`current_thread`: the capture subscriber is thread-local.)
 #[tokio::test(flavor = "current_thread")]
 async fn the_ticket_is_never_logged() {
     #[derive(Clone, Default)]
