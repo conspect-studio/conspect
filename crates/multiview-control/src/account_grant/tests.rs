@@ -1,4 +1,5 @@
 //! Negative-first tests for account grants and engine sessions.
+#![allow(clippy::many_single_char_names)]
 
 use super::*;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -40,7 +41,10 @@ fn sign_with(header: &serde_json::Value, body: &serde_json::Value, k: &SigningKe
     let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(body).unwrap());
     let input = format!("{h}.{p}");
     let sig = k.sign(input.as_bytes());
-    format!("{GRANT_PREFIX}{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+    format!(
+        "{GRANT_PREFIX}{input}.{}",
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    )
 }
 
 fn header() -> serde_json::Value {
@@ -114,18 +118,35 @@ fn disabled_store_is_unavailable() {
 #[test]
 fn malformed_credentials_are_unauthorized() {
     let s = store();
-    for bad in ["", "Bearer x", "cgr1.", "cgr1.a.b", "cgr1.a.b.c.d", "eyJ.a.b"] {
-        assert_eq!(s.verify(bad, now()).err(), Some(AccountReject::Unauthorized), "{bad}");
+    for bad in [
+        "",
+        "Bearer x",
+        "cgr1.",
+        "cgr1.a.b",
+        "cgr1.a.b.c.d",
+        "eyJ.a.b",
+    ] {
+        assert_eq!(
+            s.verify(bad, now()).err(),
+            Some(AccountReject::Unauthorized),
+            "{bad}"
+        );
     }
     let long = format!("{GRANT_PREFIX}{}", "a".repeat(MAX_CREDENTIAL_BYTES));
-    assert_eq!(s.verify(&long, now()).err(), Some(AccountReject::Unauthorized));
+    assert_eq!(
+        s.verify(&long, now()).err(),
+        Some(AccountReject::Unauthorized)
+    );
 }
 
 #[test]
 fn bad_signature_unknown_kid_wrong_alg_and_typ_are_forbidden() {
     let s = store();
     let forged = sign_with(&header(), &claims(), &key(2));
-    assert_eq!(s.verify(&forged, now()).err(), Some(AccountReject::Forbidden));
+    assert_eq!(
+        s.verify(&forged, now()).err(),
+        Some(AccountReject::Forbidden)
+    );
     let mut h = header();
     h["kid"] = "k9".into();
     assert_eq!(
@@ -156,7 +177,10 @@ fn bad_signature_unknown_kid_wrong_alg_and_typ_are_forbidden() {
         .unwrap(),
     );
     let tampered = format!("{}.{}.{other}.{}", parts[0], parts[1], parts[3]);
-    assert_eq!(s.verify(&tampered, now()).err(), Some(AccountReject::Forbidden));
+    assert_eq!(
+        s.verify(&tampered, now()).err(),
+        Some(AccountReject::Forbidden)
+    );
 }
 
 #[test]
@@ -203,7 +227,11 @@ fn malformed_operations_are_forbidden() {
         serde_json::json!(["play_return", "publish_mic"]),
     ] {
         let g = with(|c| c["ops"] = ops.clone());
-        assert_eq!(s.verify(&g, now()).err(), Some(AccountReject::Forbidden), "{ops}");
+        assert_eq!(
+            s.verify(&g, now()).err(),
+            Some(AccountReject::Forbidden),
+            "{ops}"
+        );
     }
     let g = with(|c| c["pub"] = "phone-cam".into());
     assert_eq!(s.verify(&g, now()).err(), Some(AccountReject::Forbidden));
@@ -259,7 +287,8 @@ fn expired_session_is_ended_and_fires_closers() {
     ));
     let end = from_unix(NOW + 4 * 3600);
     assert_eq!(
-        s.authorize_publish(&o.session_token, "phone-cam", end).err(),
+        s.authorize_publish(&o.session_token, "phone-cam", end)
+            .err(),
         Some(AccountReject::Ended)
     );
     assert_eq!(fired.load(Ordering::SeqCst), 1);
@@ -291,7 +320,8 @@ fn revoke_ends_live_session_and_refuses_later_redeem() {
     assert_eq!(s.revoke_grants(&["grt_1".to_owned()], now()), 1);
     assert_eq!(fired.load(Ordering::SeqCst), 1);
     assert_eq!(
-        s.authorize_publish(&o.session_token, "phone-cam", now()).err(),
+        s.authorize_publish(&o.session_token, "phone-cam", now())
+            .err(),
         Some(AccountReject::Ended)
     );
     // Revoked before it was ever redeemed.
@@ -307,13 +337,25 @@ fn one_active_transport_per_session() {
     let moq = Arc::new(AtomicUsize::new(0));
     let rtc = Arc::new(AtomicUsize::new(0));
     let (m, r) = (moq.clone(), rtc.clone());
-    s.bind_session(&o.session_id, SessionTransport::Moq, Box::new(move || {
-        m.fetch_add(1, Ordering::SeqCst);
-    }));
-    s.bind_session(&o.session_id, SessionTransport::WebRtc, Box::new(move || {
-        r.fetch_add(1, Ordering::SeqCst);
-    }));
-    assert_eq!(moq.load(Ordering::SeqCst), 1, "MoQ leg closed by the WebRTC bind");
+    s.bind_session(
+        &o.session_id,
+        SessionTransport::Moq,
+        Box::new(move || {
+            m.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    s.bind_session(
+        &o.session_id,
+        SessionTransport::WebRtc,
+        Box::new(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    assert_eq!(
+        moq.load(Ordering::SeqCst),
+        1,
+        "MoQ leg closed by the WebRTC bind"
+    );
     assert_eq!(rtc.load(Ordering::SeqCst), 0);
 }
 
@@ -324,11 +366,19 @@ fn same_transport_keeps_make_before_break_pair() {
     let fired = Arc::new(AtomicUsize::new(0));
     for _ in 0..3 {
         let f = fired.clone();
-        s.bind_session(&o.session_id, SessionTransport::Moq, Box::new(move || {
-            f.fetch_add(1, Ordering::SeqCst);
-        }));
+        s.bind_session(
+            &o.session_id,
+            SessionTransport::Moq,
+            Box::new(move || {
+                f.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
     }
-    assert_eq!(fired.load(Ordering::SeqCst), 1, "only the oldest of three closed");
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        1,
+        "only the oldest of three closed"
+    );
 }
 
 #[test]
@@ -336,9 +386,13 @@ fn bind_unknown_session_refuses_and_closes() {
     let s = store();
     let fired = Arc::new(AtomicUsize::new(0));
     let f = fired.clone();
-    assert!(!s.bind_session("ses_nope", SessionTransport::Moq, Box::new(move || {
-        f.fetch_add(1, Ordering::SeqCst);
-    })));
+    assert!(!s.bind_session(
+        "ses_nope",
+        SessionTransport::Moq,
+        Box::new(move || {
+            f.fetch_add(1, Ordering::SeqCst);
+        })
+    ));
     assert_eq!(fired.load(Ordering::SeqCst), 1);
 }
 
@@ -356,7 +410,8 @@ fn close_own_requires_the_owning_token() {
     assert!(s.close_own(&a.session_token, &a.session_id).is_ok());
     assert_eq!(s.session_count(), 1);
     assert_eq!(
-        s.authorize_publish(&a.session_token, "phone-cam", now()).err(),
+        s.authorize_publish(&a.session_token, "phone-cam", now())
+            .err(),
         Some(AccountReject::Ended)
     );
     assert!(!s.end_session(&a.session_id));
@@ -370,7 +425,9 @@ fn key_rotation_accepts_new_kid_and_keeps_live_sessions() {
     t.keys.clear();
     t.keys.insert("k2".to_owned(), key(2).verifying_key());
     s.set_trust(t);
-    assert!(s.authorize_publish(&o.session_token, "phone-cam", now()).is_ok());
+    assert!(s
+        .authorize_publish(&o.session_token, "phone-cam", now())
+        .is_ok());
     assert_eq!(
         s.verify(&with(|c| c["jti"] = "grt_x".into()), now()).err(),
         Some(AccountReject::Forbidden),
@@ -440,14 +497,17 @@ fn play_return_admitted_when_excluded() {
     s.set_return_excludes(Arc::new(|_: &str| Some(vec!["phone-cam".to_owned()])));
     let o = s.redeem(&play(Some("phone-cam"), "p5"), now()).unwrap();
     assert_eq!(o.excludes, Some(vec!["phone-cam".to_owned()]));
-    let a = s.authorize_play(&o.session_token, "return-1", now()).unwrap();
+    let a = s
+        .authorize_play(&o.session_token, "return-1", now())
+        .unwrap();
     assert_eq!(a.output_id, "return-1");
     assert_eq!(
         s.authorize_play(&o.session_token, "return-2", now()).err(),
         Some(AccountReject::Forbidden)
     );
     assert_eq!(
-        s.authorize_publish(&o.session_token, "return-1", now()).err(),
+        s.authorize_publish(&o.session_token, "return-1", now())
+            .err(),
         Some(AccountReject::Forbidden)
     );
 }
@@ -471,7 +531,8 @@ fn session_bound_is_enforced() {
             .unwrap();
     }
     assert_eq!(
-        s.redeem(&with(|c| c["jti"] = "overflow".into()), now()).err(),
+        s.redeem(&with(|c| c["jti"] = "overflow".into()), now())
+            .err(),
         Some(AccountReject::Unavailable)
     );
 }

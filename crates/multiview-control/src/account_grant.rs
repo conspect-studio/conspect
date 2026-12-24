@@ -396,7 +396,10 @@ impl AccountGrants {
 
     /// Install the mix-minus lookup used by the play-return self-hearing check.
     pub fn set_return_excludes(&self, lookup: ReturnExcludes) {
-        *self.excludes.write().unwrap_or_else(PoisonError::into_inner) = Some(lookup);
+        *self
+            .excludes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(lookup);
     }
 
     /// Whether grants are configured at all.
@@ -457,7 +460,10 @@ impl AccountGrants {
         if header.alg != "EdDSA" {
             return Err(AccountReject::Forbidden);
         }
-        let key = trust.keys.get(&header.kid).ok_or(AccountReject::Forbidden)?;
+        let key = trust
+            .keys
+            .get(&header.kid)
+            .ok_or(AccountReject::Forbidden)?;
         let signing_input = &jws[..h64.len() + 1 + p64.len()];
         key.verify_strict(signing_input.as_bytes(), &Signature::from_bytes(&sig))
             .map_err(|_| AccountReject::Forbidden)?;
@@ -521,7 +527,11 @@ impl AccountGrants {
 
     /// The self-hearing rule for a play grant: the return must exclude the
     /// object this installation publishes, unless programme audio was chosen.
-    fn play_allowed(&self, state: &State, claims: &GrantClaims) -> Result<Option<Vec<String>>, AccountReject> {
+    fn play_allowed(
+        &self,
+        state: &State,
+        claims: &GrantClaims,
+    ) -> Result<Option<Vec<String>>, AccountReject> {
         let lookup = self
             .excludes
             .read()
@@ -561,7 +571,11 @@ impl AccountGrants {
     ///
     /// # Errors
     /// See [`AccountReject`]; a second redeem of the same grant is `Forbidden`.
-    pub fn redeem(&self, credential: &str, now: SystemTime) -> Result<OpenedSession, AccountReject> {
+    pub fn redeem(
+        &self,
+        credential: &str,
+        now: SystemTime,
+    ) -> Result<OpenedSession, AccountReject> {
         let claims = self.verify(credential, now)?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         Self::forget_old(&mut state, now);
@@ -634,7 +648,8 @@ impl AccountGrants {
                 return Err(AccountReject::Unauthorized);
             };
             if session.claims.session_ends_at > now {
-                if session.claims.object_id != object_id || !session.claims.operations.contains(&op) {
+                if session.claims.object_id != object_id || !session.claims.operations.contains(&op)
+                {
                     return Err(AccountReject::Forbidden);
                 }
                 return Ok(session.claims.clone());
@@ -701,7 +716,12 @@ impl AccountGrants {
     /// of the same transport are kept up to [`MAX_CLOSERS_PER_TRANSPORT`]
     /// (make-before-break), the oldest closed beyond that. Returns `false`
     /// (and fires `closer` at once) when the session is unknown or ended.
-    pub fn bind_session(&self, session_id: &str, transport: SessionTransport, closer: Closer) -> bool {
+    pub fn bind_session(
+        &self,
+        session_id: &str,
+        transport: SessionTransport,
+        closer: Closer,
+    ) -> bool {
         let to_fire = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let key = state.by_id.get(session_id).copied();
@@ -801,6 +821,9 @@ impl AccountGrants {
     }
 
     /// End a session only if `token` owns it (the app's own close).
+    ///
+    /// # Errors
+    /// [`AccountReject::Unauthorized`] when `token` is not that session's token.
     pub fn close_own(&self, token: &str, session_id: &str) -> Result<(), AccountReject> {
         let owned = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

@@ -210,7 +210,41 @@ pub(crate) async fn whip_publish(
             .into_response();
     };
 
-    let auth = resolve_auth(&state, &headers);
+    // Android connect: a `ces1.` engine session publishes only its own object and
+    // only the tracks its grant names; the provider is then called with Write
+    // authority and the session's closer is bound to tear the publish down.
+    let session = match crate::routes::account_sessions::session_token(&headers) {
+        Some(token) => {
+            let admission = match state.account_grants.authorize_publish(
+                token,
+                &source_id,
+                std::time::SystemTime::now(),
+            ) {
+                Ok(a) => a,
+                Err(reject) => {
+                    return crate::routes::account_sessions::account_reject_response(
+                        reject,
+                        &whip_base_path(&source_id),
+                    )
+                }
+            };
+            let video = crate::routes::account_sessions::sdp_offers(offer, "video");
+            let audio = crate::routes::account_sessions::sdp_offers(offer, "audio");
+            if (video && !admission.camera) || (audio && !admission.mic) {
+                return whip_reject_response(&source_id, WhipReject::Forbidden);
+            }
+            Some(admission)
+        }
+        None => None,
+    };
+    let auth = if session.is_some() {
+        WhipAuth {
+            bearer: None,
+            write_key: true,
+        }
+    } else {
+        resolve_auth(&state, &headers)
+    };
     // Per-object authz on the API-key path (BOLA, SEC-08): a scoped key may
     // publish only to sources within its object allowlist. The per-source token
     // path is unaffected; this runs before the transport (zero side effect).
@@ -219,33 +253,67 @@ pub(crate) async fn whip_publish(
     }
     match state.whip.negotiate(&source_id, offer, &auth) {
         Ok(answer) => {
-            let location = format!(
-                "{}/sessions/{}",
-                whip_base_path(&source_id),
-                answer.session_id
+            let Some(admission) = session else {
+                return whip_created(&state, &source_id, &answer, &auth_key_id(&state, &auth));
+            };
+            let whip = state.whip.clone();
+            let (source, sid) = (source_id.clone(), answer.session_id.clone());
+            let closer_auth = auth.clone();
+            let bound = state.account_grants.bind_session(
+                &admission.grant_id,
+                crate::account_grant::SessionTransport::WebRtc,
+                Box::new(move || {
+                    let _ = whip.release(&source, &sid, &closer_auth);
+                }),
             );
-            let mut response = (StatusCode::CREATED, answer.sdp).into_response();
-            let h = response.headers_mut();
-            if let Ok(value) = header::HeaderValue::from_str("application/sdp") {
-                h.insert(header::CONTENT_TYPE, value);
+            if !bound {
+                return crate::routes::account_sessions::account_reject_response(
+                    crate::account_grant::AccountReject::Ended,
+                    &whip_base_path(&source_id),
+                );
             }
-            if let Ok(value) = header::HeaderValue::from_str(&location) {
-                h.insert(header::LOCATION, value);
-            }
-            if let Ok(value) = header::HeaderValue::from_str("no-store") {
-                h.insert(header::CACHE_CONTROL, value);
-            }
-            state.audit(
-                &auth_key_id(&state, &auth),
-                crate::audit::AuditAction::Command,
-                "whip-ingest",
+            whip_created(
+                &state,
                 &source_id,
-                Some(serde_json::json!({ "command": "publish-open" })),
-            );
-            response
+                &answer,
+                &format!("account-session:{}", admission.grant_id),
+            )
         }
         Err(reject) => whip_reject_response(&source_id, reject),
     }
+}
+
+/// The `201 Created` for an admitted publish (answer SDP, `Location`, audit).
+fn whip_created(
+    state: &AppState,
+    source_id: &str,
+    answer: &crate::whip::WhipAnswer,
+    actor: &str,
+) -> Response {
+    let location = format!(
+        "{}/sessions/{}",
+        whip_base_path(source_id),
+        answer.session_id
+    );
+    let mut response = (StatusCode::CREATED, answer.sdp.clone()).into_response();
+    let h = response.headers_mut();
+    if let Ok(value) = header::HeaderValue::from_str("application/sdp") {
+        h.insert(header::CONTENT_TYPE, value);
+    }
+    if let Ok(value) = header::HeaderValue::from_str(&location) {
+        h.insert(header::LOCATION, value);
+    }
+    if let Ok(value) = header::HeaderValue::from_str("no-store") {
+        h.insert(header::CACHE_CONTROL, value);
+    }
+    state.audit(
+        actor,
+        crate::audit::AuditAction::Command,
+        "whip-ingest",
+        source_id,
+        Some(serde_json::json!({ "command": "publish-open" })),
+    );
+    response
 }
 
 /// `DELETE /api/v1/whip/{source_id}/sessions/{session_id}` — tear the session
@@ -273,6 +341,33 @@ pub(crate) async fn whip_delete(
     Path((source_id, session_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
+    // Android connect: the session that may publish here may also tear down.
+    if let Some(token) = crate::routes::account_sessions::session_token(&headers) {
+        if let Err(reject) =
+            state
+                .account_grants
+                .authorize_publish(token, &source_id, std::time::SystemTime::now())
+        {
+            return crate::routes::account_sessions::account_reject_response(
+                reject,
+                &whip_base_path(&source_id),
+            );
+        }
+        let auth = WhipAuth {
+            bearer: None,
+            write_key: true,
+        };
+        return if state.whip.release(&source_id, &session_id, &auth) {
+            StatusCode::OK.into_response()
+        } else {
+            Problem::new(404, "not-found", "WHIP session not found")
+                .with_instance(format!(
+                    "{}/sessions/{session_id}",
+                    whip_base_path(&source_id)
+                ))
+                .into_response()
+        };
+    }
     let auth = resolve_auth(&state, &headers);
     // DELETE requires the same credential class as the creating POST: either the
     // source token bearer or a Write API key. A request with neither is 401/403.

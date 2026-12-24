@@ -149,9 +149,20 @@ pub(crate) async fn input_close(
 #[cfg_attr(feature="openapi", utoipa::path(post,path="/api/v1/preview/outputs/{id}/moq",tag="preview",responses((status=201,description="MoQ lease result",body=crate::moq::MoqLease),(status=403,description="Forbidden",body=crate::problem::Problem),(status=415,description="Unsupported codec",body=crate::problem::Problem),(status=503,description="Unavailable or capacity",body=crate::problem::Problem))))]
 pub(crate) async fn output_open(
     State(state): State<AppState>,
-    principal: Principal,
+    principal: Result<Principal, crate::error::ControlError>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    // Android connect: a `ces1.` play session may lease exactly its own return
+    // output, without the Write role. The lease runs under a synthetic principal
+    // confined to that one output (BOLA), and is fenced when the session ends.
+    if let Some(token) = crate::routes::account_sessions::session_token(&headers) {
+        return session_output_open(&state, token, &id);
+    }
+    let principal = match principal {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
     open(
         &state,
         &principal,
@@ -173,6 +184,70 @@ pub(crate) async fn output_close(
         lease_id,
         query.generation,
     )
+}
+
+/// The confined principal an account play session leases one output under.
+///
+/// It never leaves this one admission. The output axis confines it to the
+/// granted return output (never the whole-system wall, which needs a global
+/// principal). The object axis is unrestricted so the provider admits the
+/// return's own source dependencies: the operator published that return for
+/// playback, so its pixels are what the grant allows (the same reach an
+/// output-scoped operator key has today).
+pub(crate) fn session_principal(session_id: &str, output_id: &str) -> Principal {
+    Principal {
+        key_id: format!("account-session:{session_id}"),
+        role: crate::auth::Role::Operator,
+        scoped_object_ids: None,
+        scoped_output_ids: Some(vec![output_id.to_owned()]),
+        scoped_discovery_domains: Some(Vec::new()),
+    }
+}
+
+fn session_output_open(state: &AppState, token: &str, id: &str) -> Response {
+    let base = format!("/api/v1/preview/outputs/{id}/moq");
+    let admission =
+        match state
+            .account_grants
+            .authorize_play(token, id, std::time::SystemTime::now())
+        {
+            Ok(a) => a,
+            Err(reject) => {
+                return crate::routes::account_sessions::account_reject_response(reject, &base)
+            }
+        };
+    let principal = session_principal(&admission.session_id, id);
+    let scope = WhepScope::Output(id.to_owned());
+    match state.moq.open(&principal, &scope) {
+        Ok(lease) => {
+            let registry = std::sync::Arc::clone(&state.moq);
+            let (lease_id, generation) = (lease.lease_id.clone(), lease.generation);
+            let closer_scope = scope.clone();
+            let bound = state.account_grants.bind_session(
+                &admission.session_id,
+                crate::account_grant::SessionTransport::Moq,
+                Box::new(move || {
+                    let _ = registry.revoke(&principal, &closer_scope, &lease_id, generation);
+                }),
+            );
+            if !bound {
+                return crate::routes::account_sessions::account_reject_response(
+                    crate::account_grant::AccountReject::Ended,
+                    &base,
+                );
+            }
+            (
+                axum::http::StatusCode::CREATED,
+                [
+                    ("location", format!("{base}/{}", lease.lease_id)),
+                    ("cache-control", "no-store".into()),
+                ],
+                Json(lease),
+            )
+                .into_response()
+        }
+        Err(err) => reject(err),
+    }
 }
 
 #[cfg(test)]

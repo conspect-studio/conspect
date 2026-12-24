@@ -211,7 +211,19 @@ pub(crate) async fn whep_view(
             .into_response();
     };
 
-    let auth = resolve_auth(&state, &headers);
+    // Android connect: a `ces1.` play session views only its own return output.
+    let session = match session_admission(&state, &headers, &output_id) {
+        Ok(s) => s,
+        Err(denied) => return *denied,
+    };
+    let auth = if session.is_some() {
+        WhepOutputAuth {
+            bearer: None,
+            view_key: true,
+        }
+    } else {
+        resolve_auth(&state, &headers)
+    };
     // Per-output authz on the API-key path (BOLA, SEC-08): a scoped key may view
     // only outputs within its output allowlist. The per-output token path is
     // unaffected; this runs before the transport (zero side effect).
@@ -220,6 +232,11 @@ pub(crate) async fn whep_view(
     }
     match state.whep_output.negotiate(&output_id, offer, &auth) {
         Ok(answer) => {
+            if let Some(admission) = &session {
+                if let Err(ended) = bind_play(&state, admission, &output_id, &answer, &auth) {
+                    return *ended;
+                }
+            }
             let location = format!(
                 "{}/sessions/{}",
                 whep_base_path(&output_id),
@@ -246,6 +263,59 @@ pub(crate) async fn whep_view(
             response
         }
         Err(reject) => whep_reject_response(&output_id, reject),
+    }
+}
+
+/// Admit a `ces1.` play session for `output_id`, when the bearer is one.
+fn session_admission(
+    state: &AppState,
+    headers: &HeaderMap,
+    output_id: &str,
+) -> Result<Option<crate::account_grant::PlayAdmission>, Box<Response>> {
+    let Some(token) = crate::routes::account_sessions::session_token(headers) else {
+        return Ok(None);
+    };
+    state
+        .account_grants
+        .authorize_play(token, output_id, std::time::SystemTime::now())
+        .map(Some)
+        .map_err(|reject| {
+            Box::new(crate::routes::account_sessions::account_reject_response(
+                reject,
+                &whep_base_path(output_id),
+            ))
+        })
+}
+
+/// Bind the negotiated viewer to its account session so revoke/end closes it.
+fn bind_play(
+    state: &AppState,
+    admission: &crate::account_grant::PlayAdmission,
+    output_id: &str,
+    answer: &crate::whep_output::WhepOutputAnswer,
+    auth: &WhepOutputAuth,
+) -> Result<(), Box<Response>> {
+    let provider = state.whep_output.clone();
+    let (out, sid, closer_auth) = (
+        output_id.to_owned(),
+        answer.session_id.clone(),
+        auth.clone(),
+    );
+    if state.account_grants.bind_session(
+        &admission.session_id,
+        crate::account_grant::SessionTransport::WebRtc,
+        Box::new(move || {
+            let _ = provider.release(&out, &sid, &closer_auth);
+        }),
+    ) {
+        Ok(())
+    } else {
+        Err(Box::new(
+            crate::routes::account_sessions::account_reject_response(
+                crate::account_grant::AccountReject::Ended,
+                &whep_base_path(output_id),
+            ),
+        ))
     }
 }
 
