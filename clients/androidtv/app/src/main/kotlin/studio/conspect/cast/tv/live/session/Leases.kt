@@ -116,8 +116,10 @@ internal data class IngestStatus(val state: String, val video: Boolean, val audi
     fun endFailure(): LegFailure? = when (endReason) {
         null -> null
         "taken_over" -> LegFailure.TakenOver
-        "revoked" -> LegFailure.Auth(403)
-        "expired" -> LegFailure.SessionEnded
+        // A revoked lease: the redial's lease POST tells whether the session itself was revoked (401/403 there).
+        "revoked" -> LegFailure.TicketRejected(403)
+        // The lease expired, not the engine session: a fresh lease and a redial (an ended session refuses the POST).
+        "expired" -> LegFailure.TicketRejected(408)
         "refused" -> LegFailure.Codec("refused by ingest policy")
         else -> LegFailure.Network("closed")
     }
@@ -138,8 +140,9 @@ internal fun closeCodeFailure(message: String?): LegFailure? {
     val code = message?.let { Regex("""app code=(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: return null
     return when (code) {
         409 -> LegFailure.TakenOver
-        401, 403 -> LegFailure.Auth(code)
-        408 -> LegFailure.SessionEnded
+        // Ticket/lease level; the next lease POST classifies the session (see LegFailure.TicketRejected).
+        401, 403 -> LegFailure.TicketRejected(code)
+        408 -> LegFailure.TicketRejected(408)
         422 -> LegFailure.Codec("refused by ingest policy")
         else -> null
     }

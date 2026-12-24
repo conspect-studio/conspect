@@ -23,6 +23,10 @@ internal sealed class LegFailure {
     data class Unavailable(val status: Int) : LegFailure()
     /** QUIC could not connect, timed out, or the transport dropped. Retry; fallback only if MoQ never worked. */
     data class Network(val detail: String) : LegFailure()
+    /** The MoQ relay refused the ticket (Unauthorized/Forbidden at dial or mid-session): it expired or was revoked
+     *  with its lease. Network class: a fresh lease from the session and a redial, never a hold. Only an Auth from
+     *  the session's own endpoints (lease POST, status) means the session itself was refused. */
+    data class TicketRejected(val status: Int) : LegFailure()
     /** No media for too long while connected. Treated like a drop. */
     data object Stalled : LegFailure()
 

@@ -32,8 +32,9 @@ internal suspend fun dialMoq(url: String, tls: MoqTls, timeoutMs: Long = 10_000)
 internal fun classifyMoq(e: Throwable): LegFailure {
     closeCodeFailure(e.message)?.let { return it }
     return when (e) {
-        is MoqException.Unauthorized -> LegFailure.Auth(401)
-        is MoqException.Forbidden -> LegFailure.Auth(403)
+        // The ticket, not the session: a new lease is requested for the redial (see LegFailure.TicketRejected).
+        is MoqException.Unauthorized -> LegFailure.TicketRejected(401)
+        is MoqException.Forbidden -> LegFailure.TicketRejected(403)
         is MoqException.Codec, is MoqException.Unsupported -> LegFailure.Codec(Redact.text(e.message))
         is MoqException.Busy -> LegFailure.Capacity(503)
         is kotlinx.coroutines.TimeoutCancellationException -> LegFailure.Network("timeout")

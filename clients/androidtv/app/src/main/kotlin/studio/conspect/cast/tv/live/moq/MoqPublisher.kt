@@ -182,7 +182,7 @@ internal class MoqPublisher(
         val grant = (leases as? EnginePublishLeases)?.lastGrant
         val video = wantVideo && (grant?.camera ?: true)
         val audio = wantAudio && (grant?.mic ?: true)
-        if (!video && !audio) { runCatching { leases.release(lease) }; return lost(LegFailure.Auth(403)) }
+        if (!video && !audio) { runCatching { leases.release(lease) }; return lost(LegFailure.Auth(403)) } // grant allows neither track: needs a new grant
         val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }

@@ -62,7 +62,11 @@ class MoqProbeInstrumentedTest {
 
     @Test fun playsProbeOutput() {
         assumeTrue(ready("play"))
-        val tickets = checkNotNull(args.getString("moqTickets")).split(',').map { base + "?" + it }
+        // The first lease carries a ticket the engine never issued (as an expired or revoked one): the relay refuses
+        // it, and the player must take a fresh lease from the session and play, not hold for re-authorisation.
+        val tickets = listOf(base + "?ticket=expired-on-purpose") +
+            checkNotNull(args.getString("moqTickets")).split(',').map { base + "?" + it }
+        val leases = FixedLeases(tickets, "media")
         // A drained ImageReader: a SurfaceTexture nobody consumes would stall the decoder. Luma samples of each
         // image prove the picture changes, not only that buffers move.
         val reader = ImageReader.newInstance(320, 180, ImageFormat.YUV_420_888, 4)
@@ -81,7 +85,7 @@ class MoqProbeInstrumentedTest {
         val surface = reader.surface
         val states = ConcurrentLinkedQueue<String>()
         val stages = ConcurrentLinkedQueue<String>()
-        val player = MoqReturnPlayer(FixedLeases(tickets, "media"), surface, tls, { states += it.toString() },
+        val player = MoqReturnPlayer(leases, surface, tls, { states += it.toString() },
             stage = { stages += it; report("moq_play_stage", it) })
         player.start()
         try {
@@ -94,12 +98,15 @@ class MoqProbeInstrumentedTest {
             val dv = player.videoRendered - rendered0
             val da = player.audioPlayedFrames - audio0
             report("moq_play", "rendered=${player.videoRendered},dropped=${player.videoDropped},rate3s=$dv," +
-                "audio_frames3s=$da,peak=${player.audioPeak},images=${images.get()},distinct_pictures=${looks.size}," +
+                "audio_frames3s=$da,peak=${player.audioPeak},leases=${leases.acquired},images=${images.get()},distinct_pictures=${looks.size}," +
                 "states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(dv >= 45) { "video not advancing: $dv frames in 3 s" }
             check(da >= 48_000 * 2) { "audio not advancing: $da frames in 3 s" }
             check(player.audioPeak > 500) { "audio silent: peak ${player.audioPeak}" }
             check(looks.size >= 10) { "picture not changing: ${looks.size} distinct" }
+            check(leases.acquired >= 2 && states.any { it.startsWith("Reconnecting") }) {
+                "the refused first ticket was not redialled with a fresh lease: ${states.distinct()}"
+            }
         } finally {
             player.stop()
             Thread.sleep(500)

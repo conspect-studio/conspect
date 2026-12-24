@@ -56,15 +56,19 @@ class LeasesTest {
         val waiting = s.copy(state = "connected")
         assertFalse(waiting.receiving)
         assertEquals(LegFailure.TakenOver, s.copy(state = "ended", endReason = "taken_over").endFailure())
-        assertEquals(LegFailure.Auth(403), s.copy(endReason = "revoked").endFailure())
-        assertEquals(LegFailure.SessionEnded, s.copy(endReason = "expired").endFailure())
+        assertEquals(LegFailure.TicketRejected(403), s.copy(endReason = "revoked").endFailure())
+        // Owner decision (#1070): an expired lease is redialled with a fresh lease, it does not end the leg.
+        assertEquals(LegFailure.TicketRejected(408), s.copy(endReason = "expired").endFailure())
+        assertFalse(s.copy(endReason = "expired").endFailure()!!.permanent)
         assertTrue(s.copy(endReason = "refused").endFailure() is LegFailure.Codec)
     }
 
-    @Test fun closeCodesMapToPermanentFailures() {
+    @Test fun closeCodesMapToHeldOrRedialledFailures() {
         assertEquals(LegFailure.TakenOver, closeCodeFailure("session closed: app code=409"))
-        assertEquals(LegFailure.SessionEnded, closeCodeFailure("x app code=408"))
-        assertEquals(LegFailure.Auth(403), closeCodeFailure("app code=403"))
+        assertEquals(LegFailure.TicketRejected(408), closeCodeFailure("x app code=408"))
+        assertFalse(closeCodeFailure("x app code=408")!!.permanent)
+        assertEquals(LegFailure.TicketRejected(403), closeCodeFailure("app code=403"))
+        assertEquals(LegFailure.TicketRejected(401), closeCodeFailure("app code=401"))
         assertTrue(closeCodeFailure("app code=422") is LegFailure.Codec)
         assertNull(closeCodeFailure("connection reset"))
         assertNull(closeCodeFailure(null))

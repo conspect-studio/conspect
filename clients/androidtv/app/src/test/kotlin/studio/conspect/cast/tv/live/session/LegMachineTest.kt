@@ -158,4 +158,13 @@ class LegMachineTest {
         assertEquals(60_000L, h.msLeft(endsAt - 60_000L))
         assertTrue(h.ended(endsAt)); assertFalse(h.due(endsAt))
     }
+
+    @Test fun rejectedOrExpiredTicketRedialsWithAFreshLeaseNotAHold() {
+        for (f in listOf(LegFailure.TicketRejected(401), LegFailure.TicketRejected(403), LegFailure.TicketRejected(408))) {
+            val m = machine(Transport.MOQ)
+            m.on(LegEvent.Start); m.on(LegEvent.Flowing(0))
+            assertEquals(listOf(LegEffect.Teardown, LegEffect.ScheduleRetry(1, 500)), m.on(LegEvent.Lost(f, 1)))
+            assertEquals(listOf(LegEffect.Dial(Transport.MOQ, 1)), m.on(LegEvent.RetryDue(1)))
+        }
+    }
 }
