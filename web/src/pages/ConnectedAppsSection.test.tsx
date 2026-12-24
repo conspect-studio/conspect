@@ -1,6 +1,6 @@
 // Settings → Connected apps (#1072): every state, the order, where focus goes,
 // and what is announced when a disconnect outlives its dialog.
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -39,16 +39,18 @@ const OPERATE = app({
   last_used_at: at("2026-12-01T09:00:00Z"),
 });
 
+const SIGN_IN = "https://public.example.org/mcp";
 let apps: ConnectedApp[] = [];
-const server = setupServer(
-  http.get("*/api/v1/connected-apps", () => HttpResponse.json(apps)),
-);
+let signInUrl: string | null = SIGN_IN;
+const list = (): Response => HttpResponse.json({ sign_in_url: signInUrl, apps });
+const server = setupServer(http.get("*/api/v1/connected-apps", list));
 
 beforeAll(() => {
   server.listen();
 });
 beforeEach(() => {
   apps = [OLDER, UNUSED, OPERATE, RECENT];
+  signInUrl = SIGN_IN;
 });
 afterEach(() => {
   server.resetHandlers();
@@ -128,7 +130,7 @@ describe("connected apps: load states", () => {
     let fail = true;
     server.use(
       http.get("*/api/v1/connected-apps", () =>
-        fail ? HttpResponse.json({ status: 500 }, { status: 500 }) : HttpResponse.json(apps),
+        fail ? HttpResponse.json({ status: 500 }, { status: 500 }) : list(),
       ),
     );
     const user = userEvent.setup();
@@ -146,11 +148,25 @@ describe("connected apps: load states", () => {
     expect(screen.getByRole("heading", { name: "Connected apps" })).toHaveFocus();
   });
 
-  it("gives the address to add when no app has signed in", async () => {
+  it("gives the server's sign-in address when no app has signed in", async () => {
     apps = [];
     renderSection();
     expect(await screen.findByText("No apps have signed in")).toBeInTheDocument();
-    expect(screen.getByText(`${window.location.origin}/mcp`)).toBeInTheDocument();
+    expect(screen.getByText(SIGN_IN)).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(window.location.origin);
+  });
+
+  it("says sign-in is not available when the server gives no address", async () => {
+    apps = [];
+    signInUrl = null;
+    renderSection();
+    expect(
+      await screen.findByText(
+        "App sign-in is not available on this server. Ask the person who manages the server.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/add this address/)).toBeNull();
+    expect(document.body).not.toHaveTextContent("/mcp");
   });
 });
 
@@ -283,7 +299,9 @@ describe("connected apps: disconnect", () => {
       expect(held.calls()).toBe(1);
     });
     held.answer(503);
-    const first = await within(dialog()).findByText(/Could not disconnect\. Older may still have access/);
+    const unsaved =
+      "Older is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page.";
+    const first = await within(dialog()).findByText(unsaved, { exact: false });
     expect(first.closest('[role="alert"]')).not.toBeNull();
     expect(within(dialog()).getByRole("button", { name: "Disconnect" })).toHaveFocus();
     await confirm(user);
@@ -292,16 +310,84 @@ describe("connected apps: disconnect", () => {
     });
     held.answer(503);
     await waitFor(() => {
-      const again = within(dialog()).getByText(/Could not disconnect\. Older may still have access/);
+      const again = within(dialog()).getByText(unsaved, { exact: false });
       expect(again).not.toBe(first);
     });
     await user.click(within(dialog()).getByRole("button", { name: "Cancel" }));
     await waitFor(() => {
       expect(rowButton("Older")).toHaveFocus();
     });
+    const time = formatDateTime("en", new Date(OLDER.connected_at * 1000));
     expect(screen.getByRole("alert")).toHaveTextContent(
-      /Could not disconnect Older \(claude\.ai\), connected .*\. It may still have access\. Try again\./,
+      `Older (claude.ai), connected ${time}, is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page.`,
     );
+    expect(screen.getByRole("rowheader", { name: /Older/ })).toHaveTextContent("Not saved");
+    expect(screen.queryByText("Not disconnected")).toBeNull();
+  });
+
+  it("announces each repeated 503 on the page with a new alert", async () => {
+    const held = holdDelete();
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("table");
+    const failOnce = async (call: number): Promise<HTMLElement> => {
+      await openFor(user, "Older");
+      await confirm(user);
+      await user.keyboard("{Escape}");
+      await waitFor(() => {
+        expect(held.calls()).toBe(call);
+      });
+      held.answer(503);
+      return screen.findByText(/is blocked for now/);
+    };
+    const first = await failOnce(1);
+    const second = await failOnce(2);
+    expect(second).not.toBe(first);
+    expect(screen.getByRole("alert")).toContainElement(second);
+  });
+
+  it("reserves the width of the busy label on both buttons", async () => {
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("table");
+    const reserved = (button: HTMLElement): string | null | undefined =>
+      button.querySelector(".ca-label")?.getAttribute("data-reserve");
+    expect(reserved(rowButton("Older"))).toBe("Disconnecting…");
+    await openFor(user, "Older");
+    expect(reserved(within(dialog()).getByRole("button", { name: "Disconnect" }))).toBe(
+      "Disconnecting…",
+    );
+  });
+
+  it("scrolls the focused button into view after each state and attempt change", async () => {
+    const scrolled: { element: Element; options: unknown }[] = [];
+    const spy = vi
+      .spyOn(Element.prototype, "scrollIntoView")
+      .mockImplementation(function (this: Element, options) {
+        scrolled.push({ element: this, options });
+      });
+    const held = holdDelete();
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("table");
+    await openFor(user, "Older");
+    for (const call of [1, 2]) {
+      scrolled.length = 0;
+      await confirm(user);
+      const busyButton = within(dialog()).getByRole("button", { name: "Disconnecting…" });
+      expect(scrolled).toContainEqual({ element: busyButton, options: { block: "nearest" } });
+      await waitFor(() => {
+        expect(held.calls()).toBe(call);
+      });
+      scrolled.length = 0;
+      held.answer(503);
+      await within(dialog()).findByRole("button", { name: "Disconnect" });
+      expect(scrolled).toContainEqual({
+        element: document.activeElement,
+        options: { block: "nearest" },
+      });
+    }
+    spy.mockRestore();
   });
 
   it("keeps the row marked after closing, then announces success on the page", async () => {
@@ -345,12 +431,14 @@ describe("connected apps: disconnect", () => {
       await waitFor(() => {
         expect(held.calls()).toBe(call);
       });
-      held.answer(503);
+      held.answer(500);
       return screen.findByText(/It may still have access\. Try again\./);
     };
     const first = await failOnce(1);
     expect(region).toContainElement(first);
     expect(rowButton("Older")).toHaveTextContent(/^Disconnect$/);
+    expect(screen.getByRole("rowheader", { name: /Older/ })).toHaveTextContent("Not disconnected");
+    expect(screen.queryByText("Not saved")).toBeNull();
     const second = await failOnce(2);
     expect(second).not.toBe(first);
     expect(region).toContainElement(second);

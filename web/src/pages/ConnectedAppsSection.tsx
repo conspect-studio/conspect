@@ -17,7 +17,10 @@ import {
   disconnectApp,
   useConnectedApps,
 } from "../api/connectedAppsQueries";
-import type { ConnectedApp } from "../api/connectedAppsQueries";
+import type {
+  ConnectedApp,
+  ConnectedApps,
+} from "../api/connectedAppsQueries";
 import { OperationApiError } from "../api/operations";
 import {
   Dialog,
@@ -34,6 +37,11 @@ interface Attempt {
   readonly app: ConnectedApp;
   readonly state: "busy" | "failed";
   readonly attempt: number;
+  /**
+   * The server answered 503: the app is refused now, but that was not saved, so
+   * it may get access back after a restart.
+   */
+  readonly unsaved?: boolean;
 }
 
 /** Operate first, then the most recently used (or connected). */
@@ -92,9 +100,10 @@ export function ConnectedAppsSection(): JSX.Element {
   const cancelButton = useRef<HTMLButtonElement>(null);
   const returnTo = useRef<string | null>(null);
   const retried = useRef(false);
+  const content = useRef<HTMLDivElement>(null);
 
   const forbidden = query.error?.status === 403;
-  const listed = new Map((query.data ?? []).map((app) => [app.id, app]));
+  const listed = new Map((query.data?.apps ?? []).map((app) => [app.id, app]));
   for (const [id, attempt] of attempts) {
     if (!listed.has(id)) {
       listed.set(id, attempt.app);
@@ -148,8 +157,8 @@ export function ConnectedAppsSection(): JSX.Element {
       }
       // A list request already in flight must not bring the row back.
       await queryClient.cancelQueries({ queryKey: connectedAppsKey });
-      queryClient.setQueryData<ConnectedApp[]>(connectedAppsKey, (data) =>
-        data?.filter((row) => row.id !== app.id),
+      queryClient.setQueryData<ConnectedApps>(connectedAppsKey, (data) =>
+        data && { ...data, apps: data.apps.filter((row) => row.id !== app.id) },
       );
       setAttempts((current) => {
         const copy = new Map(current);
@@ -167,6 +176,7 @@ export function ConnectedAppsSection(): JSX.Element {
         app,
         state: "failed",
         attempt: attemptCount.current,
+        unsaved: error instanceof OperationApiError && error.status === 503,
       };
       setAttempts((current) => new Map(current).set(app.id, entry));
       // The caller lost the right to manage apps: let the list say so.
@@ -224,15 +234,15 @@ export function ConnectedAppsSection(): JSX.Element {
   const loadFailed =
     query.data === undefined && !forbidden && (query.isError || query.errorUpdateCount > 0);
 
-  let content: ReactNode;
+  let body: ReactNode;
   if (forbidden) {
-    content = (
+    body = (
       <p className="ca-state ca-muted">
         <Trans>Only an administrator can see or disconnect connected apps.</Trans>
       </p>
     );
   } else if (loadFailed) {
-    content = (
+    body = (
       <div className="ca-state ca-bad">
         <div role="alert">
           <div key={query.errorUpdateCount}>
@@ -265,26 +275,38 @@ export function ConnectedAppsSection(): JSX.Element {
       </div>
     );
   } else if (query.data === undefined) {
-    content = null;
+    body = null;
   } else if (apps.length === 0) {
-    content = (
+    const signInUrl = query.data.sign_in_url;
+    body = (
       <div className="ca-state ca-empty">
         <h3>
           <Trans>No apps have signed in</Trans>
         </h3>
-        <p className="ca-muted">
-          <Trans>To connect one, add this address in the app:</Trans>
-        </p>
-        <p>
-          <code>{`${window.location.origin}/mcp`}</code>
-        </p>
+        {signInUrl === null ? (
+          <p className="ca-muted">
+            <Trans>
+              App sign-in is not available on this server. Ask the person who
+              manages the server.
+            </Trans>
+          </p>
+        ) : (
+          <>
+            <p className="ca-muted">
+              <Trans>To connect one, add this address in the app:</Trans>
+            </p>
+            <p>
+              <code>{signInUrl}</code>
+            </p>
+          </>
+        )}
       </div>
     );
   } else {
     /* The explicit table roles keep the semantics when narrow layouts restyle
        the rows as cards. */
     /* eslint-disable jsx-a11y/no-redundant-roles, jsx-a11y/no-interactive-element-to-noninteractive-role */
-    content = (
+    body = (
       <div className="ca-table-wrap">
         <table role="table" aria-labelledby="connected-apps-title">
           <thead role="rowgroup">
@@ -301,7 +323,8 @@ export function ConnectedAppsSection(): JSX.Element {
           </thead>
           <tbody role="rowgroup">
             {apps.map((app, index) => {
-              const busy = attempts.get(app.id)?.state === "busy";
+              const attempt = attempts.get(app.id);
+              const busy = attempt?.state === "busy";
               const name = app.claimed_name;
               return (
                 <tr role="row" key={app.id}>
@@ -310,6 +333,16 @@ export function ConnectedAppsSection(): JSX.Element {
                     <span>
                       <Trans>Calls itself “<bdi>{name}</bdi>”</Trans>
                     </span>
+                    {attempt?.state === "failed" && (
+                      <strong className="ca-mark">
+                        <span aria-hidden="true">⚠ </span>
+                        {attempt.unsaved === true ? (
+                          <Trans>Not saved</Trans>
+                        ) : (
+                          <Trans>Not disconnected</Trans>
+                        )}
+                      </strong>
+                    )}
                   </th>
                   <td role="cell" data-label={t`Access`}>
                     <AccessLabel access={app.access} />
@@ -339,7 +372,9 @@ export function ConnectedAppsSection(): JSX.Element {
                         openDialog(app);
                       }}
                     >
-                      {busy ? <Trans>Disconnecting…</Trans> : <Trans>Disconnect</Trans>}
+                      <span className="ca-label" data-reserve={t`Disconnecting…`}>
+                        {busy ? <Trans>Disconnecting…</Trans> : <Trans>Disconnect</Trans>}
+                      </span>
                     </button>
                   </td>
                 </tr>
@@ -355,6 +390,14 @@ export function ConnectedAppsSection(): JSX.Element {
   const shown = dialog === null ? undefined : attempts.get(dialog.app.id);
   const busy = shown?.state === "busy";
   const failed = shown?.state === "failed";
+
+  // New text above the buttons can push the focused one out of a short dialog.
+  useEffect(() => {
+    const focused = document.activeElement;
+    if (content.current?.contains(focused) === true) {
+      focused?.scrollIntoView({ block: "nearest" });
+    }
+  }, [shown?.state, shown?.attempt]);
 
   return (
     <section
@@ -398,19 +441,28 @@ export function ConnectedAppsSection(): JSX.Element {
       </div>
       <div role="alert" aria-live="assertive" aria-atomic="false">
         {!forbidden &&
-          failures.map(({ app, attempt }) => (
+          failures.map(({ app, attempt, unsaved }) => (
             <p className="ca-error ca-page-error" key={`${app.id}:${String(attempt)}`}>
               <span aria-hidden="true">⚠ </span>
-              <Trans>
-                Could not disconnect {app.claimed_name} ({app.client_host}),
-                connected {connectedAt(app)}. It may still have access. Try
-                again.
-              </Trans>
+              {unsaved === true ? (
+                <Trans>
+                  {app.claimed_name} ({app.client_host}), connected{" "}
+                  {connectedAt(app)}, is blocked for now, but this could not be
+                  saved. It may get access back if the server restarts. Try
+                  again before you leave this page.
+                </Trans>
+              ) : (
+                <Trans>
+                  Could not disconnect {app.claimed_name} ({app.client_host}),
+                  connected {connectedAt(app)}. It may still have access. Try
+                  again.
+                </Trans>
+              )}
             </p>
           ))}
       </div>
 
-      {content}
+      {body}
 
       <Dialog
         open={dialog !== null && !forbidden}
@@ -425,6 +477,7 @@ export function ConnectedAppsSection(): JSX.Element {
             <DialogOverlay />
             <div className="ca-place">
               <DialogPrimitive.Content
+                ref={content}
                 className="connected-apps ca-dialog"
                 role="alertdialog"
                 aria-modal="true"
@@ -496,10 +549,19 @@ export function ConnectedAppsSection(): JSX.Element {
                     {failed && (
                       <p className="ca-error" key={shown.attempt}>
                         <span aria-hidden="true">⚠ </span>
-                        <Trans>
-                          Could not disconnect. {dialog.app.claimed_name} may
-                          still have access. Try again.
-                        </Trans>
+                        {shown.unsaved === true ? (
+                          <Trans>
+                            {dialog.app.claimed_name} is blocked for now, but
+                            this could not be saved. It may get access back if
+                            the server restarts. Try again before you leave
+                            this page.
+                          </Trans>
+                        ) : (
+                          <Trans>
+                            Could not disconnect. {dialog.app.claimed_name} may
+                            still have access. Try again.
+                          </Trans>
+                        )}
                       </p>
                     )}
                   </div>
@@ -515,7 +577,9 @@ export function ConnectedAppsSection(): JSX.Element {
                         start(dialog.app);
                       }}
                     >
-                      {busy ? <Trans>Disconnecting…</Trans> : <Trans>Disconnect</Trans>}
+                      <span className="ca-label" data-reserve={t`Disconnecting…`}>
+                        {busy ? <Trans>Disconnecting…</Trans> : <Trans>Disconnect</Trans>}
+                      </span>
                     </button>
                   </div>
                 </div>

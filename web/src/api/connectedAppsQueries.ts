@@ -9,11 +9,13 @@ import type { components } from './types';
 
 export type ConnectedApp = components['schemas']['ConnectedApp'];
 
+export type ConnectedApps = components['schemas']['ConnectedApps'];
+
 export const connectedAppsKey = ['connected-apps'] as const;
 
-async function listConnectedApps(): Promise<ConnectedApp[]> {
+async function listConnectedApps(): Promise<ConnectedApps> {
   const { data, response } = await createApiClient().GET('/api/v1/connected-apps');
-  if (!response.ok || !Array.isArray(data)) {
+  if (!response.ok || !Array.isArray(data?.apps)) {
     throw new OperationApiError('Could not load connected apps.', response.status);
   }
   return data;
@@ -32,8 +34,8 @@ export async function disconnectApp(id: string): Promise<void> {
   }
 }
 
-export function useConnectedApps(): UseQueryResult<ConnectedApp[], OperationApiError> {
-  return useQuery<ConnectedApp[], OperationApiError>({
+export function useConnectedApps(): UseQueryResult<ConnectedApps, OperationApiError> {
+  return useQuery<ConnectedApps, OperationApiError>({
     queryKey: connectedAppsKey,
     queryFn: listConnectedApps,
     retry: false,

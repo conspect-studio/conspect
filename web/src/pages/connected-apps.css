@@ -37,6 +37,9 @@ section.connected-apps { container-type: inline-size; min-width: 0; padding: 24p
 .connected-apps .ca-btn.ca-danger { background: var(--ca-danger); border-color: var(--ca-danger); color: var(--ca-on-danger); }
 .connected-apps .ca-btn.ca-busy { border-style: dashed; }
 .connected-apps .ca-btn[aria-disabled="true"] { border-style: dashed; cursor: default; }
+/* Both labels are measured, so the button keeps its width while busy. */
+.connected-apps .ca-label { display: inline-flex; flex-direction: column; align-items: center; }
+.connected-apps .ca-label::after { content: attr(data-reserve); height: 0; overflow: hidden; visibility: hidden; }
 .connected-apps .ca-badge {
   display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px;
   border: 1px solid var(--ca-control); border-radius: 6px; font-weight: 600; white-space: nowrap;
@@ -60,6 +63,8 @@ section.connected-apps { container-type: inline-size; min-width: 0; padding: 24p
 .connected-apps tbody th { font-size: 0.875rem; color: var(--foreground); }
 .connected-apps tbody th b { display: block; min-width: 17rem; font-weight: 600; }
 .connected-apps tbody th span { font-weight: 400; color: var(--ca-muted); }
+.connected-apps tbody th .ca-mark { display: block; font-weight: 600; color: var(--ca-danger); }
+.connected-apps tbody th .ca-mark span { color: inherit; }
 .connected-apps td .ca-btn { padding-inline: 12px; }
 .connected-apps td[data-label] { white-space: nowrap; }
 .connected-apps td.ca-when + td.ca-when, .connected-apps thead th:nth-child(5) { padding-inline-start: 6px; }
@@ -102,6 +107,8 @@ section.connected-apps { container-type: inline-size; min-width: 0; padding: 24p
   display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; min-height: 44px;
   border: 0; border-radius: 6px; background: transparent; color: var(--foreground); cursor: pointer;
 }
+/* Room for the focus ring when a button is scrolled into view. */
+.connected-apps .ca-foot .ca-btn { scroll-margin-block: 6px; }
 .connected-apps .ca-foot { display: flex; flex-direction: column; gap: 8px; margin-top: 20px; }
 @media (min-width: 640px) {
   .connected-apps .ca-foot { flex-direction: row; justify-content: flex-end; }

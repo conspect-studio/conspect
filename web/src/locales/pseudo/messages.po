@@ -105,6 +105,13 @@ msgstr ""
 msgid "{0} · {1} issued {2}"
 msgstr ""
 
+#. placeholder {0}: app.claimed_name
+#. placeholder {1}: app.client_host
+#. placeholder {2}: connectedAt(app)
+#: src/pages/ConnectedAppsSection.tsx
+msgid "{0} ({1}), connected {2}, is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page."
+msgstr ""
+
 #. placeholder {0}: done.app.claimed_name
 #. placeholder {1}: done.app.client_host
 #. placeholder {2}: connectedAt(done.app)
@@ -203,6 +210,11 @@ msgstr ""
 #. placeholder {0}: draft.forecast / 60
 #: src/pages/WindyFillDialog.tsx
 msgid "{0} h total"
+msgstr ""
+
+#. placeholder {0}: dialog.app.claimed_name
+#: src/pages/ConnectedAppsSection.tsx
+msgid "{0} is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page."
 msgstr ""
 
 #. placeholder {0}: row.id
@@ -1706,6 +1718,10 @@ msgstr ""
 
 #: src/pages/ConnectedAppsSection.tsx
 msgid "App"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "App sign-in is not available on this server. Ask the person who manages the server."
 msgstr ""
 
 #: src/pages/ConnectedAppsSection.tsx
@@ -10238,6 +10254,10 @@ msgstr ""
 msgid "not currently declared"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Not disconnected"
+msgstr ""
+
 #: src/pages/OutputsPage.tsx
 #: src/resources/CrudPage.tsx
 msgid "Not editable in this UI"
@@ -10290,6 +10310,10 @@ msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Not routed"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Not saved"
 msgstr ""
 
 #: src/pages/AudioPage.tsx
