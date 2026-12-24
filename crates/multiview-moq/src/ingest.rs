@@ -81,6 +81,19 @@ pub const MAX_TICKETS_PER_SOURCE: usize = 4;
 pub const MAX_INGEST_SESSIONS: usize = 16;
 /// The moq-net SETUP + announce + catalog must complete within this.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Policy: how long a source stays reserved for its last publisher after a
+/// session ends without an explicit stop (loss, idle timeout, network
+/// change, engine restart). The same publisher may redial at any time in it;
+/// another publisher gets `409` until it passes or an operator ends it.
+pub const RESERVATION_GRACE: Duration = Duration::from_secs(15 * 60);
+/// Hostile line: oversize frames within [`FLOOD_WINDOW`] beyond which the
+/// session is refused. A real encoder overshoots once per keyframe at worst.
+pub const FLOOD_OVERSIZE_FRAMES: u32 = 120;
+/// The window [`FLOOD_OVERSIZE_FRAMES`] is counted over.
+pub const FLOOD_WINDOW: Duration = Duration::from_secs(10);
+/// How long a degradation stays in the status after it last happened.
+pub const DEGRADED_WINDOW: Duration = Duration::from_secs(5);
+
 /// How long an ended lease's status stays readable.
 pub const ENDED_RETENTION: Duration = Duration::from_secs(60);
 /// A unit decoded within this window counts as "receiving".
@@ -98,11 +111,18 @@ pub const RING_BYTES: usize = 8 * 1024 * 1024;
 /// MoQ application close codes, the same values as their HTTP status (moq-net
 /// offsets app codes past its reserved range on the wire).
 pub mod close_code {
-    /// Revoked by the operator or account (or the lease was DELETEd).
+    /// Revoked by the account (a generic revoke; the app retries).
     pub const REVOKED: u16 = 403;
-    /// The session's authorization expired.
+    /// An operator deliberately ended the publish (waits for a person).
+    pub const OPERATOR_ENDED: u16 = 410;
+    /// The account member was removed (waits for a person).
+    pub const MEMBER_REMOVED: u16 = 423;
+    /// The engine was unlinked from the account (waits for a person).
+    pub const ENGINE_UNLINKED: u16 = 424;
+    /// Reserved: authorization expiry does not close a live session.
     pub const EXPIRED: u16 = 408;
-    /// Another session of the same publisher replaced this one.
+    /// A **different** installation took the source (waits for a person).
+    /// The same installation redialling supersedes silently instead.
     pub const TAKEN_OVER: u16 = 409;
     /// The publish violates policy (namespace, grant, codec, size, rate).
     pub const REFUSED: u16 = 422;
@@ -113,11 +133,25 @@ pub mod close_code {
 pub enum EndReason {
     /// The publisher closed the session or the transport dropped.
     Closed,
-    /// A newer session of the same publisher identity replaced it.
+    /// The same publisher's newer session replaced this one (its own redial).
+    /// Closed without an application code; nothing for the app to act on.
+    Superseded,
+    /// A different publisher identity took the source. Not produced today:
+    /// a different identity gets `409` at lease time while the source is
+    /// live or reserved, and can only publish after an operator end.
     TakenOver,
-    /// Revoked: lease DELETE, account revoke, or an operator action.
+    /// The publisher's own `DELETE` (an explicit stop).
+    Stopped,
+    /// An operator deliberately ended the publish.
+    OperatorEnded,
+    /// The account member behind the session was removed.
+    MemberRemoved,
+    /// The engine was unlinked from the account.
+    EngineUnlinked,
+    /// A generic account revoke.
     Revoked,
-    /// The lease's `expires_at` passed.
+    /// The lease's ticket was never claimed within [`TICKET_TTL`]. A live
+    /// session is never cut by authorization expiry.
     Expired,
     /// A policy refusal ([`Refusal`]).
     Refused(Refusal),
@@ -131,7 +165,12 @@ impl EndReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Closed => "closed",
+            Self::Superseded => "superseded",
             Self::TakenOver => "taken_over",
+            Self::Stopped => "stopped",
+            Self::OperatorEnded => "operator_ended",
+            Self::MemberRemoved => "member_removed",
+            Self::EngineUnlinked => "engine_unlinked",
             Self::Revoked => "revoked",
             Self::Expired => "expired",
             Self::Refused(_) => "refused",
@@ -139,10 +178,39 @@ impl EndReason {
         }
     }
 
-    fn close_code(self) -> Option<u16> {
+    /// Whether this end is a person's decision: the publisher should wait
+    /// for a person instead of redialling.
+    #[must_use]
+    pub const fn needs_person(self) -> bool {
+        matches!(
+            self,
+            Self::TakenOver | Self::OperatorEnded | Self::MemberRemoved | Self::EngineUnlinked
+        )
+    }
+
+    /// Whether this end frees the source (no redial reservation is kept).
+    #[must_use]
+    pub const fn frees_source(self) -> bool {
+        matches!(
+            self,
+            Self::Stopped
+                | Self::OperatorEnded
+                | Self::MemberRemoved
+                | Self::EngineUnlinked
+                | Self::Revoked
+                | Self::Refused(_)
+        )
+    }
+
+    /// The application close code the session is aborted with, if any.
+    #[must_use]
+    pub const fn close_code(self) -> Option<u16> {
         match self {
-            Self::Closed | Self::Shutdown => None,
+            Self::Closed | Self::Shutdown | Self::Superseded | Self::Stopped => None,
             Self::TakenOver => Some(close_code::TAKEN_OVER),
+            Self::OperatorEnded => Some(close_code::OPERATOR_ENDED),
+            Self::MemberRemoved => Some(close_code::MEMBER_REMOVED),
+            Self::EngineUnlinked => Some(close_code::ENGINE_UNLINKED),
             Self::Revoked => Some(close_code::REVOKED),
             Self::Expired => Some(close_code::EXPIRED),
             Self::Refused(_) => Some(close_code::REFUSED),
@@ -182,6 +250,53 @@ impl Refusal {
             Self::ResolutionTooHigh => "resolution_too_high",
             Self::FrameRateTooHigh => "frame_rate_too_high",
         }
+    }
+}
+
+/// A runtime limit the session degraded on instead of closing (the status
+/// `degraded` field). Each one drops media, resyncs at the next keyframe and
+/// keeps the session; only the hostile magnitudes in the design note refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Degradation {
+    /// An access unit over the frame cap was dropped.
+    FrameTooLarge = 1,
+    /// Decoded pictures over the size cap were dropped.
+    ResolutionTooHigh = 2,
+    /// The measured rate is over the cap.
+    FrameRateTooHigh = 3,
+    /// The decoder rejected data; it resyncs at the next keyframe.
+    DecodeError = 4,
+    /// The bounded ring dropped units (the decoder fell behind).
+    Overflow = 5,
+    /// A timestamp jump or step backwards re-anchored timing.
+    TimestampJump = 6,
+}
+
+impl Degradation {
+    /// The stable wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FrameTooLarge => "frame_too_large",
+            Self::ResolutionTooHigh => "resolution_too_high",
+            Self::FrameRateTooHigh => "frame_rate_too_high",
+            Self::DecodeError => "decode_error",
+            Self::Overflow => "overflow",
+            Self::TimestampJump => "timestamp_jump",
+        }
+    }
+
+    const fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            1 => Self::FrameTooLarge,
+            2 => Self::ResolutionTooHigh,
+            3 => Self::FrameRateTooHigh,
+            4 => Self::DecodeError,
+            5 => Self::Overflow,
+            6 => Self::TimestampJump,
+            _ => return None,
+        })
     }
 }
 
@@ -322,6 +437,11 @@ pub struct LeaseStatus {
     pub last_media_ms_ago: Option<u64>,
     /// Why it ended.
     pub end_reason: Option<EndReason>,
+    /// The latest runtime degradation within [`DEGRADED_WINDOW`].
+    pub degraded: Option<Degradation>,
+    /// Once ended without an explicit stop: how long the source stays
+    /// reserved for this publisher to redial.
+    pub reserved_ms: Option<u64>,
 }
 
 /// Decoder-side liveness the status reads. Shared, lock-free.
@@ -332,6 +452,8 @@ pub struct IngestStatus {
     video_at_ms: AtomicU64,
     audio_at_ms: AtomicU64,
     keyframe: AtomicBool,
+    degraded: std::sync::atomic::AtomicU8,
+    degraded_at_ms: AtomicU64,
 }
 
 impl IngestStatus {
@@ -342,6 +464,8 @@ impl IngestStatus {
             video_at_ms: AtomicU64::new(0),
             audio_at_ms: AtomicU64::new(0),
             keyframe: AtomicBool::new(false),
+            degraded: std::sync::atomic::AtomicU8::new(0),
+            degraded_at_ms: AtomicU64::new(0),
         }
     }
 
@@ -362,6 +486,20 @@ impl IngestStatus {
     /// The decoder produced audio.
     pub fn mark_audio_decoded(&self) {
         self.audio_at_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    /// The session degraded on `what` (dropped and resynced, not closed).
+    pub fn mark_degraded(&self, what: Degradation) {
+        self.degraded.store(what as u8, Ordering::Release);
+        self.degraded_at_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    fn degraded(&self) -> Option<Degradation> {
+        let at = self.degraded_at_ms.load(Ordering::Acquire);
+        if at == 0 || u128::from(self.now_ms().saturating_sub(at)) > DEGRADED_WINDOW.as_millis() {
+            return None;
+        }
+        Degradation::from_u8(self.degraded.load(Ordering::Acquire))
     }
 
     fn recent(&self, at: &AtomicU64) -> (bool, Option<u64>) {
@@ -543,6 +681,15 @@ impl IngestRing {
         let unit = queue(&mut inner, kind).pop_front()?;
         inner.bytes -= unit.data.len();
         Some(unit)
+    }
+
+    /// Flag a gap on the next unit of `kind` (a unit was dropped before the
+    /// ring, e.g. an oversized frame): the decoder resyncs at a keyframe.
+    pub fn mark_gap(&self, kind: UnitKind) {
+        if let Ok(mut inner) = self.inner.lock() {
+            set_gap(&mut inner, kind);
+        }
+        self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Mark the ring closed: the publisher is gone. Pending units stay poppable.
@@ -840,16 +987,58 @@ impl SessionFence {
     }
 }
 
+/// The session's accepted renditions. A catalog update replaces them
+/// mid-session (video dropped for heat, camera taken, an encoder restart with
+/// a new coded size); the decoder polls [`version`](Self::version).
+#[derive(Debug, Default)]
+pub struct TracksCell {
+    version: AtomicU64,
+    tracks: Mutex<Tracks>,
+}
+
+impl TracksCell {
+    /// A cell holding `tracks` (version 1).
+    #[must_use]
+    pub fn new(tracks: Tracks) -> Self {
+        Self {
+            version: AtomicU64::new(1),
+            tracks: Mutex::new(tracks),
+        }
+    }
+
+    /// Bumped on every change.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// The current renditions.
+    #[must_use]
+    pub fn get(&self) -> Tracks {
+        self.tracks.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+
+    /// Replace the renditions; a no-op when unchanged.
+    pub fn set(&self, tracks: Tracks) {
+        if let Ok(mut current) = self.tracks.lock()
+            && *current != tracks
+        {
+            *current = tracks;
+            self.version.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// What the decode loop takes from the hub when a session's catalog is accepted.
 #[derive(Debug, Clone)]
 pub struct IngestPublisher {
     /// The bounded unit hand-off.
     pub ring: Arc<IngestRing>,
-    /// The accepted renditions.
-    pub tracks: Tracks,
+    /// The accepted renditions (may change mid-session).
+    pub tracks: Arc<TracksCell>,
     /// Liveness the decoder updates.
     pub status: Arc<IngestStatus>,
-    /// Ends the session (the decoder uses it for a resolution/rate refusal).
+    /// Ends the session (the decoder uses it only for a hostile rate).
     pub fence: SessionFence,
     /// The policy limits in force.
     pub limits: IngestLimits,
@@ -875,8 +1064,80 @@ struct TicketEntry {
     minted: Instant,
 }
 
+/// A source held for one publisher identity. `until: None` while its
+/// session is live; a deadline once it ended without an explicit stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reservation {
+    identity: String,
+    until: Option<SystemTime>,
+}
+
+impl Reservation {
+    fn active(&self, now: SystemTime) -> bool {
+        self.until.is_none_or(|until| until > now)
+    }
+
+    fn holds_against(&self, identity: &str, now: SystemTime) -> bool {
+        self.active(now) && self.identity != identity
+    }
+}
+
+/// Where reservations persist across an engine restart (written off the
+/// data plane: control-plane and session tasks only, after the hub lock).
+#[derive(Debug, Default)]
+struct ReservationStore {
+    path: Mutex<Option<std::path::PathBuf>>,
+}
+
+impl ReservationStore {
+    fn write(&self, snapshot: &[(String, Reservation)]) {
+        let Some(path) = self.path.lock().ok().and_then(|p| p.clone()) else {
+            return;
+        };
+        let map: serde_json::Map<String, serde_json::Value> = snapshot
+            .iter()
+            .map(|(source, r)| {
+                let until = r.until.and_then(|u| {
+                    u.duration_since(SystemTime::UNIX_EPOCH)
+                        .ok()
+                        .and_then(|d| u64::try_from(d.as_millis()).ok())
+                });
+                (
+                    source.clone(),
+                    serde_json::json!({ "identity": r.identity, "until_unix_ms": until }),
+                )
+            })
+            .collect();
+        let tmp = path.with_extension("json.tmp");
+        let written = serde_json::to_vec(&serde_json::Value::Object(map))
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| std::fs::write(&tmp, bytes))
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(err) = written {
+            tracing::warn!(error = %err, "moq ingest reservations not persisted");
+        }
+    }
+}
+
+fn reservation_snapshot(inner: &HubInner) -> Vec<(String, Reservation)> {
+    let now = SystemTime::now();
+    inner
+        .sources
+        .iter()
+        .filter_map(|(id, state)| {
+            state
+                .reserved
+                .as_ref()
+                .filter(|r| r.active(now))
+                .map(|r| (id.clone(), r.clone()))
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct SourceState {
+    /// Held for one publisher identity (live, or redial grace).
+    reserved: Option<Reservation>,
     leases: Vec<Lease>,
     /// The lease id whose session is live.
     live: Option<String>,
@@ -895,6 +1156,7 @@ struct HubInner {
 pub struct IngestHub {
     policies: HashMap<String, SourcePolicy>,
     inner: Arc<Mutex<HubInner>>,
+    store: Arc<ReservationStore>,
     live_sessions: Arc<AtomicUsize>,
     limits: IngestLimits,
     shutdown: watch::Sender<bool>,
@@ -952,6 +1214,7 @@ impl IngestHub {
         Self {
             policies,
             inner: Arc::new(Mutex::new(HubInner::default())),
+            store: Arc::new(ReservationStore::default()),
             live_sessions: Arc::new(AtomicUsize::new(0)),
             limits,
             shutdown: watch::channel(false).0,
@@ -980,6 +1243,105 @@ impl IngestHub {
     #[must_use]
     pub fn live_sessions(&self) -> usize {
         self.live_sessions.load(Ordering::Acquire)
+    }
+
+    /// Persist reservations to `path` and restore the ones it holds, so an
+    /// engine restart keeps each source reserved for its publisher: a source
+    /// that was live at the restart is reserved for [`RESERVATION_GRACE`]
+    /// from now. Unknown sources and lapsed entries are ignored.
+    pub fn set_reservation_file(&self, path: std::path::PathBuf) {
+        let restored = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let now = SystemTime::now();
+        if let (Some(serde_json::Value::Object(map)), Ok(mut inner)) = (restored, self.inner.lock())
+        {
+            for (source, entry) in map {
+                if !self.policies.contains_key(&source) {
+                    continue;
+                }
+                let Some(identity) = entry.get("identity").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let until = match entry
+                    .get("until_unix_ms")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    Some(ms) => SystemTime::UNIX_EPOCH + Duration::from_millis(ms),
+                    None => now + RESERVATION_GRACE,
+                };
+                if until > now {
+                    inner.sources.entry(source).or_default().reserved = Some(Reservation {
+                        identity: identity.to_owned(),
+                        until: Some(until),
+                    });
+                }
+            }
+        }
+        if let Ok(mut slot) = self.store.path.lock() {
+            *slot = Some(path);
+        }
+        self.persist();
+    }
+
+    fn persist(&self) {
+        let snapshot = match self.inner.lock() {
+            Ok(inner) => reservation_snapshot(&inner),
+            Err(_) => return,
+        };
+        self.store.write(&snapshot);
+    }
+
+    /// Seconds a refused publisher should wait before leasing again:
+    /// `Conflict` → until the reservation lapses (30 s while the holder is
+    /// live, its end unknown); `Capacity` → until the oldest pending ticket
+    /// of the source expires. At least 1.
+    #[must_use]
+    pub fn retry_after(&self, source_id: &str, reject: LeaseReject) -> u64 {
+        let Ok(inner) = self.inner.lock() else {
+            return 5;
+        };
+        let secs = match reject {
+            LeaseReject::Conflict => inner
+                .sources
+                .get(source_id)
+                .and_then(|s| s.reserved.as_ref())
+                .and_then(|r| r.until)
+                .and_then(|until| until.duration_since(SystemTime::now()).ok())
+                .map_or(30, |left| left.as_secs()),
+            LeaseReject::Capacity => inner
+                .tickets
+                .values()
+                .filter(|t| t.source == source_id)
+                .map(|t| TICKET_TTL.saturating_sub(t.minted.elapsed()).as_secs())
+                .min()
+                .unwrap_or(5),
+            LeaseReject::NotFound | LeaseReject::Forbidden => 5,
+        };
+        secs.max(1)
+    }
+
+    /// Operator end: stop the source's live session (as `OperatorEnded`), burn its
+    /// pending tickets and drop its reservation. `false` for an unknown source.
+    pub fn end_source(&self, source_id: &str) -> bool {
+        if !self.policies.contains_key(source_id) {
+            return false;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            let now = Instant::now();
+            inner.tickets.retain(|_, t| t.source != source_id);
+            if let Some(state) = inner.sources.get_mut(source_id) {
+                state.reserved = None;
+                for lease in &mut state.leases {
+                    lease.fence.fire(EndReason::OperatorEnded);
+                    if !lease.claimed && lease.ended_at.is_none() {
+                        lease.ended_at = Some(now);
+                    }
+                }
+            }
+        }
+        self.persist();
+        true
     }
 
     /// End every session (engine shutdown).
@@ -1056,6 +1418,13 @@ impl IngestHub {
         {
             return Err(LeaseReject::Conflict);
         }
+        if state
+            .reserved
+            .as_ref()
+            .is_some_and(|r| r.holds_against(&request.identity, SystemTime::now()))
+        {
+            return Err(LeaseReject::Conflict);
+        }
         if pending >= MAX_TICKETS_PER_SOURCE {
             return Err(LeaseReject::Capacity);
         }
@@ -1095,7 +1464,7 @@ impl IngestHub {
 
     /// Claim the ticket in a CONNECT's `query` for `source_id`, synchronously and
     /// before the transport answers. A `token=` parameter is refused outright.
-    /// Same identity: any live session of it is ended `TakenOver`.
+    /// Same identity: any live session of it is ended `Superseded` (silently).
     ///
     /// # Errors
     /// [`IngestClaimReject`].
@@ -1140,12 +1509,21 @@ impl IngestHub {
             .iter()
             .position(|l| l.lease_id == entry.lease_id)
             .ok_or(IngestClaimReject::Unauthorized)?;
-        if state.leases[idx].fence.reason().is_some()
-            || state.leases[idx].expires_at <= SystemTime::now()
-        {
+        // A minted ticket is good for its TTL; credential expiry after
+        // minting does not refuse it (nor ever cut a live session).
+        if state.leases[idx].fence.reason().is_some() {
             return Err(IngestClaimReject::Unauthorized);
         }
         let identity = state.leases[idx].identity.clone();
+        if state
+            .reserved
+            .as_ref()
+            .is_some_and(|r| r.holds_against(&identity, SystemTime::now()))
+        {
+            state.leases[idx].fence.fire(EndReason::Revoked);
+            state.leases[idx].ended_at = Some(now);
+            return Err(IngestClaimReject::Conflict);
+        }
         let mut replaced = None;
         if let Some(live) = state.live.clone()
             && let Some(old) = state.leases.iter().find(|l| l.lease_id == live)
@@ -1174,7 +1552,7 @@ impl IngestHub {
             // teardown sees it is no longer live and does not release it.
         }
         if let Some(old) = replaced {
-            old.fire(EndReason::TakenOver);
+            old.fire(EndReason::Superseded);
         }
         let ring = Arc::new(IngestRing::default());
         let lease = &mut state.leases[idx];
@@ -1182,20 +1560,31 @@ impl IngestHub {
         lease.ring = Some(Arc::clone(&ring));
         state.live = Some(lease.lease_id.clone());
         state.publisher = None;
+        state.reserved = Some(Reservation {
+            identity: identity.clone(),
+            until: None,
+        });
         let lease = &state.leases[idx];
-        Ok(IngestClaim {
+        let claim = IngestClaim {
             hub: Arc::clone(&self.inner),
+            store: Arc::clone(&self.store),
             live_sessions: Arc::clone(&self.live_sessions),
             finished: AtomicBool::new(false),
+            handed: AtomicBool::new(false),
             source_id: source_id.to_owned(),
             lease_id: lease.lease_id.clone(),
+            identity,
             grants: lease.grants,
-            expires_at: lease.expires_at,
             grant_id: lease.grant_id.clone(),
             fence: lease.fence.clone(),
             status: Arc::clone(&lease.status),
+            tracks: Arc::new(TracksCell::default()),
             ring,
-        })
+        };
+        let snapshot = reservation_snapshot(&inner);
+        drop(inner);
+        self.store.write(&snapshot);
+        Ok(claim)
     }
 
     /// End a lease (and its live session) for `DELETE`. `true` if it was known.
@@ -1215,10 +1604,22 @@ impl IngestHub {
         else {
             return false;
         };
-        lease.fence.fire(EndReason::Revoked);
+        lease.fence.fire(EndReason::Stopped);
         if lease.ended_at.is_none() && !lease.claimed {
             lease.ended_at = Some(now);
         }
+        // The publisher's explicit stop: its redial reservation goes too.
+        let identity = lease.identity.clone();
+        if state
+            .reserved
+            .as_ref()
+            .is_some_and(|r| r.identity == identity)
+        {
+            state.reserved = None;
+        }
+        let snapshot = reservation_snapshot(&inner);
+        drop(inner);
+        self.store.write(&snapshot);
         true
     }
 
@@ -1242,6 +1643,14 @@ impl IngestHub {
         } else {
             LeaseState::Connected
         };
+        let now = SystemTime::now();
+        let reserved_ms = state
+            .reserved
+            .as_ref()
+            .filter(|r| ended && r.identity == lease.identity && r.active(now))
+            .and_then(|r| r.until)
+            .and_then(|until| until.duration_since(now).ok())
+            .map(|left| u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
         Some(LeaseStatus {
             lease_id: lease.lease_id.clone(),
             generation: lease.generation,
@@ -1255,6 +1664,8 @@ impl IngestHub {
                 (a, b) => a.or(b),
             },
             end_reason,
+            degraded: if ended { None } else { lease.status.degraded() },
+            reserved_ms,
         })
     }
 
@@ -1271,14 +1682,21 @@ impl IngestHub {
             .take()
     }
 
+    /// Apply an accepted catalog: update the session's renditions and, the
+    /// first time, hand the session to the decode loop.
     fn publish(&self, claim: &IngestClaim, tracks: Tracks) {
+        claim.tracks.set(tracks);
+        if claim.handed.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(mut inner) = self.inner.lock()
             && let Some(state) = inner.sources.get_mut(&claim.source_id)
             && state.live.as_deref() == Some(claim.lease_id.as_str())
         {
+            claim.handed.store(true, Ordering::Release);
             state.publisher = Some(IngestPublisher {
                 ring: Arc::clone(&claim.ring),
-                tracks,
+                tracks: Arc::clone(&claim.tracks),
                 status: Arc::clone(&claim.status),
                 fence: claim.fence.clone(),
                 limits: self.limits,
@@ -1310,8 +1728,10 @@ impl IngestHub {
 
     /// Serve one claimed ingest session on the current runtime until it ends.
     ///
-    /// Ends on: publisher close, the fence (revoke / takeover / refusal),
-    /// `expires_at`, hub shutdown, or a handshake over [`HANDSHAKE_TIMEOUT`].
+    /// Ends on: publisher close or transport loss, the fence (revoke /
+    /// takeover / hostile refusal), hub shutdown, or a handshake over
+    /// [`HANDSHAKE_TIMEOUT`]. Credential expiry never ends it. Loss, timeout
+    /// and shutdown leave the source reserved for the same publisher.
     /// A policy end aborts the session with its [`close_code`].
     pub async fn serve<S>(
         self: Arc<Self>,
@@ -1325,11 +1745,6 @@ impl IngestHub {
     {
         let mut cancel = claim.fence.subscribe();
         let mut shutdown = self.shutdown.subscribe();
-        let deadline = claim
-            .expires_at
-            .duration_since(SystemTime::now())
-            .unwrap_or_default();
-        let deadline = tokio::time::Instant::now() + deadline;
         let mut origin_config = moq_net::origin::Config::default();
         origin_config.cache_duration = Duration::from_secs(2);
         origin_config.pool = moq_net::cache::Pool::new(
@@ -1366,7 +1781,6 @@ impl IngestHub {
             _ = moq.closed() => EndReason::Closed,
             reason = cancel.wait_for(Option::is_some) => reason.ok().and_then(|r| *r).unwrap_or(EndReason::Closed),
             _ = shutdown.wait_for(|v| *v) => EndReason::Shutdown,
-            () = tokio::time::sleep_until(deadline) => EndReason::Expired,
         };
         claim.fence.fire(end);
         let end = claim.fence.reason().unwrap_or(end);
@@ -1385,15 +1799,19 @@ impl IngestHub {
 /// A claimed ticket: the session's identity, grants, fence and ring.
 pub struct IngestClaim {
     hub: Arc<Mutex<HubInner>>,
+    store: Arc<ReservationStore>,
     live_sessions: Arc<AtomicUsize>,
     finished: AtomicBool,
+    /// Handed to the decode loop (first accepted catalog).
+    handed: AtomicBool,
     source_id: String,
     lease_id: String,
+    identity: String,
     grants: Grants,
-    expires_at: SystemTime,
     grant_id: Option<String>,
     fence: SessionFence,
     status: Arc<IngestStatus>,
+    tracks: Arc<TracksCell>,
     ring: Arc<IngestRing>,
 }
 
@@ -1440,6 +1858,18 @@ impl IngestClaim {
             state.live = None;
             state.publisher = None;
             self.live_sessions.fetch_sub(1, Ordering::AcqRel);
+            // Only an explicit stop frees the source; loss, an idle timeout
+            // or an engine shutdown keep it for this publisher to redial.
+            state.reserved = match self.fence.reason() {
+                Some(reason) if reason.frees_source() => None,
+                _ => Some(Reservation {
+                    identity: self.identity.clone(),
+                    until: Some(SystemTime::now() + RESERVATION_GRACE),
+                }),
+            };
+            let snapshot = reservation_snapshot(&inner);
+            drop(inner);
+            self.store.write(&snapshot);
         }
     }
 
@@ -1456,14 +1886,22 @@ impl IngestClaim {
         Box::new(move || fence.fire(EndReason::Revoked))
     }
 
+    /// A sync, idempotent closer that ends this session with the given
+    /// reason (an account seam that knows why: member removed, unlinked).
+    pub fn reasoned_closer(&self) -> Box<dyn FnOnce(EndReason) + Send> {
+        let fence = self.fence.clone();
+        Box::new(move |reason| fence.fire(reason))
+    }
+
     /// End the session before it is served (e.g. `bind_session` refused).
     pub fn refuse(self) {
         self.fence.fire(EndReason::Revoked);
         self.finish();
     }
 
-    /// Hand this claim's ring to the decode loop with `tracks`, as an accepted
-    /// catalog does: the transport-free seam for decode tests and probes.
+    /// Apply `tracks` as an accepted catalog does (the first call hands the
+    /// ring to the decode loop; later calls are catalog updates): the
+    /// transport-free seam for decode tests and probes.
     pub fn publish_tracks(&self, hub: &IngestHub, tracks: Tracks) {
         self.status.connected.store(true, Ordering::Release);
         hub.publish(self, tracks);
@@ -1475,6 +1913,18 @@ impl IngestClaim {
         &self.ring
     }
 
+    /// The session's liveness and degradation record.
+    #[must_use]
+    pub fn status(&self) -> &Arc<IngestStatus> {
+        &self.status
+    }
+
+    /// The session's stop signal.
+    #[must_use]
+    pub fn fence(&self) -> &SessionFence {
+        &self.fence
+    }
+
     /// Source id.
     #[must_use]
     pub fn source_id(&self) -> &str {
@@ -1482,9 +1932,11 @@ impl IngestClaim {
     }
 }
 
-/// Resolve the broadcast and catalog, then pump the accepted tracks into the
-/// ring. Returns the refusal that ends the session, or `None` when the
-/// publisher went away.
+/// Resolve the broadcast and follow its catalog, pumping the accepted tracks
+/// into the ring. A catalog update swaps the pumps (a track dropped for heat
+/// or a busy camera, a track back, a new coded size). Returns the hostile or
+/// configuration refusal that ends the session, or `None` when the publisher
+/// went away.
 async fn run_reader(
     hub: &IngestHub,
     claim: &IngestClaim,
@@ -1511,81 +1963,184 @@ async fn run_reader(
         .ok()?
         .ok()?;
     };
-    let catalog = match read_catalog(&broadcast, limits.max_catalog).await {
-        Ok(c) => c,
-        Err(refusal) => return refusal,
+    let Ok(catalog_track) = broadcast.track("catalog.json") else {
+        return Some(Refusal::BadCatalog);
     };
-    let tracks = match select_tracks(&catalog, claim.grants, &limits) {
-        Ok(t) => t,
-        Err(refusal) => return Some(refusal),
+    let Ok(mut catalogs) = catalog_track.subscribe(None).await else {
+        return None;
     };
-    hub.publish(claim, tracks.clone());
+    let mut pumps = Pumps::default();
+    let mut first = true;
+    loop {
+        let next_catalog = async {
+            let wait = if first {
+                Duration::from_secs(5)
+            } else {
+                Duration::MAX
+            };
+            match tokio::time::timeout(wait, catalogs.recv_group()).await {
+                Err(_) => Err(Some(Refusal::BadCatalog)),
+                Ok(Ok(Some(mut group))) => {
+                    let Ok(Some(mut frame)) = group.next_frame().await else {
+                        return Ok(None);
+                    };
+                    if usize::try_from(frame.size).unwrap_or(usize::MAX) > limits.max_catalog {
+                        return Err(Some(Refusal::BadCatalog));
+                    }
+                    frame
+                        .read_all()
+                        .await
+                        .map(Some)
+                        .map_err(|_| Some(Refusal::BadCatalog))
+                }
+                Ok(_) => Err(None),
+            }
+        };
+        tokio::select! {
+            catalog = next_catalog => match catalog {
+                Ok(Some(bytes)) => {
+                    // The first catalog and every update are policy-checked
+                    // alike: an update cannot smuggle an ungranted track.
+                    let tracks = match select_tracks(&bytes, claim.grants, &limits) {
+                        Ok(t) => t,
+                        Err(refusal) => return Some(refusal),
+                    };
+                    first = false;
+                    pumps.apply(&broadcast, &tracks, claim, &limits);
+                    hub.publish(claim, tracks);
+                }
+                Ok(None) => {}
+                Err(end) => return end,
+            },
+            refusal = pumps.next_refusal() => return Some(refusal),
+            update = announced.next() => match update {
+                Some(update) if update.kind.is_active() && update.prefix.as_str() != claim.source_id => {
+                    return Some(Refusal::WrongNamespace);
+                }
+                Some(_) => {}
+                None => return None,
+            },
+        }
+    }
+}
 
-    let video = tracks.video.clone().map(|track| {
-        pump_track(
-            broadcast.clone(),
-            track.name.clone(),
-            UnitKind::Video,
-            track.inline,
-            limits.max_video_frame,
-            Arc::clone(&claim.ring),
-        )
-    });
-    let audio = tracks.audio.clone().map(|track| {
-        pump_track(
-            broadcast.clone(),
-            track.name,
-            UnitKind::Audio,
-            false,
-            limits.max_audio_frame,
-            Arc::clone(&claim.ring),
-        )
-    });
-    let watch_announce = async {
-        while let Some(update) = announced.next().await {
-            if update.kind.is_active() && update.prefix.as_str() != claim.source_id {
-                return Some(Refusal::WrongNamespace);
+/// The running track pumps of one session.
+#[derive(Default)]
+struct Pumps {
+    video: Option<(String, tokio::task::JoinHandle<Option<Refusal>>)>,
+    audio: Option<(String, tokio::task::JoinHandle<Option<Refusal>>)>,
+}
+
+impl Drop for Pumps {
+    fn drop(&mut self) {
+        for (_, handle) in [self.video.take(), self.audio.take()].into_iter().flatten() {
+            handle.abort();
+        }
+    }
+}
+
+impl Pumps {
+    fn apply(
+        &mut self,
+        broadcast: &moq_net::broadcast::Consumer,
+        tracks: &Tracks,
+        claim: &IngestClaim,
+        limits: &IngestLimits,
+    ) {
+        let want_video = tracks.video.as_ref().map(|t| (t.name.clone(), t.inline));
+        let want_audio = tracks.audio.as_ref().map(|t| t.name.clone());
+        let spawn = |name: String, kind: UnitKind, annexb: bool, max: usize| {
+            tokio::spawn(pump_track(
+                broadcast.clone(),
+                name,
+                kind,
+                annexb,
+                max,
+                Arc::clone(&claim.ring),
+                Arc::clone(&claim.status),
+            ))
+        };
+        let keep_video = matches!((&self.video, &want_video), (Some((have, _)), Some((want, _))) if have == want);
+        if !keep_video {
+            if let Some((_, old)) = self.video.take() {
+                old.abort();
+            }
+            self.video = want_video.map(|(name, inline)| {
+                let handle = spawn(
+                    name.clone(),
+                    UnitKind::Video,
+                    inline,
+                    limits.max_video_frame,
+                );
+                (name, handle)
+            });
+        }
+        let keep_audio =
+            matches!((&self.audio, &want_audio), (Some((have, _)), Some(want)) if have == want);
+        if !keep_audio {
+            if let Some((_, old)) = self.audio.take() {
+                old.abort();
+            }
+            self.audio = want_audio.map(|name| {
+                let handle = spawn(name.clone(), UnitKind::Audio, false, limits.max_audio_frame);
+                (name, handle)
+            });
+        }
+    }
+
+    /// Resolves only with a pump's refusal. A pump whose track simply ended
+    /// is dropped (the track may come back with a catalog update).
+    async fn next_refusal(&mut self) -> Refusal {
+        loop {
+            let done = std::future::poll_fn(|cx| {
+                for slot in [&mut self.video, &mut self.audio] {
+                    if let Some((_, handle)) = slot
+                        && let std::task::Poll::Ready(result) = std::pin::Pin::new(handle).poll(cx)
+                    {
+                        *slot = None;
+                        return std::task::Poll::Ready(result.ok().flatten());
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            if let Some(refusal) = done {
+                return refusal;
             }
         }
-        None
-    };
-    match (video, audio) {
-        (Some(v), Some(a)) => tokio::select! {
-            r = v => r,
-            r = a => r,
-            r = watch_announce => r,
-        },
-        (Some(v), None) => tokio::select! { r = v => r, r = watch_announce => r },
-        (None, Some(a)) => tokio::select! { r = a => r, r = watch_announce => r },
-        (None, None) => None,
     }
 }
 
-async fn read_catalog(
-    broadcast: &moq_net::broadcast::Consumer,
-    max: usize,
-) -> Result<Bytes, Option<Refusal>> {
-    let track = broadcast
-        .track("catalog.json")
-        .map_err(|_| Some(Refusal::BadCatalog))?;
-    let first = async {
-        let mut sub = track.subscribe(None).await.ok()?;
-        let mut group = sub.recv_group().await.ok()??;
-        let mut frame = group.next_frame().await.ok()??;
-        Some(if usize::try_from(frame.size).unwrap_or(usize::MAX) > max {
-            Err(Refusal::BadCatalog)
-        } else {
-            frame.read_all().await.map_err(|_| Refusal::BadCatalog)
-        })
-    };
-    match tokio::time::timeout(Duration::from_secs(5), first).await {
-        Ok(Some(Ok(bytes))) => Ok(bytes),
-        Ok(Some(Err(refusal))) => Err(Some(refusal)),
-        Ok(None) => Err(None),
-        Err(_) => Err(Some(Refusal::BadCatalog)),
+/// Counts oversized frames over a sliding [`FLOOD_WINDOW`]; past
+/// [`FLOOD_OVERSIZE_FRAMES`] the peer is treated as hostile.
+struct FloodGuard {
+    start: Instant,
+    count: u32,
+}
+
+impl FloodGuard {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            count: 0,
+        }
+    }
+
+    /// Record one oversized frame; `true` once the flood line is crossed.
+    fn hit(&mut self) -> bool {
+        if self.start.elapsed() > FLOOD_WINDOW {
+            self.start = Instant::now();
+            self.count = 0;
+        }
+        self.count += 1;
+        self.count > FLOOD_OVERSIZE_FRAMES
     }
 }
 
+/// Read one track into the ring. Runtime limits degrade: an oversized frame
+/// is skipped unread (the ring flags a gap so video resyncs at the next
+/// keyframe), timestamp jumps re-anchor, ring overflow drops the oldest.
+/// Only an oversized-frame flood (hostile) refuses.
 async fn pump_track(
     broadcast: moq_net::broadcast::Consumer,
     name: String,
@@ -1593,10 +2148,12 @@ async fn pump_track(
     annexb: bool,
     max_frame: usize,
     ring: Arc<IngestRing>,
+    status: Arc<IngestStatus>,
 ) -> Option<Refusal> {
     let track = broadcast.track(&name).ok()?;
     let mut sub = track.subscribe(None).await.ok()?;
     let mut guard = TimestampGuard::default();
+    let mut flood = FloodGuard::new();
     let mut first = true;
     loop {
         let mut group = sub.recv_group().await.ok()??;
@@ -1606,7 +2163,13 @@ async fn pump_track(
             };
             // The legacy container adds a varint (≤ 8 bytes) to the payload.
             if usize::try_from(frame.size).unwrap_or(usize::MAX) > max_frame.saturating_add(8) {
-                return Some(Refusal::FrameTooLarge);
+                if flood.hit() {
+                    return Some(Refusal::FrameTooLarge);
+                }
+                status.mark_degraded(Degradation::FrameTooLarge);
+                ring.mark_gap(kind);
+                // The rest of this group depends on the dropped frame.
+                break;
             }
             let Ok(wire) = frame.read_all().await else {
                 break;
@@ -1614,8 +2177,13 @@ async fn pump_track(
             let Some((pts_us, data)) = decode_legacy_frame(wire) else {
                 continue;
             };
-            let discontinuity = guard.observe(pts_us) || std::mem::take(&mut first);
+            let jumped = guard.observe(pts_us);
+            if jumped {
+                status.mark_degraded(Degradation::TimestampJump);
+            }
+            let discontinuity = jumped || std::mem::take(&mut first);
             let keyframe = kind == UnitKind::Video && au_is_idr(&data, annexb);
+            let before = ring.dropped();
             if !ring.try_push(IngestUnit {
                 kind,
                 data,
@@ -1624,6 +2192,9 @@ async fn pump_track(
                 discontinuity,
             }) {
                 return None;
+            }
+            if ring.dropped() != before {
+                status.mark_degraded(Degradation::Overflow);
             }
         }
     }
@@ -1821,14 +2392,18 @@ mod tests {
         let claim_b = hub
             .claim("cam", Some(&format!("ticket={}", again.ticket)))
             .unwrap();
-        assert_eq!(claim_a.fence.reason(), Some(EndReason::TakenOver));
+        // The same installation's redial supersedes its half-open session
+        // silently: no close code, not a person's decision.
+        assert_eq!(claim_a.fence.reason(), Some(EndReason::Superseded));
+        assert_eq!(EndReason::Superseded.close_code(), None);
+        assert!(!EndReason::Superseded.needs_person());
         assert_eq!(hub.live_sessions(), 1, "the replacement inherits the slot");
         // The old session's teardown must not release the new one's slot.
         hub.finish(&claim_a);
         assert_eq!(hub.live_sessions(), 1);
         let status = hub.status("cam", &first.lease_id).unwrap();
         assert_eq!(status.state, LeaseState::Ended);
-        assert_eq!(status.end_reason, Some(EndReason::TakenOver));
+        assert_eq!(status.end_reason, Some(EndReason::Superseded));
         hub.finish(&claim_b);
         assert_eq!(hub.live_sessions(), 0);
     }
@@ -1856,7 +2431,7 @@ mod tests {
             .claim("cam", Some(&format!("ticket={}", lease.ticket)))
             .unwrap();
         assert!(hub.release("cam", &lease.lease_id, lease.generation));
-        assert_eq!(claim.fence.reason(), Some(EndReason::Revoked));
+        assert_eq!(claim.fence.reason(), Some(EndReason::Stopped));
         assert!(
             !hub.release("cam", &lease.lease_id, lease.generation + 7),
             "wrong generation"
@@ -2002,6 +2577,203 @@ mod tests {
             select_tracks(b"{not json", both, &DEFAULT_LIMITS).unwrap_err(),
             Refusal::BadCatalog
         );
+    }
+
+    fn claim_with(hub: &IngestHub, identity: &str) -> (IssuedLease, IngestClaim) {
+        let lease = hub.issue("cam", request(identity)).unwrap();
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
+        (lease, claim)
+    }
+
+    /// Owner rule: loss, an idle timeout or an engine shutdown leaves the
+    /// source reserved for the same publisher; others get 409 until the
+    /// grace passes or the publisher / an operator ends it explicitly.
+    #[test]
+    fn a_lost_session_keeps_the_source_reserved_for_its_publisher() {
+        let hub = hub();
+        let (_, claim) = claim_with(&hub, "phone");
+        drop(claim); // transport loss: the session task ends with `Closed`
+        assert_eq!(hub.live_sessions(), 0);
+        assert_eq!(
+            hub.issue("cam", request("other")).unwrap_err(),
+            LeaseReject::Conflict,
+            "another publisher cannot take a reserved source"
+        );
+        // The same publisher redials without operator action.
+        let (lease, claim) = claim_with(&hub, "phone");
+        assert_eq!(hub.live_sessions(), 1);
+        // Its explicit stop frees the source.
+        assert!(hub.release("cam", &lease.lease_id, lease.generation));
+        drop(claim);
+        let s = hub.status("cam", &lease.lease_id).unwrap();
+        assert_eq!(s.end_reason, Some(EndReason::Stopped));
+        assert_eq!(s.reserved_ms, None);
+        let (_, claim) = claim_with(&hub, "other");
+        // Lost again (now by "other"): reserved for "other"; an operator end
+        // frees it at once.
+        drop(claim);
+        assert_eq!(
+            hub.issue("cam", request("phone")).unwrap_err(),
+            LeaseReject::Conflict
+        );
+        assert!(hub.end_source("cam"));
+        claim_with(&hub, "phone");
+    }
+
+    #[test]
+    fn a_lost_lease_status_reports_the_reservation() {
+        let hub = hub();
+        let (lease, claim) = claim_with(&hub, "phone");
+        drop(claim);
+        let s = hub.status("cam", &lease.lease_id).unwrap();
+        assert_eq!(s.state, LeaseState::Ended);
+        assert_eq!(s.end_reason, Some(EndReason::Closed));
+        let left = s.reserved_ms.expect("reserved after loss");
+        assert!(left > RESERVATION_GRACE.as_millis() as u64 - 5_000);
+    }
+
+    /// Owner rule: credential expiry never ends a live session, and a
+    /// minted ticket stays good for its TTL even if the credential lapses.
+    #[test]
+    fn credential_expiry_does_not_end_or_refuse_a_session() {
+        let hub = hub();
+        let mut short = request("phone");
+        short.expires_at = SystemTime::now() + Duration::from_millis(30);
+        let lease = hub.issue("cam", short).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .expect("ticket still within its TTL");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(claim.fence().reason(), None, "nothing cut the live session");
+    }
+
+    /// An engine restart keeps the reservation: the file written while live
+    /// restores a reservation for the same identity on the next hub.
+    #[test]
+    fn reservations_survive_an_engine_restart() {
+        let dir = std::env::temp_dir().join(format!("moq-res-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("reservations.json");
+        let first = hub();
+        first.set_reservation_file(file.clone());
+        let (_, live) = claim_with(&first, "phone");
+        // The engine dies with the session live: no clean teardown.
+        std::mem::forget(live);
+        let second = hub();
+        second.set_reservation_file(file.clone());
+        assert_eq!(
+            second.issue("cam", request("other")).unwrap_err(),
+            LeaseReject::Conflict
+        );
+        claim_with(&second, "phone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_degradation_is_reported_while_live_and_the_ring_flags_a_gap() {
+        let hub = hub();
+        let (lease, claim) = claim_with(&hub, "phone");
+        claim.status().mark_degraded(Degradation::FrameTooLarge);
+        assert_eq!(
+            hub.status("cam", &lease.lease_id).unwrap().degraded,
+            Some(Degradation::FrameTooLarge)
+        );
+        claim.ring().mark_gap(UnitKind::Video);
+        assert!(claim.ring().try_push(unit(UnitKind::Video, 10, 0)));
+        assert!(claim.ring().pop().unwrap().discontinuity);
+        assert_eq!(claim.ring().dropped(), 1);
+    }
+
+    #[test]
+    fn a_catalog_update_bumps_the_tracks_version() {
+        let cell = TracksCell::new(Tracks::default());
+        let v = cell.version();
+        cell.set(Tracks::default());
+        assert_eq!(cell.version(), v, "unchanged is not an update");
+        cell.set(Tracks {
+            video: None,
+            audio: Some(AudioTrack {
+                name: "a".into(),
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+        });
+        assert_eq!(cell.version(), v + 1);
+    }
+
+    /// Stable reason codes: only a person's decisions say so, and each has
+    /// its own close code (the app retries everything else for ever).
+    #[test]
+    fn human_decisions_have_distinct_codes() {
+        let people = [
+            (EndReason::TakenOver, "taken_over", close_code::TAKEN_OVER),
+            (
+                EndReason::OperatorEnded,
+                "operator_ended",
+                close_code::OPERATOR_ENDED,
+            ),
+            (
+                EndReason::MemberRemoved,
+                "member_removed",
+                close_code::MEMBER_REMOVED,
+            ),
+            (
+                EndReason::EngineUnlinked,
+                "engine_unlinked",
+                close_code::ENGINE_UNLINKED,
+            ),
+        ];
+        let mut codes = std::collections::HashSet::new();
+        for (reason, name, code) in people {
+            assert!(reason.needs_person());
+            assert_eq!(reason.as_str(), name);
+            assert_eq!(reason.close_code(), Some(code));
+            assert!(codes.insert(code));
+        }
+        for reason in [
+            EndReason::Closed,
+            EndReason::Superseded,
+            EndReason::Stopped,
+            EndReason::Revoked,
+            EndReason::Expired,
+            EndReason::Shutdown,
+            EndReason::Refused(Refusal::BadCatalog),
+        ] {
+            assert!(!reason.needs_person(), "{reason:?}");
+            assert!(reason.close_code().is_none_or(|c| !codes.contains(&c)));
+        }
+        let hub = hub();
+        let (lease, claim) = claim_with(&hub, "phone");
+        assert!(hub.end_source("cam"));
+        assert_eq!(claim.fence().reason(), Some(EndReason::OperatorEnded));
+        drop(claim);
+        assert_eq!(
+            hub.status("cam", &lease.lease_id).unwrap().reserved_ms,
+            None,
+            "an operator end frees the source"
+        );
+        let (_, claim) = claim_with(&hub, "other");
+        (claim.reasoned_closer())(EndReason::MemberRemoved);
+        assert_eq!(claim.fence().reason(), Some(EndReason::MemberRemoved));
+    }
+
+    #[test]
+    fn retry_after_tracks_the_reservation() {
+        let hub = hub();
+        let (_, claim) = claim_with(&hub, "phone");
+        assert_eq!(
+            hub.retry_after("cam", LeaseReject::Conflict),
+            30,
+            "live holder"
+        );
+        drop(claim);
+        let left = hub.retry_after("cam", LeaseReject::Conflict);
+        assert!(left > RESERVATION_GRACE.as_secs() - 5 && left <= RESERVATION_GRACE.as_secs());
+        assert!(hub.retry_after("cam", LeaseReject::Capacity) >= 1);
     }
 
     #[test]

@@ -33,13 +33,33 @@ drive_moq (ingest thread, std, per source)
   With auth disabled (local mode), the request is a local admin.
 * Granted tracks: a key or token grants camera and mic (the mic only when the source has `audio = true`). An account session grants exactly its `camera`/`mic`. Publishing an ungranted kind closes the session.
 * Publisher identity is installation (session) / key id / `token`. A new ticket for the same identity replaces that identity's live session at once (its half-open leg is cancelled). A different identity gets `409` while a session is live.
-* Revocation: the ticket claim calls `bind_session(grant_id, closer)` for account sessions. The closer is a sync, idempotent fence: an atomic flag plus a `watch` send, which the session task selects on. The session is also cut at `expires_at` by its own timer, and `DELETE …/moq-publish/{lease_id}` fires the same fence. Revoking ends the **live** session, not only future tickets.
+* Revocation: the ticket claim calls `bind_session(grant_id, closer)` for account sessions. The closer is a sync, idempotent fence: an atomic flag plus a `watch` send, which the session task selects on. `DELETE …/moq-publish/{lease_id}` fires the same fence. Revoking ends the **live** session, not only future tickets.
+
+## Nothing stops a broadcast but an explicit stop (owner decision)
+
+* Grant or engine-session **expiry never closes a live publish**: `expires_at` only bounds minting. A minted ticket stays good for its 30 s TTL. Only the publisher's own `DELETE`, an operator end (`IngestHub::end_source`) or a revoke closes the session.
+* **Loss keeps the source.** Transport loss, an idle timeout, a network change or an engine restart ends the session as `closed`/`shutdown` but leaves the source **reserved** for the same publisher identity for `RESERVATION_GRACE` (15 min, policy). The publisher may redial at any time in that window: a new lease and ticket, with no operator action. Another identity gets `409` until the grace passes or the reservation is cleared by an explicit stop. Meanwhile the tile shows last-good, then `NO_SIGNAL` (the WHIP rules). The status of the ended lease reports `reserved_ms`.
+* Reservations persist to `<state_dir>/moq-ingest-reservations.json` (atomic rename) and are restored at start-up. A source that was live when the engine died is reserved for a fresh grace from the restart.
+* **Runtime limits degrade; they do not close.** Each one drops, resyncs at the next keyframe and reports `degraded` in the status for 5 s:
+
+| Condition | Action | Reported |
+|---|---|---|
+| AU over the frame cap | skipped unread, rest of its group dropped, ring gap → keyframe gate | `frame_too_large` |
+| Ring overflow (decoder behind) | drop-oldest, gap → keyframe gate | `overflow` |
+| Timestamp jump > 5 s or backwards | re-anchor (discontinuity) | `timestamp_jump` |
+| Decode error | decoder reset, keyframe gate | `decode_error` |
+| Decoded picture over the size cap | not shown, decoder reset, keyframe gate (an encoder restart within the cap recovers) | `resolution_too_high` |
+| Rate over the cap | pictures thinned to the cap (decoded, not shown) | `frame_rate_too_high` |
+
+* **Where the hostile line is.** These are refused and close the session with `422`: configuration errors that no retry fixes (wrong namespace, ungranted track, unsupported codec or container, bad or oversized catalog, a catalog that **declares** more than the cap), and floods that only a hostile or broken peer produces: more than 120 oversized frames in 10 s (a real encoder overshoots at most once per keyframe), or a sustained decoded rate over 4× the cap for 3 consecutive 2 s windows. A catalog update is policy-checked like the first catalog, so an update cannot smuggle in an ungranted track.
+* **Renditions follow catalog updates.** The reader keeps `catalog.json` subscribed. An update may drop video (heat, battery, the camera taken by another app) while audio continues, bring video back later in the same session, or change the coded size after an encoder restart. The decoder reopens the changed path and gates video on a keyframe with in-band SPS/PPS.
 
 ## Bounds (invariants #1 and #10)
 
 | Resource | Bound | Kind |
 |---|---|---|
 | Live ingest sessions | 1 per source; total shares `MAX_SESSIONS` (16) | policy |
+| Redial reservation | 1 identity per source, 15 min grace after loss | policy |
 | Unclaimed tickets | 4 per source, 64 total, 30 s TTL | policy |
 | Handshake | 10 s (`EXTERNAL_HANDSHAKE_TIMEOUT`) | policy |
 | Broadcasts per session | 1, path == source id (origin scoped) | policy |
@@ -67,7 +87,7 @@ The picture is shown upright with contain fit: black bars, never stretched or cr
 
 ## Status and close codes
 
-`GET …/moq-publish/{lease_id}` returns `state` (`waiting`/`connected`/`receiving`/`ended`), `receiving.{video,audio}` (decoded media in the last 2 s), `last_media_ms_ago`, `decoded_keyframe`, `dropped_units`, `end_reason` and, for `refused`, `refusal` (`wrong_namespace`, `ungranted_track`, `unsupported_codec`, `bad_catalog`, `frame_too_large`, `resolution_too_high`, `frame_rate_too_high`). Ended leases are kept for 60 s. The session is closed with application code 403 (revoked), 408 (expired), 409 (taken over) or 422 (refused). The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not.
+`GET …/moq-publish/{lease_id}` returns `state` (`waiting`/`connected`/`receiving`/`ended`), `receiving.{video,audio}` (decoded media in the last 2 s), `last_media_ms_ago`, `decoded_keyframe`, `dropped_units`, `degraded` (above, while live), `end_reason`, `reserved_ms` (after a loss) and, for `refused`, `refusal` (`wrong_namespace`, `ungranted_track`, `unsupported_codec`, `bad_catalog`, `frame_too_large` (flood), `resolution_too_high` (declared), `frame_rate_too_high` (declared or flood)). Ended leases are kept for 60 s. The session is closed with application code 403 (revoked or operator end), 409 (taken over by the same publisher's newer lease) or 422 (refused). 408 is reserved and never sent: expiry no longer closes a session. The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not.
 
 ## Codec acceptance
 
@@ -77,6 +97,7 @@ The picture is shown upright with contain fit: black bars, never stretched or cr
 
 ## Tests required before merge
 
-Real QUIC on `[::1]`:
+Real QUIC on `[::1]` (`crates/multiview-control/tests/moq_ingest.rs`), plus the decode loop with ffmpeg-made H.264/AAC (`crates/multiview-cli/src/moq_ingest.rs` tests):
 * e2e: moving pattern plus tone, with decoded pixels and tone energy checked in the source stores.
 * Negatives: wrong namespace, `?token=` refused, bad or used ticket, ungranted track, second publisher (409) versus same-identity replacement, revoke mid-stream ends the session, oversized frame and catalog, stalled publisher with bounded ring memory and no engine wait, reconnect with a new ticket, ticket redaction in logs and `Debug`.
+* Owner semantics: credential expiry does not cut or refuse; loss keeps the source reserved and the same publisher redials (another gets 409); reservations survive a restart; an oversized frame degrades and the session continues from the next keyframe; an over-cap picture degrades and an encoder restart within the cap recovers; audio continues while video is away and video returns at a new coded size.

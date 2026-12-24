@@ -6177,6 +6177,13 @@ impl Pipeline {
     /// run starts (nothing is created here).
     pub fn set_state_dir(&mut self, state_dir: &Path) {
         self.switcher_state_dir = Some(state_dir.to_path_buf());
+        // MoQ ingest reservations survive an engine restart: a publisher that
+        // was live keeps its source and may redial within the grace period.
+        #[cfg(feature = "moq-output")]
+        if self.moq_ingest.has_sources() {
+            self.moq_ingest
+                .set_reservation_file(state_dir.join("moq-ingest-reservations.json"));
+        }
         for output in &mut self.outputs {
             if let RunnableOutput::Cast {
                 id,

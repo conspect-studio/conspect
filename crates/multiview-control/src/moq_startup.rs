@@ -379,7 +379,7 @@ impl multiview_h3::WtHandler for MoqWt {
                 let bound = self
                     .grants
                     .as_ref()
-                    .is_some_and(|g| g.bind_session(grant_id, claim.closer()));
+                    .is_some_and(|g| g.bind_session(grant_id, claim.reasoned_closer()));
                 if !bound {
                     claim.refuse();
                     return Err(axum::http::StatusCode::FORBIDDEN);

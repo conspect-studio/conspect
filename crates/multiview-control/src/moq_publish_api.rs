@@ -59,10 +59,21 @@ pub struct MoqPublishStatus {
     pub last_media_ms_ago: Option<u64>,
     /// Per-source tally (`unknown` until the engine reports it).
     pub tally: &'static str,
-    /// `closed` | `taken_over` | `revoked` | `expired` | `refused` | `shutdown`.
+    /// Waits for a person: `taken_over` | `operator_ended` | `member_removed` |
+    /// `engine_unlinked`. Retry: `closed` | `superseded` (own redial) |
+    /// `stopped` (own DELETE) | `revoked` | `expired` (ticket never used) |
+    /// `refused` | `shutdown`.
     pub end_reason: Option<&'static str>,
     /// The policy refusal, when `end_reason` is `refused`.
     pub refusal: Option<&'static str>,
+    /// The latest runtime degradation in the last 5 s, while live: media was
+    /// dropped and resynced at the next keyframe, the session kept
+    /// (`frame_too_large` | `resolution_too_high` | `frame_rate_too_high` |
+    /// `decode_error` | `overflow` | `timestamp_jump`).
+    pub degraded: Option<&'static str>,
+    /// Once ended without an explicit stop: milliseconds the source stays
+    /// reserved for this publisher to redial (`null` otherwise).
+    pub reserved_ms: Option<u64>,
 }
 
 /// Per-kind media confirmation.

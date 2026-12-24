@@ -6,9 +6,14 @@
 //!
 //! * video: H.264 → NV12, shown **upright and contained** in the tile
 //!   ([`UprightFit`]: catalog rotation applied, aspect kept, black bars, never
-//!   stretched or cropped). A coded-size change mid-session refits from the
-//!   next picture. A decoded size or a measured rate over the policy ends the
-//!   session with a refusal.
+//!   stretched or cropped). A coded-size change mid-session (an encoder
+//!   restart) refits from the next keyframe. A picture over the size cap,
+//!   a rate over the cap or a decode error drops, resyncs at the next
+//!   keyframe and reports a degradation; only a sustained rate far past the
+//!   cap (hostile) ends the session.
+//! * renditions follow catalog updates: video may leave (heat, battery, the
+//!   camera taken by another app) while audio continues, and come back later
+//!   in the same session.
 //! * audio: Opus or AAC-LC → 48 kHz stereo PCM → the source's `AudioStore`
 //!   at the rebased frame index.
 //!
@@ -25,7 +30,8 @@ use multiview_compositor::pipeline::{CanvasColor, Nv12Image};
 use multiview_core::time::Rational;
 use multiview_framestore::TileStore;
 use multiview_moq::ingest::{
-    AudioCodec, EndReason, IngestHub, IngestPublisher, IngestUnit, Refusal, UnitKind, VideoTrack,
+    AudioCodec, Degradation, EndReason, IngestHub, IngestPublisher, IngestUnit, Refusal, Tracks,
+    UnitKind, VideoTrack,
 };
 
 use crate::pipeline::{own_colour, sleep_interruptible, TileScaler};
@@ -113,13 +119,21 @@ pub fn drive_moq(drive: &MoqDrive<'_>, stop: &AtomicBool) {
     }
 }
 
-/// Frames counted per rate window; a window over the cap by 25% refuses.
+/// Frames counted per rate window.
 const RATE_WINDOW: Duration = Duration::from_secs(2);
+/// Over the cap by 25% in a window: pictures are thinned to the cap.
+const RATE_SOFT_NUM: u32 = 5;
+/// Hostile line: 4× the cap sustained for [`RATE_HOSTILE_WINDOWS`] windows.
+const RATE_HOSTILE_FACTOR: u32 = 4;
+/// Consecutive hostile windows before the session is refused.
+const RATE_HOSTILE_WINDOWS: u32 = 3;
 
 struct Session<'a> {
     drive: &'a MoqDrive<'a>,
     publisher: &'a IngestPublisher,
     ssrc: u32,
+    tracks_version: u64,
+    tracks: Tracks,
     video: Option<VideoPath>,
     audio: Option<AudioPath>,
 }
@@ -131,10 +145,13 @@ struct VideoPath {
     fit: UprightFit,
     scaler: Option<((u32, u32), TileScaler)>,
     normalizer: multiview_input::normalize::PtsNormalizer,
-    /// Waiting for a keyframe (session start, or after a ring gap).
+    /// Waiting for a keyframe (session start, a ring gap, or a degradation).
     gated: bool,
     rate_start: Instant,
     rate_frames: u32,
+    /// Pictures shown in the current window (thinned to the cap).
+    rate_shown: u32,
+    hostile_windows: u32,
 }
 
 enum AudioDecoder {
@@ -152,29 +169,53 @@ struct AudioPath {
 
 impl<'a> Session<'a> {
     fn new(drive: &'a MoqDrive<'a>, publisher: &'a IngestPublisher, ssrc: u32) -> Self {
-        let video = publisher
-            .tracks
-            .video
-            .as_ref()
-            .map(|track| VideoPath::new(drive, track));
-        let audio = match (&publisher.tracks.audio, drive.audio) {
-            (Some(track), Some(_)) => AudioPath::new(track).map_err(|err| {
-                tracing::warn!(source = %drive.id, error = %err, "moq audio decoder open failed");
-            }).ok(),
-            _ => None,
-        };
-        Self {
+        let mut session = Self {
             drive,
             publisher,
             ssrc,
-            video,
-            audio,
+            tracks_version: 0,
+            tracks: Tracks::default(),
+            video: None,
+            audio: None,
+        };
+        session.follow_tracks();
+        session
+    }
+
+    /// Apply a catalog update: open, keep or close each path. A video track
+    /// that leaves and comes back (or changes) starts gated on a keyframe;
+    /// the tile rides last-good → `NO_SIGNAL` meanwhile, audio continues.
+    fn follow_tracks(&mut self) {
+        let version = self.publisher.tracks.version();
+        if version == self.tracks_version {
+            return;
         }
+        self.tracks_version = version;
+        let tracks = self.publisher.tracks.get();
+        if tracks.video != self.tracks.video {
+            self.video = tracks
+                .video
+                .as_ref()
+                .map(|track| VideoPath::new(self.drive, track));
+            tracing::info!(source = %self.drive.id, video = tracks.video.is_some(), "moq video rendition changed");
+        }
+        if tracks.audio != self.tracks.audio {
+            self.audio = match (&tracks.audio, self.drive.audio) {
+                (Some(track), Some(_)) => AudioPath::new(track)
+                    .map_err(|err| {
+                        tracing::warn!(source = %self.drive.id, error = %err, "moq audio decoder open failed");
+                    })
+                    .ok(),
+                _ => None,
+            };
+        }
+        self.tracks = tracks;
     }
 
     fn run(&mut self, stop: &AtomicBool) {
         let ring = &self.publisher.ring;
         while !stop.load(Ordering::Acquire) && !ring.is_ended() {
+            self.follow_tracks();
             let Some(unit) = ring.pop() else {
                 sleep_interruptible(Duration::from_millis(5), stop);
                 continue;
@@ -184,8 +225,8 @@ impl<'a> Session<'a> {
                 UnitKind::Audio => self.audio(&unit),
             }
             if self.publisher.fence.reason().is_some() {
-                // Refused by the decoder, revoked, or replaced: stop decoding
-                // now; the transport side closes the session.
+                // Revoked, replaced or refused as hostile: stop decoding now;
+                // the transport side closes the session.
                 return;
             }
         }
@@ -226,7 +267,11 @@ impl<'a> Session<'a> {
             _ => decoder.push(&unit.data, raw_pts),
         };
         if let Err(err) = pushed {
-            tracing::debug!(source = %self.drive.id, error = %err, "h264 push dropped an access unit");
+            tracing::debug!(source = %self.drive.id, error = %err, "h264 push dropped an access unit; resync at next keyframe");
+            self.publisher
+                .status
+                .mark_degraded(Degradation::DecodeError);
+            path.resync();
             return;
         }
         if let Some(refusal) = path.drain(self.drive, self.publisher) {
@@ -304,36 +349,67 @@ impl VideoPath {
             gated: true,
             rate_start: Instant::now(),
             rate_frames: 0,
+            rate_shown: 0,
+            hostile_windows: 0,
         }
     }
 
-    /// Decode what is ready and publish it; a policy breach returns its refusal.
+    /// Drop decoder state and wait for the next keyframe (with in-band
+    /// SPS/PPS), so a new coded size or a corrupt stretch starts clean.
+    fn resync(&mut self) {
+        self.decoder = None;
+        self.gated = true;
+        self.normalizer.mark_discontinuity();
+    }
+
+    /// Decode what is ready and publish it. Runtime limits degrade (drop and
+    /// resync); only a hostile rate returns a refusal.
     fn drain(&mut self, drive: &MoqDrive<'_>, publisher: &IngestPublisher) -> Option<Refusal> {
         let tag = CanvasColor::default().output_tag();
-        let decoder = self.decoder.as_mut()?;
         loop {
+            let decoder = self.decoder.as_mut()?;
             let picture = match decoder.receive_frame() {
                 Ok(Some(picture)) => picture,
                 Ok(None) => return None,
                 Err(err) => {
-                    tracing::debug!(source = %drive.id, error = %err, "moq video decode error");
+                    tracing::debug!(source = %drive.id, error = %err, "moq video decode error; resync at next keyframe");
+                    publisher.status.mark_degraded(Degradation::DecodeError);
+                    self.resync();
                     return None;
                 }
             };
             let (w, h) = (picture.frame.width(), picture.frame.height());
             if !publisher.limits.allows_size(w, h) {
-                return Some(Refusal::ResolutionTooHigh);
+                // Not shown; the next keyframe may be within the cap again
+                // (an encoder restart at a new size).
+                publisher
+                    .status
+                    .mark_degraded(Degradation::ResolutionTooHigh);
+                self.resync();
+                return None;
             }
-            self.rate_frames += 1;
+            let window = 2 * publisher.limits.max_fps;
             if self.rate_start.elapsed() >= RATE_WINDOW {
-                let allowed = publisher.limits.max_fps * 5 / 4 * 2;
-                let over = self.rate_frames > allowed;
+                let hostile = self.rate_frames > window * RATE_HOSTILE_FACTOR;
+                self.hostile_windows = if hostile { self.hostile_windows + 1 } else { 0 };
                 self.rate_start = Instant::now();
                 self.rate_frames = 0;
-                if over {
+                self.rate_shown = 0;
+                if self.hostile_windows >= RATE_HOSTILE_WINDOWS {
                     return Some(Refusal::FrameRateTooHigh);
                 }
             }
+            self.rate_frames += 1;
+            if self.rate_frames > window * RATE_SOFT_NUM / 4 {
+                publisher
+                    .status
+                    .mark_degraded(Degradation::FrameRateTooHigh);
+            }
+            if self.rate_shown >= window {
+                // Thinned to the cap: decoded (references stay valid), not shown.
+                continue;
+            }
+            self.rate_shown += 1;
             let Some(size) = self.fit.scaled_size(w, h) else {
                 continue;
             };
@@ -641,20 +717,14 @@ mod tests {
         assert!(status.decoded_keyframe);
     }
 
-    /// A decoded picture over the policy (here 1280x720 against a test cap of
-    /// 640x480) refuses the session as `resolution_too_high`, even when the
-    /// catalog under-declared it.
-    #[test]
-    fn a_decoded_size_over_the_cap_refuses_the_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let video = dir.path().join("v.h264");
-        if !ffmpeg(&[
+    fn encode(path: &std::path::Path, size: &str, frames: u32) -> Option<Vec<Vec<u8>>> {
+        ffmpeg(&[
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=s=1280x720:r=30",
+            &format!("testsrc2=s={size}:r=30"),
             "-frames:v",
-            "3",
+            &frames.to_string(),
             "-pix_fmt",
             "yuv420p",
             "-c:v",
@@ -665,11 +735,65 @@ mod tests {
             "aud=1:keyint=30:bframes=0:repeat-headers=1",
             "-f",
             "h264",
-            video.to_str().unwrap(),
-        ]) {
+            path.to_str().unwrap(),
+        ])
+        .then(|| access_units(&std::fs::read(path).unwrap()))
+    }
+
+    fn claim_on(hub: &IngestHub, id: &str, mic: bool) -> multiview_moq::ingest::IngestClaim {
+        let lease = hub
+            .issue(
+                id,
+                LeaseRequest {
+                    identity: "t".into(),
+                    grants: Grants { camera: true, mic },
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    grant_id: None,
+                },
+            )
+            .unwrap();
+        hub.claim(id, Some(&format!("ticket={}", lease.ticket)))
+            .unwrap()
+    }
+
+    fn video_track() -> VideoTrack {
+        VideoTrack {
+            name: "v".into(),
+            inline: true,
+            description: None,
+            coded: None,
+            quarter_turns: 0,
+            flip: false,
+        }
+    }
+
+    fn push_video(claim: &multiview_moq::ingest::IngestClaim, aus: &[Vec<u8>], start: usize) {
+        for (n, au) in aus.iter().enumerate() {
+            assert!(claim.ring().try_push(IngestUnit {
+                kind: UnitKind::Video,
+                keyframe: multiview_moq::ingest::au_is_idr(au, true),
+                data: bytes::Bytes::from(au.clone()),
+                pts_us: (start + n) as u64 * 33_333,
+                discontinuity: false,
+            }));
+        }
+    }
+
+    /// Owner rule (3): a decoded picture over the size cap (1280x720 against
+    /// a test cap of 640x480, under-declared in the catalog) is dropped and
+    /// reported, never shown, and the session is **kept**. When the encoder
+    /// restarts at an allowed size, the next keyframe shows again in the
+    /// same session (owner rule 4: changed coded size after a restart).
+    #[test]
+    fn an_over_cap_picture_degrades_and_a_restarted_encoder_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (Some(big), Some(small)) = (
+            encode(&dir.path().join("big.h264"), "1280x720", 3),
+            encode(&dir.path().join("small.h264"), "320x240", 3),
+        ) else {
             eprintln!("ffmpeg CLI with libx264 unavailable; skipping");
             return;
-        }
+        };
         let limits = multiview_moq::ingest::IngestLimits {
             max_width: 640,
             max_height: 480,
@@ -679,49 +803,16 @@ mod tests {
             HashMap::from([("cam".to_owned(), SourcePolicy { audio: false })]),
             limits,
         );
-        let lease = hub
-            .issue(
-                "cam",
-                LeaseRequest {
-                    identity: "t".into(),
-                    grants: Grants {
-                        camera: true,
-                        mic: false,
-                    },
-                    expires_at: SystemTime::now() + Duration::from_secs(60),
-                    grant_id: None,
-                },
-            )
-            .unwrap();
-        let claim = hub
-            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
-            .unwrap();
+        let claim = claim_on(&hub, "cam", false);
         claim.publish_tracks(
             &hub,
             Tracks {
-                video: Some(VideoTrack {
-                    name: "v".into(),
-                    inline: true,
-                    description: None,
-                    coded: None,
-                    quarter_turns: 0,
-                    flip: false,
-                }),
+                video: Some(video_track()),
                 audio: None,
             },
         );
-        for (n, au) in access_units(&std::fs::read(&video).unwrap())
-            .iter()
-            .enumerate()
-        {
-            claim.ring().try_push(IngestUnit {
-                kind: UnitKind::Video,
-                keyframe: multiview_moq::ingest::au_is_idr(au, true),
-                data: bytes::Bytes::from(au.clone()),
-                pts_us: n as u64 * 33_333,
-                discontinuity: false,
-            });
-        }
+        push_video(&claim, &big, 0);
+        push_video(&claim, &small, 3);
         claim.ring().close();
         let store = crate::source_rails::empty_store("cam");
         let drive = MoqDrive {
@@ -738,12 +829,137 @@ mod tests {
         Session::new(&drive, &publisher, 1).run(&AtomicBool::new(false));
         assert_eq!(
             publisher.fence.reason(),
-            Some(EndReason::Refused(Refusal::ResolutionTooHigh))
+            None,
+            "the session was not refused"
         );
+        let tile = store
+            .slot()
+            .load()
+            .expect("the in-cap encoder restart is shown");
+        assert_eq!((tile.width(), tile.height()), (640, 360));
+    }
+
+    /// Owner rule (4): an audio-only stretch (video dropped by a catalog
+    /// update) keeps decoding audio, and video returning later in the same
+    /// session (at a new coded size) is shown again from its keyframe.
+    #[test]
+    fn audio_continues_while_video_is_away_and_video_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("a.aac");
+        let (Some(first), Some(later), true) = (
+            encode(&dir.path().join("a.h264"), "640x360", 3),
+            encode(&dir.path().join("b.h264"), "360x640", 3),
+            ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:sample_rate=48000:duration=1",
+                "-ac",
+                "1",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-f",
+                "adts",
+                audio.to_str().unwrap(),
+            ]),
+        ) else {
+            eprintln!("ffmpeg CLI with libx264/aac unavailable; skipping");
+            return;
+        };
+        let aacs = adts_frames(&std::fs::read(&audio).unwrap());
+        let hub = IngestHub::new(HashMap::from([(
+            "phone".to_owned(),
+            SourcePolicy { audio: true },
+        )]));
+        let claim = claim_on(&hub, "phone", true);
+        let audio_track = AudioTrack {
+            name: "a".into(),
+            codec: AudioCodec::Aac {
+                asc: bytes::Bytes::from_static(&[0x11, 0x88]),
+            },
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        claim.publish_tracks(
+            &hub,
+            Tracks {
+                video: Some(video_track()),
+                audio: Some(audio_track.clone()),
+            },
+        );
+        let publisher = hub.take_publisher("phone").unwrap();
+        let store = crate::source_rails::empty_store("phone");
+        let sound = crate::audio::new_store();
+        let drive = MoqDrive {
+            id: "phone",
+            hub: Some(&hub),
+            audio: Some(&sound),
+            store: &store,
+            tile_w: 640,
+            tile_h: 360,
+            cadence: Rational::new(30, 1),
+            lifecycle: 1,
+        };
+        let mut session = Session::new(&drive, &publisher, 1);
+        let pump = |session: &mut Session<'_>| {
+            while let Some(unit) = publisher.ring.pop() {
+                session.follow_tracks();
+                match unit.kind {
+                    UnitKind::Video => session.video(&unit),
+                    UnitKind::Audio => session.audio(&unit),
+                }
+            }
+        };
+        push_video(&claim, &first, 0);
+        pump(&mut session);
+        assert!(store.slot().load().is_some(), "landscape shown");
+
+        // Video leaves; audio alone for ~0.5 s.
+        claim.publish_tracks(
+            &hub,
+            Tracks {
+                video: None,
+                audio: Some(audio_track.clone()),
+            },
+        );
+        for (n, frame) in aacs.iter().take(24).enumerate() {
+            claim.ring().try_push(IngestUnit {
+                kind: UnitKind::Audio,
+                data: bytes::Bytes::from(frame.clone()),
+                pts_us: 200_000 + n as u64 * 1_000_000 * 1024 / 48_000,
+                keyframe: false,
+                discontinuity: n == 0,
+            });
+        }
+        pump(&mut session);
         assert!(
-            store.slot().load().is_none(),
-            "nothing over the cap is shown"
+            session.video.is_none(),
+            "the video path closed with its track"
         );
+        let (_, pcm) = sound
+            .latest_pcm(48_000, 24_000)
+            .expect("audio while video is away");
+        assert!(pcm.iter().any(|s| s.abs() > 0.05), "tone energy");
+
+        // Video returns, portrait (an encoder restart at a new coded size).
+        claim.publish_tracks(
+            &hub,
+            Tracks {
+                video: Some(video_track()),
+                audio: Some(audio_track),
+            },
+        );
+        push_video(&claim, &later, 40);
+        pump(&mut session);
+        let tile = store.slot().load().unwrap();
+        // Portrait in a landscape tile: pillarboxed (black at the left edge).
+        assert!(
+            tile.y_plane()[180 * 640 + 10] < 30,
+            "returned video is contained"
+        );
+        assert_eq!(publisher.fence.reason(), None);
     }
 
     /// Decode cost of the policy ceiling: software H.264 at 1080p30 and

@@ -54,6 +54,12 @@ pub enum GrantReject {
     Forbidden,
     /// The account engine cannot decide right now (503).
     Unavailable,
+    /// The account member behind the session was removed (403
+    /// `member-removed`: waits for a person).
+    MemberRemoved,
+    /// The engine was unlinked from the account (403 `engine-unlinked`:
+    /// waits for a person).
+    EngineUnlinked,
 }
 
 /// The account engine seam (implemented in `account_grant.rs` by its owner).
@@ -71,11 +77,21 @@ pub trait PublishGrants: Send + Sync {
         object_id: &str,
         now: SystemTime,
     ) -> Result<GrantAdmission, GrantReject>;
-    /// Bind the live transport's `closer` to `grant_id`. Binding a new closer
-    /// for the same id fires the previous one, and revoke, close or expiry
-    /// fires the current one. `false` means the session is gone: refuse.
-    fn bind_session(&self, grant_id: &str, closer: Box<dyn FnOnce() + Send>) -> bool;
+    /// Bind the live transport's `closer` to `grant_id`. Fire it with the
+    /// reason when the account decides the publish must end:
+    /// [`EndReason::MemberRemoved`](multiview_moq::ingest::EndReason::MemberRemoved),
+    /// [`EndReason::EngineUnlinked`](multiview_moq::ingest::EndReason::EngineUnlinked),
+    /// or [`EndReason::Revoked`](multiview_moq::ingest::EndReason::Revoked)
+    /// for anything else. **Expiry must not fire it** (owner decision: only
+    /// a person's stop ends a broadcast). Binding a new closer for the same
+    /// id replaces the previous one **without firing it** (the same
+    /// installation's redial supersedes its old session itself). `false`
+    /// means the session is gone: refuse.
+    fn bind_session(&self, grant_id: &str, closer: SessionCloser) -> bool;
 }
+
+/// Ends one live publish with a reason (see [`PublishGrants::bind_session`]).
+pub type SessionCloser = Box<dyn FnOnce(multiview_moq::ingest::EndReason) + Send>;
 
 /// Shared account seam.
 pub type SharedPublishGrants = Arc<dyn PublishGrants>;
@@ -133,6 +149,10 @@ pub enum CredentialReject {
     Forbidden,
     /// The account engine is unavailable.
     Unavailable,
+    /// The account member was removed (a person's decision).
+    MemberRemoved,
+    /// The engine was unlinked from the account (a person's decision).
+    EngineUnlinked,
 }
 
 /// The bearer from `Authorization`.
@@ -183,6 +203,8 @@ pub fn resolve(
                     GrantReject::Unauthorized => CredentialReject::Unauthorized,
                     GrantReject::Forbidden => CredentialReject::Forbidden,
                     GrantReject::Unavailable => CredentialReject::Unavailable,
+                    GrantReject::MemberRemoved => CredentialReject::MemberRemoved,
+                    GrantReject::EngineUnlinked => CredentialReject::EngineUnlinked,
                 })?;
             return Ok(LeaseRequest {
                 identity: format!("installation:{}", admission.installation),

@@ -541,8 +541,17 @@ fn annexb_to_avcc(data: &[u8]) -> (Vec<u8>, Vec<(Vec<u8>, bool)>) {
         }
         nals.push(&data[s..e]);
     }
-    let sps = nals.iter().find(|n| n[0] & 0x1f == 7).unwrap().to_vec();
-    let pps = nals.iter().find(|n| n[0] & 0x1f == 8).unwrap().to_vec();
+    let find = |ty: u8, name: &str| {
+        nals.iter()
+            .find(|n| n.first().is_some_and(|b| b & 0x1f == ty))
+            .map(|n| n.to_vec())
+            .unwrap_or_else(|| {
+                eprintln!("probe input: no {name} NAL; encode with SPS/PPS in band (x264 repeat-headers=1)");
+                std::process::exit(2)
+            })
+    };
+    let sps = find(7, "SPS");
+    let pps = find(8, "PPS");
     let mut avcc = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
     avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
     avcc.extend_from_slice(&sps);
@@ -567,6 +576,17 @@ fn annexb_to_avcc(data: &[u8]) -> (Vec<u8>, Vec<(Vec<u8>, bool)>) {
         au.0.extend_from_slice(nal);
     }
     aus.retain(|a| !a.0.is_empty());
+    if aus.is_empty() {
+        eprintln!(
+            "probe input: no access-unit delimiters (AUD, NAL type 9) found; \
+             re-encode with AUDs (x264 `-x264-params aud=1`, or `-bsf:v h264_metadata=aud=insert`)"
+        );
+        std::process::exit(2);
+    }
+    if !aus.iter().any(|a| a.1) {
+        eprintln!("probe input: no IDR access unit found; the engine gates on a keyframe");
+        std::process::exit(2);
+    }
     (avcc, aus)
 }
 

@@ -22,8 +22,8 @@ use http_body_util::BodyExt;
 use multiview_control::moq_startup::MoqWt;
 use multiview_h3::{EndpointParts, H3Endpoint, H3Limits, WtHandler};
 use multiview_moq::ingest::{
-    close_code, EndReason, IngestHub, IngestLimits, LeaseState, Refusal, SourcePolicy,
-    DEFAULT_LIMITS,
+    close_code, Degradation, EndReason, IngestHub, IngestLimits, LeaseState, Refusal, SourcePolicy,
+    UnitKind, DEFAULT_LIMITS,
 };
 use multiview_moq::provider::Runtime;
 use tokio_rustls::rustls;
@@ -144,7 +144,8 @@ async fn lease(door: &Door) -> serde_json::Value {
 struct Publisher {
     connection: moq_tokio::Connection,
     video: moq_net::track::Producer,
-    _catalog: moq_net::track::Producer,
+    audio: moq_net::track::Producer,
+    catalog: moq_net::track::Producer,
     _broadcast: moq_net::broadcast::Producer,
     _origin: moq_net::origin::Producer,
 }
@@ -164,7 +165,9 @@ async fn publish(
 ) -> Result<Publisher, moq_tokio::Error> {
     let origin = moq_tokio::origin::spawn();
     let producer = origin.create_broadcast(broadcast).unwrap();
-    producer.announce(moq_net::origin::Route::default()).unwrap();
+    producer
+        .announce(moq_net::origin::Route::default())
+        .unwrap();
     let mut catalog_track = producer
         .create_track(
             "catalog.json",
@@ -181,6 +184,12 @@ async fn publish(
         .create_track(
             "video",
             hang::container::track_info(hang::catalog::PRIORITY.video),
+        )
+        .unwrap();
+    let audio = producer
+        .create_track(
+            "audio",
+            hang::container::track_info(hang::catalog::PRIORITY.audio),
         )
         .unwrap();
     let mut config = moq_tokio::connect::Config::default();
@@ -204,7 +213,8 @@ async fn publish(
     Ok(Publisher {
         connection,
         video,
-        _catalog: catalog_track,
+        audio,
+        catalog: catalog_track,
         _broadcast: producer,
         _origin: origin,
     })
@@ -249,6 +259,45 @@ fn write_group(video: &mut moq_net::track::Producer, start_us: u64, deltas: u64,
     group.finish().unwrap();
 }
 
+/// One audio group of `count` 20 ms Opus-sized frames from `start_us`.
+fn write_audio(audio: &mut moq_net::track::Producer, start_us: u64, count: u64) {
+    let mut group = audio.append_group().unwrap();
+    for n in 0..count {
+        let pts = start_us + n * 20_000;
+        let mut wire = bytes::BytesMut::new();
+        hang::container::Frame {
+            timestamp: hang::container::Timestamp::from_micros(pts).unwrap(),
+            payload: bytes::Bytes::from_static(&[0xfc, 0xff, 0xfe]),
+        }
+        .encode(&mut wire)
+        .unwrap();
+        group
+            .write_frame(moq_net::Timestamp::from_micros(pts).unwrap(), wire.freeze())
+            .unwrap();
+    }
+    group.finish().unwrap();
+}
+
+fn update_catalog(publisher: &mut Publisher, catalog: &str) {
+    publisher
+        .catalog
+        .write_frame(
+            moq_net::Timestamp::from_millis(0).unwrap(),
+            bytes::Bytes::from(catalog.to_owned()),
+        )
+        .unwrap();
+}
+
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(TIMEOUT, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
 async fn take_publisher(hub: &IngestHub) -> multiview_moq::ingest::IngestPublisher {
     tokio::time::timeout(TIMEOUT, async {
         loop {
@@ -291,7 +340,7 @@ async fn closed_code(publisher: &Publisher) -> Option<u16> {
             // The transport may surface the application close code wrapped.
             [
                 close_code::REVOKED,
-                close_code::EXPIRED,
+                close_code::OPERATOR_ENDED,
                 close_code::TAKEN_OVER,
                 close_code::REFUSED,
             ]
@@ -324,9 +373,13 @@ async fn a_leased_publisher_reaches_the_ring_without_end_of_group_markers() {
         taken.tracks.video.as_ref().unwrap().coded,
         Some((1280, 720))
     );
+    // A MoQ subscription joins at the latest group, so the second group is
+    // written once the first has arrived (the subscription is then live).
     write_group(&mut publisher.video, 0, 29, 1000);
+    let mut units = drain(&taken, 30).await;
+    assert_eq!(units.len(), 30, "every AU of the first group");
     write_group(&mut publisher.video, 1_000_000, 29, 1000);
-    let units = drain(&taken, 60).await;
+    units.extend(drain(&taken, 30).await);
     assert_eq!(units.len(), 60, "every AU of both groups");
     // Regression: the empty end-of-group frame is never handed on, so the
     // next IDR's timestamp is not duplicated.
@@ -355,7 +408,8 @@ async fn a_leased_publisher_reaches_the_ring_without_end_of_group_markers() {
     assert_eq!(json["receiving"]["audio"], false);
     assert_eq!(json["decoded_keyframe"], true);
 
-    // DELETE revokes the live session: closed with 403, status says so.
+    // DELETE (the publisher's own stop) ends the live session without an
+    // application code; the status says `stopped` and the source is free.
     let generation = body["generation"].as_u64().unwrap();
     let (status, json) = call(
         &door.router,
@@ -366,11 +420,16 @@ async fn a_leased_publisher_reaches_the_ring_without_end_of_group_markers() {
     .await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["revoked"], true);
-    assert_eq!(closed_code(&publisher).await, Some(close_code::REVOKED));
+    let code = closed_code(&publisher).await;
+    assert!(
+        code.is_none_or(|c| c != close_code::TAKEN_OVER && c != close_code::OPERATOR_ENDED),
+        "an own stop is not a person's decision: {code:?}"
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     let ended = state_of(&door.hub, lease_id);
     assert_eq!(ended.state, LeaseState::Ended);
-    assert_eq!(ended.end_reason, Some(EndReason::Revoked));
+    assert_eq!(ended.end_reason, Some(EndReason::Stopped));
+    assert_eq!(ended.reserved_ms, None, "an explicit stop frees the source");
     assert_eq!(door.hub.live_sessions(), 0);
 }
 
@@ -440,7 +499,7 @@ async fn tickets_are_single_use_and_token_query_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_redial_with_a_new_lease_takes_over_the_old_session() {
+async fn the_same_publishers_redial_supersedes_its_old_session_silently() {
     let door = door(DEFAULT_LIMITS).await;
     let first = lease(&door).await;
     let old = publish(
@@ -462,15 +521,126 @@ async fn a_redial_with_a_new_lease_takes_over_the_old_session() {
     )
     .await
     .unwrap();
-    assert_eq!(closed_code(&old).await, Some(close_code::TAKEN_OVER));
+    // The half-open old leg closes without a person's-decision code, so the
+    // app's redial never fights itself.
+    let code = closed_code(&old).await;
+    assert!(
+        code.is_none_or(|c| c != close_code::TAKEN_OVER),
+        "superseded, not taken over: {code:?}"
+    );
     let taken = take_publisher(&door.hub).await;
     write_group(&mut new.video, 0, 2, 100);
     assert_eq!(drain(&taken, 3).await.len(), 3, "the new session flows");
     assert_eq!(
         state_of(&door.hub, first["lease_id"].as_str().unwrap()).end_reason,
-        Some(EndReason::TakenOver)
+        Some(EndReason::Superseded)
     );
     assert_eq!(door.hub.live_sessions(), 1);
+
+    // An operator end is a person's decision with its own close code (410),
+    // and frees the source for another publisher.
+    assert!(door.hub.end_source(SOURCE));
+    assert_eq!(closed_code(&new).await, Some(close_code::OPERATOR_ENDED));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, json) = call(
+        &door.router,
+        "GET",
+        &format!(
+            "/api/v1/sources/{SOURCE}/moq-publish/{}",
+            second["lease_id"].as_str().unwrap()
+        ),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(json["end_reason"], "operator_ended");
+    assert!(json["reserved_ms"].is_null());
+    let (status, _) = call(
+        &door.router,
+        "POST",
+        &format!("/api/v1/sources/{SOURCE}/moq-publish"),
+        Some(support::OPERATOR_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "another publisher may now lease"
+    );
+}
+
+/// 409/429/503 carry `Retry-After` (delta-seconds) and a problem type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusals_are_typed_problems_with_retry_after() {
+    let door = door(DEFAULT_LIMITS).await;
+    let body = lease(&door).await;
+    let _p = publish(
+        &door,
+        body["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, ""),
+    )
+    .await
+    .unwrap();
+    let response = door
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/sources/{SOURCE}/moq-publish"))
+                .header(
+                    "authorization",
+                    format!("Bearer {}", support::OPERATOR_TOKEN),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let retry: u64 = response.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry >= 1);
+    let problem: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(problem["type"], "/problems/moq-publisher-conflict");
+    let (status, problem) = call(
+        &door.router,
+        "POST",
+        &format!("/api/v1/sources/{SOURCE}/moq-publish"),
+        Some("wrong"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(problem["type"], "/problems/forbidden");
+    // Ticket cap → 429 with Retry-After.
+    for _ in 0..4 {
+        let _ = call(
+            &door.router,
+            "POST",
+            &format!("/api/v1/sources/{SOURCE}/moq-publish"),
+            Some(TOKEN),
+        )
+        .await;
+    }
+    let response = door
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/sources/{SOURCE}/moq-publish"))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().contains_key("retry-after"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -536,7 +706,8 @@ async fn policy_violations_close_the_session_with_422() {
         assert_eq!(json["refusal"], refusal.as_str());
     }
 
-    // An oversized video frame.
+    // An oversized video frame degrades: dropped with its group, reported,
+    // and the session keeps flowing from the next group's keyframe.
     let body = lease(&door).await;
     let mut p = publish(
         &door,
@@ -546,13 +717,149 @@ async fn policy_violations_close_the_session_with_422() {
     )
     .await
     .unwrap();
-    let _ = take_publisher(&door.hub).await;
-    write_group(&mut p.video, 0, 0, 200 * 1024);
-    assert_eq!(closed_code(&p).await, Some(close_code::REFUSED));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let taken = take_publisher(&door.hub).await;
+    write_group(&mut p.video, 0, 2, 100);
+    assert_eq!(drain(&taken, 3).await.len(), 3);
+    write_group(&mut p.video, 100_000, 2, 200 * 1024);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write_group(&mut p.video, 200_000, 2, 100);
+    let after = drain(&taken, 3).await;
+    assert_eq!(after.len(), 3, "the session continues after the oversize");
+    assert!(
+        after[0].keyframe && after[0].discontinuity,
+        "resync at the keyframe"
+    );
+    let lease_id = body["lease_id"].as_str().unwrap();
+    let status = state_of(&door.hub, lease_id);
+    assert_eq!(status.end_reason, None);
+    assert_eq!(status.degraded, Some(Degradation::FrameTooLarge));
+    let (_, json) = call(
+        &door.router,
+        "GET",
+        &format!("/api/v1/sources/{SOURCE}/moq-publish/{lease_id}"),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(json["degraded"], "frame_too_large");
+    assert!(json["end_reason"].is_null());
+}
+
+const AUDIO_OPUS: &str = r#""audio":{"codec":"opus","sampleRate":48000,"numberOfChannels":2}"#;
+
+/// Owner rule (4): video leaves (heat, battery, camera taken) while audio
+/// continues in the same session, and comes back later at a new coded size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_can_leave_and_return_while_audio_continues() {
+    let door = door(DEFAULT_LIMITS).await;
+    let body = lease(&door).await;
+    let mut p = publish(
+        &door,
+        body["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, AUDIO_OPUS),
+    )
+    .await
+    .unwrap();
+    let taken = take_publisher(&door.hub).await;
+    write_group(&mut p.video, 0, 2, 100);
+    write_audio(&mut p.audio, 0, 5);
+    let units = drain(&taken, 8).await;
+    assert_eq!(
+        units.iter().filter(|u| u.kind == UnitKind::Video).count(),
+        3
+    );
+
+    // Audio only.
+    update_catalog(&mut p, &catalog_json("", AUDIO_OPUS));
+    wait_until("video dropped by the catalog update", || {
+        taken.tracks.get().video.is_none()
+    })
+    .await;
+    write_audio(&mut p.audio, 100_000, 50);
+    let audio_only = drain(&taken, 50).await;
+    assert_eq!(audio_only.len(), 50, "audio keeps flowing without video");
+    assert!(audio_only.iter().all(|u| u.kind == UnitKind::Audio));
     assert_eq!(
         state_of(&door.hub, body["lease_id"].as_str().unwrap()).end_reason,
-        Some(EndReason::Refused(Refusal::FrameTooLarge))
+        None
+    );
+
+    // Video back, after an encoder restart at a portrait size.
+    let portrait =
+        r#""video":{"codec":"avc3.640028","codedWidth":1080,"codedHeight":1920,"framerate":30.0}"#;
+    update_catalog(&mut p, &catalog_json(portrait, AUDIO_OPUS));
+    wait_until("video back at the portrait size", || {
+        taken.tracks.get().video.as_ref().and_then(|v| v.coded) == Some((1080, 1920))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    write_group(&mut p.video, 1_200_000, 2, 100);
+    let back = drain(&taken, 3).await;
+    assert_eq!(back.len(), 3, "video flows again in the same session");
+    assert!(back[0].keyframe);
+    assert_eq!(door.hub.live_sessions(), 1);
+}
+
+/// Owner rule (2): a dropped connection leaves the source reserved for the
+/// same publisher, who redials without operator action; another publisher
+/// gets 409 meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_publisher_redials_into_its_reserved_source() {
+    let door = door(DEFAULT_LIMITS).await;
+    let first = lease(&door).await;
+    let p = publish(
+        &door,
+        first["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, ""),
+    )
+    .await
+    .unwrap();
+    let _ = take_publisher(&door.hub).await;
+    drop(p); // the phone loses its network
+    wait_until("the session to end on loss", || {
+        door.hub.live_sessions() == 0
+    })
+    .await;
+    let (_, json) = call(
+        &door.router,
+        "GET",
+        &format!(
+            "/api/v1/sources/{SOURCE}/moq-publish/{}",
+            first["lease_id"].as_str().unwrap()
+        ),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(json["state"], "ended");
+    assert!(json["reserved_ms"].as_u64().unwrap() > 60_000, "{json}");
+    assert_eq!(
+        call(
+            &door.router,
+            "POST",
+            &format!("/api/v1/sources/{SOURCE}/moq-publish"),
+            Some(support::OPERATOR_TOKEN)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT,
+        "another publisher cannot take the reserved source"
+    );
+    let again = lease(&door).await;
+    let mut p = publish(
+        &door,
+        again["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, ""),
+    )
+    .await
+    .unwrap();
+    let taken = take_publisher(&door.hub).await;
+    write_group(&mut p.video, 0, 2, 100);
+    assert_eq!(
+        drain(&taken, 3).await.len(),
+        3,
+        "recovered without operator action"
     );
 }
 
@@ -594,7 +901,8 @@ async fn an_ungranted_audio_track_is_refused() {
 
 /// The ticket never reaches a log line: every tracing event during a lease,
 /// a CONNECT, a reused-ticket refusal and a revoke is captured and searched.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// (current_thread: the capture subscriber is thread-local.)
+#[tokio::test(flavor = "current_thread")]
 async fn the_ticket_is_never_logged() {
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -630,6 +938,7 @@ async fn the_ticket_is_never_logged() {
         body["generation"].as_u64().unwrap(),
     );
     let _ = closed_code(&p).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
     assert!(!logs.is_empty(), "events were captured");
     assert!(!logs.contains(&ticket), "ticket leaked into logs");

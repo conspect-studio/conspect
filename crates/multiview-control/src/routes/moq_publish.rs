@@ -14,7 +14,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use multiview_moq::ingest::{EndReason, LeaseReject};
+use multiview_moq::ingest::{Degradation, EndReason, LeaseReject};
 
 use crate::moq_publish::{self, CredentialReject, MoqIngest};
 pub use crate::moq_publish_api::{
@@ -33,10 +33,13 @@ fn base(source_id: &str) -> String {
 }
 
 fn unavailable(source_id: &str) -> Response {
-    Problem::new(503, "moq-unavailable", "MoQ ingest unavailable")
-        .with_detail("this engine has no MoQ ingest endpoint wired")
-        .with_instance(base(source_id))
-        .into_response()
+    with_retry_after(
+        Problem::new(503, "moq-unavailable", "MoQ ingest unavailable")
+            .with_detail("this engine has no MoQ ingest endpoint wired")
+            .with_instance(base(source_id))
+            .into_response(),
+        30,
+    )
 }
 
 fn credential_problem(source_id: &str, reject: CredentialReject) -> Response {
@@ -56,12 +59,35 @@ fn credential_problem(source_id: &str, reject: CredentialReject) -> Response {
             .with_detail("the presented credential may not publish to this source")
             .with_instance(base(source_id))
             .into_response(),
-        CredentialReject::Unavailable => {
+        CredentialReject::Unavailable => with_retry_after(
             Problem::new(503, "account-unavailable", "Account check unavailable")
                 .with_instance(base(source_id))
-                .into_response()
-        }
+                .into_response(),
+            5,
+        ),
+        CredentialReject::MemberRemoved => Problem::new(
+            403,
+            "member-removed",
+            "Account member removed",
+        )
+        .with_detail(
+            "the account member behind this session was removed; a person must re-invite it",
+        )
+        .with_instance(base(source_id))
+        .into_response(),
+        CredentialReject::EngineUnlinked => Problem::new(403, "engine-unlinked", "Engine unlinked")
+            .with_detail("this engine was unlinked from the account; a person must link it again")
+            .with_instance(base(source_id))
+            .into_response(),
     }
+}
+
+/// Add `Retry-After: <secs>` (delta-seconds) to a capacity refusal.
+fn with_retry_after(mut response: Response, secs: u64) -> Response {
+    if let Ok(value) = header::HeaderValue::from_str(&secs.max(1).to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 fn not_found(source_id: &str) -> Response {
@@ -160,15 +186,26 @@ pub(crate) async fn open(
                 .into_response()
         }
         Err(LeaseReject::NotFound) => not_found(&source_id),
-        Err(LeaseReject::Conflict) => {
-            Problem::new(409, "moq-publisher-conflict", "Another publisher is live")
-                .with_detail("a different publisher holds this source; it must end first")
-                .with_instance(base(&source_id))
-                .into_response()
-        }
-        Err(LeaseReject::Capacity) => Problem::new(429, "moq-capacity", "Too many pending leases")
+        Err(reject @ LeaseReject::Conflict) => with_retry_after(
+            Problem::new(
+                409,
+                "moq-publisher-conflict",
+                "Another publisher holds this source",
+            )
+            .with_detail(
+                "a different publisher is live or reserved for redial on this source; \
+                     it frees on that publisher's stop, an operator end, or the grace lapsing",
+            )
             .with_instance(base(&source_id))
             .into_response(),
+            ingest.hub.retry_after(&source_id, reject),
+        ),
+        Err(reject @ LeaseReject::Capacity) => with_retry_after(
+            Problem::new(429, "moq-capacity", "Too many pending leases")
+                .with_instance(base(&source_id))
+                .into_response(),
+            ingest.hub.retry_after(&source_id, reject),
+        ),
         Err(LeaseReject::Forbidden) => credential_problem(&source_id, CredentialReject::Forbidden),
     }
 }
@@ -203,6 +240,8 @@ pub(crate) async fn status(
             Some(EndReason::Refused(r)) => Some(r.as_str()),
             _ => None,
         },
+        degraded: s.degraded.map(Degradation::as_str),
+        reserved_ms: s.reserved_ms,
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
