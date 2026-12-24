@@ -32,6 +32,7 @@ pub mod cast_streams;
 pub(crate) mod catalogue;
 pub mod cloudflare;
 pub mod config;
+pub mod connected_apps;
 pub mod devices;
 pub mod discovery;
 pub mod fabric;
@@ -1892,6 +1893,11 @@ pub fn api_router() -> Router<AppState> {
         .route("/preview/inputs/{id}", get(preview::input_jpeg))
         // Read-only change audit log.
         .route("/audit", get(audit::list_audit))
+        .route("/connected-apps", get(connected_apps::list))
+        .route(
+            "/connected-apps/{id}",
+            axum::routing::delete(connected_apps::disconnect),
+        )
         // (The Conspect account / licensing / telemetry / support routes are
         // merged from `conspect_router()` above.)
         // Config-as-code export: the live stores rendered as multiview.toml.

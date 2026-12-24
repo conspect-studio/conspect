@@ -8,6 +8,7 @@
     clippy::too_many_lines
 )]
 
+mod admin;
 mod fixture;
 mod http;
 mod mcp;
