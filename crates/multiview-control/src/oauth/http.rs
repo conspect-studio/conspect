@@ -355,6 +355,7 @@ async fn authorize(
                 &View::NotUsable {
                     return_host: pending.redirect.host().to_owned(),
                     url: site.answer(&pending, &[("error", error)]),
+                    server_side: matches!(error, "temporarily_unavailable" | "server_error"),
                 },
             )
         }

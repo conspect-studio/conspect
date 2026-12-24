@@ -186,7 +186,7 @@ fn link_back(page: &Answer) -> (String, std::collections::HashMap<String, String
     assert!(!page.text.contains("<script"));
     assert!(page
         .text
-        .contains("This app sent a request Conspect cannot use"));
+        .contains("Use this link only if you just started this yourself."));
     assert_eq!(form_action(page), "'none'");
     assert_protected(page);
     assert_eq!(page.text.matches("href=").count(), 1);
@@ -214,7 +214,11 @@ async fn other_errors_link_back_with_iss_and_the_verbatim_state() {
             "invalid_target",
         ),
     ] {
-        let (to, query) = link_back(&f.send(authorize(&[changes])).await);
+        let page = f.send(authorize(&[changes])).await;
+        assert!(page
+            .text
+            .contains("This app sent a request Conspect cannot use"));
+        let (to, query) = link_back(&page);
         assert_eq!(to, REDIRECT);
         assert_eq!(query["error"], expected, "{changes:?}");
         assert_eq!(query["iss"], ORIGIN);
@@ -234,7 +238,9 @@ async fn other_errors_link_back_with_iss_and_the_verbatim_state() {
     for _ in 0..256 {
         f.code(OPERATOR_TOKEN, "view").await;
     }
-    let (_, query) = link_back(&f.send(authorize(&[])).await);
+    let page = f.send(authorize(&[])).await;
+    assert!(page.text.contains("Conspect cannot connect apps right now"));
+    let (_, query) = link_back(&page);
     assert_eq!(query["error"], "temporarily_unavailable");
 }
 

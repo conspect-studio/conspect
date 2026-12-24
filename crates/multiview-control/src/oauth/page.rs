@@ -119,6 +119,8 @@ pub enum View {
         return_host: String,
         /// The validated address, with the error.
         url: String,
+        /// The cause is this server (full, or an error), not the request.
+        server_side: bool,
     },
     /// The submission was malformed or came from another site.
     Refused,
@@ -195,10 +197,15 @@ pub fn render(server_host: &str, view: &View) -> String {
             "Nothing was connected and nothing was sent to the app. Start again from the app. \
              If this happens again, ask your administrator. The app may not work with Conspect.",
         ),
-        View::NotUsable { return_host, url } => not_usable_page(return_host, url),
+        View::NotUsable {
+            return_host,
+            url,
+            server_side,
+        } => not_usable_page(return_host, url, *server_side),
         View::Refused => failure(
             "This request was not accepted",
-            "Nothing was connected. Start again from the app.",
+            "Nothing was connected. Start again from the app. If this happens again, ask your \
+             administrator.",
         ),
         View::TooMany { wait } => failure(
             "Too many attempts",
@@ -227,16 +234,26 @@ fn failure(heading: &str, text: &str) -> Parts {
     )
 }
 
-fn not_usable_page(return_host: &str, url: &str) -> Parts {
-    let (title, head, mut body) = failure(
-        "This app sent a request Conspect cannot use",
-        "Nothing was connected. Start again from the app. If this happens again, ask your \
-         administrator.",
-    );
+fn not_usable_page(return_host: &str, url: &str, server_side: bool) -> Parts {
+    let (heading, text) = if server_side {
+        (
+            "Conspect cannot connect apps right now",
+            "Nothing was connected. Try again later. If this happens again, ask your \
+             administrator.",
+        )
+    } else {
+        (
+            "This app sent a request Conspect cannot use",
+            "Nothing was connected. Start again from the app. If this happens again, ask your \
+             administrator.",
+        )
+    };
+    let (title, head, mut body) = failure(heading, text);
     let _ = write!(
         body,
         "<div class=\"app returning\"><p class=\"label\">Return address</p>\
          <p class=\"back\">{wrapping}</p></div>\n\
+         <p class=\"after\">Use this link only if you just started this yourself.</p>\n\
          <a href=\"{url}\" class=\"link\">Return to {host}</a>\n",
         wrapping = wrapping_host(return_host),
         url = escape(url),
@@ -447,12 +464,35 @@ mod tests {
             &View::NotUsable {
                 return_host: "<b>.example".to_owned(),
                 url: "https://app.example/?a=1&b=\"<x>".to_owned(),
+                server_side: false,
             },
         );
         assert!(!html.contains("http-equiv") && !html.contains("<form"));
         assert_eq!(html.matches("href=").count(), 1);
         assert!(html.contains("href=\"https://app.example/?a=1&amp;b=&quot;&lt;x&gt;\""));
         assert!(html.contains("&lt;b&gt;.example"));
+    }
+
+    #[test]
+    fn a_server_cause_is_not_blamed_on_the_app() {
+        for (server_side, heading) in [
+            (false, "This app sent a request Conspect cannot use"),
+            (true, "Conspect cannot connect apps right now"),
+        ] {
+            let html = render(
+                "me.example",
+                &View::NotUsable {
+                    return_host: "app.example".to_owned(),
+                    url: "https://app.example/".to_owned(),
+                    server_side,
+                },
+            );
+            assert!(html.contains(&format!("<h1>{heading}</h1>")));
+            assert_eq!(html.matches("href=").count(), 1);
+            assert!(!html.contains("http-equiv") && !html.contains("<form"));
+            let warning = html.find("Use this link only if you just started this yourself.");
+            assert!(warning.unwrap() < html.find("href=").unwrap());
+        }
     }
 
     #[test]
@@ -520,8 +560,17 @@ mod tests {
                 View::NotUsable {
                     return_host: "app.example".to_owned(),
                     url: url(),
+                    server_side: false,
                 },
                 "Error: This app sent a request Conspect cannot use",
+            ),
+            (
+                View::NotUsable {
+                    return_host: "app.example".to_owned(),
+                    url: url(),
+                    server_side: true,
+                },
+                "Error: Conspect cannot connect apps right now",
             ),
             (
                 View::TooMany {
