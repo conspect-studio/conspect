@@ -411,11 +411,14 @@ impl AcmeCertificateSource {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        self.sender.send_replace(key);
+        // Announce the certificate under the status lock: a subscriber that it
+        // wakes reads the status next, and must not see `Setup` and wait for a
+        // change that never comes (HTTP/3 would then stay off).
         let mut status = self
             .status
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.sender.send_replace(key);
         status.state = TlsState::Serving;
         status.expires_at = Some(expires_at);
         status.last_error = None;

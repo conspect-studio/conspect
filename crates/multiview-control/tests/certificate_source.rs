@@ -348,3 +348,39 @@ async fn ip_identifier_challenge_is_selected_by_its_reverse_name_sni() {
     );
     task.await.unwrap().unwrap();
 }
+
+/// Whoever is woken by a new certificate must already see `Serving`. If not, a
+/// waiter re-reads `Setup`, sleeps again, and HTTP/3 never starts.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscriber_woken_by_install_sees_the_serving_state() {
+    use multiview_control::certificate_source::TlsState;
+    let dir = tempfile::tempdir().unwrap();
+    let issued = bootstrap_certificate("test.example.org").unwrap();
+    let boot = bootstrap_certificate("test.example.org").unwrap();
+    for round in 0..500 {
+        let source = Arc::new(AcmeCertificateSource::new(
+            boot.certificate.clone(),
+            boot.fingerprint.clone(),
+            "custom".into(),
+            vec!["test.example.org".into()],
+        ));
+        let waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let source = Arc::clone(&source);
+                let mut changes = source.subscribe();
+                tokio::spawn(async move {
+                    changes.changed().await.unwrap();
+                    source.state()
+                })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        source
+            .install(issued.certificate.clone(), i64::MAX, dir.path())
+            .unwrap();
+        for waiter in waiters {
+            assert_eq!(waiter.await.unwrap(), TlsState::Serving, "round {round}");
+        }
+    }
+}
