@@ -813,3 +813,59 @@ fn a_corrupt_store_refuses_to_start() {
     std::fs::write(&path, "{not json").unwrap();
     assert!(AccountGrants::persistent(trust(), path).is_err());
 }
+
+#[test]
+fn a_backend_that_never_finishes_the_sync_delays_new_sessions_for_sync_wait_only() {
+    let s = store();
+    let t0 = Instant::now();
+    s.uplink_connecting_at(t0);
+    let grant = |jti: &str| {
+        with(|c| {
+            c["jti"] = jti.into();
+        })
+    };
+    // Inside the bound: refused (the route answers 503 with Retry-After).
+    assert_eq!(
+        s.redeem_at(
+            &grant("grt_w1"),
+            now(),
+            t0 + SYNC_WAIT - Duration::from_secs(1)
+        )
+        .err(),
+        Some(AccountReject::Unavailable)
+    );
+    // Past it: admitted (degraded); the operator view says "not refreshed".
+    assert!(s.redeem_at(&grant("grt_w2"), now(), t0 + SYNC_WAIT).is_ok());
+    assert!(!s.authorisation_refreshed(now()));
+    // A sync that finally lands still ends what it revokes.
+    assert_eq!(
+        s.revoke_grants(
+            &[Revoke {
+                grant_id: "grt_w2".to_owned(),
+                reason: EndReason::MemberRemoved,
+            }],
+            now()
+        ),
+        Ok(1)
+    );
+}
+
+#[test]
+fn every_reconnect_restarts_the_sync_wait() {
+    let s = store();
+    let t0 = Instant::now();
+    s.uplink_connecting_at(t0);
+    let later = t0 + SYNC_WAIT * 3;
+    s.uplink_connecting_at(later);
+    assert_eq!(
+        s.redeem_at(
+            &with(|c| {
+                c["jti"] = "grt_w3".into();
+            }),
+            now(),
+            later + Duration::from_secs(1)
+        )
+        .err(),
+        Some(AccountReject::Unavailable)
+    );
+}

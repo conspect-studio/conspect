@@ -21,7 +21,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey};
 use multiview_control::account_grant::{
-    AccountGrants, GrantTrust, DEFAULT_ISSUER, GRANT_PREFIX, GRANT_TYP,
+    AccountGrants, EndReason, GrantTrust, Revoke, DEFAULT_ISSUER, GRANT_PREFIX, GRANT_TYP,
 };
 use multiview_control::moq::{MoqFence, MoqLease, MoqProvider, MoqRegistry, MoqReject, MoqVideo};
 use multiview_control::{
@@ -423,9 +423,14 @@ async fn revoke_closes_the_live_publish_and_later_use_is_410() {
     assert_eq!(ok.status(), StatusCode::CREATED);
     assert_eq!(w.whip.active_sessions(), 1);
     assert_eq!(
-        w.grants
-            .revoke_grants(&["grt_r".to_owned()], SystemTime::now()),
-        1
+        w.grants.revoke_grants(
+            &[Revoke {
+                grant_id: "grt_r".to_owned(),
+                reason: EndReason::MemberRemoved,
+            }],
+            SystemTime::now()
+        ),
+        Ok(1)
     );
     assert_eq!(w.whip.active_sessions(), 0, "revoke tears the publish down");
     let after = send(
@@ -508,7 +513,14 @@ async fn whep_and_moq_play_only_the_granted_return_and_switching_closes_the_othe
     assert_eq!(seen.role, Role::Operator);
     // Revoke fences the lease.
     w.grants
-        .revoke_grants(&["grt_w".to_owned()], SystemTime::now());
+        .revoke_grants(
+            &[Revoke {
+                grant_id: "grt_w".to_owned(),
+                reason: EndReason::MemberRemoved,
+            }],
+            SystemTime::now(),
+        )
+        .expect("revoke persists");
     assert_eq!(w.moq.fenced.load(Ordering::SeqCst), 1);
 }
 

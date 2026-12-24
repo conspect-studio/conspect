@@ -68,6 +68,14 @@ pub const REDIAL_GRACE: Duration = Duration::from_secs(60 * 60);
 /// A session is shown as "authorisation not refreshed" when the backend has
 /// not confirmed the revoke set for this long.
 pub const REFRESH_STALE: Duration = Duration::from_secs(15 * 60);
+/// After an uplink (re)connect, how long a new session waits for the backend's
+/// final revoke page before it is admitted anyway. It is longer than a grant's
+/// redeem window (60 s) plus clock skew, so any grant revoked while the uplink
+/// was down has expired by then: past the bound the engine admits only grants
+/// minted after the reconnect (the backend checks authority when it mints).
+/// What is accepted: a revoke issued after the reconnect for a grant minted
+/// after it is not seen until a sync lands. Running sessions are never held.
+pub const SYNC_WAIT: Duration = Duration::from_secs(120);
 /// How long an ended session's token keeps answering `410` (not `401`).
 const ENDED_MEMORY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longest accepted credential, in bytes.
@@ -408,9 +416,10 @@ struct State {
     revoked: HashMap<String, (SystemTime, EndReason)>,
     /// Ended session token digest → (forget-after, reason): answers `410`.
     ended: HashMap<[u8; 32], (SystemTime, EndReason)>,
-    /// The revoke sync since the last uplink (re)connect has completed
-    /// (a `final` page arrived). No grant is redeemed until it has.
-    synced: bool,
+    /// `Some(since)` while the revoke sync after the last uplink (re)connect
+    /// has not completed (no `final` page yet): no grant is redeemed until it
+    /// does or [`SYNC_WAIT`] has passed since `since` (monotonic).
+    sync_pending: Option<Instant>,
     /// When the backend last confirmed this engine's revoke set (a `final`
     /// page): drives "authorisation not refreshed".
     refreshed_at: Option<SystemTime>,
@@ -477,10 +486,7 @@ impl AccountGrants {
         Self {
             trust: RwLock::new(None),
             excludes: RwLock::new(None),
-            state: Mutex::new(State {
-                synced: true,
-                ..State::default()
-            }),
+            state: Mutex::new(State::default()),
             store_path: None,
             write_lock: Mutex::new(()),
         }
@@ -496,7 +502,7 @@ impl AccountGrants {
         let mut s = Self::new(trust);
         {
             let state = s.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-            state.synced = false;
+            state.sync_pending = Some(Instant::now());
             match std::fs::read_to_string(&path) {
                 Ok(text) => store::decode_into(state, &text, SystemTime::now())?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -723,10 +729,22 @@ impl AccountGrants {
         credential: &str,
         now: SystemTime,
     ) -> Result<OpenedSession, AccountReject> {
+        self.redeem_at(credential, now, Instant::now())
+    }
+
+    fn redeem_at(
+        &self,
+        credential: &str,
+        now: SystemTime,
+        mono: Instant,
+    ) -> Result<OpenedSession, AccountReject> {
         let claims = self.verify(credential, now)?;
         let (opened, taken) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if !state.synced {
+            if state
+                .sync_pending
+                .is_some_and(|since| mono.saturating_duration_since(since) < SYNC_WAIT)
+            {
                 return Err(AccountReject::Unavailable);
             }
             Self::forget_old(&mut state, now);
@@ -744,7 +762,7 @@ impl AccountGrants {
             } else {
                 None
             };
-            let taken: Vec<[u8; 32]> = if plays {
+            let superseded: Vec<[u8; 32]> = if plays {
                 Vec::new()
             } else {
                 state
@@ -758,7 +776,7 @@ impl AccountGrants {
                     .collect()
             };
             let mut fired = Vec::new();
-            for k in &taken {
+            for k in &superseded {
                 fired.extend(Self::take_session(&mut state, k, EndReason::TakenOver, now));
             }
             state
@@ -1083,13 +1101,17 @@ impl AccountGrants {
     }
 
     /// The uplink is (re)connecting: no grant is redeemed until the backend's
-    /// revoke sync delivers its `final` page ([`Self::revoke_sync_complete`]).
-    /// Running sessions are untouched.
+    /// revoke sync delivers its `final` page ([`Self::revoke_sync_complete`])
+    /// or [`SYNC_WAIT`] passes. Running sessions are untouched.
     pub fn uplink_connecting(&self) {
+        self.uplink_connecting_at(Instant::now());
+    }
+
+    fn uplink_connecting_at(&self, mono: Instant) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .synced = false;
+            .sync_pending = Some(mono);
     }
 
     /// The backend's revoke sync delivered its `final` page (after the revokes
@@ -1097,7 +1119,7 @@ impl AccountGrants {
     /// session counts as refreshed.
     pub fn revoke_sync_complete(&self, now: SystemTime) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.synced = true;
+        state.sync_pending = None;
         state.refreshed_at = Some(now);
     }
 
