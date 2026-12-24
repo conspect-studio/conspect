@@ -304,7 +304,7 @@ fn bind_play(
     if state.account_grants.bind_session(
         &admission.session_id,
         crate::account_grant::SessionTransport::WebRtc,
-        Box::new(move || {
+        Box::new(move |_reason| {
             let _ = provider.release(&out, &sid, &closer_auth);
         }),
     ) {
@@ -312,7 +312,7 @@ fn bind_play(
     } else {
         Err(Box::new(
             crate::routes::account_sessions::account_reject_response(
-                crate::account_grant::AccountReject::Ended,
+                crate::account_grant::AccountReject::Ended(crate::account_grant::EndReason::Ended),
                 &whep_base_path(output_id),
             ),
         ))

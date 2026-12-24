@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -61,6 +61,15 @@ pub const MAX_SESSIONS: usize = 256;
 pub const MAX_REMEMBERED: usize = 4096;
 /// Transport closers kept per transport kind and session (make-before-break).
 pub const MAX_CLOSERS_PER_TRANSPORT: usize = 2;
+/// How long a session whose transports all went away stays redialable with
+/// the same session token (the object stays reserved meanwhile). An operator
+/// can end it sooner.
+pub const REDIAL_GRACE: Duration = Duration::from_secs(60 * 60);
+/// A session is shown as "authorisation not refreshed" when the backend has
+/// not confirmed the revoke set for this long.
+pub const REFRESH_STALE: Duration = Duration::from_secs(15 * 60);
+/// How long an ended session's token keeps answering `410` (not `401`).
+const ENDED_MEMORY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longest accepted credential, in bytes.
 const MAX_CREDENTIAL_BYTES: usize = 4096;
 
@@ -98,9 +107,10 @@ pub enum AccountReject {
     /// unknown key, wrong issuer/audience/engine, expired redeem window, wrong
     /// object or operation, replayed, revoked.
     Forbidden,
-    /// The session existed but has ended: expiry, revoke or close (`410`).
-    Ended,
-    /// Account grants are not configured, or a bound was reached (`503`).
+    /// The session existed but has ended, and why (`410`).
+    Ended(EndReason),
+    /// Account grants are not configured, a bound was reached, or the revoke
+    /// sync after an uplink (re)connect has not completed (`503`).
     Unavailable,
 }
 
@@ -289,21 +299,101 @@ pub struct SessionView {
     pub object_id: String,
     /// Operations.
     pub operations: Vec<GrantOperation>,
-    /// RFC 3339 end.
+    /// RFC 3339 end of starting new things (not of the running session).
     #[serde(rename = "endsAt")]
     pub ends_at: String,
+    /// Whether a transport leg is bound now (otherwise it is in its redial
+    /// grace and its object stays reserved).
+    pub connected: bool,
+    /// Whether the backend has confirmed authorisation recently. `false` is
+    /// shown to the operator as "authorisation not refreshed"; the session
+    /// continues.
+    #[serde(rename = "authorisationRefreshed")]
+    pub authorisation_refreshed: bool,
 }
 
 /// Looks up the resolved mix-minus exclude list of an output (`None` when the
 /// output is unknown). Supplied by the binary from the live config.
 pub type ReturnExcludes = Arc<dyn Fn(&str) -> Option<Vec<String>> + Send + Sync>;
 
-type Closer = Box<dyn FnOnce() + Send>;
+/// Why a session ended. Carried to every transport closer and answered (as a
+/// `410` problem slug) to any later call with the session token. Only human
+/// decisions end a running session (contract draft 3); expiry never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EndReason {
+    /// The app's own stop (its token closed the session), or the user's
+    /// explicit revoke from another device.
+    UserStopped,
+    /// An engine operator ended it locally.
+    OperatorEnded,
+    /// The user was removed from the organisation or lost the right to send.
+    MemberRemoved,
+    /// The engine was unlinked from the organisation.
+    EngineUnlinked,
+    /// The organisation was closed.
+    OrganisationEnded,
+    /// The account was deleted or erased.
+    AccountEnded,
+    /// A newer grant for the same object took the publish over.
+    TakenOver,
+    /// The transport stayed away longer than the redial grace.
+    GraceElapsed,
+    /// A leg was replaced by a newer leg of the same session (closers only;
+    /// the session itself lives on).
+    LegReplaced,
+    /// Any other end (a revoke with an unknown reason).
+    Ended,
+}
+
+impl EndReason {
+    /// The problem slug (`…/problems/<slug>`) a later call is answered with.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::UserStopped => "user-stopped",
+            Self::OperatorEnded => "operator-ended",
+            Self::MemberRemoved => "member-removed",
+            Self::EngineUnlinked => "engine-unlinked",
+            Self::OrganisationEnded => "organisation-ended",
+            Self::AccountEnded => "account-ended",
+            Self::TakenOver => "taken-over",
+            Self::GraceElapsed | Self::LegReplaced | Self::Ended => "session-ended",
+        }
+    }
+
+    /// Map the backend's `revoked_reason` onto an end reason.
+    #[must_use]
+    pub fn from_backend(reason: &str) -> Self {
+        match reason {
+            "explicit" => Self::UserStopped,
+            "membership-ended" => Self::MemberRemoved,
+            "engine-unbound" => Self::EngineUnlinked,
+            "organisation-ended" => Self::OrganisationEnded,
+            "account-ended" => Self::AccountEnded,
+            _ => Self::Ended,
+        }
+    }
+}
+
+/// A transport closer: told why its leg ends. Must not block.
+pub type Closer = Box<dyn FnOnce(EndReason) + Send>;
+
+/// One revoke from the backend's sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revoke {
+    /// The grant id.
+    pub grant_id: String,
+    /// Why it was revoked.
+    pub reason: EndReason,
+}
 
 struct Session {
     id: String,
     claims: GrantClaims,
     closers: Vec<(SessionTransport, Closer)>,
+    /// When the last leg went away (monotonic), `None` while a leg is bound.
+    detached: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -314,10 +404,16 @@ struct State {
     by_id: HashMap<String, [u8; 32]>,
     /// Redeemed grant id → forget-after (its `sxp`).
     redeemed: HashMap<String, SystemTime>,
-    /// Revoked grant id → forget-after.
-    revoked: HashMap<String, SystemTime>,
-    /// Ended session token digest → forget-after (answers `410`, not `401`).
-    ended: HashMap<[u8; 32], SystemTime>,
+    /// Revoked grant id → (forget-after, reason).
+    revoked: HashMap<String, (SystemTime, EndReason)>,
+    /// Ended session token digest → (forget-after, reason): answers `410`.
+    ended: HashMap<[u8; 32], (SystemTime, EndReason)>,
+    /// The revoke sync since the last uplink (re)connect has completed
+    /// (a `final` page arrived). No grant is redeemed until it has.
+    synced: bool,
+    /// When the backend last confirmed this engine's revoke set (a `final`
+    /// page): drives "authorisation not refreshed".
+    refreshed_at: Option<SystemTime>,
 }
 
 /// The account-grant verifier and engine session store.
@@ -325,6 +421,11 @@ pub struct AccountGrants {
     trust: RwLock<Option<GrantTrust>>,
     excludes: RwLock<Option<ReturnExcludes>>,
     state: Mutex<State>,
+    /// Where sessions persist (`None`: memory only, tests and the disabled
+    /// store). Written off the media path, never under the state lock.
+    store_path: Option<std::path::PathBuf>,
+    /// Serialises file writes (a later snapshot never loses to an older one).
+    write_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for AccountGrants {
@@ -376,8 +477,50 @@ impl AccountGrants {
         Self {
             trust: RwLock::new(None),
             excludes: RwLock::new(None),
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                synced: true,
+                ..State::default()
+            }),
+            store_path: None,
+            write_lock: Mutex::new(()),
         }
+    }
+
+    /// A store trusting `trust` whose sessions persist at `path` (restored
+    /// from it when it exists). Redeeming waits for the first revoke sync.
+    ///
+    /// # Errors
+    /// The existing file cannot be read or is malformed: the engine must not
+    /// start with sessions it cannot account for silently dropped.
+    pub fn persistent(trust: GrantTrust, path: std::path::PathBuf) -> Result<Self, String> {
+        let mut s = Self::new(trust);
+        {
+            let state = s.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+            state.synced = false;
+            match std::fs::read_to_string(&path) {
+                Ok(text) => store::decode_into(state, &text, SystemTime::now())?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        s.store_path = Some(path);
+        Ok(s)
+    }
+
+    /// Write the persistent state (no-op without a path).
+    fn persist(&self) -> Result<(), String> {
+        let Some(path) = self.store_path.as_deref() else {
+            return Ok(());
+        };
+        let _serial = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let text = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            store::encode(&state)
+        };
+        store::write(path, &text)
     }
 
     /// A store trusting `trust`.
@@ -567,101 +710,130 @@ impl AccountGrants {
         }
     }
 
-    /// Redeem a grant once and open its engine session.
+    /// Redeem a grant once and open its engine session. A publish grant for an
+    /// object another session publishes takes it over (that session ends
+    /// [`EndReason::TakenOver`]).
     ///
     /// # Errors
-    /// See [`AccountReject`]; a second redeem of the same grant is `Forbidden`.
+    /// See [`AccountReject`]; a second redeem of the same grant is `Forbidden`;
+    /// before the revoke sync after an uplink (re)connect completes, and when
+    /// the session could not be persisted, `Unavailable`.
     pub fn redeem(
         &self,
         credential: &str,
         now: SystemTime,
     ) -> Result<OpenedSession, AccountReject> {
         let claims = self.verify(credential, now)?;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::forget_old(&mut state, now);
-        if state.revoked.contains_key(&claims.grant_id)
-            || state.redeemed.contains_key(&claims.grant_id)
-        {
-            return Err(AccountReject::Forbidden);
-        }
-        if state.redeemed.len() >= MAX_REMEMBERED || state.sessions.len() >= MAX_SESSIONS {
+        let (opened, taken) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.synced {
+                return Err(AccountReject::Unavailable);
+            }
+            Self::forget_old(&mut state, now);
+            if state.revoked.contains_key(&claims.grant_id)
+                || state.redeemed.contains_key(&claims.grant_id)
+            {
+                return Err(AccountReject::Forbidden);
+            }
+            if state.redeemed.len() >= MAX_REMEMBERED || state.sessions.len() >= MAX_SESSIONS {
+                return Err(AccountReject::Unavailable);
+            }
+            let plays = claims.operations.contains(&GrantOperation::PlayReturn);
+            let excludes = if plays {
+                self.play_allowed(&state, &claims)?
+            } else {
+                None
+            };
+            let taken: Vec<[u8; 32]> = if plays {
+                Vec::new()
+            } else {
+                state
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| {
+                        s.claims.object_id == claims.object_id
+                            && !s.claims.operations.contains(&GrantOperation::PlayReturn)
+                    })
+                    .map(|(k, _)| *k)
+                    .collect()
+            };
+            let mut fired = Vec::new();
+            for k in &taken {
+                fired.extend(Self::take_session(&mut state, k, EndReason::TakenOver, now));
+            }
+            state
+                .redeemed
+                .insert(claims.grant_id.clone(), claims.session_ends_at);
+            let token = fresh_token();
+            let id = format!("ses_{}", uuid::Uuid::new_v4().simple());
+            let opened = OpenedSession {
+                session_id: id.clone(),
+                session_token: token.clone(),
+                object_id: claims.object_id.clone(),
+                operations: claims.operations.clone(),
+                ends_at: rfc3339(claims.session_ends_at),
+                excludes,
+            };
+            let key = digest(&token);
+            state.by_id.insert(id.clone(), key);
+            state.sessions.insert(
+                key,
+                Session {
+                    id,
+                    claims,
+                    closers: Vec::new(),
+                    detached: Some(Instant::now()),
+                },
+            );
+            (opened, fired)
+        };
+        Self::fire(taken, EndReason::TakenOver);
+        // A session that cannot survive a restart is not opened (redial after a
+        // restart is part of the contract).
+        if self.persist().is_err() {
+            self.end_session_with(&opened.session_id, EndReason::Ended, now);
             return Err(AccountReject::Unavailable);
         }
-        let excludes = if claims.operations.contains(&GrantOperation::PlayReturn) {
-            self.play_allowed(&state, &claims)?
-        } else {
-            None
-        };
-        state
-            .redeemed
-            .insert(claims.grant_id.clone(), claims.session_ends_at);
-        let token = fresh_token();
-        let id = format!("ses_{}", uuid::Uuid::new_v4().simple());
-        let opened = OpenedSession {
-            session_id: id.clone(),
-            session_token: token.clone(),
-            object_id: claims.object_id.clone(),
-            operations: claims.operations.clone(),
-            ends_at: rfc3339(claims.session_ends_at),
-            excludes,
-        };
-        let key = digest(&token);
-        state.by_id.insert(id.clone(), key);
-        state.sessions.insert(
-            key,
-            Session {
-                id,
-                claims,
-                closers: Vec::new(),
-            },
-        );
         Ok(opened)
     }
 
     fn forget_old(state: &mut State, now: SystemTime) {
         state.redeemed.retain(|_, until| *until > now);
-        state.revoked.retain(|_, until| *until > now);
-        state.ended.retain(|_, until| *until > now);
+        state.revoked.retain(|_, (until, _)| *until > now);
+        state.ended.retain(|_, (until, _)| *until > now);
     }
 
-    /// Resolve a session token for `object_id` and `op`.
+    /// Resolve a session token for `object_id` and `op`. A session's `endsAt`
+    /// never ends it (contract draft 3): it only bounds redeeming the grant.
     fn check(
         &self,
         token: &str,
         object_id: &str,
         op: GrantOperation,
-        now: SystemTime,
-    ) -> Result<GrantClaims, AccountReject> {
+    ) -> Result<(String, GrantClaims), AccountReject> {
         if !self.enabled() {
             return Err(AccountReject::Unavailable);
         }
         if !Self::is_session_token(token) || token.len() > 128 {
             return Err(AccountReject::Unauthorized);
         }
-        let ended = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let key = digest(token);
-            let Some(session) = state.sessions.get(&key) else {
-                if state.ended.get(&key).is_some_and(|until| *until > now) {
-                    return Err(AccountReject::Ended);
-                }
-                return Err(AccountReject::Unauthorized);
-            };
-            if session.claims.session_ends_at > now {
-                if session.claims.object_id != object_id || !session.claims.operations.contains(&op)
-                {
-                    return Err(AccountReject::Forbidden);
-                }
-                return Ok(session.claims.clone());
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = digest(token);
+        let Some(session) = state.sessions.get(&key) else {
+            if let Some((_, reason)) = state.ended.get(&key) {
+                return Err(AccountReject::Ended(*reason));
             }
-            Self::take_session(&mut state, &key)
+            return Err(AccountReject::Unauthorized);
         };
-        Self::fire(ended);
-        Err(AccountReject::Ended)
+        if session.claims.object_id != object_id || !session.claims.operations.contains(&op) {
+            return Err(AccountReject::Forbidden);
+        }
+        Ok((session.id.clone(), session.claims.clone()))
     }
 
     /// **The one publish check** (WHIP and `MoQ` ingest): the session token must
-    /// cover `object_id` with at least one publish operation.
+    /// cover `object_id` with at least one publish operation. Repeatable for
+    /// every redial while the session lives, also after its `endsAt`.
     ///
     /// # Errors
     /// See [`AccountReject`].
@@ -669,15 +841,15 @@ impl AccountGrants {
         &self,
         token: &str,
         object_id: &str,
-        now: SystemTime,
+        _now: SystemTime,
     ) -> Result<PublishAdmission, AccountReject> {
-        let claims = match self.check(token, object_id, GrantOperation::PublishCamera, now) {
+        let (session_id, claims) = match self.check(token, object_id, GrantOperation::PublishCamera)
+        {
             Err(AccountReject::Forbidden) => {
-                self.check(token, object_id, GrantOperation::PublishMic, now)?
+                self.check(token, object_id, GrantOperation::PublishMic)?
             }
             other => other?,
         };
-        let session_id = self.session_id_of(token).ok_or(AccountReject::Ended)?;
         Ok(PublishAdmission {
             grant_id: session_id,
             installation: claims.installation.clone(),
@@ -695,10 +867,9 @@ impl AccountGrants {
         &self,
         token: &str,
         output_id: &str,
-        now: SystemTime,
+        _now: SystemTime,
     ) -> Result<PlayAdmission, AccountReject> {
-        let claims = self.check(token, output_id, GrantOperation::PlayReturn, now)?;
-        let session_id = self.session_id_of(token).ok_or(AccountReject::Ended)?;
+        let (session_id, claims) = self.check(token, output_id, GrantOperation::PlayReturn)?;
         Ok(PlayAdmission {
             session_id,
             output_id: claims.object_id,
@@ -706,16 +877,13 @@ impl AccountGrants {
         })
     }
 
-    fn session_id_of(&self, token: &str) -> Option<String> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.sessions.get(&digest(token)).map(|s| s.id.clone())
-    }
-
     /// Bind a transport leg's closer to a session. Binding a leg of one
     /// transport closes every leg of the other (one active transport); legs
     /// of the same transport are kept up to [`MAX_CLOSERS_PER_TRANSPORT`]
-    /// (make-before-break), the oldest closed beyond that. Returns `false`
-    /// (and fires `closer` at once) when the session is unknown or ended.
+    /// (make-before-break), the oldest closed beyond that. Replaced legs are
+    /// told [`EndReason::LegReplaced`]: the session lives on. Returns `false`
+    /// (and fires `closer` at once with the end reason) when the session is
+    /// unknown or ended.
     pub fn bind_session(
         &self,
         session_id: &str,
@@ -743,84 +911,120 @@ impl AccountGrants {
                     }
                     keep.push((transport, closer));
                     session.closers = keep;
+                    session.detached = None;
                     Ok(fire)
                 }
             }
         };
         match to_fire {
             Ok(fire) => {
-                Self::fire(fire);
+                Self::fire(fire, EndReason::LegReplaced);
                 true
             }
             Err(closer) => {
-                closer();
+                closer(EndReason::Ended);
                 false
             }
         }
     }
 
-    fn take_session(state: &mut State, key: &[u8; 32]) -> Vec<Closer> {
+    /// A transport leg of this session went away on its own (network loss,
+    /// the client's DELETE of one leg). The oldest leg of `transport` is
+    /// dropped without firing; when none is left the redial grace starts.
+    pub fn leg_closed(&self, session_id: &str, transport: SessionTransport) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = state.by_id.get(session_id).copied();
+        if let Some(session) = key.and_then(|k| state.sessions.get_mut(&k)) {
+            if let Some(i) = session.closers.iter().position(|(t, _)| *t == transport) {
+                drop(session.closers.remove(i));
+            }
+            if session.closers.is_empty() && session.detached.is_none() {
+                session.detached = Some(Instant::now());
+            }
+        }
+    }
+
+    fn take_session(
+        state: &mut State,
+        key: &[u8; 32],
+        reason: EndReason,
+        now: SystemTime,
+    ) -> Vec<Closer> {
         state.sessions.remove(key).map_or_else(Vec::new, |s| {
             state.by_id.remove(&s.id);
             if state.ended.len() < MAX_REMEMBERED {
-                // Remember past the session end so a late call learns `410`.
-                state
-                    .ended
-                    .insert(*key, s.claims.session_ends_at + Duration::from_secs(3600));
+                // Remembered so a late call learns `410` and why, not `401`.
+                state.ended.insert(*key, (now + ENDED_MEMORY, reason));
             }
             s.closers.into_iter().map(|(_, c)| c).collect()
         })
     }
 
-    fn fire(closers: Vec<Closer>) {
+    fn fire(closers: Vec<Closer>, reason: EndReason) {
         for closer in closers {
-            closer();
+            closer(reason);
         }
     }
 
-    /// Revoke grants by id: refuse them from now on and end every session
-    /// opened with them. Returns how many live sessions ended.
-    pub fn revoke_grants(&self, grant_ids: &[String], now: SystemTime) -> usize {
-        let (ended, count) = {
+    /// Apply revokes from the backend: refuse the grants from now on and end
+    /// every session opened with them, each with its reason. Returns how many
+    /// live sessions ended once the revokes are **persisted**; acknowledge them
+    /// to the backend only after `Ok`.
+    ///
+    /// # Errors
+    /// The store file could not be written (the revokes are applied in memory
+    /// but must not be acknowledged).
+    pub fn revoke_grants(&self, revokes: &[Revoke], now: SystemTime) -> Result<usize, String> {
+        let mut ended: Vec<(Vec<Closer>, EndReason)> = Vec::new();
+        {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             Self::forget_old(&mut state, now);
-            for id in grant_ids {
-                if state.revoked.len() < MAX_REMEMBERED && ids_ok(id) {
-                    // Remember for the longest a grant can live.
-                    state.revoked.insert(id.clone(), now + MAX_SESSION);
+            for r in revokes {
+                if state.revoked.len() < MAX_REMEMBERED && ids_ok(&r.grant_id) {
+                    // Remember for the longest a grant can be redeemed.
+                    state
+                        .revoked
+                        .insert(r.grant_id.clone(), (now + MAX_SESSION, r.reason));
+                }
+                let keys: Vec<[u8; 32]> = state
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| s.claims.grant_id == r.grant_id)
+                    .map(|(k, _)| *k)
+                    .collect();
+                for k in &keys {
+                    ended.push((Self::take_session(&mut state, k, r.reason, now), r.reason));
                 }
             }
-            let keys: Vec<[u8; 32]> = state
-                .sessions
-                .iter()
-                .filter(|(_, s)| grant_ids.contains(&s.claims.grant_id))
-                .map(|(k, _)| *k)
-                .collect();
-            let mut ended = Vec::new();
-            for k in &keys {
-                ended.extend(Self::take_session(&mut state, k));
-            }
-            (ended, keys.len())
-        };
-        Self::fire(ended);
-        count
+        }
+        let n = ended.len();
+        for (closers, reason) in ended {
+            Self::fire(closers, reason);
+        }
+        self.persist()?;
+        Ok(n)
     }
 
-    /// End one session (client close or operator end). Returns whether it was
-    /// live.
-    pub fn end_session(&self, session_id: &str) -> bool {
+    /// End one session with a reason. Returns whether it was live.
+    pub fn end_session_with(&self, session_id: &str, reason: EndReason, now: SystemTime) -> bool {
         let ended = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(key) = state.by_id.get(session_id).copied() else {
                 return false;
             };
-            Self::take_session(&mut state, &key)
+            Self::take_session(&mut state, &key, reason, now)
         };
-        Self::fire(ended);
+        Self::fire(ended, reason);
+        let _ = self.persist();
         true
     }
 
-    /// End a session only if `token` owns it (the app's own close).
+    /// An engine operator ends one session. Returns whether it was live.
+    pub fn end_session(&self, session_id: &str) -> bool {
+        self.end_session_with(session_id, EndReason::OperatorEnded, SystemTime::now())
+    }
+
+    /// End a session only if `token` owns it (the app's own stop).
     ///
     /// # Errors
     /// [`AccountReject::Unauthorized`] when `token` is not that session's token.
@@ -832,37 +1036,98 @@ impl AccountGrants {
         if !owned {
             return Err(AccountReject::Unauthorized);
         }
-        self.end_session(session_id);
+        self.end_session_with(session_id, EndReason::UserStopped, SystemTime::now());
         Ok(())
     }
 
-    /// End every expired session; returns how many ended.
+    /// End every session whose transports have all been away longer than
+    /// [`REDIAL_GRACE`] (monotonic: a wall-clock change never ends one), and
+    /// forget old ids. A session is never ended for passing its `endsAt`.
+    /// Returns how many ended.
     pub fn sweep(&self, now: SystemTime) -> usize {
+        self.sweep_at(now, Instant::now())
+    }
+
+    fn sweep_at(&self, now: SystemTime, mono: Instant) -> usize {
         let ended = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             Self::forget_old(&mut state, now);
             let keys: Vec<[u8; 32]> = state
                 .sessions
                 .iter()
-                .filter(|(_, s)| s.claims.session_ends_at <= now)
+                .filter(|(_, s)| {
+                    s.detached
+                        .is_some_and(|at| mono.saturating_duration_since(at) >= REDIAL_GRACE)
+                })
                 .map(|(k, _)| *k)
                 .collect();
             let mut ended = Vec::new();
             for k in &keys {
-                ended.push(Self::take_session(&mut state, k));
+                ended.push(Self::take_session(
+                    &mut state,
+                    k,
+                    EndReason::GraceElapsed,
+                    now,
+                ));
             }
             ended
         };
         let n = ended.len();
         for closers in ended {
-            Self::fire(closers);
+            Self::fire(closers, EndReason::GraceElapsed);
+        }
+        if n > 0 {
+            let _ = self.persist();
         }
         n
+    }
+
+    /// The uplink is (re)connecting: no grant is redeemed until the backend's
+    /// revoke sync delivers its `final` page ([`Self::revoke_sync_complete`]).
+    /// Running sessions are untouched.
+    pub fn uplink_connecting(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .synced = false;
+    }
+
+    /// The backend's revoke sync delivered its `final` page (after the revokes
+    /// in it were applied and persisted): redeeming opens again, and every
+    /// session counts as refreshed.
+    pub fn revoke_sync_complete(&self, now: SystemTime) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.synced = true;
+        state.refreshed_at = Some(now);
+    }
+
+    /// The backend confirmed this engine's authorisation (a successful uplink
+    /// re-authentication with nothing owed): sessions count as refreshed.
+    pub fn confirm_refreshed(&self, now: SystemTime) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refreshed_at = Some(now);
+    }
+
+    /// Whether the backend has confirmed authorisation recently enough
+    /// (within [`REFRESH_STALE`]). Running sessions continue either way; an
+    /// engine operator is shown "authorisation not refreshed".
+    #[must_use]
+    pub fn authorisation_refreshed(&self, now: SystemTime) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // A wall clock set back before the last refresh counts as fresh (an
+        // indicator only: it never ends or admits anything).
+        state.refreshed_at.is_some_and(|at| {
+            now.duration_since(at)
+                .map_or(true, |age| age < REFRESH_STALE)
+        })
     }
 
     /// Live sessions for an operator (no secrets).
     #[must_use]
     pub fn sessions(&self) -> Vec<SessionView> {
+        let refreshed = self.authorisation_refreshed(SystemTime::now());
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out: Vec<SessionView> = state
             .sessions
@@ -875,6 +1140,8 @@ impl AccountGrants {
                 object_id: s.claims.object_id.clone(),
                 operations: s.claims.operations.clone(),
                 ends_at: rfc3339(s.claims.session_ends_at),
+                connected: s.detached.is_none(),
+                authorisation_refreshed: refreshed,
             })
             .collect();
         out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
@@ -891,6 +1158,8 @@ impl AccountGrants {
             .len()
     }
 }
+
+mod store;
 
 #[cfg(test)]
 mod tests;

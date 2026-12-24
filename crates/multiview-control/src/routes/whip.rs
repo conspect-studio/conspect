@@ -262,13 +262,15 @@ pub(crate) async fn whip_publish(
             let bound = state.account_grants.bind_session(
                 &admission.grant_id,
                 crate::account_grant::SessionTransport::WebRtc,
-                Box::new(move || {
+                Box::new(move |_reason| {
                     let _ = whip.release(&source, &sid, &closer_auth);
                 }),
             );
             if !bound {
                 return crate::routes::account_sessions::account_reject_response(
-                    crate::account_grant::AccountReject::Ended,
+                    crate::account_grant::AccountReject::Ended(
+                        crate::account_grant::EndReason::Ended,
+                    ),
                     &whip_base_path(&source_id),
                 );
             }
@@ -343,21 +345,29 @@ pub(crate) async fn whip_delete(
 ) -> Response {
     // Android connect: the session that may publish here may also tear down.
     if let Some(token) = crate::routes::account_sessions::session_token(&headers) {
-        if let Err(reject) =
-            state
-                .account_grants
-                .authorize_publish(token, &source_id, std::time::SystemTime::now())
-        {
-            return crate::routes::account_sessions::account_reject_response(
-                reject,
-                &whip_base_path(&source_id),
-            );
-        }
+        let admission = match state.account_grants.authorize_publish(
+            token,
+            &source_id,
+            std::time::SystemTime::now(),
+        ) {
+            Ok(admission) => admission,
+            Err(reject) => {
+                return crate::routes::account_sessions::account_reject_response(
+                    reject,
+                    &whip_base_path(&source_id),
+                )
+            }
+        };
         let auth = WhipAuth {
             bearer: None,
             write_key: true,
         };
         return if state.whip.release(&source_id, &session_id, &auth) {
+            // One leg gone: the engine session lives on (redial grace).
+            state.account_grants.leg_closed(
+                &admission.grant_id,
+                crate::account_grant::SessionTransport::WebRtc,
+            );
             StatusCode::OK.into_response()
         } else {
             Problem::new(404, "not-found", "WHIP session not found")

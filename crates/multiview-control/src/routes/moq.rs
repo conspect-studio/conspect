@@ -226,13 +226,15 @@ fn session_output_open(state: &AppState, token: &str, id: &str) -> Response {
             let bound = state.account_grants.bind_session(
                 &admission.session_id,
                 crate::account_grant::SessionTransport::Moq,
-                Box::new(move || {
+                Box::new(move |_reason| {
                     let _ = registry.revoke(&principal, &closer_scope, &lease_id, generation);
                 }),
             );
             if !bound {
                 return crate::routes::account_sessions::account_reject_response(
-                    crate::account_grant::AccountReject::Ended,
+                    crate::account_grant::AccountReject::Ended(
+                        crate::account_grant::EndReason::Ended,
+                    ),
                     &base,
                 );
             }

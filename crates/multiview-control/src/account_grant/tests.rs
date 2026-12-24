@@ -65,6 +65,13 @@ fn store() -> AccountGrants {
     AccountGrants::new(trust())
 }
 
+fn rv(id: &str, reason: EndReason) -> Revoke {
+    Revoke {
+        grant_id: id.to_owned(),
+        reason,
+    }
+}
+
 #[test]
 fn redeems_once_and_publish_check_admits_its_object() {
     let s = store();
@@ -273,7 +280,9 @@ fn unknown_or_guessed_tokens_are_unauthorized() {
 }
 
 #[test]
-fn expired_session_is_ended_and_fires_closers() {
+fn ends_at_never_ends_a_running_session() {
+    // Draft 3: `endsAt` only bounds starting; a live session continues and
+    // redials with the same token after it.
     let s = store();
     let o = s.redeem(&sign(&claims()), now()).unwrap();
     let fired = Arc::new(AtomicUsize::new(0));
@@ -281,27 +290,30 @@ fn expired_session_is_ended_and_fires_closers() {
     assert!(s.bind_session(
         &o.session_id,
         SessionTransport::Moq,
-        Box::new(move || {
+        Box::new(move |_| {
             f.fetch_add(1, Ordering::SeqCst);
         })
     ));
-    let end = from_unix(NOW + 4 * 3600);
-    assert_eq!(
-        s.authorize_publish(&o.session_token, "phone-cam", end)
-            .err(),
-        Some(AccountReject::Ended)
-    );
-    assert_eq!(fired.load(Ordering::SeqCst), 1);
-    assert_eq!(s.session_count(), 0);
+    let long_after = from_unix(NOW + 30 * 3600);
+    assert!(s
+        .authorize_publish(&o.session_token, "phone-cam", long_after)
+        .is_ok());
+    assert_eq!(s.sweep(long_after), 0);
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+    assert_eq!(s.session_count(), 1);
 }
 
 #[test]
-fn sweep_ends_expired_sessions() {
+fn the_grant_itself_cannot_be_redeemed_after_its_session_end() {
     let s = store();
-    s.redeem(&sign(&claims()), now()).unwrap();
-    assert_eq!(s.sweep(now()), 0);
-    assert_eq!(s.sweep(from_unix(NOW + 4 * 3600)), 1);
-    assert_eq!(s.session_count(), 0);
+    let late = with(|c| {
+        c["exp"] = (NOW + 7200).into();
+        c["sxp"] = (NOW + 3600).into();
+    });
+    assert_eq!(
+        s.redeem(&late, from_unix(NOW + 3600)).err(),
+        Some(AccountReject::Forbidden)
+    );
 }
 
 #[test]
@@ -313,20 +325,24 @@ fn revoke_ends_live_session_and_refuses_later_redeem() {
     s.bind_session(
         &o.session_id,
         SessionTransport::WebRtc,
-        Box::new(move || {
+        Box::new(move |_| {
             f.fetch_add(1, Ordering::SeqCst);
         }),
     );
-    assert_eq!(s.revoke_grants(&["grt_1".to_owned()], now()), 1);
+    assert_eq!(
+        s.revoke_grants(&[rv("grt_1", EndReason::MemberRemoved)], now()),
+        Ok(1)
+    );
     assert_eq!(fired.load(Ordering::SeqCst), 1);
     assert_eq!(
         s.authorize_publish(&o.session_token, "phone-cam", now())
             .err(),
-        Some(AccountReject::Ended)
+        Some(AccountReject::Ended(EndReason::MemberRemoved))
     );
     // Revoked before it was ever redeemed.
     let g2 = with(|c| c["jti"] = "grt_2".into());
-    s.revoke_grants(&["grt_2".to_owned()], now());
+    s.revoke_grants(&[rv("grt_2", EndReason::UserStopped)], now())
+        .unwrap();
     assert_eq!(s.redeem(&g2, now()).err(), Some(AccountReject::Forbidden));
 }
 
@@ -340,14 +356,14 @@ fn one_active_transport_per_session() {
     s.bind_session(
         &o.session_id,
         SessionTransport::Moq,
-        Box::new(move || {
+        Box::new(move |_| {
             m.fetch_add(1, Ordering::SeqCst);
         }),
     );
     s.bind_session(
         &o.session_id,
         SessionTransport::WebRtc,
-        Box::new(move || {
+        Box::new(move |_| {
             r.fetch_add(1, Ordering::SeqCst);
         }),
     );
@@ -369,7 +385,7 @@ fn same_transport_keeps_make_before_break_pair() {
         s.bind_session(
             &o.session_id,
             SessionTransport::Moq,
-            Box::new(move || {
+            Box::new(move |_| {
                 f.fetch_add(1, Ordering::SeqCst);
             }),
         );
@@ -389,7 +405,7 @@ fn bind_unknown_session_refuses_and_closes() {
     assert!(!s.bind_session(
         "ses_nope",
         SessionTransport::Moq,
-        Box::new(move || {
+        Box::new(move |_| {
             f.fetch_add(1, Ordering::SeqCst);
         })
     ));
@@ -401,7 +417,13 @@ fn close_own_requires_the_owning_token() {
     let s = store();
     let a = s.redeem(&sign(&claims()), now()).unwrap();
     let b = s
-        .redeem(&with(|c| c["jti"] = "grt_b".into()), now())
+        .redeem(
+            &with(|c| {
+                c["jti"] = "grt_b".into();
+                c["obj"] = "phone-cam-2".into();
+            }),
+            now(),
+        )
         .unwrap();
     assert_eq!(
         s.close_own(&b.session_token, &a.session_id).err(),
@@ -412,7 +434,7 @@ fn close_own_requires_the_owning_token() {
     assert_eq!(
         s.authorize_publish(&a.session_token, "phone-cam", now())
             .err(),
-        Some(AccountReject::Ended)
+        Some(AccountReject::Ended(EndReason::UserStopped))
     );
     assert!(!s.end_session(&a.session_id));
 }
@@ -527,12 +549,267 @@ fn parse_keys_rejects_bad_input() {
 fn session_bound_is_enforced() {
     let s = store();
     for i in 0..MAX_SESSIONS {
-        s.redeem(&with(|c| c["jti"] = format!("g{i}").into()), now())
-            .unwrap();
+        s.redeem(
+            &with(|c| {
+                c["jti"] = format!("g{i}").into();
+                c["obj"] = format!("cam-{i}").into();
+            }),
+            now(),
+        )
+        .unwrap();
     }
     assert_eq!(
         s.redeem(&with(|c| c["jti"] = "overflow".into()), now())
             .err(),
         Some(AccountReject::Unavailable)
     );
+}
+
+fn counter() -> (Arc<std::sync::Mutex<Vec<EndReason>>>, Closer) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    (seen, Box::new(move |r| s2.lock().unwrap().push(r)))
+}
+
+#[test]
+fn revoke_reasons_reach_closers_and_later_calls() {
+    for (backend, reason, slug) in [
+        ("explicit", EndReason::UserStopped, "user-stopped"),
+        (
+            "membership-ended",
+            EndReason::MemberRemoved,
+            "member-removed",
+        ),
+        (
+            "engine-unbound",
+            EndReason::EngineUnlinked,
+            "engine-unlinked",
+        ),
+        (
+            "organisation-ended",
+            EndReason::OrganisationEnded,
+            "organisation-ended",
+        ),
+        ("account-ended", EndReason::AccountEnded, "account-ended"),
+        ("something-new", EndReason::Ended, "session-ended"),
+    ] {
+        let s = store();
+        let o = s.redeem(&sign(&claims()), now()).unwrap();
+        let (seen, closer) = counter();
+        s.bind_session(&o.session_id, SessionTransport::Moq, closer);
+        let r = EndReason::from_backend(backend);
+        assert_eq!(r, reason);
+        assert_eq!(s.revoke_grants(&[rv("grt_1", r)], now()), Ok(1));
+        assert_eq!(*seen.lock().unwrap(), vec![reason]);
+        assert_eq!(
+            s.authorize_publish(&o.session_token, "phone-cam", now())
+                .err(),
+            Some(AccountReject::Ended(reason))
+        );
+        assert_eq!(reason.slug(), slug);
+    }
+}
+
+#[test]
+fn operator_end_and_user_stop_carry_their_reasons() {
+    let s = store();
+    let a = s.redeem(&sign(&claims()), now()).unwrap();
+    let (seen, closer) = counter();
+    s.bind_session(&a.session_id, SessionTransport::WebRtc, closer);
+    assert!(s.end_session(&a.session_id));
+    assert_eq!(*seen.lock().unwrap(), vec![EndReason::OperatorEnded]);
+    assert_eq!(
+        s.authorize_publish(&a.session_token, "phone-cam", now())
+            .err(),
+        Some(AccountReject::Ended(EndReason::OperatorEnded))
+    );
+}
+
+#[test]
+fn a_new_publish_grant_for_the_object_takes_it_over() {
+    let s = store();
+    let a = s.redeem(&sign(&claims()), now()).unwrap();
+    let (seen, closer) = counter();
+    s.bind_session(&a.session_id, SessionTransport::Moq, closer);
+    let b = s
+        .redeem(&with(|c| c["jti"] = "grt_new".into()), now())
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![EndReason::TakenOver]);
+    assert_eq!(
+        s.authorize_publish(&a.session_token, "phone-cam", now())
+            .err(),
+        Some(AccountReject::Ended(EndReason::TakenOver))
+    );
+    assert!(s
+        .authorize_publish(&b.session_token, "phone-cam", now())
+        .is_ok());
+}
+
+#[test]
+fn replacing_a_leg_says_so_and_keeps_the_session() {
+    let s = store();
+    let o = s.redeem(&sign(&claims()), now()).unwrap();
+    let (moq_seen, moq) = counter();
+    s.bind_session(&o.session_id, SessionTransport::Moq, moq);
+    let (_, rtc) = counter();
+    s.bind_session(&o.session_id, SessionTransport::WebRtc, rtc);
+    assert_eq!(*moq_seen.lock().unwrap(), vec![EndReason::LegReplaced]);
+    assert!(s
+        .authorize_publish(&o.session_token, "phone-cam", now())
+        .is_ok());
+}
+
+#[test]
+fn redial_grace_is_monotonic_and_reserves_the_session() {
+    let s = store();
+    let o = s.redeem(&sign(&claims()), now()).unwrap();
+    let (_, closer) = counter();
+    s.bind_session(&o.session_id, SessionTransport::Moq, closer);
+    s.leg_closed(&o.session_id, SessionTransport::Moq);
+    let t0 = Instant::now();
+    // A wall clock jumping a day (or back) does nothing; only monotonic time counts.
+    assert_eq!(s.sweep_at(from_unix(NOW + 86_400), t0), 0);
+    assert_eq!(s.sweep_at(from_unix(NOW - 86_400), t0), 0);
+    assert_eq!(
+        s.sweep_at(now(), t0 + REDIAL_GRACE - Duration::from_secs(1)),
+        0
+    );
+    // Redial inside the grace with the same token re-attaches.
+    assert!(s
+        .authorize_publish(&o.session_token, "phone-cam", now())
+        .is_ok());
+    let (_, again) = counter();
+    assert!(s.bind_session(&o.session_id, SessionTransport::WebRtc, again));
+    assert_eq!(s.sweep_at(now(), t0 + REDIAL_GRACE * 3), 0, "attached");
+    // Away again past the grace: ends with GraceElapsed.
+    s.leg_closed(&o.session_id, SessionTransport::WebRtc);
+    assert_eq!(s.sweep_at(now(), Instant::now() + REDIAL_GRACE), 1);
+    assert_eq!(
+        s.authorize_publish(&o.session_token, "phone-cam", now())
+            .err(),
+        Some(AccountReject::Ended(EndReason::GraceElapsed))
+    );
+}
+
+#[test]
+fn a_never_attached_session_has_the_grace_too() {
+    let s = store();
+    s.redeem(&sign(&claims()), now()).unwrap();
+    assert_eq!(s.sweep_at(now(), Instant::now() + REDIAL_GRACE), 1);
+}
+
+#[test]
+fn no_new_session_until_the_revoke_sync_is_final_running_ones_continue() {
+    let s = store();
+    let o = s.redeem(&sign(&claims()), now()).unwrap();
+    s.uplink_connecting();
+    assert_eq!(
+        s.redeem(
+            &with(|c| {
+                c["jti"] = "grt_wait".into();
+                c["obj"] = "cam-2".into();
+            }),
+            now()
+        )
+        .err(),
+        Some(AccountReject::Unavailable)
+    );
+    assert!(s
+        .authorize_publish(&o.session_token, "phone-cam", now())
+        .is_ok());
+    s.revoke_sync_complete(now());
+    assert!(s
+        .redeem(
+            &with(|c| {
+                c["jti"] = "grt_wait".into();
+                c["obj"] = "cam-2".into();
+            }),
+            now()
+        )
+        .is_ok());
+}
+
+#[test]
+fn authorisation_refreshed_tracks_the_backend_and_never_ends_sessions() {
+    let s = store();
+    let o = s.redeem(&sign(&claims()), now()).unwrap();
+    assert!(!s.authorisation_refreshed(now()));
+    s.revoke_sync_complete(now());
+    assert!(s.authorisation_refreshed(now() + Duration::from_secs(60)));
+    let stale = now() + REFRESH_STALE;
+    assert!(!s.authorisation_refreshed(stale));
+    // A wall clock set back before the refresh reads as fresh (indicator only).
+    assert!(s.authorisation_refreshed(now() - Duration::from_secs(3600)));
+    assert!(s
+        .authorize_publish(&o.session_token, "phone-cam", stale)
+        .is_ok());
+    s.confirm_refreshed(stale);
+    assert!(s.authorisation_refreshed(stale));
+}
+
+#[test]
+fn sessions_and_revokes_survive_a_restart_with_hashes_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account-sessions.json");
+    let s = AccountGrants::persistent(trust(), path.clone()).unwrap();
+    assert_eq!(
+        s.redeem(&sign(&claims()), now()).err(),
+        Some(AccountReject::Unavailable),
+        "a fresh engine waits for its first revoke sync"
+    );
+    s.revoke_sync_complete(now());
+    let live = s.redeem(&sign(&claims()), now()).unwrap();
+    let gone = s
+        .redeem(
+            &with(|c| {
+                c["jti"] = "grt_gone".into();
+                c["obj"] = "cam-2".into();
+            }),
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        s.revoke_grants(&[rv("grt_gone", EndReason::MemberRemoved)], now()),
+        Ok(1)
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(&live.session_token[SESSION_PREFIX.len()..]));
+    assert!(!text.contains(&gone.session_token[SESSION_PREFIX.len()..]));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+    drop(s);
+    // Restart: no backend yet. Redial works with the same token, after endsAt too.
+    let r = AccountGrants::persistent(trust(), path.clone()).unwrap();
+    let later = from_unix(NOW + 20 * 3600);
+    let a = r
+        .authorize_publish(&live.session_token, "phone-cam", later)
+        .unwrap();
+    assert_eq!(a.grant_id, live.session_id);
+    assert_eq!(
+        r.authorize_publish(&gone.session_token, "cam-2", now())
+            .err(),
+        Some(AccountReject::Ended(EndReason::MemberRemoved))
+    );
+    // The grant is still single use, and still refused when revoked.
+    r.revoke_sync_complete(now());
+    assert_eq!(
+        r.redeem(&sign(&claims()), now()).err(),
+        Some(AccountReject::Forbidden)
+    );
+    // The restarted session is detached: its grace runs from the restart.
+    assert_eq!(r.sweep_at(now(), Instant::now() + REDIAL_GRACE), 1);
+}
+
+#[test]
+fn a_corrupt_store_refuses_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account-sessions.json");
+    std::fs::write(&path, "{not json").unwrap();
+    assert!(AccountGrants::persistent(trust(), path).is_err());
 }

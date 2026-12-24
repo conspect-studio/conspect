@@ -46,7 +46,9 @@ pub(crate) fn account_reject_response(reject: AccountReject, instance: &str) -> 
     let (status, slug, title) = match reject {
         AccountReject::Unauthorized => (401, "unauthorized", "Authentication required"),
         AccountReject::Forbidden => (403, "forbidden", "Not authorized by this account session"),
-        AccountReject::Ended => (410, "session-ended", "Account session ended"),
+        // The slug says why, so the app knows whether to wait for a person
+        // (contract draft 3, stable reason codes).
+        AccountReject::Ended(reason) => (410, reason.slug(), "Account session ended"),
         AccountReject::Unavailable => (
             503,
             "account-grants-unavailable",
@@ -56,6 +58,11 @@ pub(crate) fn account_reject_response(reject: AccountReject, instance: &str) -> 
     let mut response = Problem::new(status, slug, title)
         .with_instance(instance.to_owned())
         .into_response();
+    if status == 503 {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    }
     if status == 401 {
         if let Ok(value) = header::HeaderValue::from_str("Bearer") {
             response
