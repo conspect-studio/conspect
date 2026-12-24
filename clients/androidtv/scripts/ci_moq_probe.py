@@ -69,10 +69,19 @@ def media(work: Path) -> tuple[Path, Path]:
     h264, aac = work / 'probe.h264', work / 'tone.aac'
     subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30', '-t', '4',
                     '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '30', '-bf', '0', '-pix_fmt', 'yuv420p',
-                    '-f', 'h264', str(h264)], check=True, timeout=120)
+                    '-x264-params', 'aud=1', '-f', 'h264', str(h264)], check=True, timeout=120)
+    # The probe splits access units on AUD NAL units (type 9); without them it has no frames to serve.
+    require_aud(h264.read_bytes())
     subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '4',
                     '-ac', '1', '-c:a', 'aac', '-b:a', '96k', '-f', 'adts', str(aac)], check=True, timeout=120)
     return h264, aac
+
+
+def require_aud(data: bytes, minimum: int = 30) -> None:
+    count = sum(1 for i in range(len(data) - 3)
+                if data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 1 and data[i + 3] & 0x1f == 9)
+    if count < minimum:
+        raise cc.fail(f'fixture has {count} access unit delimiters; the probe needs one per frame')
 
 
 def ffprobe_frames(path: Path, stream: str) -> int:

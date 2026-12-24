@@ -38,6 +38,14 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(mp.stages(out, 'moq_play_stage'), ['lease', 'dialled'])
 
 
+class FixtureTest(unittest.TestCase):
+    def test_requires_access_unit_delimiters(self):
+        frame = b'\x00\x00\x00\x01\x09\xf0\x00\x00\x00\x01\x65\x88'
+        mp.require_aud(frame * 30)
+        with self.assertRaises(Exception):
+            mp.require_aud(b'\x00\x00\x00\x01\x65\x88' * 30)
+
+
 class RedactTest(unittest.TestCase):
     def test_tickets_are_redacted(self):
         self.assertEqual(mp.redact('x ticket=abc123&y=1, ticket=zz'), 'x ticket=<redacted>&y=1, ticket=<redacted>')
