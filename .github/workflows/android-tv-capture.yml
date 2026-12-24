@@ -191,3 +191,73 @@ jobs:
           path: ${{ runner.temp }}/android-shell-capture/logs/*.log
           if-no-files-found: warn
           retention-days: 14
+
+  # Verification only (#1070): the app's MoQ player and publisher against the engine's MoQ interop probe
+  # (moq-ingest examples/moq_interop.rs, pinned below) on the same runner. API 36 emulator, synthetic media.
+  # Opt-in per PR: label `android-moq-probe`. Not physical-device, cellular, account or production-engine proof.
+  moq-probe:
+    name: android moq probe (emulator)
+    if: contains(github.event.pull_request.labels.*.name, 'android-moq-probe')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # moq-ingest at the probe commit (lead-verified on origin). Replace with main once the ingest merges.
+      PROBE_SHA: ca3b67c3c2ba7fed310fe06621e68f30b42b51c0
+    defaults:
+      run:
+        shell: bash
+        working-directory: clients/androidtv
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.PROBE_SHA }}
+          path: probe-src
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: script tests
+        run: python3 -m unittest discover -s scripts -p 'test_ci_moq_probe.py' -v
+      - name: build the engine MoQ probe
+        working-directory: probe-src
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          cargo build --locked --release -p multiview-control --features moq-transport --example moq_interop
+          test -x target/release/examples/moq_interop
+      - name: enable KVM on this ephemeral runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+      - name: install official SDK packages under the runner's existing licence acceptance
+        run: |
+          IMAGE="system-images;android-36;google_apis;x86_64"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.0" "build-tools;36.0.0" "platform-tools" "emulator" "$IMAGE" < /dev/null
+          for package in platforms/android-37.0 build-tools/36.0.0 "${IMAGE//;//}"; do
+            test -f "$ANDROID_HOME/$package/source.properties" || { echo "::error::SDK package not installed: $package"; exit 1; }
+          done
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: build the debug and instrumentation APKs
+        run: ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
+      - name: boot, play and publish
+        timeout-minutes: 30
+        run: python3 scripts/ci_moq_probe.py "$GITHUB_WORKSPACE/probe-src/target/release/examples/moq_interop" "$RUNNER_TEMP/android-moq-probe"
+      - name: upload evidence
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-moq-probe-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/android-moq-probe/evidence
+          if-no-files-found: error
+          retention-days: 30

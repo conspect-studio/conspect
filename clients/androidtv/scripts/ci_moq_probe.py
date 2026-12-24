@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""#1070 MoQ interop on a hosted emulator against the engine's CI probe (moq-ingest examples/moq_interop.rs).
+
+ci_moq_probe.py <probe-binary> <out-dir>
+
+The probe runs on this runner, bound dual-stack on [::]:4443; the API 36 phone emulator reaches it at 10.0.2.2
+over UDP with the probe's self-signed certificate pinned by SHA-256. Synthetic media only: generated H.264/AAC
+from ffmpeg for playback, a generated YUV pattern and tone for publish. Not a physical device, real network,
+account, production engine or camera/microphone proof.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+import ci_capture as cc
+import ci_capture_shell as cs
+import ci_iso_phone as iso
+import emulator_smoke as es
+
+TEST_CLASS = es.APP_ID + '.live.MoqProbeInstrumentedTest'
+AVD = 'conspect-moq-probe-ci'
+PORT = 4443
+SUMMARY = re.compile(r'^PUBLISH-SUMMARY (.*)$', re.M)
+
+
+def parse_summary(text: str) -> dict:
+    lines = SUMMARY.findall(text)
+    if not lines:
+        raise cc.fail('probe printed no PUBLISH-SUMMARY')
+    fields = dict(kv.split('=', 1) for kv in lines[-1].split())
+    for key in ('video_frames', 'idr', 'idr_with_sps', 'audio_frames', 'aac_frames'):
+        fields[key] = int(fields[key])
+    return fields
+
+
+def require_publish(summary: dict) -> None:
+    if summary.get('result') != 'PASS':
+        raise cc.fail(f'probe publish verdict {summary.get("result")}')
+    if summary['video_frames'] < 150 or summary['idr'] < 3 or summary['idr'] != summary['idr_with_sps']:
+        raise cc.fail('publish video below the bar (150 frames, an IDR with SPS/PPS at least every 2 s)')
+    if summary['aac_frames'] < 300 or summary.get('monotonic') != 'true':
+        raise cc.fail('publish audio below the bar or not monotonic')
+
+
+def parse_status(output: str, key: str) -> dict:
+    records = re.findall(rf'^INSTRUMENTATION_STATUS: {key}=([^\r\n]*)', output, re.M)
+    if len(records) != 1 or 'OK (1 test)' not in output:
+        raise cc.fail(f'instrumentation {key} failed')
+    return dict(kv.split('=', 1) for kv in records[0].split(','))
+
+
+def media(work: Path) -> tuple[Path, Path]:
+    h264, aac = work / 'probe.h264', work / 'tone.aac'
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30', '-t', '4',
+                    '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '30', '-bf', '0', '-pix_fmt', 'yuv420p',
+                    '-f', 'h264', str(h264)], check=True, timeout=120)
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '4',
+                    '-ac', '1', '-c:a', 'aac', '-b:a', '96k', '-f', 'adts', str(aac)], check=True, timeout=120)
+    return h264, aac
+
+
+def ffprobe_frames(path: Path, stream: str) -> int:
+    out = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', stream, '-count_frames',
+                                   '-show_entries', 'stream=nb_read_frames,codec_name', '-of', 'json', str(path)],
+                                  text=True, timeout=120)
+    streams = json.loads(out)['streams']
+    return int(streams[0]['nb_read_frames']) if streams else 0
+
+
+def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subprocess.Popen, str, list[str], Path]:
+    tickets, dump, log = work / 'tickets.txt', work / 'dump', work / 'probe.log'
+    dump.mkdir()
+    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='600', MOQ_INTEROP_TICKETS='4',
+               MOQ_INTEROP_DUMP=str(dump))
+    proc = subprocess.Popen([str(binary), str(h264), str(tickets), str(aac)], stdout=log.open('w'),
+                            stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    for _ in range(600):
+        text = log.read_text() if log.exists() else ''
+        m = re.search(r'^READY port=(\d+) .*cert_sha256=([0-9a-f]{64})', text, re.M)
+        if m:
+            if int(m[1]) != PORT:
+                raise cc.fail('probe bound an unexpected port')
+            queries = [line.split(' ', 1)[1] for line in tickets.read_text().splitlines() if line]
+            return proc, m[2], queries, log
+        if proc.poll() is not None:
+            raise cc.fail('probe exited before READY')
+        time.sleep(0.5)
+    raise cc.fail('probe not ready')
+
+
+def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: list[str]) -> str:
+    # Each query is a single-use ticket; no ticket is ever logged by this script.
+    return device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS, '-e', 'moqProbe', 'ci-avd',
+                        '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint,
+                        '-e', 'moqTickets', ','.join(tickets), f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                        timeout=180)
+
+
+def collect(binary: Path, work: Path) -> dict:
+    sdk = Path(os.environ['ANDROID_HOME'])
+    if not all(cs.port_free(port) for port in (5037, cs.ADB_PORT, *cs.CONSOLE_PORTS)):
+        raise cc.fail('refusing to use an existing adb server or emulator')
+    h264, aac = media(work)
+    probe, fingerprint, tickets, log = start_probe(binary, work, h264, aac)
+    os.environ['ANDROID_AVD_HOME'] = str(work / 'avd')
+    (work / 'avd').mkdir()
+    subprocess.run([str(sdk / 'cmdline-tools/latest/bin/avdmanager'), 'create', 'avd', '-n', AVD,
+                    '-k', iso.PROFILE['image'], '-d', iso.PROFILE['device']], input='no\n', text=True, timeout=120, check=True)
+    device = cs.OwnedDevice(sdk)
+    server = emulator = None
+    try:
+        server = cs.start_adb_server(device.adb, work / 'adb-server.log')
+        emulator = subprocess.Popen(
+            [str(sdk / 'emulator/emulator'), '-avd', AVD, '-port', str(cc.PORT), '-accel', 'on',
+             '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-no-metrics', '-gpu', 'swiftshader_indirect',
+             '-camera-back', 'none', '-camera-front', 'none'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True, env=cs.owned_env())
+        cc.wait_for_boot(device, emulator)
+        iso.verify_device(device)
+        app = iso.debug_profile(sdk)
+        cs.install(device, cs.DEBUG_APK, app['debug_sha256'])
+        if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
+            raise cc.fail('instrumentation install failed')
+        play = parse_status(instrument(device, 'play', fingerprint, tickets[:3]), 'moq_play')
+        publish = parse_status(instrument(device, 'publish', fingerprint, []), 'moq_publish')
+        time.sleep(2)
+        summary = parse_summary(log.read_text())
+        require_publish(summary)
+        dumps = sorted((work / 'dump').iterdir())
+        video = [p for p in dumps if p.suffix == '.h264']
+        audio = [p for p in dumps if p.suffix == '.aac']
+        if len(video) != 1 or len(audio) != 1:
+            raise cc.fail('expected one video and one audio dump')
+        decoded = dict(video_frames=ffprobe_frames(video[0], 'v:0'), audio_frames=ffprobe_frames(audio[0], 'a:0'))
+        if decoded['video_frames'] < 150 or decoded['audio_frames'] < 300:
+            raise cc.fail('ffprobe could not decode enough of the published media')
+        return dict(play=play, publish=publish, probe_summary=summary, ffprobe=decoded, **app,
+                    test_sha256=hashlib.sha256(cs.TEST_APK.read_bytes()).hexdigest(),
+                    image=iso.PROFILE['image'], test_class=TEST_CLASS, probe_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                    limits='API 36 x86_64 emulator to a probe on the same runner over the emulator NAT (10.0.2.2, UDP). '
+                           'Synthetic media; no camera, microphone, account, production engine, cellular or physical device.')
+    finally:
+        cs.stop_owned(emulator, server)
+        probe.terminate()
+        try:
+            probe.wait(10)
+        except subprocess.TimeoutExpired:
+            probe.kill()
+
+
+def run(binary: Path, out: Path) -> None:
+    head = os.environ.get('HEAD_SHA', '')
+    if os.environ.get('GITHUB_ACTIONS') != 'true' or not re.fullmatch('[0-9a-f]{40}', head):
+        raise cc.fail('requires GitHub Actions and an exact head')
+    with tempfile.TemporaryDirectory(prefix='conspect-moq-') as work:
+        result = collect(binary, Path(work))
+    evidence = out / 'evidence'
+    evidence.mkdir(parents=True)
+    record = dict(head_sha=head, mode='moq-probe', **result)
+    (evidence / 'provenance.json').write_text(json.dumps(record, indent=2) + '\n')
+    print(json.dumps(record))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3:
+        sys.exit('usage: ci_moq_probe.py <probe-binary> <out-dir>')
+    run(Path(sys.argv[1]), Path(sys.argv[2]))
