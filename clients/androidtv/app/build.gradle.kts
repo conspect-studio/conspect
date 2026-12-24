@@ -57,6 +57,9 @@ android {
     lint {
         abortOnError = true
         warningsAsErrors = false
+        // Print every finding in the CI log, not only the first (the HTML report is not uploaded).
+        textReport = true
+        textOutput = file("stdout")
     }
 
     testOptions {

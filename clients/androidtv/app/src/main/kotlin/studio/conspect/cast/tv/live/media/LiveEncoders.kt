@@ -74,24 +74,28 @@ internal class LiveVideoEncoder(
     init {
         val name = pickAvcEncoder(cfg)
         codec = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, cfg.width, cfg.height)
-        f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-        f.setInteger(MediaFormat.KEY_BIT_RATE, cfg.bitrateBps)
-        f.setInteger(MediaFormat.KEY_FRAME_RATE, cfg.fps)
-        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, cfg.iFrameIntervalS)
-        f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-        f.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
-        f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-        if (Build.VERSION.SDK_INT >= 29) f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-        if (Build.VERSION.SDK_INT >= 30) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-        f.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        fun format(strict: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, cfg.width, cfg.height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_BIT_RATE, cfg.bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, cfg.fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, cfg.iFrameIntervalS)
+            if (strict) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            }
+            if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+        }
         codec.setCallback(Callback(), handler)
         try {
-            codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.configure(format(strict = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
             // Some encoders reject CBR or an explicit profile/level: retry with the encoder's defaults.
-            f.removeKey(MediaFormat.KEY_BITRATE_MODE); f.removeKey(MediaFormat.KEY_PROFILE); f.removeKey(MediaFormat.KEY_LEVEL)
-            codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.reset()
+            codec.setCallback(Callback(), handler)
+            codec.configure(format(strict = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
         codec.start()
     }

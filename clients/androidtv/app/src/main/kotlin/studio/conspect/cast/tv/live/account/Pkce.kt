@@ -3,7 +3,6 @@ package studio.conspect.cast.tv.live.account
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.Base64
 
 /**
  * OAuth 2.1 authorization code + PKCE S256 for the public client `studio.conspect.cast.tv` (connect contract §1).
@@ -22,7 +21,7 @@ internal object OAuthConfig {
 
 internal class PkceRequest(val verifier: String, val challenge: String, val state: String) {
     companion object {
-        private val b64 = Base64.getUrlEncoder().withoutPadding()
+        private val b64 = Base64Url
 
         /** RFC 7636: a 43..128 char verifier from 32 random bytes; S256 challenge; a separate random state. */
         fun create(random: SecureRandom = SecureRandom()): PkceRequest {
@@ -81,3 +80,25 @@ internal fun parseForm(q: String): Map<String, List<String>> = q.split('&').filt
     val v = if (i < 0) "" else it.substring(i + 1)
     java.net.URLDecoder.decode(k, "UTF-8") to java.net.URLDecoder.decode(v, "UTF-8")
 }.groupBy({ it.first }, { it.second })
+
+/** RFC 4648 section 5 base64url without padding. java.util.Base64 needs API 26; minSdk is 24. */
+internal object Base64Url {
+    private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    fun encodeToString(b: ByteArray): String {
+        val out = StringBuilder((b.size * 4 + 2) / 3)
+        var i = 0
+        while (i + 2 < b.size) {
+            val n = (b[i].toInt() and 0xff shl 16) or (b[i + 1].toInt() and 0xff shl 8) or (b[i + 2].toInt() and 0xff)
+            out.append(ALPHABET[n ushr 18]).append(ALPHABET[n ushr 12 and 63]).append(ALPHABET[n ushr 6 and 63]).append(ALPHABET[n and 63])
+            i += 3
+        }
+        when (b.size - i) {
+            1 -> { val n = b[i].toInt() and 0xff shl 16; out.append(ALPHABET[n ushr 18]).append(ALPHABET[n ushr 12 and 63]) }
+            2 -> {
+                val n = (b[i].toInt() and 0xff shl 16) or (b[i + 1].toInt() and 0xff shl 8)
+                out.append(ALPHABET[n ushr 18]).append(ALPHABET[n ushr 12 and 63]).append(ALPHABET[n ushr 6 and 63])
+            }
+        }
+        return out.toString()
+    }
+}

@@ -86,4 +86,18 @@ class EnginesTest {
         assertEquals(409, e.status)
         assertEquals("https://api.conspect.studio/v0/users/me/engines", "${OAuthConfig.API_BASE}/users/me/engines")
     }
+
+    @Test fun rfc3339ParsesUtcFractionsAndOffsets() {
+        assertEquals(1_798_097_400_000L, rfc3339Ms("2026-12-24T07:30:00Z"))
+        assertEquals(1_798_097_400_250L, rfc3339Ms("2026-12-24T07:30:00.25Z"))
+        assertEquals(1_798_097_400_000L, rfc3339Ms("2026-12-24T08:30:00+01:00"))
+        assertNull(rfc3339Ms("2026-13-24T07:30:00Z"))
+        assertNull(rfc3339Ms("yesterday"))
+    }
+
+    @Test fun base64UrlMatchesRfc4648() {
+        val cases = mapOf("" to "", "f" to "Zg", "fo" to "Zm8", "foo" to "Zm9v", "foob" to "Zm9vYg", "fooba" to "Zm9vYmE", "foobar" to "Zm9vYmFy")
+        for ((k, v) in cases) assertEquals(v, Base64Url.encodeToString(k.toByteArray()))
+        assertEquals("-__-", Base64Url.encodeToString(byteArrayOf(0xfb.toByte(), 0xff.toByte(), 0xfe.toByte())))
+    }
 }

@@ -124,7 +124,7 @@ internal object EngineJson {
     }
 
     private fun time(o: JSONObject, key: String): Long? =
-        if (!o.has(key) || o.isNull(key)) null else runCatching { java.time.Instant.parse(o.getString(key)).toEpochMilli() }.getOrNull()
+        if (!o.has(key) || o.isNull(key)) null else rfc3339Ms(o.getString(key))
 
     private fun strings(a: JSONArray?): List<String> = if (a == null) emptyList() else (0 until a.length()).map { a.getString(it) }
     private fun <T> objects(a: JSONArray?, f: (JSONObject) -> T): List<T> =
@@ -163,4 +163,25 @@ internal class AccountApi(private val http: EngineHttp, private val apiBase: Str
     }
 
     private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+}
+
+/**
+ * RFC 3339 UTC or offset timestamp to epoch ms (java.time needs API 26; minSdk is 24). Null when malformed.
+ * Accepts `2026-12-24T07:30:00Z`, fractional seconds and `+hh:mm` offsets.
+ */
+internal fun rfc3339Ms(text: String): Long? {
+    val m = Regex("""(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(\.\d+)?([Zz]|[+-]\d{2}:\d{2})""").matchEntire(text) ?: return null
+    val g = m.groupValues
+    val cal = java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC")).apply {
+        isLenient = false
+        clear()
+        set(g[1].toInt(), g[2].toInt() - 1, g[3].toInt(), g[4].toInt(), g[5].toInt(), g[6].toInt())
+    }
+    val base = runCatching { cal.timeInMillis }.getOrNull() ?: return null
+    val frac = if (g[7].isEmpty()) 0L else (g[7].substring(1) + "00").substring(0, 3).toLong()
+    val offset = if (g[8].equals("Z", true)) 0L else {
+        val sign = if (g[8][0] == '-') -1 else 1
+        sign * (g[8].substring(1, 3).toLong() * 60 + g[8].substring(4, 6).toLong()) * 60_000L
+    }
+    return base + frac - offset
 }
