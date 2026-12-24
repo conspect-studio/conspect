@@ -63,6 +63,27 @@ class LeasesTest {
         assertTrue(s.copy(endReason = "refused").endFailure() is LegFailure.Codec)
     }
 
+    @Test fun ingestReasonCodesFromMoqInteropItems9to14() {
+        val s = IngestStatus.parse("""{"state":"ended","receiving":{"video":false,"audio":false},"end_reason":"refused",
+            "refusal":"unsupported_codec","degraded":null,"reserved_ms":900000}""")
+        assertEquals("unsupported_codec", s.refusal); assertEquals(900_000L, s.reservedMs); assertNull(s.degraded)
+        assertTrue(s.endFailure() is LegFailure.Codec)
+        for ((r, p) in listOf("taken_over" to PersonReason.TAKEN_OVER, "operator_ended" to PersonReason.OPERATOR_ENDED,
+            "member_removed" to PersonReason.MEMBER_REMOVED, "engine_unlinked" to PersonReason.ENGINE_UNLINKED)) {
+            assertEquals(LegFailure.PersonNeeded(p), s.copy(endReason = r).endFailure())
+        }
+        for (r in listOf("closed", "superseded", "stopped", "shutdown", "something_new")) {
+            assertNull(r, s.copy(endReason = r).endFailure()!!.hold)
+        }
+        assertEquals(LegFailure.PersonNeeded(PersonReason.OPERATOR_ENDED), closeCodeFailure("app code=410"))
+        assertEquals(LegFailure.PersonNeeded(PersonReason.MEMBER_REMOVED), closeCodeFailure("app code=423"))
+        assertEquals(LegFailure.PersonNeeded(PersonReason.ENGINE_UNLINKED), closeCodeFailure("app code=424"))
+        assertEquals(LegFailure.PersonNeeded(PersonReason.MEMBER_REMOVED), LegFailure.fromHttp(403, "/problems/member-removed"))
+        assertTrue(LegFailure.fromHttp(429, "/problems/moq-capacity") is LegFailure.Busy)
+        assertTrue(LegFailure.fromHttp(409, "/problems/moq-publisher-conflict") is LegFailure.Busy)
+        assertTrue(LegFailure.fromHttp(503, "/problems/account-unavailable") is LegFailure.Busy)
+    }
+
     @Test fun closeCodesMapToHeldOrRedialledFailures() {
         assertEquals(LegFailure.PersonNeeded(PersonReason.TAKEN_OVER), closeCodeFailure("session closed: app code=409"))
         assertEquals(LegFailure.TicketRejected(408), closeCodeFailure("x app code=408"))

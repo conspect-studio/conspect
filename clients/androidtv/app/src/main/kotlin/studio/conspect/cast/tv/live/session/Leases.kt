@@ -109,19 +109,28 @@ internal class EnginePublishLeases(private val http: EngineHttp, private val bas
 
 /** moq-ingest `GET /api/v1/sources/{id}/moq-publish/{lease}`. */
 internal data class IngestStatus(val state: String, val video: Boolean, val audio: Boolean, val decodedKeyframe: Boolean,
-    val droppedUnits: Long, val tally: String, val endReason: String?) {
+    val droppedUnits: Long, val tally: String, val endReason: String?,
+    /** Set with end_reason refused: wrong_namespace, ungranted_track, unsupported_codec, bad_catalog, … */
+    val refusal: String? = null,
+    /** Runtime limit hit in the last 5 s (frame_too_large, overflow, timestamp_jump, decode_error, …): live continues. */
+    val degraded: String? = null,
+    /** Time left on our reservation of the source after a loss. */
+    val reservedMs: Long? = null) {
     val receiving: Boolean get() = state == "receiving"
 
-    /** What ended the session, as a leg failure, or null while it is not ended. */
-    fun endFailure(): LegFailure? = when (endReason) {
-        null -> null
-        "taken_over" -> LegFailure.PersonNeeded(PersonReason.TAKEN_OVER)
-        // A revoked lease: the redial's lease POST tells whether the session itself was revoked (401/403 there).
-        "revoked" -> LegFailure.TicketRejected(403)
-        // The lease expired, not the engine session: a fresh lease and a redial (an ended session refuses the POST).
-        "expired" -> LegFailure.TicketRejected(408)
-        "refused" -> LegFailure.Codec("refused by ingest policy")
-        else -> LegFailure.Network("closed")
+    /**
+     * What ended the session, as a leg failure, or null while it is not ended (moq-interop.md items 9-14). The four
+     * person codes wait for a person; everything else, and any reason we do not know, redials with a fresh lease.
+     */
+    fun endFailure(): LegFailure? {
+        val r = endReason ?: return null
+        PersonReason.entries.firstOrNull { it.code.replace('-', '_') == r }?.let { return LegFailure.PersonNeeded(it) }
+        return when (r) {
+            "refused" -> LegFailure.Codec("refused by ingest policy" + (refusal?.let { ": $it" } ?: ""))
+            "revoked" -> LegFailure.TicketRejected(403)
+            "expired" -> LegFailure.TicketRejected(408)
+            else -> LegFailure.Network("ended: " + r.take(32)) // closed, superseded, stopped, shutdown, unknown
+        }
     }
 
     companion object {
@@ -130,17 +139,26 @@ internal data class IngestStatus(val state: String, val video: Boolean, val audi
             val rx = o.optJSONObject("receiving")
             return IngestStatus(o.getString("state"), rx?.optBoolean("video") == true, rx?.optBoolean("audio") == true,
                 o.optBoolean("decoded_keyframe"), o.optLong("dropped_units"), o.optString("tally", "unknown"),
-                if (o.isNull("end_reason")) null else o.optString("end_reason"))
+                o.str("end_reason"), o.str("refusal"), o.str("degraded"),
+                if (o.has("reserved_ms") && !o.isNull("reserved_ms")) o.optLong("reserved_ms") else null)
         }
+
+        private fun JSONObject.str(k: String): String? = if (!has(k) || isNull(k)) null else optString(k).takeIf { it.isNotEmpty() }
+
     }
 }
 
-/** MoQ application close codes from moq-ingest: 409 taken over, 403 revoked, 408 expired, 422 policy refusal. */
+/**
+ * MoQ application close codes from moq-ingest: 409 taken over, 410 operator ended, 423 member removed, 424 engine
+ * unlinked (people); 403 revoked, 408 expired, 422 policy refusal (redial with a fresh lease). Unknown codes: null.
+ */
 internal fun closeCodeFailure(message: String?): LegFailure? {
     val code = message?.let { Regex("""app code=(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: return null
     return when (code) {
         409 -> LegFailure.PersonNeeded(PersonReason.TAKEN_OVER)
-        // Ticket/lease level; the next lease POST classifies the session (see LegFailure.TicketRejected).
+        410 -> LegFailure.PersonNeeded(PersonReason.OPERATOR_ENDED)
+        423 -> LegFailure.PersonNeeded(PersonReason.MEMBER_REMOVED)
+        424 -> LegFailure.PersonNeeded(PersonReason.ENGINE_UNLINKED)
         401, 403 -> LegFailure.TicketRejected(code)
         408 -> LegFailure.TicketRejected(408)
         422 -> LegFailure.Codec("refused by ingest policy")
