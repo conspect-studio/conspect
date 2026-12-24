@@ -22514,13 +22514,7 @@ fn open_and_stream(
     // The compressed passthrough tap (output-routing §12.5, #344 D2a): one
     // writer per connection, fed on the demux thread. Without a consumer it
     // costs one atomic load per video packet; it never blocks this thread.
-    let tap = plan.tap.clone();
-    let tap_origin = Arc::clone(&plan.output_origin);
-    let open_tap = move |input: &ffmpeg::format::context::Input, stream_index| {
-        tap_writer_for(tap.as_ref()?, &tap_origin, input, stream_index)
-    };
-    let tapped = plan.tap.clone();
-    let mut tap_writer = open_tap(&input, stream_index);
+    let mut tap_writer = tap_writer_for(plan, &input, stream_index, declared_fps);
     let mut managed = if plan.live {
         live_playout::Worker::selected(&plan.id, hls_fetcher.as_ref(), declared_fps)
     } else {
@@ -22528,28 +22522,11 @@ fn open_and_stream(
     };
     let track_arrival = managed.is_some();
     let live = plan.live;
-    let mut picture = PictureFollower::new(MovedPicture::beside(
-        &multiview_ffmpeg::program_streams(&input),
-        stream_index,
-    ));
-    let mut ours = stream_index;
-    let opened_with = input.streams().count();
+    let mut moved = MovedPicture::beside(&multiview_ffmpeg::program_streams(&input), stream_index);
     let reader = spawn_packet_reader(
         &plan.id,
         READ_AHEAD_PACKETS,
         move || {
-            if let Some((arrival, packet, first)) = picture.next_held() {
-                video_fence = video_fence.saturating_add(1);
-                if let (Some(writer), Some(bytes)) = (tap_writer.as_mut(), packet.data()) {
-                    writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
-                }
-                return Some(ReadItem::Packet(RoutedPacket {
-                    fence: video_fence,
-                    arrival: track_arrival.then_some(arrival),
-                    packet,
-                    moved: first,
-                }));
-            }
             let mut packet = ffmpeg::codec::packet::Packet::empty();
             match packet.read(&mut input) {
                 Err(ffmpeg::Error::Other { errno })
@@ -22566,55 +22543,24 @@ fn open_and_stream(
                     std::thread::sleep(Duration::from_millis(2));
                     None
                 }
-                Ok(()) if packet.stream() == ours || Some(packet.stream()) == sub_index => {
+                Ok(()) if packet.stream() == stream_index || Some(packet.stream()) == sub_index => {
                     last_device_frame = Instant::now();
-                    if packet.stream() == ours {
-                        picture.ours();
+                    if packet.stream() == stream_index {
+                        moved.ours();
                         video_fence = video_fence.saturating_add(1);
                         if let (Some(writer), Some(bytes)) = (tap_writer.as_mut(), packet.data()) {
                             writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
                         }
                     }
-                    Some(ReadItem::Packet(RoutedPacket {
-                        fence: video_fence,
-                        arrival: track_arrival.then_some(last_device_frame),
+                    Some(ReadItem::Packet((
+                        video_fence,
+                        track_arrival.then_some(last_device_frame),
                         packet,
-                        moved: false,
-                    }))
+                    )))
                 }
                 Ok(()) => {
-                    if live && is_video(&input, &packet) {
-                        let index = packet.stream();
-                        let at = packet_time(&input, &packet);
-                        // Only a new connection chooses a caption track, reads
-                        // metadata streams that appeared since, and reads all a
-                        // passthrough output must know about what it copies.
-                        let copied = || tapped.as_ref().is_some_and(|t| t.tap().has_consumers());
-                        let same = || {
-                            sub_index.is_none()
-                                && !copied()
-                                && !side_stream_since(&input, opened_with)
-                                && same_kind(&input, ours, index)
-                        };
-                        let (key, size) = (packet.is_key(), packet.size());
-                        let held = (Instant::now(), packet);
-                        match picture.other(index, at, key, size, held, same) {
-                            Moved::NotYet => {}
-                            Moved::Follow => {
-                                tracing::info!(
-                                    source = %journal_source,
-                                    from = ours,
-                                    to = index,
-                                    "the picture moved to another stream; following it"
-                                );
-                                ours = index;
-                                tap_writer = open_tap(&input, index);
-                            }
-                            Moved::Reconnect => {
-                                return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
-                            }
-                        }
-                        return None;
+                    if live && moved.other(&input, &packet) {
+                        return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
                     }
                     if let Some(&(kind, tb, pid)) = metadata_streams.get(&packet.stream()) {
                         if let Some(bytes) = packet.data() {
@@ -22639,7 +22585,7 @@ fn open_and_stream(
                 Err(other) => Some(ReadItem::Error(other.to_string())),
             }
         },
-        |routed| routed.packet.size(),
+        |(_, _, packet)| packet.size(),
     )?;
     // A live source queues about a segment before pacing starts (see
     // `LIVE_PREBUFFER`); a file/VOD starts at once.
@@ -22648,14 +22594,14 @@ fn open_and_stream(
         let tb_den = i128::from(time_base.den);
         prebuffer(
             &reader,
-            |RoutedPacket { packet: p, .. }| {
-                if Some(p.stream()) == sub_index || tb_den <= 0 {
+            |(_, _, p)| {
+                if p.stream() != stream_index || tb_den <= 0 {
                     return None;
                 }
                 let ts = p.pts().or_else(|| p.dts())?;
                 i64::try_from(i128::from(ts) * 1_000_000_000 * tb_num / tb_den).ok()
             },
-            |routed| routed.packet.size(),
+            |(_, _, packet)| packet.size(),
             LIVE_PREBUFFER,
             LIVE_PREBUFFER_DEADLINE,
             stop,
@@ -22666,7 +22612,7 @@ fn open_and_stream(
 
     if let Some(worker) = managed.as_mut() {
         worker.prebuffer(pending.iter().filter_map(|item| match item {
-            ReadItem::Packet(RoutedPacket { packet: p, .. }) if Some(p.stream()) != sub_index => {
+            ReadItem::Packet((_, _, p)) if p.stream() == stream_index => {
                 ticks_to_ns(p.pts().or_else(|| p.dts())?, time_base)
             }
             _ => None,
@@ -22680,9 +22626,6 @@ fn open_and_stream(
     let mut carried = std::collections::VecDeque::new();
     let mut skip = SkipThrough::default();
     let mut last_raw_pts: Option<i64> = None;
-    // After the picture moved to another stream: how many frames of the old one
-    // are still to come.
-    let mut old_frames: Option<usize> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
@@ -22693,9 +22636,6 @@ fn open_and_stream(
                 .receive_frame_with_cuda(|surface| surface)
                 .map_err(|e| e.to_string())?,
         } {
-            if starts_new_stream(&mut old_frames) {
-                normalizer.mark_discontinuity();
-            }
             if skip.drops(decoded.raw_pts) {
                 continue;
             }
@@ -22906,22 +22846,12 @@ fn open_and_stream(
             continue;
         };
         match item {
-            ReadItem::Packet(RoutedPacket {
-                fence,
-                arrival,
-                packet,
-                moved,
-            }) => {
-                let of_picture = Some(packet.stream()) != sub_index;
-                if of_picture {
+            ReadItem::Packet((fence, arrival, packet)) => {
+                if packet.stream() == stream_index {
                     if let (Some(worker), Some(arrival)) = (managed.as_mut(), arrival) {
                         worker.arrivals.submit(packet.pts(), arrival);
                     }
                     packet_gate.submitted(fence, packet.pts());
-                    if moved {
-                        let left = decoder.start_stream(&packet);
-                        old_frames = Some(left.map_err(|e| e.to_string())?);
-                    }
                     decoder.send_packet(&packet).map_err(|e| e.to_string())?;
                     if let Some(driver) = display.as_mut() {
                         driver.on_packet(&packet);
@@ -23683,11 +23613,12 @@ fn heartbeat_player_hold(
 /// the run's monotonic time source (wait-free); before a run seeds the writer
 /// skips packets (counted), so a passthrough clock never sees a mixed base.
 fn tap_writer_for(
-    tap: &Arc<crate::passthrough_tap::SourceTap>,
-    origin: &crate::timing_status::EpochAnchorSlot,
+    plan: &IngestPlan,
     input: &ffmpeg::format::context::Input,
     stream_index: usize,
+    declared_fps: Rational,
 ) -> Option<crate::passthrough_tap::TapWriter> {
+    let tap = plan.tap.as_ref()?;
     let stream = input.stream(stream_index)?;
     let params = stream.parameters();
     let (codec, framing) = multiview_ffmpeg::stream_framing(&params)?;
@@ -23696,7 +23627,7 @@ fn tap_writer_for(
         codec,
         framing,
         time_base: multiview_ffmpeg::from_ff_rational(stream.time_base()),
-        frame_rate: multiview_ffmpeg::from_ff_rational(stream.avg_frame_rate()),
+        frame_rate: declared_fps,
         profile: facts.profile,
         level: facts.level,
         width: facts.width,
@@ -23710,7 +23641,7 @@ fn tap_writer_for(
         extradata: facts.extradata,
         extradata_oversize: facts.extradata_oversize,
     };
-    let origin = Arc::clone(origin);
+    let origin = Arc::clone(&plan.output_origin);
     let now_ns = Box::new(move || {
         origin
             .load()
@@ -24007,8 +23938,8 @@ impl PtsWallClock {
 
 /// Notices when a live stream stops sending the picture on the video stream it
 /// opened with and sends it on another, as an ad break with its own PIDs does
-/// (#734). [`PictureFollower`] then carries on with that stream, or ends the
-/// connection so the reconnect opens it.
+/// (#734). The decoder, scaler and timeline are all bound to one stream, so the
+/// connection ends and the reconnect opens the stream that is there.
 #[derive(Debug, Default)]
 struct MovedPicture {
     /// Media time other video streams have sent since ours last did, in ns.
@@ -24054,6 +23985,26 @@ impl MovedPicture {
         self.last.clear();
     }
 
+    /// A packet of another stream arrived: whether the picture has moved.
+    fn other(
+        &mut self,
+        input: &ffmpeg::format::context::Input,
+        packet: &ffmpeg::codec::packet::Packet,
+    ) -> bool {
+        let Some(stream) = input
+            .stream(packet.stream())
+            .filter(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
+        else {
+            return false;
+        };
+        let time_base = multiview_ffmpeg::from_ff_rational(stream.time_base());
+        packet
+            .dts()
+            .or_else(|| packet.pts())
+            .and_then(|ticks| ticks_to_ns(ticks, time_base))
+            .is_some_and(|at| self.video(packet.stream(), at))
+    }
+
     /// Another video stream reached `at_ns`: whether the picture has moved.
     fn video(&mut self, index: usize, at_ns: i64) -> bool {
         if self.others.contains(&index) {
@@ -24070,181 +24021,6 @@ impl MovedPicture {
         }
         self.span_ns >= Self::AFTER_NS
     }
-}
-
-/// A packet on its way from the read-ahead thread to the decode loop.
-struct RoutedPacket {
-    /// Video packets read up to and including this one.
-    fence: u64,
-    /// When it was read, for a source that tracks arrivals.
-    arrival: Option<Instant>,
-    packet: ffmpeg::codec::packet::Packet,
-    /// The first of another video stream than the ones before it.
-    moved: bool,
-}
-
-/// What a packet of another video stream means for ours.
-#[derive(Debug, PartialEq, Eq)]
-enum Moved {
-    /// Ours may still come back.
-    NotYet,
-    /// The picture is on that stream now: its packets so far come from
-    /// [`PictureFollower::next_held`].
-    Follow,
-    /// The picture is on another stream, and only a new connection can show it.
-    Reconnect,
-}
-
-/// Follows the picture onto another video stream of the same connection (#734).
-///
-/// Until it is certain that ours stopped, the packets of the other stream are
-/// held from its first keyframe on. Then they are handed out, so nothing after
-/// that keyframe is lost. A live source is read ahead of the picture on screen,
-/// so the wait does not show.
-struct PictureFollower<P> {
-    watch: MovedPicture,
-    held: std::collections::VecDeque<P>,
-    bytes: usize,
-    /// More came than may be held.
-    overflowed: bool,
-    /// The held packets are the picture now.
-    following: bool,
-    /// The next one handed out is the first of its stream.
-    first: bool,
-}
-
-impl<P> PictureFollower<P> {
-    /// Well over [`MovedPicture::AFTER_NS`] at any usual bit rate.
-    const MAX_BYTES: usize = 32 * 1024 * 1024;
-
-    fn new(watch: MovedPicture) -> Self {
-        Self {
-            watch,
-            held: std::collections::VecDeque::new(),
-            bytes: 0,
-            overflowed: false,
-            following: false,
-            first: false,
-        }
-    }
-
-    /// Our own video stream sent a packet.
-    fn ours(&mut self) {
-        self.watch.ours();
-        self.held.clear();
-        self.bytes = 0;
-        self.overflowed = false;
-    }
-
-    /// Video stream `index`, not ours, sent `packet` of `size` bytes, which ends
-    /// at `at_ns`. `same` says whether the decode loop can carry on with it.
-    fn other(
-        &mut self,
-        index: usize,
-        at_ns: Option<i64>,
-        key: bool,
-        size: usize,
-        packet: P,
-        same: impl FnOnce() -> bool,
-    ) -> Moved {
-        if self.watch.others.contains(&index) {
-            return Moved::NotYet;
-        }
-        if key || !self.held.is_empty() {
-            self.bytes = self.bytes.saturating_add(size);
-            if self.bytes > Self::MAX_BYTES {
-                self.overflowed = true;
-                self.held.clear();
-            }
-            if !self.overflowed {
-                self.held.push_back(packet);
-            }
-        }
-        if !at_ns.is_some_and(|at| self.watch.video(index, at)) {
-            return Moved::NotYet;
-        }
-        // Two other streams at once: which one is ours is for a new connection.
-        let only = matches!(self.watch.last.as_slice(), [(one, _)] if *one == index);
-        if !only || self.held.is_empty() || !same() {
-            return Moved::Reconnect;
-        }
-        self.watch.ours();
-        self.bytes = 0;
-        self.following = true;
-        self.first = true;
-        Moved::Follow
-    }
-}
-
-impl PictureFollower<(Instant, ffmpeg::codec::packet::Packet)> {
-    /// The next held packet of the stream just followed, when it was read, and
-    /// whether it is the first.
-    fn next_held(&mut self) -> Option<(Instant, ffmpeg::codec::packet::Packet, bool)> {
-        if !self.following {
-            return None;
-        }
-        let next = self.held.pop_front();
-        self.following = next.is_some();
-        let (arrival, packet) = next?;
-        Some((arrival, packet, std::mem::take(&mut self.first)))
-    }
-}
-
-/// Whether the frame about to be shown is the first of another stream, on a clock
-/// of its own. `old_frames` counts the frames of the old stream still before it.
-fn starts_new_stream(old_frames: &mut Option<usize>) -> bool {
-    match old_frames.take() {
-        Some(0) => true,
-        left => {
-            *old_frames = left.map(|left| left.saturating_sub(1));
-            false
-        }
-    }
-}
-
-/// Whether `packet` is of a video stream.
-fn is_video(
-    input: &ffmpeg::format::context::Input,
-    packet: &ffmpeg::codec::packet::Packet,
-) -> bool {
-    input
-        .stream(packet.stream())
-        .is_some_and(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
-}
-
-/// The time of `packet` in ns, if it has one.
-fn packet_time(
-    input: &ffmpeg::format::context::Input,
-    packet: &ffmpeg::codec::packet::Packet,
-) -> Option<i64> {
-    let time_base = multiview_ffmpeg::from_ff_rational(input.stream(packet.stream())?.time_base());
-    ticks_to_ns(packet.dts().or_else(|| packet.pts())?, time_base)
-}
-
-/// Whether a caption or metadata stream appeared after the first `opened_with`.
-fn side_stream_since(input: &ffmpeg::format::context::Input, opened_with: usize) -> bool {
-    input.streams().skip(opened_with).any(|stream| {
-        let parameters = stream.parameters();
-        parameters.medium() == ffmpeg::media::Type::Subtitle
-            || matches!(
-                parameters.id(),
-                ffmpeg::codec::Id::SCTE_35 | ffmpeg::codec::Id::TIMED_ID3
-            )
-    })
-}
-
-/// Whether the decode loop of video stream `ours` can take the packets of
-/// `theirs`: the same clock rate and codec, one whose packets describe the
-/// picture themselves.
-fn same_kind(input: &ffmpeg::format::context::Input, ours: usize, theirs: usize) -> bool {
-    let (Some(a), Some(b)) = (input.stream(ours), input.stream(theirs)) else {
-        return false;
-    };
-    a.time_base() == b.time_base()
-        && a.parameters().id() == b.parameters().id()
-        && [a, b]
-            .iter()
-            .all(|stream| multiview_ffmpeg::in_band_headers(&stream.parameters()))
 }
 
 /// Packets a source's read-ahead queue holds (video + routed subtitle packets
@@ -28132,94 +27908,6 @@ mod eng2_timeline_tests {
             let mut moved = super::MovedPicture::beside(&programs, 0);
             let noticed = frames(0).position(|at| moved.video(index, at));
             assert_eq!(noticed, expected, "stream {index}");
-        }
-    }
-
-    /// #734: the packets of the stream the picture moved to are handed out from
-    /// its first keyframe, once it is certain, and none is lost after that.
-    #[test]
-    fn a_picture_that_moved_is_followed_from_its_first_keyframe() {
-        use super::{Moved, MovedPicture, PictureFollower};
-        const MS: i64 = 1_000_000;
-        // One stream at 25 fps with a keyframe each second, from frame 5 on.
-        let run = |follower: &mut PictureFollower<i64>, size: usize, same: bool| {
-            (0..200)
-                .find_map(|n| {
-                    let at = Some(n * 40 * MS);
-                    match follower.other(3, at, n % 25 == 5, size, n, || same) {
-                        Moved::NotYet => None,
-                        end => Some((n, end)),
-                    }
-                })
-                .expect("the move is noticed")
-        };
-        let new = || PictureFollower::new(MovedPicture::default());
-
-        let mut follower = new();
-        assert_eq!(run(&mut follower, 1_000, true), (100, Moved::Follow));
-        assert!(follower.following && follower.first);
-        assert_eq!(follower.held, (5..=100).collect::<Vec<_>>());
-
-        // A stream the decoder cannot carry on with, or more than may be held.
-        assert_eq!(run(&mut new(), 1_000, false), (100, Moved::Reconnect));
-        let mut follower = new();
-        assert_eq!(run(&mut follower, 1 << 20, true), (100, Moved::Reconnect));
-        assert!(follower.held.is_empty());
-
-        // Ours came back: nothing of the other stream is kept.
-        let mut follower = new();
-        for n in 0..50 {
-            let moved = follower.other(3, Some(n * 40 * MS), n == 0, 1_000, n, || true);
-            assert_eq!(moved, Moved::NotYet);
-        }
-        follower.ours();
-        assert!(follower.held.is_empty() && !follower.following);
-
-        // Two other streams at once, and another channel of the multiplex.
-        let mut follower = new();
-        let mut end = Moved::NotYet;
-        for n in 0..200 {
-            for index in [3, 4] {
-                if end == Moved::NotYet {
-                    end = follower.other(index, Some(n * 40 * MS), true, 1_000, n, || true);
-                }
-            }
-        }
-        assert_eq!(end, Moved::Reconnect);
-        let programs = [vec![0, 1], vec![3, 4]];
-        let mut follower = PictureFollower::new(MovedPicture::beside(&programs, 0));
-        for n in 0..500 {
-            let moved = follower.other(3, Some(n * 40 * MS), true, 1_000, n, || true);
-            assert_eq!(moved, Moved::NotYet);
-        }
-        assert!(follower.held.is_empty());
-    }
-
-    /// #734: the stream the picture moved to has its own clock. A small step
-    /// between the two is no pause and no repeat, like a large one.
-    #[test]
-    fn a_picture_that_moved_continues_whatever_the_new_clock_says() {
-        const FRAME: i64 = 3_600;
-        let cadence = Rational::new(25, 1);
-        for step in [-9 * 90_000, -FRAME, 5 * 90_000, 9_000 * 90_000] {
-            let mut normalizer =
-                PtsNormalizer::new(WrapBits::Mpeg33, Rational::new(1, 90_000), cadence);
-            let mut old_frames = None;
-            let mut shown = Vec::new();
-            // Ten frames of ours, of which three come out after the move.
-            for n in 0..20_i64 {
-                if n == 7 {
-                    old_frames = Some(3);
-                }
-                let raw = 1_000_000 + n * FRAME + if n < 10 { 0 } else { step };
-                if super::starts_new_stream(&mut old_frames) {
-                    normalizer.mark_discontinuity();
-                }
-                let at = timeline_pts(&mut normalizer, MediaTime::ZERO, Some(raw), MediaTime::ZERO);
-                shown.push(at.as_nanos());
-            }
-            let expected: Vec<i64> = (0..20).map(|n| n * 40_000_000).collect();
-            assert_eq!(shown, expected, "a step of {step} ticks");
         }
     }
 

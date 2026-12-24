@@ -1,13 +1,12 @@
 //! A live, encrypted HLS source with an ad break on other PIDs and an earlier
 //! clock, as the production feed of #734 has: the picture follows into the break
-//! and back without a reconnect, and the sound plays through. The break holds two
-//! ads that start the same clock again. Feature `ffmpeg`.
+//! and back, with at most two reconnects at each end, and the sound plays
+//! through. The break holds two ads that start the same clock again. Feature
+//! `ffmpeg`.
 //!
-//! Three sources play it at once. One is read through the engine's own segment
-//! fetcher. The second's playlist has a tag the fetcher does not take, so libav
-//! reads the origin itself, as the production log of #734 shows. The break of the
-//! third has another video codec, which its decoder cannot carry on with: that
-//! one reconnects, at most twice at each end.
+//! Two sources play it at once. One is read through the engine's own segment
+//! fetcher. The other's playlist has a tag the fetcher does not take, so libav
+//! reads the origin itself, as the production log of #734 shows.
 #![cfg(feature = "ffmpeg")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -32,16 +31,11 @@ const AD: u64 = 3;
 const WINDOW: u64 = 6;
 const KEY: [u8; 16] = *b"multiview-test-k";
 
-fn segment(path: &Path, n: u64, ad_codec: &str) -> Vec<u8> {
-    let (codec, colour, pid, at) = if BREAK.contains(&n) {
-        (
-            ad_codec,
-            "white",
-            "0x200",
-            10 + (n - BREAK.start) % AD * SEGMENT_S,
-        )
+fn segment(path: &Path, n: u64) -> Vec<u8> {
+    let (colour, pid, at) = if BREAK.contains(&n) {
+        ("white", "0x200", 10 + (n - BREAK.start) % AD * SEGMENT_S)
     } else {
-        ("mpeg2video", "black", "0x100", 7_000 + n * SEGMENT_S)
+        ("black", "0x100", 7_000 + n * SEGMENT_S)
     };
     let hex = |bytes: &[u8]| {
         bytes.iter().fold(String::new(), |mut out, byte| {
@@ -64,7 +58,7 @@ fn segment(path: &Path, n: u64, ad_codec: &str) -> Vec<u8> {
         ))
         .args(["-f", "lavfi", "-i"])
         .arg(format!("sine=frequency=440:duration={SEGMENT_S}"))
-        .args(["-c:v", codec, "-g", "25", "-c:a", "mp2", "-ac", "2"])
+        .args(["-c:v", "mpeg2video", "-g", "25", "-c:a", "mp2", "-ac", "2"])
         .args(["-mpegts_start_pid", pid])
         .args(["-output_ts_offset", &at.to_string(), "-f", "mpegts"])
         .args([
@@ -83,9 +77,8 @@ fn segment(path: &Path, n: u64, ad_codec: &str) -> Vec<u8> {
 /// The live window `elapsed` after the start: a segment appears each time one
 /// would have played.
 ///
-/// The one named `direct` has a delta-update tag: the fetcher declines it, libav
-/// ignores it.
-fn playlist(elapsed: Duration, name: &str) -> String {
+/// `direct` adds a delta-update tag: the fetcher declines it, libav ignores it.
+fn playlist(elapsed: Duration, direct: bool) -> String {
     // Only one segment ahead of the picture, the hard case: a new connection starts
     // three back, before the break, when the break has only just begun.
     let end = (1 + elapsed.as_secs() / SEGMENT_S).min(SEGMENTS);
@@ -99,20 +92,19 @@ fn playlist(elapsed: Duration, name: &str) -> String {
         crossed(first),
         0
     );
-    let kind = if name == "codec" { "c" } else { "" };
-    if name == "direct" {
+    if direct {
         out.push_str("#EXT-X-SKIP:SKIPPED-SEGMENTS=0\n");
     }
     for n in first..end {
         if splice(n) {
             out.push_str("#EXT-X-DISCONTINUITY\n");
         }
-        let _ = write!(out, "#EXTINF:{SEGMENT_S}.0,\n{kind}{n}.ts\n");
+        let _ = write!(out, "#EXTINF:{SEGMENT_S}.0,\n{n}.ts\n");
     }
     out
 }
 
-fn serve(listener: TcpListener, segments: Arc<[Vec<Vec<u8>>; 2]>) {
+fn serve(listener: TcpListener, segments: Arc<Vec<Vec<u8>>>) {
     std::thread::spawn(move || {
         let start = Instant::now();
         while let Ok((mut socket, _)) = listener.accept() {
@@ -123,21 +115,12 @@ fn serve(listener: TcpListener, segments: Arc<[Vec<Vec<u8>>; 2]>) {
                 let head = String::from_utf8_lossy(request.get(..read).unwrap_or_default());
                 let path = head.split_whitespace().nth(1).unwrap_or("/");
                 let name = path.trim_start_matches('/').trim_end_matches(".ts");
-                let of_codec = name
-                    .strip_prefix('c')
-                    .filter(|n| n.parse::<usize>().is_ok());
-                let number = of_codec.unwrap_or(name).parse::<usize>();
+                let number = name.parse::<usize>();
                 let body = match (path, number) {
-                    ("/fetched.m3u8" | "/direct.m3u8" | "/codec.m3u8", _) => {
-                        let name = name.trim_end_matches(".m3u8");
-                        playlist(start.elapsed(), name).into_bytes()
-                    }
+                    ("/fetched.m3u8", _) => playlist(start.elapsed(), false).into_bytes(),
+                    ("/direct.m3u8", _) => playlist(start.elapsed(), true).into_bytes(),
                     ("/key.bin", _) => KEY.to_vec(),
-                    (_, Ok(n)) => segments
-                        .get(usize::from(of_codec.is_some()))
-                        .and_then(|all| all.get(n))
-                        .cloned()
-                        .unwrap_or_default(),
+                    (_, Ok(n)) => segments.get(n).cloned().unwrap_or_default(),
                     _ => Vec::new(),
                 };
                 let _ = write!(
@@ -165,61 +148,6 @@ impl std::io::Write for Log {
     }
 }
 
-/// The three sources side by side, written to `playlist`.
-fn config(port: u16, playlist: &Path) -> String {
-    format!(
-        r##"
-schema_version = 1
-[canvas]
-width = 480
-height = 120
-fps = "25/1"
-pixel_format = "nv12"
-background = "#101014"
-[canvas.color]
-profile = "sdr-bt709-limited"
-[layout]
-kind = "grid"
-columns = ["1fr", "1fr", "1fr"]
-rows = ["1fr"]
-areas = ["a b c"]
-[[sources]]
-id = "fetched"
-kind = "hls"
-url = "http://[::1]:{port}/fetched.m3u8"
-[[sources]]
-id = "direct"
-kind = "hls"
-url = "http://[::1]:{port}/direct.m3u8"
-[[sources]]
-id = "codec"
-kind = "hls"
-url = "http://[::1]:{port}/codec.m3u8"
-[[cells]]
-id = "cell_a"
-area = "a"
-[cells.source]
-input_id = "fetched"
-[[cells]]
-id = "cell_b"
-area = "b"
-[cells.source]
-input_id = "direct"
-[[cells]]
-id = "cell_c"
-area = "c"
-[cells.source]
-input_id = "codec"
-[[outputs]]
-kind = "hls"
-path = "{}"
-codec = "mpeg2video"
-segment_ms = 1000
-"##,
-        playlist.display()
-    )
-}
-
 #[tokio::test]
 async fn the_picture_follows_an_hls_ad_break_there_and_back() {
     const TICKS: u64 = 2_000; // 80 s @ 25 fps.
@@ -231,17 +159,56 @@ async fn the_picture_follows_an_hls_ad_break_there_and_back() {
         .init();
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let segments = ["mpeg2video", "libx264"].map(|codec| {
-        (0..SEGMENTS)
-            .map(|n| segment(&dir.path().join(format!("{codec}{n}.ts")), n, codec))
-            .collect()
-    });
+    let segments = (0..SEGMENTS)
+        .map(|n| segment(&dir.path().join(format!("{n}.ts")), n))
+        .collect();
     let listener = TcpListener::bind("[::1]:0").expect("bind");
     let port = listener.local_addr().expect("address").port();
     serve(listener, Arc::new(segments));
 
     let playlist = dir.path().join("out/index.m3u8");
-    let config = config(port, &playlist);
+    let config = format!(
+        r##"
+schema_version = 1
+[canvas]
+width = 320
+height = 120
+fps = "25/1"
+pixel_format = "nv12"
+background = "#101014"
+[canvas.color]
+profile = "sdr-bt709-limited"
+[layout]
+kind = "grid"
+columns = ["1fr", "1fr"]
+rows = ["1fr"]
+areas = ["a b"]
+[[sources]]
+id = "fetched"
+kind = "hls"
+url = "http://[::1]:{port}/fetched.m3u8"
+[[sources]]
+id = "direct"
+kind = "hls"
+url = "http://[::1]:{port}/direct.m3u8"
+[[cells]]
+id = "cell_a"
+area = "a"
+[cells.source]
+input_id = "fetched"
+[[cells]]
+id = "cell_b"
+area = "b"
+[cells.source]
+input_id = "direct"
+[[outputs]]
+kind = "hls"
+path = "{}"
+codec = "mpeg2video"
+segment_ms = 1000
+"##,
+        playlist.display()
+    );
     let config = MultiviewConfig::load_from_toml(&config).expect("config");
     let mut pipeline = Pipeline::build(&config).expect("pipeline");
     pipeline.enable_program_audio();
@@ -249,7 +216,7 @@ async fn the_picture_follows_an_hls_ad_break_there_and_back() {
     assert_eq!(report.frames, TICKS);
 
     let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
-    for (source, x) in [("fetched", 40), ("direct", 200), ("codec", 360)] {
+    for (source, x) in [("fetched", 40), ("direct", 200)] {
         let lines = |what: &str| -> Vec<&str> {
             let of_source = format!("source={source} ");
             log.lines()
@@ -258,7 +225,7 @@ async fn the_picture_follows_an_hls_ad_break_there_and_back() {
         };
         assert_eq!(
             lines("hls fetch: not used").is_empty(),
-            source != "direct",
+            source == "fetched",
             "{source} is read the way this test means it to be"
         );
         let shown = break_shown(&dir.path().join("out/program.ts"), x);
@@ -268,19 +235,10 @@ async fn the_picture_follows_an_hls_ad_break_there_and_back() {
             matches!(shown.as_slice(), [(false, _), (true, 400..), (false, _)]),
             "into the break once and back once; {summary}"
         );
-        let followed = moves.iter().filter(|line| line.contains("following it"));
-        let followed = followed.count();
-        if source == "codec" {
-            assert!(
-                followed == 0 && (2..=4).contains(&moves.len()),
-                "one or two reconnects at each end; {summary}"
-            );
-        } else {
-            assert!(
-                (moves.len(), followed) == (2, 2),
-                "followed once at each end, without a reconnect; {summary}"
-            );
-        }
+        assert!(
+            (2..=4).contains(&moves.len()),
+            "one or two reconnects at each end; {summary}"
+        );
         check_sound(source, &lines("multiview_audio::store"));
         assert_eq!(
             lines("live audio: opening").len(),
