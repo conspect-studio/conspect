@@ -27,7 +27,11 @@ internal class FeedGate(private val hasVideo: Boolean) {
     /** The pending feed failed: forget it; the active one keeps playing. */
     fun dropPending(feed: Int) { if (pending == feed) pending = NONE }
     /** Decoder flushed (backlog, error): wait for the next keyframe of the active feed. */
-    fun resync() { needKeyframe = true; lastVideoUs = Long.MIN_VALUE; lastAudioUs = Long.MIN_VALUE }
+    fun resync() { needKeyframe = true; videoOnly = false; lastVideoUs = Long.MIN_VALUE; lastAudioUs = Long.MIN_VALUE }
+
+    /** The video decoder was rebuilt: wait for the next keyframe, but sound goes on (it drives the clock). */
+    fun resyncVideo() { needKeyframe = true; videoOnly = true }
+    private var videoOnly = false
 
     /** The old feed id once after a switch, else null. */
     fun switched(): Int? = retired.takeIf { it != NONE }?.also { retired = NONE }
@@ -35,7 +39,7 @@ internal class FeedGate(private val hasVideo: Boolean) {
     fun admitVideo(feed: Int, ptsUs: Long, key: Boolean): Boolean {
         if (feed == pending && key && ptsUs > lastVideoUs) switchTo(feed)
         if (feed != active) return false
-        if (needKeyframe) { if (!key) return false; needKeyframe = false }
+        if (needKeyframe) { if (!key) return false; needKeyframe = false; videoOnly = false }
         if (ptsUs <= lastVideoUs) return false
         lastVideoUs = ptsUs
         return true
@@ -44,7 +48,7 @@ internal class FeedGate(private val hasVideo: Boolean) {
     fun admitAudio(feed: Int, ptsUs: Long): Boolean {
         if (!hasVideo && feed == pending && ptsUs > lastAudioUs) switchTo(feed)
         if (feed != active) return false
-        if (hasVideo && needKeyframe) return false // start audio with the picture, not before it
+        if (hasVideo && needKeyframe && !videoOnly) return false // start audio with the picture, not before it
         if (ptsUs <= lastAudioUs) return false
         lastAudioUs = ptsUs
         return true

@@ -33,6 +33,20 @@ class FeedGateTest {
         assertTrue(g.admitAudio(2, 2_010_000))
     }
 
+    @Test fun aRebuiltVideoDecoderWaitsForAKeyframeWhileSoundGoesOn() {
+        val g = FeedGate(hasVideo = true)
+        g.begin(1)
+        assertTrue(g.admitVideo(1, 0, key = true)); assertTrue(g.admitAudio(1, 10))
+        g.resyncVideo()
+        assertFalse(g.admitVideo(1, 33_000, key = false))
+        assertTrue(g.admitAudio(1, 20_000)) // the sound never pauses for a picture fault
+        assertTrue(g.admitVideo(1, 66_000, key = true))
+        assertFalse(g.admitVideo(1, 66_000, key = false)) // still monotonic: not reset by a video-only resync
+        // A full resync still holds audio until the picture.
+        g.resync()
+        assertFalse(g.admitAudio(1, 30_000))
+    }
+
     @Test fun audioOnlyReturnSwitchesOnAudio() {
         val g = FeedGate(hasVideo = false)
         g.begin(1)

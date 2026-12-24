@@ -148,19 +148,20 @@ internal class VideoDecoder(
         return true
     }
 
-    /** Drop everything queued and in the codec; wait for a keyframe again (the caller resyncs the gate). */
+    /**
+     * Drop everything queued and in the codec; wait for a keyframe again (the caller resyncs the gate). Done as a
+     * rebuild, not MediaCodec.flush(): setCallback is illegal on an executing codec (the IllegalStateException seen on
+     * the emulator), and a fresh codec with a new [generation] makes every stale callback harmless. Not a fault.
+     */
     fun flush() = handler.post {
         input.clear()
+        val old = codec
+        codec = null
+        generation++
         freeInputs.clear()
-        generation++ // input indexes from before the flush are stale
-        val c = codec
-        if (c != null) {
-            try {
-                c.flush()
-                c.setCallback(Callback(generation), handler)
-                c.start() // async mode: start() re-arms input callbacks after flush
-            } catch (e: Exception) { fault(e) }
-        }
+        runCatching { old?.stop() }
+        runCatching { old?.release() }
+        if (old != null) build()
         first = true
     }
 

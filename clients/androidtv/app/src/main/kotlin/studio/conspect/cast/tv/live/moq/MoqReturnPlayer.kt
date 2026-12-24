@@ -219,7 +219,8 @@ internal class MoqReturnPlayer(
                 override fun onFirstDecoded() = reached("first-decoded")
                 override fun onFirstFrame() { reached("first-rendered"); mediaFlowing() }
                 override fun onRendered(ptsUs: Long) {}
-                override fun onBacklog() = resync()
+                // Video fell behind: resync the picture only; audio keeps playing.
+                override fun onBacklog() { resyncGateOnly(); video?.flush() }
                 // The decoder rebuilds itself; playback only resyncs at the next keyframe. Never a leg failure.
                 override fun onFault(fault: CodecFault) { faults(fault); resyncGateOnly() }
                 override fun onError(e: Exception) = lost(LegFailure.Codec("video decoder: ${e.javaClass.simpleName}"))
@@ -241,16 +242,9 @@ internal class MoqReturnPlayer(
         post(LegEvent.Flowing(nowMs()))
     }
 
+    /** A rebuilt video decoder: the picture waits for the next keyframe, the sound and its clock go on. */
     private fun resyncGateOnly() {
-        synchronized(lock) { gate?.resync() }
-        audio?.flush()
-        synchronized(clockLock) { clock.reset() }
-    }
-
-    private fun resync() {
-        synchronized(lock) { gate?.resync() }
-        video?.flush(); audio?.flush()
-        synchronized(clockLock) { clock.reset() }
+        synchronized(lock) { gate?.resyncVideo() }
     }
 
     private suspend fun pump(leg: Leg, consumer: MoqMediaConsumer, isVideo: Boolean, prefix: Int) {

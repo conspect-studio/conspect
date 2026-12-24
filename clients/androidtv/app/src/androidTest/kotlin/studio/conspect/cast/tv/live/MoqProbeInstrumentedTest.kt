@@ -242,16 +242,26 @@ class MoqProbeInstrumentedTest {
     }
 
     /** Moving bars: luma changes every frame so a decoder and ffprobe see real motion, not a still. */
+    /** Moving bars, written a row at a time (a per-pixel put ran the feeder at about 6 fps on the emulator). */
     private fun fillTestPattern(planes: Array<android.media.Image.Plane>, cfg: LiveVideoConfig, frame: Int) {
         val y = planes[0]
-        for (row in 0 until cfg.height) for (col in 0 until cfg.width) {
-            y.buffer.put(row * y.rowStride + col * y.pixelStride, (((col + frame * 4) / 40 % 2) * 160 + 40).toByte())
-        }
+        val row = ByteArray(if (y.pixelStride == 1) cfg.width else (cfg.width - 1) * y.pixelStride + 1)
+        for (col in 0 until cfg.width) row[col * y.pixelStride] = (((col + frame * 4) / 40 % 2) * 160 + 40).toByte()
+        val yb = y.buffer
+        for (r in 0 until cfg.height) { yb.position(r * y.rowStride); yb.put(row, 0, minOf(row.size, yb.remaining())) }
         for (i in 1..2) {
             val p = planes[i]
-            for (row in 0 until cfg.height / 2) for (col in 0 until cfg.width / 2) {
-                p.buffer.put(row * p.rowStride + col * p.pixelStride, (if (i == 1) 90 else 200).toByte())
+            val c = ByteArray((cfg.width / 2 - 1) * p.pixelStride + 1)
+            for (col in 0 until cfg.width / 2) c[col * p.pixelStride] = (if (i == 1) 90 else 200).toByte()
+            val b = p.buffer
+            // Semi-planar layouts interleave U and V in one buffer: write only this plane's samples.
+            if (p.pixelStride == 1) for (r in 0 until cfg.height / 2) { b.position(r * p.rowStride); b.put(c, 0, minOf(c.size, b.remaining())) }
+            else for (r in 0 until cfg.height / 2) for (col in 0 until cfg.width / 2) {
+                val idx = r * p.rowStride + col * p.pixelStride
+                if (idx < b.limit()) b.put(idx, c[col * p.pixelStride])
             }
+            b.rewind()
         }
+        yb.rewind()
     }
 }
