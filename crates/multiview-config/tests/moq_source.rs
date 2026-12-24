@@ -18,15 +18,17 @@ fn moq_source_minimal_defaults() {
         other => panic!("expected Moq, got {other:?}"),
     }
     src.validate().expect("minimal moq source validates");
-    assert!(!src.kind.is_synthetic(), "a MoQ contribution is decoded media");
+    assert!(
+        !src.kind.is_synthetic(),
+        "a MoQ contribution is decoded media"
+    );
 }
 
 #[test]
 fn moq_source_full_roundtrip_toml_and_json() {
-    let original: Source = toml::from_str(
-        "id = \"phone-1\"\nkind = \"moq\"\ntoken = \"s3cret\"\naudio = false\n",
-    )
-    .expect("parse");
+    let original: Source =
+        toml::from_str("id = \"phone-1\"\nkind = \"moq\"\ntoken = \"s3cret\"\naudio = false\n")
+            .expect("parse");
     let reparsed: Source =
         toml::from_str(&toml::to_string(&original).expect("serialize")).expect("re-parse");
     assert_eq!(original, reparsed, "TOML round-trip identity");
@@ -43,14 +45,19 @@ fn moq_source_full_roundtrip_toml_and_json() {
         serde_json::from_str(r#"{ "id": "phone-1", "kind": "moq" }"#).expect("json");
     let json = serde_json::to_string(&minimal).expect("serialize json");
     assert!(json.contains("\"kind\":\"moq\""), "{json}");
-    assert!(!json.contains("token") && !json.contains("audio"), "defaults skipped: {json}");
+    assert!(
+        !json.contains("token") && !json.contains("audio"),
+        "defaults skipped: {json}"
+    );
 }
 
 #[test]
 fn moq_source_empty_token_rejected() {
     let src: Source =
         toml::from_str("id = \"phone-1\"\nkind = \"moq\"\ntoken = \"\"\n").expect("parses");
-    let err = src.validate().expect_err("an empty token is a misconfiguration");
+    let err = src
+        .validate()
+        .expect_err("an empty token is a misconfiguration");
     assert!(err.to_string().contains("token"), "names the token: {err}");
 }
 
@@ -63,6 +70,9 @@ fn moq_source_has_no_url_field() {
         toml::from_str("id = \"phone-1\"\nkind = \"moq\"\nurl = \"https://evil\"\n");
     if let Ok(src) = parsed {
         assert!(matches!(src.kind, SourceKind::Moq { .. }));
-        assert!(!toml::to_string(&src).unwrap().contains("evil"), "url never retained");
+        assert!(
+            !toml::to_string(&src).unwrap().contains("evil"),
+            "url never retained"
+        );
     }
 }

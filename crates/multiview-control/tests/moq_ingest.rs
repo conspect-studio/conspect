@@ -369,10 +369,7 @@ async fn a_leased_publisher_reaches_the_ring_without_end_of_group_markers() {
         .await
         .unwrap();
     let taken = take_publisher(&door.hub).await;
-    assert_eq!(
-        taken.tracks.get().video.unwrap().coded,
-        Some((1280, 720))
-    );
+    assert_eq!(taken.tracks.get().video.unwrap().coded, Some((1280, 720)));
     // A MoQ subscription joins at the latest group, so the second group is
     // written once the first has arrived (the subscription is then live).
     write_group(&mut publisher.video, 0, 29, 1000);
