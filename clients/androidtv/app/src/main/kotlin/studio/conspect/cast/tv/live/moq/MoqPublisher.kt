@@ -93,8 +93,13 @@ internal class MoqPublisher(
         private set
     @Volatile var sentAudio = 0L
         private set
-    @Volatile var droppedUnits = 0L
+    /** Units with no open leg (dialling, redialling, ended): by design, never buffered stale. */
+    @Volatile var droppedOffline = 0L
         private set
+    /** Units an open leg failed to write: these are losses on a live link. */
+    @Volatile var droppedWrite = 0L
+        private set
+    val droppedUnits: Long get() = droppedOffline + droppedWrite
 
     private inner class Leg(val lease: Lease, val moq: Moq, val broadcast: MoqBroadcastProducer) {
         val jobs = ArrayList<Job>()
@@ -119,23 +124,23 @@ internal class MoqPublisher(
 
     /** Encoder thread. Never blocks: no producer = dropped. */
     fun video(u: EncodedUnit) {
-        val p = videoOut ?: run { droppedUnits++; return }
+        val p = videoOut ?: run { droppedOffline++; return }
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
             sentVideo++
             reached("first-video")
-        } catch (e: Throwable) { droppedUnits++; fail(e) }
+        } catch (e: Throwable) { droppedWrite++; fail(e) }
     }
 
     fun audio(u: EncodedUnit) {
-        val p = audioOut ?: run { droppedUnits++; return }
+        val p = audioOut ?: run { droppedOffline++; return }
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
             sentAudio++
             reached("first-audio")
             // One group per ~100 ms (moq-interop.md publish rule 6): bounded latency, low per-group overhead.
             if (++audioSinceCut >= AUDIO_FRAMES_PER_GROUP) { audioSinceCut = 0; p.cut() }
-        } catch (e: Throwable) { droppedUnits++; fail(e) }
+        } catch (e: Throwable) { droppedWrite++; fail(e) }
     }
 
     private fun fail(e: Throwable) {

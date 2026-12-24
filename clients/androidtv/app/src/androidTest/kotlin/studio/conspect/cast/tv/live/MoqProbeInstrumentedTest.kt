@@ -228,12 +228,21 @@ class MoqProbeInstrumentedTest {
         }.apply { start() }
         try {
             check(awaitTrue(20_000) { live.get() }) { "publisher never live: ${views.distinct()}" }
+            // Everything before Live is dropped by design (the encoder runs while the leg dials). Once live on a
+            // healthy link, nothing may be lost: count from here.
+            val offlineAtLive = publisher.droppedOffline
+            val encDroppedAtLive = video.dropped
             Thread.sleep(8_000)
+            val lostLive = publisher.droppedWrite + (publisher.droppedOffline - offlineAtLive)
+            val encLostLive = video.dropped - encDroppedAtLive
             report("moq_publish", "video_sent=${publisher.sentVideo},audio_sent=${publisher.sentAudio}," +
-                "encoded=${video.frames},enc_dropped=${video.dropped},dropped=${publisher.droppedUnits}," +
+                "encoded=${video.frames},enc_dropped=${video.dropped},dropped_before_live=$offlineAtLive," +
+                "dropped_while_live=$lostLive,enc_dropped_while_live=$encLostLive," +
                 "views=${views.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(publisher.sentVideo >= 150) { "too few video frames ${publisher.sentVideo}" }
             check(publisher.sentAudio >= 300) { "too few audio frames ${publisher.sentAudio}" }
+            check(lostLive == 0L) { "units lost on a healthy live link: $lostLive" }
+            check(encLostLive <= 2) { "encoder dropped $encLostLive frames while live" }
         } finally {
             stop.set(true); feeder.join(2_000)
             publisher.stop()
