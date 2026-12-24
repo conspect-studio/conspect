@@ -7,8 +7,11 @@ Status: design note for the `moq-ingest` branch. R3: a new network input path. T
 A new `kind = "moq"` source is the MoQ peer of `kind = "webrtc"` (WHIP). An app publishes one broadcast whose path is the source id. The engine subscribes to at most one video and one audio rendition from it, decodes them off the clock, and publishes into the source's existing `TileStore` and `AudioStore`. Everything downstream (layouts, switcher, program bus, outputs) is unchanged and does not know the transport.
 
 ```
-POST /api/v1/sources/{id}/moq-publish   (Authorization: Bearer …)
-   → lease {url: https://host/moq/ingest/{id}?ticket=…, tracks, expires_at}
+POST   /api/v1/sources/{id}/moq-publish   (Authorization: Bearer …)
+   → 201 lease {lease_id, generation, url: https://host/moq/ingest/{id}?ticket=…,
+                protocol, broadcast, tracks, expires_at}   (cache-control: no-store)
+GET    /api/v1/sources/{id}/moq-publish/{lease_id}             → status (same Bearer)
+DELETE /api/v1/sources/{id}/moq-publish/{lease_id}?generation=n → revoke
 CONNECT /moq/ingest/{id}?ticket=…        (WebTransport on the front door's HTTP/3)
    → MoqWt::admit: claim single-use ticket (sync, before the 200)
    → accept: moq-net server, subscriber origin scoped to "{id}"
@@ -56,7 +59,15 @@ Every network-side hand-off is `try_push` into the ring: the moq-net reader neve
 
 ## Timestamps
 
-The hang legacy container carries the app's media clock in µs. Video maps to a 90 kHz 32-bit clock and audio to the 48 kHz clock, then runs through the **same** `PtsNormalizer(Rtp32)` and `RtpAudioRebaser` as WHIP. Wrap, jump and backwards handling are therefore shared and already tested. A jump over 5 s or a step backwards marks a discontinuity (re-anchor plus keyframe gate). Zero-length frames are skipped: moq-mux closes every group with an empty frame stamped at the next group's start.
+The hang legacy container carries the app's media clock in µs (64-bit, no wrap). Video runs through the shared `PtsNormalizer` (no wrap bits) on that µs clock; audio maps to the 48 kHz clock and runs through the **same** `RtpAudioRebaser` as WHIP. Jump and backwards handling are therefore shared and already tested. A jump over 5 s or a step backwards marks a discontinuity (re-anchor plus keyframe gate). Zero-length frames are skipped: moq-mux closes every group with an empty frame stamped at the next group's start.
+
+## Orientation
+
+The picture is shown upright with contain fit: black bars, never stretched or cropped. Apps send upright pixels (a portrait phone publishes e.g. 1080×1920 coded with no rotation). A catalog `video.rotation` in quarter turns (0/90/180/270) is honoured; any other value is refused as `unsupported_codec`. The size cap is orientation-agnostic: long side ≤ 1920, short side ≤ 1088. A mid-session coded size change refits from the next decoded picture, but it needs an IDR with SPS/PPS.
+
+## Status and close codes
+
+`GET …/moq-publish/{lease_id}` returns `state` (`waiting`/`connected`/`receiving`/`ended`), `receiving.{video,audio}` (decoded media in the last 2 s), `last_media_ms_ago`, `decoded_keyframe`, `dropped_units`, `end_reason` and, for `refused`, `refusal` (`wrong_namespace`, `ungranted_track`, `unsupported_codec`, `bad_catalog`, `frame_too_large`, `resolution_too_high`, `frame_rate_too_high`). Ended leases are kept for 60 s. The session is closed with application code 403 (revoked), 408 (expired), 409 (taken over) or 422 (refused). The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not.
 
 ## Codec acceptance
 
