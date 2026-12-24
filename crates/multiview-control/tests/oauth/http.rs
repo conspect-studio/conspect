@@ -184,7 +184,9 @@ fn link_back(page: &Answer) -> (String, std::collections::HashMap<String, String
     assert!(!page.headers.contains_key("location") && !page.headers.contains_key("refresh"));
     assert!(!page.text.contains("<meta http-equiv") && !page.text.contains("<form"));
     assert!(!page.text.contains("<script"));
-    assert!(page.text.contains("This request cannot be used"));
+    assert!(page
+        .text
+        .contains("This app sent a request Conspect cannot use"));
     assert_eq!(form_action(page), "'none'");
     assert_protected(page);
     assert_eq!(page.text.matches("href=").count(), 1);
@@ -266,7 +268,7 @@ async fn a_hostile_client_cannot_use_the_server_as_an_open_redirect() {
         let (to, query) = link_back(&page);
         assert_eq!(to, "https://evil.example/x");
         assert_eq!(query["u"], "\"><script>");
-        assert!(page.text.contains("goes to <strong>evil.example</strong>"));
+        assert!(page.text.contains(">Return to evil.example</a>"));
     }
 }
 

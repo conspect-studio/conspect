@@ -6,9 +6,65 @@ use std::time::Duration;
 
 use super::table::Access;
 
-/// The one inline style; its hash is in the content security policy.
-pub(crate) const STYLE: &str = "body{font:1rem/1.5 system-ui,sans-serif;max-width:32rem;\
-margin:2rem auto;padding:0 1rem;overflow-wrap:anywhere}";
+/// The one inline style; its hash is in the content security policy. The
+/// colours are the web app's tokens (`web/src/index.css`); `--control`,
+/// `--focus` and `--warn` differ for contrast.
+pub(crate) const STYLE: &str = r#"
+:root{color-scheme:light dark;--bg:oklch(1 0 0);--fg:oklch(.145 0 0);--card:oklch(1 0 0);--primary:oklch(.205 0 0);--on-primary:oklch(.985 0 0);--muted:oklch(.5 0 0);--danger:oklch(.54 .22 27.3);--border:oklch(.922 0 0);--control:oklch(.6 0 0);--focus:oklch(.45 0 0);--warn:oklch(.62 .13 75)}
+@media (prefers-color-scheme:dark){:root{--bg:oklch(.145 0 0);--fg:oklch(.985 0 0);--card:oklch(.205 0 0);--primary:oklch(.985 0 0);--on-primary:oklch(.205 0 0);--muted:oklch(.708 0 0);--danger:oklch(.704 .191 22.2);--border:oklch(1 0 0/12%);--control:oklch(.6 0 0);--focus:oklch(.8 0 0);--warn:oklch(.82 .15 85)}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:.875rem;line-height:1.5;-webkit-font-smoothing:antialiased;overflow-wrap:anywhere}
+:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+h1,p{margin:0}
+h1{text-wrap:balance}
+.muted{color:var(--muted)}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;box-shadow:0 1px 3px rgb(0 0 0/.08)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;min-width:44px;padding:8px 20px;border-radius:8px;font-family:inherit;font-size:.875rem;font-weight:500;line-height:1.2;text-align:center;border:1px solid var(--control);background:var(--bg);color:var(--fg);cursor:pointer;overflow-wrap:normal}
+.btn.primary{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
+.error{color:var(--danger);font-weight:600}
+main{width:100%;max-width:28rem;min-height:100dvh;margin:0 auto;padding:16px;display:flex;flex-direction:column;justify-content:center}
+@media(min-width:640px){main{padding:32px 16px}}
+.card{padding:24px}@media(max-width:479px){.card{padding:20px 16px}}
+.brand{font-weight:600;font-size:1.125rem;letter-spacing:-.01em}
+h1{font-size:1.25rem;line-height:1.3;margin:20px 0 16px}
+.app{border:1px solid var(--border);border-radius:10px;padding:14px}
+.label{font-size:.75rem;color:var(--muted)}
+.app{container-type:inline-size}
+.host{font-size:1.375rem;font-weight:700;line-height:1.3}
+@container (max-width:20rem){.host{font-size:1.125rem}}
+@container (max-width:11rem){.host{font-size:1rem}.back{font-size:.875rem}}
+.back{font-size:1rem;font-weight:600}
+.app hr{border:0;border-top:1px solid var(--border);margin:12px 0}
+.note{border:1px solid var(--warn);border-radius:8px;padding:10px 12px;margin-top:12px}
+.note strong{display:block}
+form{margin:20px 0 0}
+.consent{margin-bottom:16px}
+label.field,legend{display:block;font-weight:600;margin-bottom:4px;padding:0}
+input[type=password]{width:100%;min-height:44px;margin-top:6px;border:1px solid var(--control);border-radius:8px;background:transparent;color:var(--fg);padding:8px 12px;font-family:inherit;font-size:1rem}
+input[aria-invalid=true]{border:2px solid var(--danger)}
+input[aria-invalid=true]:focus-visible{outline-color:var(--danger)}
+.error{margin:8px 0 0}.error.below{margin:6px 0 0}
+fieldset{border:0;padding:0;margin:20px 0 0;min-width:0}
+.choice{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--control);border-radius:10px;padding:12px;margin-top:8px;min-height:44px;cursor:pointer}
+.choice:has(input:checked){border-width:2px;padding:11px;border-color:var(--fg)}
+.choice input{appearance:none;width:20px;height:20px;margin:1px 0 0;flex:none;border:2px solid var(--control);border-radius:50%;background:transparent}
+.choice input:checked{border-color:var(--fg);background:radial-gradient(circle,var(--fg) 0 45%,transparent 50%)}
+@media (forced-colors:active){.choice input{appearance:auto}}
+.choice>span{min-width:0}
+.choice b,.choice strong{display:block}
+.choice strong{color:var(--fg)}
+.wi{color:var(--warn);font-size:1.25em;line-height:1}
+.lasts{margin-top:20px}
+.link{display:inline-flex;align-items:center;min-height:44px;min-width:44px;margin-top:12px;color:var(--fg);text-decoration:underline;text-underline-offset:4px;font-weight:600}
+.actions{display:flex;flex-direction:column;gap:8px;margin-top:16px}
+.after{margin-top:12px}
+.returning{margin-top:16px}
+@media(max-width:359px){main{padding:8px}.card{padding:16px 10px}.app{padding:10px 8px}}
+@media(min-width:480px){.actions{flex-direction:row}.actions .btn{flex:1}}
+"#;
+
+/// The mark before a warning; screen readers get the words alone.
+const WARNING: &str = "<span aria-hidden=\"true\">⚠ </span>";
 
 /// Why the key was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,127 +168,162 @@ fn days(duration: Duration) -> u64 {
     duration.as_secs() / (24 * 60 * 60)
 }
 
+/// A host, escaped, that may wrap after a dot but keeps its last label.
+fn wrapping_host(host: &str) -> String {
+    let host = escape(host);
+    match host.rsplit_once('.') {
+        Some((head, last)) => format!("{}.{last}", head.replace('.', ".<wbr>")),
+        None => host,
+    }
+}
+
+/// Title, extra head elements and card content of one view.
+type Parts = (String, String, String);
+
 /// Render the page for `server_host`.
 #[must_use]
 pub fn render(server_host: &str, view: &View) -> String {
     let server = escape(server_host);
     let (title, head, body) = match view {
         View::Connect(connect) => connect_page(connect),
-        View::Expired => message(
+        View::Expired => failure(
             "This request has expired",
             "Nothing was connected. Start again from the app.",
         ),
-        View::Unverified => message(
+        View::Unverified => failure(
             "Conspect could not verify this app",
             "Nothing was connected and nothing was sent to the app. Start again from the app. \
              If this happens again, ask your administrator. The app may not work with Conspect.",
         ),
-        View::NotUsable { return_host, url } => (
-            "This request cannot be used".to_owned(),
-            String::new(),
-            format!(
-                "<h1>This request cannot be used</h1>\n<p>Nothing was connected. The app asked \
-                 for something this server does not accept, or the server cannot accept a new app \
-                 now.</p>\n<p>This link goes to <strong>{host}</strong>. Use it only if you just \
-                 started this yourself.</p>\n<p><a href=\"{url}\">Go back to {host}</a></p>\n",
-                host = escape(return_host),
-                url = escape(url),
-            ),
-        ),
-        View::Refused => message(
+        View::NotUsable { return_host, url } => not_usable_page(return_host, url),
+        View::Refused => failure(
             "This request was not accepted",
             "Nothing was connected. Start again from the app.",
         ),
-        View::TooMany { wait } => message(
+        View::TooMany { wait } => failure(
             "Too many attempts",
             &format!(
                 "Nothing was connected. Wait {}, then start again from the app.",
                 wait_text(*wait)
             ),
         ),
-        View::HandBack { url } => {
-            let url = escape(url);
-            (
-                "Returning to the app".to_owned(),
-                format!("<meta http-equiv=\"refresh\" content=\"0;url={url}\">\n"),
-                format!(
-                    "<h1>Returning to the app</h1>\n<p>If nothing happens, use the link below.</p>\n\
-                     <p><a href=\"{url}\">Return to the app on this computer</a></p>\n\
-                     <p>If the link does not work, start again from the app.</p>\n"
-                ),
-            )
-        }
+        View::HandBack { url } => hand_back_page(url),
     };
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n{head}\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{title} – Conspect</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<main>\n\
-         <p>Conspect<br>Server: {server}</p>\n{body}</main>\n</body>\n</html>\n"
+         <title>{title} – Conspect</title>\n<style>{STYLE}</style>\n</head>\n<body>\n\
+         <main><div class=\"card\"><p class=\"brand\">Conspect</p>\
+         <p class=\"muted\">Server: {server}</p>\n{body}</div></main>\n</body>\n</html>\n"
     )
 }
 
-fn message(title: &str, text: &str) -> (String, String, String) {
+/// A page that only says why nothing happened.
+fn failure(heading: &str, text: &str) -> Parts {
     (
-        title.to_owned(),
+        format!("Error: {heading}"),
         String::new(),
-        format!("<h1>{title}</h1>\n<p>{text}</p>\n"),
+        format!("<h1>{heading}</h1>\n<p>{text}</p>\n"),
     )
 }
 
-fn connect_page(view: &Connect) -> (String, String, String) {
-    let app = escape(&view.app_host);
-    let name = escape(&view.claimed_name);
-    let back = escape(&view.return_host);
-    let mut body = String::from("<h1>Connect an app to this server</h1>\n");
-    if view.local {
+fn not_usable_page(return_host: &str, url: &str) -> Parts {
+    let (title, head, mut body) = failure(
+        "This app sent a request Conspect cannot use",
+        "Nothing was connected. Start again from the app. If this happens again, ask your \
+         administrator.",
+    );
+    let _ = write!(
+        body,
+        "<div class=\"app returning\"><p class=\"label\">Return address</p>\
+         <p class=\"back\">{wrapping}</p></div>\n\
+         <a href=\"{url}\" class=\"link\">Return to {host}</a>\n",
+        wrapping = wrapping_host(return_host),
+        url = escape(url),
+        host = escape(return_host),
+    );
+    (title, head, body)
+}
+
+fn hand_back_page(url: &str) -> Parts {
+    let url = escape(url);
+    (
+        "Returning to the app".to_owned(),
+        format!("<meta http-equiv=\"refresh\" content=\"0;url={url}\">\n"),
+        format!(
+            "<h1>Returning to the app</h1>\n<p>If nothing happens, use the link below.</p>\n\
+             <a href=\"{url}\" class=\"link\">Return to the app on this computer</a>\n\
+             <p class=\"after\">If the link does not work, start again from the app.</p>\n"
+        ),
+    )
+}
+
+/// Who asks, and where the browser goes afterwards.
+fn identity(view: &Connect) -> String {
+    let app = wrapping_host(&view.app_host);
+    let back = wrapping_host(&view.return_host);
+    let says = format!(
+        "<p class=\"muted\">The app calls itself “<bdi>{}</bdi>”. Any app can use any name.</p>",
+        escape(&view.claimed_name)
+    );
+    let mut out = if view.local {
         let port = view
             .port
             .map_or_else(String::new, |port| format!(", port {port}"));
-        let _ = write!(
-            body,
-            "<p>After this, you go back to<br><strong>This computer</strong><br>{back}{port}</p>\n\
-             <p>The app says it is from<br><strong>{app}</strong></p>\n"
-        );
-    } else {
-        let _ = write!(
-            body,
-            "<p>App web address<br><strong>{app}</strong></p>\n\
-             <p>After this, you go back to<br><strong>{back}</strong></p>\n"
-        );
-    }
-    let _ = writeln!(
-        body,
-        "<p>The app calls itself “<bdi>{name}</bdi>”. Any app can use any name.</p>"
-    );
-    if view.local {
-        let _ = writeln!(
-            body,
-            "<p><strong>This goes to an app on this computer.</strong> \
-             Any program on this computer can claim to be {app}.</p>"
-        );
-    }
-    if view.hosts_differ {
-        body.push_str(
-            "<p><strong>The address you go back to is different from the app web address.</strong> \
-             If you do not recognise both addresses, choose Cancel.</p>\n",
-        );
-    }
-    let error = match view.error {
-        None => "",
-        Some(KeyError::NotAccepted) => "That key was not accepted. Check it and try again.",
-        Some(KeyError::ViewOnly) => {
-            "That key can only view, so View only is now selected. Paste the key again to \
-             connect, or use a key that can operate."
-        }
-    };
-    let (error, invalid, described) = if error.is_empty() {
-        (String::new(), "", "")
-    } else {
-        (
-            format!("<p id=\"key-error\" role=\"alert\"><strong>{error}</strong></p>\n"),
-            " aria-invalid=\"true\" autofocus",
-            "key-error ",
+        format!(
+            "<div class=\"app\">\n<p class=\"label\">After this, you go back to</p>\n\
+             <p class=\"host\">This computer</p>\n<p class=\"muted\">{address}{port}</p>\n<hr>\n\
+             <p class=\"label\">The app says it is from</p>\n<p class=\"back\">{app}</p>\n\
+             {says}\n</div>\n<div class=\"note\"><strong>{WARNING}This goes to an app on this \
+             computer</strong>Any program on this computer can claim to be {claimed}.</div>\n",
+            address = escape(&view.return_host),
+            claimed = escape(&view.app_host),
         )
+    } else {
+        format!(
+            "<div class=\"app\">\n<p class=\"label\">App web address</p>\n\
+             <p class=\"host\">{app}</p>\n{says}\n<hr>\n\
+             <p class=\"label\">After this, you go back to</p>\n<p class=\"back\">{back}</p>\n</div>\n"
+        )
+    };
+    if view.hosts_differ {
+        let _ = writeln!(
+            out,
+            "<div class=\"note\">{WARNING}The address you go back to is different from the app \
+             web address. Connect only if you recognise both addresses.</div>"
+        );
+    }
+    out
+}
+
+/// The key, the access choice and the two buttons.
+fn form(view: &Connect) -> String {
+    // A wrong key is explained under the field. A view-only key also changes
+    // the access choice, so that is explained above it.
+    let (above, below, described) = match view.error {
+        None => (String::new(), String::new(), "key-hint key-limit"),
+        Some(KeyError::NotAccepted) => (
+            String::new(),
+            format!(
+                "<p class=\"error below\" id=\"key-error\" role=\"alert\">{WARNING}That key was \
+                 not accepted. Check it and try again.</p>\n"
+            ),
+            "key-hint key-limit key-error",
+        ),
+        Some(KeyError::ViewOnly) => (
+            format!(
+                "<p class=\"error\" id=\"key-error\" role=\"alert\">{WARNING}That key can only \
+                 view, so View only is now selected. Paste the key again to connect, or use a key \
+                 that can operate.</p>\n"
+            ),
+            String::new(),
+            "key-error key-hint key-limit",
+        ),
+    };
+    let invalid = if view.error.is_some() {
+        " aria-invalid=\"true\" autofocus"
+    } else {
+        ""
     };
     let (view_only, operate) = match view.access {
         Access::View => (" checked", ""),
@@ -240,32 +331,40 @@ fn connect_page(view: &Connect) -> (String, String, String) {
     };
     let request = escape(&view.request);
     let (absolute, idle) = (days(view.absolute), days(view.idle));
-    let _ = write!(
-        body,
+    format!(
         "<form method=\"post\" action=\"/oauth/authorize\">\n\
          <input type=\"hidden\" name=\"request\" value=\"{request}\">\n\
-         <p>Connect only if you just started this yourself. If someone sent you this link, \
-         choose Cancel.</p>\n\
-         <p><label for=\"key\">Conspect key</label></p>\n\
-         <p id=\"key-hint\">The app never receives your key. The app can never do more than this \
-         key allows.</p>\n{error}\
-         <p><input type=\"password\" id=\"key\" name=\"key\" required \
+         <p class=\"consent\">Connect only if you just started this yourself. If someone sent you \
+         this link, choose Cancel.</p>\n\
+         <label class=\"field\" for=\"key\">Conspect key</label>\n\
+         <p class=\"muted\" id=\"key-hint\">The app never receives your key.</p>\n\
+         <p class=\"muted\" id=\"key-limit\">The app can never do more than this key allows.</p>\n\
+         {above}\
+         <input type=\"password\" id=\"key\" name=\"key\" required \
          autocomplete=\"current-password\" spellcheck=\"false\" \
-         aria-describedby=\"{described}key-hint\"{invalid}></p>\n\
+         aria-describedby=\"{described}\"{invalid}>\n\
+         {below}\
          <fieldset>\n<legend>What the app can do</legend>\n\
-         <p><label><input type=\"radio\" name=\"access\" value=\"view\"{view_only}> \
-         <strong>View only</strong></label><br>See sources, layouts, outputs, players and their \
-         status. It cannot change anything.</p>\n\
-         <p><label><input type=\"radio\" name=\"access\" value=\"operate\"{operate}> \
-         <strong>Operate</strong></label><br><strong>Can change what is on air.</strong> The app \
-         can start and stop sources, control players, change what outputs show and switch what \
-         is on air.</p>\n</fieldset>\n\
-         <p>The app stays connected for up to {absolute} days. If it is not used for {idle} days, \
-         it is disconnected sooner. An administrator can disconnect it in Settings.</p>\n\
-         <p><button type=\"submit\" name=\"action\" value=\"connect\">Connect</button>\n\
-         <button type=\"submit\" name=\"action\" value=\"cancel\" formnovalidate>Cancel</button>\
-         </p>\n</form>\n"
-    );
+         <label class=\"choice\"><input type=\"radio\" name=\"access\" value=\"view\"{view_only}>\
+         <span><b>View only</b><span class=\"muted\">See sources, layouts, outputs, players and \
+         their status. It cannot change anything.</span></span></label>\n\
+         <label class=\"choice\"><input type=\"radio\" name=\"access\" value=\"operate\"{operate}>\
+         <span><b>Operate</b><strong><span class=\"wi\" aria-hidden=\"true\">\u{26a0}\u{fe0e} </span>\
+         Can change what is on air.</strong><span class=\"muted\">The app can start and stop \
+         sources, control players, change what outputs show and switch what is on air.</span>\
+         </span></label>\n</fieldset>\n\
+         <p class=\"lasts\">The app stays connected for up to {absolute} days. If it is not used \
+         for {idle} days, it is disconnected sooner. An administrator can disconnect it in \
+         Settings.</p>\n\
+         <div class=\"actions\">\n\
+         <button class=\"btn primary\" type=\"submit\" name=\"action\" value=\"connect\">Connect\
+         </button>\n\
+         <button class=\"btn\" type=\"submit\" name=\"action\" value=\"cancel\" formnovalidate>\
+         Cancel</button>\n</div>\n</form>\n"
+    )
+}
+
+fn connect_page(view: &Connect) -> Parts {
     let title = if view.error.is_some() {
         "Error: Connect an app"
     } else {
@@ -276,7 +375,11 @@ fn connect_page(view: &Connect) -> (String, String, String) {
         // The response header stays `no-referrer`; under it a browser would
         // send `Origin: null` with this form, which the POST refuses.
         "<meta name=\"referrer\" content=\"same-origin\">\n".to_owned(),
-        body,
+        format!(
+            "<h1>Connect an app to this server</h1>\n{}{}",
+            identity(view),
+            form(view)
+        ),
     )
 }
 
@@ -367,6 +470,73 @@ mod tests {
             ..connect()
         });
         assert!(html.contains("different from the app web address"));
+        assert!(html.contains("Connect only if you recognise both addresses."));
+    }
+
+    #[test]
+    fn a_key_error_is_focused_and_described_where_it_is_shown() {
+        let html = page(connect());
+        assert!(!html.contains("autofocus") && !html.contains("aria-invalid=\"true\" "));
+        let field = "<input type=\"password\"";
+        for (error, describedby, above) in [
+            (KeyError::NotAccepted, "key-hint key-limit key-error", false),
+            (KeyError::ViewOnly, "key-error key-hint key-limit", true),
+        ] {
+            let html = page(Connect {
+                error: Some(error),
+                ..connect()
+            });
+            assert!(html.contains("<title>Error: Connect an app – Conspect</title>"));
+            assert!(html.contains(&format!("aria-describedby=\"{describedby}\"")));
+            assert!(html.contains("aria-invalid=\"true\" autofocus"));
+            assert_eq!(
+                html.find("id=\"key-error\"").unwrap() < html.find(field).unwrap(),
+                above
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_host_wraps_after_dots_but_keeps_its_last_label() {
+        let html = page(Connect {
+            app_host: "a.b.example.com".to_owned(),
+            ..connect()
+        });
+        assert!(html.contains("a.<wbr>b.<wbr>example.com"));
+    }
+
+    #[test]
+    fn every_state_has_one_hashed_style_no_style_attribute_and_its_title() {
+        let url = || "https://app.example/".to_owned();
+        for (view, title) in [
+            (View::Connect(Box::new(connect())), "Connect an app"),
+            (View::Expired, "Error: This request has expired"),
+            (
+                View::Unverified,
+                "Error: Conspect could not verify this app",
+            ),
+            (View::Refused, "Error: This request was not accepted"),
+            (
+                View::NotUsable {
+                    return_host: "app.example".to_owned(),
+                    url: url(),
+                },
+                "Error: This app sent a request Conspect cannot use",
+            ),
+            (
+                View::TooMany {
+                    wait: Duration::from_secs(300),
+                },
+                "Error: Too many attempts",
+            ),
+            (View::HandBack { url: url() }, "Returning to the app"),
+        ] {
+            let html = render("me.example", &view);
+            assert!(html.contains(&format!("<title>{title} – Conspect</title>")));
+            assert_eq!(html.matches("<style>").count(), 1);
+            assert!(html.contains(&format!("<style>{STYLE}</style>")));
+            assert!(!html.contains(" style=") && !html.contains("<script"));
+        }
     }
 
     #[test]
