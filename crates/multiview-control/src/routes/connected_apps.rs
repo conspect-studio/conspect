@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::auth::{Action, Principal};
 use crate::error::{ControlError, ControlResult};
-use crate::oauth::http::{audit_ended, APP_KIND};
+use crate::oauth::http::{audit_ended, retry_after, APP_KIND, STORAGE_RETRY};
 use crate::oauth::table::{Access, Grant, ABSOLUTE_TTL};
 use crate::oauth::GrantId;
 use crate::problem::Problem;
@@ -115,7 +115,7 @@ pub(crate) async fn list(
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not an unscoped administrator.", body = crate::problem::Problem),
             (status = 404, description = "No such app is connected: it was already disconnected, or it expired.", body = crate::problem::Problem),
-            (status = 503, description = "`connected-app-storage`: the change could not be saved. The app is refused now but could return after a restart; repeat the request.", body = crate::problem::Problem),
+            (status = 503, description = "`connected-app-storage`: the change could not be saved. The app is refused now but may be able to connect again after a restart. Try again.", body = crate::problem::Problem),
         ),
         security(("bearer_auth" = [])),
     )
@@ -147,16 +147,19 @@ pub(crate) async fn disconnect(
         Ok(None) => Err(missing()),
         Err(error) => {
             tracing::warn!(%error, "connected app could not be removed from storage");
-            Ok(Problem::new(
+            let mut response = Problem::new(
                 503,
                 "connected-app-storage",
                 "Connected-app storage unavailable",
             )
             .with_detail(
-                "The app is refused now, but the change could not be saved. Repeat the request."
+                "The change could not be saved. The app is refused now but may be able to connect \
+                 again after a restart. Try again."
                     .to_owned(),
             )
-            .into_response())
+            .into_response();
+            retry_after(&mut response, STORAGE_RETRY);
+            Ok(response)
         }
     }
 }

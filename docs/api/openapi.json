@@ -2672,7 +2672,7 @@
             }
           },
           "503": {
-            "description": "`connected-app-storage`: the change could not be saved. The app is refused now but could return after a restart; repeat the request.",
+            "description": "`connected-app-storage`: the change could not be saved. The app is refused now but may be able to connect again after a restart. Try again.",
             "content": {
               "application/json": {
                 "schema": {

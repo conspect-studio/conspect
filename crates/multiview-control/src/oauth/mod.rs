@@ -14,7 +14,8 @@
 //! * `limits`: per-IP limits.
 //!
 //! Only `/mcp` accepts a token issued here. Everything runs on the control
-//! plane; file I/O runs off the async workers; nothing reaches the output
+//! plane; file I/O runs on a thread of its own, one save at a time, behind a
+//! queue of fixed length; nothing reaches the output
 //! clock (invariants 1 and 10). No error, log line or `Debug` output carries
 //! a key, code, token, verifier or `state`.
 
@@ -37,7 +38,7 @@ pub use flow::{CODE_TTL, PENDING_TTL};
 pub use http::audit_dropped;
 pub use secret::{Digest, GrantId, MacKey};
 pub use service::OAuth;
-pub use store::load;
+pub use store::{detached, load};
 
 /// Why an operation failed. Carries no request data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -51,6 +52,9 @@ pub enum OAuthError {
     /// Too many connected apps or sign-ins in progress.
     #[error("too many connected apps or sign-ins in progress")]
     Full,
+    /// Too many changes already wait for the disk. Nothing was queued.
+    #[error("too many connected-app changes are waiting for storage")]
+    Busy,
     /// The parent key no longer authorizes this.
     #[error("the approving key is no longer valid")]
     Refused,

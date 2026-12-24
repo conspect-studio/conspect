@@ -1,9 +1,13 @@
 //! The running service: the durable grant table, sign-ins in progress, limits.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Semaphore;
 
 use super::client::Fetcher;
 use super::flow::{Flow, Pending, Redemption, PENDING_TTL};
@@ -42,6 +46,16 @@ impl Clock for SystemClock {
     }
 }
 
+/// Most changes that callers of the door may have waiting. One is written at a
+/// time, so a disk that hangs holds this many requests and no more.
+pub const MAX_QUEUED: usize = 32;
+/// Further places that only an administrator's disconnect can use.
+pub const ADMIN_QUEUED: usize = 4;
+
+/// Runs on the blocking thread before each save (test seam).
+#[cfg(any(test, feature = "_test-seams"))]
+pub type SaveHook = Arc<dyn Fn() + Send + Sync>;
+
 /// What a change to the table means for durability.
 enum Change {
     /// Nothing changed.
@@ -69,8 +83,17 @@ pub struct OAuth {
     fetcher: Arc<dyn Fetcher>,
     clock: Arc<dyn Clock>,
     table: RwLock<Table>,
-    /// Serialises changes. True when the file may differ from `table`.
-    writer: tokio::sync::Mutex<bool>,
+    /// Serialises changes.
+    writer: tokio::sync::Mutex<()>,
+    /// The file may differ from `table`. Set before a difference is visible.
+    unsaved: AtomicBool,
+    /// Places in the queue for `writer`.
+    queue: Arc<Semaphore>,
+    admin_queue: Arc<Semaphore>,
+    /// Grants an administrator disconnected whose removal still waits.
+    cut: Mutex<HashSet<GrantId>>,
+    #[cfg(any(test, feature = "_test-seams"))]
+    before_save: std::sync::OnceLock<SaveHook>,
     flow: Mutex<Flow>,
     pub(crate) limits: IpLimits,
 }
@@ -107,11 +130,32 @@ impl OAuth {
             fetcher,
             clock,
             table: RwLock::new(table),
-            writer: tokio::sync::Mutex::new(false),
+            writer: tokio::sync::Mutex::new(()),
+            unsaved: AtomicBool::new(false),
+            queue: Arc::new(Semaphore::new(MAX_QUEUED)),
+            admin_queue: Arc::new(Semaphore::new(ADMIN_QUEUED)),
+            cut: Mutex::new(HashSet::new()),
+            #[cfg(any(test, feature = "_test-seams"))]
+            before_save: std::sync::OnceLock::new(),
             flow: Mutex::new(Flow::default()),
             limits: IpLimits::default(),
         };
         Ok((Arc::new(service), dropped))
+    }
+
+    /// Call `hook` before each save from now on (test seam; set once).
+    #[cfg(any(test, feature = "_test-seams"))]
+    pub fn set_save_hook(&self, hook: SaveHook) {
+        let _ = self.before_save.set(hook);
+    }
+
+    /// Changes waiting or being written (test seam).
+    #[cfg(any(test, feature = "_test-seams"))]
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        (MAX_QUEUED + ADMIN_QUEUED)
+            .saturating_sub(self.queue.available_permits())
+            .saturating_sub(self.admin_queue.available_permits())
     }
 
     pub(crate) fn fetcher(&self) -> &dyn Fetcher {
@@ -135,30 +179,38 @@ impl OAuth {
     /// Apply `change` to the table, one at a time, durably before returning.
     ///
     /// It runs as its own task: a client that disconnects cannot leave the
-    /// file and the table different.
+    /// file and the table different. The task holds a place in `queue`, so
+    /// abandoned requests cannot pile up behind a disk that hangs.
     async fn change<T: Send + 'static>(
         self: &Arc<Self>,
+        queue: &Arc<Semaphore>,
         change: impl FnOnce(&Self, &mut Table) -> Result<(T, Change), OAuthError> + Send + 'static,
     ) -> Result<T, OAuthError> {
+        let place = Arc::clone(queue)
+            .try_acquire_owned()
+            .map_err(|_| OAuthError::Busy)?;
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let mut unsaved = this.writer.lock().await;
+            let _place = place;
+            let _writer = this.writer.lock().await;
             let mut next = this.table().clone();
             let (value, kind) = change(&this, &mut next)?;
+            if matches!(kind, Change::None) && this.saved() {
+                return Ok(value);
+            }
+            this.unsaved.store(true, Ordering::SeqCst);
             let grants = match kind {
-                Change::None if !*unsaved => return Ok(value),
                 Change::None | Change::Revoke => {
                     this.publish(next.clone());
                     false
                 }
                 Change::Grant => true,
             };
-            *unsaved = true;
-            let dir = this.dir.clone();
-            let next = tokio::task::spawn_blocking(move || store::save(&dir, &next).map(|()| next))
+            let saver = Arc::clone(&this);
+            let next = store::detached(move || saver.save(&next).map(|()| next))
                 .await
-                .map_err(|_| OAuthError::Storage)??;
-            *unsaved = false;
+                .ok_or(OAuthError::Storage)??;
+            this.unsaved.store(false, Ordering::SeqCst);
             if grants {
                 this.publish(next);
             }
@@ -166,6 +218,26 @@ impl OAuth {
         })
         .await
         .map_err(|_| OAuthError::Unavailable)?
+    }
+
+    /// Blocking.
+    fn save(&self, table: &Table) -> Result<(), OAuthError> {
+        #[cfg(any(test, feature = "_test-seams"))]
+        if let Some(hook) = self.before_save.get() {
+            hook();
+        }
+        store::save(&self.dir, table)
+    }
+
+    /// Whether the file holds everything in `table`. While it does not, also
+    /// an unknown code or token goes through the queue: it can be the retry of
+    /// a removal that was not saved. Read `table` before calling this.
+    fn saved(&self) -> bool {
+        !self.unsaved.load(Ordering::SeqCst)
+    }
+
+    fn cut(&self) -> MutexGuard<'_, HashSet<GrantId>> {
+        self.cut.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether one more sign-in fits beside the live grants and the codes
@@ -221,8 +293,15 @@ impl OAuth {
         self: &Arc<Self>,
         request: Redemption,
     ) -> Result<Result<Issued, CodeRefused>, OAuthError> {
-        self.change(move |this, table| {
-            let code = Digest::of(&request.code);
+        let code = Digest::of(&request.code);
+        // A made-up code takes no place in the queue. In this order: a code
+        // leaves the flow only after the grant it opened is in the table.
+        let waiting = self.flow().knows(code);
+        let known = waiting || self.table().by_code(code).is_some();
+        if !known && self.saved() {
+            return Ok(Err(CodeRefused::Invalid));
+        }
+        self.change(&self.queue, move |this, table| {
             let approval = this.flow().redeem(&request, this.clock.monotonic());
             let Some(approval) = approval else {
                 let reused = table.by_code(code).and_then(|id| table.revoke(id));
@@ -246,7 +325,19 @@ impl OAuth {
         token: String,
         client_id: String,
     ) -> Result<Result<Issued, Refused>, OAuthError> {
-        self.change(move |this, table| {
+        // A made-up token takes no place in the queue. No token is handed out
+        // before its grant is in the table, so nothing real is missed.
+        let known = self.table().knows_refresh(&token, &client_id);
+        if !known && self.saved() {
+            return Ok(Err(Refused::Unknown));
+        }
+        self.change(&self.queue, move |this, table| {
+            if table
+                .by_token(&token)
+                .is_some_and(|g| this.cut().contains(&g.id))
+            {
+                return Ok((Err(Refused::Unknown), Change::None));
+            }
             let now = this.clock.unix();
             let outcome = table.refresh(&token, &client_id, this.parents.as_ref(), now)?;
             let change = match &outcome {
@@ -266,13 +357,16 @@ impl OAuth {
     /// be recorded.
     pub async fn accept(self: &Arc<Self>, token: &str) -> Result<Option<Accepted>, OAuthError> {
         let now = self.clock.unix();
-        let look_up = || self.table().accept(token, self.parents.as_ref(), now);
+        let look_up = || {
+            let accepted = self.table().accept(token, self.parents.as_ref(), now);
+            accepted.filter(|a| !self.cut().contains(&a.grant))
+        };
         let Some(mut accepted) = look_up() else {
             return Ok(None);
         };
         if accepted.closes_retry {
             let used = token.to_owned();
-            self.change(move |_, table| {
+            self.change(&self.queue, move |_, table| {
                 let change = if table.close_retry(&used) {
                     Change::Grant
                 } else {
@@ -314,13 +408,25 @@ impl OAuth {
             .collect()
     }
 
-    /// Revoke a grant by id. `None` when it is already gone.
+    /// Revoke a grant by id, for an administrator. `None` when it is already
+    /// gone. The app is refused from the first poll, also while another
+    /// change is being written; the call returns after the removal is saved.
     ///
     /// # Errors
-    /// [`OAuthError::Storage`] when the removal is not durable. The app is
-    /// already refused; repeating the call retries the write.
+    /// [`OAuthError::Storage`] when the removal is not durable, and
+    /// [`OAuthError::Busy`] when it could not be queued. The app is refused
+    /// until a restart; repeating the call retries the write.
     pub async fn revoke(self: &Arc<Self>, id: GrantId) -> Result<Option<Grant>, OAuthError> {
-        self.revoke_where(move |_| Some(id)).await
+        {
+            let present: HashSet<_> = self.table().grants().iter().map(|g| g.id).collect();
+            let mut cut = self.cut();
+            cut.retain(|id| present.contains(id));
+            if present.contains(&id) {
+                cut.insert(id);
+            }
+        }
+        self.revoke_where(&self.admin_queue, move |_| Some(id))
+            .await
     }
 
     /// Revoke the grant of a token that belongs to `client_id` (RFC 7009).
@@ -329,20 +435,25 @@ impl OAuth {
         token: String,
         client_id: String,
     ) -> Result<Option<Grant>, OAuthError> {
-        self.revoke_where(move |table| {
+        let find = move |table: &Table| {
             table
                 .by_token(&token)
                 .filter(|g| g.client.id == client_id)
                 .map(|g| g.id)
-        })
-        .await
+        };
+        let known = find(&self.table()).is_some();
+        if !known && self.saved() {
+            return Ok(None);
+        }
+        self.revoke_where(&self.queue, find).await
     }
 
     async fn revoke_where(
         self: &Arc<Self>,
+        queue: &Arc<Semaphore>,
         find: impl FnOnce(&Table) -> Option<GrantId> + Send + 'static,
     ) -> Result<Option<Grant>, OAuthError> {
-        self.change(move |_, table| {
+        self.change(queue, move |_, table| {
             let gone = find(table).and_then(|id| table.revoke(id));
             let change = if gone.is_some() {
                 Change::Revoke

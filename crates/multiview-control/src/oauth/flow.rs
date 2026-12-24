@@ -74,6 +74,9 @@ pub(crate) struct Redemption {
 pub(crate) struct Flow {
     pending: HashMap<[u8; 32], Pending>,
     codes: HashMap<[u8; 32], Code>,
+    /// The code presented last. Codes are spent one at a time, so this covers
+    /// the time between spending a code and publishing the grant it opens.
+    presented: Option<[u8; 32]>,
 }
 
 impl Flow {
@@ -125,9 +128,16 @@ impl Flow {
         Ok(code)
     }
 
+    /// Whether `code` waits here or is just being exchanged.
+    pub(crate) fn knows(&self, code: Digest) -> bool {
+        self.codes.contains_key(&code.key()) || self.presented == Some(code.key())
+    }
+
     /// Spend a code. Any presentation spends it, also one that fails a check.
     pub(crate) fn redeem(&mut self, request: &Redemption, now: Duration) -> Option<Approval> {
-        let code = self.codes.remove(&Digest::of(&request.code).key())?;
+        let key = Digest::of(&request.code).key();
+        let code = self.codes.remove(&key)?;
+        self.presented = Some(key);
         let bound = now < code.expires_at
             && request.client_id == code.pending.client.id
             && request.redirect_uri == code.pending.redirect.as_requested()

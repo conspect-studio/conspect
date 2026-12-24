@@ -102,6 +102,10 @@ async fn a_failed_save_is_a_503_and_can_be_repeated() {
     let failed = f.send(disconnect(&id, ADMIN_TOKEN)).await;
     assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(failed.json()["type"], "/problems/connected-app-storage");
+    assert_eq!(failed.header("retry-after"), "5");
+    let detail = failed.json()["detail"].as_str().unwrap().to_owned();
+    assert!(detail.contains("able to connect again after a restart"));
+    assert!(detail.contains("Try again"));
     std::fs::remove_file(&f.dir).unwrap();
     std::fs::rename(&away, &f.dir).unwrap();
     let again = f.send(disconnect(&id, ADMIN_TOKEN)).await;
@@ -122,4 +126,49 @@ async fn with_sign_in_off_the_list_is_empty() {
     );
     let gone = answer(&app, disconnect("x", ADMIN_TOKEN)).await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+/// `204` means saved. Until then the app is already refused.
+#[tokio::test]
+async fn a_disconnect_is_answered_only_after_it_is_saved() {
+    use std::sync::{Arc, Condvar, Mutex};
+    let f = fixture();
+    let app = f.sign_in(OPERATOR_TOKEN, "view").await;
+    let id = f.oauth.grants()[0].id.to_string();
+    let ping = || {
+        Request::post("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {}", app.access))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("mcp-protocol-version", "2025-11-25")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap()
+    };
+    assert_eq!(f.send(ping()).await.status, StatusCode::OK);
+
+    let gate = Arc::new((Mutex::new(true), Condvar::new()));
+    let hook = Arc::clone(&gate);
+    f.oauth.set_save_hook(Arc::new(move || {
+        let mut held = hook.0.lock().unwrap();
+        while *held {
+            held = hook.1.wait(held).unwrap();
+        }
+    }));
+    let (admin, request) = (router(f.state.clone()), disconnect(&id, ADMIN_TOKEN));
+    let removal = tokio::spawn(async move { answer(&admin, request).await });
+    for _ in 0..1000 {
+        if f.oauth.queued() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!removal.is_finished(), "answered before the save");
+    assert_eq!(f.send(ping()).await.status, StatusCode::UNAUTHORIZED);
+    let stored = || std::fs::read_to_string(f.dir.join("grants.json")).unwrap();
+    assert!(stored().contains(&id), "not saved yet");
+
+    *gate.0.lock().unwrap() = false;
+    gate.1.notify_all();
+    assert_eq!(removal.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert!(!stored().contains(&id));
 }

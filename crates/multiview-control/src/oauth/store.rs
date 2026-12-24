@@ -7,6 +7,23 @@ use super::OAuthError;
 
 const FILE: &str = "grants.json";
 
+/// Run blocking file work on a thread of its own. `None` when it panicked or
+/// no thread could be started.
+///
+/// Not on a runtime's blocking pool: that pool also serves HLS files, and a
+/// runtime that shuts down waits for it, so a disk that hangs would keep the
+/// process from stopping.
+pub async fn detached<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("oauth-store".to_owned())
+        .spawn(move || {
+            let _ = done.send(work());
+        })
+        .ok()?;
+    result.await.ok()
+}
+
 /// Load the table, creating it (with a fresh pepper) when there is none.
 ///
 /// Blocking. Call it before keys are registered: they need the pepper.

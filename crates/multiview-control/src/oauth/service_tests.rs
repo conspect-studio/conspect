@@ -328,3 +328,166 @@ fn a_registered_key_keeps_only_its_verifier_and_needs_the_pepper() {
     let (without, _) = crate::auth::provision_admin_keys(Some("s3cret".to_owned()));
     assert!(without.parent("admin").is_none());
 }
+
+/// A disk that hangs until it is released; also released when dropped.
+struct Stall(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Stall {
+    fn on(oauth: &OAuth) -> Self {
+        let gate = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
+        let hook = Arc::clone(&gate);
+        oauth.set_save_hook(Arc::new(move || {
+            let mut held = hook.0.lock().unwrap();
+            while *held {
+                held = hook.1.wait(held).unwrap();
+            }
+        }));
+        Self(gate)
+    }
+
+    fn release(&self) {
+        *self.0 .0.lock().unwrap() = false;
+        self.0 .1.notify_all();
+    }
+}
+
+impl Drop for Stall {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+async fn until(done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("condition not reached");
+}
+
+#[tokio::test]
+async fn a_disk_that_hangs_holds_a_fixed_number_of_requests() {
+    let f = Fixture::new();
+    let first = f.sign_in().await;
+    let other = f.sign_in().await;
+    let stall = Stall::on(&f.oauth);
+    let refresh = |token: &str| {
+        let (oauth, token) = (Arc::clone(&f.oauth), token.to_owned());
+        async move { oauth.refresh(token, CLIENT.to_owned()).await }
+    };
+    // The first one is being written. The callers of the rest give up; their
+    // tasks still hold their places.
+    let writing = tokio::spawn(refresh(&first.refresh));
+    until(|| f.oauth.queued() == 1).await;
+    for _ in 1..MAX_QUEUED {
+        let abandoned = refresh(&first.refresh);
+        assert!(tokio::time::timeout(Duration::ZERO, abandoned)
+            .await
+            .is_err());
+    }
+    assert_eq!(f.oauth.queued(), MAX_QUEUED);
+    for _ in 0..200 {
+        assert_eq!(refresh(&first.refresh).await.err(), Some(OAuthError::Busy));
+        assert_eq!(refresh("junk").await.err(), Some(OAuthError::Busy));
+    }
+    assert_eq!(f.oauth.queued(), MAX_QUEUED);
+
+    // Anonymous callers cannot crowd out an administrator, and the app is
+    // refused before its removal is written.
+    assert!(f.accepts(&other.access).await);
+    let oauth = Arc::clone(&f.oauth);
+    let removal = tokio::spawn(async move { oauth.revoke(other.grant).await });
+    until(|| f.oauth.queued() == MAX_QUEUED + 1).await;
+    assert!(!f.accepts(&other.access).await);
+    assert!(!removal.is_finished(), "answered before the save");
+
+    stall.release();
+    assert!(writing.await.unwrap().unwrap().is_ok());
+    assert!(removal.await.unwrap().unwrap().is_some());
+    until(|| f.oauth.queued() == 0).await;
+    let ids = |grants: &[Grant]| grants.iter().map(|g| g.id).collect::<Vec<_>>();
+    let stored = store::load(&f.dir).unwrap();
+    assert_eq!(ids(stored.grants()), ids(&f.oauth.grants()));
+    assert!(f.sign_in().await.expires_in > 0, "it works again");
+}
+
+#[tokio::test]
+async fn a_disconnect_that_cannot_be_queued_still_refuses_the_app() {
+    let f = Fixture::new();
+    let mut apps = Vec::new();
+    for _ in 0..=ADMIN_QUEUED {
+        apps.push(f.sign_in().await);
+    }
+    let last = apps.pop().unwrap();
+    let stall = Stall::on(&f.oauth);
+    let waiting: Vec<_> = apps
+        .iter()
+        .map(|app| {
+            let (oauth, id) = (Arc::clone(&f.oauth), app.grant);
+            tokio::spawn(async move { oauth.revoke(id).await })
+        })
+        .collect();
+    until(|| f.oauth.queued() == ADMIN_QUEUED).await;
+    assert_eq!(
+        f.oauth.revoke(last.grant).await.err(),
+        Some(OAuthError::Busy)
+    );
+    assert!(!f.accepts(&last.access).await);
+    stall.release();
+    for removal in waiting {
+        removal.await.unwrap().unwrap();
+    }
+    assert!(matches!(
+        f.refresh(&last.refresh).await,
+        Err(Refused::Unknown)
+    ));
+    assert_eq!(f.oauth.grants().len(), 1, "still listed, to try again");
+    assert!(f.oauth.revoke(last.grant).await.unwrap().is_some());
+    assert!(store::load(&f.dir).unwrap().grants().is_empty());
+}
+
+#[tokio::test]
+async fn made_up_codes_and_tokens_take_no_place_in_the_queue() {
+    let f = Fixture::new();
+    f.sign_in().await;
+    let _stall = Stall::on(&f.oauth);
+    for _ in 0..2 * MAX_QUEUED {
+        assert!(matches!(f.redeem("junk").await, Err(CodeRefused::Invalid)));
+        assert!(matches!(f.refresh("junk").await, Err(Refused::Unknown)));
+        let gone = f.oauth.revoke_token("junk".to_owned(), CLIENT.to_owned());
+        assert!(gone.await.unwrap().is_none());
+    }
+    assert_eq!(f.oauth.queued(), 0);
+}
+
+/// The grant of the first use is not visible yet when the second one arrives.
+#[tokio::test]
+async fn a_second_use_of_a_code_during_the_save_still_ends_its_grant() {
+    let f = Fixture::new();
+    let code = f.code();
+    let stall = Stall::on(&f.oauth);
+    let redeem = || {
+        let request = Redemption {
+            code: code.clone(),
+            client_id: CLIENT.to_owned(),
+            redirect_uri: REDIRECT.to_owned(),
+            verifier: VERIFIER.to_owned(),
+            resource: RESOURCE.to_owned(),
+        };
+        let oauth = Arc::clone(&f.oauth);
+        tokio::spawn(async move { oauth.redeem(request).await.unwrap() })
+    };
+    let first = redeem();
+    until(|| f.oauth.queued() == 1).await;
+    let second = redeem();
+    until(|| f.oauth.queued() == 2).await;
+    stall.release();
+    let issued = first.await.unwrap().unwrap();
+    assert!(matches!(
+        second.await.unwrap(),
+        Err(CodeRefused::Reused(grant)) if grant.id == issued.grant
+    ));
+    assert!(!f.accepts(&issued.access).await);
+}

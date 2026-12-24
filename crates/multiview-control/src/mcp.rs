@@ -120,7 +120,9 @@ async fn identify<'a>(
         Ok(accepted) => accepted.ok_or_else(|| unauthorized(Some(site), true))?,
         Err(error) => {
             tracing::warn!(%error, "MCP: connected-app token could not be checked");
-            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+            crate::oauth::http::retry_after(&mut response, crate::oauth::http::STORAGE_RETRY);
+            return Err(response);
         }
     };
     let principal = accepted.principal;

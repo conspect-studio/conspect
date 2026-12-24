@@ -27,6 +27,8 @@ use crate::{AppState, Surface};
 
 const MAX_BODY: usize = 16 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// `Retry-After` when a change could not be stored or queued.
+pub(crate) const STORAGE_RETRY: Duration = Duration::from_secs(5);
 /// Longest `state` kept for an app, bytes.
 const MAX_STATE: usize = 4096;
 /// `object_kind` of connected-app audit entries.
@@ -152,7 +154,7 @@ fn see_other(url: &str) -> Response {
     )
 }
 
-fn retry_after(response: &mut Response, wait: Duration) {
+pub(crate) fn retry_after(response: &mut Response, wait: Duration) {
     let seconds = wait
         .as_secs()
         .saturating_add(u64::from(wait.subsec_nanos() > 0));
@@ -348,7 +350,7 @@ async fn authorize(
 /// The authorization error for an internal refusal.
 const fn error_code(error: OAuthError) -> &'static str {
     match error {
-        OAuthError::Full => "temporarily_unavailable",
+        OAuthError::Full | OAuthError::Busy => "temporarily_unavailable",
         OAuthError::Unavailable | OAuthError::Storage | OAuthError::Refused => "server_error",
     }
 }
@@ -442,7 +444,9 @@ fn token_error(status: StatusCode, error: &'static str) -> Response {
 
 fn token_failure(error: OAuthError) -> Response {
     tracing::warn!(%error, "MCP sign-in: token request failed");
-    token_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+    let mut response = token_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+    retry_after(&mut response, STORAGE_RETRY);
+    response
 }
 
 /// Charge the token limit and read the form.

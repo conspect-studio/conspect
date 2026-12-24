@@ -491,6 +491,16 @@ impl Table {
             .map(|g| g.id)
     }
 
+    /// Whether `token` is a refresh token issued to `client_id` for a grant
+    /// that is still here.
+    pub(crate) fn knows_refresh(&self, token: &str, client_id: &str) -> bool {
+        secret::refresh_grant(&self.refresh_key, token).is_some_and(|id| {
+            self.grants
+                .iter()
+                .any(|g| g.id == id && g.client.id == client_id)
+        })
+    }
+
     /// The grant any token (access or refresh, live or retired) belongs to.
     pub(crate) fn by_token(&self, token: &str) -> Option<&Grant> {
         let id = secret::refresh_grant(&self.refresh_key, token);
