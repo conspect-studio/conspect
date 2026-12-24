@@ -53,7 +53,8 @@ class LegMachineTest {
 
     @Test fun sessionCodecAndPersonFailuresNeverFallBackAndHoldForTheSupervisor() {
         for ((f, kind) in listOf(LegFailure.fromHttp(401) to HoldKind.SESSION,
-            LegFailure.fromHttp(403, "https://conspect.studio/problems/forbidden") to HoldKind.SESSION,
+            LegFailure.fromHttp(410, "https://conspect.studio/problems/operator-ended") to HoldKind.PERSON,
+            LegFailure.fromHttp(403, "https://conspect.studio/problems/role-changed") to HoldKind.PERSON,
             LegFailure.fromHttp(410) to HoldKind.SESSION,
             LegFailure.fromHttp(422, "https://conspect.studio/problems/unsupported-codec") to HoldKind.ENCODING,
             LegFailure.Codec("avc1.640033 not decodable") to HoldKind.ENCODING,
@@ -159,20 +160,20 @@ class LegMachineTest {
         assertThrows(IllegalArgumentException::class.java) { LeaseTimer(0, 3_000_000_000L) }
     }
 
-    @Test fun handoverStartsFifteenMinutesEarlyAndWarnsOnlyAfterFailure() {
-        val endsAt = 4 * 3_600_000L
-        val h = SessionHandover(endsAt)
-        assertFalse(h.due(endsAt - 15 * 60_000L - 1))
-        assertTrue(h.due(endsAt - 15 * 60_000L))
-        assertFalse(h.warn(endsAt - 10 * 60_000L))
-        h.attemptFailed(endsAt - 15 * 60_000L)
-        assertTrue(h.warn(endsAt - 14 * 60_000L))
-        assertFalse(h.due(endsAt - 15 * 60_000L + 59_999))
-        assertTrue(h.due(endsAt - 14 * 60_000L))
-        assertEquals(60_000L, h.msLeft(endsAt - 60_000L))
-        // Draft 3: endsAt does not end a running session; refresh attempts go on past it.
-        h.attemptFailed(endsAt + 1)
-        assertTrue(h.due(endsAt + 60_001)); assertTrue(h.warn(endsAt + 60_001))
+    @Test fun draft3FetchesANewGrantOnlyForSomethingNewAnUnknownTokenOrAnEndedSession() {
+        // A running session is never re-granted early: for the same object that would be a takeover.
+        assertNull(GrantRule.needsNewGrant(startingSomethingNew = false, unknownToken = false, sessionEnded = false))
+        assertEquals(GrantRule.Why.NEW_OBJECT_OR_OPERATION, GrantRule.needsNewGrant(true, false, false))
+        assertEquals(GrantRule.Why.UNKNOWN_TOKEN, GrantRule.needsNewGrant(false, true, false))
+        assertEquals(GrantRule.Why.SESSION_ENDED, GrantRule.needsNewGrant(false, false, true))
+        for (r in PersonReason.entries) {
+            assertEquals(LegFailure.PersonNeeded(r), LegFailure.fromHttp(410, "https://conspect.studio/problems/${r.code}"))
+        }
+        assertEquals(8, PersonReason.entries.size)
+        // role-changed stops only as a refusal: fromHttp is called for non-2xx answers only, so a promotion never is.
+        assertEquals(LegFailure.PersonNeeded(PersonReason.ROLE_CHANGED), LegFailure.fromHttp(403, "https://conspect.studio/problems/role-changed"))
+        assertNull(LegFailure.fromHttp(503, "https://conspect.studio/problems/account-grants-unavailable").hold)
+        assertNull(LegFailure.fromHttp(409, "https://conspect.studio/problems/engine-offline").hold)
     }
 
     @Test fun rejectedOrExpiredTicketRedialsWithAFreshLeaseNotAHold() {

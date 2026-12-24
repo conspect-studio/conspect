@@ -76,7 +76,9 @@ class RecoveryTableTest {
         "proxy 403" to LegFailure.fromHttp(403),
         "proxy 422" to LegFailure.fromHttp(422),
         "session 401" to LegFailure.fromHttp(401),
-        "session 403 (engine)" to LegFailure.fromHttp(403, "https://conspect.studio/problems/forbidden"),
+        "unnamed 403 (engine)" to LegFailure.fromHttp(403, "https://conspect.studio/problems/forbidden"),
+        "grants unavailable" to LegFailure.fromHttp(503, "https://conspect.studio/problems/account-grants-unavailable"),
+        "engine offline" to LegFailure.fromHttp(409, "https://conspect.studio/problems/engine-offline"),
         "session ended 410" to LegFailure.fromHttp(410),
         "moq unavailable" to LegFailure.fromHttp(503, "https://conspect.studio/problems/moq-unavailable"),
         "unknown end reason" to LegFailure.fromHttp(403, "https://conspect.studio/problems/something-new"),
@@ -138,6 +140,24 @@ class RecoveryTableTest {
         w.run(5 * 60_000L)
         assertTrue(w.legs.values.all { it.state is LegState.Live })
         assertFalse(Notice.SignInNeeded in w.sup.notices)
+    }
+
+    @Test fun refusedRefreshWhileTheEngineSessionIsHealthyNeverTouchesMedia() {
+        val w = World(faultUntilMs = 0, fault = { _, _ -> null })
+        w.start()
+        w.run(10_000)
+        val before = w.legs.mapValues { it.value.state }
+        assertTrue(before.values.all { it is LegState.Live })
+        w.sup(SupEvent.RefreshRefused(w.now))
+        assertTrue(Notice.SignInNeeded in w.sup.notices)
+        w.run(60 * 60_000L)
+        // Not one state change on either leg: no teardown, no redial, no pause.
+        assertEquals(before, w.legs.mapValues { it.value.state })
+        assertEquals(listOf(50L), w.publishLiveAt)
+        assertEquals(0, w.reconfigures)
+        w.sup(SupEvent.SignedIn(w.now))
+        assertFalse(Notice.SignInNeeded in w.sup.notices)
+        assertEquals(before, w.legs.mapValues { it.value.state })
     }
 
     @Test fun backendUnreachableRetriesRenewalForEver() {

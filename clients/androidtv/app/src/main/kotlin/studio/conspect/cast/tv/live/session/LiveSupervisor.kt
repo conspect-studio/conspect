@@ -5,9 +5,10 @@ package studio.conspect.cast.tv.live.session
  * ends a broadcast). Pure and single-threaded like [LegMachine]: the owner (the live service) posts [SupEvent]s and
  * performs the [SupEffect]s. The legs redial ordinary failures themselves; this handles what a redial cannot:
  *
- * - [HoldKind.SESSION] (session refused or ended): get a fresh grant with the refresh token and open a new session,
- *   with backoff for ever while the backend is unreachable, and keep retrying the engine meanwhile. Only a refused
- *   refresh token needs the user (sign in again); the engine keeps being retried while it is outstanding.
+ * - [HoldKind.SESSION] (the engine does not know our token, or an unnamed 410): get a fresh grant and open a new
+ *   session, with backoff for ever while the backend is unreachable, and keep retrying the engine meanwhile. A refused
+ *   refresh token (invalid_grant) is only a notice ("Sign in again"): it never stops or pauses a leg that is sending,
+ *   and a held leg keeps being retried against the engine while it is outstanding.
  * - [HoldKind.ENCODING] on publish: step down the video ladder (Baseline at each rung, best first), then audio only
  *   while video is retried every [videoRetryMs]; if nothing works, retry the whole ladder every [heldRetryMs].
  *   On the return leg: retry every [heldRetryMs] (the decoder or stream may recover).
@@ -36,6 +37,9 @@ internal sealed class SupEvent {
     data class LegLive(val leg: LegId, val nowMs: Long) : SupEvent()
     data class Renewed(val outcome: RenewOutcome, val nowMs: Long, val person: PersonReason? = null) : SupEvent()
     data class SignedIn(val nowMs: Long) : SupEvent()
+    /** The OAuth refresh token was refused (invalid_grant) by the account's own refresh, independent of the engine:
+     *  a notice only. Draft 3: the engine session outlives sign-in, so nothing sending is touched. */
+    data class RefreshRefused(val nowMs: Long) : SupEvent()
     data class PersonDecided(val leg: LegId, val nowMs: Long) : SupEvent()
     data class Tick(val nowMs: Long) : SupEvent()
 }
@@ -97,7 +101,8 @@ internal class LiveSupervisor(
             emptyList()
         }
         is SupEvent.Renewed -> renewed(e)
-        is SupEvent.SignedIn -> { signInNeeded = false; renew() }
+        is SupEvent.SignedIn -> { signInNeeded = false; if (sessionHeld().isNotEmpty() && !renewing) renew() else emptyList() }
+        is SupEvent.RefreshRefused -> { signInNeeded = true; emptyList() }
         is SupEvent.PersonDecided -> if (person.remove(e.leg) != null) {
             held.remove(e.leg); listOf(SupEffect.Resume(e.leg))
         } else emptyList()

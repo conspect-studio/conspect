@@ -29,7 +29,7 @@ internal sealed class LegFailure {
     /** A 403/422 without the engine's problem type (a proxy, a deploy in progress): not trusted as final. Retried
      *  slowly; shown to the user only once confirmed repeatedly ([TransportPolicy.refusalConfirmed]). */
     data class Refused(val status: Int) : LegFailure()
-    /** The engine session itself was refused (401 on its own endpoint, 403 with the engine's problem type). */
+    /** The engine does not know our session token (401 on its own endpoint): a new grant (draft 3). */
     data class SessionAuth(val status: Int) : LegFailure()
     /** 410 session-ended. */
     data object SessionEnded : LegFailure()
@@ -47,10 +47,9 @@ internal sealed class LegFailure {
     }
 
     companion object {
-        /** Stable problem-type suffixes for human decisions. Anything else is transient. */
-        private val PERSON = mapOf(
-            "taken-over" to PersonReason.TAKEN_OVER, "operator-ended" to PersonReason.OPERATOR_ENDED,
-            "member-removed" to PersonReason.MEMBER_REMOVED, "engine-unlinked" to PersonReason.ENGINE_UNLINKED)
+        /** Stable problem-type suffixes for human decisions (account-engines-2 draft 3, moq-ingest). Anything else is
+         *  transient. */
+        private val PERSON = PersonReason.entries.associateBy { it.code }
 
         fun personFrom(problemType: String?): PersonReason? =
             problemType?.substringAfterLast('/')?.let { PERSON[it] }
@@ -61,7 +60,8 @@ internal sealed class LegFailure {
             val engine = problemType != null // problem+json with a type: the engine answered, not a proxy
             return when {
                 status == 401 -> SessionAuth(401)
-                status == 403 -> if (engine) SessionAuth(403) else Refused(403)
+                // Draft 3: an unnamed 403 is transient (proxy, deploy, a role check in flight); named ones returned above.
+                status == 403 -> Refused(403)
                 status == 410 -> SessionEnded
                 status == 409 || status == 429 -> Busy(status, retryAfterMs)
                 status == 503 && problemType?.contains("capacity") == true -> Busy(status, retryAfterMs)
@@ -77,9 +77,14 @@ internal sealed class LegFailure {
 
 internal enum class HoldKind { SESSION, ENCODING, PERSON }
 
-/** Human decisions. Each needs a distinct reason code from the engine or backend (asked of moq-ingest and
- *  account-engines-2); an unknown reason is transient. */
-internal enum class PersonReason { TAKEN_OVER, OPERATOR_ENDED, MEMBER_REMOVED, ENGINE_UNLINKED }
+/** Human decisions, each a distinct `…/problems/<code>` from the engine or backend (draft 3: usually a 410; role-changed
+ *  is a 403 on connect). An unknown reason is transient. */
+internal enum class PersonReason(val code: String) {
+    TAKEN_OVER("taken-over"), OPERATOR_ENDED("operator-ended"), MEMBER_REMOVED("member-removed"),
+    /** Only as a refusal (403/410): the user lost the right to send. A promotion is never a refusal, so never this. */
+    ROLE_CHANGED("role-changed"), ENGINE_UNLINKED("engine-unlinked"), USER_STOPPED("user-stopped"),
+    ORGANISATION_ENDED("organisation-ended"), ACCOUNT_ENDED("account-ended"),
+}
 
 internal sealed class Next {
     data class Retry(val transport: Transport, val delayMs: Long, val attempt: Int) : Next()
@@ -192,19 +197,19 @@ internal data class LeaseTimer(val requestStartedMs: Long, val expiresInMs: Long
 }
 
 /**
- * Engine session refresh (connect contract draft 3): ask the backend for a fresh grant 15 minutes before `endsAt`,
- * retrying every 60 s for as long as it fails. `endsAt` no longer ends a running session (draft 3), so attempts go on
- * past it; the warning shows only after a real failed attempt.
+ * Connect contract draft 3 (account-engines-2): `sessionEndsAt` no longer ends a running session; it only limits
+ * starting something new. The same ces1 token stays valid for redial while the session lives (including a grace of at
+ * least an hour after transport loss, and across engine restarts). A new grant opens a new engine session, which for
+ * the same object is a takeover, so a new grant is fetched ONLY when [needsNewGrant] says so.
  */
-internal class SessionHandover(private val endsAtMs: Long, private val leadMs: Long = 15 * 60_000L,
-    private val retryMs: Long = 60_000L) {
-    private var nextAttemptMs = endsAtMs - leadMs
-    var failures = 0
-        private set
+internal object GrantRule {
+    enum class Why { NEW_OBJECT_OR_OPERATION, UNKNOWN_TOKEN, SESSION_ENDED }
 
-    fun due(nowMs: Long): Boolean = nowMs >= nextAttemptMs
-    fun attemptFailed(nowMs: Long) { failures++; nextAttemptMs = nowMs + retryMs }
-    fun msLeft(nowMs: Long): Long = (endsAtMs - nowMs).coerceAtLeast(0)
-    /** The UI shows the warning only after a real failed attempt, never for a refresh that simply has not run. */
-    fun warn(nowMs: Long): Boolean = failures > 0
+    /** [unknownToken]: the engine answered 401 to our ces1. [sessionEnded]: an unnamed 410. */
+    fun needsNewGrant(startingSomethingNew: Boolean, unknownToken: Boolean, sessionEnded: Boolean): Why? = when {
+        startingSomethingNew -> Why.NEW_OBJECT_OR_OPERATION
+        unknownToken -> Why.UNKNOWN_TOKEN
+        sessionEnded -> Why.SESSION_ENDED
+        else -> null
+    }
 }
