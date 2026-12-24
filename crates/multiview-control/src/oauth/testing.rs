@@ -96,3 +96,42 @@ pub(crate) fn pending() -> Pending {
         expires_at: Duration::MAX,
     }
 }
+
+/// A fetcher serving fixed documents.
+pub(crate) struct Documents {
+    entries: HashMap<String, String>,
+    fetched: AtomicU64,
+}
+
+impl Documents {
+    pub(crate) fn one(url: &str, body: String) -> Self {
+        Self {
+            entries: HashMap::from([(url.to_owned(), body)]),
+            fetched: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.fetched.load(Ordering::SeqCst)
+    }
+}
+
+impl super::client::Fetcher for Documents {
+    fn fetch<'a>(
+        &'a self,
+        url: &'a url::Url,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<u8>, super::client::Unverified>>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.fetched.fetch_add(1, Ordering::SeqCst);
+        let body = self.entries.get(url.as_str()).cloned();
+        Box::pin(async move {
+            body.map(String::into_bytes)
+                .ok_or(super::client::Unverified("no such document"))
+        })
+    }
+}

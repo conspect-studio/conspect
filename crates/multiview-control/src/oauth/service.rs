@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::client::Fetcher;
 use super::flow::{Flow, Pending, Redemption, PENDING_TTL};
 use super::limits::IpLimits;
 use super::secret::{Digest, GrantId};
@@ -65,6 +66,7 @@ pub enum CodeRefused {
 pub struct OAuth {
     dir: PathBuf,
     parents: Arc<dyn Parents>,
+    fetcher: Arc<dyn Fetcher>,
     clock: Arc<dyn Clock>,
     table: RwLock<Table>,
     /// Serialises changes. True when the file may differ from `table`.
@@ -92,6 +94,7 @@ impl OAuth {
         dir: PathBuf,
         mut table: Table,
         parents: Arc<dyn Parents>,
+        fetcher: Arc<dyn Fetcher>,
         clock: Arc<dyn Clock>,
     ) -> Result<(Arc<Self>, usize), OAuthError> {
         let dropped = table.reconcile(parents.as_ref(), clock.unix()).len();
@@ -101,6 +104,7 @@ impl OAuth {
         let service = Self {
             dir,
             parents,
+            fetcher,
             clock,
             table: RwLock::new(table),
             writer: tokio::sync::Mutex::new(false),
@@ -108,6 +112,10 @@ impl OAuth {
             limits: IpLimits::default(),
         };
         Ok((Arc::new(service), dropped))
+    }
+
+    pub(crate) fn fetcher(&self) -> &dyn Fetcher {
+        self.fetcher.as_ref()
     }
 
     fn table(&self) -> RwLockReadGuard<'_, Table> {
@@ -267,11 +275,7 @@ impl OAuth {
             let current = self
                 .change(move |_, table| {
                     let current = table.close_retry(&token);
-                    let change = if current {
-                        Change::Grant
-                    } else {
-                        Change::None
-                    };
+                    let change = if current { Change::Grant } else { Change::None };
                     Ok((current, change))
                 })
                 .await?;

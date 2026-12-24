@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use std::path::Path;
 
-use super::super::testing::{pending, Keys, TestClock, CLIENT, REDIRECT, RESOURCE, VERIFIER};
+use super::super::testing::{
+    pending, Documents, Keys, TestClock, CLIENT, REDIRECT, RESOURCE, VERIFIER,
+};
 use super::*;
 use crate::auth::Role;
 
@@ -15,7 +17,14 @@ struct Fixture {
 
 fn start(dir: &Path, keys: &Arc<Keys>, clock: &Arc<TestClock>) -> (Arc<OAuth>, usize) {
     let table = store::load(dir).unwrap();
-    OAuth::start(dir.to_owned(), table, keys.clone(), clock.clone()).unwrap()
+    OAuth::start(
+        dir.to_owned(),
+        table,
+        keys.clone(),
+        Arc::new(Documents::one("", String::new())),
+        clock.clone(),
+    )
+    .unwrap()
 }
 
 impl Fixture {

@@ -5,6 +5,9 @@
 //! * `flow`: pending requests and one-time codes, in memory only.
 //! * `store`: the private grant file.
 //! * [`service`]: serialised, durable changes and everything above together.
+//! * [`client`]: client metadata documents and the fetcher seam. The guarded
+//!   HTTPS fetcher needs the `catalogue` feature (every release preset has it);
+//!   without it sign-in stays off.
 //! * [`redirect`]: which redirect URIs are allowed, and the answer URL.
 //! * `limits`: per-IP limits.
 //!
@@ -13,6 +16,9 @@
 //! clock (invariants 1 and 10). No error, log line or `Debug` output carries
 //! a key, code, token, verifier or `state`.
 
+pub mod client;
+#[cfg(feature = "catalogue")]
+pub mod fetch;
 mod flow;
 mod limits;
 pub mod redirect;

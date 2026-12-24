@@ -152,6 +152,8 @@ impl Grant {
 pub struct Issued {
     /// The grant the pair belongs to.
     pub grant: GrantId,
+    /// The key the operator signed in with.
+    pub parent_key_id: String,
     /// Access token.
     pub access: String,
     /// Refresh token.
@@ -320,9 +322,11 @@ impl Table {
         };
         let expires_in = grant.push_access(Digest::of(&access), now);
         let scope = grant.access;
+        let parent_key_id = grant.parent_key_id.clone();
         self.grants.push(grant);
         Ok(Issued {
             grant: id,
+            parent_key_id,
             access,
             refresh,
             expires_in,
@@ -390,6 +394,7 @@ impl Table {
         let expires_in = grant.push_access(Digest::of(&access), now);
         Ok(Ok(Issued {
             grant: id,
+            parent_key_id: grant.parent_key_id.clone(),
             access,
             refresh,
             expires_in,

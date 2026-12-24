@@ -51,9 +51,16 @@ fn is_loopback(url: &Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
 }
 
-fn without_port(mut url: Url) -> Option<Url> {
-    url.set_port(None).ok()?;
-    Some(url)
+/// A loopback URI's text without its port: everything else must match exactly.
+fn without_port(text: &str) -> Option<(String, &str)> {
+    let url = strict_url(text)?;
+    let start = format!("{}://{}", url.scheme(), url.host_str()?);
+    let rest = text.strip_prefix(&start)?;
+    let rest = match rest.strip_prefix(':') {
+        Some(rest) => rest.trim_start_matches(|c: char| c.is_ascii_digit()),
+        None => rest,
+    };
+    Some((start, rest))
 }
 
 impl Redirect {
@@ -74,11 +81,7 @@ impl Redirect {
         };
         let any_port = local && url.scheme() == "http";
         let matches = registered.iter().any(|entry| {
-            entry == requested
-                || (any_port
-                    && strict_url(entry)
-                        .and_then(without_port)
-                        .is_some_and(|entry| without_port(url.clone()) == Some(entry)))
+            entry == requested || (any_port && without_port(entry) == without_port(requested))
         });
         (allowed && matches).then(|| Self {
             requested: requested.to_owned(),
@@ -192,6 +195,7 @@ mod tests {
                 "http://localhost/callback",
             ),
             ("http://127.0.0.1:1/cb", "http://localhost/cb"),
+            ("http://localhost:1", "http://localhost/"),
             ("https://localhost:2/cb", "https://localhost:1/cb"),
             ("https://app.example:2/cb", "https://app.example/cb"),
         ] {
