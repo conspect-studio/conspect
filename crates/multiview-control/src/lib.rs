@@ -88,6 +88,9 @@ pub mod moq;
 pub mod moq_provider;
 #[cfg(feature = "moq-transport")]
 pub mod moq_startup;
+/// `MoQ` ingest admission: Bearer credential → lease with a single-use ticket.
+#[cfg(feature = "moq-transport")]
+pub mod moq_publish;
 pub mod nmos;
 pub mod notify;
 pub mod output_routing;
@@ -123,6 +126,8 @@ pub mod tally_ingest;
 pub mod tally_state;
 pub mod telemetry_consent;
 pub mod tls_api;
+/// `MoQ` ingest lease wire types + `OpenAPI` stubs (handlers: `routes::moq_publish`).
+pub mod moq_publish_api;
 #[cfg(all(feature = "acme", unix))]
 pub mod tls_setup;
 pub(crate) mod typed_resources;

@@ -2905,6 +2905,11 @@ pub struct Pipeline {
     /// under `webrtc-native`.
     #[cfg(feature = "webrtc-native")]
     webrtc_registry: crate::webrtc_ingest::WhipRegistry,
+    /// The `MoQ` ingest hub (docs/architecture/moq-ingest.md): one per run,
+    /// holding every `moq` source's leases and live publisher. The run wiring
+    /// hands it to the front door's `MoqWt` and the control plane.
+    #[cfg(feature = "moq-output")]
+    moq_ingest: Arc<multiview_moq::ingest::IngestHub>,
     /// The shared WebRTC **output** egress rendezvous (ADR-0049): one
     /// [`EgressFeed`](multiview_webrtc::egress::EgressFeed) per `webrtc`/`whip_push`
     /// output, fed the encode-once program AUs by that output's
@@ -3294,6 +3299,13 @@ struct IngestPlan {
     /// off / not a webrtc source. Only under `webrtc-native`.
     #[cfg(feature = "webrtc-native")]
     webrtc_audio_store: Option<Arc<multiview_audio::store::AudioStore>>,
+    /// The `MoQ` ingest hub a `moq` source's [`drive_moq`] takes its publisher
+    /// from (docs/architecture/moq-ingest.md). `None` for other kinds.
+    #[cfg(feature = "moq-output")]
+    moq_ingest: Option<Arc<multiview_moq::ingest::IngestHub>>,
+    /// The `AudioStore` a `moq` source's decoded mic audio is published into.
+    #[cfg(feature = "moq-output")]
+    moq_audio_store: Option<Arc<multiview_audio::store::AudioStore>>,
     /// The `[system.ndi] accept_license` flag for this run (ADR-0008 §7.5),
     /// stamped from `config.system` in [`Pipeline::build`]. Defaults to `false`
     /// (declined): an NDI source is refused (`ndi_unlicensed`) and never starts
@@ -4004,6 +4016,36 @@ impl Pipeline {
             }
         }
 
+        // `MoQ` ingest (docs/architecture/moq-ingest.md): one hub over every
+        // `moq` source; each plan gets it (and, accepting audio, a fresh store
+        // that joins the program bus below).
+        #[cfg(feature = "moq-output")]
+        let moq_ingest = {
+            let policies = config
+                .sources
+                .iter()
+                .filter_map(|source| match &source.kind {
+                    SourceKind::Moq { audio, .. } => Some((
+                        source.id.clone(),
+                        multiview_moq::ingest::SourcePolicy { audio: *audio },
+                    )),
+                    _ => None,
+                })
+                .collect();
+            Arc::new(multiview_moq::ingest::IngestHub::new(policies))
+        };
+        #[cfg(feature = "moq-output")]
+        for plan in &mut ingest_plans {
+            if let SourceLocation::Moq { audio } = &plan.location {
+                plan.moq_ingest = Some(Arc::clone(&moq_ingest));
+                if *audio {
+                    let store = crate::audio::new_store();
+                    audio_stores.insert(plan.id.clone(), Arc::clone(&store));
+                    plan.moq_audio_store = Some(store);
+                }
+            }
+        }
+
         let nosignal_card =
             Nv12Image::solid(config.canvas.width, config.canvas.height, 16, 128, 128, tag)
                 .map_err(|e| PipelineError::Engine(e.to_string()))?;
@@ -4431,6 +4473,8 @@ impl Pipeline {
             booted_players: Arc::new(booted_players),
             #[cfg(feature = "webrtc-native")]
             webrtc_registry,
+            #[cfg(feature = "moq-output")]
+            moq_ingest,
             #[cfg(feature = "webrtc-native")]
             egress_registry,
             audio_stores,
@@ -5392,6 +5436,13 @@ impl Pipeline {
     #[must_use]
     pub fn webrtc_registry(&self) -> crate::webrtc_ingest::WhipRegistry {
         self.webrtc_registry.clone()
+    }
+
+    /// The `MoQ` ingest hub for the front door and the control plane.
+    #[cfg(feature = "moq-output")]
+    #[must_use]
+    pub fn moq_ingest(&self) -> Arc<multiview_moq::ingest::IngestHub> {
+        Arc::clone(&self.moq_ingest)
     }
 
     /// The shared WebRTC **output** egress rendezvous (ADR-0049). The run wiring
@@ -17951,6 +18002,17 @@ fn ingest_plan_for(
                     .to_owned(),
             });
         }
+        // A `MoQ` ingest source (docs/architecture/moq-ingest.md): a publisher
+        // pushes to the front door, so `live` and nothing to dial.
+        #[cfg(feature = "moq-output")]
+        SourceKind::Moq { audio, .. } => (SourceLocation::Moq { audio: *audio }, true),
+        #[cfg(not(feature = "moq-output"))]
+        SourceKind::Moq { .. } => {
+            return Err(PipelineError::Ingest {
+                id: source.id.clone(),
+                reason: "MoQ ingest requires the `moq-output` feature (off by default)".to_owned(),
+            });
+        }
         // ADR-M012: a media-player source never opens anything; the build
         // aliases it to its player's store (`bind_media_player_sources`) and the
         // control drain does the same live. Reaching here is a wiring bug.
@@ -18013,6 +18075,10 @@ fn ingest_plan_for(
         webrtc_registry: None,
         #[cfg(feature = "webrtc-native")]
         webrtc_audio_store: None,
+        #[cfg(feature = "moq-output")]
+        moq_ingest: None,
+        #[cfg(feature = "moq-output")]
+        moq_audio_store: None,
         // Declined by default; the NDI license acceptance (ADR-0008 §7.5) is
         // stamped from `config.system` after build (like `cuda_ordinal`), so an
         // NDI source is refused (`ndi_unlicensed`) until the operator accepts.
@@ -18426,6 +18492,14 @@ fn build_media_player_boot_with_state(
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
+        #[cfg(feature = "moq-output")]
+        moq_ingest: None,
+        #[cfg(feature = "moq-output")]
+        moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -18896,6 +18970,13 @@ fn open_device_bounded_with<T: Send + 'static>(
 
 /// Where a source's media lives.
 enum SourceLocation {
+    /// A `MoQ` ingest source (docs/architecture/moq-ingest.md): a publisher
+    /// pushes to the front door; nothing to dial.
+    #[cfg(feature = "moq-output")]
+    Moq {
+        /// Accept the publisher's audio.
+        audio: bool,
+    },
     /// A local filesystem path.
     Path(PathBuf),
     /// A libav-openable URL (rtsp/hls/ts/srt/rtmp).
@@ -19095,6 +19176,8 @@ fn ingest_open_options(location: &SourceLocation) -> ffmpeg::Dictionary<'static>
         // loop decodes per-packet), so it gets no libav open options.
         #[cfg(feature = "webrtc-native")]
         SourceLocation::Webrtc { .. } => false,
+        #[cfg(feature = "moq-output")]
+        SourceLocation::Moq { .. } => false,
         SourceLocation::Path(_) | SourceLocation::Synthetic(_) | SourceLocation::Device { .. } => {
             false
         }
@@ -19161,6 +19244,8 @@ fn is_hls_location(location: &SourceLocation) -> bool {
         // WHIP ingest opens no libav input, so it is never an HLS master.
         #[cfg(feature = "webrtc-native")]
         SourceLocation::Webrtc { .. } => return false,
+        #[cfg(feature = "moq-output")]
+        SourceLocation::Moq { .. } => return false,
         SourceLocation::Synthetic(_) | SourceLocation::Device { .. } => return false,
     };
     // An `.m3u8` (with or without a query string) is an HLS playlist.
@@ -20846,6 +20931,22 @@ fn ingest_loop(plan: &IngestPlan, stop: &Arc<AtomicBool>) {
         drive_webrtc(plan, *audio, stop);
         return;
     }
+    // `MoQ` ingest: a publisher pushes to the front door; the drive loop takes
+    // it from the hub and decodes its bounded ring (docs/architecture/moq-ingest.md).
+    #[cfg(feature = "moq-output")]
+    if let SourceLocation::Moq { .. } = &plan.location {
+        crate::moq_ingest::drive_moq(&crate::moq_ingest::MoqDrive {
+            id: &plan.id,
+            hub: plan.moq_ingest.as_deref(),
+            audio: plan.moq_audio_store.as_deref(),
+            store: &plan.store,
+            tile_w: plan.tile_w,
+            tile_h: plan.tile_h,
+            cadence: plan.cadence,
+            lifecycle: plan.lifecycle,
+        }, stop);
+        return;
+    }
     // NDI ingest is a host-memory receive that bypasses libav: route it to its own
     // supervised drive loop (over `multiview-input`'s runtime-loaded receive seam),
     // not `open_and_stream`. Like every ingest path it only writes the last-good
@@ -22282,6 +22383,10 @@ fn open_and_stream(
         #[cfg(feature = "webrtc-native")]
         SourceLocation::Webrtc { .. } => {
             return Err("webrtc source has no libav media to open".to_owned());
+        }
+        #[cfg(feature = "moq-output")]
+        SourceLocation::Moq { .. } => {
+            return Err("moq source has no libav media to open".to_owned());
         }
     };
 
@@ -30206,6 +30311,14 @@ mod media_player_loop_tests {
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
+        #[cfg(feature = "moq-output")]
+        moq_ingest: None,
+        #[cfg(feature = "moq-output")]
+        moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -30381,6 +30494,14 @@ mod media_player_loop_tests {
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
+        #[cfg(feature = "moq-output")]
+        moq_ingest: None,
+        #[cfg(feature = "moq-output")]
+        moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -30500,6 +30621,14 @@ mod media_player_loop_tests {
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
+        #[cfg(feature = "moq-output")]
+        moq_ingest: None,
+        #[cfg(feature = "moq-output")]
+        moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]

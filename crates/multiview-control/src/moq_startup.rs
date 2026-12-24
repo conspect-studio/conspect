@@ -296,7 +296,12 @@ pub struct MoqWt {
     runtime: Arc<multiview_moq::provider::Runtime>,
     protocols: [&'static str; 1],
     peers: Option<multiview_moq::provider::PeerHook>,
+    ingest: Option<Arc<multiview_moq::ingest::IngestHub>>,
+    grants: Option<crate::moq_publish::SharedPublishGrants>,
 }
+
+/// The admission token of a `/moq/ingest/{id}` CONNECT.
+struct IngestToken(multiview_moq::ingest::IngestClaim);
 
 impl std::fmt::Debug for MoqWt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -324,8 +329,30 @@ impl MoqWt {
             runtime,
             protocols: [protocol],
             peers,
+            ingest: None,
+            grants: None,
         })
     }
+
+    /// Also admit publishers: a CONNECT to `/moq/ingest/{source_id}?ticket=`
+    /// claims an [`IngestHub`](multiview_moq::ingest::IngestHub) lease ticket.
+    /// `grants` binds account-session publishers so a revoke ends them live.
+    #[must_use]
+    pub fn with_ingest(
+        mut self,
+        hub: Arc<multiview_moq::ingest::IngestHub>,
+        grants: Option<crate::moq_publish::SharedPublishGrants>,
+    ) -> Self {
+        self.ingest = Some(hub);
+        self.grants = grants;
+        self
+    }
+}
+
+/// The source id of an ingest CONNECT path (`/moq/ingest/{id}`), if it is one.
+fn ingest_source(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/moq/ingest/")?.trim_end_matches('/');
+    (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
 impl multiview_h3::WtHandler for MoqWt {
@@ -335,6 +362,31 @@ impl multiview_h3::WtHandler for MoqWt {
         _peer: SocketAddr,
     ) -> Result<multiview_h3::AdmitToken, axum::http::StatusCode> {
         use multiview_moq::provider::ClaimReject;
+        if let Some(source) = ingest_source(req.uri.path()) {
+            use multiview_moq::ingest::IngestClaimReject;
+            let Some(hub) = self.ingest.as_ref() else {
+                return Err(axum::http::StatusCode::NOT_FOUND);
+            };
+            let claim = hub.claim(source, req.uri.query()).map_err(|e| match e {
+                IngestClaimReject::Unauthorized => axum::http::StatusCode::UNAUTHORIZED,
+                IngestClaimReject::Forbidden => axum::http::StatusCode::FORBIDDEN,
+                IngestClaimReject::Conflict => axum::http::StatusCode::CONFLICT,
+                IngestClaimReject::Capacity => axum::http::StatusCode::TOO_MANY_REQUESTS,
+            })?;
+            // An account session's revoke must end the live transport: bind
+            // the closer now, before the 200. A refused bind ends the claim.
+            if let Some(grant_id) = claim.grant_id() {
+                let bound = self
+                    .grants
+                    .as_ref()
+                    .is_some_and(|g| g.bind_session(grant_id, claim.closer()));
+                if !bound {
+                    claim.refuse();
+                    return Err(axum::http::StatusCode::FORBIDDEN);
+                }
+            }
+            return Ok(Box::new(IngestToken(claim)));
+        }
         match self.runtime.claim_ticket(req.uri.query()) {
             Ok(claim) => Ok(Box::new(claim)),
             Err(ClaimReject::Unauthorized) => Err(axum::http::StatusCode::UNAUTHORIZED),
@@ -352,6 +404,19 @@ impl multiview_h3::WtHandler for MoqWt {
     ) -> multiview_h3::BoxFuture<'static, ()> {
         let runtime = Arc::clone(&self.runtime);
         let peers = self.peers.clone();
+        let token = match token.downcast::<IngestToken>() {
+            Ok(ingest) => {
+                let hub = self.ingest.clone();
+                let versions = runtime.session_versions();
+                return Box::pin(async move {
+                    let (Some(hub), Ok(versions)) = (hub, versions) else {
+                        return;
+                    };
+                    hub.serve_webtransport(ingest.0, session, versions).await;
+                });
+            }
+            Err(token) => token,
+        };
         Box::pin(async move {
             let Ok(claim) = token.downcast::<multiview_moq::provider::Claim>() else {
                 return;

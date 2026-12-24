@@ -297,6 +297,9 @@ pub mod exit_watchdog;
 /// Existing encoded output conversion and authorized MoQ family adapter.
 #[cfg(feature = "moq-output")]
 pub mod moq_outputs;
+/// The `MoQ` ingest drive loop (docs/architecture/moq-ingest.md).
+#[cfg(feature = "moq-output")]
+pub(crate) mod moq_ingest;
 /// Output routing take state machine and live encoders (ADR-0108 slice 1).
 #[cfg(feature = "ffmpeg")]
 pub mod output_routing;
@@ -462,6 +465,8 @@ pub mod me_layouts;
 pub mod nv12_blit;
 /// Pure-integer fit maths for per-output formats (#342).
 pub mod output_fit;
+/// Upright, contained placement of a contributed (phone) picture in its tile.
+pub mod upright_fit;
 /// The `routing-aux` thread: routed feeds (ADR-0108 slices 1 and 3).
 pub mod routing_aux;
 /// Subtitle slots on outputs (slice F #345): the off-clock cue sampler that

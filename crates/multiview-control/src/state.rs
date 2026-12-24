@@ -948,6 +948,14 @@ pub struct AppState {
     pub whep: crate::preview::SharedWhep,
     /// Finite, authorized `MoQ` subscriptions; unavailable until a provider is wired.
     pub moq: Arc<crate::moq::MoqRegistry>,
+    /// `MoQ` ingest (`kind = "moq"` sources): the hub + lease base URL. `None`
+    /// ⇒ the publish routes answer `503`.
+    #[cfg(feature = "moq-transport")]
+    pub moq_ingest: Option<crate::moq_publish::MoqIngest>,
+    /// The account engine seam for `ces1.` publish credentials. `None` ⇒
+    /// only API keys and source tokens lease.
+    #[cfg(feature = "moq-transport")]
+    pub publish_grants: Option<crate::moq_publish::SharedPublishGrants>,
     /// Optional durable Cloudflare management provider, independent of media admission.
     pub cloudflare: Option<Arc<dyn crate::routes::cloudflare::CloudflareManagement>>,
     /// The front-door certificate context (ADR-0107 section 5a): the ACME
@@ -1278,6 +1286,10 @@ impl AppState {
             automation: None,
             whep: crate::preview::no_whep(),
             moq: Arc::new(crate::moq::MoqRegistry::default()),
+            #[cfg(feature = "moq-transport")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-transport")]
+            publish_grants: None,
             #[allow(clippy::default_constructed_unit_structs)] // unit on non-unix
             web_capture: crate::web_capture::Provider::default(),
             player_load: Arc::new(crate::player_load::UnavailablePlayerLoad),
@@ -1859,6 +1871,22 @@ impl AppState {
     #[must_use]
     pub fn with_moq(mut self, moq: Arc<crate::moq::MoqRegistry>) -> Self {
         self.moq = moq;
+        self
+    }
+
+    /// Install `MoQ` ingest (the hub + lease base URL).
+    #[cfg(feature = "moq-transport")]
+    #[must_use]
+    pub fn with_moq_ingest(mut self, ingest: crate::moq_publish::MoqIngest) -> Self {
+        self.moq_ingest = Some(ingest);
+        self
+    }
+
+    /// Install the account engine seam for `ces1.` publish credentials.
+    #[cfg(feature = "moq-transport")]
+    #[must_use]
+    pub fn with_publish_grants(mut self, grants: crate::moq_publish::SharedPublishGrants) -> Self {
+        self.publish_grants = Some(grants);
         self
     }
 

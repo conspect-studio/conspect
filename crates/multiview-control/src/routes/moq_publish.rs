@@ -1,0 +1,224 @@
+//! `MoQ` ingest lease routes under `/api/v1/sources/{id}/moq-publish`.
+//!
+//! * `POST` exchanges an `Authorization: Bearer` credential for a lease whose
+//!   `url` carries a short-lived single-use ticket (the only thing the QUIC
+//!   CONNECT accepts).
+//! * `GET …/{lease_id}` returns the publish status (media confirmation).
+//! * `DELETE …/{lease_id}?generation=` ends the lease and its live session.
+//!
+//! Every route authorizes the credential against THIS source id before
+//! touching the hub (BOLA). Errors are RFC 9457 problems. The ticket appears
+//! only in the `201` body and is never logged.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use multiview_moq::ingest::{EndReason, LeaseReject};
+
+pub use crate::moq_publish_api::{
+    MoqPublishLease, MoqPublishReceiving, MoqPublishRevoked, MoqPublishStatus, MoqPublishTracks,
+};
+use crate::moq_publish::{self, CredentialReject, MoqIngest};
+use crate::problem::Problem;
+use crate::state::AppState;
+
+#[derive(serde::Deserialize)]
+pub(crate) struct GenerationQuery {
+    generation: u64,
+}
+
+fn base(source_id: &str) -> String {
+    format!("/api/v1/sources/{source_id}/moq-publish")
+}
+
+fn unavailable(source_id: &str) -> Response {
+    Problem::new(503, "moq-unavailable", "MoQ ingest unavailable")
+        .with_detail("this engine has no MoQ ingest endpoint wired")
+        .with_instance(base(source_id))
+        .into_response()
+}
+
+fn credential_problem(source_id: &str, reject: CredentialReject) -> Response {
+    match reject {
+        CredentialReject::Unauthorized => {
+            let mut response = Problem::new(401, "unauthorized", "Authentication required")
+                .with_detail("a MoQ publish lease requires an engine session, a Write API key or the source token")
+                .with_instance(base(source_id))
+                .into_response();
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                header::HeaderValue::from_static("Bearer"),
+            );
+            response
+        }
+        CredentialReject::Forbidden => Problem::new(403, "forbidden", "Not authorized to publish")
+            .with_detail("the presented credential may not publish to this source")
+            .with_instance(base(source_id))
+            .into_response(),
+        CredentialReject::Unavailable => Problem::new(503, "account-unavailable", "Account check unavailable")
+            .with_instance(base(source_id))
+            .into_response(),
+    }
+}
+
+fn not_found(source_id: &str) -> Response {
+    Problem::new(404, "not-found", "Not a MoQ ingest source")
+        .with_detail(format!("{source_id:?} is not a configured moq source or lease"))
+        .with_instance(base(source_id))
+        .into_response()
+}
+
+/// Authorize the request for `source_id`, or the refusal response.
+fn admit(
+    state: &AppState,
+    headers: &HeaderMap,
+    source_id: &str,
+) -> Result<(MoqIngest, multiview_moq::ingest::LeaseRequest), Response> {
+    let Some(ingest) = state.moq_ingest.clone() else {
+        return Err(unavailable(source_id));
+    };
+    let bearer = moq_publish::bearer(headers);
+    // An unknown source is 404 only for a caller that authenticates; an
+    // anonymous probe learns nothing about which sources exist.
+    if ingest.hub.policy(source_id).is_none() {
+        return Err(if bearer.is_none() && !state.auth_disabled {
+            credential_problem(source_id, CredentialReject::Unauthorized)
+        } else {
+            not_found(source_id)
+        });
+    }
+    let request = moq_publish::resolve(state, &ingest, bearer.as_deref(), source_id)
+        .map_err(|e| credential_problem(source_id, e))?;
+    Ok((ingest, request))
+}
+
+fn rfc3339(at: std::time::SystemTime) -> String {
+    let secs = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    chrono::DateTime::from_timestamp(i64::try_from(secs).unwrap_or(i64::MAX), 0)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
+}
+
+fn ms_until(at: std::time::SystemTime) -> u64 {
+    at.duration_since(std::time::SystemTime::now())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// `POST /api/v1/sources/{id}/moq-publish`: credential → lease.
+pub(crate) async fn open(
+    State(state): State<AppState>,
+    Path(source_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (ingest, request) = match admit(&state, &headers, &source_id) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    let identity_kind = request.identity.split(':').next().unwrap_or("").to_owned();
+    match ingest.hub.issue(&source_id, request) {
+        Ok(lease) => {
+            state.audit(
+                &format!("moq-publish:{identity_kind}"),
+                crate::audit::AuditAction::Command,
+                "moq-ingest",
+                &source_id,
+                Some(serde_json::json!({ "command": "publish-lease", "lease": lease.lease_id })),
+            );
+            let body = MoqPublishLease {
+                url: ingest.dial_url(&source_id, &lease.ticket),
+                lease_id: lease.lease_id.clone(),
+                generation: lease.generation,
+                broadcast: source_id.clone(),
+                protocol: ingest.protocol.clone(),
+                tracks: MoqPublishTracks {
+                    camera: lease.grants.camera,
+                    mic: lease.grants.mic,
+                },
+                ticket_expires_in_ms: u64::try_from(multiview_moq::ingest::TICKET_TTL.as_millis())
+                    .unwrap_or(u64::MAX),
+                expires_at: rfc3339(lease.expires_at),
+                expires_in_ms: ms_until(lease.expires_at),
+            };
+            (
+                StatusCode::CREATED,
+                [
+                    (header::LOCATION, format!("{}/{}", base(&source_id), lease.lease_id)),
+                    (header::CACHE_CONTROL, "no-store".to_owned()),
+                ],
+                Json(body),
+            )
+                .into_response()
+        }
+        Err(LeaseReject::NotFound) => not_found(&source_id),
+        Err(LeaseReject::Conflict) => Problem::new(409, "moq-publisher-conflict", "Another publisher is live")
+            .with_detail("a different publisher holds this source; it must end first")
+            .with_instance(base(&source_id))
+            .into_response(),
+        Err(LeaseReject::Capacity) => Problem::new(429, "moq-capacity", "Too many pending leases")
+            .with_instance(base(&source_id))
+            .into_response(),
+        Err(LeaseReject::Forbidden) => credential_problem(&source_id, CredentialReject::Forbidden),
+    }
+}
+
+/// `GET /api/v1/sources/{id}/moq-publish/{lease_id}`: publish status.
+pub(crate) async fn status(
+    State(state): State<AppState>,
+    Path((source_id, lease_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let (ingest, _) = match admit(&state, &headers, &source_id) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    let Some(s) = ingest.hub.status(&source_id, &lease_id) else {
+        return not_found(&source_id);
+    };
+    let body = MoqPublishStatus {
+        lease_id: s.lease_id,
+        generation: s.generation,
+        state: s.state.as_str(),
+        receiving: MoqPublishReceiving {
+            video: s.video,
+            audio: s.audio,
+        },
+        decoded_keyframe: s.decoded_keyframe,
+        dropped_units: s.dropped_units,
+        last_media_ms_ago: s.last_media_ms_ago,
+        tally: "unknown",
+        end_reason: s.end_reason.map(EndReason::as_str),
+        refusal: match s.end_reason {
+            Some(EndReason::Refused(r)) => Some(r.as_str()),
+            _ => None,
+        },
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+/// `DELETE /api/v1/sources/{id}/moq-publish/{lease_id}?generation=`.
+pub(crate) async fn close(
+    State(state): State<AppState>,
+    Path((source_id, lease_id)): Path<(String, String)>,
+    Query(query): Query<GenerationQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let (ingest, _) = match admit(&state, &headers, &source_id) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    if !ingest.hub.release(&source_id, &lease_id, query.generation) {
+        return not_found(&source_id);
+    }
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(MoqPublishRevoked {
+            lease_id,
+            generation: query.generation,
+            revoked: true,
+        }),
+    )
+        .into_response()
+}

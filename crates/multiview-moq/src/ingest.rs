@@ -31,9 +31,9 @@ use tokio::sync::watch;
 /// note), except where marked as a library limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IngestLimits {
-    /// Largest accepted coded width (SPS / catalog), in pixels.
+    /// Largest accepted long side (SPS / catalog), in pixels.
     pub max_width: u32,
-    /// Largest accepted coded height, in pixels (1088 = 1080p's macroblock-aligned height).
+    /// Largest accepted short side, in pixels (1088 = 1080p's macroblock-aligned height).
     pub max_height: u32,
     /// Highest accepted frame rate (catalog `framerate`, and the measured rate).
     pub max_fps: u32,
@@ -43,6 +43,16 @@ pub struct IngestLimits {
     pub max_audio_frame: usize,
     /// Largest accepted catalog, in bytes.
     pub max_catalog: usize,
+}
+
+impl IngestLimits {
+    /// Whether a `w`×`h` coded picture is within the cap in either orientation
+    /// (a portrait 1080×1920 is the landscape 1920×1080 held upright).
+    #[must_use]
+    pub const fn allows_size(&self, w: u32, h: u32) -> bool {
+        let (long, short) = if w >= h { (w, h) } else { (h, w) };
+        long <= self.max_width && short <= self.max_height
+    }
 }
 
 /// The default ingest policy: up to 1920×1088 at 60 fps (`MAX_INGEST_*`).
@@ -592,6 +602,11 @@ pub struct VideoTrack {
     pub description: Option<Bytes>,
     /// Catalog coded size, if declared.
     pub coded: Option<(u32, u32)>,
+    /// Clockwise quarter turns (0..=3) to show the picture upright (catalog
+    /// `video.rotation`); the engine rotates before fitting.
+    pub quarter_turns: u8,
+    /// Mirror horizontally after rotating (catalog `video.flip`).
+    pub flip: bool,
 }
 
 /// The accepted audio codec.
@@ -651,6 +666,19 @@ pub fn select_tracks(
     if (!videos.is_empty() && !grants.camera) || (!audios.is_empty() && !grants.mic) {
         return Err(Refusal::UngrantedTrack);
     }
+    let quarter_turns = match parsed.video.rotation {
+        None => 0,
+        Some(deg) => {
+            let turns = deg / 90.0;
+            if !deg.is_finite() || (turns - turns.round()).abs() > f64::EPSILON {
+                return Err(Refusal::UnsupportedCodec);
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            // reason: a finite whole number of turns, reduced mod 4.
+            let turns = (turns.round() as i64).rem_euclid(4);
+            u8::try_from(turns).unwrap_or(0)
+        }
+    };
     let mut tracks = Tracks::default();
     if let Some((name, config)) = videos.iter().next() {
         if !matches!(config.container, Container::Legacy) {
@@ -664,7 +692,7 @@ pub fn select_tracks(
         }
         let coded = config.coded_width.zip(config.coded_height);
         if let Some((w, h)) = coded {
-            if w > limits.max_width || h > limits.max_height {
+            if !limits.allows_size(w, h) {
                 return Err(Refusal::ResolutionTooHigh);
             }
         }
@@ -679,6 +707,8 @@ pub fn select_tracks(
             inline: h264.inline,
             description: config.description.clone(),
             coded,
+            quarter_turns,
+            flip: parsed.video.flip.unwrap_or(false),
         });
     }
     if let Some((name, config)) = audios.iter().next() {
@@ -866,7 +896,7 @@ struct HubInner {
 /// live sessions, plus the rendezvous the decode loops take publishers from.
 pub struct IngestHub {
     policies: HashMap<String, SourcePolicy>,
-    inner: Mutex<HubInner>,
+    inner: Arc<Mutex<HubInner>>,
     live_sessions: Arc<AtomicUsize>,
     limits: IngestLimits,
     shutdown: watch::Sender<bool>,
@@ -923,7 +953,7 @@ impl IngestHub {
     pub fn with_limits(policies: HashMap<String, SourcePolicy>, limits: IngestLimits) -> Self {
         Self {
             policies,
-            inner: Mutex::new(HubInner::default()),
+            inner: Arc::new(Mutex::new(HubInner::default())),
             live_sessions: Arc::new(AtomicUsize::new(0)),
             limits,
             shutdown: watch::channel(false).0,
@@ -1135,6 +1165,9 @@ impl IngestHub {
         state.publisher = None;
         let lease = &state.leases[idx];
         Ok(IngestClaim {
+            hub: Arc::clone(&self.inner),
+            live_sessions: Arc::clone(&self.live_sessions),
+            finished: AtomicBool::new(false),
             source_id: source_id.to_owned(),
             lease_id: lease.lease_id.clone(),
             grants: lease.grants,
@@ -1236,23 +1269,25 @@ impl IngestHub {
     }
 
     fn finish(&self, claim: &IngestClaim) {
-        claim.ring.close();
-        claim.fence.fire(EndReason::Closed);
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        let now = Instant::now();
-        let Some(state) = inner.sources.get_mut(&claim.source_id) else {
-            return;
-        };
-        if let Some(lease) = state.leases.iter_mut().find(|l| l.lease_id == claim.lease_id) {
-            lease.ended_at = Some(now);
-        }
-        if state.live.as_deref() == Some(claim.lease_id.as_str()) {
-            state.live = None;
-            state.publisher = None;
-            self.live_sessions.fetch_sub(1, Ordering::AcqRel);
-        }
+        claim.finish();
+    }
+
+    /// [`serve`](Self::serve) over an HTTP/3 WebTransport session.
+    pub async fn serve_webtransport<S>(
+        self: Arc<Self>,
+        claim: IngestClaim,
+        session: S,
+        versions: moq_net::Versions,
+    ) where
+        S: moq_net::web_transport_trait::Session,
+        moq_tokio::transport::Session<S>: moq_net::transport::poll::Boxable,
+        <moq_tokio::transport::Session<S> as moq_net::web_transport_trait::poll::Session>::SendStream:
+            moq_net::web_transport_trait::MaybeSync,
+        <moq_tokio::transport::Session<S> as moq_net::web_transport_trait::poll::Session>::RecvStream:
+            moq_net::web_transport_trait::MaybeSync,
+    {
+        self.serve(claim, moq_tokio::transport::Session::new(session), versions)
+            .await;
     }
 
     /// Serve one claimed ingest session on the current runtime until it ends.
@@ -1260,7 +1295,7 @@ impl IngestHub {
     /// Ends on: publisher close, the fence (revoke / takeover / refusal),
     /// `expires_at`, hub shutdown, or a handshake over [`HANDSHAKE_TIMEOUT`].
     /// A policy end aborts the session with its [`close_code`].
-    pub async fn serve<S>(self: Arc<Self>, claim: IngestClaim, session: S)
+    pub async fn serve<S>(self: Arc<Self>, claim: IngestClaim, session: S, versions: moq_net::Versions)
     where
         S: moq_net::transport::poll::Boxable,
         S::SendStream: moq_net::web_transport_trait::MaybeSync,
@@ -1273,17 +1308,6 @@ impl IngestHub {
             .duration_since(SystemTime::now())
             .unwrap_or_default();
         let deadline = tokio::time::Instant::now() + deadline;
-        let versions: moq_net::Versions = match ["moq-transport-16", "moq-transport-14"]
-            .iter()
-            .map(|v| v.parse())
-            .collect::<Result<Vec<moq_net::Version>, _>>()
-        {
-            Ok(v) => v.into(),
-            Err(_) => {
-                self.finish(&claim);
-                return;
-            }
-        };
         let mut origin_config = moq_net::origin::Config::default();
         origin_config.cache_duration = Duration::from_secs(2);
         origin_config.pool = moq_net::cache::Pool::new(
@@ -1338,6 +1362,9 @@ impl IngestHub {
 
 /// A claimed ticket: the session's identity, grants, fence and ring.
 pub struct IngestClaim {
+    hub: Arc<Mutex<HubInner>>,
+    live_sessions: Arc<AtomicUsize>,
+    finished: AtomicBool,
     source_id: String,
     lease_id: String,
     grants: Grants,
@@ -1357,7 +1384,39 @@ impl std::fmt::Debug for IngestClaim {
     }
 }
 
+impl Drop for IngestClaim {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 impl IngestClaim {
+    /// End this claim: close the ring, record the end, release the live slot
+    /// if this claim still holds it. Idempotent; also runs on drop, so a token
+    /// the transport discards never leaks a session slot.
+    fn finish(&self) {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.ring.close();
+        self.fence.fire(EndReason::Closed);
+        let Ok(mut inner) = self.hub.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(state) = inner.sources.get_mut(&self.source_id) else {
+            return;
+        };
+        if let Some(lease) = state.leases.iter_mut().find(|l| l.lease_id == self.lease_id) {
+            lease.ended_at = Some(now);
+        }
+        if state.live.as_deref() == Some(self.lease_id.as_str()) {
+            state.live = None;
+            state.publisher = None;
+            self.live_sessions.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     /// The account engine-session id, for `bind_session`.
     #[must_use]
     pub fn grant_id(&self) -> Option<&str> {
@@ -1373,9 +1432,9 @@ impl IngestClaim {
     }
 
     /// End the session before it is served (e.g. `bind_session` refused).
-    pub fn refuse(self, hub: &IngestHub) {
+    pub fn refuse(self) {
         self.fence.fire(EndReason::Revoked);
-        hub.finish(&self);
+        self.finish();
     }
 
     /// Source id.
@@ -1785,6 +1844,9 @@ mod tests {
             select_tracks(&catalog(v, a), cam_only, &DEFAULT_LIMITS).unwrap_err(),
             Refusal::UngrantedTrack
         );
+        assert!(DEFAULT_LIMITS.allows_size(1088, 1920));
+        assert!(!DEFAULT_LIMITS.allows_size(1200, 1920));
+        assert!(!DEFAULT_LIMITS.allows_size(1080, 2160));
         let uhd = r#""v":{"codec":"avc3.640033","codedWidth":3840,"codedHeight":2160}"#;
         assert_eq!(
             select_tracks(&catalog(uhd, ""), both, &DEFAULT_LIMITS).unwrap_err(),
@@ -1820,6 +1882,27 @@ mod tests {
         let two = format!("{a},{}", a.replace("1.aac", "2.aac"));
         assert_eq!(
             select_tracks(&catalog(v, &two), both, &DEFAULT_LIMITS).unwrap_err(),
+            Refusal::UnsupportedCodec
+        );
+        // Portrait: a tall coded size is accepted as is (both axes within the cap
+        // either way round), and a quarter-turn rotation is carried.
+        let tall = r#""v":{"codec":"avc3.640028","codedWidth":1080,"codedHeight":1920}"#;
+        let t = select_tracks(&catalog(tall, ""), both, &DEFAULT_LIMITS).unwrap();
+        assert_eq!(t.video.unwrap().coded, Some((1080, 1920)));
+        let rotated = format!(
+            r#"{{"video":{{"renditions":{{{v}}},"rotation":270}}}}"#
+        );
+        assert_eq!(
+            select_tracks(rotated.as_bytes(), both, &DEFAULT_LIMITS)
+                .unwrap()
+                .video
+                .unwrap()
+                .quarter_turns,
+            3
+        );
+        let skew = format!(r#"{{"video":{{"renditions":{{{v}}},"rotation":45}}}}"#);
+        assert_eq!(
+            select_tracks(skew.as_bytes(), both, &DEFAULT_LIMITS).unwrap_err(),
             Refusal::UnsupportedCodec
         );
         let huge = vec![b' '; DEFAULT_LIMITS.max_catalog + 1];
