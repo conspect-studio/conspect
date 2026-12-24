@@ -2012,14 +2012,16 @@ impl AppState {
         object_id: &str,
         detail: Option<serde_json::Value>,
     ) {
-        self.audit.record(
-            actor,
-            action,
-            object_kind,
-            object_id,
-            self.ack_now(),
-            detail,
-        );
+        let at = self.ack_now();
+        let record = || {
+            self.audit
+                .record(actor, action, object_kind, object_id, at, detail);
+        };
+        // Here, not at the MCP endpoint: some handlers audit from another task.
+        match self.oauth.as_ref().and_then(|o| o.parent_key_of(actor)) {
+            Some(parent) => crate::audit::for_connected_app(&parent, record),
+            None => record(),
+        }
         // ADR-W024 §3: this is the ONE choke point every successful control-
         // plane mutation passes through, so fire the coalescing Running-changed
         // signal here — the debounced `active.toml` persister waits on it. One

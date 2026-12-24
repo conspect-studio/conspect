@@ -84,7 +84,7 @@ impl std::fmt::Debug for OAuth {
 impl OAuth {
     /// Start from a loaded `table`, after every key was registered and before
     /// the listener opens. Drops grants that expired or whose parent key is
-    /// gone or has a new secret, durably, and returns how many.
+    /// gone or has a new secret, durably, and returns them.
     ///
     /// Blocking.
     ///
@@ -96,9 +96,9 @@ impl OAuth {
         parents: Arc<dyn Parents>,
         fetcher: Arc<dyn Fetcher>,
         clock: Arc<dyn Clock>,
-    ) -> Result<(Arc<Self>, usize), OAuthError> {
-        let dropped = table.reconcile(parents.as_ref(), clock.unix()).len();
-        if dropped > 0 {
+    ) -> Result<(Arc<Self>, Vec<Grant>), OAuthError> {
+        let dropped = table.reconcile(parents.as_ref(), clock.unix());
+        if !dropped.is_empty() {
             store::save(&dir, &table)?;
         }
         let service = Self {
@@ -288,6 +288,16 @@ impl OAuth {
             .unwrap_or_else(PoisonError::into_inner)
             .touch(accepted.grant, now);
         Ok(Some(accepted))
+    }
+
+    /// The key that approved the connected app acting as `key_id`.
+    pub(crate) fn parent_key_of(&self, key_id: &str) -> Option<String> {
+        let id = GrantId::parse(key_id.strip_prefix(crate::auth::GRANT_KEY_PREFIX)?)?;
+        self.table()
+            .grants()
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.parent_key_id.clone())
     }
 
     /// Every connected app that still works.

@@ -34,6 +34,7 @@ pub mod table;
 mod testing;
 
 pub use flow::{CODE_TTL, PENDING_TTL};
+pub use http::audit_dropped;
 pub use secret::{Digest, GrantId, MacKey};
 pub use service::OAuth;
 pub use store::load;

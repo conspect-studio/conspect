@@ -106,7 +106,7 @@ pub(crate) fn public(media: &'static str, body: impl IntoResponse) -> Response {
         .into_response()
 }
 
-pub(super) fn router(state: &AppState) -> Router<AppState> {
+pub(super) fn router(state: &AppState, sign_in: bool) -> Router<AppState> {
     let base = origin(state);
     let prefix = base.as_deref().unwrap_or_default();
     let docs_url = format!("{prefix}{DOC_PATH}");
@@ -116,10 +116,17 @@ pub(super) fn router(state: &AppState) -> Router<AppState> {
         {"anchor":format!("{prefix}/mcp"),"service-desc":[{"href":card_url,"type":CARD_TYPE}],"service-doc":[{"href":docs_url,"type":"text/markdown"}]},
         {"anchor":format!("{prefix}/api/v1"),"service-desc":[{"href":format!("{prefix}/api/v1/openapi.json"),"type":"application/json"}],"service-doc":[{"href":format!("{prefix}/docs"),"type":"text/html"}]}
     ]});
+    let credential = if sign_in {
+        "Not needed by a client that supports browser sign-in: it connects without a header and \
+         the server's 401 starts the sign-in. For any other client, an existing least-privilege \
+         Conspect bearer credential"
+    } else {
+        "Existing least-privilege Conspect bearer credential"
+    };
     let mut remote = match json!({"type":"streamable-http", "supportedProtocolVersions":VERSIONS,
         "url":format!("{}/mcp", base.as_deref().unwrap_or("{origin}")),
-        "headers":[{"name":"Authorization","isRequired":true,"isSecret":true,"value":"Bearer {token}",
-            "variables":{"token":{"isRequired":true,"isSecret":true,"description":"Existing least-privilege Conspect bearer credential"}}}]
+        "headers":[{"name":"Authorization","isRequired":!sign_in,"isSecret":true,"value":"Bearer {token}",
+            "variables":{"token":{"isRequired":!sign_in,"isSecret":true,"description":credential}}}]
     }) {
         Value::Object(object) => object,
         _ => Map::new(),

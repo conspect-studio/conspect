@@ -155,6 +155,16 @@ mod tests {
         // As served on 2026-12-24.
         for (id, redirect, document) in [
             (
+                "https://chatgpt.com/oauth/client.json",
+                "https://chatgpt.com/connector_platform_oauth_redirect",
+                include_str!("chatgpt-client.json"),
+            ),
+            (
+                "https://claude.ai/oauth/mcp-oauth-client-metadata",
+                "https://claude.ai/api/mcp/auth_callback",
+                r#"{"client_id":"https://claude.ai/oauth/mcp-oauth-client-metadata","client_name":"Claude","client_uri":"https://claude.ai","redirect_uris":["https://claude.ai/api/mcp/auth_callback"],"grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],"response_types":["code"],"token_endpoint_auth_method":"none"}"#,
+            ),
+            (
                 "https://claude.ai/oauth/claude-code-client-metadata",
                 "http://localhost:53682/callback",
                 r#"{"client_id":"https://claude.ai/oauth/claude-code-client-metadata","client_name":"Claude Code","client_uri":"https://claude.ai","redirect_uris":["http://localhost/callback","http://127.0.0.1/callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"application_type":"native","token_endpoint_auth_method":"none"}"#,
@@ -168,7 +178,7 @@ mod tests {
             let fetcher = Documents::one(id, document.to_owned());
             let (client, matched) = verify(&fetcher, id, redirect).await.unwrap();
             assert_eq!(client.id, id);
-            assert!(matched.is_local());
+            assert_eq!(matched.is_local(), redirect.starts_with("http://"));
         }
     }
 

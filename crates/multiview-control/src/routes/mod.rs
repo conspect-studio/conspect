@@ -1339,6 +1339,12 @@ pub(crate) fn authenticate(
     state: &AppState,
 ) -> Result<(Principal, crate::cast_streams::AuthOrigin), ControlError> {
     use crate::cast_streams::AuthOrigin;
+    // A connected app calling through `/mcp` (#1072). The type is private to
+    // this crate and request extensions cannot come from the network, so only
+    // the MCP endpoint can have set it.
+    if let Some(app) = parts.extensions.get::<crate::mcp::ConnectedApp>() {
+        return Ok((app.principal().clone(), AuthOrigin::ConnectedApp));
+    }
     // Auth disabled (explicit trusted-network mode): every request is a local
     // admin, no credential required.
     if state.auth_disabled {

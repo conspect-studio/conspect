@@ -20,18 +20,18 @@ use serde_json::{json, Value};
 
 use super::support::{body_bytes, seeded_keys_with, send};
 
-pub const ORIGIN: &str = "https://conspect.example";
-pub const RESOURCE: &str = "https://conspect.example/mcp";
-pub const CLIENT: &str = "https://app.example/client.json";
-pub const REDIRECT: &str = "https://app.example/cb";
-pub const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-pub const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-pub const STATE: &str = "s t&a=t#e\"'<>%2B+é";
+pub(crate) const ORIGIN: &str = "https://conspect.example";
+pub(crate) const RESOURCE: &str = "https://conspect.example/mcp";
+pub(crate) const CLIENT: &str = "https://app.example/client.json";
+pub(crate) const REDIRECT: &str = "https://app.example/cb";
+pub(crate) const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+pub(crate) const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+pub(crate) const STATE: &str = "s t&a=t#e\"'<>%2B+é";
 
-pub struct TestClock(AtomicU64);
+pub(crate) struct TestClock(AtomicU64);
 
 impl TestClock {
-    pub fn advance(&self, seconds: u64) {
+    pub(crate) fn advance(&self, seconds: u64) {
         self.0.fetch_add(seconds, Ordering::SeqCst);
     }
 }
@@ -46,7 +46,7 @@ impl Clock for TestClock {
 }
 
 /// The client document server.
-pub struct Documents(pub Mutex<HashMap<String, String>>);
+pub(crate) struct Documents(pub(crate) Mutex<HashMap<String, String>>);
 
 impl Fetcher for Documents {
     fn fetch<'a>(
@@ -62,22 +62,22 @@ impl Fetcher for Documents {
     }
 }
 
-pub struct Fixture {
-    pub _temp: tempfile::TempDir,
-    pub dir: PathBuf,
-    pub clock: Arc<TestClock>,
-    pub documents: Arc<Documents>,
-    pub oauth: Arc<OAuth>,
-    pub state: AppState,
-    pub front: Router,
-    pub commands: multiview_control::CommandReceiver,
+pub(crate) struct Fixture {
+    pub(crate) _temp: tempfile::TempDir,
+    pub(crate) dir: PathBuf,
+    pub(crate) clock: Arc<TestClock>,
+    pub(crate) documents: Arc<Documents>,
+    pub(crate) oauth: Arc<OAuth>,
+    pub(crate) state: AppState,
+    pub(crate) front: Router,
+    pub(crate) commands: multiview_control::CommandReceiver,
 }
 
-pub fn fixture() -> Fixture {
+pub(crate) fn fixture() -> Fixture {
     fixture_with(|state| state)
 }
 
-pub fn fixture_with(customize: impl FnOnce(AppState) -> AppState) -> Fixture {
+pub(crate) fn fixture_with(customize: impl FnOnce(AppState) -> AppState) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("oauth");
     let clock = Arc::new(TestClock(AtomicU64::new(1_800_000_000)));
@@ -120,49 +120,49 @@ pub fn fixture_with(customize: impl FnOnce(AppState) -> AppState) -> Fixture {
     }
 }
 
-pub fn network() -> Value {
+pub(crate) fn network() -> Value {
     json!({"network":{"mode":"direct","public_host":"conspect.example","https_port":443}})
 }
 
 /// An answer, read completely.
-pub struct Answer {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub text: String,
+pub(crate) struct Answer {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) text: String,
 }
 
 impl Answer {
-    pub fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_str(&self.text).unwrap()
     }
-    pub fn header(&self, name: &str) -> &str {
+    pub(crate) fn header(&self, name: &str) -> &str {
         self.headers.get(name).unwrap().to_str().unwrap()
     }
     /// The single-use request id in the form.
-    pub fn request_id(&self) -> String {
+    pub(crate) fn request_id(&self) -> String {
         let (_, rest) = self.text.split_once("name=\"request\" value=\"").unwrap();
         rest.split('"').next().unwrap().to_owned()
     }
     /// Where the app is told the outcome, as (address, parameters).
-    pub fn sent_to(&self) -> (String, HashMap<String, String>) {
+    pub(crate) fn sent_to(&self) -> (String, HashMap<String, String>) {
         split(self.header("location"))
     }
 }
 
-pub fn split(url: &str) -> (String, HashMap<String, String>) {
+pub(crate) fn split(url: &str) -> (String, HashMap<String, String>) {
     let mut url = url::Url::parse(url).unwrap();
     let pairs = url.query_pairs().into_owned().collect();
     url.set_query(None);
     (url.into(), pairs)
 }
 
-pub fn form(pairs: &[(&str, &str)]) -> String {
+pub(crate) fn form(pairs: &[(&str, &str)]) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(pairs)
         .finish()
 }
 
-pub async fn answer(router: &Router, request: Request<Body>) -> Answer {
+pub(crate) async fn answer(router: &Router, request: Request<Body>) -> Answer {
     let response = send(router, request).await;
     let (status, headers) = (response.status(), response.headers().clone());
     let text = String::from_utf8(body_bytes(response).await).unwrap();
@@ -173,18 +173,18 @@ pub async fn answer(router: &Router, request: Request<Body>) -> Answer {
     }
 }
 
-pub fn from_peer(mut request: Request<Body>, peer: &str) -> Request<Body> {
+pub(crate) fn from_peer(mut request: Request<Body>, peer: &str) -> Request<Body> {
     let peer: SocketAddr = format!("[{peer}]:4000").parse().unwrap();
     request.extensions_mut().insert(ConnectInfo(peer));
     request
 }
 
-pub fn get(path: &str) -> Request<Body> {
+pub(crate) fn get(path: &str) -> Request<Body> {
     Request::get(path).body(Body::empty()).unwrap()
 }
 
 /// Set or, with `None`, remove a parameter.
-pub fn edit<'a>(
+pub(crate) fn edit<'a>(
     base: &[(&'a str, &'a str)],
     changes: &[(&'a str, Option<&'a str>)],
 ) -> Vec<(&'a str, &'a str)> {
@@ -197,7 +197,7 @@ pub fn edit<'a>(
     out
 }
 
-pub const AUTHORIZE: [(&str, &str); 7] = [
+pub(crate) const AUTHORIZE: [(&str, &str); 7] = [
     ("response_type", "code"),
     ("client_id", CLIENT),
     ("redirect_uri", REDIRECT),
@@ -207,12 +207,12 @@ pub const AUTHORIZE: [(&str, &str); 7] = [
     ("state", STATE),
 ];
 
-pub fn authorize(changes: &[(&str, Option<&str>)]) -> Request<Body> {
+pub(crate) fn authorize(changes: &[(&str, Option<&str>)]) -> Request<Body> {
     let query = form(&edit(&AUTHORIZE, changes));
     get(&format!("/oauth/authorize?{query}"))
 }
 
-pub fn post(path: &str, pairs: &[(&str, &str)]) -> Request<Body> {
+pub(crate) fn post(path: &str, pairs: &[(&str, &str)]) -> Request<Body> {
     Request::post(path)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(form(pairs)))
@@ -220,7 +220,7 @@ pub fn post(path: &str, pairs: &[(&str, &str)]) -> Request<Body> {
 }
 
 /// The form, submitted by a browser on our own page.
-pub fn submit(id: &str, changes: &[(&str, Option<&str>)]) -> Request<Body> {
+pub(crate) fn submit(id: &str, changes: &[(&str, Option<&str>)]) -> Request<Body> {
     let base = [
         ("request", id),
         ("key", super::support::OPERATOR_TOKEN),
@@ -234,13 +234,13 @@ pub fn submit(id: &str, changes: &[(&str, Option<&str>)]) -> Request<Body> {
     request
 }
 
-pub struct Tokens {
-    pub access: String,
-    pub refresh: String,
+pub(crate) struct Tokens {
+    pub(crate) access: String,
+    pub(crate) refresh: String,
 }
 
 impl Tokens {
-    pub fn of(answer: &Answer) -> Self {
+    pub(crate) fn of(answer: &Answer) -> Self {
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
         let body = answer.json();
         Self {
@@ -252,7 +252,7 @@ impl Tokens {
 
 impl Fixture {
     /// Send from a new address each time, unless the request names one.
-    pub async fn send(&self, mut request: Request<Body>) -> Answer {
+    pub(crate) async fn send(&self, mut request: Request<Body>) -> Answer {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         if request
             .extensions()
@@ -266,14 +266,14 @@ impl Fixture {
     }
 
     /// Open the page; returns its request id.
-    pub async fn open(&self, changes: &[(&str, Option<&str>)]) -> String {
+    pub(crate) async fn open(&self, changes: &[(&str, Option<&str>)]) -> String {
         let page = self.send(authorize(changes)).await;
         assert_eq!(page.status, StatusCode::OK, "{}", page.text);
         page.request_id()
     }
 
     /// Sign in as far as the one-time code.
-    pub async fn code(&self, key: &str, access: &str) -> String {
+    pub(crate) async fn code(&self, key: &str, access: &str) -> String {
         let id = self.open(&[]).await;
         let changes = [("key", Some(key)), ("access", Some(access))];
         let done = self.send(submit(&id, &changes)).await;
@@ -281,7 +281,7 @@ impl Fixture {
         done.sent_to().1.remove("code").unwrap()
     }
 
-    pub async fn exchange(&self, code: &str, changes: &[(&str, Option<&str>)]) -> Answer {
+    pub(crate) async fn exchange(&self, code: &str, changes: &[(&str, Option<&str>)]) -> Answer {
         let base = [
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -293,7 +293,7 @@ impl Fixture {
         self.send(post("/oauth/token", &edit(&base, changes))).await
     }
 
-    pub async fn refresh(&self, token: &str, changes: &[(&str, Option<&str>)]) -> Answer {
+    pub(crate) async fn refresh(&self, token: &str, changes: &[(&str, Option<&str>)]) -> Answer {
         let base = [
             ("grant_type", "refresh_token"),
             ("refresh_token", token),
@@ -303,7 +303,7 @@ impl Fixture {
         self.send(post("/oauth/token", &edit(&base, changes))).await
     }
 
-    pub async fn sign_in(&self, key: &str, access: &str) -> Tokens {
+    pub(crate) async fn sign_in(&self, key: &str, access: &str) -> Tokens {
         let code = self.code(key, access).await;
         Tokens::of(&self.exchange(&code, &[]).await)
     }

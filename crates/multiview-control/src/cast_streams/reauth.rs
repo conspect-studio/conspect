@@ -598,6 +598,7 @@ pub(crate) fn owner_of(state: &AppState, id: &str) -> Option<Principal> {
 fn resolve_owner(state: &AppState, stream: &OwnedStream) -> Option<Principal> {
     match stream.origin? {
         AuthOrigin::ApiKey => state.api_keys.principal_for_key(&stream.owner),
+        AuthOrigin::ConnectedApp => None,
         AuthOrigin::Jwt => {
             let recorded = stream.principal.clone()?;
             (state.jwt.is_some() && recorded.key_id == stream.owner).then_some(recorded)

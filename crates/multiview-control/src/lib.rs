@@ -383,7 +383,7 @@ pub fn router_with(state: AppState, surface: Surface) -> Router {
         api
     };
 
-    let mcp = mcp::router(&state, api.clone());
+    let mcp = mcp::router(&state, api.clone(), surface);
 
     // SEC-14 post-auth per-API-key rate limit on the authenticated `/api/v1`
     // surface: resolves the presented `Bearer` credential and limits a *validated*

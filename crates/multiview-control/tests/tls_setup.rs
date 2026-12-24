@@ -10,6 +10,9 @@
     clippy::too_many_lines
 )]
 
+#[allow(dead_code, unreachable_pub)] // reason: shared with `tests/oauth`, which uses all of it.
+#[path = "oauth/fixture.rs"]
+mod signin;
 mod support;
 
 use std::net::SocketAddr;
@@ -725,4 +728,42 @@ async fn setup_to_serving_swap_reaches_new_handshakes_without_restart() {
     assert_ne!(served, bootstrap_leaf);
     // The bootstrap key file is gone once an ACME certificate is installed.
     assert!(!f.state_dir.join("bootstrap.key").exists());
+}
+
+/// The setup gate applies to browser sign-in (#1072), and the certificate
+/// routes refuse a connected app's token.
+#[tokio::test]
+async fn sign_in_waits_for_setup_and_its_token_opens_no_tls_route() {
+    let f = fixture();
+    let mut signin = signin::fixture_with(|s| s.with_tls(f.tls.clone()));
+    let token = signin.sign_in(ADMIN_TOKEN, "operate").await.access;
+    signin.front = front_door_router(signin.state.clone());
+    for path in [
+        "/oauth/authorize",
+        "/oauth/token",
+        "/oauth/revoke",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+    ] {
+        for request in [signin::get(path), signin::post(path, &[])] {
+            assert_setup_required(support::send(&signin.front, request).await).await;
+        }
+    }
+    install(&f);
+    let page = signin.send(signin::authorize(&[])).await;
+    assert_eq!(page.status, StatusCode::OK);
+    for (method, path) in [("GET", "/api/v1/tls/status"), ("POST", "/api/v1/tls/issue")] {
+        let ask = |token: &str| {
+            request(method, path, REMOTE)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let refused = send(&signin.front, ask(&token)).await.status();
+        assert_eq!(refused, StatusCode::UNAUTHORIZED, "{path}");
+        assert!(send(&signin.front, ask(ADMIN_TOKEN))
+            .await
+            .status()
+            .is_success());
+    }
 }

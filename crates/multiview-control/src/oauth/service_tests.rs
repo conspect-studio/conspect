@@ -17,14 +17,15 @@ struct Fixture {
 
 fn start(dir: &Path, keys: &Arc<Keys>, clock: &Arc<TestClock>) -> (Arc<OAuth>, usize) {
     let table = store::load(dir).unwrap();
-    OAuth::start(
+    let (oauth, dropped) = OAuth::start(
         dir.to_owned(),
         table,
         keys.clone(),
         Arc::new(Documents::one("", String::new())),
         clock.clone(),
     )
-    .unwrap()
+    .unwrap();
+    (oauth, dropped.len())
 }
 
 impl Fixture {

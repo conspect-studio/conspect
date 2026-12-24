@@ -298,7 +298,9 @@ async fn authorize(
             return site.notice(StatusCode::BAD_REQUEST, &View::Unverified);
         }
     };
-    // The app is known: from here every error goes back to it.
+    // The app is known: from here every error offers a link back to it. Never a
+    // redirect: anyone can host a client document, and the operator has not
+    // agreed to anything yet.
     let pending = Pending {
         client,
         redirect,
@@ -331,8 +333,16 @@ async fn authorize(
     };
     match begun {
         Ok(id) => site.form(StatusCode::OK, &pending, id, Access::View, None),
-        // Not after a form POST, so a plain redirect works for every address.
-        Err(error) => see_other(&site.answer(&pending, &[("error", error)])),
+        Err(error) => {
+            tracing::info!(error, client = %pending.client.host, "MCP sign-in refused");
+            site.notice(
+                StatusCode::BAD_REQUEST,
+                &View::NotUsable {
+                    return_host: pending.redirect.host().to_owned(),
+                    url: site.answer(&pending, &[("error", error)]),
+                },
+            )
+        }
     }
 }
 
@@ -437,6 +447,9 @@ fn token_failure(error: OAuthError) -> Response {
 }
 
 /// Charge the token limit and read the form.
+///
+/// Clients are public. One that sends a credential is refused, not served as
+/// if the credential had been checked.
 async fn token_params(site: &Site, request: Request) -> Result<Params, Response> {
     let (parts, body) = request.into_parts();
     if let Some(wait) = site.oauth.limited(Limit::Token, peer(&parts.extensions)) {
@@ -444,9 +457,20 @@ async fn token_params(site: &Site, request: Request) -> Result<Params, Response>
         retry_after(&mut response, wait);
         return Err(response);
     }
-    Params::read(&parts.headers, body)
+    let params = Params::read(&parts.headers, body)
         .await
-        .ok_or_else(|| token_error(StatusCode::BAD_REQUEST, "invalid_request"))
+        .ok_or_else(|| token_error(StatusCode::BAD_REQUEST, "invalid_request"))?;
+    let credential = ["client_assertion", "client_assertion_type", "client_secret"]
+        .iter()
+        .any(|name| params.0.iter().any(|(key, _)| key == name));
+    if credential || parts.headers.contains_key(header::AUTHORIZATION) {
+        let mut response = token_error(StatusCode::UNAUTHORIZED, "invalid_client");
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
+        return Err(response);
+    }
+    Ok(params)
 }
 
 /// Audit the end of a grant. `actor` is who ended it.
@@ -457,13 +481,17 @@ pub(crate) fn audit_ended(state: &AppState, actor: &str, id: &str, parent: &str,
         reason,
         "connected app ended"
     );
-    state.audit(
-        actor,
-        AuditAction::Delete,
-        APP_KIND,
-        id,
-        Some(json!({"parent_key_id": parent, "reason": reason})),
-    );
+    crate::audit::for_connected_app(parent, || {
+        let detail = Some(json!({"reason": reason}));
+        state.audit(actor, AuditAction::Delete, APP_KIND, id, detail);
+    });
+}
+
+/// Audit the grants that [`OAuth::start`] dropped.
+pub fn audit_dropped(state: &AppState, dropped: &[Grant]) {
+    for grant in dropped {
+        audit_grant_ended(state, grant, "expired, or its key is gone or changed");
+    }
 }
 
 fn audit_grant_ended(state: &AppState, grant: &Grant, reason: &str) {
@@ -541,14 +569,11 @@ async fn token(
     match site.oauth.redeem(redemption).await {
         Ok(Ok(issued)) => {
             let parent = &issued.parent_key_id;
-            state.audit(
-                parent,
-                AuditAction::Create,
-                APP_KIND,
-                &issued.grant.key_id(),
-                Some(json!({"parent_key_id": parent, "client": client_id,
-                    "access": issued.scope})),
-            );
+            let detail = json!({"client": client_id, "access": issued.scope});
+            crate::audit::for_connected_app(parent, || {
+                let id = issued.grant.key_id();
+                state.audit(parent, AuditAction::Create, APP_KIND, &id, Some(detail));
+            });
             issue(&issued)
         }
         Ok(Err(CodeRefused::Invalid)) => refused(),

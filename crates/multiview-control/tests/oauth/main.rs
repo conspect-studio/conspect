@@ -10,5 +10,6 @@
 
 mod fixture;
 mod http;
+mod mcp;
 #[path = "../support/mod.rs"]
 mod support;

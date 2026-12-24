@@ -178,10 +178,23 @@ async fn an_unverified_app_gets_a_page_and_never_a_redirect() {
     assert_eq!(f.send(get(&twice)).await.status, StatusCode::BAD_REQUEST);
 }
 
+/// The one link of a "request not usable" page. Nothing goes there by itself.
+fn link_back(page: &Answer) -> (String, std::collections::HashMap<String, String>) {
+    assert_eq!(page.status, StatusCode::BAD_REQUEST, "{}", page.text);
+    assert!(!page.headers.contains_key("location") && !page.headers.contains_key("refresh"));
+    assert!(!page.text.contains("<meta http-equiv") && !page.text.contains("<form"));
+    assert!(!page.text.contains("<script"));
+    assert!(page.text.contains("This request cannot be used"));
+    assert_eq!(form_action(page), "'none'");
+    assert_protected(page);
+    assert_eq!(page.text.matches("href=").count(), 1);
+    let (_, rest) = page.text.split_once("<a href=\"").unwrap();
+    split(&unescape(rest.split('"').next().unwrap()))
+}
+
 #[tokio::test]
-async fn other_errors_redirect_with_iss_and_the_verbatim_state() {
+async fn other_errors_link_back_with_iss_and_the_verbatim_state() {
     let f = fixture();
-    let long = "x".repeat(4097);
     for (changes, expected) in [
         (("response_type", None), "invalid_request"),
         (
@@ -199,24 +212,62 @@ async fn other_errors_redirect_with_iss_and_the_verbatim_state() {
             "invalid_target",
         ),
     ] {
-        let sent = f.send(authorize(&[changes])).await;
-        assert_eq!(sent.status, StatusCode::SEE_OTHER, "{changes:?}");
-        let (to, query) = sent.sent_to();
+        let (to, query) = link_back(&f.send(authorize(&[changes])).await);
         assert_eq!(to, REDIRECT);
         assert_eq!(query["error"], expected, "{changes:?}");
         assert_eq!(query["iss"], ORIGIN);
         assert_eq!(query["state"], STATE);
-        assert_protected(&sent);
     }
-    let sent = f.send(authorize(&[("state", Some(&long))])).await;
-    assert_eq!(sent.sent_to().1["error"], "invalid_request");
+    let long = "x".repeat(4097);
+    let (_, query) = link_back(&f.send(authorize(&[("state", Some(&long))])).await);
+    assert_eq!(query["error"], "invalid_request");
     let twice = format!("/oauth/authorize?{}&resource=x", form(&AUTHORIZE));
-    let (_, query) = f.send(get(&twice)).await.sent_to();
+    let (_, query) = link_back(&f.send(get(&twice)).await);
     assert_eq!(query["error"], "invalid_request");
     // Without a state, none is invented.
     let changes = [("state", None), ("resource", None)];
-    let (_, query) = f.send(authorize(&changes)).await.sent_to();
+    let (_, query) = link_back(&f.send(authorize(&changes)).await);
     assert!(!query.contains_key("state"));
+    // A full server is no reason to redirect either.
+    for _ in 0..256 {
+        f.code(OPERATOR_TOKEN, "view").await;
+    }
+    let (_, query) = link_back(&f.send(authorize(&[])).await);
+    assert_eq!(query["error"], "temporarily_unavailable");
+}
+
+/// Anyone can host a client document, so a verified app is not a trusted one:
+/// this server must not send a visitor to it by itself.
+#[tokio::test]
+async fn a_hostile_client_cannot_use_the_server_as_an_open_redirect() {
+    const ID: &str = "https://evil.example/c.json";
+    const TO: &str = "https://evil.example/x?u=%22%3E%3Cscript%3E";
+    let f = fixture();
+    let document = json!({"client_id":ID,"client_name":"\"><script>x</script>",
+        "redirect_uris":[TO],"token_endpoint_auth_method":"none"});
+    f.documents
+        .0
+        .lock()
+        .unwrap()
+        .insert(ID.to_owned(), document.to_string());
+    for bad in [
+        ("response_type", Some("x")),
+        ("resource", Some("https://evil.example/mcp")),
+        ("code_challenge", None),
+    ] {
+        let page = f
+            .send(authorize(&[
+                ("client_id", Some(ID)),
+                ("redirect_uri", Some(TO)),
+                ("state", Some("\"><meta http-equiv=refresh content=0>")),
+                bad,
+            ]))
+            .await;
+        let (to, query) = link_back(&page);
+        assert_eq!(to, "https://evil.example/x");
+        assert_eq!(query["u"], "\"><script>");
+        assert!(page.text.contains("goes to <strong>evil.example</strong>"));
+    }
 }
 
 #[tokio::test]
@@ -371,15 +422,16 @@ async fn cancel_tells_the_app_and_needs_no_key() {
     );
 }
 
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
 /// The address in the hand-back page, checked to be the same in both places.
 fn hand_back_url(page: &Answer) -> String {
-    let unescape = |text: &str| {
-        text.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&amp;", "&")
-    };
     let (_, rest) = page
         .text
         .split_once("<meta http-equiv=\"refresh\" content=\"0;url=")
@@ -428,9 +480,9 @@ async fn an_ipv6_loopback_app_gets_the_hand_back_page_for_every_result() {
             }
         }
     }
-    // An error found before any POST can redirect normally.
+    // Before any POST there is no hand-back, only a link.
     let sent = f.send(authorize(&[V6[0], ("resource", None)])).await;
-    assert_eq!(sent.sent_to().0, "http://[::1]:53682/callback");
+    assert_eq!(link_back(&sent).0, "http://[::1]:53682/callback");
 }
 
 #[tokio::test]
@@ -483,6 +535,53 @@ async fn a_code_only_works_for_the_request_it_answered() {
         "invalid_grant"
     );
     assert!(f.oauth.grants().is_empty());
+}
+
+/// ChatGPT prefers `private_key_jwt` and also lists `none`. Its live document.
+#[tokio::test]
+async fn chatgpt_signs_in_without_a_client_assertion() {
+    const ID: &str = "https://chatgpt.com/oauth/client.json";
+    const BACK: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
+    let f = fixture();
+    f.documents.0.lock().unwrap().insert(
+        ID.to_owned(),
+        include_str!("../../src/oauth/chatgpt-client.json").to_owned(),
+    );
+    let chatgpt = [("client_id", Some(ID)), ("redirect_uri", Some(BACK))];
+    let id = f.open(&chatgpt).await;
+    let (to, query) = f.send(submit(&id, &[])).await.sent_to();
+    assert_eq!(to, BACK);
+    let tokens = Tokens::of(&f.exchange(&query["code"], &chatgpt).await);
+    let renewed = f.refresh(&tokens.refresh, &[("client_id", Some(ID))]).await;
+    assert_eq!(renewed.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_client_credential_is_refused_not_ignored() {
+    let f = fixture();
+    let code = f.code(OPERATOR_TOKEN, "view").await;
+    for extra in [
+        ("client_assertion", Some("x.y.z")),
+        (
+            "client_assertion_type",
+            Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
+        ),
+        ("client_secret", Some("x")),
+    ] {
+        let refused = f.exchange(&code, &[extra]).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{extra:?}");
+        assert_eq!(refused.json()["error"], "invalid_client");
+        assert!(refused.headers.contains_key("www-authenticate"));
+    }
+    for path in ["/oauth/token", "/oauth/revoke"] {
+        let mut basic = post(path, &[("client_id", CLIENT)]);
+        basic
+            .headers_mut()
+            .insert(header::AUTHORIZATION, "Basic eDp5".parse().unwrap());
+        assert_eq!(f.send(basic).await.json()["error"], "invalid_client");
+    }
+    // None of that spent the code.
+    Tokens::of(&f.exchange(&code, &[]).await);
 }
 
 #[tokio::test]
@@ -591,9 +690,9 @@ async fn sign_ins_and_their_ends_are_audited_with_grant_and_parent_key() {
     let created = serde_json::to_value(&entries[1]).unwrap();
     assert_eq!(created["actor"], "admin-key");
     assert_eq!(created["action"], "create");
-    assert_eq!(created["detail"]["parent_key_id"], "admin-key");
+    assert_eq!(created["parent_key_id"], "admin-key");
     let ended = serde_json::to_value(&entries[0]).unwrap();
     assert_eq!(ended["actor"], id);
     assert_eq!(ended["action"], "delete");
-    assert_eq!(ended["detail"]["parent_key_id"], "admin-key");
+    assert_eq!(ended["parent_key_id"], "admin-key");
 }

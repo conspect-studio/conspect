@@ -55,6 +55,15 @@ pub enum View {
     Expired,
     /// The app or its return address could not be verified.
     Unverified,
+    /// The app was verified but asked for something this server refuses. The
+    /// operator goes back by choice: an automatic redirect here would let any
+    /// site use this server as an open redirect.
+    NotUsable {
+        /// Host the link goes to.
+        return_host: String,
+        /// The validated address, with the error.
+        url: String,
+    },
     /// The submission was malformed or came from another site.
     Refused,
     /// Too many attempts; the real time to wait.
@@ -117,6 +126,18 @@ pub fn render(server_host: &str, view: &View) -> String {
             "Conspect could not verify this app",
             "Nothing was connected and nothing was sent to the app. Start again from the app. \
              If this happens again, ask your administrator. The app may not work with Conspect.",
+        ),
+        View::NotUsable { return_host, url } => (
+            "This request cannot be used".to_owned(),
+            String::new(),
+            format!(
+                "<h1>This request cannot be used</h1>\n<p>Nothing was connected. The app asked \
+                 for something this server does not accept, or the server cannot accept a new app \
+                 now.</p>\n<p>This link goes to <strong>{host}</strong>. Use it only if you just \
+                 started this yourself.</p>\n<p><a href=\"{url}\">Go back to {host}</a></p>\n",
+                host = escape(return_host),
+                url = escape(url),
+            ),
         ),
         View::Refused => message(
             "This request was not accepted",
@@ -314,6 +335,21 @@ mod tests {
             },
         );
         assert!(!html.contains("<script") && !html.contains(hostile));
+    }
+
+    #[test]
+    fn an_unusable_request_offers_one_escaped_link_and_no_refresh() {
+        let html = render(
+            "me.example",
+            &View::NotUsable {
+                return_host: "<b>.example".to_owned(),
+                url: "https://app.example/?a=1&b=\"<x>".to_owned(),
+            },
+        );
+        assert!(!html.contains("http-equiv") && !html.contains("<form"));
+        assert_eq!(html.matches("href=").count(), 1);
+        assert!(html.contains("href=\"https://app.example/?a=1&amp;b=&quot;&lt;x&gt;\""));
+        assert!(html.contains("&lt;b&gt;.example"));
     }
 
     #[test]
