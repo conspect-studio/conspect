@@ -11,6 +11,7 @@ import { getStoredToken, setStoredToken } from "../api/token";
 import { ExportConfigButton } from "../resources/FormControls";
 import { LocaleSwitcher } from "../components/LocaleSwitcher";
 import { PageHeader } from "../components/PageHeader";
+import { ConnectedAppsSection } from "./ConnectedAppsSection";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -294,7 +295,7 @@ function WindyIntegrationCard(): JSX.Element {
                   }}
                 />
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <Button type="submit" disabled={busy || email === "" || password === ""}>
                   <Trans>Save Windy account</Trans>
                 </Button>
@@ -349,10 +350,10 @@ export function SettingsPage(): JSX.Element {
     <>
       <PageHeader
         title={<Trans>Settings</Trans>}
-        description={<Trans>Appearance and language preferences.</Trans>}
+        description={<Trans>Preferences and connected apps.</Trans>}
       />
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>
             <CardTitle>
@@ -435,6 +436,8 @@ export function SettingsPage(): JSX.Element {
             </div>
           </CardContent>
         </Card>
+
+        <ConnectedAppsSection />
 
         <ConfigWatchCard />
 

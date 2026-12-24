@@ -105,6 +105,13 @@ msgstr ""
 msgid "{0} · {1} issued {2}"
 msgstr ""
 
+#. placeholder {0}: done.app.claimed_name
+#. placeholder {1}: done.app.client_host
+#. placeholder {2}: connectedAt(done.app)
+#: src/pages/ConnectedAppsSection.tsx
+msgid "{0} ({1}), connected {2}, was disconnected."
+msgstr ""
+
 #. placeholder {0}: rungName(live.rung)
 #: src/cast/TransportLadder.tsx
 msgid "{0} (auto)"
@@ -270,6 +277,10 @@ msgstr ""
 #. placeholder {1}: preset.height
 #: src/pages/OutputFormatFields.tsx
 msgid "{0}×{1} cover centre"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "{base} ({position} of {total})"
 msgstr ""
 
 #: src/pages/OutputAudioRow.tsx
@@ -1001,6 +1012,10 @@ msgstr ""
 msgid "Accept the Windy terms, then capture and review a preview."
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Access"
+msgstr ""
+
 #: src/pages/LayoutsPage.tsx
 msgid "Accessible editing path: Cells form + Inspector in the editor"
 msgstr ""
@@ -1072,6 +1087,7 @@ msgstr ""
 
 #: src/pages/AlarmsPage.tsx
 #: src/pages/approved/SourcesSurface.tsx
+#: src/pages/ConnectedAppsSection.tsx
 #: src/pages/DevicesPage.tsx
 #: src/pages/graphics/DataView.tsx
 #: src/pages/LayoutsPage.tsx
@@ -1688,13 +1704,17 @@ msgstr ""
 msgid "API token saved"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "App"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "App web address"
+msgstr ""
+
 #: src/layout/components/CellPropertiesPanel.tsx
 #: src/pages/SettingsPage.tsx
 msgid "Appearance"
-msgstr ""
-
-#: src/pages/SettingsPage.tsx
-msgid "Appearance and language preferences."
 msgstr ""
 
 #: src/pages/SystemPage.tsx
@@ -1753,8 +1773,20 @@ msgstr ""
 msgid "Applying resets this output (about 1 s); Program and other outputs are not affected."
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Approved with key"
+msgstr ""
+
 #: src/pages/approved/BusInspector.tsx
 msgid "Approximate totals since this feed opened, before encoder conversion. Outputs can share a feed. Do not add their counts."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Apps that signed in to this server. Apps that use a Conspect key directly are not listed here."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Apps that signed in to this server. Disconnect any app you no longer use or do not recognise. Apps that use a Conspect key directly are not listed here."
 msgstr ""
 
 #: src/layout/components/GridLayoutEditor.tsx
@@ -2530,6 +2562,14 @@ msgstr ""
 msgid "cadence unknown"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Calls itself"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Calls itself “<0>{name}</0>”"
+msgstr ""
+
 #: src/pages/AudioPage.tsx
 msgid "Camera 1"
 msgstr ""
@@ -2551,6 +2591,7 @@ msgstr ""
 #: src/layout/components/LayoutEditor.tsx
 #: src/pages/approved/PatchMatrix.tsx
 #: src/pages/CastPage.tsx
+#: src/pages/ConnectedAppsSection.tsx
 #: src/pages/DeviceDetailPage.tsx
 #: src/pages/FillRefreshStatus.tsx
 #: src/pages/graphics/DataView.tsx
@@ -3447,6 +3488,7 @@ msgstr ""
 
 #: src/iptv/BulkAddDialog.tsx
 #: src/iptv/SourceLinks.tsx
+#: src/pages/ConnectedAppsSection.tsx
 msgid "Close"
 msgstr ""
 
@@ -3770,12 +3812,17 @@ msgstr ""
 #: src/app/AppLayout.tsx
 #: src/components/ConnectionStatus.tsx
 #: src/iptv/NetworkDialog.tsx
+#: src/pages/ConnectedAppsSection.tsx
 msgid "Connected"
 msgstr ""
 
 #. placeholder {0}: link.clients
 #: src/pages/OutputsPage.tsx
 msgid "Connected ({0})"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Connected apps"
 msgstr ""
 
 #: src/app/AppLayout.tsx
@@ -4122,6 +4169,18 @@ msgstr ""
 msgid "Could not delete the item"
 msgstr ""
 
+#. placeholder {0}: app.claimed_name
+#. placeholder {1}: app.client_host
+#. placeholder {2}: connectedAt(app)
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Could not disconnect {0} ({1}), connected {2}. It may still have access. Try again."
+msgstr ""
+
+#. placeholder {0}: dialog.app.claimed_name
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Could not disconnect. {0} may still have access. Try again."
+msgstr ""
+
 #: src/resources/FormControls.tsx
 msgid "Could not export configuration"
 msgstr ""
@@ -4144,6 +4203,10 @@ msgstr ""
 
 #: src/pages/CapabilitiesPage.tsx
 msgid "Could not load capabilities."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Could not load connected apps"
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -5216,6 +5279,18 @@ msgstr ""
 msgid "Discard the source wall-clock"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnect"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnect {name} from {host}, key {key}, connected {time}"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnect this app?"
+msgstr ""
+
 #: src/app/AppLayout.tsx
 #: src/components/ConnectionStatus.tsx
 #: src/pages/approved/PatchMatrix.tsx
@@ -5224,6 +5299,19 @@ msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Disconnected: takes are disabled until the connection is back"
+msgstr ""
+
+#. placeholder {0}: dialog.app.claimed_name
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnecting {0}…"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnecting {name} from {host}, key {key}, connected {time}"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnecting…"
 msgstr ""
 
 #: src/devices/DeviceStateBadge.tsx
@@ -7617,6 +7705,10 @@ msgstr ""
 msgid "Issued"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "It loses access now. To use it again, connect from the app."
+msgstr ""
+
 #: src/pages/approved/ShowPage.tsx
 msgid "Item"
 msgstr ""
@@ -7874,6 +7966,10 @@ msgstr ""
 #: src/cast/StatsForNerds.tsx
 msgid "Last TV report"
 msgstr "آخر تقرير من التلفاز"
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Last used"
+msgstr ""
 
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/GlossaryPage.tsx
@@ -8386,6 +8482,10 @@ msgstr ""
 
 #: src/pages/CapabilitiesPage.tsx
 msgid "Loading capabilities…"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Loading connected apps…"
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -9528,6 +9628,10 @@ msgstr ""
 msgid "No analysis for this mode — no analysis service supplied it."
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "No apps have signed in"
+msgstr ""
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "No asset browser is available here yet: this control plane has no library listing to pick from, so the asset id must be typed exactly as the media library defines it."
 msgstr ""
@@ -10220,6 +10324,10 @@ msgstr ""
 msgid "Not tested yet"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Not used yet"
+msgstr ""
+
 #: src/pages/SettingsPage.tsx
 msgid "Not watched"
 msgstr ""
@@ -10514,6 +10622,10 @@ msgstr ""
 msgid "Only admins can enroll or forget speakers. Use a clean recording of one consenting speaker. Enrolling sends the audio to this server to create a voice profile. Matches are estimates, not proof of identity."
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Only an administrator can see or disconnect connected apps."
+msgstr ""
+
 #: src/pages/SettingsPage.tsx
 msgid "Only an administrator can view or change the Windy account."
 msgstr ""
@@ -10609,6 +10721,10 @@ msgstr ""
 
 #: src/preview/SourcePreviewButton.tsx
 msgid "Opening this preview starts the source if it was idle; closing it lets the source stop again. WebRTC is used only when the server supports it. Source previews are video-only."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Operate"
 msgstr ""
 
 #. placeholder {0}: pendingOperation.operationId
@@ -11332,6 +11448,10 @@ msgstr ""
 #: src/vision/Inspector.tsx
 msgid "Predictions can be wrong. Check attributes and labels against the frozen picture."
 msgstr "قد تخطئ التنبؤات. قارِن السمات والتسميات بالصورة الثابتة."
+
+#: src/pages/SettingsPage.tsx
+msgid "Preferences and connected apps."
+msgstr ""
 
 #: src/pages/WindyRecording.tsx
 msgid "Premium"
@@ -16293,6 +16413,10 @@ msgstr ""
 msgid "To"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "To connect one, add this address in the app:"
+msgstr ""
+
 #: src/pages/OutputsPage.tsx
 msgid "To let callers pull the program, use srt://[::]:7001?mode=listener: one socket serves up to 16 IPv6 and IPv4 callers. 0.0.0.0 is IPv4 only."
 msgstr ""
@@ -16518,8 +16642,13 @@ msgid "Try a broader phrase or select All dates."
 msgstr "جرّب عبارة أعمّ أو اختر كل التواريخ."
 
 #: src/pages/CastPage.tsx
+#: src/pages/ConnectedAppsSection.tsx
 msgid "Try again"
 msgstr "إعادة المحاولة"
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Try again. If it still fails, check the server."
+msgstr ""
 
 #: src/pages/CastPage.tsx
 msgid "Try your browser if the engine can’t find your display."
@@ -17044,6 +17173,10 @@ msgstr ""
 
 #: src/pages/WelcomePage.tsx
 msgid "View licence details"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "View only"
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
@@ -17692,6 +17825,10 @@ msgstr "غير مسموح لك ببث هذا الموجز أو استخدام م
 
 #: src/pages/docs/OverviewPage.tsx
 msgid "You can also run the binary directly against a config file with <0>multiview run path/to/multiview.toml</0>. See the sections below for the container, compose, config, and API details."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "You can close this. Disconnecting will continue."
 msgstr ""
 
 #: src/events/SourceEventsButton.tsx
