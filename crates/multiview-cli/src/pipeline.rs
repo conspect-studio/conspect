@@ -3098,6 +3098,12 @@ pub struct Pipeline {
     /// the bake consumer thread — never the output-clock loop; a slow/absent WHEP
     /// consumer only loses the oldest blocks (inv #1/#10).
     program_audio_preview: Option<crate::preview::ProgramAudioSlot>,
+    /// The WHEP fallback's mix-minus return taps (#1070), shared with the
+    /// WHEP provider; `None` when no WHEP egress is wired.
+    return_audio_previews: Option<crate::preview::ReturnAudioTaps>,
+    /// Configured output ids with their declared exclusion set, in config
+    /// order (the WHEP `Output(id)` scope names the config id).
+    output_return_ids: Vec<(String, Option<Vec<String>>)>,
     /// The **effective-output subscription rendezvous** (t65): the bake consumer
     /// publishes this run's
     /// [`SubscriptionFactory`](crate::output_window_registry::SubscriptionFactory)
@@ -4109,6 +4115,7 @@ impl Pipeline {
         let mut output_audio_tracks = Vec::with_capacity(outputs.len());
         let mut output_program_kbps = Vec::with_capacity(outputs.len());
         let mut output_return_sets = Vec::with_capacity(outputs.len());
+        let mut output_return_ids = Vec::with_capacity(outputs.len());
         let mut output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>> =
             Vec::with_capacity(outputs.len());
         let mut output_audio_capabilities = Vec::with_capacity(outputs.len());
@@ -4226,11 +4233,11 @@ impl Pipeline {
             output_audio_tracks.push(tracks.clone());
             output_program_kbps
                 .push(declared.and_then(multiview_config::Output::program_audio_bitrate_kbps));
-            output_return_sets.push(
-                declared
-                    .and_then(multiview_config::Output::audio)
-                    .and_then(multiview_config::OutputAudio::exclusion_set),
-            );
+            let return_set = declared
+                .and_then(multiview_config::Output::audio)
+                .and_then(multiview_config::OutputAudio::exclusion_set);
+            output_return_ids.push((output.id().to_owned(), return_set.clone()));
+            output_return_sets.push(return_set);
             // The language and label each carried stream advertises (the cast
             // SRT rung maps them onto PMT language descriptors and the app's
             // track menu).
@@ -4534,6 +4541,8 @@ impl Pipeline {
             epoch,
             epoch_anchor: crate::timing_status::anchor_slot(),
             program_audio_preview: None,
+            return_audio_previews: None,
+            output_return_ids,
             window_subscriptions: crate::output_window_registry::window_subscription_slot(),
             output_routing: crate::output_routing::output_routing_slot(),
             boot_output_feeds: boot_output_feeds(config),
@@ -5094,6 +5103,7 @@ impl Pipeline {
                 base_formats: self.rendition_formats.clone(),
                 convert_hook: self.convert_hook.clone(),
                 lane_taps: output_lanes::ProgramTaps::default(),
+                return_previews: Vec::new(),
                 subtitles: Box::new(
                     self.subtitle_run(subtitle_stores)
                         .with_tick_cell(subtitle_tick),
@@ -5564,6 +5574,15 @@ impl Pipeline {
     /// slow/absent WHEP consumer can never back-pressure the engine (inv #1/#10).
     pub fn set_program_audio_preview(&mut self, slot: crate::preview::ProgramAudioSlot) {
         self.program_audio_preview = Some(slot);
+    }
+
+    /// Attach the WHEP fallback's **mix-minus return taps** (#1070): at run
+    /// start the pipeline publishes one bounded drop-oldest slot per distinct
+    /// exclusion set into `taps` (and which output reads which), and the bake
+    /// consumer pushes each return's post-loudnorm block into its slot next to
+    /// the program tap push. No return declared = nothing published or pushed.
+    pub fn set_return_audio_previews(&mut self, taps: crate::preview::ReturnAudioTaps) {
+        self.return_audio_previews = Some(taps);
     }
 
     /// Opt in with an explicit finite platform-measured reservation request.
@@ -6829,6 +6848,29 @@ impl Pipeline {
                 })?;
         }
         let first_return_stage = track_inputs.len() + 1 + program_rates.extra.len();
+        // The WHEP fallback's per-return taps, keyed by configured output id
+        // (fixed and rate-lane outputs alike). Published even when empty, so a
+        // rebuilt run never leaves a previous run's taps in place.
+        let return_previews: Vec<crate::preview::ProgramAudioSlot> = self
+            .return_audio_previews
+            .as_ref()
+            .map_or_else(Vec::new, |taps| {
+                let outputs = self
+                    .output_return_ids
+                    .iter()
+                    .map(|(id, set)| (id.clone(), on_bus(set)))
+                    .chain(
+                        self.rate_outputs
+                            .iter()
+                            .zip(&lane_on_bus)
+                            .map(|(lane, set)| (lane.id.clone(), set.clone())),
+                    )
+                    .filter_map(|(id, set)| {
+                        let set = set?;
+                        return_sets.iter().position(|s| *s == set).map(|i| (id, i))
+                    });
+                taps.publish(return_sets.len(), outputs)
+            });
         let output_program_stages: Vec<usize> = self
             .output_program_kbps
             .iter()
@@ -7083,6 +7125,7 @@ impl Pipeline {
             },
             *std::mem::take(&mut self.lane_hooks),
         );
+        consumer_routing.return_previews = return_previews;
         let prepared_lanes = lanes.map(|(prepared, taps)| {
             consumer_routing.lane_taps = taps;
             let links = prepared.push_links();
@@ -9595,6 +9638,9 @@ struct ConsumerRouting {
     /// The rate lanes' Program taps (#343): the latch the bake consumer
     /// publishes to and the audio fan-out. Empty = zero work.
     lane_taps: output_lanes::ProgramTaps,
+    /// The WHEP fallback's mix-minus return taps (#1070), in return order.
+    /// Empty = no return or no WHEP egress: nothing is pushed.
+    return_previews: Vec<crate::preview::ProgramAudioSlot>,
     /// The subtitle-slot cue sampler (slice F #345), ticked once per item.
     /// Boxed for `clippy::large_futures`, like the router.
     subtitles: Box<crate::subtitle_slots::SubtitleRun>,
@@ -10782,6 +10828,7 @@ fn consumer_main<D: WindowDelivery>(
         base_formats,
         convert_hook,
         lane_taps,
+        return_previews,
         mut subtitles,
         subtitle_exit,
     } = routing;
@@ -11453,9 +11500,19 @@ fn consumer_main<D: WindowDelivery>(
                     .take_returns(block.frame_count())
                     .into_iter()
                     .zip(return_loudnorm.iter_mut())
-                    .map(|(mixed, norm)| match norm.as_mut() {
-                        Some(norm) => norm.process(mixed).interleaved().to_vec(),
-                        None => mixed.interleaved().to_vec(),
+                    .enumerate()
+                    .map(|(index, (mixed, norm))| {
+                        let block = match norm.as_mut() {
+                            Some(norm) => norm.process(mixed),
+                            None => mixed,
+                        };
+                        let interleaved = block.interleaved().to_vec();
+                        // The WHEP fallback hears this exact return block
+                        // (bounded drop-oldest; inv #10).
+                        if let Some(slot) = return_previews.get(index) {
+                            let _ = slot.push(block);
+                        }
+                        interleaved
                     })
                     .collect()
             };

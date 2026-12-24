@@ -312,8 +312,20 @@ impl PreviewOpusEncoder {
         tap: &crate::preview::ProgramAudioSlot,
         sessions: impl IntoIterator<Item = &'a SlotMediaSource>,
     ) {
+        self.drain_for(tap, sessions, |media| media.audio_return.is_none());
+    }
+
+    /// Drain `tap` into the sessions `hears` selects (the program tap's
+    /// sessions, or one return's). One encoder per tap, shared by all of them.
+    fn drain_for<'a>(
+        &mut self,
+        tap: &crate::preview::ProgramAudioSlot,
+        sessions: impl IntoIterator<Item = &'a SlotMediaSource>,
+        hears: impl Fn(&SlotMediaSource) -> bool,
+    ) {
         let sinks: Vec<_> = sessions
             .into_iter()
+            .filter(|media| hears(media))
             .filter_map(|media| media.audio_sink.as_ref())
             .collect();
         if sinks.is_empty() {
@@ -373,6 +385,44 @@ impl PreviewOpusEncoder {
     }
 }
 
+/// One lazily opened Opus encoder per mix-minus return (#1070), owned by the
+/// encode thread. Each return's tap is always drained (bounded); its encoder
+/// opens only while a session hears that return and closes when none does,
+/// exactly as the program's. No return declared = no slot, no work.
+#[derive(Default)]
+struct ReturnOpusEncoders {
+    encoders: Vec<(crate::preview::ProgramAudioSlot, PreviewOpusEncoder)>,
+}
+
+impl ReturnOpusEncoders {
+    fn drain(
+        &mut self,
+        taps: &crate::preview::ReturnAudioTaps,
+        sessions: &[&SlotMediaSource],
+    ) {
+        let slots = taps.slots();
+        // A new run publishes new slots: keep each encoder only while its slot
+        // is still current (its sample counter belongs to that stream).
+        if self.encoders.len() != slots.len()
+            || !self
+                .encoders
+                .iter()
+                .zip(&slots)
+                .all(|((a, _), b)| a.same(b))
+        {
+            self.encoders = slots
+                .into_iter()
+                .map(|slot| (slot, PreviewOpusEncoder::default()))
+                .collect();
+        }
+        for (slot, encoder) in &mut self.encoders {
+            encoder.drain_for(slot, sessions.iter().copied(), |media| {
+                media.audio_return.as_ref().is_some_and(|r| r.same(slot))
+            });
+        }
+    }
+}
+
 /// A [`PreviewMediaSource`] that samples a wait-free NV12 latest-frame slot,
 /// encodes each sampled frame with a real preview encoder, and pushes the encoded
 /// sample into a bounded **drop-oldest** feed the transport drains.
@@ -392,6 +442,10 @@ struct SlotMediaSource {
     audio: Mutex<Option<SampleFeed>>,
     /// Independent bounded receiver queue; no session owns program PCM or a codec.
     audio_sink: Option<SampleSink>,
+    /// The mix-minus return this session hears instead of the program
+    /// (#1070): an `Output(id)` whose output declares `exclude`. `None` =
+    /// the program tap.
+    audio_return: Option<crate::preview::ProgramAudioSlot>,
 }
 
 /// How a [`SlotMediaSource`] reads its latest NV12 frame — wait-free for every
@@ -504,6 +558,7 @@ impl SlotMediaSource {
             feed: Mutex::new(Some(feed)),
             audio: Mutex::new(audio_feed),
             audio_sink,
+            audio_return: None,
         }
     }
 
@@ -601,6 +656,10 @@ pub struct CliWhepProvider {
     /// `None` when this run carries no program audio — then the
     /// "program" / "output" scopes negotiate video-only (audio absent, ADR-P006).
     program_audio: Option<crate::preview::ProgramAudioSlot>,
+    /// The run's mix-minus return taps (#1070): an `Output(id)` session whose
+    /// output declares `exclude` hears its return, not the program. Empty
+    /// unless a return is declared.
+    returns: crate::preview::ReturnAudioTaps,
     /// Whether the live native transport actually came up (the socket bound). When
     /// `false` the provider sheds every focus to the JPEG fallback and the
     /// capabilities endpoint advertises `webrtc: false`.
@@ -654,6 +713,7 @@ impl CliWhepProvider {
                     stores,
                     wall: None,
                     program_audio,
+                    returns: crate::preview::ReturnAudioTaps::default(),
                     available: false,
                     silence_timeout: DEFAULT_SILENCE_TIMEOUT,
                 };
@@ -679,14 +739,19 @@ impl CliWhepProvider {
                 std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
             })
         });
-        let available = spawn_encode_pump(&state, program_audio.clone(), Arc::clone(&egress))
-            && spawn_driver(
-                Arc::clone(&egress),
-                Arc::downgrade(&state),
-                endpoint,
-                turn,
-                local,
-            );
+        let returns = crate::preview::ReturnAudioTaps::default();
+        let available = spawn_encode_pump(
+            &state,
+            program_audio.clone(),
+            returns.clone(),
+            Arc::clone(&egress),
+        ) && spawn_driver(
+            Arc::clone(&egress),
+            Arc::downgrade(&state),
+            endpoint,
+            turn,
+            local,
+        );
         Self {
             egress,
             state,
@@ -695,6 +760,7 @@ impl CliWhepProvider {
             wall: None,
             demand: None,
             program_audio,
+            returns,
             available,
             silence_timeout: DEFAULT_SILENCE_TIMEOUT,
         }
@@ -713,9 +779,15 @@ impl CliWhepProvider {
         program: ProgramSlot,
         stores: SharedStores,
         program_audio: Option<crate::preview::ProgramAudioSlot>,
+        returns: crate::preview::ReturnAudioTaps,
     ) -> Self {
         let state = Arc::new(Mutex::new(DriverState::default()));
-        let available = spawn_encode_pump(&state, program_audio.clone(), Arc::clone(&egress));
+        let available = spawn_encode_pump(
+            &state,
+            program_audio.clone(),
+            returns.clone(),
+            Arc::clone(&egress),
+        );
         Self {
             egress,
             state,
@@ -724,6 +796,7 @@ impl CliWhepProvider {
             wall: None,
             demand: None,
             program_audio,
+            returns,
             available,
             silence_timeout: DEFAULT_SILENCE_TIMEOUT,
         }
@@ -798,12 +871,21 @@ impl CliWhepProvider {
             _ => return Err(WhepReject::UnknownEntity),
         };
         let audio = opus && audio_scope && self.program_audio.is_some();
+        // #1070: an output that declares `exclude` carries its mix-minus
+        // return, never the program, on WHEP as on MoQ. Authorization is the
+        // caller's and unchanged: this only selects which PCM the scope hears.
+        let audio_return = match scope {
+            WhepScope::Output(id) => self.returns.for_output(id),
+            _ => None,
+        };
         let video = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .subscribe_video(scope, codec, reader);
-        Ok(Arc::new(SlotMediaSource::subscribe(video, audio)))
+        let mut media = SlotMediaSource::subscribe(video, audio);
+        media.audio_return = audio_return;
+        Ok(Arc::new(media))
     }
 }
 
@@ -913,6 +995,7 @@ impl WhepProvider for CliWhepProvider {
 fn spawn_encode_pump(
     state: &Arc<Mutex<DriverState>>,
     program_audio: Option<crate::preview::ProgramAudioSlot>,
+    returns: crate::preview::ReturnAudioTaps,
     egress: Arc<WhepEgress>,
 ) -> bool {
     let owner = Arc::downgrade(state);
@@ -920,6 +1003,7 @@ fn spawn_encode_pump(
         .name("whep-encode-pump".to_owned())
         .spawn(move || {
             let mut audio = PreviewOpusEncoder::default();
+            let mut return_audio = ReturnOpusEncoders::default();
             while let Some(state) = owner.upgrade() {
                 let wake = Instant::now() + DRIVER_TICK;
                 let sessions = media_snapshot(&state, &egress);
@@ -927,6 +1011,8 @@ fn spawn_encode_pump(
                 if let Some(tap) = &program_audio {
                     audio.drain(tap, sessions.iter().map(Arc::as_ref));
                 }
+                let heard: Vec<&SlotMediaSource> = sessions.iter().map(Arc::as_ref).collect();
+                return_audio.drain(&returns, &heard);
                 let next = pump_media(&sessions, wake, Instant::now);
                 drop(sessions);
                 std::thread::sleep(
@@ -1523,6 +1609,7 @@ mod tests {
                 std::collections::HashMap::new(),
             ))),
             program_audio: None,
+            returns: crate::preview::ReturnAudioTaps::default(),
             wall: None,
             available: true,
             silence_timeout: super::DEFAULT_SILENCE_TIMEOUT,
@@ -1549,6 +1636,7 @@ mod tests {
             ))),
             wall: None,
             program_audio: Some(ProgramAudioSlot::new()),
+            returns: crate::preview::ReturnAudioTaps::default(),
             available: true,
             silence_timeout: super::DEFAULT_SILENCE_TIMEOUT,
         }
@@ -1617,6 +1705,7 @@ mod tests {
             ))),
             wall: Some(wall.clone()),
             program_audio: None,
+            returns: crate::preview::ReturnAudioTaps::default(),
             available: true,
             silence_timeout: super::DEFAULT_SILENCE_TIMEOUT,
         };
@@ -2341,6 +2430,65 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         }
         assert!(left.pop().is_none() && right.pop().is_none());
         assert_eq!(audio.opens, 1);
+    }
+
+    #[test]
+    fn an_output_with_a_mix_minus_return_hears_its_return_not_the_program() {
+        use multiview_control::WhepScope;
+        let mut provider = focus_provider();
+        let program_tap = provider.program_audio.clone().unwrap();
+        let taps = crate::preview::ReturnAudioTaps::default();
+        provider.returns = taps.clone();
+        let slots = taps.publish(1, [("return-a".to_owned(), 0)]);
+        let ret = provider
+            .media_for(
+                &WhepScope::Output("return-a".into()),
+                PreviewCodec::H264,
+                true,
+            )
+            .unwrap();
+        let plain = provider
+            .media_for(&WhepScope::Output("plain".into()), PreviewCodec::H264, true)
+            .unwrap();
+        let program = provider
+            .media_for(&WhepScope::Program, PreviewCodec::H264, true)
+            .unwrap();
+        let (ret_feed, plain_feed, program_feed) = (
+            ret.audio_feed().unwrap(),
+            plain.audio_feed().unwrap(),
+            program.audio_feed().unwrap(),
+        );
+        let mut program_audio = PreviewOpusEncoder::default();
+        let mut return_audio = super::ReturnOpusEncoders::default();
+        // Nothing listening to the return yet: its tap drains, nothing opens.
+        let _ = slots[0].push(pcm_block(0.3));
+        return_audio.drain(&taps, &[plain.as_ref(), program.as_ref()]);
+        assert!(slots[0].is_empty());
+        assert_eq!(return_audio.encoders[0].1.opens, 0);
+        for _ in 0..3 {
+            let _ = program_tap.push(pcm_block(0.1));
+            let _ = slots[0].push(pcm_block(0.3));
+        }
+        let sessions = [ret.as_ref(), plain.as_ref(), program.as_ref()];
+        program_audio.drain(&program_tap, sessions);
+        return_audio.drain(&taps, &sessions);
+        let (mut from_return, mut from_program) = (0, 0);
+        while let Some(packet) = ret_feed.pop() {
+            from_return += 1;
+            // Never one of the program's packets.
+            let other = plain_feed.pop().unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&packet.data, &other.data));
+            let same = program_feed.pop().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&other.data, &same.data));
+            from_program += 1;
+        }
+        assert_eq!((from_return, from_program), (3, 3));
+        assert_eq!(return_audio.encoders[0].1.opens, 1);
+        assert_eq!(program_audio.opens, 1);
+        // No return declared (a new run publishes none): no encoder at all.
+        let _ = taps.publish(0, std::iter::empty());
+        return_audio.drain(&taps, &sessions);
+        assert!(return_audio.encoders.is_empty());
     }
 
     #[test]

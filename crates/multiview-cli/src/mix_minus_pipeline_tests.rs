@@ -463,3 +463,148 @@ fn mix_minus_returns_reach_moq_viewers_without_their_own_contributor() {
         check("return_b", 4, at("return_b", 3), &[c, d], &[a, b]);
     });
 }
+
+/// Opus round trip of interleaved stereo PCM at the WHEP preview settings
+/// (96 kbit/s, 20 ms frames): the left channel as decoded.
+fn opus_round_trip(pcm: &[f32]) -> Vec<f64> {
+    let mut encoder = multiview_ffmpeg::OpusEncoder::new(96_000).unwrap();
+    let mut decoder =
+        multiview_ffmpeg::OpusDecoder::new(multiview_core::time::Rational::new(1, 48_000)).unwrap();
+    let mut left = Vec::new();
+    let mut take = |encoder: &mut multiview_ffmpeg::OpusEncoder| {
+        while let Ok(Some(packet)) = encoder.receive_packet() {
+            decoder
+                .push(packet.payload().unwrap(), packet.pts())
+                .unwrap();
+            while let Some(block) = decoder.receive_block().unwrap() {
+                left.extend(block.interleaved.chunks(2).map(|c| f64::from(c[0])));
+            }
+        }
+    };
+    for chunk in pcm.chunks(1920 * 2) {
+        encoder.push_interleaved_f32(chunk).unwrap();
+        take(&mut encoder);
+    }
+    left
+}
+
+/// The WHEP fallback: the same run publishes one bounded tap per return,
+/// keyed by configured output id; the consumer pushes each return's
+/// post-loudnorm block there. Draining them like the WHEP encode pump and
+/// crossing the real Opus boundary, each output hears its own return.
+#[test]
+fn mix_minus_returns_reach_the_whep_fallback_taps_through_opus() {
+    const WHEP_TICKS: u64 = 150;
+    let config = MultiviewConfig::load_from_toml(&config()).unwrap();
+    let mut pipeline = Pipeline::build(&config).unwrap();
+    pipeline.enable_program_audio();
+    pipeline.set_test_audio_store("phone_a", tone_store(A_HZ));
+    pipeline.set_test_audio_store("phone_b", tone_store(B_HZ));
+    pipeline.set_test_audio_store("studio", tone_store(C_HZ));
+    let taps = crate::preview::ReturnAudioTaps::default();
+    pipeline.set_return_audio_previews(taps.clone());
+    let program = crate::preview::ProgramAudioSlot::new();
+    pipeline.set_program_audio_preview(program.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    // The WHEP encode pump's role: drain each tap off the consumer thread.
+    let drainer = {
+        let (taps, program, stop) = (taps.clone(), program.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut heard: BTreeMap<&str, Vec<f32>> = BTreeMap::new();
+            let mut lost = 0_usize;
+            while !stop.load(Ordering::Acquire) {
+                for id in ["return_a", "return_b", "return_idle", "prog"] {
+                    let slot = if id == "prog" {
+                        Some(program.clone())
+                    } else {
+                        taps.for_output(id)
+                    };
+                    if let Some(slot) = slot {
+                        lost = lost.max(slot.len());
+                        while let Some(block) = slot.pop() {
+                            heard.entry(id).or_default().extend(block.interleaved());
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            (heard, lost, taps.slots().len())
+        })
+    };
+    let runners: Vec<TestSinkRunner> = (0..4)
+        .map(|_| -> TestSinkRunner {
+            Box::new(|rx: Receiver<EncodedPacket>| {
+                let mut frames = 0;
+                while rx.recv().is_ok() {
+                    frames += 1;
+                }
+                TestSinkOutcome { frames }
+            })
+        })
+        .collect();
+    let clock = Arc::new(ManualTimeSource::new());
+    let driver_clock = Arc::clone(&clock);
+    let stop_clock = Arc::clone(&stop);
+    let ticker = std::thread::spawn(move || {
+        while !stop_clock.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(10));
+            driver_clock.advance(Duration::from_millis(40));
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let time: Arc<dyn TimeSource> = clock;
+    let result = runtime
+        .block_on(pipeline.drive_streaming_for_test(
+            StreamTestParams {
+                time,
+                pacer: CooperativePacer,
+                max_ticks: Some(WHEP_TICKS),
+                policy: SendPolicy::BlockForExact,
+                runners,
+                hot_tick_observer: None,
+                consumer_fault_after_ticks: None,
+                shed_at_tick: None,
+            },
+            &StopSignal::new(),
+        ))
+        .expect("drive streaming");
+    std::thread::sleep(Duration::from_millis(50));
+    stop.store(true, Ordering::Release);
+    ticker.join().unwrap();
+    let (heard, deepest, published) = drainer.join().unwrap();
+    assert_eq!(result.report.frames, WHEP_TICKS);
+    // Three declared sets: three taps, each bounded by the preview ring.
+    assert_eq!(published, 3);
+    assert!(
+        deepest <= 8,
+        "a tap never holds more than its ring: {deepest}"
+    );
+    let mut levels_of = BTreeMap::new();
+    for (id, pcm) in &heard {
+        let left = opus_round_trip(pcm);
+        assert!(
+            left.len() > 4 * RATE as usize,
+            "{id}: {} samples",
+            left.len()
+        );
+        // Two seconds well inside the run (skip start-up and Opus delay).
+        let span = &left[RATE as usize..3 * RATE as usize];
+        let l = [A_HZ, B_HZ, C_HZ, D_HZ].map(|hz| goertzel(span, hz));
+        report(&format!("whep {id}"), 1, l);
+        levels_of.insert(*id, l);
+    }
+    let (a, b, c, d) = (0, 1, 2, 3);
+    check("whep prog", 1, levels_of["prog"], &[a, b, c], &[d]);
+    check("whep return_a", 1, levels_of["return_a"], &[b, c], &[a, d]);
+    check("whep return_b", 1, levels_of["return_b"], &[a, c], &[b, d]);
+    check(
+        "whep return_idle",
+        1,
+        levels_of["return_idle"],
+        &[a, b, c],
+        &[d],
+    );
+}
