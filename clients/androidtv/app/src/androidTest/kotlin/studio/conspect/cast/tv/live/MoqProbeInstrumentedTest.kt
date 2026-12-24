@@ -60,17 +60,13 @@ class MoqProbeInstrumentedTest {
         override fun release(lease: Lease) {}
     }
 
-    @Test fun playsProbeOutput() {
-        assumeTrue(ready("play"))
-        // The first lease carries a ticket the engine never issued (as an expired or revoked one): the relay refuses
-        // it, and the player must take a fresh lease from the session and play, not hold for re-authorisation.
-        val tickets = listOf(base + "?ticket=expired-on-purpose") +
-            checkNotNull(args.getString("moqTickets")).split(',').map { base + "?" + it }
-        val leases = FixedLeases(tickets, "media")
-        // A drained ImageReader: a SurfaceTexture nobody consumes would stall the decoder. Luma samples of each
-        // image prove the picture changes, not only that buffers move.
+    /** A Surface and its teardown, with a count of frames that reached the consumer. */
+    private class Sink(val surface: android.view.Surface, val consumed: () -> Int, val distinct: () -> Int, val close: () -> Unit)
+
+    /** Drained ImageReader (YUV_420_888, 4 images): luma samples prove the picture changes. */
+    private fun imageReaderSink(): Sink {
         val reader = ImageReader.newInstance(320, 180, ImageFormat.YUV_420_888, 4)
-        val readerThread = HandlerThread("probe-reader").apply { start() }
+        val thread = HandlerThread("probe-reader").apply { start() }
         val looks = java.util.Collections.synchronizedSet(HashSet<Int>())
         val images = java.util.concurrent.atomic.AtomicInteger()
         reader.setOnImageAvailableListener({ r ->
@@ -81,16 +77,93 @@ class MoqProbeInstrumentedTest {
                 for (i in 0 until 64) h = h * 31 + y.buffer.get((i * 997) % y.buffer.limit())
                 looks += h
             }
-        }, Handler(readerThread.looper))
-        val surface = reader.surface
+        }, Handler(thread.looper))
+        return Sink(reader.surface, images::get, { looks.size }, { reader.close(); thread.quitSafely() })
+    }
+
+    /** The ordinary path: a SurfaceTexture consumed by GL (updateTexImage on an EGL pbuffer context), like a TextureView. */
+    private fun glTextureSink(): Sink {
+        val thread = HandlerThread("probe-gl").apply { start() }
+        val h = Handler(thread.looper)
+        val frames = java.util.concurrent.atomic.AtomicInteger()
+        val ready = java.util.concurrent.CountDownLatch(1)
+        var st: android.graphics.SurfaceTexture? = null
+        var display: android.opengl.EGLDisplay? = null
+        var ctx: android.opengl.EGLContext? = null
+        var pb: android.opengl.EGLSurface? = null
+        h.post {
+            val d = android.opengl.EGL14.eglGetDisplay(android.opengl.EGL14.EGL_DEFAULT_DISPLAY)
+            val v = IntArray(2); android.opengl.EGL14.eglInitialize(d, v, 0, v, 1)
+            val cfgs = arrayOfNulls<android.opengl.EGLConfig>(1); val n = IntArray(1)
+            android.opengl.EGL14.eglChooseConfig(d, intArrayOf(android.opengl.EGL14.EGL_RENDERABLE_TYPE, 4,
+                android.opengl.EGL14.EGL_SURFACE_TYPE, android.opengl.EGL14.EGL_PBUFFER_BIT, android.opengl.EGL14.EGL_NONE), 0, cfgs, 0, 1, n, 0)
+            val c = android.opengl.EGL14.eglCreateContext(d, cfgs[0], android.opengl.EGL14.EGL_NO_CONTEXT,
+                intArrayOf(0x3098, 2, android.opengl.EGL14.EGL_NONE), 0)
+            val s = android.opengl.EGL14.eglCreatePbufferSurface(d, cfgs[0], intArrayOf(0x3057, 16, 0x3056, 16, android.opengl.EGL14.EGL_NONE), 0)
+            android.opengl.EGL14.eglMakeCurrent(d, s, s, c)
+            val tex = IntArray(1); android.opengl.GLES20.glGenTextures(1, tex, 0)
+            val t = android.graphics.SurfaceTexture(tex[0])
+            t.setOnFrameAvailableListener({ runCatching { it.updateTexImage(); frames.incrementAndGet() } }, h)
+            display = d; ctx = c; pb = s; st = t
+            ready.countDown()
+        }
+        check(ready.await(5, java.util.concurrent.TimeUnit.SECONDS)) { "no GL context" }
+        val surface = android.view.Surface(st)
+        return Sink(surface, frames::get, { -1 }, {
+            surface.release()
+            h.post {
+                st?.release()
+                android.opengl.EGL14.eglMakeCurrent(display, android.opengl.EGL14.EGL_NO_SURFACE, android.opengl.EGL14.EGL_NO_SURFACE, android.opengl.EGL14.EGL_NO_CONTEXT)
+                android.opengl.EGL14.eglDestroySurface(display, pb); android.opengl.EGL14.eglDestroyContext(display, ctx)
+            }
+            thread.quitSafely()
+        })
+    }
+
+    /** One player on [sink] for at most [forMs]; reports every codec fault in full and returns the player. */
+    private fun play(tag: String, leases: LeaseSource, sink: Sink, lowLatency: Boolean, until: (MoqReturnPlayer) -> Boolean,
+            forMs: Long, states: ConcurrentLinkedQueue<String>, stages: ConcurrentLinkedQueue<String>, keep: Boolean = false): MoqReturnPlayer {
+        val faults = ConcurrentLinkedQueue<String>()
+        val player = MoqReturnPlayer(leases, sink.surface, tls, { states += it.toString() },
+            stage = { stages += it; report("moq_play_stage", "$tag:$it") },
+            faults = { f ->
+                faults += f.toString()
+                android.util.Log.w("MoqProbe", "$tag codec fault: $f")
+                report("moq_codec_fault", "$tag:$f")
+            }, videoLowLatency = lowLatency)
+        player.start()
+        awaitTrue(forMs) { until(player) }
+        report("moq_play_variant", "$tag:surface_frames=${sink.consumed()},rendered=${player.videoRendered}," +
+            "dropped=${player.videoDropped},rebuilds=${player.videoRebuilds},codec=${player.videoCodecName}," +
+            "faults=${faults.size},states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
+        if (!keep) { player.stop(); Thread.sleep(300) }
+        return player
+    }
+
+    @Test fun playsProbeOutput() {
+        assumeTrue(ready("play"))
+        val all = checkNotNull(args.getString("moqTickets")).split(',').map { base + "?" + it }
+        check(all.size >= 4) { "need 4 tickets, got ${all.size}" }
+        // Diagnosis first (each a fresh ticket, all minted within the probe's 60 s lease clamp): the same stream
+        // through (a) a GL-consumed SurfaceTexture, (b) the ImageReader without KEY_LOW_LATENCY. Reported, not
+        // asserted: they tell a test-surface fault from a player or stream fault.
+        for ((tag, sinkOf, low) in listOf(Triple("gl-texture", ::glTextureSink, true), Triple("reader-nolowlat", ::imageReaderSink, false))) {
+            val sink = sinkOf()
+            try {
+                play(tag, FixedLeases(listOf(all[if (tag == "gl-texture") 0 else 1]), "media"), sink, low,
+                    { it.videoRendered >= 90 }, 8_000, ConcurrentLinkedQueue(), ConcurrentLinkedQueue())
+            } catch (e: Exception) { report("moq_play_variant", "$tag:error=${e.javaClass.simpleName}") } finally { sink.close() }
+        }
+        // The asserted run. The first lease carries a ticket the engine never issued (as an expired or revoked one):
+        // the relay refuses it, and the player must take a fresh lease from the session and play.
+        val leases = FixedLeases(listOf(base + "?ticket=expired-on-purpose") + all.drop(2), "media")
+        val sink = imageReaderSink()
         val states = ConcurrentLinkedQueue<String>()
         val stages = ConcurrentLinkedQueue<String>()
-        val player = MoqReturnPlayer(leases, surface, tls, { states += it.toString() },
-            stage = { stages += it; report("moq_play_stage", it) })
-        player.start()
+        val player = play("asserted", leases, sink, true, { it.videoRendered >= 30 }, 20_000, states, stages, keep = true)
         try {
-            check(awaitTrue(20_000) { player.videoRendered >= 30 }) {
-                "no video: stages=${stages.joinToString("/")} states=${states.distinct()} rendered=${player.videoRendered} images=${images.get()}"
+            check(player.videoRendered >= 30) {
+                "no video: stages=${stages.joinToString("/")} states=${states.distinct()} rendered=${player.videoRendered} images=${sink.consumed()}"
             }
             val rendered0 = player.videoRendered
             val audio0 = player.audioPlayedFrames
@@ -98,19 +171,20 @@ class MoqProbeInstrumentedTest {
             val dv = player.videoRendered - rendered0
             val da = player.audioPlayedFrames - audio0
             report("moq_play", "rendered=${player.videoRendered},dropped=${player.videoDropped},rate3s=$dv," +
-                "audio_frames3s=$da,peak=${player.audioPeak},leases=${leases.acquired},images=${images.get()},distinct_pictures=${looks.size}," +
+                "audio_frames3s=$da,peak=${player.audioPeak},leases=${leases.acquired},images=${sink.consumed()}," +
+                "distinct_pictures=${sink.distinct()},rebuilds=${player.videoRebuilds}," +
                 "states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(dv >= 45) { "video not advancing: $dv frames in 3 s" }
             check(da >= 48_000 * 2) { "audio not advancing: $da frames in 3 s" }
             check(player.audioPeak > 500) { "audio silent: peak ${player.audioPeak}" }
-            check(looks.size >= 10) { "picture not changing: ${looks.size} distinct" }
+            check(sink.distinct() >= 10) { "picture not changing: ${sink.distinct()} distinct" }
             check(leases.acquired >= 2 && states.any { it.startsWith("Reconnecting") }) {
                 "the refused first ticket was not redialled with a fresh lease: ${states.distinct()}"
             }
         } finally {
             player.stop()
             Thread.sleep(500)
-            reader.close(); readerThread.quitSafely()
+            sink.close()
         }
     }
 

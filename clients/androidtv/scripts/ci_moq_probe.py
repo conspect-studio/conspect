@@ -53,7 +53,13 @@ def redact(text: str) -> str:
 
 
 def stages(output: str, key: str) -> list[str]:
-    return re.findall(rf'^INSTRUMENTATION_STATUS: {key}=([a-z0-9-]+)\s*$', output, re.M)
+    return re.findall(rf'^INSTRUMENTATION_STATUS: {key}=([a-z0-9:-]+)\s*$', output, re.M)
+
+
+def diagnostics(output: str) -> list[str]:
+    """Surface variants and codec faults from the play leg, redacted, for the job log."""
+    lines = re.findall(r'^INSTRUMENTATION_STATUS: (moq_play_variant|moq_codec_fault)=([^\r\n]*)', output, re.M)
+    return [redact(f'{k}: {v}') for k, v in lines]
 
 
 def parse_status(output: str, key: str) -> dict:
@@ -95,7 +101,7 @@ def ffprobe_frames(path: Path, stream: str) -> int:
 def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subprocess.Popen, str, list[str], Path]:
     tickets, dump, log = work / 'tickets.txt', work / 'dump', work / 'probe.log'
     dump.mkdir()
-    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='600', MOQ_INTEROP_TICKETS='4',
+    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='600', MOQ_INTEROP_TICKETS='6',
                MOQ_INTEROP_DUMP=str(dump))
     proc = subprocess.Popen([str(binary), str(h264), str(tickets), str(aac)], stdout=log.open('w'),
                             stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -113,12 +119,22 @@ def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subpro
     raise cc.fail('probe not ready')
 
 
+def instrument_args(mode: str, fingerprint: str, tickets: list[str]) -> list[str]:
+    """`am instrument` arguments. No empty value is ever passed: adb shell joins arguments into one command line, so
+    an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
+    args = ['am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS, '-e', 'moqProbe', 'ci-avd',
+            '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
+    if tickets:
+        args += ['-e', 'moqTickets', ','.join(tickets)]
+    args.append(f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner')
+    if any(a == '' or any(c.isspace() for c in a) for a in args):
+        raise cc.fail('instrumentation argument would be split or lost by the device shell')
+    return args
+
+
 def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: list[str]) -> str:
     # Each query is a single-use ticket; no ticket is ever logged by this script.
-    return device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS, '-e', 'moqProbe', 'ci-avd',
-                        '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint,
-                        '-e', 'moqTickets', ','.join(tickets), f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
-                        timeout=180)
+    return device.shell(*instrument_args(mode, fingerprint, tickets), timeout=180)
 
 
 class Probe:
@@ -152,9 +168,11 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
     run_instrument = run_instrument or instrument
     failures, play, publish, summary = [], None, None, None
     fingerprint, tickets = start()
-    play_out = run_instrument(device, 'play', fingerprint, tickets[:3])
+    play_out = run_instrument(device, 'play', fingerprint, tickets[:6])
     (logs / 'play-instrumentation.log').write_text(redact(play_out))
     print('play stages:', stages(play_out, 'moq_play_stage'), file=sys.stderr)
+    for line in diagnostics(play_out):
+        print(line, file=sys.stderr)
     try:
         play = parse_status(play_out, 'moq_play')
     except es.Fail as exc:
@@ -228,7 +246,9 @@ def collect(binary: Path, work: Path, logs: Path) -> dict:
             print(redact(text)[-4000:], file=sys.stderr)
         if emulator is not None:
             try:
-                cat = redact(device.shell('logcat', '-d', '-t', '2000', '*:W', 'TestRunner:*'))
+                cat = redact(device.shell('logcat', '-d', '-t', '4000', '*:W', 'TestRunner:*', 'MoqProbe:*',
+                                          'MediaCodec:*', 'CCodec:*', 'CCodecBufferChannel:*', 'Codec2Client:*',
+                                          'C2*:*', 'BufferQueueProducer:*', 'BufferQueueConsumer:*', 'ImageReader_JNI:*'))
                 (logs / 'logcat.log').write_text(cat)
             except Exception:
                 pass

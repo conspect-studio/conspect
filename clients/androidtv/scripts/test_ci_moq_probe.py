@@ -83,7 +83,7 @@ class LegsTest(unittest.TestCase):
     def test_probe_starts_after_boot_right_before_play_and_publish_uses_no_ticket(self):
         calls, result, exc, _ = self.run_legs({'play': self.PLAY_OK, 'publish': self.PUBLISH_OK}, self.SUMMARY_OK)
         self.assertIsNone(exc)
-        self.assertEqual(calls, ['start', ('play', ('ticket=a', 'ticket=b', 'ticket=c')), ('publish', ())])
+        self.assertEqual(calls, ['start', ('play', ('ticket=a', 'ticket=b', 'ticket=c', 'ticket=d')), ('publish', ())])
         self.assertEqual(result[0]['rendered'], '90')
 
     def test_failing_play_still_runs_publish_and_fails_the_run(self):
@@ -103,6 +103,36 @@ class LegsTest(unittest.TestCase):
         _, _, exc, _ = self.run_legs({'play': self.PLAY_OK, 'publish': self.PUBLISH_OK},
                                       self.SUMMARY_OK.replace('result=PASS', 'result=FAIL'))
         self.assertIn('probe:', str(exc))
+
+
+class InstrumentArgsTest(unittest.TestCase):
+    def test_publish_omits_the_empty_ticket_list_and_ends_with_the_runner(self):
+        args = mp.instrument_args('publish', 'f' * 64, [])
+        self.assertNotIn('moqTickets', args)
+        self.assertNotIn('', args)
+        self.assertEqual(args[-1], mp.es.TEST_APP_ID + '/androidx.test.runner.AndroidJUnitRunner')
+        self.assertEqual(args[:4], ['am', 'instrument', '-w', '-r'])
+        self.assertEqual(args[args.index('moqMode') + 1], 'publish')
+
+    def test_play_passes_tickets_as_one_value(self):
+        args = mp.instrument_args('play', 'f' * 64, ['ticket=a', 'ticket=b'])
+        self.assertEqual(args[args.index('moqTickets') + 1], 'ticket=a,ticket=b')
+        self.assertEqual(args[-1], mp.es.TEST_APP_ID + '/androidx.test.runner.AndroidJUnitRunner')
+
+    def test_refuses_an_argument_the_shell_would_split(self):
+        with self.assertRaises(mp.es.Fail):
+            mp.instrument_args('play', 'f f', [])
+
+
+class DiagnosticsTest(unittest.TestCase):
+    def test_variant_and_fault_lines_and_tagged_stages(self):
+        out = ('INSTRUMENTATION_STATUS: moq_play_stage=gl-texture:first-rendered\n'
+               'INSTRUMENTATION_STATUS: moq_play_variant=gl-texture:surface_frames=90,rendered=90\n'
+               'INSTRUMENTATION_STATUS: moq_codec_fault=asserted:CodecFault(kind=CodecException, code=-1)\n'
+               'INSTRUMENTATION_STATUS: moq_play=rendered=1\n')
+        self.assertEqual(mp.stages(out, 'moq_play_stage'), ['gl-texture:first-rendered'])
+        self.assertEqual(len(mp.diagnostics(out)), 2)
+        self.assertTrue(mp.diagnostics(out)[1].startswith('moq_codec_fault: asserted:'))
 
 
 class RedactTest(unittest.TestCase):
