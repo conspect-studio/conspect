@@ -40,8 +40,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * make-before-break lease renewal (8 s before expiry, as the web player). State goes to [onState] on the main
  * thread's caller-provided executor; nothing here touches UI.
  *
- * Only this leg's own failures stop it: auth, capacity and codec errors end it with [LegState.Failed] and are never
- * retried over another transport here (the WebRTC fallback is the owner's decision on [LegFailure.Unavailable]).
+ * No failure ends it (owner decision): network drops redial for ever; auth, capacity and codec errors hold it in
+ * [LegState.Held] until the owner calls [resume]. They are never retried over another transport here (the WebRTC fallback is the owner's decision on [LegFailure.Unavailable]).
  */
 internal class MoqReturnPlayer(
     private val leases: LeaseSource,
@@ -104,6 +104,12 @@ internal class MoqReturnPlayer(
 
     /** The explicit local action that starts playback. */
     fun start() = post(LegEvent.Start)
+
+    /** A held leg (auth, session ended, codec, takeover) was resolved by the owner: dial again. */
+    fun resume() = post(LegEvent.Resume)
+
+    /** The default network changed: a leg waiting to redial goes at once. */
+    fun networkChanged() = post(LegEvent.NetworkChanged(nowMs()))
 
     /** Final: user stop, background, lock. Releases every lease and codec. */
     fun stop() {

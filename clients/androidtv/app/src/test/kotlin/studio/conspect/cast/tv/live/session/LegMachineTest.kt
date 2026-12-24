@@ -51,37 +51,58 @@ class LegMachineTest {
         assertEquals(LegState.Connecting(Transport.WEBRTC, 1), m.state)
     }
 
-    @Test fun authCapacityCodecAndSessionEndNeverFallBack() {
+    @Test fun authCapacityCodecAndSessionEndNeverFallBackAndHoldUntilResolved() {
         for (f in listOf(LegFailure.fromHttp(401), LegFailure.fromHttp(403), LegFailure.fromHttp(409),
             LegFailure.fromHttp(503, "https://conspect.studio/problems/moq-capacity"), LegFailure.fromHttp(410),
-            LegFailure.Codec("avc1.640033 not decodable"))) {
+            LegFailure.Codec("avc1.640033 not decodable"), LegFailure.TakenOver)) {
             val m = machine()
             m.on(LegEvent.Start)
             assertEquals(listOf(LegEffect.Teardown), m.on(LegEvent.Lost(f, 0)))
-            assertEquals(LegState.Failed(f), m.state)
+            assertEquals(LegState.Held(f, 0), m.state)
+            assertFalse(m.state.sending); assertFalse(m.state.terminal)
+            // Neither a timer nor a network change redials a held leg; only the owner's Resume does, on MoQ again.
             assertEquals(emptyList<LegEffect>(), m.on(LegEvent.RetryDue(1)))
+            assertEquals(emptyList<LegEffect>(), m.on(LegEvent.NetworkChanged(1)))
+            assertEquals(listOf(LegEffect.Dial(Transport.MOQ, 1)), m.on(LegEvent.Resume))
+            assertEquals(LegState.Connecting(Transport.MOQ, 1), m.state)
         }
     }
 
-    @Test fun unavailableWithoutAlternativeFails() {
+    @Test fun unavailableWithoutAlternativeKeepsRetrying() {
         val m = machine(Transport.MOQ)
         m.on(LegEvent.Start)
-        m.on(LegEvent.Lost(LegFailure.fromHttp(404), 0))
-        assertTrue(m.state is LegState.Failed)
+        val fx = m.on(LegEvent.Lost(LegFailure.fromHttp(404), 0))
+        assertEquals(LegEffect.ScheduleRetry(1, 500), fx.last())
+        assertTrue(m.state is LegState.Reconnecting)
     }
 
-    @Test fun retriesAreBoundedWithBackoff() {
+    @Test fun retriesNeverEndAndBackoffIsCapped() {
+        // Owner decision (#1070): only the user's stop ends a broadcast, so a network outage never becomes an end.
         val m = machine(Transport.MOQ)
         m.on(LegEvent.Start)
         val delays = ArrayList<Long>()
-        for (a in 1..5) {
+        for (a in 1..1_000) {
             val fx = m.on(LegEvent.Lost(net, a.toLong()))
             delays += (fx.last() as LegEffect.ScheduleRetry).delayMs
-            m.on(LegEvent.RetryDue(a))
+            assertEquals(LegEffect.Dial(Transport.MOQ, a), m.on(LegEvent.RetryDue(a)).single())
         }
-        assertEquals(listOf(500L, 1_000L, 2_000L, 4_000L, 8_000L), delays)
-        m.on(LegEvent.Lost(net, 9))
-        assertTrue(m.state is LegState.Failed)
+        assertEquals(listOf(500L, 1_000L, 2_000L, 4_000L, 8_000L, 8_000L), delays.take(6))
+        assertTrue(delays.all { it <= 8_000L })
+        assertEquals(LegState.Connecting(Transport.MOQ, 1_000), m.state)
+        // A success resets the backoff.
+        m.on(LegEvent.Flowing(5))
+        assertEquals(500L, (m.on(LegEvent.Lost(net, 6)).last() as LegEffect.ScheduleRetry).delayMs)
+    }
+
+    @Test fun networkChangeRedialsAtOnceAndMakesTheOldTimerStale() {
+        val m = machine(Transport.MOQ)
+        m.on(LegEvent.Start); m.on(LegEvent.Flowing(0))
+        repeat(4) { i -> m.on(LegEvent.Lost(net, i.toLong())); m.on(LegEvent.RetryDue(i + 1)) }
+        m.on(LegEvent.Lost(net, 10))
+        val waiting = m.state as LegState.Reconnecting
+        assertEquals(listOf(LegEffect.Dial(Transport.MOQ, waiting.attempt + 1)), m.on(LegEvent.NetworkChanged(11)))
+        assertEquals(emptyList<LegEffect>(), m.on(LegEvent.RetryDue(waiting.attempt)))
+        assertEquals(emptyList<LegEffect>(), m.on(LegEvent.NetworkChanged(12))) // only while waiting
     }
 
     @Test fun staleRetryTimerIsIgnored() {
@@ -95,13 +116,15 @@ class LegMachineTest {
     @Test fun stopIsFinalFromEveryState() {
         val starts = listOf<(LegMachine) -> Unit>(
             {}, { it.on(LegEvent.Start) }, { it.on(LegEvent.Start); it.on(LegEvent.Flowing(0)) },
-            { it.on(LegEvent.Start); it.on(LegEvent.Lost(net, 0)) })
+            { it.on(LegEvent.Start); it.on(LegEvent.Lost(net, 0)) },
+            { it.on(LegEvent.Start); it.on(LegEvent.Lost(LegFailure.fromHttp(401), 0)) })
         for (prep in starts) {
             val m = machine()
             prep(m)
             assertEquals(listOf(LegEffect.Teardown), m.on(LegEvent.Stop))
             assertEquals(LegState.Stopped, m.state)
-            for (e in listOf(LegEvent.Start, LegEvent.Flowing(1), LegEvent.RetryDue(1), LegEvent.Lost(net, 1))) {
+            for (e in listOf(LegEvent.Start, LegEvent.Flowing(1), LegEvent.RetryDue(1), LegEvent.Lost(net, 1),
+                LegEvent.Resume, LegEvent.NetworkChanged(1))) {
                 assertEquals(emptyList<LegEffect>(), m.on(e))
             }
             assertEquals(LegState.Stopped, m.state)

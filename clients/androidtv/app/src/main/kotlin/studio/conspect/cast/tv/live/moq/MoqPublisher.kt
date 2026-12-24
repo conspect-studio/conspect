@@ -108,6 +108,12 @@ internal class MoqPublisher(
 
     fun start() = post(LegEvent.Start)
 
+    /** A held leg (auth, session ended, codec, takeover) was resolved by the owner: dial again. */
+    fun resume() = post(LegEvent.Resume)
+
+    /** The default network changed: a leg waiting to redial goes at once. */
+    fun networkChanged() = post(LegEvent.NetworkChanged(nowMs()))
+
     /** Final. Called on user Stop, lock, background, permission loss. Never resumes. */
     fun stop() = post(LegEvent.Stop)
 

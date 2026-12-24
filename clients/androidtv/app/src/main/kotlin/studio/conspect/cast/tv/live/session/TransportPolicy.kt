@@ -8,13 +8,14 @@ internal enum class Transport(val label: String) { MOQ("MoQ"), WEBRTC("WebRTC") 
 
 /** Why a leg failed. Classified from HTTP status / problem type and from the MoQ exception kind. */
 internal sealed class LegFailure {
-    /** 401/403, or a MoQ Unauthorized/Forbidden close. New credentials needed; never retried, never a fallback. */
+    /** 401/403, or a MoQ Unauthorized/Forbidden close. New credentials needed first; never a fallback. */
     data class Auth(val status: Int) : LegFailure()
     /** 409 another publisher is live / 503 moq-capacity. Not a transport problem: no fallback. */
     data class Capacity(val status: Int) : LegFailure()
     /** The engine refused our codec or catalog, or the device cannot decode what it sends. No fallback. */
     data class Codec(val detail: String) : LegFailure()
-    /** Another device took over this publish object (MoQ close 409 / end_reason taken_over). Never redialled. */
+    /** Another device took over this publish object (MoQ close 409 / end_reason taken_over). Not redialled on its
+     *  own (that would fight the other device): held until the user takes it back or stops. */
     data object TakenOver : LegFailure()
     /** 410 session-ended, or the session's endsAt passed. Reconnect through the backend. */
     data object SessionEnded : LegFailure()
@@ -25,6 +26,7 @@ internal sealed class LegFailure {
     /** No media for too long while connected. Treated like a drop. */
     data object Stalled : LegFailure()
 
+    /** Not fixed by redialling the same thing: the leg is held until the owner resolves it. Never an end. */
     val permanent: Boolean get() = this is Auth || this is Capacity || this is Codec || this is SessionEnded || this is TakenOver
 
     companion object {
@@ -43,16 +45,20 @@ internal sealed class LegFailure {
 
 internal sealed class Next {
     data class Retry(val transport: Transport, val delayMs: Long, val attempt: Int) : Next()
-    data class Fail(val failure: LegFailure) : Next()
+    /** Not retryable as is: new credentials, a new engine session, another encoding or the user's choice first. */
+    data class Hold(val failure: LegFailure) : Next()
 }
 
 /**
  * One policy per leg (publish or play) per engine session. [allowed] is the ordered attachment list from the
  * connect response: a transport the engine did not offer is never tried.
+ *
+ * Owner decision (#1070): nothing ends a broadcast except the user's explicit stop or a flat battery. So there is no
+ * attempt limit: network-class failures redial for ever with the delay capped at the last [backoffMs] step, and a
+ * failure that a redial cannot fix becomes [Next.Hold] (never an end), which the owner resolves and then resumes.
  */
 internal class TransportPolicy(
     private val allowed: List<Transport>,
-    private val maxAttempts: Int = 5,
     private val moqAttemptsBeforeFallback: Int = 2,
     private val backoffMs: LongArray = longArrayOf(500, 1_000, 2_000, 4_000, 8_000),
 ) {
@@ -67,8 +73,11 @@ internal class TransportPolicy(
     /** The leg started carrying media (first frame decoded, or publisher accepted and first frame written). */
     fun succeeded() { worked = true; attempts = 0 }
 
+    /** After a hold is resolved (new credentials, new session, new encoding): start the backoff again. */
+    fun resumed() { attempts = 0 }
+
     fun failed(f: LegFailure): Next {
-        if (f.permanent) return Next.Fail(f)
+        if (f.permanent) return Next.Hold(f)
         attempts++
         val canFallBack = current == Transport.MOQ && Transport.WEBRTC in allowed && !worked
         val fallback = canFallBack && (f is LegFailure.Unavailable || attempts >= moqAttemptsBeforeFallback)
@@ -77,8 +86,6 @@ internal class TransportPolicy(
             attempts = 0
             return Next.Retry(current, 0, 1)
         }
-        if (f is LegFailure.Unavailable) return Next.Fail(f)
-        if (attempts > maxAttempts) return Next.Fail(f)
         return Next.Retry(current, backoffMs[minOf(attempts - 1, backoffMs.lastIndex)], attempts)
     }
 }
