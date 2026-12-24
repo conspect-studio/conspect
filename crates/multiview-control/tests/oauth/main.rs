@@ -5,6 +5,8 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
+    // reason: `json!` literals read best passed directly.
+    clippy::needless_pass_by_value,
     clippy::too_many_lines
 )]
 

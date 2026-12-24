@@ -537,7 +537,7 @@ async fn a_code_only_works_for_the_request_it_answered() {
     assert!(f.oauth.grants().is_empty());
 }
 
-/// ChatGPT prefers `private_key_jwt` and also lists `none`. Its live document.
+/// `ChatGPT` prefers `private_key_jwt` and also lists `none`. Its live document.
 #[tokio::test]
 async fn chatgpt_signs_in_without_a_client_assertion() {
     const ID: &str = "https://chatgpt.com/oauth/client.json";
@@ -695,4 +695,62 @@ async fn sign_ins_and_their_ends_are_audited_with_grant_and_parent_key() {
     assert_eq!(ended["actor"], id);
     assert_eq!(ended["action"], "delete");
     assert_eq!(ended["parent_key_id"], "admin-key");
+}
+
+/// Everything logged at TRACE through a sign-in, a refresh, a replay and a
+/// wrong key holds no key, code, token, verifier or state.
+#[tokio::test]
+async fn nothing_secret_is_logged_at_any_level() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _capturing = tracing::subscriber::set_default(subscriber);
+
+    let f = fixture();
+    let id = f.open(&[]).await;
+    let wrong = f
+        .send(submit(&id, &[("key", Some("operator-key.WRONGKEY"))]))
+        .await;
+    let id = wrong.request_id();
+    let (_, query) = f.send(submit(&id, &[])).await.sent_to();
+    let first = Tokens::of(&f.exchange(&query["code"], &[]).await);
+    let second = Tokens::of(&f.refresh(&first.refresh, &[]).await);
+    f.refresh(&second.refresh, &[]).await;
+    f.refresh(&first.refresh, &[]).await;
+    f.send(authorize(&[("resource", None)])).await;
+
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("MCP sign-in approved"), "capturing works");
+    for secret in [
+        "WRONGKEY",
+        "operator-secret",
+        &id,
+        &query["code"],
+        &first.access,
+        &first.refresh,
+        &second.access,
+        &second.refresh,
+        VERIFIER,
+        STATE,
+    ] {
+        assert!(!text.contains(secret), "{secret} was logged");
+    }
 }
