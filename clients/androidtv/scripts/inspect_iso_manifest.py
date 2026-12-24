@@ -13,7 +13,11 @@ OPTIONAL = {'android.' + name for name in (
     'software.leanback', 'hardware.touchscreen', 'hardware.camera', 'hardware.camera.any',
     'hardware.camera.autofocus', 'hardware.microphone')}
 PLATFORM = {'android.permission.' + name for name in (
-    'CAMERA', 'RECORD_AUDIO', 'INTERNET', 'ACCESS_NETWORK_STATE')}
+    'CAMERA', 'RECORD_AUDIO', 'INTERNET', 'ACCESS_NETWORK_STATE',
+    # Live broadcast service (#1070): foreground service types, its notification, the partial wake lock while
+    # live, and the battery-optimisation exemption request from the readiness check.
+    'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_CAMERA', 'FOREGROUND_SERVICE_MICROPHONE',
+    'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'POST_NOTIFICATIONS', 'WAKE_LOCK', 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS')}
 LIMIT = 2 * 1024 * 1024
 
 
@@ -45,6 +49,12 @@ def check_privacy(root, app):
         if component.get(A+'name', '').startswith(iso_prefixes):
             require(component.get(A+'exported') == 'false' and not component.findall('intent-filter'),
                     'unexpected ISO entry point')
+    services = [s for s in app.findall('service') if s.get(A+'name', '') in ('.live.service.LiveService', APP+'.live.service.LiveService')]
+    require(len(services) == 1, 'missing live service')
+    live, = services
+    require(live.get(A+'exported') == 'false' and not live.findall('intent-filter'), 'live service not private')
+    require(set(live.get(A+'foregroundServiceType', '').split('|')) == {'camera', 'microphone', 'mediaPlayback'},
+            'unexpected live service types')
     for alias in app.findall('activity-alias'):
         target = alias.get(A+'targetActivity', '')
         require(not target.startswith(iso_prefixes), 'unexpected ISO alias')

@@ -37,6 +37,16 @@ class ManifestTest(unittest.TestCase):
             self.a+'name': 'studio.conspect.cast.tv.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'})
         self.assertEqual(check_manifest(ET.tostring(self.root)), 36)
 
+    def test_live_service_is_private_with_exactly_its_types(self):
+        app = self.root.find('application')
+        service, = [s for s in app.findall('service') if s.get(self.a+'name') == '.live.service.LiveService']
+        service.set(self.a+'exported', 'true'); self.reject(); service.set(self.a+'exported', 'false')
+        service.set(self.a+'foregroundServiceType', 'camera|microphone|mediaPlayback|location'); self.reject()
+        service.set(self.a+'foregroundServiceType', 'camera|microphone|mediaPlayback')
+        ET.SubElement(service, 'intent-filter'); self.reject()
+        service.remove(service.find('intent-filter'))
+        app.remove(service); self.reject()
+
     def test_require_explicit_backup_and_cleartext_opt_out(self):
         app = self.root.find('application')
         for name in ('allowBackup', 'usesCleartextTraffic'):
