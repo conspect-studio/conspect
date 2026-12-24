@@ -605,9 +605,8 @@ async fn every_allowlisted_operation_works_through_a_grant() {
             "salvo_get" => json!({"id":"salvo-1"}),
             "switcher_get" => json!({"id":"me1"}),
             "output_plan" | "output_take" => json!({"body":route}),
-            "switcher_plan" => json!({"body":switch("cut")}),
             "switcher_select_preview" => json!({"body":switch("select_preview")}),
-            "switcher_cut" => json!({"body":switch("cut")}),
+            "switcher_plan" | "switcher_cut" => json!({"body":switch("cut")}),
             "switcher_auto" => json!({"body":switch("auto")}),
             "layout_list" | "source_status_list" | "output_list" | "routing_get"
             | "player_list" | "salvo_list" => json!({}),

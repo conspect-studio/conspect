@@ -17,7 +17,6 @@ use super::client::{verify, Unverified};
 use super::flow::{valid_challenge, Pending, Redemption};
 use super::limits::Limit;
 use super::page::{render, Connect, KeyError, View, STYLE};
-use super::redirect::Redirect;
 use super::service::CodeRefused;
 use super::table::{Access, Grant, Issued, Refused, ABSOLUTE_TTL, IDLE_TTL};
 use super::{OAuth, OAuthError};

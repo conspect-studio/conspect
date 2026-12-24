@@ -70,7 +70,8 @@ pub(crate) struct Fixture {
     pub(crate) oauth: Arc<OAuth>,
     pub(crate) state: AppState,
     pub(crate) front: Router,
-    pub(crate) commands: multiview_control::CommandReceiver,
+    /// Keeps the command bus open.
+    _commands: multiview_control::CommandReceiver,
 }
 
 pub(crate) fn fixture() -> Fixture {
@@ -116,7 +117,7 @@ pub(crate) fn fixture_with(customize: impl FnOnce(AppState) -> AppState) -> Fixt
         oauth,
         front: router_with(state.clone(), Surface::FrontDoor),
         state,
-        commands,
+        _commands: commands,
     }
 }
 

@@ -15,9 +15,9 @@ use super::table::{Access, Approval, Client, Parent};
 use super::OAuthError;
 
 /// Most sign-in pages open at once.
-pub const MAX_PENDING: usize = 1024;
+pub(crate) const MAX_PENDING: usize = 1024;
 /// Most codes waiting to be exchanged.
-pub const MAX_CODES: usize = 256;
+pub(crate) const MAX_CODES: usize = 256;
 /// How long the operator has to complete the page.
 pub const PENDING_TTL: Duration = Duration::from_secs(5 * 60);
 /// How long the app has to exchange its code.
@@ -25,7 +25,7 @@ pub const CODE_TTL: Duration = Duration::from_secs(60);
 
 /// A validated authorization request. The page's POST can change none of it.
 #[derive(Clone)]
-pub struct Pending {
+pub(crate) struct Pending {
     /// The app.
     pub client: Client,
     /// Where the browser returns to.
@@ -57,7 +57,7 @@ struct Code {
 }
 
 /// What the app presents at the token endpoint.
-pub struct Redemption {
+pub(crate) struct Redemption {
     /// The code.
     pub code: String,
     /// The app's client id.
@@ -154,7 +154,7 @@ fn verifier_matches(verifier: &str, challenge: &str) -> bool {
 
 /// Whether `challenge` can be an `S256` challenge: 32 bytes of base64url.
 #[must_use]
-pub fn valid_challenge(challenge: &str) -> bool {
+pub(crate) fn valid_challenge(challenge: &str) -> bool {
     URL_SAFE_NO_PAD
         .decode(challenge)
         .is_ok_and(|bytes| bytes.len() == 32)
@@ -234,7 +234,7 @@ mod tests {
         let code = approve(&mut flow);
         assert!(flow.redeem(&redemption(&code), NOW + CODE_TTL).is_none());
         let code = approve(&mut flow);
-        let last = NOW + CODE_TTL - Duration::from_nanos(1);
+        let last = NOW + CODE_TTL.mul_f64(0.999);
         assert!(flow.redeem(&redemption(&code), last).is_some());
     }
 

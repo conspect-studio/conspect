@@ -10,7 +10,7 @@ const CELLS: usize = 4096;
 
 /// What is being limited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Limit {
+pub(crate) enum Limit {
     /// The authorization page, GET and POST.
     Authorize,
     /// The token and revocation endpoints.

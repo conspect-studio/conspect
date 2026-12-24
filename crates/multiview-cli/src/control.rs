@@ -1071,7 +1071,10 @@ async fn start_sign_in(
 }
 
 /// Without the guarded fetcher no client can be verified, so sign-in is off.
+// reason: the `catalogue` half of this pair awaits blocking file I/O, and both
+// have the same call site.
 #[cfg(not(feature = "catalogue"))]
+#[allow(clippy::unused_async)]
 async fn start_sign_in(
     _store: Option<SignInStore>,
     _api_keys: &Arc<multiview_control::ApiKeyStore>,

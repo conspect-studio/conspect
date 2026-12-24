@@ -42,7 +42,7 @@ impl Fixture {
     }
 }
 
-fn replayed<T: std::fmt::Debug>(outcome: Result<T, Refused>) -> bool {
+fn replayed<T>(outcome: &Result<T, Refused>) -> bool {
     matches!(outcome, Err(Refused::Ended { reason, .. }) if reason.contains("replayed"))
 }
 
@@ -139,7 +139,7 @@ fn a_lost_response_can_be_retried_and_replaces_the_unused_successor() {
     assert!(f.accept(&retried.access, T0 + 59).is_some());
     assert!(f.accept(&first.access, T0 + 59).is_some(), "still overlaps");
     // The replaced successor is now a replay.
-    assert!(replayed(f.refresh(&lost.refresh, T0 + 59)));
+    assert!(replayed(&f.refresh(&lost.refresh, T0 + 59)));
     assert!(f.accept(&retried.access, T0 + 59).is_none(), "grant ended");
 }
 
@@ -150,7 +150,7 @@ fn the_retry_window_is_60_seconds_from_the_first_rotation() {
     f.refresh(&first.refresh, T0).unwrap();
     f.refresh(&first.refresh, T0 + 30).unwrap();
     // A retry does not extend the window.
-    assert!(replayed(f.refresh(&first.refresh, T0 + 60)));
+    assert!(replayed(&f.refresh(&first.refresh, T0 + 60)));
     assert!(f.table.grants().is_empty());
 }
 
@@ -162,13 +162,13 @@ fn using_the_successor_ends_the_retry() {
     let second = f.refresh(&first.refresh, T0).unwrap();
     f.use_token(&second.access, T0 + 1);
     assert!(!f.accept(&second.access, T0 + 1).unwrap().closes_retry);
-    assert!(replayed(f.refresh(&first.refresh, T0 + 2)));
+    assert!(replayed(&f.refresh(&first.refresh, T0 + 2)));
     // The successor refresh token is used.
     let mut f = Fixture::new();
     let first = f.open(Access::View);
     let second = f.refresh(&first.refresh, T0).unwrap();
     f.refresh(&second.refresh, T0 + 1).unwrap();
-    assert!(replayed(f.refresh(&first.refresh, T0 + 2)));
+    assert!(replayed(&f.refresh(&first.refresh, T0 + 2)));
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn any_retired_refresh_token_is_a_replay_however_old() {
     for n in 1..20 {
         token = f.refresh(&token, T0 + n * 1000).unwrap().refresh;
     }
-    assert!(replayed(f.refresh(&first.refresh, T0 + 50_000)));
+    assert!(replayed(&f.refresh(&first.refresh, T0 + 50_000)));
     assert!(f.table.grants().is_empty());
 }
 

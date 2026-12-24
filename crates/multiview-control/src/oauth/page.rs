@@ -200,15 +200,15 @@ fn connect_page(view: &Connect) -> (String, String, String) {
              <p>After this, you go back to<br><strong>{back}</strong></p>\n"
         );
     }
-    let _ = write!(
+    let _ = writeln!(
         body,
-        "<p>The app calls itself “<bdi>{name}</bdi>”. Any app can use any name.</p>\n"
+        "<p>The app calls itself “<bdi>{name}</bdi>”. Any app can use any name.</p>"
     );
     if view.local {
-        let _ = write!(
+        let _ = writeln!(
             body,
             "<p><strong>This goes to an app on this computer.</strong> \
-             Any program on this computer can claim to be {app}.</p>\n"
+             Any program on this computer can claim to be {app}.</p>"
         );
     }
     if view.hosts_differ {
