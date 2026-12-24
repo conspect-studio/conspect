@@ -18,7 +18,30 @@ gate = importlib.util.module_from_spec(spec)
 loader.exec_module(gate)
 
 
+# A stand-in process has a pid that reads as 1, and `killpg(1)` signals every process
+# this user has. No test may reach that, whatever the script under test does.
+real_killpg = os.killpg
+
+
+def guarded_killpg(group, number):
+    if type(group) is not int or group <= 1 or group == os.getpgrp():
+        raise AssertionError(f'a test tried to signal process group {group!r}')
+    real_killpg(group, number)
+
+
+gate.os.killpg = guarded_killpg
+
+
 class GateTests(unittest.TestCase):
+    def test_only_a_real_child_group_is_ever_signalled(self):
+        for pid in (1, 0, -1, True, None, '7', os.getpgrp(), unittest.mock.MagicMock()):
+            with self.subTest(pid=pid), patch.object(gate.os, 'killpg') as kill:
+                process = unittest.mock.MagicMock()
+                process.pid = pid
+                with self.assertRaisesRegex(RuntimeError, 'refusing to signal'):
+                    gate.stop_process_group(process)
+                kill.assert_not_called()
+
     def test_real_draft_commands_without_workspace_suite_or_skips(self):
         commands = dict(gate.COMMANDS)
         self.assertEqual(len(commands), len(gate.COMMANDS))
@@ -290,6 +313,48 @@ class GateTests(unittest.TestCase):
         for options, reason in ((['--target-dir', '/tmp/x'], '--target-dir'), (['--workspace'], 'full suite')):
             with self.subTest(options=options), self.assertRaisesRegex(RuntimeError, reason):
                 gate.targeted_command(['cargo', 'test', '--manifest-path', good, *options])
+
+    def test_cargo_config_that_moves_output_is_refused(self):
+        with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp:
+            root = pathlib.Path(tmp) / 'above/checkout'
+            home = pathlib.Path(tmp) / 'home'
+            for folder in (root, home):
+                folder.mkdir(parents=True)
+            env = {'CARGO_HOME': str(home)}
+            with patch.object(gate, 'ROOT', root):
+                gate.cargo_config(env)
+                for place in (root / '.cargo', root.parent / '.cargo', home):
+                    place.mkdir(exist_ok=True)
+                    for name in ('config.toml', 'config'):
+                        config = place / name
+                        for text in ('[build]\ntarget-dir = "../out"\n', 'build.build-dir = "/x"\n',
+                                     'build = { target-dir = "/x" }\n', 'build = 5\n',
+                                     'include = ["other.toml"]\n', 'not toml ['):
+                            reason = 'unreadable' if text == 'not toml [' else 'can move build output'
+                            with self.subTest(config=config, text=text):
+                                config.write_text(text)
+                                with self.assertRaisesRegex(RuntimeError, reason):
+                                    gate.cargo_config(env)
+                        config.write_text('[build]\njobs = 2\n[net]\nretry = 3\n')
+                        gate.cargo_config(env)
+                        config.unlink()
+                # Cargo takes a relative home from the directory it starts in.
+                (home / 'config.toml').write_text('build.target-dir = "/x"\n')
+                with self.assertRaisesRegex(RuntimeError, 'can move build output'):
+                    gate.cargo_config({'CARGO_HOME': '../../home'})
+
+    def test_a_cargo_config_that_appears_later_stops_the_next_command(self):
+        refused = RuntimeError('cargo configuration x can move build output')
+        # `stop_process_group` is replaced as well: if the command did start, its
+        # stand-in must not be signalled.
+        with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp, \
+                patch.object(gate, 'cargo_config', side_effect=refused), \
+                patch.object(gate, 'resources', return_value=0), \
+                patch.object(gate, 'stop_process_group'), \
+                patch.object(gate.subprocess, 'Popen') as start:
+            with self.assertRaisesRegex(RuntimeError, 'cargo configuration'):
+                gate.run_command(['cargo', 'check'], pathlib.Path(tmp) / 'late.log', {})
+            start.assert_not_called()
 
     def test_targeted_run_never_writes_gate_evidence(self):
         with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp:
