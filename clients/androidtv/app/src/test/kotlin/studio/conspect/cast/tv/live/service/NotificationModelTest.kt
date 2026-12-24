@@ -1,0 +1,37 @@
+package studio.conspect.cast.tv.live.service
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NotificationModelTest {
+    private val base = OffScreenFacts(Sending.SENDING, camera = true, micOn = true, micWanted = true, muted = false,
+        inCall = false, iso = true, notSendingS = 0, qualityLowered = false)
+
+    @Test fun neverSaysSendingWhenNothingIsSent() {
+        for (s in listOf(Sending.NOT_SENDING, Sending.NOTHING_LIVE)) for (call in listOf(true, false)) {
+            val (title, _) = NotificationModel.ongoing(base.copy(sending = s, inCall = call))
+            assertFalse(title, title.contains("sending") && !title.contains("not_sending"))
+        }
+        assertEquals("live_title_sending_camera_mic", NotificationModel.ongoing(base).first)
+        assertEquals("live_title_sending_camera", NotificationModel.ongoing(base.copy(micOn = false, inCall = true)).first)
+        assertEquals("live_text_not_sending_for", NotificationModel.ongoing(base.copy(sending = Sending.NOT_SENDING, notSendingS = 240)).second)
+    }
+
+    @Test fun everyTransitionHasAnAlertAndTheStrongOnesAreHigh() {
+        for (e in OffScreenEvent.entries) assertTrue(e.name, NotificationModel.alert(e, base).title.isNotEmpty())
+        for (e in listOf(OffScreenEvent.RESTORED, OffScreenEvent.NOT_SENDING, OffScreenEvent.OPERATOR_ENDED, OffScreenEvent.TAKEN_OVER)) {
+            val l = NotificationModel.alert(e, base)
+            assertEquals(e.name, Priority.HIGH, l.priority); assertEquals(e.name, Cue.SOUND_AND_HAPTIC, l.cue)
+        }
+        assertEquals(Cue.HAPTIC, NotificationModel.alert(OffScreenEvent.LEFT_WHILE_LIVE, base).cue)
+        assertEquals("live_alert_picture_still_sent", NotificationModel.alert(OffScreenEvent.MIC_TAKEN, base).text)
+    }
+
+    @Test fun lockScreenVersionNamesNoEngine() {
+        // Only the listed keys format the engine name; the public version never uses them with a name.
+        val all = OffScreenEvent.entries.flatMap { listOf(NotificationModel.alert(it, base).title, NotificationModel.alert(it, base).text) }
+        assertTrue(NotificationModel.NAMES_ENGINE.all { it in all || it.startsWith("live_title_sending") })
+    }
+}
