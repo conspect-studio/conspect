@@ -845,7 +845,10 @@ pub struct AudioRenditionEncoder {
     tracks: Vec<AudioState>,
     /// The same program mix at other bit rates (#151), after every track.
     renditions: Vec<AudioState>,
-    /// The program's bit rate, then each rendition's.
+    /// Mix-minus returns (#1070): program-shaped streams fed their own PCM,
+    /// at the primary rate, after every rendition.
+    returns: Vec<AudioState>,
+    /// The program's bit rate, then each rendition's, then each return's.
     bit_rates: Vec<usize>,
     config: AudioEncodeConfig,
     finished: bool,
@@ -861,6 +864,7 @@ impl AudioRenditionEncoder {
             audio: AudioState::open(config, StreamKind::Audio)?,
             tracks: Vec::new(),
             renditions: Vec::new(),
+            returns: Vec::new(),
             bit_rates: vec![config.bit_rate],
             config: config.clone(),
             finished: false,
@@ -931,7 +935,11 @@ impl AudioRenditionEncoder {
     /// size, time base or codec configuration differs from the program's (a
     /// receiver could not then move between the two).
     pub fn open_program_renditions(&mut self, bit_rates: &[usize]) -> Result<()> {
-        if self.finished || !self.renditions.is_empty() || self.audio.audio_pts != 0 {
+        if self.finished
+            || !self.renditions.is_empty()
+            || !self.returns.is_empty()
+            || self.audio.audio_pts != 0
+        {
             return Err(Error::Output(
                 "program renditions must open once, before encoding".to_owned(),
             ));
@@ -960,12 +968,80 @@ impl AudioRenditionEncoder {
         Ok(())
     }
 
-    /// The program stream at every opened bit rate: the primary, then
-    /// [`Self::open_program_renditions`]'s in order.
+    /// Open `count` mix-minus return streams (#1070), after every track and
+    /// program rendition, at the program's settings. Each is a program-shaped
+    /// stream (same frame size, time base and codec configuration, checked)
+    /// fed by [`Self::encode_return_interleaved`] with its own mix, and tagged
+    /// [`StreamKind::AudioTrack`] past every other stream, exactly like a
+    /// program rendition. Its packets carry the same sample-counter PTS as the
+    /// program when fed the same per-tick sample budget.
+    ///
+    /// # Errors
+    /// Called after encoding began or twice, a codec cannot open, or its
+    /// stream format differs from the program's.
+    pub fn open_program_returns(&mut self, count: usize) -> Result<()> {
+        if self.finished || !self.returns.is_empty() || self.audio.audio_pts != 0 {
+            return Err(Error::Output(
+                "program returns must open once, before encoding".to_owned(),
+            ));
+        }
+        let first = self.tracks.len().saturating_add(self.renditions.len());
+        let mut opened = Vec::with_capacity(count);
+        for offset in 0..count {
+            let index = u16::try_from(first.saturating_add(offset))
+                .map_err(|_| Error::Output("too many audio streams".to_owned()))?;
+            let state = AudioState::open(&self.config, StreamKind::AudioTrack(index))?;
+            if state.frame_size != self.audio.frame_size
+                || state.time_base != self.audio.time_base
+                || state.params.codec_config_bytes() != self.audio.params.codec_config_bytes()
+            {
+                return Err(Error::Output(
+                    "a program return does not match the program's stream format".to_owned(),
+                ));
+            }
+            opened.push(state);
+        }
+        self.bit_rates
+            .extend(std::iter::repeat_n(self.config.bit_rate, opened.len()));
+        self.returns = opened;
+        Ok(())
+    }
+
+    /// Encode mix-minus return `index` from its own mixed block.
+    ///
+    /// # Errors
+    /// After finish, for an unknown return, or on encoder failure.
+    pub fn encode_return_interleaved(
+        &mut self,
+        index: usize,
+        samples: &[f32],
+        frames: usize,
+    ) -> Result<Vec<EncodedPacket>> {
+        if self.finished {
+            return Err(Error::Output(
+                "audio rendition encoder is finished".to_owned(),
+            ));
+        }
+        self.returns
+            .get_mut(index)
+            .ok_or_else(|| Error::Output(format!("unknown program return {index}")))?
+            .encode_interleaved(samples, frames)
+    }
+
+    /// The number of opened mix-minus return streams.
+    #[must_use]
+    pub fn return_count(&self) -> usize {
+        self.returns.len()
+    }
+
+    /// The program-shaped streams: the primary, then
+    /// [`Self::open_program_renditions`]'s, then
+    /// [`Self::open_program_returns`]'s, in order.
     #[must_use]
     pub fn program_streams(&self) -> Vec<(StreamCodecParameters, Rational)> {
         std::iter::once(&self.audio)
             .chain(&self.renditions)
+            .chain(&self.returns)
             .map(|state| (state.params.clone(), state.time_base))
             .collect()
     }
@@ -996,6 +1072,7 @@ impl AudioRenditionEncoder {
         std::iter::once(&self.audio)
             .chain(self.tracks.iter())
             .chain(self.renditions.iter())
+            .chain(self.returns.iter())
             .filter_map(|state| {
                 Some((
                     u32::try_from(state.frame_size).ok()?,
@@ -1085,7 +1162,12 @@ impl AudioRenditionEncoder {
         }
         self.finished = true;
         let mut packets = self.audio.finish()?;
-        for state in self.tracks.iter_mut().chain(&mut self.renditions) {
+        for state in self
+            .tracks
+            .iter_mut()
+            .chain(&mut self.renditions)
+            .chain(&mut self.returns)
+        {
             packets.extend(state.finish()?);
         }
         Ok(packets)
@@ -5966,6 +6048,60 @@ mod tests {
         enc.encode_audio_interleaved(&[0.0; 2], 1).unwrap();
         assert_eq!(enc.finish().unwrap().last().unwrap().pts(), Some(1024));
         assert!(enc.finish().unwrap().is_empty());
+    }
+
+    /// #1070: a mix-minus return is a program-shaped stream after the tracks
+    /// and renditions, fed its own PCM, on the program's sample clock.
+    #[test]
+    fn program_returns_follow_the_renditions_on_the_program_clock() {
+        let config = AudioEncodeConfig::aac(48_000, 2, 128_000);
+        let mut enc = super::AudioRenditionEncoder::new(&config).unwrap();
+        enc.open_tracks(1).unwrap();
+        enc.open_program_renditions(&[64_000]).unwrap();
+        enc.open_program_returns(2).unwrap();
+        assert!(enc.open_program_returns(1).is_err(), "once");
+        assert!(
+            enc.open_program_renditions(&[96_000]).is_err(),
+            "renditions precede returns"
+        );
+        assert_eq!(enc.return_count(), 2);
+        assert_eq!(enc.program_bit_rates(), [128_000, 64_000, 128_000, 128_000]);
+        assert_eq!(enc.program_streams().len(), 4);
+        assert_eq!(enc.watermark_streams(), [(1024, 48_000); 5]);
+        let (primary, _) = &enc.program_streams()[0];
+        for (params, _) in &enc.program_streams()[2..] {
+            assert_eq!(params.codec_config_bytes(), primary.codec_config_bytes());
+        }
+        assert!(enc.encode_return_interleaved(2, &[0.0; 2], 1).is_err());
+        let mut packets = Vec::new();
+        for _ in 0..50 {
+            packets.extend(enc.encode_interleaved(&[0.1; 960 * 2], 960).unwrap());
+            packets.extend(enc.encode_track_interleaved(0, None, 960).unwrap());
+            packets.extend(
+                enc.encode_return_interleaved(0, &[0.2; 960 * 2], 960)
+                    .unwrap(),
+            );
+            packets.extend(
+                enc.encode_return_interleaved(1, &[0.3; 960 * 2], 960)
+                    .unwrap(),
+            );
+        }
+        packets.extend(enc.finish().unwrap());
+        let pts = |kind| -> Vec<i64> {
+            packets
+                .iter()
+                .filter(|p| p.kind() == kind)
+                .filter_map(multiview_ffmpeg::EncodedPacket::pts)
+                .collect()
+        };
+        let program = pts(StreamKind::Audio);
+        // 48 000 samples: 47 frames (the last zero-padded) plus the encoder delay frame.
+        assert_eq!(program.len(), 48);
+        // Track 0, rendition = AudioTrack(1), returns = AudioTrack(2), (3).
+        assert_eq!(pts(StreamKind::AudioTrack(1)), program);
+        assert_eq!(pts(StreamKind::AudioTrack(2)), program);
+        assert_eq!(pts(StreamKind::AudioTrack(3)), program);
+        assert!(enc.encode_return_interleaved(0, &[0.0; 2], 1).is_err());
     }
 
     /// #151: one mix, one encode per distinct bit rate, identical timestamps.

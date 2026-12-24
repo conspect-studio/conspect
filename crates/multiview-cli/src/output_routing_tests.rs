@@ -3287,6 +3287,11 @@ fn prog(n: u64) -> f32 {
     0.3 * (std::f32::consts::TAU * 440.0 * t).sin()
 }
 
+/// A program that carries `bars` (for a mix-minus return excluding it).
+fn prog_and_bars(n: u64) -> f32 {
+    prog(n) + bars(n)
+}
+
 /// The `bars` source: a stationary 1 kHz tone at 0.5.
 fn bars(n: u64) -> f32 {
     let t = f32::from(u16::try_from(n % 48_000).unwrap()) / 48_000.0;
@@ -3331,6 +3336,9 @@ struct AudioHarness {
     base_force: Arc<AtomicU64>,
     tap: crate::routing_audio::AudioTapCell,
     others: Vec<TakeOutcome>,
+    /// #1070: with a return output, the program block is `prog + bars` and
+    /// return 0 is `prog` alone (bars excluded).
+    with_return: bool,
 }
 
 fn audio_harness(outputs: usize, cadence: Rational, open: OpenFn) -> AudioHarness {
@@ -3431,6 +3439,7 @@ fn audio_harness(outputs: usize, cadence: Rational, open: OpenFn) -> AudioHarnes
         base_force,
         tap,
         others: Vec::new(),
+        with_return: false,
     }
 }
 
@@ -3490,7 +3499,11 @@ impl AudioHarness {
         self.r
             .on_tick(t, self.media(t), &mut self.d, &mut self.rec)
             .unwrap();
-        let program = self.block(t, prog);
+        let program = if self.with_return {
+            self.block(t, prog_and_bars)
+        } else {
+            self.block(t, prog)
+        };
         let tone = self.block(t, bars);
         let inputs: Vec<(&str, &AudioBlock)> = if self.bars_live {
             vec![("bars", &tone)]
@@ -3498,7 +3511,10 @@ impl AudioHarness {
             Vec::new()
         };
         let started = Instant::now();
-        self.r.feed_audio(t, &program, &inputs, &mut self.d);
+        let returns = self.returns_of(t);
+        let returns: Vec<&[f32]> = returns.iter().map(Vec::as_slice).collect();
+        self.r
+            .feed_audio(t, &program, &inputs, &returns, &mut self.d);
         self.feed_max = self.feed_max.max(started.elapsed());
         self.r.tap_program_audio(t, &program);
         let packets = self
@@ -3539,6 +3555,15 @@ impl AudioHarness {
             }
         }
         panic!("no outcome for {op} within {max} ticks");
+    }
+
+    /// This tick's mix-minus returns: return 0 is `prog` (bars excluded).
+    fn returns_of(&self, t: u64) -> Vec<Vec<f32>> {
+        if self.with_return {
+            vec![self.block(t, prog).interleaved().to_vec()]
+        } else {
+            Vec::new()
+        }
     }
 
     fn run(&mut self, from: u64, n: u64) -> u64 {
@@ -10880,7 +10905,7 @@ fn steady_aac_warming_refuses_after_reserved_worker_fails_and_slot_is_taken() {
     error.store(true, Ordering::Release);
     for t in t..t + 3 {
         let block = x.block(t, prog);
-        x.r.feed_audio(t, &block, &[], &mut x.d);
+        x.r.feed_audio(t, &block, &[], &[], &mut x.d);
         settle_workers(&x.r, SETTLE_BOUND);
     }
     assert!(x.r.audio.as_ref().unwrap().counters().failed > failed);
@@ -11827,4 +11852,66 @@ fn an_unregistered_boot_or_set_re_take_never_clears_a_minted_label() {
         assert_eq!(audio, "src:bars", "{how:?} restored the layout's audio");
         assert!(!minted.is_empty(), "{how:?} must not clear: {minted:?}");
     }
+}
+
+/// #1070 review F1: a mix-minus return output (return 0, excluding `bars`)
+/// that gets a private bus never carries the excluded source by any route.
+/// Its Program, before, during and after a take and on the way back to its
+/// shared stage, is its return (`prog`), never the program (`prog + bars`);
+/// an explicit `Source(bars)` choice is silence. Every private-bus sample is
+/// checked, crossfades included.
+#[test]
+fn a_return_output_never_carries_its_excluded_source_through_a_take() {
+    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    x.with_return = true;
+    x.r.set_audio_mix_minus(1, 0, vec!["bars".to_owned()]);
+    let mut t = x.run(0, 12);
+    for (op, choice) in [
+        ("to-bars", bars_src()),
+        ("to-program", AudioChoice::Program),
+        ("to-silence", AudioChoice::Silence),
+        ("to-follow", AudioChoice::Follow),
+    ] {
+        x.h.try_take(audio_only(op, 1, choice.clone())).unwrap();
+        let (o, next) = x.until(t, op, 60);
+        assert_eq!(o.outcome, TakeResult::Applied, "{op}: {o:?}");
+        t = x.run(next, 15);
+    }
+    // Long enough to return to the shared (return) stage and close.
+    x.run(t, 20);
+    let pcm = x.private_left(1);
+    assert!(
+        pcm.len() > 20_000,
+        "the private bus carried audio: {}",
+        pcm.len()
+    );
+    // Every choice here is the return (`prog`), silence, or an equal-power
+    // fade between them, so each sample is `g·prog(n)` with 0 <= g <= 1. Any
+    // `bars` (0.5 at 1 kHz) breaks that: |v| <= |prog(n)| fails wherever
+    // prog is small and bars is not.
+    let mut worst = 0.0_f32;
+    let mut probed = 0;
+    for (&n, &v) in &pcm {
+        let excess = v.abs() - prog(n).abs();
+        worst = worst.max(excess);
+        if prog(n).abs() < 0.01 && bars(n).abs() > 0.3 {
+            probed += 1;
+        }
+        assert!(
+            excess <= 1e-6,
+            "sample {n}: {v} exceeds the return {} (bars {}): the excluded source leaked",
+            prog(n),
+            bars(n)
+        );
+    }
+    eprintln!("max |v| - |return|: {worst}; {probed} samples where only bars could sound");
+    assert!(
+        probed > 100,
+        "the probe covered quiet-return samples: {probed}"
+    );
+    assert_eq!(
+        x.r.audio.as_ref().unwrap().private_buses(),
+        0,
+        "returned to its stage"
+    );
 }

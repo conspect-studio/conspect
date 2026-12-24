@@ -366,9 +366,75 @@ pub struct OutputAudio {
     /// [`OutputAudioMode::Tracks`]).
     #[serde(default)]
     pub tracks: Vec<String>,
+    /// Mix-minus return (#1070): declared source ids whose audio this output's
+    /// **program** leaves out. Empty (the default) is the ordinary program.
+    /// Only meaningful where the output carries the program bus; see
+    /// `docs/architecture/mix-minus-returns.md`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
 }
 
+/// The most distinct mix-minus exclusion sets one document may declare; each is
+/// a separately mixed and encoded return (`multiview_audio` bounds its bus the
+/// same way).
+pub const MAX_MIX_MINUS_RETURNS: usize = 8;
+
 impl OutputAudio {
+    /// The mix-minus exclusion set in canonical (sorted) order, or `None` when
+    /// this selection is the ordinary program. Two outputs with equal sets
+    /// share one return.
+    #[must_use]
+    pub fn exclusion_set(&self) -> Option<Vec<String>> {
+        if self.exclude.is_empty() {
+            return None;
+        }
+        let mut set = self.exclude.clone();
+        set.sort();
+        set.dedup();
+        Some(set)
+    }
+
+    /// Validate the mix-minus `exclude` list against the document's declared
+    /// `source_ids`: non-empty ids, no duplicates, every id declared, and the
+    /// selection must carry the program bus.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Validation`] naming the offending output/source.
+    pub fn validate_exclude(
+        &self,
+        output_label: &str,
+        source_ids: &[&str],
+    ) -> Result<(), ConfigError> {
+        if self.exclude.is_empty() {
+            return Ok(());
+        }
+        let carries_program = match self.mode {
+            OutputAudioMode::Tracks => self.tracks.iter().any(|t| t == PROGRAM_TRACK),
+            _ => true,
+        };
+        if !carries_program {
+            return Err(ConfigError::Validation(format!(
+                "output {output_label:?}: audio `exclude` needs the program bus, \
+                 but the selection does not carry {PROGRAM_TRACK:?}"
+            )));
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(self.exclude.len());
+        for id in &self.exclude {
+            if !seen.insert(id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "output {output_label:?}: audio `exclude` names source {id:?} more than once"
+                )));
+            }
+            if !source_ids.contains(&id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "output {output_label:?}: audio `exclude` names unknown source {id:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate this output's audio selection against the document's
     /// `selectable_tracks` (program bus + every named discrete track).
     ///

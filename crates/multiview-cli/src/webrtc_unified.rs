@@ -61,6 +61,7 @@ pub fn spawn_unified_webrtc(
     program_slot: crate::preview::ProgramSlot,
     shared_stores: crate::live_sources::SharedStores,
     program_audio: Option<crate::preview::ProgramAudioSlot>,
+    return_audio: crate::preview::ReturnAudioTaps,
     webrtc_registry: WhipRegistry,
     egress_registry: &EgressRegistry,
     demand: Option<multiview_control::SharedSourceDemand>,
@@ -175,6 +176,7 @@ pub fn spawn_unified_webrtc(
         program_slot,
         shared_stores,
         program_audio,
+        return_audio,
     )
     .with_demand(demand)
     .with_wall({
