@@ -18,12 +18,13 @@
     clippy::indexing_slicing
 )]
 
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use multiview_audio::decode::AudioFileDecoder;
-use multiview_audio::store::{audio_decode_loop, AudioStore};
+use multiview_audio::store::{audio_decode_loop, audio_decode_loop_live, AudioStore};
 use multiview_audio::{AudioFormat, ChannelLayout};
 
 const FS: u32 = 48_000;
@@ -113,4 +114,42 @@ fn dead_source_loop_joins_promptly_on_stop() {
         elapsed < std::time::Duration::from_secs(1),
         "decode loop did not tear down promptly: {elapsed:?}"
     );
+}
+
+/// A live source without a picture to lock to sends the operator's
+/// `User-Agent` and `Referer`: a feed that needs them answers 403 otherwise.
+#[test]
+fn a_live_source_used_only_for_its_sound_sends_its_http_headers() {
+    let listener = std::net::TcpListener::bind("[::1]:0").expect("bind");
+    let url = format!("http://{}/live.m3u8", listener.local_addr().unwrap());
+    // Never wait for ever for a loop that does not connect.
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept");
+        let (mut request, mut buffer) = (Vec::new(), [0_u8; 1024]);
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer).expect("read the request");
+            assert!(read > 0, "the request ended early");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("answer");
+        sent.send(String::from_utf8(request).expect("text"))
+            .unwrap();
+    });
+
+    let store = AudioStore::new(AudioFormat::new(FS, ChannelLayout::Stereo), 4_096);
+    let headers =
+        multiview_ffmpeg::HttpHeaders::new(Some("Player/7"), Some("https://ref.example/"));
+    let stop = Arc::new(AtomicBool::new(false));
+    // The refused open ends the loop.
+    audio_decode_loop_live(&url, ChannelLayout::Stereo, &store, &stop, &headers);
+
+    let request = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the loop asked the server");
+    let has = |line: &str| request.lines().any(|l| l.eq_ignore_ascii_case(line));
+    assert!(has("User-Agent: Player/7"), "{request}");
+    assert!(has("Referer: https://ref.example/"), "{request}");
 }
