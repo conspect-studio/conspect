@@ -1024,19 +1024,31 @@ async fn load_sign_in(
         return None;
     }
     let dir = std::path::absolute(boot_model?.state_dir().join("oauth")).ok()?;
-    let loaded = tokio::task::spawn_blocking(move || {
-        multiview_control::oauth::load(&dir).map(|table| (dir, table))
-    })
-    .await;
-    match loaded {
-        Ok(Ok(store)) => Some(store),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "browser sign-in for MCP clients is off: check \
-                 .multiview/oauth beside the configuration file (0700, no symlink)");
-            None
-        }
-        Err(_) => None,
-    }
+    let load = move || multiview_control::oauth::load(&dir).map(|table| (dir, table));
+    sign_in_step(SIGN_IN_START_LIMIT, load).await
+}
+
+/// How long each step of starting browser sign-in may hold up the engine.
+const SIGN_IN_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run one blocking step. A failure, or a disk that does not answer within
+/// `limit`, turns off sign-in with a warning; the engine starts without it.
+async fn sign_in_step<T: Send + 'static>(
+    limit: std::time::Duration,
+    step: impl FnOnce() -> Result<T, multiview_control::oauth::OAuthError> + Send + 'static,
+) -> Option<T> {
+    let error = match tokio::time::timeout(limit, multiview_control::oauth::detached(step)).await {
+        Ok(Some(Ok(value))) => return Some(value),
+        Ok(Some(Err(error))) => error.to_string(),
+        Ok(None) => "the storage step failed".to_owned(),
+        Err(_) => format!("storage did not answer within {} s", limit.as_secs()),
+    };
+    tracing::warn!(
+        %error,
+        "browser sign-in for MCP clients is off: check .multiview/oauth beside the configuration \
+         file (directory 0700, file 0600, no symlink)"
+    );
+    None
 }
 
 /// Start browser sign-in over the registered keys.
@@ -1049,25 +1061,14 @@ async fn start_sign_in(
     let fetcher = Arc::new(multiview_control::oauth::fetch::GuardedFetcher::new()?);
     let keys = Arc::clone(api_keys);
     let clock = Arc::new(multiview_control::oauth::service::SystemClock::default());
-    let started = tokio::task::spawn_blocking(move || {
-        multiview_control::oauth::OAuth::start(dir, table, keys, fetcher, clock)
-    })
-    .await;
-    match started {
-        Ok(Ok((oauth, dropped))) => {
-            tracing::info!(
-                connected = oauth.grants().len(),
-                ended = dropped.len(),
-                "browser sign-in for MCP clients is ready"
-            );
-            Some((oauth, dropped))
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "browser sign-in for MCP clients is off");
-            None
-        }
-        Err(_) => None,
-    }
+    let start = move || multiview_control::oauth::OAuth::start(dir, table, keys, fetcher, clock);
+    let (oauth, dropped) = sign_in_step(SIGN_IN_START_LIMIT, start).await?;
+    tracing::info!(
+        connected = oauth.grants().len(),
+        ended = dropped.len(),
+        "browser sign-in for MCP clients is ready"
+    );
+    Some((oauth, dropped))
 }
 
 /// Without the guarded fetcher no client can be verified, so sign-in is off.
