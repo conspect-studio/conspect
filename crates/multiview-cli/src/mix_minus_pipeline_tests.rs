@@ -547,7 +547,8 @@ fn mix_minus_returns_reach_the_whep_fallback_taps_through_opus() {
     let stop_clock = Arc::clone(&stop);
     let ticker = std::thread::spawn(move || {
         while !stop_clock.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(10));
+            // Real-time pacing: a faster clock only measures machine load.
+            std::thread::sleep(Duration::from_millis(40));
             driver_clock.advance(Duration::from_millis(40));
         }
     });

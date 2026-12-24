@@ -395,11 +395,7 @@ struct ReturnOpusEncoders {
 }
 
 impl ReturnOpusEncoders {
-    fn drain(
-        &mut self,
-        taps: &crate::preview::ReturnAudioTaps,
-        sessions: &[&SlotMediaSource],
-    ) {
+    fn drain(&mut self, taps: &crate::preview::ReturnAudioTaps, sessions: &[&SlotMediaSource]) {
         let slots = taps.slots();
         // A new run publishes new slots: keep each encoder only while its slot
         // is still current (its sample counter belongs to that stream).
