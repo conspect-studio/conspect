@@ -53,8 +53,15 @@ impl UprightFit {
         } else {
             (src_w, src_h)
         };
-        fit_rects(uw, uh, self.tile_w, self.tile_h, OutputFitMode::Contain, Anchor::Center)
-            .map(|(_, dst)| dst)
+        fit_rects(
+            uw,
+            uh,
+            self.tile_w,
+            self.tile_h,
+            OutputFitMode::Contain,
+            Anchor::Center,
+        )
+        .map(|(_, dst)| dst)
     }
 
     /// The size to scale the decoded (pre-rotation) picture to, so that after
@@ -161,7 +168,10 @@ mod tests {
         let dst = fit.dest(1080, 1920).unwrap();
         assert_eq!(dst.h, 360, "full height");
         let aspect = f64::from(dst.w) / f64::from(dst.h);
-        assert!((aspect - 1080.0 / 1920.0).abs() < 0.02, "aspect kept: {aspect}");
+        assert!(
+            (aspect - 1080.0 / 1920.0).abs() < 0.02,
+            "aspect kept: {aspect}"
+        );
         assert!(dst.x >= 218 && dst.x <= 220, "centred: {}", dst.x);
         let (sw, sh) = fit.scaled_size(1080, 1920).unwrap();
         let out = fit.place(&marked(sw, sh), tag()).unwrap();
@@ -184,9 +194,16 @@ mod tests {
         assert_eq!(dst.h, 360);
         assert!(dst.w < dst.h, "upright is portrait");
         let (sw, sh) = fit.scaled_size(1920, 1080).unwrap();
-        assert!(sw > sh, "scaled before rotation keeps the sensor orientation");
+        assert!(
+            sw > sh,
+            "scaled before rotation keeps the sensor orientation"
+        );
         let out = fit.place(&marked(sw, sh), tag()).unwrap();
-        assert_eq!(luma(&out, dst.x + dst.w - 2, 2), 235, "top-left → top-right");
+        assert_eq!(
+            luma(&out, dst.x + dst.w - 2, 2),
+            235,
+            "top-left → top-right"
+        );
         assert_eq!(luma(&out, dst.x + 2, 2), 40);
         assert_eq!(luma(&out, 5, 5), 16, "pillar");
         // 270: top-left → bottom-left; 180: → bottom-right.

@@ -394,6 +394,11 @@ where
     if let Some(moq) = moq {
         state = state.with_moq(moq);
     }
+    // `MoQ` ingest lease routes (docs/architecture/moq-ingest.md).
+    #[cfg(feature = "moq-output")]
+    if let Some(ingest) = crate::moq_ingest::installed_wiring() {
+        state = state.with_moq_ingest(ingest);
+    }
     if let Some(switcher) = switcher {
         state = state.with_switcher(switcher);
         if let Some(restart) = switcher_restart {

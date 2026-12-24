@@ -18496,10 +18496,10 @@ fn build_media_player_boot_with_state(
             moq_ingest: None,
             #[cfg(feature = "moq-output")]
             moq_audio_store: None,
-        #[cfg(feature = "moq-output")]
-        moq_ingest: None,
-        #[cfg(feature = "moq-output")]
-        moq_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -20935,16 +20935,19 @@ fn ingest_loop(plan: &IngestPlan, stop: &Arc<AtomicBool>) {
     // it from the hub and decodes its bounded ring (docs/architecture/moq-ingest.md).
     #[cfg(feature = "moq-output")]
     if let SourceLocation::Moq { .. } = &plan.location {
-        crate::moq_ingest::drive_moq(&crate::moq_ingest::MoqDrive {
-            id: &plan.id,
-            hub: plan.moq_ingest.as_deref(),
-            audio: plan.moq_audio_store.as_deref(),
-            store: &plan.store,
-            tile_w: plan.tile_w,
-            tile_h: plan.tile_h,
-            cadence: plan.cadence,
-            lifecycle: plan.lifecycle,
-        }, stop);
+        crate::moq_ingest::drive_moq(
+            &crate::moq_ingest::MoqDrive {
+                id: &plan.id,
+                hub: plan.moq_ingest.as_deref(),
+                audio: plan.moq_audio_store.as_deref(),
+                store: &plan.store,
+                tile_w: plan.tile_w,
+                tile_h: plan.tile_h,
+                cadence: plan.cadence,
+                lifecycle: plan.lifecycle,
+            },
+            stop,
+        );
         return;
     }
     // NDI ingest is a host-memory receive that bypasses libav: route it to its own
@@ -30315,10 +30318,10 @@ mod media_player_loop_tests {
             moq_ingest: None,
             #[cfg(feature = "moq-output")]
             moq_audio_store: None,
-        #[cfg(feature = "moq-output")]
-        moq_ingest: None,
-        #[cfg(feature = "moq-output")]
-        moq_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -30498,10 +30501,10 @@ mod media_player_loop_tests {
             moq_ingest: None,
             #[cfg(feature = "moq-output")]
             moq_audio_store: None,
-        #[cfg(feature = "moq-output")]
-        moq_ingest: None,
-        #[cfg(feature = "moq-output")]
-        moq_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -30625,10 +30628,10 @@ mod media_player_loop_tests {
             moq_ingest: None,
             #[cfg(feature = "moq-output")]
             moq_audio_store: None,
-        #[cfg(feature = "moq-output")]
-        moq_ingest: None,
-        #[cfg(feature = "moq-output")]
-        moq_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]

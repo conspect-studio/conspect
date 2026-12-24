@@ -370,10 +370,7 @@ impl IngestStatus {
             return (false, None);
         }
         let ago = self.now_ms().saturating_sub(at);
-        (
-            u128::from(ago) <= RECEIVING_WINDOW.as_millis(),
-            Some(ago),
-        )
+        (u128::from(ago) <= RECEIVING_WINDOW.as_millis(), Some(ago))
     }
 }
 
@@ -691,10 +688,10 @@ pub fn select_tracks(
             return Err(Refusal::UnsupportedCodec);
         }
         let coded = config.coded_width.zip(config.coded_height);
-        if let Some((w, h)) = coded {
-            if !limits.allows_size(w, h) {
-                return Err(Refusal::ResolutionTooHigh);
-            }
+        if let Some((w, h)) = coded
+            && !limits.allows_size(w, h)
+        {
+            return Err(Refusal::ResolutionTooHigh);
         }
         if config
             .framerate
@@ -762,8 +759,9 @@ pub fn au_is_idr(payload: &[u8], annexb: bool) -> bool {
     } else {
         let mut i = 0usize;
         while i + 4 < payload.len() {
-            let len = u32::from_be_bytes([payload[i], payload[i + 1], payload[i + 2], payload[i + 3]])
-                as usize;
+            let len =
+                u32::from_be_bytes([payload[i], payload[i + 1], payload[i + 2], payload[i + 3]])
+                    as usize;
             if payload[i + 4] & 0x1f == 5 {
                 return true;
             }
@@ -966,6 +964,12 @@ impl IngestHub {
         self.policies.get(source_id)
     }
 
+    /// Whether any `moq` source is configured.
+    #[must_use]
+    pub fn has_sources(&self) -> bool {
+        !self.policies.is_empty()
+    }
+
     /// The limits in force.
     #[must_use]
     pub const fn limits(&self) -> &IngestLimits {
@@ -994,8 +998,11 @@ impl IngestHub {
             });
         }
         // A lease whose ticket expired unclaimed has ended.
-        let live_tickets: std::collections::HashSet<&str> =
-            inner.tickets.values().map(|t| t.lease_id.as_str()).collect();
+        let live_tickets: std::collections::HashSet<&str> = inner
+            .tickets
+            .values()
+            .map(|t| t.lease_id.as_str())
+            .collect();
         let mut expired = Vec::new();
         for state in inner.sources.values() {
             for lease in &state.leases {
@@ -1021,7 +1028,11 @@ impl IngestHub {
     ///
     /// # Errors
     /// [`LeaseReject`].
-    pub fn issue(&self, source_id: &str, request: LeaseRequest) -> Result<IssuedLease, LeaseReject> {
+    pub fn issue(
+        &self,
+        source_id: &str,
+        request: LeaseRequest,
+    ) -> Result<IssuedLease, LeaseReject> {
         let policy = self.policies.get(source_id).ok_or(LeaseReject::NotFound)?;
         let grants = Grants {
             camera: request.grants.camera,
@@ -1039,12 +1050,11 @@ impl IngestHub {
             .filter(|t| t.source == source_id)
             .count();
         let state = inner.sources.entry(source_id.to_owned()).or_default();
-        if let Some(live) = &state.live {
-            if let Some(lease) = state.leases.iter().find(|l| &l.lease_id == live) {
-                if lease.identity != request.identity {
-                    return Err(LeaseReject::Conflict);
-                }
-            }
+        if let Some(live) = &state.live
+            && let Some(lease) = state.leases.iter().find(|l| &l.lease_id == live)
+            && lease.identity != request.identity
+        {
+            return Err(LeaseReject::Conflict);
         }
         if pending >= MAX_TICKETS_PER_SOURCE {
             return Err(LeaseReject::Capacity);
@@ -1089,7 +1099,11 @@ impl IngestHub {
     ///
     /// # Errors
     /// [`IngestClaimReject`].
-    pub fn claim(&self, source_id: &str, query: Option<&str>) -> Result<IngestClaim, IngestClaimReject> {
+    pub fn claim(
+        &self,
+        source_id: &str,
+        query: Option<&str>,
+    ) -> Result<IngestClaim, IngestClaimReject> {
         let query = query.unwrap_or_default();
         if query_param(query, "token").is_some() {
             return Err(IngestClaimReject::Unauthorized);
@@ -1106,11 +1120,14 @@ impl IngestHub {
             .ok_or(IngestClaimReject::Unauthorized)?;
         if entry.source != source_id {
             // The ticket was burnt; its lease ends.
-            if let Some(state) = inner.sources.get_mut(&entry.source) {
-                if let Some(lease) = state.leases.iter_mut().find(|l| l.lease_id == entry.lease_id) {
-                    lease.fence.fire(EndReason::Revoked);
-                    lease.ended_at = Some(now);
-                }
+            if let Some(state) = inner.sources.get_mut(&entry.source)
+                && let Some(lease) = state
+                    .leases
+                    .iter_mut()
+                    .find(|l| l.lease_id == entry.lease_id)
+            {
+                lease.fence.fire(EndReason::Revoked);
+                lease.ended_at = Some(now);
             }
             return Err(IngestClaimReject::Forbidden);
         }
@@ -1130,21 +1147,23 @@ impl IngestHub {
         }
         let identity = state.leases[idx].identity.clone();
         let mut replaced = None;
-        if let Some(live) = state.live.clone() {
-            if let Some(old) = state.leases.iter().find(|l| l.lease_id == live) {
-                if old.identity != identity {
-                    state.leases[idx].fence.fire(EndReason::Revoked);
-                    state.leases[idx].ended_at = Some(now);
-                    return Err(IngestClaimReject::Conflict);
-                }
-                replaced = Some(old.fence.clone());
+        if let Some(live) = state.live.clone()
+            && let Some(old) = state.leases.iter().find(|l| l.lease_id == live)
+        {
+            if old.identity != identity {
+                state.leases[idx].fence.fire(EndReason::Revoked);
+                state.leases[idx].ended_at = Some(now);
+                return Err(IngestClaimReject::Conflict);
             }
+            replaced = Some(old.fence.clone());
         }
         let replacing = replaced.is_some();
         if !replacing {
-            let taken = self.live_sessions.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_INGEST_SESSIONS).then_some(n + 1)
-            });
+            let taken = self
+                .live_sessions
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < MAX_INGEST_SESSIONS).then_some(n + 1)
+                });
             if taken.is_err() {
                 state.leases[idx].fence.fire(EndReason::Revoked);
                 state.leases[idx].ended_at = Some(now);
@@ -1253,18 +1272,17 @@ impl IngestHub {
     }
 
     fn publish(&self, claim: &IngestClaim, tracks: Tracks) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(state) = inner.sources.get_mut(&claim.source_id) {
-                if state.live.as_deref() == Some(claim.lease_id.as_str()) {
-                    state.publisher = Some(IngestPublisher {
-                        ring: Arc::clone(&claim.ring),
-                        tracks,
-                        status: Arc::clone(&claim.status),
-                        fence: claim.fence.clone(),
-                        limits: self.limits,
-                    });
-                }
-            }
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(state) = inner.sources.get_mut(&claim.source_id)
+            && state.live.as_deref() == Some(claim.lease_id.as_str())
+        {
+            state.publisher = Some(IngestPublisher {
+                ring: Arc::clone(&claim.ring),
+                tracks,
+                status: Arc::clone(&claim.status),
+                fence: claim.fence.clone(),
+                limits: self.limits,
+            });
         }
     }
 
@@ -1285,7 +1303,7 @@ impl IngestHub {
             moq_net::web_transport_trait::MaybeSync,
         <moq_tokio::transport::Session<S> as moq_net::web_transport_trait::poll::Session>::RecvStream:
             moq_net::web_transport_trait::MaybeSync,
-    {
+{
         self.serve(claim, moq_tokio::transport::Session::new(session), versions)
             .await;
     }
@@ -1295,8 +1313,12 @@ impl IngestHub {
     /// Ends on: publisher close, the fence (revoke / takeover / refusal),
     /// `expires_at`, hub shutdown, or a handshake over [`HANDSHAKE_TIMEOUT`].
     /// A policy end aborts the session with its [`close_code`].
-    pub async fn serve<S>(self: Arc<Self>, claim: IngestClaim, session: S, versions: moq_net::Versions)
-    where
+    pub async fn serve<S>(
+        self: Arc<Self>,
+        claim: IngestClaim,
+        session: S,
+        versions: moq_net::Versions,
+    ) where
         S: moq_net::transport::poll::Boxable,
         S::SendStream: moq_net::web_transport_trait::MaybeSync,
         S::RecvStream: moq_net::web_transport_trait::MaybeSync,
@@ -1407,7 +1429,11 @@ impl IngestClaim {
         let Some(state) = inner.sources.get_mut(&self.source_id) else {
             return;
         };
-        if let Some(lease) = state.leases.iter_mut().find(|l| l.lease_id == self.lease_id) {
+        if let Some(lease) = state
+            .leases
+            .iter_mut()
+            .find(|l| l.lease_id == self.lease_id)
+        {
             lease.ended_at = Some(now);
         }
         if state.live.as_deref() == Some(self.lease_id.as_str()) {
@@ -1425,7 +1451,6 @@ impl IngestClaim {
 
     /// A sync, idempotent closer that ends this session as `Revoked`
     /// (handed to the account `bind_session`).
-    #[must_use]
     pub fn closer(&self) -> Box<dyn FnOnce() + Send> {
         let fence = self.fence.clone();
         Box::new(move || fence.fire(EndReason::Revoked))
@@ -1435,6 +1460,19 @@ impl IngestClaim {
     pub fn refuse(self) {
         self.fence.fire(EndReason::Revoked);
         self.finish();
+    }
+
+    /// Hand this claim's ring to the decode loop with `tracks`, as an accepted
+    /// catalog does: the transport-free seam for decode tests and probes.
+    pub fn publish_tracks(&self, hub: &IngestHub, tracks: Tracks) {
+        self.status.connected.store(true, Ordering::Release);
+        hub.publish(self, tracks);
+    }
+
+    /// The ring units are pushed into (transport-free tests).
+    #[must_use]
+    pub fn ring(&self) -> &Arc<IngestRing> {
+        &self.ring
     }
 
     /// Source id.
@@ -1654,11 +1692,20 @@ mod tests {
 
     #[test]
     fn idr_detection_annexb_and_avcc() {
-        assert!(au_is_idr(&[0, 0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 9], true));
+        assert!(au_is_idr(
+            &[0, 0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 9],
+            true
+        ));
         assert!(!au_is_idr(&[0, 0, 0, 1, 0x41, 9, 9], true));
-        assert!(au_is_idr(&[0, 0, 0, 2, 0x09, 0x10, 0, 0, 0, 2, 0x65, 1], false));
+        assert!(au_is_idr(
+            &[0, 0, 0, 2, 0x09, 0x10, 0, 0, 0, 2, 0x65, 1],
+            false
+        ));
         assert!(!au_is_idr(&[0, 0, 0, 2, 0x41, 1], false));
-        assert!(!au_is_idr(&[0, 0, 0xff, 0xff, 0x41], false), "a bad length never panics");
+        assert!(
+            !au_is_idr(&[0, 0, 0xff, 0xff, 0x41], false),
+            "a bad length never panics"
+        );
     }
 
     #[test]
@@ -1701,7 +1748,9 @@ mod tests {
         ring.try_push(unit(UnitKind::Video, 1, 100));
         ring.try_push(unit(UnitKind::Audio, 1, 50));
         ring.try_push(unit(UnitKind::Audio, 1, 150));
-        let order: Vec<u64> = std::iter::from_fn(|| ring.pop()).map(|u| u.pts_us).collect();
+        let order: Vec<u64> = std::iter::from_fn(|| ring.pop())
+            .map(|u| u.pts_us)
+            .collect();
         assert_eq!(order, vec![50, 100, 150]);
     }
 
@@ -1709,9 +1758,13 @@ mod tests {
     fn tickets_are_single_use_and_token_is_refused() {
         let hub = hub();
         let lease = hub.issue("cam", request("a")).unwrap();
-        assert!(!format!("{lease:?}").contains(&lease.ticket), "Debug redacts");
+        assert!(
+            !format!("{lease:?}").contains(&lease.ticket),
+            "Debug redacts"
+        );
         assert_eq!(
-            hub.claim("cam", Some(&format!("token={}", lease.ticket))).unwrap_err(),
+            hub.claim("cam", Some(&format!("token={}", lease.ticket)))
+                .unwrap_err(),
             IngestClaimReject::Unauthorized
         );
         assert_eq!(
@@ -1720,10 +1773,13 @@ mod tests {
             IngestClaimReject::Unauthorized,
             "token= refuses even alongside a ticket"
         );
-        let claim = hub.claim("cam", Some(&format!("ticket={}", lease.ticket))).unwrap();
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
         assert!(!format!("{claim:?}").contains(&lease.ticket));
         assert_eq!(
-            hub.claim("cam", Some(&format!("ticket={}", lease.ticket))).unwrap_err(),
+            hub.claim("cam", Some(&format!("ticket={}", lease.ticket)))
+                .unwrap_err(),
             IngestClaimReject::Unauthorized,
             "single use"
         );
@@ -1740,18 +1796,31 @@ mod tests {
         ]));
         let lease = hub.issue("cam", request("a")).unwrap();
         let q = format!("ticket={}", lease.ticket);
-        assert_eq!(hub.claim("cam2", Some(&q)).unwrap_err(), IngestClaimReject::Forbidden);
-        assert_eq!(hub.claim("cam", Some(&q)).unwrap_err(), IngestClaimReject::Unauthorized);
+        assert_eq!(
+            hub.claim("cam2", Some(&q)).unwrap_err(),
+            IngestClaimReject::Forbidden
+        );
+        assert_eq!(
+            hub.claim("cam", Some(&q)).unwrap_err(),
+            IngestClaimReject::Unauthorized
+        );
     }
 
     #[test]
     fn same_identity_replaces_and_another_identity_conflicts() {
         let hub = hub();
         let first = hub.issue("cam", request("phone-a")).unwrap();
-        let claim_a = hub.claim("cam", Some(&format!("ticket={}", first.ticket))).unwrap();
-        assert_eq!(hub.issue("cam", request("phone-b")).unwrap_err(), LeaseReject::Conflict);
+        let claim_a = hub
+            .claim("cam", Some(&format!("ticket={}", first.ticket)))
+            .unwrap();
+        assert_eq!(
+            hub.issue("cam", request("phone-b")).unwrap_err(),
+            LeaseReject::Conflict
+        );
         let again = hub.issue("cam", request("phone-a")).unwrap();
-        let claim_b = hub.claim("cam", Some(&format!("ticket={}", again.ticket))).unwrap();
+        let claim_b = hub
+            .claim("cam", Some(&format!("ticket={}", again.ticket)))
+            .unwrap();
         assert_eq!(claim_a.fence.reason(), Some(EndReason::TakenOver));
         assert_eq!(hub.live_sessions(), 1, "the replacement inherits the slot");
         // The old session's teardown must not release the new one's slot.
@@ -1769,9 +1838,12 @@ mod tests {
         let hub = hub();
         let b = hub.issue("cam", request("phone-b")).unwrap();
         let a = hub.issue("cam", request("phone-a")).unwrap();
-        let _live = hub.claim("cam", Some(&format!("ticket={}", a.ticket))).unwrap();
+        let _live = hub
+            .claim("cam", Some(&format!("ticket={}", a.ticket)))
+            .unwrap();
         assert_eq!(
-            hub.claim("cam", Some(&format!("ticket={}", b.ticket))).unwrap_err(),
+            hub.claim("cam", Some(&format!("ticket={}", b.ticket)))
+                .unwrap_err(),
             IngestClaimReject::Conflict
         );
     }
@@ -1780,13 +1852,20 @@ mod tests {
     fn release_and_closer_end_the_live_session() {
         let hub = hub();
         let lease = hub.issue("cam", request("a")).unwrap();
-        let claim = hub.claim("cam", Some(&format!("ticket={}", lease.ticket))).unwrap();
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
         assert!(hub.release("cam", &lease.lease_id, lease.generation));
         assert_eq!(claim.fence.reason(), Some(EndReason::Revoked));
-        assert!(!hub.release("cam", &lease.lease_id, lease.generation + 7), "wrong generation");
+        assert!(
+            !hub.release("cam", &lease.lease_id, lease.generation + 7),
+            "wrong generation"
+        );
 
         let lease = hub.issue("cam", request("a")).unwrap();
-        let claim2 = hub.claim("cam", Some(&format!("ticket={}", lease.ticket))).unwrap();
+        let claim2 = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
         let closer = claim2.closer();
         closer();
         assert_eq!(claim2.fence.reason(), Some(EndReason::Revoked));
@@ -1800,10 +1879,16 @@ mod tests {
         )]));
         let lease = hub.issue("cam", request("a")).unwrap();
         assert!(lease.grants.camera && !lease.grants.mic);
-        assert_eq!(hub.issue("nope", request("a")).unwrap_err(), LeaseReject::NotFound);
+        assert_eq!(
+            hub.issue("nope", request("a")).unwrap_err(),
+            LeaseReject::NotFound
+        );
         let mut expired = request("a");
         expired.expires_at = SystemTime::now() - Duration::from_secs(1);
-        assert_eq!(hub.issue("cam", expired).unwrap_err(), LeaseReject::Forbidden);
+        assert_eq!(
+            hub.issue("cam", expired).unwrap_err(),
+            LeaseReject::Forbidden
+        );
     }
 
     #[test]
@@ -1812,7 +1897,10 @@ mod tests {
         for _ in 0..MAX_TICKETS_PER_SOURCE {
             hub.issue("cam", request("a")).unwrap();
         }
-        assert_eq!(hub.issue("cam", request("a")).unwrap_err(), LeaseReject::Capacity);
+        assert_eq!(
+            hub.issue("cam", request("a")).unwrap_err(),
+            LeaseReject::Capacity
+        );
     }
 
     fn catalog(video: &str, audio: &str) -> Vec<u8> {
@@ -1852,12 +1940,14 @@ mod tests {
             select_tracks(&catalog(uhd, ""), both, &DEFAULT_LIMITS).unwrap_err(),
             Refusal::ResolutionTooHigh
         );
-        let fast = r#""v":{"codec":"avc3.640028","codedWidth":1920,"codedHeight":1080,"framerate":120.0}"#;
+        let fast =
+            r#""v":{"codec":"avc3.640028","codedWidth":1920,"codedHeight":1080,"framerate":120.0}"#;
         assert_eq!(
             select_tracks(&catalog(fast, ""), both, &DEFAULT_LIMITS).unwrap_err(),
             Refusal::FrameRateTooHigh
         );
-        let p60 = r#""v":{"codec":"avc3.64002a","codedWidth":1920,"codedHeight":1080,"framerate":60.0}"#;
+        let p60 =
+            r#""v":{"codec":"avc3.64002a","codedWidth":1920,"codedHeight":1080,"framerate":60.0}"#;
         assert!(select_tracks(&catalog(p60, ""), both, &DEFAULT_LIMITS).is_ok());
         let hevc = r#""v":{"codec":"hvc1.1.6.L93.B0"}"#;
         assert_eq!(
@@ -1889,9 +1979,7 @@ mod tests {
         let tall = r#""v":{"codec":"avc3.640028","codedWidth":1080,"codedHeight":1920}"#;
         let t = select_tracks(&catalog(tall, ""), both, &DEFAULT_LIMITS).unwrap();
         assert_eq!(t.video.unwrap().coded, Some((1080, 1920)));
-        let rotated = format!(
-            r#"{{"video":{{"renditions":{{{v}}},"rotation":270}}}}"#
-        );
+        let rotated = format!(r#"{{"video":{{"renditions":{{{v}}},"rotation":270}}}}"#);
         assert_eq!(
             select_tracks(rotated.as_bytes(), both, &DEFAULT_LIMITS)
                 .unwrap()

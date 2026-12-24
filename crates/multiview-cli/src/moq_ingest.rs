@@ -31,11 +31,51 @@ use multiview_moq::ingest::{
 use crate::pipeline::{own_colour, sleep_interruptible, TileScaler};
 use crate::upright_fit::UprightFit;
 
+fn installed() -> &'static std::sync::Mutex<Option<multiview_control::moq_publish::MoqIngest>> {
+    static SLOT: std::sync::OnceLock<
+        std::sync::Mutex<Option<multiview_control::moq_publish::MoqIngest>>,
+    > = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Install the run's ingest wiring for the control plane's lease routes.
+pub fn install(wiring: Option<multiview_control::moq_publish::MoqIngest>) {
+    *installed()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = wiring;
+}
+
+/// The installed ingest wiring, if any.
+#[must_use]
+pub fn installed_wiring() -> Option<multiview_control::moq_publish::MoqIngest> {
+    installed()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// The static publish token of every `moq` source that declares one.
+#[must_use]
+pub fn source_tokens(
+    config: &multiview_config::MultiviewConfig,
+) -> std::collections::HashMap<String, String> {
+    config
+        .sources
+        .iter()
+        .filter_map(|source| match &source.kind {
+            multiview_config::SourceKind::Moq {
+                token: Some(token), ..
+            } => Some((source.id.clone(), token.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Microsecond media clock of the hang legacy container.
 const MICROS: i64 = 1_000_000;
 
 /// What a `moq` source's drive loop needs from its ingest plan.
-pub(crate) struct MoqDrive<'a> {
+pub struct MoqDrive<'a> {
     /// Source id (the broadcast name).
     pub id: &'a str,
     /// The ingest hub (`None`: nothing wired, the tile stays `NO_SIGNAL`).
@@ -55,7 +95,7 @@ pub(crate) struct MoqDrive<'a> {
 }
 
 /// Wait for publishers and ingest each until it goes or `stop` is raised.
-pub(crate) fn drive_moq(drive: &MoqDrive<'_>, stop: &AtomicBool) {
+pub fn drive_moq(drive: &MoqDrive<'_>, stop: &AtomicBool) {
     let Some(hub) = drive.hub else {
         tracing::warn!(source = %drive.id, "moq source has no ingest hub; tile degrades");
         return;
@@ -112,7 +152,11 @@ struct AudioPath {
 
 impl<'a> Session<'a> {
     fn new(drive: &'a MoqDrive<'a>, publisher: &'a IngestPublisher, ssrc: u32) -> Self {
-        let video = publisher.tracks.video.as_ref().map(|track| VideoPath::new(drive, track));
+        let video = publisher
+            .tracks
+            .video
+            .as_ref()
+            .map(|track| VideoPath::new(drive, track));
         let audio = match (&publisher.tracks.audio, drive.audio) {
             (Some(track), Some(_)) => AudioPath::new(track).map_err(|err| {
                 tracing::warn!(source = %drive.id, error = %err, "moq audio decoder open failed");
@@ -215,9 +259,9 @@ impl<'a> Session<'a> {
             AudioDecoder::Aac { decoder, channels } => {
                 let mut packet = ffmpeg_next::Packet::copy(&unit.data);
                 packet.set_pts(Some(i64::from(wire)));
-                let Ok(pcm) = decoder
-                    .decode_interleaved(&multiview_ffmpeg::EncodedPacket::from_audio_packet(packet))
-                else {
+                let Ok(pcm) = decoder.decode_interleaved(
+                    &multiview_ffmpeg::EncodedPacket::from_audio_packet(packet),
+                ) else {
                     return;
                 };
                 if *channels == 1 {
@@ -231,7 +275,9 @@ impl<'a> Session<'a> {
             return;
         }
         use multiview_audio::format::{AudioBlock, AudioFormat, ChannelLayout};
-        let Ok(block) = AudioBlock::from_interleaved(AudioFormat::new(48_000, ChannelLayout::Stereo), pcm) else {
+        let Ok(block) =
+            AudioBlock::from_interleaved(AudioFormat::new(48_000, ChannelLayout::Stereo), pcm)
+        else {
             return;
         };
         if store.publish_at(anchor.store_frame, &block).is_ok() {
@@ -329,7 +375,8 @@ impl AudioPath {
     fn new(track: &multiview_moq::ingest::AudioTrack) -> Result<Self, String> {
         let decoder = match &track.codec {
             AudioCodec::Opus => AudioDecoder::Opus(
-                multiview_ffmpeg::OpusDecoder::new(Rational::new(1, 48_000)).map_err(|e| e.to_string())?,
+                multiview_ffmpeg::OpusDecoder::new(Rational::new(1, 48_000))
+                    .map_err(|e| e.to_string())?,
             ),
             AudioCodec::Aac { asc } => AudioDecoder::Aac {
                 decoder: multiview_ffmpeg::StreamAudioDecoder::from_aac_config(
@@ -351,7 +398,7 @@ impl AudioPath {
 
 /// The SPS/PPS of an `avcC` record as Annex-B, or `None` if malformed.
 #[must_use]
-pub(crate) fn avcc_parameter_sets(avcc: &[u8]) -> Option<Vec<u8>> {
+pub fn avcc_parameter_sets(avcc: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut at = 5usize;
     let sps_count = usize::from(*avcc.get(at)? & 0x1f);
@@ -375,9 +422,382 @@ pub(crate) fn avcc_parameter_sets(avcc: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_wrap
+    )]
 
     use super::*;
+
+    use multiview_moq::ingest::{
+        AudioTrack, Grants, IngestHub, LeaseRequest, SourcePolicy, Tracks,
+    };
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    /// Annex-B H.264 split into access units at each AUD (x264 `aud=1`).
+    fn access_units(stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 4 < stream.len() {
+            if stream[i..i + 4] == [0, 0, 0, 1] && stream[i + 4] & 0x1f == 9 {
+                starts.push(i);
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        starts.push(stream.len());
+        starts
+            .windows(2)
+            .map(|w| stream[w[0]..w[1]].to_vec())
+            .collect()
+    }
+
+    /// Raw AAC frames from an ADTS stream (headers stripped).
+    fn adts_frames(stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 7 <= stream.len() {
+            assert_eq!(stream[i], 0xff, "ADTS sync");
+            let header = if stream[i + 1] & 1 == 0 { 9 } else { 7 };
+            let len = (usize::from(stream[i + 3] & 3) << 11)
+                | (usize::from(stream[i + 4]) << 3)
+                | usize::from(stream[i + 5] >> 5);
+            out.push(stream[i + header..i + len].to_vec());
+            i += len;
+        }
+        out
+    }
+
+    fn ffmpeg(args: &[&str]) -> bool {
+        std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(args)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// A tall (portrait, 360x640) clip whose top half is white and bottom
+    /// half black, plus a 1 kHz mono AAC tone, through a real hub claim into
+    /// the decode loop: the tile shows the picture upright and pillarboxed
+    /// (white top, black bottom, black pillars), and the tone reaches the
+    /// audio store with energy. Exercises the empty end-of-group frame skip
+    /// upstream (units here are already payloads) and the status liveness.
+    #[test]
+    fn a_portrait_publisher_shows_upright_and_contained_with_its_tone() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("v.h264");
+        let audio = dir.path().join("a.aac");
+        if !ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=360x320:r=30,pad=360:640:0:0:black",
+            "-frames:v",
+            "60",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-x264-params",
+            "aud=1:keyint=30:min-keyint=30:scenecut=0:bframes=0:repeat-headers=1",
+            "-f",
+            "h264",
+            video.to_str().unwrap(),
+        ]) || !ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:sample_rate=48000:duration=2",
+            "-ac",
+            "1",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-f",
+            "adts",
+            audio.to_str().unwrap(),
+        ]) {
+            eprintln!("ffmpeg CLI with libx264/aac unavailable; skipping");
+            return;
+        }
+        let aus = access_units(&std::fs::read(&video).unwrap());
+        let aacs = adts_frames(&std::fs::read(&audio).unwrap());
+        assert_eq!(aus.len(), 60);
+
+        let hub = IngestHub::new(HashMap::from([(
+            "phone".to_owned(),
+            SourcePolicy { audio: true },
+        )]));
+        let lease = hub
+            .issue(
+                "phone",
+                LeaseRequest {
+                    identity: "test".into(),
+                    grants: Grants {
+                        camera: true,
+                        mic: true,
+                    },
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    grant_id: None,
+                },
+            )
+            .unwrap();
+        let claim = hub
+            .claim("phone", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
+        claim.publish_tracks(
+            &hub,
+            Tracks {
+                video: Some(VideoTrack {
+                    name: "video".into(),
+                    inline: true,
+                    description: None,
+                    coded: Some((360, 640)),
+                    quarter_turns: 0,
+                    flip: false,
+                }),
+                audio: Some(AudioTrack {
+                    name: "audio".into(),
+                    // AAC-LC, 48 kHz (index 3), mono.
+                    codec: AudioCodec::Aac {
+                        asc: bytes::Bytes::from_static(&[0x11, 0x88]),
+                    },
+                    sample_rate: 48_000,
+                    channels: 1,
+                }),
+            },
+        );
+        for (n, au) in aus.iter().enumerate() {
+            let pts = n as u64 * 33_333;
+            assert!(claim.ring().try_push(IngestUnit {
+                kind: UnitKind::Video,
+                keyframe: multiview_moq::ingest::au_is_idr(au, true),
+                data: bytes::Bytes::from(au.clone()),
+                pts_us: pts,
+                discontinuity: n == 0,
+            }));
+        }
+        for (n, frame) in aacs.iter().enumerate() {
+            claim.ring().try_push(IngestUnit {
+                kind: UnitKind::Audio,
+                data: bytes::Bytes::from(frame.clone()),
+                pts_us: n as u64 * 1_000_000 * 1024 / 48_000,
+                keyframe: false,
+                discontinuity: n == 0,
+            });
+        }
+        assert_eq!(claim.ring().dropped(), 0, "within ring bounds");
+        claim.ring().close();
+
+        let store = crate::source_rails::empty_store("phone");
+        let sound = crate::audio::new_store();
+        let stop = AtomicBool::new(false);
+        let drive = MoqDrive {
+            id: "phone",
+            hub: Some(&hub),
+            audio: Some(&sound),
+            store: &store,
+            tile_w: 640,
+            tile_h: 360,
+            cadence: Rational::new(30, 1),
+            lifecycle: 1,
+        };
+        let publisher = hub.take_publisher("phone").expect("catalog accepted");
+        Session::new(&drive, &publisher, 1).run(&stop);
+
+        let tile = store.slot().load().expect("a picture was published");
+        assert_eq!((tile.width(), tile.height()), (640, 360));
+        let y = |x: u32, row: u32| tile.y_plane()[(row * 640 + x) as usize];
+        // Contained: 202 wide pillar centred at 320 (aspect 9:16 at height 360).
+        assert!(y(20, 180) < 30, "left pillar black: {}", y(20, 180));
+        assert!(y(620, 180) < 30, "right pillar black: {}", y(620, 180));
+        assert!(y(320, 40) > 200, "upright: top half white: {}", y(320, 40));
+        assert!(
+            y(320, 320) < 40,
+            "upright: bottom half black: {}",
+            y(320, 320)
+        );
+        assert!(
+            y(232, 40) > 200 && y(408, 40) > 200,
+            "not cropped: full width shown"
+        );
+
+        let (_, pcm) = sound.latest_pcm(48_000, 48_000).expect("audio published");
+        let rms =
+            (pcm.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt();
+        assert!(rms > 0.05, "tone energy reached the store: rms {rms}");
+
+        let status = hub.status("phone", &lease.lease_id).unwrap();
+        assert!(status.video && status.audio, "receiving both: {status:?}");
+        assert!(status.decoded_keyframe);
+    }
+
+    /// A decoded picture over the policy (here 1280x720 against a test cap of
+    /// 640x480) refuses the session as `resolution_too_high`, even when the
+    /// catalog under-declared it.
+    #[test]
+    fn a_decoded_size_over_the_cap_refuses_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("v.h264");
+        if !ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=30",
+            "-frames:v",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-x264-params",
+            "aud=1:keyint=30:bframes=0:repeat-headers=1",
+            "-f",
+            "h264",
+            video.to_str().unwrap(),
+        ]) {
+            eprintln!("ffmpeg CLI with libx264 unavailable; skipping");
+            return;
+        }
+        let limits = multiview_moq::ingest::IngestLimits {
+            max_width: 640,
+            max_height: 480,
+            ..multiview_moq::ingest::DEFAULT_LIMITS
+        };
+        let hub = IngestHub::with_limits(
+            HashMap::from([("cam".to_owned(), SourcePolicy { audio: false })]),
+            limits,
+        );
+        let lease = hub
+            .issue(
+                "cam",
+                LeaseRequest {
+                    identity: "t".into(),
+                    grants: Grants {
+                        camera: true,
+                        mic: false,
+                    },
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    grant_id: None,
+                },
+            )
+            .unwrap();
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
+        claim.publish_tracks(
+            &hub,
+            Tracks {
+                video: Some(VideoTrack {
+                    name: "v".into(),
+                    inline: true,
+                    description: None,
+                    coded: None,
+                    quarter_turns: 0,
+                    flip: false,
+                }),
+                audio: None,
+            },
+        );
+        for (n, au) in access_units(&std::fs::read(&video).unwrap())
+            .iter()
+            .enumerate()
+        {
+            claim.ring().try_push(IngestUnit {
+                kind: UnitKind::Video,
+                keyframe: multiview_moq::ingest::au_is_idr(au, true),
+                data: bytes::Bytes::from(au.clone()),
+                pts_us: n as u64 * 33_333,
+                discontinuity: false,
+            });
+        }
+        claim.ring().close();
+        let store = crate::source_rails::empty_store("cam");
+        let drive = MoqDrive {
+            id: "cam",
+            hub: Some(&hub),
+            audio: None,
+            store: &store,
+            tile_w: 640,
+            tile_h: 360,
+            cadence: Rational::new(30, 1),
+            lifecycle: 1,
+        };
+        let publisher = hub.take_publisher("cam").unwrap();
+        Session::new(&drive, &publisher, 1).run(&AtomicBool::new(false));
+        assert_eq!(
+            publisher.fence.reason(),
+            Some(EndReason::Refused(Refusal::ResolutionTooHigh))
+        );
+        assert!(
+            store.slot().load().is_none(),
+            "nothing over the cap is shown"
+        );
+    }
+
+    /// Decode cost of the policy ceiling: software H.264 at 1080p30 and
+    /// 1080p60 (release builds give the real number; run with
+    /// `--ignored --nocapture`).
+    #[test]
+    #[ignore = "measurement, not a check: run explicitly in release"]
+    fn measure_1080p_decode_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        for fps in [30u32, 60] {
+            let video = dir.path().join(format!("v{fps}.h264"));
+            assert!(ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=s=1920x1080:r={fps}"),
+                "-t",
+                "4",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-b:v",
+                "8M",
+                "-x264-params",
+                &format!("aud=1:keyint={fps}:bframes=0:repeat-headers=1"),
+                "-f",
+                "h264",
+                video.to_str().unwrap(),
+            ]));
+            let aus = access_units(&std::fs::read(&video).unwrap());
+            let mut decoder =
+                multiview_ffmpeg::H264PacketDecoder::new(Rational::new(1, MICROS)).unwrap();
+            let started = Instant::now();
+            let mut frames = 0u32;
+            for (n, au) in aus.iter().enumerate() {
+                decoder
+                    .push(au, Some(n as i64 * 1_000_000 / i64::from(fps)))
+                    .unwrap();
+                while let Ok(Some(_)) = decoder.receive_frame() {
+                    frames += 1;
+                }
+            }
+            let elapsed = started.elapsed();
+            let per_frame = elapsed / frames.max(1);
+            let load = per_frame.as_secs_f64() * f64::from(fps);
+            println!(
+                "1080p{fps}: {frames} frames in {elapsed:?}: {per_frame:?}/frame = {:.0}% of one core",
+                load * 100.0
+            );
+        }
+    }
 
     #[test]
     fn avcc_record_to_annexb_parameter_sets() {

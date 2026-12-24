@@ -294,12 +294,12 @@ mod binding_delivery;
 pub mod cast_output;
 /// Bounded process exit after a fatal fault or a stop signal (#309).
 pub mod exit_watchdog;
+/// The `MoQ` ingest drive loop (docs/architecture/moq-ingest.md).
+#[cfg(feature = "moq-output")]
+pub mod moq_ingest;
 /// Existing encoded output conversion and authorized MoQ family adapter.
 #[cfg(feature = "moq-output")]
 pub mod moq_outputs;
-/// The `MoQ` ingest drive loop (docs/architecture/moq-ingest.md).
-#[cfg(feature = "moq-output")]
-pub(crate) mod moq_ingest;
 /// Output routing take state machine and live encoders (ADR-0108 slice 1).
 #[cfg(feature = "ffmpeg")]
 pub mod output_routing;
@@ -465,13 +465,13 @@ pub mod me_layouts;
 pub mod nv12_blit;
 /// Pure-integer fit maths for per-output formats (#342).
 pub mod output_fit;
-/// Upright, contained placement of a contributed (phone) picture in its tile.
-pub mod upright_fit;
 /// The `routing-aux` thread: routed feeds (ADR-0108 slices 1 and 3).
 pub mod routing_aux;
 /// Subtitle slots on outputs (slice F #345): the off-clock cue sampler that
 /// fills HLS WebVTT renditions from each slot's patched source.
 pub mod subtitle_slots;
+/// Upright, contained placement of a contributed (phone) picture in its tile.
+pub mod upright_fit;
 
 /// The shared monitor wall (ADR-0103): one composed, once-encoded MoQ stream.
 #[cfg(feature = "moq-output")]

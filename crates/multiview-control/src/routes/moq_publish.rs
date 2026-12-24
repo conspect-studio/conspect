@@ -16,10 +16,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use multiview_moq::ingest::{EndReason, LeaseReject};
 
+use crate::moq_publish::{self, CredentialReject, MoqIngest};
 pub use crate::moq_publish_api::{
     MoqPublishLease, MoqPublishReceiving, MoqPublishRevoked, MoqPublishStatus, MoqPublishTracks,
 };
-use crate::moq_publish::{self, CredentialReject, MoqIngest};
 use crate::problem::Problem;
 use crate::state::AppState;
 
@@ -56,15 +56,19 @@ fn credential_problem(source_id: &str, reject: CredentialReject) -> Response {
             .with_detail("the presented credential may not publish to this source")
             .with_instance(base(source_id))
             .into_response(),
-        CredentialReject::Unavailable => Problem::new(503, "account-unavailable", "Account check unavailable")
-            .with_instance(base(source_id))
-            .into_response(),
+        CredentialReject::Unavailable => {
+            Problem::new(503, "account-unavailable", "Account check unavailable")
+                .with_instance(base(source_id))
+                .into_response()
+        }
     }
 }
 
 fn not_found(source_id: &str) -> Response {
     Problem::new(404, "not-found", "Not a MoQ ingest source")
-        .with_detail(format!("{source_id:?} is not a configured moq source or lease"))
+        .with_detail(format!(
+            "{source_id:?} is not a configured moq source or lease"
+        ))
         .with_instance(base(source_id))
         .into_response()
 }
@@ -145,7 +149,10 @@ pub(crate) async fn open(
             (
                 StatusCode::CREATED,
                 [
-                    (header::LOCATION, format!("{}/{}", base(&source_id), lease.lease_id)),
+                    (
+                        header::LOCATION,
+                        format!("{}/{}", base(&source_id), lease.lease_id),
+                    ),
                     (header::CACHE_CONTROL, "no-store".to_owned()),
                 ],
                 Json(body),
@@ -153,10 +160,12 @@ pub(crate) async fn open(
                 .into_response()
         }
         Err(LeaseReject::NotFound) => not_found(&source_id),
-        Err(LeaseReject::Conflict) => Problem::new(409, "moq-publisher-conflict", "Another publisher is live")
-            .with_detail("a different publisher holds this source; it must end first")
-            .with_instance(base(&source_id))
-            .into_response(),
+        Err(LeaseReject::Conflict) => {
+            Problem::new(409, "moq-publisher-conflict", "Another publisher is live")
+                .with_detail("a different publisher holds this source; it must end first")
+                .with_instance(base(&source_id))
+                .into_response()
+        }
         Err(LeaseReject::Capacity) => Problem::new(429, "moq-capacity", "Too many pending leases")
             .with_instance(base(&source_id))
             .into_response(),

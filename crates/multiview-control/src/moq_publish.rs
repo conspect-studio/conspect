@@ -80,6 +80,9 @@ pub trait PublishGrants: Send + Sync {
 /// Shared account seam.
 pub type SharedPublishGrants = Arc<dyn PublishGrants>;
 
+/// Each `moq` source's static publish token, by source id.
+pub type SourceTokens = HashMap<String, String>;
+
 /// The ingest wiring the control plane holds: the hub, the public base URL
 /// leases point at (`https://host/moq`), and the per-source static tokens.
 #[derive(Clone)]
@@ -105,12 +108,7 @@ impl std::fmt::Debug for MoqIngest {
 impl MoqIngest {
     /// Wire `hub` behind `base_url` with each source's static `tokens`.
     #[must_use]
-    pub fn new(
-        hub: Arc<IngestHub>,
-        base_url: &str,
-        protocol: &str,
-        tokens: HashMap<String, String>,
-    ) -> Self {
+    pub fn new(hub: Arc<IngestHub>, base_url: &str, protocol: &str, tokens: SourceTokens) -> Self {
         Self {
             hub,
             base_url: base_url.trim_end_matches('/').to_owned(),

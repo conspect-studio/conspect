@@ -464,6 +464,52 @@ pub fn start_h3(
     Ok((Arc::new(WebTransportProvider::new(runtime, factory)), wt))
 }
 
+/// [`start_h3`] that also admits publishers to `ingest`'s `moq` sources
+/// (`/moq/ingest/{id}`), returning the control-plane wiring for their lease
+/// routes. `tokens` are the sources' static publish tokens.
+///
+/// # Errors
+/// As [`start_h3`].
+pub fn start_h3_with_ingest(
+    endpoint: &str,
+    protocol: &str,
+    factory: Option<Arc<dyn AuthorizedFeedFactory>>,
+    ingest: Arc<multiview_moq::ingest::IngestHub>,
+    tokens: crate::moq_publish::SourceTokens,
+    grants: Option<crate::moq_publish::SharedPublishGrants>,
+) -> Result<H3Ingest, MoqReject> {
+    let factory = factory.ok_or(MoqReject::Unavailable)?;
+    let endpoint = h3_endpoint(endpoint)?;
+    let runtime = multiview_moq::provider::Runtime::external(endpoint.clone(), protocol)
+        .map_err(|_| MoqReject::Unavailable)?;
+    let wt =
+        Arc::new(MoqWt::new(Arc::clone(&runtime), None)?.with_ingest(Arc::clone(&ingest), grants));
+    let wiring = crate::moq_publish::MoqIngest::new(ingest, &endpoint, protocol, tokens);
+    Ok(H3Ingest {
+        provider: Arc::new(WebTransportProvider::new(runtime, factory)),
+        wt,
+        wiring,
+    })
+}
+
+/// What [`start_h3_with_ingest`] starts.
+pub struct H3Ingest {
+    /// The viewer `MoQ` provider (as [`start_h3`]).
+    pub provider: Arc<dyn crate::moq::MoqProvider>,
+    /// The endpoint's WebTransport handler (viewers and publishers).
+    pub wt: Arc<MoqWt>,
+    /// The control-plane wiring for the lease routes.
+    pub wiring: crate::moq_publish::MoqIngest,
+}
+
+impl std::fmt::Debug for H3Ingest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("H3Ingest")
+            .field("wiring", &self.wiring)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Start only with an actual authorized shared-rendition factory.
 ///
 /// # Errors
