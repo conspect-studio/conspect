@@ -74,6 +74,9 @@ the program bus (`program`, `auto`, or `tracks` naming `prog`), and `exclude`
 cannot be combined with `slots.audio`. A discrete track fed by an excluded
 source (a `media_player` source matches every source bound to the same player)
 is never carried: listing it in `tracks` is refused, and `auto` leaves it out.
+`exclude` is refused on `webrtc` and `whip_push` outputs, which carry no audio
+stream yet, and on `ndi`, `aes67` and `display` outputs, which take the programme
+PCM directly; a return viewer uses a muxed output's MoQ or WHEP preview.
 Outputs naming the same set (in any
 order) share one mix and encoder; a document may declare at most 8 distinct
 sets. Excluding a source that is not on the program bus gives exactly the

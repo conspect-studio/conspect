@@ -1886,6 +1886,26 @@ impl MultiviewConfig {
             let Some(set) = declared.exclusion_set() else {
                 continue;
             };
+            // Review F5: only an output whose programme audio is the encoded
+            // programme slot can carry a return. `webrtc` / `whip_push` carry
+            // no audio stream yet; NDI, AES67 and a display head read the
+            // programme PCM directly. Refused rather than silently ignored.
+            let unsupported = match output {
+                Output::Webrtc { .. } => Some("webrtc"),
+                Output::WhipPush { .. } => Some("whip_push"),
+                Output::Ndi { .. } => Some("ndi"),
+                Output::Aes67 { .. } => Some("aes67"),
+                Output::Display { .. } => Some("display"),
+                _ => None,
+            };
+            if let Some(kind) = unsupported {
+                return Err(ConfigError::Validation(format!(
+                    "output {:?}: a {kind} output cannot carry a mix-minus return (`exclude`); \
+                     use an hls, ll_hls, srt, rist, rtmp, rtsp_server or cast output and \
+                     its MoQ or WHEP preview (/api/v1/preview/outputs/{{id}}/moq, .../whep)",
+                    output.label()
+                )));
+            }
             // Review F3: a return never carries an excluded source by its
             // discrete track. An explicit `tracks` selection of one is refused
             // (`auto` omits it, see [`Self::carried_audio`]).

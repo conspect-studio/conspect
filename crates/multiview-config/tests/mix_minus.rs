@@ -277,3 +277,31 @@ fn slots_audio_cannot_reach_an_excluded_track() {
         "declares both an `audio` selection and `slots.audio`",
     );
 }
+
+/// Review F5 (#1070): only outputs whose programme audio is the encoded
+/// programme slot can carry a return. `webrtc` / `whip_push` carry no audio
+/// stream yet, and NDI, AES67 and a display head take the programme PCM
+/// directly, so `exclude` there would deliver the excluded source: refused.
+#[test]
+fn rejects_exclude_on_an_output_that_cannot_carry_a_return() {
+    let audio = "[outputs.audio]\nmode = \"program\"\nexclude = [\"phone_a\"]";
+    for (kind, fields) in [
+        ("webrtc", "label = \"w\"\ncodec = \"h264\""),
+        (
+            "whip_push",
+            "url = \"https://example.invalid/whip\"\ncodec = \"h264\"",
+        ),
+        ("aes67", "label = \"a\"\nmulticast = \"[ff3e::1]:5004\""),
+    ] {
+        let mut text = doc(&[]);
+        write!(
+            text,
+            "[[outputs]]\nid = \"r\"\nkind = \"{kind}\"\n{fields}\n{audio}\n"
+        )
+        .unwrap();
+        invalid(&text, "cannot carry a mix-minus return");
+    }
+    // The muxed kinds still accept it.
+    let config = MultiviewConfig::load_from_toml(&doc(&[output("r", audio)])).unwrap();
+    config.validate().unwrap();
+}
