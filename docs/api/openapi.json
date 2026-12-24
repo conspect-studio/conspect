@@ -2579,14 +2579,11 @@
         "operationId": "list_connected_apps",
         "responses": {
           "200": {
-            "description": "Every connected app, oldest first. Empty when browser sign-in is off.",
+            "description": "Every connected app, and the address to connect another. The answer is the same on every listener.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ConnectedApp"
-                  }
+                  "$ref": "#/components/schemas/ConnectedApps"
                 }
               }
             }
@@ -19042,6 +19039,30 @@
           "parent_key_id": {
             "type": "string",
             "description": "The Conspect key the operator signed in with."
+          }
+        }
+      },
+      "ConnectedApps": {
+        "type": "object",
+        "description": "The connected apps, and where to connect another.",
+        "required": [
+          "sign_in_url",
+          "apps"
+        ],
+        "properties": {
+          "apps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectedApp"
+            },
+            "description": "Every connected app, oldest first."
+          },
+          "sign_in_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The address to add in an MCP client, from the configured public origin.\n`null` when the front door does not serve browser sign-in."
           }
         }
       },

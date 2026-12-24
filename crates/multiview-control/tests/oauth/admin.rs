@@ -38,7 +38,9 @@ async fn an_admin_lists_and_disconnects_apps_on_either_listener() {
     assert_eq!(f.send(ping(&tokens.access)).await.status, StatusCode::OK);
     for app in [&admin, &f.front] {
         let listed = answer(app, get_as(APPS, ADMIN_TOKEN)).await;
-        let apps = listed.json();
+        let listed_json = listed.json();
+        assert_eq!(listed_json["sign_in_url"], RESOURCE);
+        let apps = &listed_json["apps"];
         let id = apps[0]["id"].as_str().unwrap();
         assert_eq!(
             apps[0],
@@ -114,16 +116,53 @@ async fn a_failed_save_is_a_503_and_can_be_repeated() {
     assert!(!stored.contains(&id), "the repeat made it durable");
 }
 
+/// The page tells "no apps" from "sign-in is not served" by the address, and
+/// gets the same one from the admin listener as from the front door.
 #[tokio::test]
-async fn with_sign_in_off_the_list_is_empty() {
-    let mut state = fixture().state;
+async fn the_sign_in_address_is_the_configured_one_or_null() {
+    let f = fixture();
+    let network = |mode: &str| {
+        json!({"network":{"mode":mode,"public_host":"conspect.example","https_port":443,
+            "tcp_port":8443}})
+    };
+    let state = || f.state.clone();
+    let mut off = state();
+    off.oauth = None;
+    let http = state()
+        .with_base_document(json!({}))
+        .with_public_host(Some("localhost".to_owned()))
+        .with_public_scheme(Some("http".to_owned()));
+    let direct = json!("https://conspect.example:8443/mcp");
+    for (state, expected) in [
+        (state(), json!(RESOURCE)),
+        (state().with_base_document(network("direct")), direct),
+        (
+            state().with_base_document(network("behind_proxy")),
+            json!(RESOURCE),
+        ),
+        (off, json!(null)),
+        (state().with_auth_disabled(true), json!(null)),
+        (state().with_base_document(json!({})), json!(null)),
+        (http, json!(null)),
+    ] {
+        for surface in [Surface::Admin, Surface::FrontDoor] {
+            let app = router_with(state.clone(), surface);
+            let mut request = get_as(APPS, ADMIN_TOKEN);
+            let headers = request.headers_mut();
+            headers.insert(header::HOST, "evil.example".parse().unwrap());
+            headers.insert("x-forwarded-host", "evil.example".parse().unwrap());
+            let listed = answer(&app, request).await;
+            assert_eq!(listed.status, StatusCode::OK);
+            assert_eq!(
+                listed.json(),
+                json!({"sign_in_url": expected, "apps": []}),
+                "{surface:?}"
+            );
+        }
+    }
+    let mut state = state();
     state.oauth = None;
     let app = router_with(state, Surface::FrontDoor);
-    let listed = answer(&app, get_as(APPS, ADMIN_TOKEN)).await;
-    assert_eq!(
-        (listed.status, listed.text.as_str()),
-        (StatusCode::OK, "[]")
-    );
     let gone = answer(&app, disconnect("x", ADMIN_TOKEN)).await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
 }

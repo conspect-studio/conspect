@@ -59,6 +59,20 @@ impl Site {
         })
     }
 
+    /// The address an app connects to, when the front door serves sign-in now.
+    /// The same answer on every listener.
+    pub(crate) fn sign_in_url(state: &AppState) -> Option<String> {
+        #[cfg(all(feature = "acme", unix))]
+        if state
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.source.state() != crate::certificate_source::TlsState::Serving)
+        {
+            return None;
+        }
+        Self::of(state, Surface::FrontDoor).map(|site| site.resource())
+    }
+
     fn resource(&self) -> String {
         format!("{}/mcp", self.issuer)
     }

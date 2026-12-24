@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::auth::{Action, Principal};
 use crate::error::{ControlError, ControlResult};
-use crate::oauth::http::{audit_ended, retry_after, APP_KIND, STORAGE_RETRY};
+use crate::oauth::http::{audit_ended, retry_after, Site, APP_KIND, STORAGE_RETRY};
 use crate::oauth::table::{Access, Grant, ABSOLUTE_TTL};
 use crate::oauth::GrantId;
 use crate::problem::Problem;
@@ -38,6 +38,18 @@ pub struct ConnectedApp {
     pub last_used_at: Option<u64>,
     /// When it is disconnected at the latest, Unix seconds.
     pub expires_at: u64,
+}
+
+/// The connected apps, and where to connect another.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ConnectedApps {
+    /// The address to add in an MCP client, from the configured public origin.
+    /// `null` when the front door does not serve browser sign-in.
+    #[cfg_attr(feature = "openapi", schema(required = true))]
+    pub sign_in_url: Option<String>,
+    /// Every connected app, oldest first.
+    pub apps: Vec<ConnectedApp>,
 }
 
 impl From<Grant> for ConnectedApp {
@@ -77,7 +89,7 @@ fn authorize(principal: &Principal) -> ControlResult<()> {
         operation_id = "list_connected_apps",
         tag = "connected-apps",
         responses(
-            (status = 200, description = "Every connected app, oldest first. Empty when browser sign-in is off.", body = [ConnectedApp]),
+            (status = 200, description = "Every connected app, and the address to connect another. The answer is the same on every listener.", body = ConnectedApps),
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not an unscoped administrator.", body = crate::problem::Problem),
         ),
@@ -87,7 +99,7 @@ fn authorize(principal: &Principal) -> ControlResult<()> {
 pub(crate) async fn list(
     State(state): State<AppState>,
     principal: Principal,
-) -> ControlResult<Json<Vec<ConnectedApp>>> {
+) -> ControlResult<Json<ConnectedApps>> {
     authorize(&principal)?;
     let mut apps: Vec<ConnectedApp> = state
         .oauth
@@ -98,7 +110,10 @@ pub(crate) async fn list(
         .map(Into::into)
         .collect();
     apps.sort_by(|a, b| (a.connected_at, &a.id).cmp(&(b.connected_at, &b.id)));
-    Ok(Json(apps))
+    Ok(Json(ConnectedApps {
+        sign_in_url: Site::sign_in_url(&state),
+        apps,
+    }))
 }
 
 /// `DELETE /api/v1/connected-apps/{id}` — disconnect an app (role: admin).

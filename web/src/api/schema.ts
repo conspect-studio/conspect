@@ -5489,6 +5489,16 @@ export interface components {
             /** @description The Conspect key the operator signed in with. */
             parent_key_id: string;
         };
+        /** @description The connected apps, and where to connect another. */
+        ConnectedApps: {
+            /** @description Every connected app, oldest first. */
+            apps: components["schemas"]["ConnectedApp"][];
+            /**
+             * @description The address to add in an MCP client, from the configured public origin.
+             *     `null` when the front door does not serve browser sign-in.
+             */
+            sign_in_url: string | null;
+        };
         /** @description An IS-05 connection request `PATCH`ed to a `/staged` endpoint. */
         ConnectionRequest: {
             /** @description The activation directive. */
@@ -14165,13 +14175,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Every connected app, oldest first. Empty when browser sign-in is off. */
+            /** @description Every connected app, and the address to connect another. The answer is the same on every listener. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ConnectedApp"][];
+                    "application/json": components["schemas"]["ConnectedApps"];
                 };
             };
             /** @description Missing or invalid credentials. */
@@ -14240,7 +14250,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `connected-app-storage`: the change could not be saved. The app is refused now but could return after a restart; repeat the request. */
+            /** @description `connected-app-storage`: the change could not be saved. The app is refused now but may be able to connect again after a restart. Try again. */
             503: {
                 headers: {
                     [name: string]: unknown;

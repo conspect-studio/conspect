@@ -749,7 +749,15 @@ async fn sign_in_waits_for_setup_and_its_token_opens_no_tls_route() {
             assert_setup_required(support::send(&signin.front, request).await).await;
         }
     }
+    // The admin listener names the address only once the door serves it.
+    let listener = multiview_control::router(signin.state.clone());
+    let address = || async {
+        let ask = support::get("/api/v1/connected-apps", ADMIN_TOKEN);
+        body_json(support::send(&listener, ask).await).await["sign_in_url"].clone()
+    };
+    assert!(address().await.is_null());
     install(&f);
+    assert_eq!(address().await, signin::RESOURCE);
     let page = signin.send(signin::authorize(&[])).await;
     assert_eq!(page.status, StatusCode::OK);
     for (method, path) in [("GET", "/api/v1/tls/status"), ("POST", "/api/v1/tls/issue")] {

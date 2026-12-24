@@ -415,6 +415,7 @@ const ASYNCAPI_JSON: &str = include_str!("../../../docs/api/asyncapi.json");
         crate::audit::AuditEntry,
         crate::audit::AuditAction,
         crate::routes::connected_apps::ConnectedApp,
+        crate::routes::connected_apps::ConnectedApps,
         crate::oauth::table::Access,
         // Account-side append-only audit + remote-actions (Conspect, ADR-0053).
         crate::account_audit::AccountAuditEntry,
