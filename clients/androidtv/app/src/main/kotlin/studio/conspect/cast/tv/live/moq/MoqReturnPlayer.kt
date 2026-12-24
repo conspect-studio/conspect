@@ -1,0 +1,299 @@
+package studio.conspect.cast.tv.live.moq
+
+import android.media.AudioAttributes
+import android.os.SystemClock
+import android.view.Surface
+import dev.moq.Moq
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import studio.conspect.cast.tv.live.media.AudioDecoder
+import studio.conspect.cast.tv.live.media.AvcConfig
+import studio.conspect.cast.tv.live.media.Coded
+import studio.conspect.cast.tv.live.media.FeedGate
+import studio.conspect.cast.tv.live.media.Nal
+import studio.conspect.cast.tv.live.media.PlaybackClock
+import studio.conspect.cast.tv.live.media.VideoDecoder
+import studio.conspect.cast.tv.live.session.Lease
+import studio.conspect.cast.tv.live.session.LeaseRefused
+import studio.conspect.cast.tv.live.session.LeaseSource
+import studio.conspect.cast.tv.live.session.LegEffect
+import studio.conspect.cast.tv.live.session.LegEvent
+import studio.conspect.cast.tv.live.session.LegFailure
+import studio.conspect.cast.tv.live.session.LegMachine
+import studio.conspect.cast.tv.live.session.LegState
+import studio.conspect.cast.tv.live.session.Transport
+import studio.conspect.cast.tv.live.session.TransportPolicy
+import uniffi.moq.MoqAudio
+import uniffi.moq.MoqMediaConsumer
+import uniffi.moq.MoqVideo
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Plays an engine output (the mix-minus return) over MoQ (#1070 slice 1): H.264 to a Surface and AAC to an
+ * AudioTrack, audio-mastered A/V sync, stall detection, bounded redial with a fresh lease per dial, and
+ * make-before-break lease renewal (8 s before expiry, as the web player). State goes to [onState] on the main
+ * thread's caller-provided executor; nothing here touches UI.
+ *
+ * Only this leg's own failures stop it: auth, capacity and codec errors end it with [LegState.Failed] and are never
+ * retried over another transport here (the WebRTC fallback is the owner's decision on [LegFailure.Unavailable]).
+ */
+internal class MoqReturnPlayer(
+    private val leases: LeaseSource,
+    private val surface: Surface?,
+    private val tls: MoqTls,
+    private val onState: (LegState) -> Unit,
+    private val stats: (PlayerStats) -> Unit = {},
+    private val audioUsage: Int = AudioAttributes.USAGE_VOICE_COMMUNICATION,
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime,
+    private val stallMs: Long = 3_000,
+) {
+    data class PlayerStats(val transport: Transport, val videoRendered: Long, val videoDropped: Long,
+        val renewals: Int, val reconnects: Int, val rttUs: Long?, val recvRateBps: Long?)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val machine = LegMachine(TransportPolicy(listOf(Transport.MOQ)))
+    private val lock = Any()
+    private val feeds = AtomicInteger(0)
+    private var gate: FeedGate? = null
+    private val clock = PlaybackClock(latencyUs = 150_000)
+    private val clockLock = Any()
+    private var video: VideoDecoder? = null
+    private var audio: AudioDecoder? = null
+    @Volatile private var lastMediaMs = 0L
+    @Volatile private var flowing = false
+    private var renewals = 0
+    private var reconnects = 0
+    private var current: Leg? = null
+    private var pending: Leg? = null
+    private var watchdog: Job? = null
+
+    @Volatile var returnMuted = false
+        set(v) { field = v; audio?.muted = v }
+    @Volatile var returnVolume = 1f
+        set(v) { field = v; audio?.volume = v }
+
+    private inner class Leg(val id: Int, val lease: Lease, val moq: Moq) {
+        val jobs = ArrayList<Job>()
+        val consumers = ArrayList<MoqMediaConsumer>()
+        fun close() {
+            jobs.forEach { it.cancel() }
+            consumers.forEach { runCatching { it.cancel() } }
+            runCatching { moq.close() }
+            scope.launch { runCatching { leases.release(lease) } }
+        }
+    }
+
+    /** The explicit local action that starts playback. */
+    fun start() = post(LegEvent.Start)
+
+    /** Final: user stop, background, lock. Releases every lease and codec. */
+    fun stop() {
+        post(LegEvent.Stop)
+    }
+
+    private fun post(e: LegEvent) {
+        val effects = synchronized(lock) { machine.on(e) }
+        val state = synchronized(lock) { machine.state }
+        onState(state)
+        for (fx in effects) when (fx) {
+            is LegEffect.Dial -> scope.launch { dial(fx.attempt) }
+            is LegEffect.ScheduleRetry -> scope.launch { delay(fx.delayMs); post(LegEvent.RetryDue(fx.attempt)) }
+            LegEffect.Teardown -> teardown(final = state.terminal)
+        }
+    }
+
+    private fun teardown(final: Boolean) {
+        synchronized(lock) {
+            watchdog?.cancel(); watchdog = null
+            current?.close(); current = null
+            pending?.close(); pending = null
+            gate = null
+            flowing = false
+        }
+        video?.flush(); audio?.flush()
+        synchronized(clockLock) { clock.reset() }
+        if (final) {
+            video?.release(); video = null
+            audio?.release(); audio = null
+            scope.cancel()
+        }
+    }
+
+    private fun lost(f: LegFailure) {
+        if (synchronized(lock) { machine.state is LegState.Live }) reconnects++
+        post(LegEvent.Lost(f, nowMs()))
+    }
+
+    private suspend fun dial(attempt: Int) {
+        val leg = try { open() } catch (e: LeaseRefused) { return lost(e.failure) } catch (e: Throwable) { return lost(classifyMoq(e)) }
+        val accepted = synchronized(lock) {
+            if (machine.state !is LegState.Connecting || current != null) false else {
+                current = leg
+                gate = FeedGate(hasVideo = leg.lease.videoTrack != null && surface != null).also { it.begin(leg.id) }
+                true
+            }
+        }
+        if (!accepted) { leg.close(); return }
+        try {
+            subscribe(leg, initial = true)
+        } catch (e: Throwable) {
+            return lost(classifyMoq(e))
+        }
+        lastMediaMs = nowMs()
+        watchdog = scope.launch { watch() }
+        scheduleRenewal(leg)
+    }
+
+    private suspend fun open(): Leg {
+        val lease = leases.acquire()
+        val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) { runCatching { leases.release(lease) }; throw e }
+        return Leg(feeds.incrementAndGet(), lease, moq)
+    }
+
+    /** Subscribe catalog + tracks of [leg]; create the decoders on the first leg only. */
+    private suspend fun subscribe(leg: Leg, initial: Boolean) {
+        val broadcast = withTimeout(10_000) { leg.moq.announcedBroadcast(leg.lease.broadcast).available() }
+        val catalog = withTimeout(5_000) { broadcast.subscribeCatalog().next() } ?: throw IllegalStateException("no catalog")
+        val v: Pair<String, MoqVideo>? = leg.lease.videoTrack?.let { name -> catalog.video[name]?.let { name to it } }
+            ?: catalog.video.entries.firstOrNull()?.toPair()
+        val a: Pair<String, MoqAudio>? = (leg.lease.audioTrack?.let { name -> catalog.audio[name]?.let { name to it } }
+            ?: catalog.audio.entries.firstOrNull { it.value.codec.startsWith("mp4a.40.") }?.toPair())
+        if (v == null && a == null) throw IllegalStateException("catalog has no playable track")
+        if (initial) createDecoders(v?.second, a?.second)
+        if (v != null && surface != null) {
+            val avcc = AvcConfig.parse(checkNotNull(v.second.description) { "video without avcC" })
+            val c = broadcast.subscribeMedia(v.first, v.second.container, null)
+            leg.consumers += c
+            leg.jobs += scope.launch { pump(leg, c, isVideo = true, prefix = avcc.lengthSize) }
+        }
+        if (a != null) {
+            val c = broadcast.subscribeMedia(a.first, a.second.container, null)
+            leg.consumers += c
+            leg.jobs += scope.launch { pump(leg, c, isVideo = false, prefix = 0) }
+        }
+    }
+
+    private fun createDecoders(v: MoqVideo?, a: MoqAudio?) {
+        if (v != null && surface != null && video == null) {
+            val cfg = AvcConfig.parse(checkNotNull(v.description))
+            val w = v.coded?.width?.toInt() ?: 1280
+            val h = v.coded?.height?.toInt() ?: 720
+            video = VideoDecoder(surface, cfg, w, h, clock, clockLock, object : VideoDecoder.Listener {
+                override fun onFirstFrame() = mediaFlowing()
+                override fun onRendered(ptsUs: Long) {}
+                override fun onBacklog() = resync()
+                override fun onError(e: Exception) = lost(LegFailure.Codec("video decoder: ${e.javaClass.simpleName}"))
+            }).also { it.start() }
+        }
+        if (a != null && audio == null) {
+            val asc = checkNotNull(a.description) { "audio without AudioSpecificConfig" }
+            audio = AudioDecoder(asc, a.sampleRate.toInt(), a.channelCount.toInt(), clock, clockLock, audioUsage,
+                object : AudioDecoder.Listener {
+                    override fun onFirstAudio() { if (video == null) mediaFlowing() }
+                    override fun onError(e: Exception) = lost(LegFailure.Codec("audio decoder: ${e.javaClass.simpleName}"))
+                }).also { it.muted = returnMuted; it.volume = returnVolume; it.start() }
+        }
+    }
+
+    private fun mediaFlowing() {
+        if (flowing) return
+        flowing = true
+        post(LegEvent.Flowing(nowMs()))
+    }
+
+    private fun resync() {
+        synchronized(lock) { gate?.resync() }
+        video?.flush(); audio?.flush()
+        synchronized(clockLock) { clock.reset() }
+    }
+
+    private suspend fun pump(leg: Leg, consumer: MoqMediaConsumer, isVideo: Boolean, prefix: Int) {
+        try {
+            while (true) {
+                val f = consumer.next() ?: break
+                if (f.payload.isEmpty()) continue // moq-mux closes each group with an empty frame
+                val pts = f.timestampUs.toLong()
+                val admitted: Boolean
+                val retired: Int?
+                synchronized(lock) {
+                    val g = gate ?: return
+                    admitted = if (isVideo) g.admitVideo(leg.id, pts, f.keyframe) else g.admitAudio(leg.id, pts)
+                    retired = g.switched()
+                }
+                if (retired != null) promotePending(retired)
+                if (!admitted) continue
+                lastMediaMs = nowMs()
+                if (isVideo) {
+                    val annexB = try { Nal.avccToAnnexB(f.payload, prefix) } catch (_: IllegalArgumentException) { continue }
+                    video?.push(Coded(annexB, pts, f.keyframe))
+                } else audio?.push(Coded(f.payload, pts, false))
+            }
+            // Track ended. For the active leg this is a drop; a retired leg ends quietly.
+            if (synchronized(lock) { current?.id == leg.id }) lost(LegFailure.Network("track ended"))
+        } catch (e: Throwable) {
+            if (e is kotlinx.coroutines.CancellationException) return
+            val isCurrent = synchronized(lock) { current?.id == leg.id }
+            if (isCurrent) lost(classifyMoq(e)) else synchronized(lock) {
+                if (pending?.id == leg.id) { gate?.dropPending(leg.id); pending?.close(); pending = null }
+            }
+        }
+    }
+
+    private fun promotePending(retiredId: Int) {
+        val old: Leg?
+        synchronized(lock) {
+            old = current?.takeIf { it.id == retiredId }
+            val next = pending ?: return
+            current = next
+            pending = null
+        }
+        old?.close()
+        renewals++
+        current?.let { scheduleRenewal(it) }
+    }
+
+    private fun scheduleRenewal(leg: Leg) {
+        val t = leg.lease.timer
+        leg.jobs += scope.launch {
+            delay((t.renewAtMs - nowMs()).coerceAtLeast(0))
+            while (synchronized(lock) { current?.id == leg.id && pending == null }) {
+                val next = try { open() } catch (e: LeaseRefused) {
+                    if (e.failure.permanent) { lost(e.failure); return@launch }
+                    null
+                } catch (_: Throwable) { null }
+                if (next != null) {
+                    val ok = synchronized(lock) {
+                        if (current?.id != leg.id) false else { pending = next; gate?.offer(next.id); true }
+                    }
+                    if (!ok) { next.close(); return@launch }
+                    try { subscribe(next, initial = false); return@launch } catch (_: Throwable) {
+                        synchronized(lock) { gate?.dropPending(next.id); if (pending?.id == next.id) pending = null }
+                        next.close()
+                    }
+                }
+                val retry = t.retryRenewAt(nowMs()) ?: break
+                delay((retry - nowMs()).coerceAtLeast(0))
+            }
+            // No replacement in time: stop this lease before its deadline, then redial normally.
+            delay((t.stopAtMs - nowMs()).coerceAtLeast(0))
+            if (synchronized(lock) { current?.id == leg.id }) lost(LegFailure.Network("lease renewal failed"))
+        }
+    }
+
+    private suspend fun watch() {
+        while (true) {
+            delay(500)
+            val leg = synchronized(lock) { current } ?: return
+            val idle = nowMs() - lastMediaMs
+            if (idle > stallMs) { lost(LegFailure.Stalled); return }
+            val s = runCatching { leg.moq.session.stats() }.getOrNull()
+            stats(PlayerStats(Transport.MOQ, 0, 0, renewals, reconnects, s?.rttUs?.toLong(), s?.estimatedRecvRateBps?.toLong()))
+        }
+    }
+}

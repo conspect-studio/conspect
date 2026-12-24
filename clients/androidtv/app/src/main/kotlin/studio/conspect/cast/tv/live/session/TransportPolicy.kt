@@ -14,6 +14,8 @@ internal sealed class LegFailure {
     data class Capacity(val status: Int) : LegFailure()
     /** The engine refused our codec or catalog, or the device cannot decode what it sends. No fallback. */
     data class Codec(val detail: String) : LegFailure()
+    /** Another device took over this publish object (MoQ close 409 / end_reason taken_over). Never redialled. */
+    data object TakenOver : LegFailure()
     /** 410 session-ended, or the session's endsAt passed. Reconnect through the backend. */
     data object SessionEnded : LegFailure()
     /** 404 not a MoQ source / 503 moq-unavailable / no attachment: MoQ is not offered here. Fallback allowed. */
@@ -23,7 +25,7 @@ internal sealed class LegFailure {
     /** No media for too long while connected. Treated like a drop. */
     data object Stalled : LegFailure()
 
-    val permanent: Boolean get() = this is Auth || this is Capacity || this is Codec || this is SessionEnded
+    val permanent: Boolean get() = this is Auth || this is Capacity || this is Codec || this is SessionEnded || this is TakenOver
 
     companion object {
         /** HTTP status of an engine exchange call (ticket/lease/WHIP/WHEP/session). */
