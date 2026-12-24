@@ -17710,6 +17710,7 @@ fn decode_follows_layout(kind: &SourceKind) -> bool {
             | SourceKind::GraphicsChannel { .. }
             | SourceKind::Ndi { .. }
             | SourceKind::Webrtc { .. }
+            | SourceKind::Moq { .. }
     )
 }
 

@@ -5,6 +5,8 @@ pub mod allocation;
 pub mod av;
 /// Experimental genuine-delivery controller (not production wired).
 pub mod delivery;
+// `MoQ` ingest: a publisher sends camera/mic to the engine (docs/architecture/moq-ingest.md).
+pub mod ingest;
 /// Shared multi-rendition ladder: exact admitted specs, one catalog, one clock.
 pub mod ladder;
 pub mod provider;
