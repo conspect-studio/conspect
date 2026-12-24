@@ -52,7 +52,13 @@ internal class MoqReturnPlayer(
     private val audioUsage: Int = AudioAttributes.USAGE_VOICE_COMMUNICATION,
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
     private val stallMs: Long = 3_000,
+    /** Diagnostic progress (no URLs or tickets): lease, dialled, announced, catalog, decoder-configured,
+     *  first-decoded, first-rendered, first-audio. Each name is reported once per player. */
+    private val stage: (String) -> Unit = {},
 ) {
+    private val stagesSeen = java.util.Collections.synchronizedSet(HashSet<String>())
+    private fun reached(name: String) { if (stagesSeen.add(name)) stage(name) }
+
     data class PlayerStats(val transport: Transport, val videoRendered: Long, val videoDropped: Long,
         val renewals: Int, val reconnects: Int, val rttUs: Long?, val recvRateBps: Long?)
 
@@ -159,14 +165,18 @@ internal class MoqReturnPlayer(
 
     private suspend fun open(): Leg {
         val lease = leases.acquire()
+        reached("lease")
         val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) { runCatching { leases.release(lease) }; throw e }
+        reached("dialled")
         return Leg(feeds.incrementAndGet(), lease, moq)
     }
 
     /** Subscribe catalog + tracks of [leg]; create the decoders on the first leg only. */
     private suspend fun subscribe(leg: Leg, initial: Boolean) {
         val broadcast = withTimeout(10_000) { leg.moq.announcedBroadcast(leg.lease.broadcast).available() }
+        reached("announced")
         val catalog = withTimeout(5_000) { broadcast.subscribeCatalog().next() } ?: throw IllegalStateException("no catalog")
+        reached("catalog")
         val v: Pair<String, MoqVideo>? = leg.lease.videoTrack?.let { name -> catalog.video[name]?.let { name to it } }
             ?: catalog.video.entries.firstOrNull()?.toPair()
         val a: Pair<String, MoqAudio>? = (leg.lease.audioTrack?.let { name -> catalog.audio[name]?.let { name to it } }
@@ -192,7 +202,9 @@ internal class MoqReturnPlayer(
             val w = v.coded?.width?.toInt() ?: 1280
             val h = v.coded?.height?.toInt() ?: 720
             video = VideoDecoder(surface, cfg, w, h, clock, clockLock, object : VideoDecoder.Listener {
-                override fun onFirstFrame() = mediaFlowing()
+                override fun onConfigured() = reached("decoder-configured")
+                override fun onFirstDecoded() = reached("first-decoded")
+                override fun onFirstFrame() { reached("first-rendered"); mediaFlowing() }
                 override fun onRendered(ptsUs: Long) {}
                 override fun onBacklog() = resync()
                 override fun onError(e: Exception) = lost(LegFailure.Codec("video decoder: ${e.javaClass.simpleName}"))
@@ -202,7 +214,7 @@ internal class MoqReturnPlayer(
             val asc = checkNotNull(a.description) { "audio without AudioSpecificConfig" }
             audio = AudioDecoder(asc, a.sampleRate.toInt(), a.channelCount.toInt(), clock, clockLock, audioUsage,
                 object : AudioDecoder.Listener {
-                    override fun onFirstAudio() { if (video == null) mediaFlowing() }
+                    override fun onFirstAudio() { reached("first-audio"); if (video == null) mediaFlowing() }
                     override fun onError(e: Exception) = lost(LegFailure.Codec("audio decoder: ${e.javaClass.simpleName}"))
                 }).also { it.muted = returnMuted; it.volume = returnVolume; it.start() }
         }

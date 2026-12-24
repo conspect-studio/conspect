@@ -34,6 +34,8 @@ internal class VideoDecoder(
     private val listener: Listener,
 ) {
     interface Listener {
+        fun onConfigured() {}
+        fun onFirstDecoded() {}
         fun onFirstFrame()
         fun onRendered(ptsUs: Long)
         fun onBacklog()
@@ -64,6 +66,7 @@ internal class VideoDecoder(
             c.configure(f, surface, null, 0)
             c.start()
             codec = c
+            listener.onConfigured()
         } catch (e: Exception) {
             listener.onError(e)
         }
@@ -105,6 +108,7 @@ internal class VideoDecoder(
 
         override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
             if (released) return
+            if (first) listener.onFirstDecoded()
             val now = System.nanoTime()
             val at: Long = synchronized(clockLock) {
                 if (!clock.anchored) clock.anchor(info.presentationTimeUs, now)

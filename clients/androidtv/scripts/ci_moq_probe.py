@@ -52,6 +52,10 @@ def redact(text: str) -> str:
     return re.sub(r'(ticket=)[^&\s,"\']*', r'\1<redacted>', text)
 
 
+def stages(output: str, key: str) -> list[str]:
+    return re.findall(rf'^INSTRUMENTATION_STATUS: {key}=([a-z0-9-]+)\s*$', output, re.M)
+
+
 def parse_status(output: str, key: str) -> dict:
     records = re.findall(rf'^INSTRUMENTATION_STATUS: {key}=([^\r\n]*)', output, re.M)
     if len(records) != 1 or 'OK (1 test)' not in output:
@@ -108,7 +112,7 @@ def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: lis
                         timeout=180)
 
 
-def collect(binary: Path, work: Path) -> dict:
+def collect(binary: Path, work: Path, logs: Path) -> dict:
     sdk = Path(os.environ['ANDROID_HOME'])
     if not all(cs.port_free(port) for port in (5037, cs.ADB_PORT, *cs.CONSOLE_PORTS)):
         raise cc.fail('refusing to use an existing adb server or emulator')
@@ -134,11 +138,32 @@ def collect(binary: Path, work: Path) -> dict:
         if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
             raise cc.fail('instrumentation install failed')
         device.shell('logcat', '-c')
-        play = parse_status(instrument(device, 'play', fingerprint, tickets[:3]), 'moq_play')
-        publish = parse_status(instrument(device, 'publish', fingerprint, []), 'moq_publish')
+        failures = []
+        play = publish = None
+        play_out = instrument(device, 'play', fingerprint, tickets[:3])
+        (logs / 'play-instrumentation.log').write_text(redact(play_out))
+        print('play stages:', stages(play_out, 'moq_play_stage'), file=sys.stderr)
+        try:
+            play = parse_status(play_out, 'moq_play')
+        except cc.Fail as exc:
+            failures.append(f'play: {exc}')
+        # Publish runs whatever play did: one emulator boot must report both legs.
+        publish_out = instrument(device, 'publish', fingerprint, [])
+        (logs / 'publish-instrumentation.log').write_text(redact(publish_out))
+        print('publish stages:', stages(publish_out, 'moq_publish_stage'), file=sys.stderr)
+        try:
+            publish = parse_status(publish_out, 'moq_publish')
+        except cc.Fail as exc:
+            failures.append(f'publish: {exc}')
         time.sleep(2)
-        summary = parse_summary(log.read_text())
-        require_publish(summary)
+        summary = None
+        try:
+            summary = parse_summary(log.read_text())
+            require_publish(summary)
+        except cc.Fail as exc:
+            failures.append(f'probe: {exc}')
+        if failures:
+            raise cc.fail('; '.join(failures))
         dumps = sorted((work / 'dump').iterdir())
         video = [p for p in dumps if p.suffix == '.h264']
         audio = [p for p in dumps if p.suffix == '.aac']
@@ -152,17 +177,18 @@ def collect(binary: Path, work: Path) -> dict:
                     image=iso.PROFILE['image'], test_class=TEST_CLASS, probe_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                     limits='API 36 x86_64 emulator to a probe on the same runner over the emulator NAT (10.0.2.2, UDP). '
                            'Synthetic media; no camera, microphone, account, production engine, cellular or physical device.')
-    except BaseException:
-        if probe is not None and log.exists():
-            print(redact(log.read_text())[-4000:], file=sys.stderr)
+    finally:
+        # Redacted diagnostics, kept whatever the outcome (uploaded by the workflow, also on failure).
+        if log.exists():
+            text = redact(log.read_text())
+            (logs / 'probe.log').write_text(text)
+            print(text[-4000:], file=sys.stderr)
         if emulator is not None:
             try:
-                print(redact(device.shell('logcat', '-d', '-t', '400', '-s', 'AndroidRuntime:E', 'TestRunner:*',
-                                         'MediaCodec:E', 'CCodec:E', 'AudioTrack:E', 'System.err:*')), file=sys.stderr)
+                cat = redact(device.shell('logcat', '-d', '-t', '2000', '*:W', 'TestRunner:*'))
+                (logs / 'logcat.log').write_text(cat)
             except Exception:
                 pass
-        raise
-    finally:
         cs.stop_owned(emulator, server)
         probe.terminate()
         try:
@@ -175,8 +201,10 @@ def run(binary: Path, out: Path) -> None:
     head = os.environ.get('HEAD_SHA', '')
     if os.environ.get('GITHUB_ACTIONS') != 'true' or not re.fullmatch('[0-9a-f]{40}', head):
         raise cc.fail('requires GitHub Actions and an exact head')
+    logs = out / 'logs'
+    logs.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='conspect-moq-') as work:
-        result = collect(binary, Path(work))
+        result = collect(binary, Path(work), logs)
     evidence = out / 'evidence'
     evidence.mkdir(parents=True)
     record = dict(head_sha=head, mode='moq-probe', **result)

@@ -31,6 +31,13 @@ class SummaryTest(unittest.TestCase):
             mp.parse_status(ok.replace('OK (1 test)', 'FAILURES!!!'), 'moq_play')
 
 
+class StagesTest(unittest.TestCase):
+    def test_stages_in_order(self):
+        out = ('INSTRUMENTATION_STATUS: moq_play_stage=lease\nINSTRUMENTATION_STATUS: moq_play_stage=dialled\n'
+               'INSTRUMENTATION_STATUS: moq_publish_stage=lease\n')
+        self.assertEqual(mp.stages(out, 'moq_play_stage'), ['lease', 'dialled'])
+
+
 class RedactTest(unittest.TestCase):
     def test_tickets_are_redacted(self):
         self.assertEqual(mp.redact('x ticket=abc123&y=1, ticket=zz'), 'x ticket=<redacted>&y=1, ticket=<redacted>')

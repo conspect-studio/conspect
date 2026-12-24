@@ -71,7 +71,13 @@ internal class MoqPublisher(
     private val applyQuality: (QualityDecision) -> Unit,
     private val onView: (PublishView) -> Unit,
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
+    /** Diagnostic progress (no URLs or tickets): audio-config, lease, dialled, broadcast, tracks, announced,
+     *  first-video, first-audio, engine-receiving. Each name is reported once. */
+    private val stage: (String) -> Unit = {},
 ) {
+    private val stagesSeen = java.util.Collections.synchronizedSet(HashSet<String>())
+    private fun reached(name: String) { if (stagesSeen.add(name)) stage(name) }
+
     init { require(wantVideo || wantAudio) }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -111,6 +117,7 @@ internal class MoqPublisher(
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
             sentVideo++
+            reached("first-video")
         } catch (e: Throwable) { droppedUnits++; fail(e) }
     }
 
@@ -119,6 +126,7 @@ internal class MoqPublisher(
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
             sentAudio++
+            reached("first-audio")
             // One group per ~100 ms (moq-interop.md publish rule 6): bounded latency, low per-group overhead.
             if (++audioSinceCut >= AUDIO_FRAMES_PER_GROUP) { audioSinceCut = 0; p.cut() }
         } catch (e: Throwable) { droppedUnits++; fail(e) }
@@ -161,8 +169,10 @@ internal class MoqPublisher(
     private suspend fun dial() {
         val asc = if (wantAudio) waitFor(5_000) { audioConfig() } else null
         if (wantAudio && asc == null) return lost(LegFailure.Codec("audio encoder produced no config"))
+        if (asc != null) reached("audio-config")
         val lease = try { leases.acquire() } catch (e: LeaseRefused) { return lost(e.failure) }
             catch (e: Throwable) { return lost(LegFailure.Network(e.javaClass.simpleName)) }
+        reached("lease")
         val grant = (leases as? EnginePublishLeases)?.lastGrant
         val video = wantVideo && (grant?.camera ?: true)
         val audio = wantAudio && (grant?.mic ?: true)
@@ -171,11 +181,15 @@ internal class MoqPublisher(
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }
         try {
+            reached("dialled")
             val broadcast = moq.createBroadcast(lease.broadcast)
+            reached("broadcast")
             val v = if (video) broadcast.publishVideo(MoqVideoInit(MoqVideoFormat.AVC3, ByteArray(0),
                 hint = videoHint?.let { (w, h) -> MoqVideoHint(coded = MoqDimensions(w.toUInt(), h.toUInt())) })) else null
             val a = if (audio) broadcast.publishAudio(MoqAudioInit(MoqAudioFormat.AAC, checkNotNull(asc))) else null
+            reached("tracks")
             broadcast.announce(MoqRoute())
+            reached("announced")
             val l = Leg(lease, moq, broadcast)
             val accepted = synchronized(lock) {
                 if (machine.state !is LegState.Connecting || leg != null) false else { leg = l; true }
@@ -211,6 +225,7 @@ internal class MoqPublisher(
                 misses = 0
                 val changed = s.receiving != status?.receiving || s.tally != status?.tally || s.video != status?.video || s.audio != status?.audio
                 status = s
+                if (s.receiving) reached("engine-receiving")
                 s.endFailure()?.let { if (it.permanent) { lost(it); return } }
                 if (changed) view()
             } else if (++misses == 3 && status?.receiving == true) {

@@ -80,11 +80,13 @@ class MoqProbeInstrumentedTest {
         }, Handler(readerThread.looper))
         val surface = reader.surface
         val states = ConcurrentLinkedQueue<String>()
-        val player = MoqReturnPlayer(FixedLeases(tickets, "media"), surface, tls, { states += it.toString() })
+        val stages = ConcurrentLinkedQueue<String>()
+        val player = MoqReturnPlayer(FixedLeases(tickets, "media"), surface, tls, { states += it.toString() },
+            stage = { stages += it; report("moq_play_stage", it) })
         player.start()
         try {
             check(awaitTrue(20_000) { player.videoRendered >= 30 }) {
-                "no video: states=${states.distinct()} rendered=${player.videoRendered} images=${images.get()}"
+                "no video: stages=${stages.joinToString("/")} states=${states.distinct()} rendered=${player.videoRendered} images=${images.get()}"
             }
             val rendered0 = player.videoRendered
             val audio0 = player.audioPlayedFrames
@@ -118,7 +120,7 @@ class MoqProbeInstrumentedTest {
         val live = AtomicBoolean(false)
         publisher = MoqPublisher(FixedLeases(listOf("$base?probe-publish=1"), "android-probe"), tls,
             wantVideo = true, wantAudio = true, videoHint = 640 to 360, audioConfig = { audio.asc }, quality = null,
-            requestKeyframe = video::requestKeyframe, applyQuality = {}, onView = { v ->
+            requestKeyframe = video::requestKeyframe, applyQuality = {}, stage = { report("moq_publish_stage", it) }, onView = { v ->
                 views += v.leg.toString(); live.set(v.leg is LegState.Live)
             })
         publisher.start()
