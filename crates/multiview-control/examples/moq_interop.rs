@@ -11,7 +11,9 @@
 //!   implementation, only a wire-level probe of what the client sends.
 //!
 //! Usage: `cargo run -p multiview-control --features moq-transport --example
-//! moq_interop -- <annexb.h264> <ticket-out-file>`. Prints the port.
+//! moq_interop -- <annexb.h264> <ticket-out-file> [audio.adts]`; see `main`
+//! for the `MOQ_INTEROP_*` environment. Prints `READY port=… cert_sha256=…`,
+//! then one `PUBLISH-SUMMARY result=PASS|FAIL …` line per publish session.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,9 +26,9 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use multiview_control::moq_startup::MoqWt;
 use multiview_h3::{EndpointParts, H3Endpoint, H3Limits, WtHandler};
 use multiview_moq::{
-    Packet, Window,
     av::AvWindow,
     provider::{Feed, Fence, Runtime},
+    Packet, Window,
 };
 use tokio_rustls::rustls;
 
@@ -70,9 +72,26 @@ impl WtHandler for Dispatch {
     }
 }
 
+/// Per-session counters the publish probe prints as `PUBLISH-SUMMARY`.
+#[derive(Default)]
+struct Summary {
+    video_frames: u64,
+    idr: u64,
+    idr_with_sps: u64,
+    audio_frames: u64,
+    aac_frames: u64,
+    opus_frames: u64,
+    empty_frames: u64,
+    monotonic: bool,
+    tracks: Vec<String>,
+}
+
+type Shared = Arc<std::sync::Mutex<Summary>>;
+
 async fn probe_publisher(session: multiview_h3::WtSession, path: String, peer: SocketAddr) {
     println!(
-        "PUBLISH session from {peer} target={path} wt-protocol={:?}",
+        "PUBLISH session from {peer} target={} wt-protocol={:?}",
+        path.split('?').next().unwrap_or_default(),
         moq_net::web_transport_trait::Session::protocol(&session)
     );
     let versions: moq_net::Versions = vec![
@@ -91,6 +110,7 @@ async fn probe_publisher(session: multiview_h3::WtSession, path: String, peer: S
         Ok(r) => r,
         Err(e) => {
             println!("PUBLISH setup failed: {e}");
+            println!("PUBLISH-SUMMARY result=FAIL reason=setup");
             return;
         }
     };
@@ -106,11 +126,16 @@ async fn probe_publisher(session: multiview_h3::WtSession, path: String, peer: S
         Ok(v) => v,
         Err(e) => {
             println!("PUBLISH accept failed: {e}");
+            println!("PUBLISH-SUMMARY result=FAIL reason=accept");
             return;
         }
     };
     println!("PUBLISH accepted version={}", moq.version());
     let driver = tokio::spawn(moq_net::time::run(driver));
+    let summary: Shared = Arc::new(std::sync::Mutex::new(Summary {
+        monotonic: true,
+        ..Summary::default()
+    }));
     let mut announced = consumer.announced();
     let mut tasks = Vec::new();
     loop {
@@ -121,23 +146,58 @@ async fn probe_publisher(session: multiview_h3::WtSession, path: String, peer: S
                 if !update.kind.is_active() { continue; }
                 let prefix = update.prefix.as_str().to_owned();
                 let consumer = consumer.clone();
-                tasks.push(tokio::spawn(async move { dump_broadcast(consumer, prefix).await }));
+                let summary = Arc::clone(&summary);
+                tasks.push(tokio::spawn(async move { dump_broadcast(consumer, prefix, summary).await }));
             }
             err = moq.closed() => { println!("PUBLISH session closed: {err}"); break; }
-            () = tokio::time::sleep(Duration::from_secs(10)) => {
+            () = tokio::time::sleep(Duration::from_secs(2)) => {
                 let s = moq.stats();
-                println!("PUBLISH server stats rtt={:?} recv_rate={:?} bytes_received={:?} packets_lost={:?}",
+                println!("PUBLISH server stats rtt={:?} recv_rate_bps={:?} bytes_received={:?} packets_lost={:?}",
                     s.rtt, s.estimated_recv_rate.map(moq_net::bandwidth::Rate::as_bps), s.bytes_received, s.packets_lost);
             }
         }
     }
+    // Let in-flight frames already received drain into the counters.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     for t in tasks {
         t.abort();
     }
     driver.abort();
+    let s = summary.lock().unwrap();
+    let pass = s.video_frames > 0 && s.idr > 0 && s.idr == s.idr_with_sps && s.monotonic;
+    println!(
+        "PUBLISH-SUMMARY result={} video_frames={} idr={} idr_with_sps={} audio_frames={} aac_frames={} opus_frames={} empty_frames={} monotonic={} tracks={}",
+        if pass { "PASS" } else { "FAIL" },
+        s.video_frames, s.idr, s.idr_with_sps, s.audio_frames, s.aac_frames, s.opus_frames, s.empty_frames, s.monotonic,
+        s.tracks.join(",")
+    );
 }
 
-async fn dump_broadcast(consumer: moq_net::origin::Consumer, path: String) {
+/// NAL unit types in one access unit, Annex-B (`avc3`) or 4-byte length-prefixed (`avc1`).
+fn nal_types(payload: &[u8], annexb: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if annexb {
+        let mut i = 0;
+        while i + 3 < payload.len() {
+            if payload[i] == 0 && payload[i + 1] == 0 && payload[i + 2] == 1 {
+                out.push(payload[i + 3] & 0x1f);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+    } else {
+        let mut i = 0;
+        while i + 4 < payload.len() {
+            let len = u32::from_be_bytes(payload[i..i + 4].try_into().unwrap()) as usize;
+            out.push(payload[i + 4] & 0x1f);
+            i += 4 + len;
+        }
+    }
+    out
+}
+
+async fn dump_broadcast(consumer: moq_net::origin::Consumer, path: String, summary: Shared) {
     let broadcast = match consumer.request_broadcast(path.as_str()).await {
         Ok(b) => b,
         Err(e) => {
@@ -176,16 +236,27 @@ async fn dump_broadcast(consumer: moq_net::origin::Consumer, path: String) {
                 for kind in ["video", "audio"] {
                     if let Some(r) = json[kind]["renditions"].as_object() {
                         for (name, cfg) in r {
-                            names.push((kind, name.clone(), cfg["container"].clone()));
+                            names.push((
+                                kind,
+                                name.clone(),
+                                cfg["codec"].as_str().unwrap_or_default().to_owned(),
+                                cfg["description"].as_str().map(unhex).unwrap_or_default(),
+                            ));
                         }
                     }
                 }
             }
         }
     }
-    for (kind, name, container) in names {
+    for (kind, name, codec, description) in names {
         let broadcast = broadcast.clone();
         let path = path.clone();
+        let summary = Arc::clone(&summary);
+        summary
+            .lock()
+            .unwrap()
+            .tracks
+            .push(format!("{name}:{codec}"));
         tokio::spawn(async move {
             let Ok(track) = broadcast.track(&name) else {
                 return;
@@ -194,48 +265,260 @@ async fn dump_broadcast(consumer: moq_net::origin::Consumer, path: String) {
                 println!("TRACK {path}/{name}: subscribe failed");
                 return;
             };
-            let mut frames = 0u32;
-            let mut groups = 0u32;
-            while frames < 12 {
+            let annexb = codec.starts_with("avc3");
+            let mut dump = Dump::open(&path, &name, &codec, &description);
+            let mut frames = 0u64;
+            let mut last_ts: Option<u128> = None;
+            let mut last_len = 0usize;
+            loop {
                 let Ok(Ok(Some(mut group))) =
-                    tokio::time::timeout(Duration::from_secs(5), sub.recv_group()).await
+                    tokio::time::timeout(Duration::from_secs(10), sub.recv_group()).await
                 else {
-                    println!("TRACK {path}/{name}: no more groups");
+                    println!("TRACK {path}/{name}: ended after {frames} frames");
                     return;
                 };
-                groups += 1;
                 let mut index = 0;
                 while let Ok(Ok(Some(frame))) =
-                    tokio::time::timeout(Duration::from_secs(2), group.read_frame()).await
+                    tokio::time::timeout(Duration::from_secs(5), group.read_frame()).await
                 {
-                    let decoded = hang::container::Frame::decode(frame.payload.clone());
-                    let (ts, head) = match &decoded {
-                        Ok(f) => (
-                            f.timestamp.as_micros().to_string(),
-                            f.payload
-                                .iter()
-                                .take(8)
-                                .map(|b| format!("{b:02x}"))
-                                .collect::<String>(),
-                        ),
-                        Err(e) => (format!("undecodable({e})"), String::new()),
+                    let Ok(decoded) = hang::container::Frame::decode(frame.payload.clone()) else {
+                        println!("FRAME {kind} {path}/{name} undecodable legacy container");
+                        summary.lock().unwrap().monotonic = false;
+                        continue;
                     };
-                    println!(
-                        "FRAME {kind} {path}/{name} container={container} group={} idx={index} wire_len={} net_ts={:?} legacy_ts_us={ts} payload_head={head}",
-                        group.sequence,
-                        frame.payload.len(),
-                        frame.timestamp,
-                    );
+                    let ts = decoded.timestamp.as_micros();
+                    if decoded.payload.is_empty() {
+                        // moq-mux ends a group with an empty frame stamped at
+                        // the next group's start: a boundary marker, not media.
+                        summary.lock().unwrap().empty_frames += 1;
+                        continue;
+                    }
+                    if let Some(dump) = dump.as_mut() {
+                        dump.write(&decoded.payload);
+                    }
+                    let mut s = summary.lock().unwrap();
+                    if last_ts.is_some_and(|last| ts <= last) {
+                        s.monotonic = false;
+                        println!(
+                            "FRAME {kind} {path}/{name} NON-MONOTONIC ts_us={ts} after {last_ts:?} group={} idx={index} len={} prev_len={last_len} nals={:?}",
+                            group.sequence,
+                            decoded.payload.len(),
+                            nal_types(&decoded.payload, annexb)
+                        );
+                    }
+                    last_ts = Some(ts);
+                    last_len = decoded.payload.len();
+                    if kind == "video" {
+                        s.video_frames += 1;
+                        let types = nal_types(&decoded.payload, annexb);
+                        if types.contains(&5) {
+                            s.idr += 1;
+                            if annexb {
+                                if types.contains(&7) && types.contains(&8) {
+                                    s.idr_with_sps += 1;
+                                }
+                            } else {
+                                // avc1: parameter sets travel in the catalog avcC.
+                                s.idr_with_sps += 1;
+                            }
+                        }
+                    } else {
+                        s.audio_frames += 1;
+                        if codec.starts_with("mp4a") {
+                            s.aac_frames += 1;
+                        } else if codec == "opus" {
+                            s.opus_frames += 1;
+                        }
+                    }
+                    drop(s);
+                    if frames < 12 {
+                        println!(
+                            "FRAME {kind} {path}/{name} group={} idx={index} wire_len={} ts_us={ts} head={}",
+                            group.sequence,
+                            frame.payload.len(),
+                            decoded.payload.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>(),
+                        );
+                    }
                     index += 1;
                     frames += 1;
-                    if frames >= 12 {
-                        break;
+                }
+            }
+        });
+    }
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len() / 2)
+        .filter_map(|i| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok())
+        .collect()
+}
+
+/// `MOQ_INTEROP_DUMP=<dir>`: what a publisher sends, re-wrapped so `ffmpeg`
+/// reads it — video as Annex-B `<broadcast>.<track>.h264`, AAC as ADTS
+/// `<broadcast>.<track>.aac`. Opus is not dumped (it would need an Ogg muxer).
+enum Dump {
+    Video {
+        file: std::fs::File,
+        annexb: bool,
+        sets: Vec<u8>,
+    },
+    Aac {
+        file: std::fs::File,
+        header: [u8; 4],
+    },
+}
+
+impl Dump {
+    fn open(path: &str, track: &str, codec: &str, description: &[u8]) -> Option<Self> {
+        let dir = std::env::var("MOQ_INTEROP_DUMP").ok()?;
+        let track_stem = track.rsplit_once('.').map_or(track, |(stem, _)| stem);
+        let stem: String = format!("{path}.{track_stem}")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let ext = if codec.starts_with("avc") {
+            "h264"
+        } else if codec.starts_with("mp4a") {
+            "aac"
+        } else {
+            println!("DUMP {path}/{track}: codec {codec} not dumped");
+            return None;
+        };
+        let file_path = std::path::Path::new(&dir).join(format!("{stem}.{ext}"));
+        let file = std::fs::File::create(&file_path).ok()?;
+        println!("DUMP {path}/{track} -> {}", file_path.display());
+        if ext == "h264" {
+            // avc1: SPS/PPS from the avcC description, in Annex-B form.
+            let mut sets = Vec::new();
+            if let Some(&count) = description.get(5) {
+                let mut i = 6;
+                for round in 0..2 {
+                    let n = if round == 0 {
+                        usize::from(count & 0x1f)
+                    } else {
+                        let n = description.get(i).copied().unwrap_or(0);
+                        i += 1;
+                        usize::from(n)
+                    };
+                    for _ in 0..n {
+                        let Some(len) = description.get(i..i + 2) else {
+                            break;
+                        };
+                        let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+                        let Some(nal) = description.get(i + 2..i + 2 + len) else {
+                            break;
+                        };
+                        sets.extend_from_slice(&[0, 0, 0, 1]);
+                        sets.extend_from_slice(nal);
+                        i += 2 + len;
                     }
                 }
             }
-            println!("TRACK {path}/{name}: {frames} frames over {groups} groups");
-        });
+            Some(Self::Video {
+                file,
+                annexb: codec.starts_with("avc3"),
+                sets,
+            })
+        } else {
+            let asc = description;
+            let profile = (asc.first()? >> 3).saturating_sub(1);
+            let freq = ((asc.first()? & 7) << 1) | (asc.get(1)? >> 7);
+            let channels = (asc.get(1)? >> 3) & 15;
+            Some(Self::Aac {
+                file,
+                header: [
+                    0xff,
+                    0xf1,
+                    (profile << 6) | (freq << 2) | (channels >> 2),
+                    (channels & 3) << 6,
+                ],
+            })
+        }
     }
+
+    fn write(&mut self, payload: &[u8]) {
+        use std::io::Write;
+        match self {
+            Self::Video {
+                file, annexb: true, ..
+            } => {
+                let _ = file.write_all(payload);
+            }
+            Self::Video {
+                file,
+                annexb: false,
+                sets,
+            } => {
+                let mut out = Vec::with_capacity(payload.len() + sets.len());
+                let mut i = 0;
+                let mut first = true;
+                while i + 4 <= payload.len() {
+                    let len = u32::from_be_bytes(payload[i..i + 4].try_into().unwrap()) as usize;
+                    let Some(nal) = payload.get(i + 4..i + 4 + len) else {
+                        break;
+                    };
+                    if first && nal.first().is_some_and(|b| b & 0x1f == 5) {
+                        out.extend_from_slice(sets);
+                    }
+                    first = false;
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(nal);
+                    i += 4 + len;
+                }
+                let _ = file.write_all(&out);
+            }
+            Self::Aac { file, header } => {
+                let len = payload.len() + 7;
+                let h = [
+                    header[0],
+                    header[1],
+                    header[2],
+                    header[3] | ((len >> 11) & 3) as u8,
+                    ((len >> 3) & 0xff) as u8,
+                    (((len & 7) << 5) as u8) | 0x1f,
+                    0xfc,
+                ];
+                let _ = file.write_all(&h);
+                let _ = file.write_all(payload);
+            }
+        }
+    }
+}
+
+/// Raw AAC access units and the `AudioSpecificConfig` from an ADTS stream.
+fn adts_frames(data: &[u8]) -> (Vec<u8>, u32, u16, Vec<Vec<u8>>) {
+    let rates = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    ];
+    let mut i = 0;
+    let mut out = Vec::new();
+    let mut asc = Vec::new();
+    let (mut rate, mut channels) = (48_000, 1);
+    while i + 7 <= data.len() {
+        assert!(data[i] == 0xff && data[i + 1] & 0xf0 == 0xf0, "not ADTS");
+        let protection_absent = data[i + 1] & 1 == 1;
+        let len = (usize::from(data[i + 3] & 3) << 11)
+            | (usize::from(data[i + 4]) << 3)
+            | usize::from(data[i + 5] >> 5);
+        if asc.is_empty() {
+            let profile = (data[i + 2] >> 6) + 1;
+            let sf = (data[i + 2] >> 2) & 15;
+            let ch = ((data[i + 2] & 1) << 2) | (data[i + 3] >> 6);
+            rate = rates[usize::from(sf)];
+            channels = u16::from(ch);
+            asc = vec![(profile << 3) | (sf >> 1), ((sf & 1) << 7) | (ch << 3)];
+        }
+        let header = if protection_absent { 7 } else { 9 };
+        out.push(data[i + header..i + len].to_vec());
+        i += len;
+    }
+    (asc, rate, channels, out)
 }
 
 /// Split Annex-B access units (AUD-delimited) into length-prefixed AVCC and the avcC record.
@@ -290,16 +573,51 @@ fn annexb_to_avcc(data: &[u8]) -> (Vec<u8>, Vec<(Vec<u8>, bool)>) {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    assert_eq!(
-        args.len(),
-        3,
-        "usage: moq_interop <annexb.h264> <ticket-out-file>"
+    assert!(
+        (3..=4).contains(&args.len()),
+        "usage: moq_interop <annexb.h264> <ticket-out-file> [audio.adts]\n\
+         env: MOQ_INTEROP_BIND (default [::1]:0), MOQ_INTEROP_SIZE (WxH, default 320x180),\n\
+         MOQ_INTEROP_SECS|_SECONDS (default 55), MOQ_INTEROP_TICKETS (1..=16, default 1),\n\
+         MOQ_INTEROP_DUMP (dir: publish dumps)"
+    );
+    let env =
+        |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
+    let bind: SocketAddr = env("MOQ_INTEROP_BIND", "[::1]:0")
+        .parse()
+        .expect("MOQ_INTEROP_BIND");
+    let (width, height) = {
+        let size = env("MOQ_INTEROP_SIZE", "320x180");
+        let (w, h) = size.split_once('x').expect("MOQ_INTEROP_SIZE is WxH");
+        (w.parse::<u32>().unwrap(), h.parse::<u32>().unwrap())
+    };
+    let seconds: u64 = std::env::var("MOQ_INTEROP_SECS")
+        .unwrap_or_else(|_| env("MOQ_INTEROP_SECONDS", "55"))
+        .parse()
+        .unwrap();
+    let tickets: usize = env("MOQ_INTEROP_TICKETS", "1").parse().unwrap();
+    assert!(
+        (1..=16).contains(&tickets),
+        "MOQ_INTEROP_TICKETS is 1..=16 (the runtime admission cap)"
     );
     let (avcc, aus) = annexb_to_avcc(&std::fs::read(&args[1]).unwrap());
     let codec = format!("avc1.{:02x}{:02x}{:02x}", avcc[1], avcc[2], avcc[3]);
-    let hex: String = avcc.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let audio = args
+        .get(3)
+        .map(|path| adts_frames(&std::fs::read(path).unwrap()));
 
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    for ip in ["10.0.2.2", "127.0.0.1", "::1"] {
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(ip.parse().unwrap()));
+    }
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let fingerprint = {
+        use sha2::Digest;
+        hex(&sha2::Sha256::digest(cert.der()))
+    };
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -307,8 +625,8 @@ async fn main() {
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(
-        vec![ck.cert.der().clone()],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into()),
+        vec![cert.der().clone()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
     )
     .unwrap();
     let runtime = Runtime::external("https://localhost/moq".into(), "moq-transport-16").unwrap();
@@ -316,7 +634,7 @@ async fn main() {
         moq: MoqWt::new(Arc::clone(&runtime), None).unwrap(),
     });
     let (_signal, watch) = tokio::sync::watch::channel(false);
-    let socket = std::net::UdpSocket::bind("[::1]:0").unwrap();
+    let socket = std::net::UdpSocket::bind(bind).unwrap();
     let socket = noq::Runtime::wrap_udp_socket(&noq::TokioRuntime, socket).unwrap();
     let endpoint = H3Endpoint::start(EndpointParts {
         socket,
@@ -340,44 +658,84 @@ async fn main() {
     let port = endpoint.local_addr().unwrap().port();
 
     // An engine-shaped subscribe lease: the same catalog shape as
-    // `moq_outputs::metadata::prepare` (avc1 + hex avcC, no container field).
-    let (fence, windows) = Fence::channel(8);
+    // `moq_outputs::metadata::prepare` (avc1 + hex avcC, no container field;
+    // AAC-LC as `mp4a.40.2` + hex AudioSpecificConfig on track `audio`).
+    let mut audio_json = serde_json::Map::new();
+    if let Some((asc, rate, channels, _)) = &audio {
+        audio_json.insert(
+            "audio".into(),
+            serde_json::json!({"codec": "mp4a.40.2", "sampleRate": rate, "numberOfChannels": channels, "description": hex(asc)}),
+        );
+    }
     let catalog = serde_json::json!({
-        "video": {"renditions": {"video": {"codec": codec, "codedWidth": 320, "codedHeight": 180, "description": hex}}},
-        "audio": {"renditions": {}}
+        "video": {"renditions": {"video": {"codec": codec, "codedWidth": width, "codedHeight": height, "description": hex(&avcc)}}},
+        "audio": {"renditions": audio_json}
     });
-    let feed = Feed {
-        generation: 1,
-        catalog: serde_json::to_vec(&catalog).unwrap().into(),
-        audio_tracks: vec![],
-        windows,
-        demand: Box::new(()),
-    };
-    let admission = runtime
-        .admit(feed, Arc::clone(&fence), Duration::from_secs(60))
-        .unwrap();
-    let query = admission.url.split_once('?').unwrap().1.to_owned();
-    std::fs::write(&args[2], format!("{port} {query}\n")).unwrap();
-    println!("READY port={port} catalog={catalog}");
-    let producer = Arc::clone(&fence);
+    let mut queries = Vec::new();
+    let mut fences = Vec::new();
+    for _ in 0..tickets {
+        let (fence, windows) = Fence::channel(8);
+        let feed = Feed {
+            generation: 1,
+            catalog: serde_json::to_vec(&catalog).unwrap().into(),
+            audio_tracks: if audio.is_some() {
+                vec!["audio".to_owned()]
+            } else {
+                vec![]
+            },
+            windows,
+            demand: Box::new(()),
+        };
+        let admission = runtime
+            .admit(feed, Arc::clone(&fence), Duration::from_secs(seconds + 5))
+            .unwrap();
+        queries.push(admission.url.split_once('?').unwrap().1.to_owned());
+        fences.push(fence);
+    }
+    let lines: String = queries.iter().map(|q| format!("{port} {q}\n")).collect();
+    std::fs::write(&args[2], lines).unwrap();
+    println!("READY port={port} bind={bind} cert_sha256={fingerprint} tickets={tickets} catalog={catalog}");
+    let aac: Vec<bytes::Bytes> = audio
+        .map(|(_, _, _, frames)| frames.into_iter().map(bytes::Bytes::from).collect())
+        .unwrap_or_default();
+    let has_audio = !aac.is_empty();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 30));
+        let mut audio_index = 0u64;
         for index in 0u64.. {
             tick.tick().await;
             let (payload, key) = aus[index as usize % aus.len()].clone();
-            let _ = producer.try_offer(AvWindow {
-                video: Window {
-                    generation: 1,
-                    packets: vec![Packet {
-                        payload: payload.into(),
-                        pts_us: index * 1_000_000 / 30,
-                        verified_rap: key,
-                    }],
-                },
-                audio: Default::default(),
-            });
+            let payload = bytes::Bytes::from(payload);
+            let end = (index + 1) * 1_000_000 / 30;
+            let mut audio_packets = Vec::new();
+            // 1024 samples at 48 kHz per AAC access unit.
+            while has_audio && audio_index * 1024 * 1_000_000 / 48_000 < end {
+                audio_packets.push(Packet {
+                    payload: aac[audio_index as usize % aac.len()].clone(),
+                    pts_us: audio_index * 1024 * 1_000_000 / 48_000,
+                    verified_rap: true,
+                });
+                audio_index += 1;
+            }
+            for fence in &fences {
+                let mut audio = std::collections::BTreeMap::new();
+                if has_audio {
+                    audio.insert("audio".to_owned(), audio_packets.clone());
+                }
+                let _ = fence.try_offer(AvWindow {
+                    video: Window {
+                        generation: 1,
+                        packets: vec![Packet {
+                            payload: payload.clone(),
+                            pts_us: index * 1_000_000 / 30,
+                            verified_rap: key,
+                        }],
+                    },
+                    audio,
+                });
+            }
         }
     });
-    tokio::time::sleep(Duration::from_secs(55)).await;
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
     endpoint.shutdown().await;
 }
