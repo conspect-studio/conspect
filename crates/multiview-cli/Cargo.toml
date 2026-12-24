@@ -345,6 +345,12 @@ required-features = ["webrtc-native"]
 name = "synth_render_cost"
 required-features = ["overlay"]
 
+# Receiver evidence for MoQ ingest (docs/architecture/moq-ingest.md): the real
+# lease route + IngestHub + decode loop, per-second parseable counts.
+[[example]]
+name = "moq_ingest_receiver"
+required-features = ["moq-output"]
+
 [features]
 # Chaos seams for the bounded fatal-exit work (#309): an env-armed one-shot
 # consumer stall that makes the output fall behind the clock. Test/measurement

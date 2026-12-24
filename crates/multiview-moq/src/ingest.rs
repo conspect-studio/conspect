@@ -454,6 +454,20 @@ pub struct IngestStatus {
     keyframe: AtomicBool,
     degraded: std::sync::atomic::AtomicU8,
     degraded_at_ms: AtomicU64,
+    counters: [AtomicU64; 4],
+}
+
+/// Cumulative per-session decode counters (receiver evidence).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IngestCounters {
+    /// Pictures decoded.
+    pub video_frames: u64,
+    /// Audio blocks decoded.
+    pub audio_frames: u64,
+    /// IDR access units handed to the video decoder.
+    pub idr_frames: u64,
+    /// Encoded bytes handed to the decoders.
+    pub bytes: u64,
 }
 
 impl IngestStatus {
@@ -466,7 +480,29 @@ impl IngestStatus {
             keyframe: AtomicBool::new(false),
             degraded: std::sync::atomic::AtomicU8::new(0),
             degraded_at_ms: AtomicU64::new(0),
+            counters: Default::default(),
         }
+    }
+
+    /// The cumulative decode counters.
+    #[must_use]
+    pub fn counters(&self) -> IngestCounters {
+        IngestCounters {
+            video_frames: self.counters[0].load(Ordering::Relaxed),
+            audio_frames: self.counters[1].load(Ordering::Relaxed),
+            idr_frames: self.counters[2].load(Ordering::Relaxed),
+            bytes: self.counters[3].load(Ordering::Relaxed),
+        }
+    }
+
+    /// An IDR access unit was handed to the video decoder.
+    pub fn count_idr(&self) {
+        self.counters[2].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Encoded bytes handed to a decoder.
+    pub fn add_bytes(&self, n: usize) {
+        self.counters[3].fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     fn now_ms(&self) -> u64 {
@@ -478,6 +514,7 @@ impl IngestStatus {
     /// The decoder produced a picture (`keyframe`: it came from an IDR).
     pub fn mark_video_decoded(&self, keyframe: bool) {
         self.video_at_ms.store(self.now_ms(), Ordering::Release);
+        self.counters[0].fetch_add(1, Ordering::Relaxed);
         if keyframe {
             self.keyframe.store(true, Ordering::Release);
         }
@@ -486,6 +523,7 @@ impl IngestStatus {
     /// The decoder produced audio.
     pub fn mark_audio_decoded(&self) {
         self.audio_at_ms.store(self.now_ms(), Ordering::Release);
+        self.counters[1].fetch_add(1, Ordering::Relaxed);
     }
 
     /// The session degraded on `what` (dropped and resynced, not closed).
@@ -1318,6 +1356,21 @@ impl IngestHub {
             LeaseReject::NotFound | LeaseReject::Forbidden => 5,
         };
         secs.max(1)
+    }
+
+    /// The live session of `source_id`: its lease id, generation and status
+    /// (receiver evidence and probes). `None` while nothing is live.
+    #[must_use]
+    pub fn live(&self, source_id: &str) -> Option<(String, u64, Arc<IngestStatus>)> {
+        let inner = self.inner.lock().ok()?;
+        let state = inner.sources.get(source_id)?;
+        let live = state.live.as_deref()?;
+        let lease = state.leases.iter().find(|l| l.lease_id == live)?;
+        Some((
+            lease.lease_id.clone(),
+            lease.generation,
+            Arc::clone(&lease.status),
+        ))
     }
 
     /// Operator end: stop the source's live session (as `OperatorEnded`), burn its

@@ -260,6 +260,10 @@ impl<'a> Session<'a> {
             },
         };
         let raw_pts = i64::try_from(unit.pts_us).ok();
+        self.publisher.status.add_bytes(unit.data.len());
+        if unit.keyframe {
+            self.publisher.status.count_idr();
+        }
         let pushed = match (&path.parameter_sets, unit.keyframe) {
             (Some(sets), true) => decoder
                 .push(sets, raw_pts)
@@ -291,6 +295,7 @@ impl<'a> Session<'a> {
         let anchor = path.rebaser.rebase(wire, self.ssrc, unit.discontinuity);
         let pcm = match &mut path.decoder {
             AudioDecoder::Opus(decoder) => {
+                self.publisher.status.add_bytes(unit.data.len());
                 if decoder.push(&unit.data, Some(i64::from(wire))).is_err() {
                     return;
                 }
@@ -301,6 +306,7 @@ impl<'a> Session<'a> {
                 pcm
             }
             AudioDecoder::Aac { decoder, channels } => {
+                self.publisher.status.add_bytes(unit.data.len());
                 let mut packet = ffmpeg_next::Packet::copy(&unit.data);
                 packet.set_pts(Some(i64::from(wire)));
                 let Ok(pcm) = decoder.decode_interleaved(
