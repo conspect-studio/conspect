@@ -31,5 +31,10 @@ class SummaryTest(unittest.TestCase):
             mp.parse_status(ok.replace('OK (1 test)', 'FAILURES!!!'), 'moq_play')
 
 
+class RedactTest(unittest.TestCase):
+    def test_tickets_are_redacted(self):
+        self.assertEqual(mp.redact('x ticket=abc123&y=1, ticket=zz'), 'x ticket=<redacted>&y=1, ticket=<redacted>')
+
+
 if __name__ == '__main__':
     unittest.main()

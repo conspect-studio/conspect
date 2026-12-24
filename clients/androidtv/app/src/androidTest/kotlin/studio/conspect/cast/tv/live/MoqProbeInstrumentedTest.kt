@@ -1,9 +1,11 @@
 package studio.conspect.cast.tv.live
 
-import android.graphics.SurfaceTexture
+import android.graphics.ImageFormat
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Bundle
 import android.os.SystemClock
-import android.view.Surface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assume.assumeTrue
@@ -61,27 +63,45 @@ class MoqProbeInstrumentedTest {
     @Test fun playsProbeOutput() {
         assumeTrue(ready("play"))
         val tickets = checkNotNull(args.getString("moqTickets")).split(',').map { base + "?" + it }
-        val texture = SurfaceTexture(0).apply { setDefaultBufferSize(320, 180) }
-        val surface = Surface(texture)
+        // A drained ImageReader: a SurfaceTexture nobody consumes would stall the decoder. Luma samples of each
+        // image prove the picture changes, not only that buffers move.
+        val reader = ImageReader.newInstance(320, 180, ImageFormat.YUV_420_888, 4)
+        val readerThread = HandlerThread("probe-reader").apply { start() }
+        val looks = java.util.Collections.synchronizedSet(HashSet<Int>())
+        val images = java.util.concurrent.atomic.AtomicInteger()
+        reader.setOnImageAvailableListener({ r ->
+            r.acquireLatestImage()?.use { img ->
+                images.incrementAndGet()
+                val y = img.planes[0]
+                var h = 0
+                for (i in 0 until 64) h = h * 31 + y.buffer.get((i * 997) % y.buffer.limit())
+                looks += h
+            }
+        }, Handler(readerThread.looper))
+        val surface = reader.surface
         val states = ConcurrentLinkedQueue<String>()
-        val player = MoqReturnPlayer(FixedLeases(tickets, "media"), surface, tls, { states += it.javaClass.simpleName })
+        val player = MoqReturnPlayer(FixedLeases(tickets, "media"), surface, tls, { states += it.toString() })
         player.start()
         try {
-            check(awaitTrue(20_000) { player.videoRendered >= 30 }) { "no video: states=$states rendered=${player.videoRendered}" }
+            check(awaitTrue(20_000) { player.videoRendered >= 30 }) {
+                "no video: states=${states.distinct()} rendered=${player.videoRendered} images=${images.get()}"
+            }
             val rendered0 = player.videoRendered
             val audio0 = player.audioPlayedFrames
             Thread.sleep(3_000)
             val dv = player.videoRendered - rendered0
             val da = player.audioPlayedFrames - audio0
             report("moq_play", "rendered=${player.videoRendered},dropped=${player.videoDropped},rate3s=$dv," +
-                "audio_frames3s=$da,peak=${player.audioPeak},states=${states.distinct().joinToString("/")}")
+                "audio_frames3s=$da,peak=${player.audioPeak},images=${images.get()},distinct_pictures=${looks.size}," +
+                "states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(dv >= 45) { "video not advancing: $dv frames in 3 s" }
             check(da >= 48_000 * 2) { "audio not advancing: $da frames in 3 s" }
             check(player.audioPeak > 500) { "audio silent: peak ${player.audioPeak}" }
+            check(looks.size >= 10) { "picture not changing: ${looks.size} distinct" }
         } finally {
             player.stop()
             Thread.sleep(500)
-            surface.release(); texture.release()
+            reader.close(); readerThread.quitSafely()
         }
     }
 
@@ -99,7 +119,7 @@ class MoqProbeInstrumentedTest {
         publisher = MoqPublisher(FixedLeases(listOf("$base?probe-publish=1"), "android-probe"), tls,
             wantVideo = true, wantAudio = true, videoHint = 640 to 360, audioConfig = { audio.asc }, quality = null,
             requestKeyframe = video::requestKeyframe, applyQuality = {}, onView = { v ->
-                views += v.leg.javaClass.simpleName; live.set(v.leg is LegState.Live)
+                views += v.leg.toString(); live.set(v.leg is LegState.Live)
             })
         publisher.start()
         val stop = AtomicBoolean(false)
@@ -123,11 +143,11 @@ class MoqProbeInstrumentedTest {
             }
         }.apply { start() }
         try {
-            check(awaitTrue(20_000) { live.get() }) { "publisher never live: $views" }
+            check(awaitTrue(20_000) { live.get() }) { "publisher never live: ${views.distinct()}" }
             Thread.sleep(8_000)
             report("moq_publish", "video_sent=${publisher.sentVideo},audio_sent=${publisher.sentAudio}," +
                 "encoded=${video.frames},enc_dropped=${video.dropped},dropped=${publisher.droppedUnits}," +
-                "views=${views.distinct().joinToString("/")}")
+                "views=${views.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(publisher.sentVideo >= 150) { "too few video frames ${publisher.sentVideo}" }
             check(publisher.sentAudio >= 300) { "too few audio frames ${publisher.sentAudio}" }
         } finally {

@@ -48,9 +48,15 @@ def require_publish(summary: dict) -> None:
         raise cc.fail('publish audio below the bar or not monotonic')
 
 
+def redact(text: str) -> str:
+    return re.sub(r'(ticket=)[^&\s,"\']*', r'\1<redacted>', text)
+
+
 def parse_status(output: str, key: str) -> dict:
     records = re.findall(rf'^INSTRUMENTATION_STATUS: {key}=([^\r\n]*)', output, re.M)
     if len(records) != 1 or 'OK (1 test)' not in output:
+        # The failure text (stack and message) never carries a ticket from the app; redact anyway.
+        print(redact(output)[-6000:], file=sys.stderr)
         raise cc.fail(f'instrumentation {key} failed')
     return dict(kv.split('=', 1) for kv in records[0].split(','))
 
@@ -127,6 +133,7 @@ def collect(binary: Path, work: Path) -> dict:
         cs.install(device, cs.DEBUG_APK, app['debug_sha256'])
         if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
             raise cc.fail('instrumentation install failed')
+        device.shell('logcat', '-c')
         play = parse_status(instrument(device, 'play', fingerprint, tickets[:3]), 'moq_play')
         publish = parse_status(instrument(device, 'publish', fingerprint, []), 'moq_publish')
         time.sleep(2)
@@ -145,6 +152,16 @@ def collect(binary: Path, work: Path) -> dict:
                     image=iso.PROFILE['image'], test_class=TEST_CLASS, probe_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                     limits='API 36 x86_64 emulator to a probe on the same runner over the emulator NAT (10.0.2.2, UDP). '
                            'Synthetic media; no camera, microphone, account, production engine, cellular or physical device.')
+    except BaseException:
+        if probe is not None and log.exists():
+            print(redact(log.read_text())[-4000:], file=sys.stderr)
+        if emulator is not None:
+            try:
+                print(redact(device.shell('logcat', '-d', '-t', '400', '-s', 'AndroidRuntime:E', 'TestRunner:*',
+                                         'MediaCodec:E', 'CCodec:E', 'AudioTrack:E', 'System.err:*')), file=sys.stderr)
+            except Exception:
+                pass
+        raise
     finally:
         cs.stop_owned(emulator, server)
         probe.terminate()
