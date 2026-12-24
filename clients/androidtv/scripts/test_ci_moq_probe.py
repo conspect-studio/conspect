@@ -46,6 +46,65 @@ class FixtureTest(unittest.TestCase):
             mp.require_aud(b'\x00\x00\x00\x01\x65\x88' * 30)
 
 
+class LegsTest(unittest.TestCase):
+    PLAY_OK = 'INSTRUMENTATION_STATUS: moq_play_stage=lease\nINSTRUMENTATION_STATUS: moq_play=rendered=90,rate3s=88\nOK (1 test)\n'
+    PUBLISH_OK = 'INSTRUMENTATION_STATUS: moq_publish=video_sent=200,audio_sent=400\nOK (1 test)\n'
+    PLAY_401 = ('INSTRUMENTATION_STATUS: moq_play_stage=lease\nINSTRUMENTATION_STATUS: stack=java.lang.IllegalStateException: '
+                'no video ticket=secret123\nFAILURES!!!\n')
+    SUMMARY_OK = ('PUBLISH-SUMMARY result=PASS video_frames=200 idr=7 idr_with_sps=7 audio_frames=400 aac_frames=400 '
+                  'monotonic=true\n')
+
+    class FakeProbe:
+        def __init__(self, text): self.started, self._text = 0, text
+        def text(self): return self._text
+
+    def run_legs(self, outputs, summary):
+        import tempfile
+        from pathlib import Path
+        calls, probe = [], self.FakeProbe(summary)
+
+        def start():
+            probe.started += 1
+            calls.append('start')
+            return 'f' * 64, ['ticket=a', 'ticket=b', 'ticket=c', 'ticket=d']
+
+        def instrument(device, mode, fingerprint, tickets):
+            calls.append((mode, tuple(tickets)))
+            return outputs[mode]
+
+        with tempfile.TemporaryDirectory() as d:
+            logs = Path(d)
+            try:
+                return calls, mp.run_legs(object(), probe, start, logs, instrument, settle=0), None, \
+                    {p.name: p.read_text() for p in logs.iterdir()}
+            except mp.es.Fail as exc:
+                return calls, None, exc, {p.name: p.read_text() for p in logs.iterdir()}
+
+    def test_probe_starts_after_boot_right_before_play_and_publish_uses_no_ticket(self):
+        calls, result, exc, _ = self.run_legs({'play': self.PLAY_OK, 'publish': self.PUBLISH_OK}, self.SUMMARY_OK)
+        self.assertIsNone(exc)
+        self.assertEqual(calls, ['start', ('play', ('ticket=a', 'ticket=b', 'ticket=c')), ('publish', ())])
+        self.assertEqual(result[0]['rendered'], '90')
+
+    def test_failing_play_still_runs_publish_and_fails_the_run(self):
+        calls, result, exc, logs = self.run_legs({'play': self.PLAY_401, 'publish': self.PUBLISH_OK}, self.SUMMARY_OK)
+        self.assertEqual([c[0] for c in calls[1:]], ['play', 'publish'])
+        self.assertIsNone(result)
+        self.assertIn('play:', str(exc))
+        self.assertNotIn('publish:', str(exc))
+        self.assertNotIn('secret123', logs['play-instrumentation.log'])
+        self.assertIn('publish-instrumentation.log', logs)
+
+    def test_both_failing_and_no_summary_reports_all_three(self):
+        _, _, exc, _ = self.run_legs({'play': self.PLAY_401, 'publish': 'FAILURES!!!'}, 'READY port=4443\n')
+        self.assertTrue(all(k in str(exc) for k in ('play:', 'publish:', 'probe:')))
+
+    def test_probe_verdict_fail_fails_even_when_the_app_passes(self):
+        _, _, exc, _ = self.run_legs({'play': self.PLAY_OK, 'publish': self.PUBLISH_OK},
+                                      self.SUMMARY_OK.replace('result=PASS', 'result=FAIL'))
+        self.assertIn('probe:', str(exc))
+
+
 class RedactTest(unittest.TestCase):
     def test_tickets_are_redacted(self):
         self.assertEqual(mp.redact('x ticket=abc123&y=1, ticket=zz'), 'x ticket=<redacted>&y=1, ticket=<redacted>')

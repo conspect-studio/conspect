@@ -121,18 +121,77 @@ def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: lis
                         timeout=180)
 
 
+class Probe:
+    """The probe process for one run. Started only once the device is booted and installed: the engine clamps a
+    subscribe lease to 60 s whatever MOQ_INTEROP_SECS says, so tickets minted before a 2-minute boot are dead."""
+
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+        self.log: Path | None = None
+
+    def start(self, binary: Path, work: Path, h264: Path, aac: Path) -> tuple[str, list[str]]:
+        self.proc, fingerprint, tickets, self.log = start_probe(binary, work, h264, aac)
+        return fingerprint, tickets
+
+    def text(self) -> str:
+        return self.log.read_text() if self.log is not None and self.log.exists() else ''
+
+    def stop(self) -> None:
+        if self.proc is None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settle: float = 2.0) -> tuple:
+    """Play then publish on one booted device. Publish runs whatever play did, and both results are reported;
+    any failure fails the run. `start()` starts the probe (fresh tickets) and returns (fingerprint, tickets)."""
+    run_instrument = run_instrument or instrument
+    failures, play, publish, summary = [], None, None, None
+    fingerprint, tickets = start()
+    play_out = run_instrument(device, 'play', fingerprint, tickets[:3])
+    (logs / 'play-instrumentation.log').write_text(redact(play_out))
+    print('play stages:', stages(play_out, 'moq_play_stage'), file=sys.stderr)
+    try:
+        play = parse_status(play_out, 'moq_play')
+    except es.Fail as exc:
+        failures.append(f'play: {exc}')
+    # Publish needs no ticket (`probe-publish=1`), so the same probe serves it even after a long play leg.
+    publish_out = run_instrument(device, 'publish', fingerprint, [])
+    (logs / 'publish-instrumentation.log').write_text(redact(publish_out))
+    print('publish stages:', stages(publish_out, 'moq_publish_stage'), file=sys.stderr)
+    try:
+        publish = parse_status(publish_out, 'moq_publish')
+    except es.Fail as exc:
+        failures.append(f'publish: {exc}')
+    time.sleep(settle)
+    try:
+        summary = parse_summary(probe.text())
+        require_publish(summary)
+    except es.Fail as exc:
+        failures.append(f'probe: {exc}')
+    print('results:', json.dumps(dict(play=play, publish=publish, probe_summary=summary,
+                                      failures=failures)), file=sys.stderr)
+    if failures:
+        raise cc.fail('; '.join(failures))
+    return play, publish, summary
+
+
 def collect(binary: Path, work: Path, logs: Path) -> dict:
     sdk = Path(os.environ['ANDROID_HOME'])
     if not all(cs.port_free(port) for port in (5037, cs.ADB_PORT, *cs.CONSOLE_PORTS)):
         raise cc.fail('refusing to use an existing adb server or emulator')
     h264, aac = media(work)
-    probe, fingerprint, tickets, log = start_probe(binary, work, h264, aac)
     os.environ['ANDROID_AVD_HOME'] = str(work / 'avd')
     (work / 'avd').mkdir()
     subprocess.run([str(sdk / 'cmdline-tools/latest/bin/avdmanager'), 'create', 'avd', '-n', AVD,
                     '-k', iso.PROFILE['image'], '-d', iso.PROFILE['device']], input='no\n', text=True, timeout=120, check=True)
     device = cs.OwnedDevice(sdk)
     server = emulator = None
+    probe = Probe()
     try:
         server = cs.start_adb_server(device.adb, work / 'adb-server.log')
         emulator = subprocess.Popen(
@@ -147,32 +206,7 @@ def collect(binary: Path, work: Path, logs: Path) -> dict:
         if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
             raise cc.fail('instrumentation install failed')
         device.shell('logcat', '-c')
-        failures = []
-        play = publish = None
-        play_out = instrument(device, 'play', fingerprint, tickets[:3])
-        (logs / 'play-instrumentation.log').write_text(redact(play_out))
-        print('play stages:', stages(play_out, 'moq_play_stage'), file=sys.stderr)
-        try:
-            play = parse_status(play_out, 'moq_play')
-        except cc.Fail as exc:
-            failures.append(f'play: {exc}')
-        # Publish runs whatever play did: one emulator boot must report both legs.
-        publish_out = instrument(device, 'publish', fingerprint, [])
-        (logs / 'publish-instrumentation.log').write_text(redact(publish_out))
-        print('publish stages:', stages(publish_out, 'moq_publish_stage'), file=sys.stderr)
-        try:
-            publish = parse_status(publish_out, 'moq_publish')
-        except cc.Fail as exc:
-            failures.append(f'publish: {exc}')
-        time.sleep(2)
-        summary = None
-        try:
-            summary = parse_summary(log.read_text())
-            require_publish(summary)
-        except cc.Fail as exc:
-            failures.append(f'probe: {exc}')
-        if failures:
-            raise cc.fail('; '.join(failures))
+        play, publish, summary = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs)
         dumps = sorted((work / 'dump').iterdir())
         video = [p for p in dumps if p.suffix == '.h264']
         audio = [p for p in dumps if p.suffix == '.aac']
@@ -188,10 +222,10 @@ def collect(binary: Path, work: Path, logs: Path) -> dict:
                            'Synthetic media; no camera, microphone, account, production engine, cellular or physical device.')
     finally:
         # Redacted diagnostics, kept whatever the outcome (uploaded by the workflow, also on failure).
-        if log.exists():
-            text = redact(log.read_text())
-            (logs / 'probe.log').write_text(text)
-            print(text[-4000:], file=sys.stderr)
+        text = probe.text()
+        if text:
+            (logs / 'probe.log').write_text(redact(text))
+            print(redact(text)[-4000:], file=sys.stderr)
         if emulator is not None:
             try:
                 cat = redact(device.shell('logcat', '-d', '-t', '2000', '*:W', 'TestRunner:*'))
@@ -199,11 +233,7 @@ def collect(binary: Path, work: Path, logs: Path) -> dict:
             except Exception:
                 pass
         cs.stop_owned(emulator, server)
-        probe.terminate()
-        try:
-            probe.wait(10)
-        except subprocess.TimeoutExpired:
-            probe.kill()
+        probe.stop()
 
 
 def run(binary: Path, out: Path) -> None:
