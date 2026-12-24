@@ -80,12 +80,28 @@ struct AccessToken {
     expires_at: u64,
 }
 
+impl AccessToken {
+    /// Not expired, and not issued by a clock that was far ahead: such a
+    /// token would outlive [`ACCESS_TTL`] once the clock is right again.
+    fn valid(&self, now: u64) -> bool {
+        now < self.expires_at && self.expires_at.saturating_sub(now) <= ACCESS_TTL + RETRY_WINDOW
+    }
+}
+
 /// The refresh token before the current one, while its retry is still allowed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Previous {
     digest: Digest,
     rotated_at: u64,
+}
+
+impl Previous {
+    /// Whether a retry is still allowed. A rotation time far in the future,
+    /// from a wrong clock, does not hold the window open.
+    fn open(&self, now: u64) -> bool {
+        now.abs_diff(self.rotated_at) < RETRY_WINDOW
+    }
 }
 
 /// One connected app.
@@ -367,12 +383,15 @@ impl Table {
         } else if presented == grant.refresh {
             grant.previous = Some(Previous {
                 digest: presented,
-                rotated_at: now,
+                // Never earlier than the last refresh, whatever the clock says.
+                rotated_at: now.max(grant.refreshed_at),
             });
             None
-        } else if grant.previous.as_ref().is_some_and(|p| {
-            p.digest == presented && now < p.rotated_at.saturating_add(RETRY_WINDOW)
-        }) {
+        } else if grant
+            .previous
+            .as_ref()
+            .is_some_and(|p| p.digest == presented && p.open(now))
+        {
             // The successor was never used: its access token goes with it.
             grant.tokens.pop();
             None
@@ -389,7 +408,9 @@ impl Table {
             }));
         }
         grant.refresh = Digest::of(&refresh);
-        grant.refreshed_at = now;
+        // A clock that was wrong for one refresh must not expire the grant
+        // once it is right again.
+        grant.refreshed_at = now.max(grant.refreshed_at);
         grant.last_used_at = Some(now);
         let expires_in = grant.push_access(Digest::of(&access), now);
         Ok(Ok(Issued {
@@ -410,7 +431,7 @@ impl Table {
             let at = grant
                 .tokens
                 .iter()
-                .position(|t| t.digest == presented && now < t.expires_at)?;
+                .position(|t| t.digest == presented && t.valid(now))?;
             Some((grant, at + 1 == grant.tokens.len()))
         })?;
         if grant.expired(now) {
@@ -421,11 +442,7 @@ impl Table {
             principal: grant.principal(parent.principal),
             grant: grant.id,
             parent_key_id: grant.parent_key_id.clone(),
-            closes_retry: newest
-                && grant
-                    .previous
-                    .as_ref()
-                    .is_some_and(|p| now < p.rotated_at.saturating_add(RETRY_WINDOW)),
+            closes_retry: newest && grant.previous.as_ref().is_some_and(|p| p.open(now)),
         })
     }
 

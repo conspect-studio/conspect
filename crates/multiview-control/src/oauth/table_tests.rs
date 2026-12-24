@@ -331,3 +331,30 @@ fn a_malformed_stored_table_is_refused() {
         assert!(Table::parse(raw).is_err());
     }
 }
+
+#[test]
+fn a_clock_that_was_wrong_for_one_refresh_does_not_expire_the_grant() {
+    let mut f = Fixture::new();
+    let first = f.open(Access::View);
+    // The clock falls back to 1970 for one refresh, then is right again.
+    let second = f.refresh(&first.refresh, 100).unwrap();
+    let third = f.refresh(&second.refresh, T0 + 1000).unwrap();
+    assert!(f.accept(&third.access, T0 + 1001).is_some());
+    // The idle time counts from the latest refresh, not from 1970.
+    assert!(f.refresh(&third.refresh, T0 + IDLE_TTL).is_ok());
+}
+
+#[test]
+fn a_token_from_a_clock_that_was_ahead_does_not_outlive_15_minutes() {
+    let mut f = Fixture::new();
+    let first = f.open(Access::View);
+    let day = 24 * 60 * 60;
+    let ahead = f.refresh(&first.refresh, T0 + day).unwrap();
+    assert!(f.accept(&ahead.access, T0 + day + 1).is_some());
+    assert!(f.accept(&ahead.access, T0).is_none());
+    // The client refreshes, and its new token is valid as usual.
+    let right = f.refresh(&ahead.refresh, T0 + 1).unwrap();
+    assert!(f.accept(&right.access, T0 + 2).is_some());
+    // A rotation time in the future does not hold the retry window open.
+    assert!(replayed(&f.refresh(&ahead.refresh, T0 + 120)));
+}
