@@ -840,6 +840,33 @@ pub enum SourceKind {
         )]
         audio: bool,
     },
+    /// Media-over-QUIC ingest: a **contribution** source an app (moq-android,
+    /// `moq-ffi`) publishes to over WebTransport on the front door's HTTP/3
+    /// endpoint. Multiview is the server; there is nothing to dial.
+    ///
+    /// A publisher first `POST`s `/api/v1/sources/{id}/moq-publish` with
+    /// `Authorization: Bearer <credential>` and receives a lease whose `url`
+    /// carries a short-lived single-use ticket; it then dials that url and
+    /// publishes the broadcast named exactly the source id. A credential never
+    /// rides the QUIC URL. One publisher per source at a time; an unpublished
+    /// source shows the `NO_SIGNAL` placeholder. See
+    /// `docs/architecture/moq-ingest.md`.
+    Moq {
+        /// Optional per-source bearer token the lease `POST` accepts. `None` ⇒
+        /// a lease requires a Write-scope control-plane API key (object-scoped)
+        /// or an account engine session. When set it must be non-empty, with
+        /// the same config-secret posture as the `webrtc` token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        /// Whether the publisher's audio rendition (Opus or AAC-LC) is
+        /// ingested (`true`, the default) or the lease grants camera only
+        /// (`false`).
+        #[serde(
+            default = "default_webrtc_source_audio",
+            skip_serializing_if = "is_true"
+        )]
+        audio: bool,
+    },
     /// NDI input, bound by source name.
     Ndi {
         /// NDI source name (e.g. `STUDIO (CAM 1)`).

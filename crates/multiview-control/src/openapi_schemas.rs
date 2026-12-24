@@ -1093,6 +1093,27 @@ pub enum SourceKindDoc {
         /// Source URL.
         url: String,
     },
+    /// WHIP ingest (RFC 9725) contribution source; the endpoint is
+    /// `POST /api/v1/whip/{id}`, derived from the source id.
+    Webrtc {
+        /// Optional per-source publisher bearer token (write-only secret).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        /// Accept the publisher's Opus audio (default `true`).
+        #[serde(default = "default_true")]
+        audio: bool,
+    },
+    /// Media-over-QUIC ingest contribution source. A publisher leases a
+    /// single-use ticket URL from `POST /api/v1/sources/{id}/moq-publish`
+    /// (Bearer credential) and publishes the broadcast named the source id.
+    Moq {
+        /// Optional per-source publisher bearer token (write-only secret).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        /// Ingest the publisher's audio rendition (default `true`).
+        #[serde(default = "default_true")]
+        audio: bool,
+    },
     /// NDI input, bound by source name.
     Ndi {
         /// NDI source name.

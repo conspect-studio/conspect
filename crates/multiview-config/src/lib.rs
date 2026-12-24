@@ -2572,6 +2572,17 @@ impl Source {
                     )));
                 }
             }
+            SourceKind::Moq { token, .. } => {
+                // The ingest URL is derived from the source id and leased per
+                // publish; only the optional bearer needs a structural check.
+                if matches!(token.as_deref(), Some("")) {
+                    return Err(ConfigError::Validation(format!(
+                        "source {:?}: moq token, when set, must be non-empty (omit `token` \
+                         to require a Write-scope API key or an account session instead)",
+                        self.id
+                    )));
+                }
+            }
             SourceKind::Timer {
                 target,
                 on_target,
