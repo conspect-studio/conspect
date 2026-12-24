@@ -219,10 +219,17 @@ def prerequisites(env):
             'required native prerequisite unavailable: openssl executable on PATH')
 
 
+# Crates outside the workspace that `bin/check run` may build, each into its own
+# local target.
+STANDALONE_MANIFESTS = ('tools/native-exchange-runtime/Cargo.toml',
+                        'tools/media-crypto/Cargo.toml')
+
+
 def target_directories():
     # Standalone tool manifests have their own local targets, counted together.
     return [ROOT / 'target', ROOT / 'tools/moq-fixture/target',
-            ROOT / 'tools/verify-moq-roots/target']
+            ROOT / 'tools/verify-moq-roots/target',
+            *((ROOT / manifest).parent / 'target' for manifest in STANDALONE_MANIFESTS)]
 
 
 def target_bytes():
@@ -372,7 +379,28 @@ def verify_test_execution(command, log):
 
 TARGETED = ('test', 'check', 'clippy', 'build')
 # Each could move build output out of the sampled targets, or off this checkout.
-REFUSED_OPTIONS = ('--target-dir', '--config', '--manifest-path', '--artifact-dir', '--out-dir')
+REFUSED_OPTIONS = ('--target-dir', '--config', '--artifact-dir', '--out-dir')
+
+
+def short_flags(option):
+    """The short options in one token, up to the one that takes the rest as its value."""
+    if not option.startswith('-') or option.startswith('--'):
+        return ''
+    return re.match(r'[^pjFmZC]*[pjFmZC]?', option[1:]).group()
+
+
+def standalone_manifest(options):
+    """The listed standalone crate these cargo options name, if any.
+
+    Only the exact listed paths pass: their targets are the ones that are sampled.
+    """
+    named = [option.partition('=')[2] if '=' in option else following
+             for option, following in zip(options, [*options[1:], ''])
+             if option.split('=', 1)[0] == '--manifest-path']
+    require(len(named) <= 1 and all(manifest in STANDALONE_MANIFESTS for manifest in named),
+            '--manifest-path is refused: builds stay in this worktree\'s targets. '
+            f'Allowed once, exactly as: {", ".join(STANDALONE_MANIFESTS)}')
+    return named[0] if named else None
 
 
 def targeted_command(argv):
@@ -387,10 +415,13 @@ def targeted_command(argv):
     for option in options:
         require(option.split('=', 1)[0] not in REFUSED_OPTIONS,
                 f'{option.split("=", 1)[0]} is refused: builds stay in this worktree\'s targets')
+        require('m' not in short_flags(option),
+                '-m is refused: write --manifest-path, for a listed standalone crate')
+    manifest = standalone_manifest(options)
     if argv[1] == 'test':
         require(not {'--workspace', '--all'} & set(options),
                 'the full suite is not a targeted run; CI runs it')
-        require(any(option.startswith(('-p', '--package')) for option in options),
+        require(manifest or any(option.startswith(('-p', '--package')) for option in options),
                 'name a package to test: cargo test -p <crate>')
     return argv
 
