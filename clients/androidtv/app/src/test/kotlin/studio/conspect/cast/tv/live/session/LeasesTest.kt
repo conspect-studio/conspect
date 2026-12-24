@@ -55,24 +55,24 @@ class LeasesTest {
         assertTrue(s.receiving); assertTrue(s.video); assertFalse(s.audio); assertNull(s.endFailure())
         val waiting = s.copy(state = "connected")
         assertFalse(waiting.receiving)
-        assertEquals(LegFailure.TakenOver, s.copy(state = "ended", endReason = "taken_over").endFailure())
+        assertEquals(LegFailure.PersonNeeded(PersonReason.TAKEN_OVER), s.copy(state = "ended", endReason = "taken_over").endFailure())
         assertEquals(LegFailure.TicketRejected(403), s.copy(endReason = "revoked").endFailure())
         // Owner decision (#1070): an expired lease is redialled with a fresh lease, it does not end the leg.
         assertEquals(LegFailure.TicketRejected(408), s.copy(endReason = "expired").endFailure())
-        assertFalse(s.copy(endReason = "expired").endFailure()!!.permanent)
+        assertNull(s.copy(endReason = "expired").endFailure()!!.hold)
         assertTrue(s.copy(endReason = "refused").endFailure() is LegFailure.Codec)
     }
 
     @Test fun closeCodesMapToHeldOrRedialledFailures() {
-        assertEquals(LegFailure.TakenOver, closeCodeFailure("session closed: app code=409"))
+        assertEquals(LegFailure.PersonNeeded(PersonReason.TAKEN_OVER), closeCodeFailure("session closed: app code=409"))
         assertEquals(LegFailure.TicketRejected(408), closeCodeFailure("x app code=408"))
-        assertFalse(closeCodeFailure("x app code=408")!!.permanent)
+        assertNull(closeCodeFailure("x app code=408")!!.hold)
         assertEquals(LegFailure.TicketRejected(403), closeCodeFailure("app code=403"))
         assertEquals(LegFailure.TicketRejected(401), closeCodeFailure("app code=401"))
         assertTrue(closeCodeFailure("app code=422") is LegFailure.Codec)
         assertNull(closeCodeFailure("connection reset"))
         assertNull(closeCodeFailure(null))
-        assertTrue(LegFailure.TakenOver.permanent)
+        assertEquals(HoldKind.PERSON, LegFailure.PersonNeeded(PersonReason.TAKEN_OVER).hold)
     }
 
     private class FakeHttp(val status: Int, val body: String? = null, val problem: String? = null) : EngineHttp {
@@ -100,8 +100,9 @@ class LeasesTest {
         fun refused(status: Int, problem: String? = null) = try {
             EnginePublishLeases(FakeHttp(status, "{}", problem), "https://e", "s", { "t" }, { 0 }).acquire(); null
         } catch (e: LeaseRefused) { e.failure }
-        assertEquals(LegFailure.Auth(401), refused(401))
-        assertEquals(LegFailure.Capacity(409), refused(409, "/problems/moq-publisher-conflict"))
+        assertEquals(LegFailure.SessionAuth(401), refused(401))
+        // 409 with an unnamed reason is transient (often our own half-open session): retried, not a hold.
+        assertEquals(LegFailure.Busy(409), refused(409, "/problems/moq-publisher-conflict"))
         assertEquals(LegFailure.Unavailable(503), refused(503, "/problems/moq-unavailable"))
         assertEquals(LegFailure.Unavailable(404), refused(404))
         assertTrue(refused(0) is LegFailure.Network)

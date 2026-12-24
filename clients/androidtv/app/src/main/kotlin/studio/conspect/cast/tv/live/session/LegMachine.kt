@@ -6,8 +6,9 @@ package studio.conspect.cast.tv.live.session
  *
  * Invariants the tests pin:
  * - Only [LegState.Live] means media is flowing. Reconnecting and Held are never shown as live.
- * - Only the user's stop ends a leg (owner decision, #1070): no failure is terminal. Network-class failures
- *   redial for ever; the others hold until the owner resolves them and posts [LegEvent.Resume].
+ * - Only the user's stop ends a leg (owner decision, #1070): no failure is terminal. Most failures redial for ever;
+ *   a [LegState.Held] leg waits for the supervisor (new session, other encoding, a person), which posts
+ *   [LegEvent.Resume] once it has resolved the cause.
  * - A user stop is final for this leg: no event after [LegEvent.Stop] restarts it.
  * - Auth/capacity/codec/session-ended failures never fall back to another transport.
  */
@@ -17,7 +18,7 @@ internal sealed class LegState {
     data class Live(val transport: Transport, val sinceMs: Long) : LegState()
     data class Reconnecting(val transport: Transport, val attempt: Int, val atMs: Long) : LegState()
     /** Waiting for the owner: re-authorise, new session, re-encode, or the user's choice after a takeover. */
-    data class Held(val failure: LegFailure, val sinceMs: Long) : LegState()
+    data class Held(val failure: LegFailure, val kind: HoldKind, val sinceMs: Long) : LegState()
     data object Stopped : LegState()
 
     val sending: Boolean get() = this is Live
@@ -59,7 +60,7 @@ internal class LegMachine(private val policy: TransportPolicy) {
                 listOf(LegEffect.Dial(policy.current, 1))
             } else emptyList()
             is LegEvent.Flowing -> when (s) {
-                is LegState.Connecting -> { policy.succeeded(); state = LegState.Live(s.transport, e.nowMs); emptyList() }
+                is LegState.Connecting -> { policy.succeeded(e.nowMs); state = LegState.Live(s.transport, e.nowMs); emptyList() }
                 else -> emptyList()
             }
             is LegEvent.Lost -> when (s) {
@@ -70,12 +71,15 @@ internal class LegMachine(private val policy: TransportPolicy) {
                 state = LegState.Connecting(s.transport, s.attempt)
                 listOf(LegEffect.Dial(s.transport, s.attempt))
             } else emptyList()
-            is LegEvent.NetworkChanged -> if (s is LegState.Reconnecting) {
-                // Redial at once on the new network; the pending timer for this attempt becomes stale.
-                val attempt = s.attempt + 1
-                state = LegState.Connecting(s.transport, attempt)
-                listOf(LegEffect.Dial(s.transport, attempt))
-            } else emptyList()
+            is LegEvent.NetworkChanged -> {
+                policy.networkChanged()
+                if (s is LegState.Reconnecting) {
+                    // Redial at once on the new network (MoQ first again); the pending timer becomes stale.
+                    val attempt = s.attempt + 1
+                    state = LegState.Connecting(policy.current, attempt)
+                    listOf(LegEffect.Dial(policy.current, attempt))
+                } else emptyList()
+            }
             LegEvent.Resume -> if (s is LegState.Held) {
                 policy.resumed()
                 state = LegState.Connecting(policy.current, 1)
@@ -85,8 +89,11 @@ internal class LegMachine(private val policy: TransportPolicy) {
         }
     }
 
-    private fun lost(e: LegEvent.Lost): List<LegEffect> = when (val next = policy.failed(e.failure)) {
-        is Next.Hold -> { state = LegState.Held(next.failure, e.nowMs); listOf(LegEffect.Teardown) }
+    /** A proxy-like refusal persisted long enough to tell the user; retries continue regardless. */
+    val refusalConfirmed: Boolean get() = policy.refusalConfirmed
+
+    private fun lost(e: LegEvent.Lost): List<LegEffect> = when (val next = policy.failed(e.failure, e.nowMs)) {
+        is Next.Hold -> { state = LegState.Held(next.failure, next.kind, e.nowMs); listOf(LegEffect.Teardown) }
         is Next.Retry -> {
             state = LegState.Reconnecting(next.transport, next.attempt, e.nowMs)
             listOf(LegEffect.Teardown, LegEffect.ScheduleRetry(next.attempt, next.delayMs))

@@ -53,7 +53,7 @@ class MoqProbeInstrumentedTest {
         var acquired = 0
         override fun acquire(): Lease {
             val url = queue.poll() ?: throw studio.conspect.cast.tv.live.session.LeaseRefused(
-                studio.conspect.cast.tv.live.session.LegFailure.Capacity(503))
+                studio.conspect.cast.tv.live.session.LegFailure.Busy(503))
             acquired++
             return Lease("probe-$acquired", 1, url, broadcast, 60_000, SystemClock.elapsedRealtime(), "audio", "video")
         }

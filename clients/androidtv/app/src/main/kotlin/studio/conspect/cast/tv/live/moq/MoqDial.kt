@@ -36,7 +36,7 @@ internal fun classifyMoq(e: Throwable): LegFailure {
         is MoqException.Unauthorized -> LegFailure.TicketRejected(401)
         is MoqException.Forbidden -> LegFailure.TicketRejected(403)
         is MoqException.Codec, is MoqException.Unsupported -> LegFailure.Codec(Redact.text(e.message))
-        is MoqException.Busy -> LegFailure.Capacity(503)
+        is MoqException.Busy -> LegFailure.Busy(503)
         is kotlinx.coroutines.TimeoutCancellationException -> LegFailure.Network("timeout")
         else -> LegFailure.Network(e.javaClass.simpleName + ": " + Redact.text(e.message))
     }

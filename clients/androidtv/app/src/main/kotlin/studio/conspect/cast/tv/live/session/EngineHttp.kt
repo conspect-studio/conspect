@@ -32,8 +32,11 @@ internal object Redact {
 }
 
 /** One HTTP answer. [problemType] is the RFC 9457 `type` when the body was problem+json. */
-internal class EngineResponse(val status: Int, val body: String?, val problemType: String?) {
+internal class EngineResponse(val status: Int, val body: String?, val problemType: String?,
+    /** Raw Retry-After header (429/503). */
+    val retryAfter: String? = null) {
     val ok: Boolean get() = status in 200..299
+    fun failure(): LegFailure = LegFailure.fromHttp(status, problemType, TransportPolicy.retryAfterMs(retryAfter))
     fun json(): JSONObject = JSONObject(checkNotNull(body) { "empty body" })
     override fun toString() = "EngineResponse(status=$status, problem=${problemType ?: "-"})"
 }
@@ -80,7 +83,7 @@ internal object UrlEngineHttp : EngineHttp {
             }
             val problem = if (conn.contentType?.startsWith("application/problem+json") == true && text != null)
                 runCatching { JSONObject(text).optString("type").takeIf { it.isNotEmpty() } }.getOrNull() else null
-            return EngineResponse(status, text, problem)
+            return EngineResponse(status, text, problem, conn.getHeaderField("Retry-After"))
         } catch (e: java.io.IOException) {
             return EngineResponse(0, null, null)
         } finally {

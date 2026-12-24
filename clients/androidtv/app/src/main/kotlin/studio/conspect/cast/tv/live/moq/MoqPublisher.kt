@@ -182,7 +182,7 @@ internal class MoqPublisher(
         val grant = (leases as? EnginePublishLeases)?.lastGrant
         val video = wantVideo && (grant?.camera ?: true)
         val audio = wantAudio && (grant?.mic ?: true)
-        if (!video && !audio) { runCatching { leases.release(lease) }; return lost(LegFailure.Auth(403)) } // grant allows neither track: needs a new grant
+        if (!video && !audio) { runCatching { leases.release(lease) }; return lost(LegFailure.SessionAuth(403)) } // grant allows neither track: the supervisor gets a new grant
         val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }
@@ -232,7 +232,7 @@ internal class MoqPublisher(
                 val changed = s.receiving != status?.receiving || s.tally != status?.tally || s.video != status?.video || s.audio != status?.audio
                 status = s
                 if (s.receiving) reached("engine-receiving")
-                s.endFailure()?.let { if (it.permanent) { lost(it); return } }
+                s.endFailure()?.let { if (it.hold != null) { lost(it); return } }
                 if (changed) view()
             } else if (++misses == 3 && status?.receiving == true) {
                 status = status?.copy(state = "unknown") // stop claiming "Sending" without the engine's word

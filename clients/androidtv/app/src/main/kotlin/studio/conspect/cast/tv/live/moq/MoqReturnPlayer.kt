@@ -289,7 +289,7 @@ internal class MoqReturnPlayer(
             delay((t.renewAtMs - nowMs()).coerceAtLeast(0))
             while (synchronized(lock) { current?.id == leg.id && pending == null }) {
                 val next = try { open() } catch (e: LeaseRefused) {
-                    if (e.failure.permanent) { lost(e.failure); return@launch }
+                    if (e.failure.hold != null) { lost(e.failure); return@launch }
                     null
                 } catch (_: Throwable) { null }
                 if (next != null) {

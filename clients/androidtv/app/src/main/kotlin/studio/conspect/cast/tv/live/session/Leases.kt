@@ -70,7 +70,7 @@ internal class EnginePlayLeases(private val http: EngineHttp, private val baseUr
     override fun acquire(): Lease {
         val started = nowMs()
         val r = http.call("POST", path(), sessionToken())
-        if (r.status != 201 && r.status != 200) throw LeaseRefused(LegFailure.fromHttp(r.status, r.problemType))
+        if (r.status != 201 && r.status != 200) throw LeaseRefused(r.failure())
         return Lease.parsePlay(checkNotNull(r.body), started)
     }
 
@@ -89,7 +89,7 @@ internal class EnginePublishLeases(private val http: EngineHttp, private val bas
     override fun acquire(): Lease {
         val started = nowMs()
         val r = http.call("POST", path(), sessionToken())
-        if (r.status != 201) throw LeaseRefused(LegFailure.fromHttp(r.status, r.problemType))
+        if (r.status != 201) throw LeaseRefused(r.failure())
         val (lease, grant) = Lease.parsePublish(checkNotNull(r.body), started)
         require(lease.broadcast == sourceId) { "lease for another broadcast" }
         lastGrant = grant
@@ -115,7 +115,7 @@ internal data class IngestStatus(val state: String, val video: Boolean, val audi
     /** What ended the session, as a leg failure, or null while it is not ended. */
     fun endFailure(): LegFailure? = when (endReason) {
         null -> null
-        "taken_over" -> LegFailure.TakenOver
+        "taken_over" -> LegFailure.PersonNeeded(PersonReason.TAKEN_OVER)
         // A revoked lease: the redial's lease POST tells whether the session itself was revoked (401/403 there).
         "revoked" -> LegFailure.TicketRejected(403)
         // The lease expired, not the engine session: a fresh lease and a redial (an ended session refuses the POST).
@@ -139,7 +139,7 @@ internal data class IngestStatus(val state: String, val video: Boolean, val audi
 internal fun closeCodeFailure(message: String?): LegFailure? {
     val code = message?.let { Regex("""app code=(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: return null
     return when (code) {
-        409 -> LegFailure.TakenOver
+        409 -> LegFailure.PersonNeeded(PersonReason.TAKEN_OVER)
         // Ticket/lease level; the next lease POST classifies the session (see LegFailure.TicketRejected).
         401, 403 -> LegFailure.TicketRejected(code)
         408 -> LegFailure.TicketRejected(408)

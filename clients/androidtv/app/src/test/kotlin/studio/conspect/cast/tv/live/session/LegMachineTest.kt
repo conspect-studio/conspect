@@ -51,20 +51,33 @@ class LegMachineTest {
         assertEquals(LegState.Connecting(Transport.WEBRTC, 1), m.state)
     }
 
-    @Test fun authCapacityCodecAndSessionEndNeverFallBackAndHoldUntilResolved() {
-        for (f in listOf(LegFailure.fromHttp(401), LegFailure.fromHttp(403), LegFailure.fromHttp(409),
-            LegFailure.fromHttp(503, "https://conspect.studio/problems/moq-capacity"), LegFailure.fromHttp(410),
-            LegFailure.Codec("avc1.640033 not decodable"), LegFailure.TakenOver)) {
+    @Test fun sessionCodecAndPersonFailuresNeverFallBackAndHoldForTheSupervisor() {
+        for ((f, kind) in listOf(LegFailure.fromHttp(401) to HoldKind.SESSION,
+            LegFailure.fromHttp(403, "https://conspect.studio/problems/forbidden") to HoldKind.SESSION,
+            LegFailure.fromHttp(410) to HoldKind.SESSION,
+            LegFailure.fromHttp(422, "https://conspect.studio/problems/unsupported-codec") to HoldKind.ENCODING,
+            LegFailure.Codec("avc1.640033 not decodable") to HoldKind.ENCODING,
+            LegFailure.PersonNeeded(PersonReason.TAKEN_OVER) to HoldKind.PERSON)) {
             val m = machine()
             m.on(LegEvent.Start)
             assertEquals(listOf(LegEffect.Teardown), m.on(LegEvent.Lost(f, 0)))
-            assertEquals(LegState.Held(f, 0), m.state)
+            assertEquals(LegState.Held(f, kind, 0), m.state)
             assertFalse(m.state.sending); assertFalse(m.state.terminal)
-            // Neither a timer nor a network change redials a held leg; only the owner's Resume does, on MoQ again.
+            // Neither a timer nor a network change redials a held leg; the supervisor's Resume does, on MoQ again.
             assertEquals(emptyList<LegEffect>(), m.on(LegEvent.RetryDue(1)))
             assertEquals(emptyList<LegEffect>(), m.on(LegEvent.NetworkChanged(1)))
             assertEquals(listOf(LegEffect.Dial(Transport.MOQ, 1)), m.on(LegEvent.Resume))
             assertEquals(LegState.Connecting(Transport.MOQ, 1), m.state)
+        }
+    }
+
+    @Test fun busyAndProxyRefusalsRetryAndNeverFallBack() {
+        for (f in listOf(LegFailure.fromHttp(409), LegFailure.fromHttp(503, "https://conspect.studio/problems/moq-capacity"),
+            LegFailure.fromHttp(429), LegFailure.fromHttp(500), LegFailure.fromHttp(403), LegFailure.fromHttp(422))) {
+            val m = machine(Transport.MOQ)
+            m.on(LegEvent.Start); m.on(LegEvent.Flowing(0))
+            assertTrue("$f", m.on(LegEvent.Lost(f, 1)).last() is LegEffect.ScheduleRetry)
+            assertTrue(m.state is LegState.Reconnecting)
         }
     }
 
@@ -117,7 +130,8 @@ class LegMachineTest {
         val starts = listOf<(LegMachine) -> Unit>(
             {}, { it.on(LegEvent.Start) }, { it.on(LegEvent.Start); it.on(LegEvent.Flowing(0)) },
             { it.on(LegEvent.Start); it.on(LegEvent.Lost(net, 0)) },
-            { it.on(LegEvent.Start); it.on(LegEvent.Lost(LegFailure.fromHttp(401), 0)) })
+            { it.on(LegEvent.Start); it.on(LegEvent.Lost(LegFailure.fromHttp(401), 0)) },
+            { it.on(LegEvent.Start); it.on(LegEvent.Lost(LegFailure.PersonNeeded(PersonReason.TAKEN_OVER), 0)) })
         for (prep in starts) {
             val m = machine()
             prep(m)
@@ -156,7 +170,9 @@ class LegMachineTest {
         assertFalse(h.due(endsAt - 15 * 60_000L + 59_999))
         assertTrue(h.due(endsAt - 14 * 60_000L))
         assertEquals(60_000L, h.msLeft(endsAt - 60_000L))
-        assertTrue(h.ended(endsAt)); assertFalse(h.due(endsAt))
+        // Draft 3: endsAt does not end a running session; refresh attempts go on past it.
+        h.attemptFailed(endsAt + 1)
+        assertTrue(h.due(endsAt + 60_001)); assertTrue(h.warn(endsAt + 60_001))
     }
 
     @Test fun rejectedOrExpiredTicketRedialsWithAFreshLeaseNotAHold() {
