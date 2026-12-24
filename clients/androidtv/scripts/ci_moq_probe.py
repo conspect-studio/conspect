@@ -137,6 +137,12 @@ def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[st
     add(20, 'lock', ['input', 'keyevent', 'KEYCODE_SLEEP'])
     add(10, 'unlock', ['input', 'keyevent', 'KEYCODE_WAKEUP'], ['wm', 'dismiss-keyguard'])
     add(20, 'home', ['input', 'keyevent', 'KEYCODE_HOME'])
+    # Recents swipe: remove the app's tasks the way the recents screen does (ActivityTaskManager.removeTask).
+    add(20, 'recents-swipe', ['__tasks__', 'remove'])
+    # Activity recreation: open the shell, rotate it (config change), close it; the service owns the broadcast.
+    add(20, 'activity-recreate', ['am', 'start', '-n', es.APP_ID + '/.link.ShellActivity'],
+        ['settings', 'put', 'system', 'user_rotation', '1'], ['settings', 'put', 'system', 'user_rotation', '0'],
+        ['input', 'keyevent', 'KEYCODE_BACK'])
     add(20, 'rotate', ['settings', 'put', 'system', 'accelerometer_rotation', '0'],
         ['settings', 'put', 'system', 'user_rotation', '1'])
     add(10, 'rotate-back', ['settings', 'put', 'system', 'user_rotation', '0'])
@@ -181,10 +187,48 @@ def bg_verdict(output: str, events, net_loss_s: int) -> dict:
                 recovered=any(ticks.get(s, (0, 0))[0] > 0 for s in range(off + net_loss_s, off + net_loss_s + 30)))
 
 
+# Probe and real-ingest receiver lines (moq-ingest d20f5fac adds source=<id> after unix_ms).
+RECV_SECOND = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=\S+)? session=(\d+) video=(\d+) audio=(\d+)', re.M)
+
+
+def receiver_seconds(probe_text: str) -> dict[int, tuple[int, int]]:
+    """Receiver-side media per wall-clock second (summed over sessions), from the probe's RECV-SECOND lines."""
+    out: dict[int, list[int]] = {}
+    for m in RECV_SECOND.finditer(probe_text):
+        sec = int(m.group(1)) // 1000
+        v = out.setdefault(sec, [0, 0])
+        v[0] += int(m.group(3)); v[1] += int(m.group(4))
+    return {k: (v[0], v[1]) for k, v in out.items()}
+
+
+def event_gaps(seconds: dict[int, tuple[int, int]], events: list[dict], window_s: int = 60) -> list[dict]:
+    """For each device event (with unix_ms): the longest run of seconds without video or without audio at the
+    receiver within [event, next event or +window), and the seconds until both flowed again."""
+    rows = []
+    times = sorted(seconds)
+    for i, ev in enumerate(events):
+        start = ev['unix_ms'] // 1000
+        end = events[i + 1]['unix_ms'] // 1000 if i + 1 < len(events) else start + window_s
+        end = max(end, start + 1)
+        longest = run = 0
+        recover = None
+        for sec in range(start, end):
+            v, a = seconds.get(sec, (0, 0))
+            if v == 0 or a == 0:
+                run += 1; longest = max(longest, run)
+            else:
+                if recover is None and run > 0:
+                    recover = sec - start
+                run = 0
+        rows.append(dict(event=ev['event'], longest_gap_s=longest, recovered_after_s=recover if longest else 0,
+                         still_silent_at_end=run > 0))
+    return rows
+
+
 def instrument_args(mode: str, fingerprint: str, tickets: list[str]) -> list[str]:
     """`am instrument` arguments. No empty value is ever passed: adb shell joins arguments into one command line, so
     an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
-    args = ['am', 'instrument', '-w', '-r', '-e', 'class', BG_CLASS if mode == 'background' else TEST_CLASS,
+    args = ['am', 'instrument', '-w', '-r', '-e', 'class', BG_CLASS if mode in ('background', 'start-only') else TEST_CLASS,
             '-e', 'moqProbe', 'ci-avd',
             '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
     if tickets:
@@ -199,7 +243,9 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str]) -> list[str
 
 def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: list[str]) -> str:
     # Each query is a single-use ticket; no ticket is ever logged by this script.
-    return device.shell(*instrument_args(mode, fingerprint, tickets), timeout=180)
+    # The background leg runs for its whole event script; the others finish within minutes.
+    timeout = bg_seconds(bg_events()) + 240 if mode == 'background' else 180
+    return device.shell(*instrument_args(mode, fingerprint, tickets), timeout=timeout)
 
 
 class Probe:
@@ -227,7 +273,31 @@ class Probe:
             self.proc.kill()
 
 
-def run_background(device, fingerprint: str, logs: Path, run_instrument=None, events=None, sleep=time.sleep) -> dict:
+def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep) -> dict:
+    """A system kill while live cannot be survived by design on Android 14+ (no camera or mic from the background):
+    the honest path is "Broadcast interrupted, tap to resume". Start live (start-only leaves it running), then
+    SIGKILL the app process as the low-memory killer would, and look for the notification. It is posted by the
+    sticky restart or, failing that, at the next app start; which one posted it is reported, not assumed."""
+    out = device.raw('shell', *instrument_args('start-only', fingerprint, []), timeout=120).stdout.decode('utf-8', 'replace')
+    started = 'moq_bg=start-only-live' in out
+    pid = device.raw('shell', 'pidof', es.APP_ID, timeout=30).stdout.decode().strip().split()
+    killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
+
+    def offered() -> bool:
+        notes = device.raw('shell', 'dumpsys', 'notification', '--noredact', timeout=30).stdout.decode('utf-8', 'replace')
+        return 'Broadcast interrupted' in notes
+    sleep(20)
+    by = 'sticky-restart' if offered() else None
+    if by is None:
+        device.raw('shell', 'am', 'start', '-n', es.APP_ID + '/.link.ShellActivity', timeout=30)
+        sleep(5)
+        by = 'next-app-start' if offered() else None
+    return dict(started_live=started, process_alive_after_instrumentation=bool(pid), sigkilled=killed,
+                resume_offered_by=by)
+
+
+def run_background(device, fingerprint: str, logs: Path, run_instrument=None, events=None, sleep=time.sleep,
+                   receiver_text=lambda: '') -> dict:
     """Start the live service publishing, then drive the device through the events while it runs."""
     run_instrument = run_instrument or instrument
     events = events if events is not None else bg_events()
@@ -249,16 +319,27 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         for cmd in cmds:
             if cmd[0] == '__emu__':
                 r = device.raw('emu', *cmd[1:], timeout=30)
+            elif cmd[0] == '__tasks__':
+                listing = device.raw('shell', 'am', 'stack', 'list', timeout=30).stdout.decode('utf-8', 'replace')
+                ids = re.findall(rf'taskId=(\d+): {re.escape(es.APP_ID)}/', listing)
+                r = subprocess.CompletedProcess([], 0 if ids else 1)
+                for task in ids:
+                    r = device.raw('shell', 'am', 'stack', 'remove', task, timeout=30)
             else:
                 r = device.raw('shell', *cmd, timeout=30)
             codes.append(r.returncode)
-        done.append(dict(t=at, event=label, exit=codes))
+        done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000)))
         print(f'background event t={at}s {label} exit={codes}', file=sys.stderr)
     worker.join(timeout=bg_seconds(events) + 240)
     out = result.get('out', '')
     (logs / 'background-instrumentation.log').write_text(redact(out))
     verdict = bg_verdict(out, events, NET_LOSS_S)
     verdict['events'] = done
+    # Receiver evidence: per-second media as received, when the receiver prints it (moq-ingest RECV-SECOND). The
+    # pinned probe does not; then the verdict above rests on sender counters only, and says so.
+    recv = receiver_seconds(receiver_text())
+    verdict['receiver'] = event_gaps(recv, done) if recv else 'none: receiver prints no per-second lines'
+    verdict['process_kill'] = kill_and_check_resume_offer(device, fingerprint)
     if verdict['silent_seconds'] or not verdict['recovered'] or 'OK (1 test)' not in out:
         raise cc.fail(f'background leg: media stopped outside the network loss: {verdict["silent_seconds"][:20]} '
                       f'recovered={verdict["recovered"]}')
@@ -334,7 +415,7 @@ def collect(binary: Path, work: Path, logs: Path) -> dict:
             raise cc.fail('instrumentation install failed')
         device.shell('logcat', '-c')
         play, publish, summary = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs,
-                                          background=lambda fp: run_background(device, fp, logs))
+                                          background=lambda fp: run_background(device, fp, logs, receiver_text=probe.text))
         dumps = sorted((work / 'dump').iterdir())
         video = [p for p in dumps if p.suffix == '.h264']
         audio = [p for p in dumps if p.suffix == '.aac']

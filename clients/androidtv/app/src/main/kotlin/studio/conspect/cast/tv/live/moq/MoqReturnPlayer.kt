@@ -107,6 +107,8 @@ internal class MoqReturnPlayer(
     val videoCodecName: String? get() = video?.codecName
     val audioPlayedFrames: Long get() = audio?.playedFrames ?: 0
     val audioPeak: Int get() = audio?.lastPeak ?: 0
+    val audioDecodedFrames: Long get() = audio?.decodedFrames ?: 0
+    val audioDroppedFrames: Long get() = audio?.droppedFrames ?: 0
     val renewalCount: Int get() = renewals
 
     /** The explicit local action that starts playback. */

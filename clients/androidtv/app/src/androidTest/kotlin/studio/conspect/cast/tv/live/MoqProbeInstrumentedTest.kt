@@ -173,6 +173,7 @@ class MoqProbeInstrumentedTest {
             report("moq_play", "rendered=${player.videoRendered},dropped=${player.videoDropped},rate3s=$dv," +
                 "audio_frames3s=$da,peak=${player.audioPeak},leases=${leases.acquired},images=${sink.consumed()}," +
                 "distinct_pictures=${sink.distinct()},rebuilds=${player.videoRebuilds}," +
+                "audio_decoded=${player.audioDecodedFrames},audio_dropped=${player.audioDroppedFrames}," +
                 "states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(dv >= 45) { "video not advancing: $dv frames in 3 s" }
             check(da >= 48_000 * 2) { "audio not advancing: $da frames in 3 s" }

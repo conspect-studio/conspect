@@ -291,6 +291,15 @@ internal class AudioDecoder(
     /** Frames handed to the AudioTrack since start, and the peak |sample| of the last block (0..32767). */
     @Volatile var playedFrames = 0L
         private set
+    /** Frames out of the decoder, and frames dropped because more than [MAX_PENDING_MS] was waiting. */
+    @Volatile var decodedFrames = 0L
+        private set
+    @Volatile var droppedFrames = 0L
+        private set
+    /** Decoded PCM waiting for room in the track: a burst from the network is played late, not thrown away. */
+    private val pending = ArrayDeque<java.nio.ByteBuffer>()
+    private var pendingBytes = 0
+    private val drainTick = Runnable { drain() }
     @Volatile var lastPeak = 0
         private set
     private var firstMediaUs = Long.MIN_VALUE
@@ -315,7 +324,7 @@ internal class AudioDecoder(
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate).setChannelMask(mask)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(maxOf(min, sampleRate * channels * 2 / 10)) // ~100 ms
+                .setBufferSizeInBytes(maxOf(min, sampleRate * channels * 2 / 5)) // ~200 ms
                 .setTransferMode(AudioTrack.MODE_STREAM)
             if (Build.VERSION.SDK_INT >= 26) builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             track = builder.build().also { it.setVolume(if (muted) 0f else volume); it.play() }
@@ -333,6 +342,7 @@ internal class AudioDecoder(
         input.clear(); freeInputs.clear()
         runCatching { codec?.flush(); codec?.start() }
         runCatching { track?.pause(); track?.flush(); track?.play() }
+        pending.clear(); pendingBytes = 0
         written = 0; firstMediaUs = Long.MIN_VALUE
     }
 
@@ -361,17 +371,45 @@ internal class AudioDecoder(
                     if (firstMediaUs == Long.MIN_VALUE) firstMediaUs = info.presentationTimeUs - written * 1_000_000L / sampleRate
                     out.position(info.offset); out.limit(info.offset + info.size)
                     lastPeak = peakOf(out.duplicate().order(java.nio.ByteOrder.nativeOrder()).asShortBuffer())
-                    // Non-blocking write: a full track drops samples instead of stalling the decoder thread.
-                    val n = t.write(out, info.size, AudioTrack.WRITE_NON_BLOCKING)
-                    if (n > 0) { written += n / (2 * channels); playedFrames += n / (2 * channels) }
-                    if (first && n > 0) { first = false; listener.onFirstAudio() }
-                    syncClock(t)
+                    decodedFrames += info.size / (2 * channels)
+                    // Copy out (the codec buffer goes back now), queue, and write without blocking the codec thread.
+                    val copy = java.nio.ByteBuffer.allocateDirect(info.size).order(java.nio.ByteOrder.nativeOrder())
+                    copy.put(out); copy.flip()
+                    pending.addLast(copy); pendingBytes += info.size
+                    // Bounded: more than MAX_PENDING_MS waiting means the sink fell behind; drop the oldest.
+                    val limit = sampleRate * channels * 2 * MAX_PENDING_MS / 1000
+                    while (pendingBytes > limit && pending.size > 1) {
+                        val old = pending.removeFirst(); pendingBytes -= old.remaining()
+                        droppedFrames += old.remaining() / (2 * channels)
+                    }
+                    drain()
                 }
                 c.releaseOutputBuffer(index, false)
             } catch (e: Exception) { listener.onError(e) }
         }
         override fun onError(c: MediaCodec, e: MediaCodec.CodecException) { listener.onError(e) }
         override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {}
+    }
+
+    /** Thread: handler. Write as much pending PCM as the track takes now; retry shortly while any is left. */
+    private fun drain() {
+        val t = track ?: return
+        handler.removeCallbacks(drainTick)
+        while (pending.isNotEmpty()) {
+            val b = pending.first()
+            val want = b.remaining()
+            val n = t.write(b, want, AudioTrack.WRITE_NON_BLOCKING)
+            if (n < 0) { pending.clear(); pendingBytes = 0; return }
+            if (n > 0) {
+                pendingBytes -= n
+                written += n / (2 * channels); playedFrames += n / (2 * channels)
+                if (first) { first = false; listener.onFirstAudio() }
+            }
+            if (b.hasRemaining()) break
+            pending.removeFirst()
+        }
+        syncClock(t)
+        if (pending.isNotEmpty()) handler.postDelayed(drainTick, 5)
     }
 
     private fun syncClock(t: AudioTrack) {
@@ -391,7 +429,7 @@ internal class AudioDecoder(
         }
     }
 
-    companion object { const val INPUT_CAPACITY = 24 }
+    companion object { const val INPUT_CAPACITY = 24; const val MAX_PENDING_MS = 300 }
 }
 
 internal fun peakOf(pcm: java.nio.ShortBuffer): Int {

@@ -93,8 +93,10 @@ class LiveServiceBackgroundTest {
     }
 
     @Test fun keepsPublishingThroughDeviceEvents() {
-        assumeTrue(args.getString("moqProbe") == "ci-avd" && args.getString("moqMode") == "background")
-        val seconds = checkNotNull(args.getString("moqSeconds")).toInt()
+        val mode = args.getString("moqMode")
+        assumeTrue(args.getString("moqProbe") == "ci-avd" && (mode == "background" || mode == "start-only"))
+        // start-only: go live and leave it running, for the script's process-kill check.
+        val seconds = if (mode == "start-only") 10 else checkNotNull(args.getString("moqSeconds")).toInt()
         val tls = MoqTls(listOf(checkNotNull(args.getString("moqFingerprint"))))
         val url = "https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/?probe-publish=1"
         val leases = ProbeLeases(url)
@@ -132,6 +134,10 @@ class LiveServiceBackgroundTest {
             lastV = v; lastA = a
         }
         report("moq_bg_done", "leases=${leases.acquired},video=${publisher?.sentVideo},audio=${publisher?.sentAudio}")
+        if (mode == "start-only") {
+            if ((publisher?.sentVideo ?: 0) > 0) report("moq_bg", "start-only-live")
+            return
+        }
         // The user's stop, at the end of the scripted run only.
         ctx.startService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_STOP_CONFIRMED))
         Thread.sleep(1_500)

@@ -171,6 +171,32 @@ class BackgroundTest(unittest.TestCase):
         self.assertNotIn('moqTickets', args)
 
 
+class ReceiverTest(unittest.TestCase):
+    def test_longest_gap_and_recovery_per_event_from_receiver_seconds(self):
+        base = 1_800_000_000
+        lines = []
+        for t in range(0, 60):
+            silent = 22 <= t < 25 or t >= 50
+            lines.append(f'RECV-SECOND unix_ms={(base + t) * 1000 + 300} session=1 video={0 if silent else 30} audio={0 if silent else 47} idr=1 bytes=9')
+        secs = mp.receiver_seconds('\n'.join(lines))
+        self.assertEqual(secs[base + 1], (30, 47))
+        events = [dict(event='lock', unix_ms=(base + 20) * 1000), dict(event='home', unix_ms=(base + 40) * 1000),
+                  dict(event='network-off', unix_ms=(base + 48) * 1000)]
+        rows = mp.event_gaps(secs, events, window_s=12)
+        self.assertEqual(rows[0], dict(event='lock', longest_gap_s=3, recovered_after_s=5, still_silent_at_end=False))
+        self.assertEqual(rows[1]['longest_gap_s'], 0)
+        self.assertTrue(rows[2]['still_silent_at_end'])
+
+    def test_real_ingest_line_with_source(self):
+        line = ('RECV-SECOND unix_ms=7000 source=phone session=3 video=29 audio=47 idr=1 bytes=99 last_media_ms=12 '
+                'longest_gap_ms=40 state=live degraded=-')
+        self.assertEqual(mp.receiver_seconds(line), {7: (29, 47)})
+
+    def test_two_sessions_in_one_second_are_summed(self):
+        text = 'RECV-SECOND unix_ms=5000 session=1 video=10 audio=0\nRECV-SECOND unix_ms=5500 session=2 video=5 audio=20'
+        self.assertEqual(mp.receiver_seconds(text), {5: (15, 20)})
+
+
 class RedactTest(unittest.TestCase):
     def test_tickets_are_redacted(self):
         self.assertEqual(mp.redact('x ticket=abc123&y=1, ticket=zz'), 'x ticket=<redacted>&y=1, ticket=<redacted>')
