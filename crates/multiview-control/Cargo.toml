@@ -537,6 +537,11 @@ required-features = ["moq-browser-integration"]
 name = "abr_authority"
 required-features = ["moq-transport"]
 
+[[example]]
+# Interop probe for third-party MoQ clients (moq-ffi / Android, #1070).
+name = "moq_interop"
+required-features = ["moq-transport"]
+
 [lints]
 workspace = true
 
