@@ -266,21 +266,26 @@ impl OAuth {
     /// be recorded.
     pub async fn accept(self: &Arc<Self>, token: &str) -> Result<Option<Accepted>, OAuthError> {
         let now = self.clock.unix();
-        let accepted = self.table().accept(token, self.parents.as_ref(), now);
-        let Some(accepted) = accepted else {
+        let look_up = || self.table().accept(token, self.parents.as_ref(), now);
+        let Some(mut accepted) = look_up() else {
             return Ok(None);
         };
         if accepted.closes_retry {
-            let token = token.to_owned();
-            let current = self
-                .change(move |_, table| {
-                    let current = table.close_retry(&token);
-                    let change = if current { Change::Grant } else { Change::None };
-                    Ok((current, change))
-                })
-                .await?;
-            if !current {
-                return Ok(None);
+            let used = token.to_owned();
+            self.change(move |_, table| {
+                let change = if table.close_retry(&used) {
+                    Change::Grant
+                } else {
+                    Change::None
+                };
+                Ok(((), change))
+            })
+            .await?;
+            // A concurrent retry may have replaced this token; a concurrent
+            // rotation only made it the older one. Ask again.
+            match look_up() {
+                Some(current) => accepted = current,
+                None => return Ok(None),
             }
         }
         self.table

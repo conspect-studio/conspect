@@ -208,6 +208,27 @@ async fn concurrent_refreshes_are_serialised_to_one_live_pair() {
     assert_eq!(f.oauth.grants().len(), 1);
 }
 
+/// The first use of a new token races a rotation or a retry of its own pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_use_racing_a_refresh_is_decided_by_the_final_state() {
+    for _ in 0..50 {
+        // A rotation keeps the token as the older of two: always accepted.
+        let f = Fixture::new();
+        let first = f.sign_in().await;
+        let second = f.refresh(&first.refresh).await.unwrap();
+        let (used, rotated) = tokio::join!(f.accepts(&second.access), f.refresh(&second.refresh));
+        assert!(used && rotated.is_ok());
+        assert!(f.accepts(&second.access).await);
+
+        // A retry replaces the token, or its use ends the retry: never both.
+        let f = Fixture::new();
+        let first = f.sign_in().await;
+        let second = f.refresh(&first.refresh).await.unwrap();
+        let (used, retried) = tokio::join!(f.accepts(&second.access), f.refresh(&first.refresh));
+        assert!(!(used && retried.is_ok()), "both pairs were live");
+    }
+}
+
 #[tokio::test]
 async fn nothing_is_issued_when_it_cannot_be_stored() {
     let f = Fixture::new();
