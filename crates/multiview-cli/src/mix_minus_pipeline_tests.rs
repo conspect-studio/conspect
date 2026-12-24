@@ -609,3 +609,214 @@ fn mix_minus_returns_reach_the_whep_fallback_taps_through_opus() {
         &[d],
     );
 }
+
+/// Hann-windowed single-bin amplitude of `hz` over one short frame: a tone of
+/// amplitude `a` reads `a`; a tone five or more bins away leaks below 1e-3.
+fn frame_level(x: &[f64], hz: f64) -> f64 {
+    let n = x.len() as f64;
+    let w = 2.0 * std::f64::consts::PI * hz / f64::from(RATE);
+    let (mut re, mut im, mut sum) = (0.0, 0.0, 0.0);
+    for (i, &v) in x.iter().enumerate() {
+        let hann = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n).cos();
+        re += v * hann * (w * i as f64).cos();
+        im -= v * hann * (w * i as f64).sin();
+        sum += hann;
+    }
+    2.0 * re.hypot(im) / sum
+}
+
+/// Review F4: operator takes on a return output, through the real pipeline,
+/// the routed-audio manager and the `MoQ` window path. `return_a` (excluding
+/// `phone_a`) is taken to `Source(phone_a)` (its own source: silence), to
+/// `Source(studio)` and back to `Program` (its return), each with the routed
+/// crossfade. Every decoded AAC frame of `return_a`, crossfades and the move
+/// back to the shared return stage included, is measured: `phone_a` never
+/// sounds, while `prog` carries it throughout.
+#[test]
+fn takes_on_a_return_output_never_deliver_its_excluded_source_in_any_frame() {
+    const TAKE_TICKS: u64 = 300;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let config = MultiviewConfig::load_from_toml(&config()).unwrap();
+        config.validate().unwrap();
+        let mut pipeline = Pipeline::build(&config).unwrap();
+        pipeline.enable_program_audio();
+        pipeline.set_test_audio_store("phone_a", tone_store(A_HZ));
+        pipeline.set_test_audio_store("phone_b", tone_store(B_HZ));
+        pipeline.set_test_audio_store("studio", tone_store(C_HZ));
+        let factory = pipeline.moq_feed_factory();
+        let slot = pipeline.window_subscriptions();
+        let routing = pipeline.output_routing();
+        let runners: Vec<TestSinkRunner> = (0..4)
+            .map(|_| -> TestSinkRunner {
+                Box::new(|rx: Receiver<EncodedPacket>| {
+                    let mut frames = 0;
+                    while rx.recv().is_ok() {
+                        frames += 1;
+                    }
+                    TestSinkOutcome { frames }
+                })
+            })
+            .collect();
+        let clock = Arc::new(ManualTimeSource::new());
+        let driver_clock = Arc::clone(&clock);
+        let stop_clock = Arc::new(AtomicBool::new(false));
+        let stop_driver = Arc::clone(&stop_clock);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&ticks);
+        // At ticks 75, 150 and 225: the three takes on output 0 (return_a).
+        let controller = std::thread::spawn(move || {
+            let plan = [
+                (
+                    75,
+                    "own-source",
+                    crate::output_routing::AudioChoice::Source("phone_a".into()),
+                ),
+                (
+                    150,
+                    "studio",
+                    crate::output_routing::AudioChoice::Source("studio".into()),
+                ),
+                (225, "program", crate::output_routing::AudioChoice::Program),
+            ];
+            let mut next = 0;
+            let mut results = Vec::new();
+            let mut outcomes = None;
+            while !stop_driver.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(40));
+                if let Some(handle) = routing.load() {
+                    let rx = outcomes.get_or_insert_with(|| handle.outcomes().unwrap());
+                    while let Ok(outcome) = rx.try_recv() {
+                        results.push(outcome);
+                    }
+                    if let Some((at, op, choice)) = plan.get(next).cloned() {
+                        if observed.load(Ordering::Acquire) >= at {
+                            handle
+                                .try_take(crate::output_routing::OutputTake {
+                                    operation_id: op.into(),
+                                    output_index: 0,
+                                    bus: None,
+                                    audio: Some(choice),
+                                    principal: "operator".into(),
+                                })
+                                .unwrap();
+                            next += 1;
+                        }
+                    }
+                }
+                driver_clock.advance(Duration::from_millis(40));
+            }
+            if let Some(rx) = outcomes {
+                while let Ok(outcome) = rx.try_recv() {
+                    results.push(outcome);
+                }
+            }
+            results
+        });
+        let driver = std::thread::spawn(move || {
+            let runner = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let time: Arc<dyn TimeSource> = clock;
+            runner.block_on(pipeline.drive_streaming_for_test(
+                StreamTestParams {
+                    time,
+                    pacer: CooperativePacer,
+                    max_ticks: Some(TAKE_TICKS),
+                    policy: SendPolicy::BlockForExact,
+                    runners,
+                    hot_tick_observer: Some(ticks),
+                    consumer_fault_after_ticks: None,
+                    shed_at_tick: None,
+                },
+                &StopSignal::new(),
+            ))
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while slot.load().is_none_or(|subs| subs.admitted().len() < 4) {
+            assert!(!driver.is_finished(), "{:?}", driver.join().unwrap().err());
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "factory unavailable"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let global = principal(None);
+        let mut feeds = Vec::new();
+        let mut drains = BTreeMap::new();
+        for id in ["return_a", "prog"] {
+            let (fence, rx) = Fence::channel(64);
+            feeds.push(
+                factory
+                    .attach(&global, &WhepScope::Output(sink(id)), fence)
+                    .unwrap_or_else(|e| panic!("attach {id}: {e:?}")),
+            );
+            drains.insert(id, drain(rx));
+        }
+        let result = tokio::task::spawn_blocking(move || driver.join().unwrap())
+            .await
+            .unwrap()
+            .expect("drive streaming");
+        stop_clock.store(true, Ordering::Release);
+        let outcomes = controller.join().unwrap();
+        assert_eq!(result.report.frames, TAKE_TICKS, "every tick emitted");
+        for op in ["own-source", "studio", "program"] {
+            let o = outcomes
+                .iter()
+                .find(|o| o.operation_id == op)
+                .unwrap_or_else(|| panic!("{op}: no outcome in {outcomes:?}"));
+            assert_eq!(
+                o.outcome,
+                crate::output_routing::TakeResult::Applied,
+                "{op}: {o:?}"
+            );
+        }
+        drop(feeds);
+        let received: BTreeMap<&str, Received> = drains
+            .into_iter()
+            .map(|(id, join)| (id, join.join().unwrap()))
+            .collect();
+
+        // Per AAC frame (1024 samples), skipping the decoder's priming frame.
+        let frames = |id: &str| -> Vec<[f64; 3]> {
+            let (_, left) = decode(&received[id]);
+            left.chunks_exact(1024)
+                .skip(2)
+                .map(|f| [A_HZ, B_HZ, C_HZ].map(|hz| frame_level(f, hz)))
+                .collect()
+        };
+        let ret = frames("return_a");
+        let prog = frames("prog");
+        assert!(ret.len() > 400, "return_a: {} frames", ret.len());
+        let worst_a = ret.iter().map(|l| l[0]).fold(0.0, f64::max);
+        let prog_min_a = prog.iter().map(|l| l[0]).fold(f64::MAX, f64::min);
+        let silent = ret.iter().filter(|l| l.iter().all(|&v| v < 0.002)).count();
+        let studio_only = ret.iter().filter(|l| l[2] > 0.15 && l[1] < 0.002).count();
+        let with_b = ret.iter().filter(|l| l[1] > 0.15 && l[2] > 0.15).count();
+        eprintln!(
+            "return_a: {} frames; phone_a per-frame max {worst_a:.6}; \
+             {silent} silent, {studio_only} studio-only, {with_b} return frames; \
+             prog phone_a per-frame min {prog_min_a:.4}",
+            ret.len()
+        );
+        // Loudness normalisation sets the program's tones near 0.09, so the
+        // excluded bound (0.002) is ~33 dB under phone_a's quietest frame on
+        // the program. The takes really happened: the own-source take is
+        // silence, the
+        // studio take drops phone_b, and the return carries phone_b again.
+        assert!(silent > 50, "own-source take is silence: {silent}");
+        assert!(studio_only > 50, "studio take: {studio_only}");
+        assert!(with_b > 100, "return frames before and after: {with_b}");
+        assert!(
+            prog_min_a > 0.05,
+            "prog carries phone_a in every frame: {prog_min_a}"
+        );
+        for (i, l) in ret.iter().enumerate() {
+            assert!(l[0] < 0.002, "return_a frame {i} carries phone_a: {l:?}");
+        }
+    });
+}
