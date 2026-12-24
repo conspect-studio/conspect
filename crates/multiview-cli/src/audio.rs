@@ -2096,6 +2096,7 @@ pub(crate) fn audio_ingest_loop(
                 ChannelLayout::Stereo,
                 store,
                 stop,
+                &open_headers,
             );
         } else {
             multiview_audio::store::audio_decode_loop_with_headers(

@@ -2372,6 +2372,20 @@ impl OutputRouter {
         }
     }
 
+    /// #1070: output `output` carries mix-minus return `index`, which leaves
+    /// out the bus strips `excluded`. Its routed audio then reads that return
+    /// as its Program and never carries an excluded strip by any route.
+    pub(crate) fn set_audio_mix_minus(
+        &mut self,
+        output: usize,
+        index: usize,
+        excluded: Vec<String>,
+    ) {
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_mix_minus(output, index, excluded);
+        }
+    }
+
     /// Resolve `media_player` source aliases on routed feeds (ADR-M012).
     pub(crate) fn set_audio_aliases(&mut self, aliases: crate::routing_audio::ChannelAliases) {
         if let Some(audio) = self.audio.as_mut() {
@@ -2438,6 +2452,7 @@ impl OutputRouter {
         tick: u64,
         program: &multiview_audio::format::AudioBlock,
         inputs: &[(&str, &multiview_audio::format::AudioBlock)],
+        returns: &[&[f32]],
         dispatcher: &mut RenditionDispatcher,
     ) {
         // #344 D2b: an output on a passthrough key with `follow` audio reads
@@ -2451,7 +2466,7 @@ impl OutputRouter {
                 audio.set_source_delay(i, d.filter(|_| follow));
             }
             let before = (audio.private_buses(), audio.counters());
-            audio.feed(tick, program, inputs, dispatcher);
+            audio.feed(tick, program, inputs, returns, dispatcher);
             if (audio.private_buses(), audio.counters()) != before {
                 self.dirty = true;
             }

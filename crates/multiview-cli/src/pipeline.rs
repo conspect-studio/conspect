@@ -3017,6 +3017,9 @@ pub struct Pipeline {
     /// Per runnable output (same order): the program-audio bit rate it
     /// selects in kbit/s (`None` = the run's program setting, #151).
     output_program_kbps: Vec<Option<u32>>,
+    /// Per runnable output (same order): its mix-minus exclusion set (#1070),
+    /// canonical order; `None` = the ordinary program.
+    output_return_sets: Vec<Option<Vec<String>>>,
     /// Per runnable output (same order): the language and label of each
     /// carried audio stream (the cast SRT rung's PMT descriptors and menu).
     output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>>,
@@ -3095,6 +3098,12 @@ pub struct Pipeline {
     /// the bake consumer thread — never the output-clock loop; a slow/absent WHEP
     /// consumer only loses the oldest blocks (inv #1/#10).
     program_audio_preview: Option<crate::preview::ProgramAudioSlot>,
+    /// The WHEP fallback's mix-minus return taps (#1070), shared with the
+    /// WHEP provider; `None` when no WHEP egress is wired.
+    return_audio_previews: Option<crate::preview::ReturnAudioTaps>,
+    /// Configured output ids with their declared exclusion set, in config
+    /// order (the WHEP `Output(id)` scope names the config id).
+    output_return_ids: Vec<(String, Option<Vec<String>>)>,
     /// The **effective-output subscription rendezvous** (t65): the bake consumer
     /// publishes this run's
     /// [`SubscriptionFactory`](crate::output_window_registry::SubscriptionFactory)
@@ -4085,7 +4094,7 @@ impl Pipeline {
             discrete_tracks.iter().map(|t| t.input_id.clone()).collect();
         let discrete_track_names: Vec<String> =
             discrete_tracks.iter().map(|t| t.name.clone()).collect();
-        apply_output_audio_selections(&mut outputs, &config.outputs, &discrete_tracks);
+        apply_output_audio_selections(&mut outputs, config, &discrete_tracks);
         // #343: an output at a rate other than Program's leaves the Program
         // egress (its runner, key and binding) and runs in a rate lane.
         let (outputs, rate_runnables) = output_lanes::split_rate_outputs(outputs, config);
@@ -4105,6 +4114,8 @@ impl Pipeline {
         let mut output_passthrough = Vec::with_capacity(outputs.len());
         let mut output_audio_tracks = Vec::with_capacity(outputs.len());
         let mut output_program_kbps = Vec::with_capacity(outputs.len());
+        let mut output_return_sets = Vec::with_capacity(outputs.len());
+        let mut output_return_ids = Vec::with_capacity(outputs.len());
         let mut output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>> =
             Vec::with_capacity(outputs.len());
         let mut output_audio_capabilities = Vec::with_capacity(outputs.len());
@@ -4222,6 +4233,11 @@ impl Pipeline {
             output_audio_tracks.push(tracks.clone());
             output_program_kbps
                 .push(declared.and_then(multiview_config::Output::program_audio_bitrate_kbps));
+            let return_set = declared
+                .and_then(multiview_config::Output::audio)
+                .and_then(multiview_config::OutputAudio::exclusion_set);
+            output_return_ids.push((output.id().to_owned(), return_set.clone()));
+            output_return_sets.push(return_set);
             // The language and label each carried stream advertises (the cast
             // SRT rung maps them onto PMT language descriptors and the app's
             // track menu).
@@ -4485,6 +4501,7 @@ impl Pipeline {
             output_passthrough,
             output_audio_tracks,
             output_program_kbps,
+            output_return_sets,
             output_audio_meta,
             output_audio_capabilities,
             declared_audio_outputs,
@@ -4524,6 +4541,8 @@ impl Pipeline {
             epoch,
             epoch_anchor: crate::timing_status::anchor_slot(),
             program_audio_preview: None,
+            return_audio_previews: None,
+            output_return_ids,
             window_subscriptions: crate::output_window_registry::window_subscription_slot(),
             output_routing: crate::output_routing::output_routing_slot(),
             boot_output_feeds: boot_output_feeds(config),
@@ -5084,6 +5103,7 @@ impl Pipeline {
                 base_formats: self.rendition_formats.clone(),
                 convert_hook: self.convert_hook.clone(),
                 lane_taps: output_lanes::ProgramTaps::default(),
+                return_previews: Vec::new(),
                 subtitles: Box::new(
                     self.subtitle_run(subtitle_stores)
                         .with_tick_cell(subtitle_tick),
@@ -5556,6 +5576,15 @@ impl Pipeline {
         self.program_audio_preview = Some(slot);
     }
 
+    /// Attach the WHEP fallback's **mix-minus return taps** (#1070): at run
+    /// start the pipeline publishes one bounded drop-oldest slot per distinct
+    /// exclusion set into `taps` (and which output reads which), and the bake
+    /// consumer pushes each return's post-loudnorm block into its slot next to
+    /// the program tap push. No return declared = nothing published or pushed.
+    pub fn set_return_audio_previews(&mut self, taps: crate::preview::ReturnAudioTaps) {
+        self.return_audio_previews = Some(taps);
+    }
+
     /// Opt in with an explicit finite platform-measured reservation request.
     #[allow(dead_code)] // Explicit startup integration API; control owns request construction.
     pub fn set_optional_preview(&mut self, request: crate::preview_vertical::PreviewStartup) {
@@ -5632,6 +5661,18 @@ impl Pipeline {
     #[must_use]
     pub fn program_metrics(&self) -> ProgramMetricsSlot {
         Arc::clone(&self.program_metrics)
+    }
+
+    /// Test seam (#1070): give source `id` this audio store before the run,
+    /// so a test drives a known signal (a distinct tone per contributor)
+    /// through the real bus, encoder, dispatcher and window registry.
+    #[cfg(all(test, feature = "moq-output", feature = "gpl-codecs"))]
+    pub(crate) fn set_test_audio_store(
+        &mut self,
+        id: &str,
+        store: Arc<multiview_audio::store::AudioStore>,
+    ) {
+        self.audio_stores.insert(id.to_owned(), store);
     }
 
     /// The control-plane adapter for this exact run's canonical registry slot.
@@ -6040,6 +6081,8 @@ impl Pipeline {
                 self.output_audio_tracks
                     .insert(0, hls_audio.unwrap_or_default());
                 self.output_program_kbps.insert(0, hls_program_kbps);
+                // The internal anchor records the program, never a return.
+                self.output_return_sets.insert(0, None);
                 self.output_audio_capabilities.insert(
                     0,
                     multiview_config::OutputAudioCapability::new(
@@ -6775,13 +6818,77 @@ impl Pipeline {
             })
             .transpose()?
             .unwrap_or_default();
+        // #1070: one program-shaped return stream per distinct mix-minus
+        // exclusion set, after the bit-rate stages; outputs naming the set read
+        // its stage as their program slot. None declared = nothing opened.
+        // A `media_player` alias rides the bus under its player id, so sets
+        // are compared in their on-bus form.
+        let aliases = &self.player_aliases;
+        let on_bus = |set: &Option<Vec<String>>| bus_exclusion_set(set.as_deref(), aliases);
+        let output_on_bus: Vec<Option<Vec<String>>> =
+            self.output_return_sets.iter().map(on_bus).collect();
+        let lane_on_bus: Vec<Option<Vec<String>>> = self
+            .rate_outputs
+            .iter()
+            .map(|lane| on_bus(&lane.return_set))
+            .collect();
+        let return_sets = distinct_return_sets(output_on_bus.iter().chain(&lane_on_bus));
+        if !return_sets.is_empty() {
+            let encoder = audio_encoder
+                .as_mut()
+                .ok_or_else(|| PipelineError::Output {
+                    kind: "encode-audio",
+                    reason: "a mix-minus return needs program audio".to_owned(),
+                })?;
+            encoder
+                .open_program_returns(return_sets.len())
+                .map_err(|e| PipelineError::Output {
+                    kind: "encode-audio",
+                    reason: e.to_string(),
+                })?;
+        }
+        let first_return_stage = track_inputs.len() + 1 + program_rates.extra.len();
+        // The WHEP fallback's per-return taps, keyed by configured output id
+        // (fixed and rate-lane outputs alike). Published even when empty, so a
+        // rebuilt run never leaves a previous run's taps in place.
+        let return_previews: Vec<crate::preview::ProgramAudioSlot> = self
+            .return_audio_previews
+            .as_ref()
+            .map_or_else(Vec::new, |taps| {
+                let outputs = self
+                    .output_return_ids
+                    .iter()
+                    .map(|(id, set)| (id.clone(), on_bus(set)))
+                    .chain(
+                        self.rate_outputs
+                            .iter()
+                            .zip(&lane_on_bus)
+                            .map(|(lane, set)| (lane.id.clone(), set.clone())),
+                    )
+                    .filter_map(|(id, set)| {
+                        let set = set?;
+                        return_sets.iter().position(|s| *s == set).map(|i| (id, i))
+                    });
+                taps.publish(return_sets.len(), outputs)
+            });
         let output_program_stages: Vec<usize> = self
             .output_program_kbps
             .iter()
-            .map(|&kbps| program_rates.stage(kbps))
+            .zip(&output_on_bus)
+            .map(|(&kbps, set)| {
+                set.as_ref()
+                    .and_then(|set| return_sets.iter().position(|s| s == set))
+                    .map_or_else(|| program_rates.stage(kbps), |i| first_return_stage + i)
+            })
             .collect();
-        for lane in &mut self.rate_outputs {
-            lane.program_stage = program_rates.stage(lane.program_kbps);
+        for (lane, set) in self.rate_outputs.iter_mut().zip(&lane_on_bus) {
+            lane.program_stage = set
+                .as_ref()
+                .and_then(|set| return_sets.iter().position(|s| s == set))
+                .map_or_else(
+                    || program_rates.stage(lane.program_kbps),
+                    |i| first_return_stage + i,
+                );
         }
 
         // Truthful program-audio binding (t62 finding: silent drop → explicit
@@ -6836,6 +6943,11 @@ impl Pipeline {
         let route_demand = self.demand_sets.as_ref().map(|(_, audio)| audio.clone());
         let audio_bus = self.encode_cfg.audio.as_ref().map(|cfg| {
             let mut bus = program_audio_bus(cfg, self.cadence);
+            // #1070: return `i` of the bus is encoder return `i` (the sets
+            // are distinct and bounded, so each appends in order).
+            for set in &return_sets {
+                let _ = bus.add_return(set);
+            }
             // Route every per-source store onto the program bus at unity gain. The
             // route key is the source id; per-source gains / breakaways are a
             // control-plane concern (AUD-7) that re-points/re-gains these routes at
@@ -7013,6 +7125,7 @@ impl Pipeline {
             },
             *std::mem::take(&mut self.lane_hooks),
         );
+        consumer_routing.return_previews = return_previews;
         let prepared_lanes = lanes.map(|(prepared, taps)| {
             consumer_routing.lane_taps = taps;
             let links = prepared.push_links();
@@ -8604,6 +8717,23 @@ impl StreamEgress {
             generation: window_generation,
         };
         let mut opened_bindings = opened.bindings();
+        // #1070: an output carrying a mix-minus return is a different audio
+        // bus. Name it, so a MoQ family (grouped by bus) never ladders a return
+        // with the program and Program never resolves to one.
+        let first_return_stage = audio_encoder.as_ref().map_or(usize::MAX, |encoder| {
+            encoder.track_streams().len() + encoder.program_streams().len() - encoder.return_count()
+        });
+        for binding in &mut opened_bindings {
+            if let Some(&stage) = output_program_stages.get(binding.output_index) {
+                if stage >= first_return_stage {
+                    binding.bus_id = format!(
+                        "{}/return-{}",
+                        multiview_config::MAIN_PROGRAM,
+                        stage - first_return_stage
+                    );
+                }
+            }
+        }
         // An alternative is authorized as its parent output: the parent's id
         // is one of its dependencies.
         for binding in &mut opened_bindings {
@@ -9508,6 +9638,9 @@ struct ConsumerRouting {
     /// The rate lanes' Program taps (#343): the latch the bake consumer
     /// publishes to and the audio fan-out. Empty = zero work.
     lane_taps: output_lanes::ProgramTaps,
+    /// The WHEP fallback's mix-minus return taps (#1070), in return order.
+    /// Empty = no return or no WHEP egress: nothing is pushed.
+    return_previews: Vec<crate::preview::ProgramAudioSlot>,
     /// The subtitle-slot cue sampler (slice F #345), ticked once per item.
     /// Boxed for `clippy::large_futures`, like the router.
     subtitles: Box<crate::subtitle_slots::SubtitleRun>,
@@ -10203,12 +10336,14 @@ fn program_audio_job(
     item: &StreamItem,
     block: &multiview_audio::format::AudioBlock,
     tracks: Vec<Option<Vec<f32>>>,
+    returns: Vec<Vec<f32>>,
 ) -> crate::rendition_workers::AudioJob {
     crate::rendition_workers::AudioJob {
         tick: item.tick_index,
         frames: block.frame_count(),
         program: block.interleaved().to_vec(),
         tracks,
+        returns,
     }
 }
 
@@ -10472,7 +10607,7 @@ mod switcher_shed_audio_tests {
                     .expect("audio");
             worker
                 .offer_until(
-                    program_audio_job(&survivor, &block, Vec::new()),
+                    program_audio_job(&survivor, &block, Vec::new(), Vec::new()),
                     std::time::Instant::now() + std::time::Duration::from_secs(5),
                     || {},
                 )
@@ -10693,6 +10828,7 @@ fn consumer_main<D: WindowDelivery>(
         base_formats,
         convert_hook,
         lane_taps,
+        return_previews,
         mut subtitles,
         subtitle_exit,
     } = routing;
@@ -10907,24 +11043,39 @@ fn consumer_main<D: WindowDelivery>(
             encoder.codec_params().codec_config_bytes(),
             route_gain,
         );
-        // Stage 0 is the encoder's own rate, later stages the extra ones.
-        let bit_rates = encoder.program_bit_rates();
-        let tracks = encoder.track_streams().len();
+        // Each output's private buses open at the rate of the program-shaped
+        // stage it reads: the primary, a #151 bit-rate rendition, or its #1070
+        // mix-minus return (#1070 review F2: explicit, no fallback).
         router.set_audio_bit_rates(
             &output_program_stages
                 .iter()
-                .map(|stage| {
-                    bit_rates
-                        .get(stage.saturating_sub(tracks))
-                        .copied()
-                        .unwrap_or(encoder.config().bit_rate)
-                })
+                .map(|&stage| program_stage_bit_rate(encoder, stage))
                 .collect::<Vec<_>>(),
         );
+        // #1070 review F1: a return output's routed audio reads its return as
+        // its Program and never carries an excluded strip by any route.
+        let return_bus = audio_bus.as_ref();
+        for (output, &stage) in output_program_stages.iter().enumerate() {
+            if let Some(index) = return_index(encoder, stage) {
+                let excluded = return_bus
+                    .and_then(|bus| bus.return_exclusion(index))
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default();
+                router.set_audio_mix_minus(output, index, excluded);
+            }
+        }
         if let Some(handle) = audio_route.clone() {
             router.set_audio_aliases(Arc::new(move || handle.aliases()));
         }
     }
+    // #1070: one loudness normaliser per mix-minus return (state per bus), so
+    // a return equal in PCM to the program stays equal after normalisation.
+    let mut return_loudnorm: Vec<Option<multiview_audio::LoudnormProcessor>> =
+        audio_encoder.as_ref().map_or_else(Vec::new, |encoder| {
+            (0..encoder.return_count())
+                .map(|_| program_loudnorm(encoder.config()))
+                .collect()
+        });
     let mut audio_worker = match audio_encoder.take() {
         Some(encoder) => {
             let tx = event_tx.clone();
@@ -11319,6 +11470,42 @@ fn consumer_main<D: WindowDelivery>(
                 // intentionally ignore here (drop-oldest; inv #10).
                 let _ = slot.push(block.clone());
             }
+            if audio_worker.is_none() {
+                return Err(PipelineError::Output {
+                    kind: "encode-audio",
+                    reason: "audio bus has no encoder".to_owned(),
+                });
+            }
+            // #1070: this tick's mix-minus returns, fitted to the program
+            // block's frames (catch-up included), each through its own
+            // normaliser. None configured = empty, no work.
+            let returns: Vec<Vec<f32>> = {
+                #[cfg(feature = "overlay")]
+                let return_bus = audio_bus
+                    .as_mut()
+                    .ok_or_else(|| PipelineError::Engine("audio return bus missing".to_owned()))?;
+                #[cfg(not(feature = "overlay"))]
+                let return_bus = &mut *bus;
+                return_bus
+                    .take_returns(block.frame_count())
+                    .into_iter()
+                    .zip(return_loudnorm.iter_mut())
+                    .enumerate()
+                    .map(|(index, (mixed, norm))| {
+                        let block = match norm.as_mut() {
+                            Some(norm) => norm.process(mixed),
+                            None => mixed,
+                        };
+                        let interleaved = block.interleaved().to_vec();
+                        // The WHEP fallback hears this exact return block
+                        // (bounded drop-oldest; inv #10).
+                        if let Some(slot) = return_previews.get(index) {
+                            let _ = slot.push(block);
+                        }
+                        interleaved
+                    })
+                    .collect()
+            };
             // ADR-0108 §5.2: feed routed outputs' private audio buses from
             // this same tick's program block and per-source clean blocks
             // (no second store read). Never blocks; no take = no work.
@@ -11329,18 +11516,16 @@ fn consumer_main<D: WindowDelivery>(
                 let feed_bus = audio_bus
                     .as_ref()
                     .ok_or_else(|| PipelineError::Engine("audio bus missing".to_owned()))?;
+                // #1070 review F1: a mix-minus return output's Program is
+                // its own return, never this program block.
+                let return_pcm: Vec<&[f32]> = returns.iter().map(Vec::as_slice).collect();
                 router.feed_audio(
                     item.tick_index,
                     &block,
                     &feed_bus.input_tracks(),
+                    &return_pcm,
                     &mut dispatcher,
                 );
-            }
-            if audio_worker.is_none() {
-                return Err(PipelineError::Output {
-                    kind: "encode-audio",
-                    reason: "audio bus has no encoder".to_owned(),
-                });
             }
             // #152: discrete tracks, same tick, same sample budget (inv #3). The
             // per-track blocks are copied into the owned job; the encode runs on
@@ -11366,7 +11551,7 @@ fn consumer_main<D: WindowDelivery>(
                 Err(crate::rendition_workers::OfferRejection::Ended),
                 |worker| {
                     worker.offer_until(
-                        program_audio_job(&item, &block, tracks),
+                        program_audio_job(&item, &block, tracks, returns),
                         audio_deadline(
                             offer_deadline,
                             Instant::now(),
@@ -11538,6 +11723,17 @@ impl crate::rendition_workers::AudioEncodeWork for ProgramAudioWork {
                     })?,
             );
         }
+        for (index, samples) in job.returns.iter().enumerate() {
+            packets.append(
+                &mut self
+                    .encoder
+                    .encode_return_interleaved(index, samples, job.frames)
+                    .map_err(|e| PipelineError::Output {
+                        kind: "encode-audio-return",
+                        reason: e.to_string(),
+                    })?,
+            );
+        }
         Ok(packets)
     }
 
@@ -11602,6 +11798,66 @@ mod program_audio_rates_tests {
         let unused = ProgramAudioRates::new(128_000, 2, [None, None].into_iter());
         assert_eq!(unused.extra, Vec::<usize>::new());
     }
+}
+
+/// A configured exclusion set in its on-bus form: each `media_player` alias
+/// replaced by its player id (the channel its audio rides), sorted, unique.
+fn bus_exclusion_set(
+    set: Option<&[String]>,
+    aliases: &std::collections::HashMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut on_bus: Vec<String> = set?
+        .iter()
+        .map(|id| aliases.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .collect();
+    on_bus.sort();
+    on_bus.dedup();
+    Some(on_bus)
+}
+
+/// The program-shaped stage a binding's program slot reads, as an index into
+/// [`AudioRenditionEncoder::program_streams`]: stage 0 is the primary; the
+/// discrete tracks (`1..=tracks`) are not program-shaped.
+fn program_shaped_index(encoder: &AudioRenditionEncoder, stage: usize) -> Option<usize> {
+    let tracks = encoder.track_streams().len();
+    match stage {
+        0 => Some(0),
+        s if s > tracks => Some(s - tracks),
+        _ => None,
+    }
+}
+
+/// The AAC bit rate the program-shaped `stage` was opened at (#151 renditions
+/// and #1070 returns included). A routed output's private buses open at this
+/// rate so their stream matches the one the output reads (#1070 review F2).
+/// An unknown stage keeps the encoder's own rate.
+fn program_stage_bit_rate(encoder: &AudioRenditionEncoder, stage: usize) -> usize {
+    program_shaped_index(encoder, stage)
+        .and_then(|i| encoder.program_bit_rates().get(i).copied())
+        .unwrap_or(encoder.config().bit_rate)
+}
+
+/// The mix-minus return a binding's program `stage` is, if any (#1070).
+fn return_index(encoder: &AudioRenditionEncoder, stage: usize) -> Option<usize> {
+    let program = encoder.program_streams().len();
+    let first = program.checked_sub(encoder.return_count())?;
+    program_shaped_index(encoder, stage)
+        .and_then(|i| i.checked_sub(first))
+        .filter(|&i| i < encoder.return_count())
+}
+
+/// The distinct mix-minus exclusion sets (#1070) in first-declared order:
+/// return `i` of the bus and encoder is set `i`.
+fn distinct_return_sets<'a>(
+    per_output: impl Iterator<Item = &'a Option<Vec<String>>>,
+) -> Vec<Vec<String>> {
+    let mut sets: Vec<Vec<String>> = Vec::new();
+    for set in per_output.flatten() {
+        if !sets.contains(set) {
+            sets.push(set.clone());
+        }
+    }
+    sets
 }
 
 /// The opened program stream of dispatcher stage `stage`, from
@@ -17315,13 +17571,18 @@ fn declared_discrete_tracks(
 fn output_audio_selection(
     output: &Output,
     tracks: &[DeclaredTrack],
+    excluded: &[&str],
 ) -> multiview_output::AudioSelection {
     // `slots.audio`, when declared, is the output's selection (#342); the
     // resolution is shared with the control plane's cast-token authorization
     // (#418 review ABUSE-2), so both agree on what an output carries.
     // No selection resolves to the program only (the default).
     let names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
-    let (program, chosen) = output.carried_audio(&names);
+    let (program, mut chosen) = output.carried_audio(&names);
+    // #1070 review F3: a mix-minus return never carries a track fed by one of
+    // its excluded sources (`auto` omits it; an explicit one is refused at
+    // validation). Same rule as `MultiviewConfig::carried_audio`.
+    chosen.retain(|t| !excluded.contains(t));
     let slots = output.slots().map_or(&[][..], |s| s.audio.as_slice());
     multiview_output::AudioSelection {
         program,
@@ -17353,8 +17614,9 @@ fn output_audio_selection(
 fn cast_audio_selection(
     output: &Output,
     tracks: &[DeclaredTrack],
+    excluded: &[&str],
 ) -> (multiview_output::AudioSelection, Option<String>) {
-    let mut selection = output_audio_selection(output, tracks);
+    let mut selection = output_audio_selection(output, tracks, excluded);
     let slots = output.slots().map_or(&[][..], |s| s.audio.as_slice());
     for slot in slots.iter().skip(1) {
         let (Some(name), Some(language)) = (slot.track.as_deref(), slot.language.as_ref()) else {
@@ -17377,9 +17639,10 @@ fn cast_audio_selection(
 /// (matched by stable output id).
 fn apply_output_audio_selections(
     runnable: &mut [RunnableOutput],
-    outputs: &[Output],
+    config: &MultiviewConfig,
     tracks: &[DeclaredTrack],
 ) {
+    let outputs = &config.outputs;
     for r in runnable {
         let (id, sink) = match r {
             RunnableOutput::File { id, sink, .. }
@@ -17394,7 +17657,8 @@ fn apply_output_audio_selections(
                 ..
             } => {
                 if let Some(output) = outputs.iter().find(|o| o.id() == *id) {
-                    (*audio, *program_language) = cast_audio_selection(output, tracks);
+                    (*audio, *program_language) =
+                        cast_audio_selection(output, tracks, &config.excluded_tracks(output));
                 }
                 continue;
             }
@@ -17406,7 +17670,11 @@ fn apply_output_audio_selections(
             RunnableOutput::Aes67 { .. } => continue,
         };
         if let Some(output) = outputs.iter().find(|o| o.id() == id) {
-            sink.set_audio_selection(output_audio_selection(output, tracks));
+            sink.set_audio_selection(output_audio_selection(
+                output,
+                tracks,
+                &config.excluded_tracks(output),
+            ));
         }
     }
 }
@@ -37287,6 +37555,54 @@ mod media_url_for_log_tests {
     }
 }
 
+#[cfg(all(test, feature = "ffmpeg"))]
+mod program_stage_bit_rate_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{program_stage_bit_rate, return_index, AudioRenditionEncoder};
+
+    /// #1070 review F2: stages are [program, track 1, rendition 64k, return].
+    /// Each program-shaped stage reports the rate it was opened at, a return
+    /// reports the primary's (it opens at it) and is identified as return 0;
+    /// a discrete track is no program stage.
+    #[test]
+    fn every_program_shaped_stage_reports_its_own_rate_and_kind() {
+        let config = multiview_output::AudioEncodeConfig::aac(48_000, 2, 128_000);
+        let mut encoder = AudioRenditionEncoder::new(&config).unwrap();
+        encoder.open_tracks(1).unwrap();
+        encoder.open_program_renditions(&[64_000]).unwrap();
+        encoder.open_program_returns(1).unwrap();
+        assert_eq!(program_stage_bit_rate(&encoder, 0), 128_000);
+        assert_eq!(program_stage_bit_rate(&encoder, 2), 64_000);
+        assert_eq!(program_stage_bit_rate(&encoder, 3), 128_000);
+        // The review's question: the former `bit_rates[stage - tracks]`
+        // lookup indexed the same list, so a return got its own (primary)
+        // rate, not by a fallback. Recorded so the two never diverge.
+        let rates = encoder.program_bit_rates();
+        assert_eq!(rates, vec![128_000, 64_000, 128_000]);
+        for stage in [2_usize, 3] {
+            assert_eq!(
+                rates.get(stage - 1).copied(),
+                Some(program_stage_bit_rate(&encoder, stage))
+            );
+        }
+        assert_eq!(return_index(&encoder, 3), Some(0));
+        for stage in [0, 1, 2, 4] {
+            assert_eq!(return_index(&encoder, stage), None, "stage {stage}");
+        }
+        // The stage it reads and the private bus opened at its rate share
+        // one AudioSpecificConfig (a move needs it byte for byte).
+        let program_asc = encoder.codec_params().codec_config_bytes();
+        let return_params = &encoder.program_streams()[2].0;
+        assert_eq!(return_params.codec_config_bytes(), program_asc);
+        let private = AudioRenditionEncoder::new(&multiview_output::AudioEncodeConfig {
+            bit_rate: program_stage_bit_rate(&encoder, 3),
+            ..config
+        })
+        .unwrap();
+        assert_eq!(private.codec_params().codec_config_bytes(), program_asc);
+    }
+}
+
 #[cfg(test)]
 mod audio_slot_name_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -37313,19 +37629,33 @@ mod audio_slot_name_tests {
         let out = output(
             r#"[{"language":"en","name":"Main mix"},{"track":"eng","language":"en","name":"Commentary"}]"#,
         );
-        let (sel, _) = cast_audio_selection(&out, &tracks());
+        let (sel, _) = cast_audio_selection(&out, &tracks(), &[]);
         assert_eq!(sel.program_name.as_deref(), Some("Main mix"));
         assert_eq!(sel.tracks[0].title.as_deref(), Some("Commentary"));
         // Plain HLS resolves the same names.
-        let hls = output_audio_selection(&out, &tracks());
+        let hls = output_audio_selection(&out, &tracks(), &[]);
         assert_eq!(hls.program_name.as_deref(), Some("Main mix"));
         assert_eq!(hls.tracks[0].title.as_deref(), Some("Commentary"));
+    }
+
+    /// #1070 review F3: a return's muxer never opens a track fed by one of
+    /// its excluded sources, even under `auto`.
+    #[test]
+    fn a_return_never_opens_an_excluded_sources_track() {
+        let out: Output = serde_json::from_str(
+            r#"{"kind":"hls","id":"r","path":"/tmp/r/index.m3u8","codec":"h264","segment_ms":1000,"audio":{"mode":"auto","exclude":["a"]}}"#,
+        )
+        .unwrap();
+        let open = output_audio_selection(&out, &tracks(), &["eng"]);
+        assert!(open.program);
+        assert!(open.tracks.is_empty(), "excluded track opened");
+        assert_eq!(output_audio_selection(&out, &tracks(), &[]).tracks.len(), 1);
     }
 
     #[test]
     fn absent_names_fall_back_to_existing_behaviour() {
         let out = output(r#"[{"language":"en"},{"track":"eng"}]"#);
-        let (sel, _) = cast_audio_selection(&out, &tracks());
+        let (sel, _) = cast_audio_selection(&out, &tracks(), &[]);
         assert_eq!(sel.program_name, None);
         assert_eq!(sel.tracks[0].title.as_deref(), Some("Route title"));
     }
@@ -37571,3 +37901,7 @@ mod follower_state_tests {
         assert_eq!(f.observe(true, 701 + FOLLOWER_GRACE_TICKS), None);
     }
 }
+
+#[cfg(all(test, feature = "moq-output", feature = "gpl-codecs"))]
+#[path = "mix_minus_pipeline_tests.rs"]
+mod mix_minus_pipeline_tests;

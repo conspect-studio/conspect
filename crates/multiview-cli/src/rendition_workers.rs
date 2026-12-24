@@ -577,6 +577,9 @@ pub struct AudioJob {
     pub program: Vec<f32>,
     /// Per selected discrete track: interleaved samples, or `None` for silence.
     pub tracks: Vec<Option<Vec<f32>>>,
+    /// Per mix-minus return (#1070): its post-loudnorm interleaved samples,
+    /// `frames` long. Empty when no output declares a return.
+    pub returns: Vec<Vec<f32>>,
 }
 
 /// The encode side of the audio worker: encode one job's streams, flush at EOF.
@@ -722,6 +725,7 @@ mod audio_worker_tests {
             frames: 1602,
             program: vec![0.0; 1602 * 2],
             tracks: vec![Some(vec![0.0; 1602 * 2]), None],
+            returns: Vec::new(),
         }
     }
 
