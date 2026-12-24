@@ -1288,6 +1288,28 @@ impl EpochLog {
         picked.map(|(_, owner)| owner)
     }
 
+    /// The span whose picture `anchor` is when it came back nearer the live edge
+    /// than the pictures before it, as after a reconnect: one that holds its raw
+    /// time, at a delay a live picture has, but a shorter one than `usual_ns`.
+    /// The latest such span, because a new connection starts near the edge.
+    ///
+    /// A longer delay is not taken. With the audio of this ad still to come, the
+    /// ad before it looks like that.
+    fn nearer(&self, anchor: &PtsAnchor, usual_ns: Option<i128>) -> Option<Owner> {
+        let usual = usual_ns?;
+        self.epochs
+            .iter()
+            .filter(|e| e.holds(anchor.raw_pts0_ns))
+            .filter_map(|e| {
+                Some(Owner {
+                    epoch: e.id,
+                    delay_ns: e.delay_ns(anchor)?,
+                })
+            })
+            .filter(|owner| owner.typical() && owner.delay_ns < usual)
+            .min_by_key(|owner| owner.delay_ns)
+    }
+
     /// The span [`epoch_of`](Self::epoch_of) gives this anchor, unless the
     /// anchor is on another clock altogether.
     fn by_raw_time(&self, anchor: &PtsAnchor) -> Option<Owner> {
@@ -1442,11 +1464,15 @@ impl AnchorMap {
                         },
                     )
                 };
-                let found = epochs.owner(anchor, usual).or_else(carries_on).or_else(|| {
-                    // Nothing fits, and it is not that the audio is still to
-                    // come: go by raw time alone.
-                    (!settling).then(|| epochs.by_raw_time(anchor)).flatten()
-                });
+                let found = epochs
+                    .owner(anchor, usual)
+                    .or_else(carries_on)
+                    .or_else(|| epochs.nearer(anchor, usual))
+                    .or_else(|| {
+                        // Nothing fits, and it is not that the audio is still to
+                        // come: go by raw time alone.
+                        (!settling).then(|| epochs.by_raw_time(anchor)).flatten()
+                    });
                 match (found, &placing) {
                     (Some(owner), _) => *placing = Placing::Of(owner),
                     (None, Placing::New) => *placing = Placing::Waiting,
@@ -2725,6 +2751,59 @@ mod resync_tests {
             let heard = heard_with_picture_after(&spans, 10, &[(1, stall), (5, stall)]);
             let after = if stall > 10 { 50 } else { 60 };
             assert_eq!(heard, [60, after, 30, 30, 60, after], "{stall} s");
+        }
+    }
+
+    /// #734, production on 24 December: the picture reconnects into a break and
+    /// comes back much nearer the live edge than it was. The audio of the ad it
+    /// shows has long arrived, so it plays at once and not after a long silence.
+    #[test]
+    fn a_picture_that_comes_back_nearer_the_live_edge_has_its_audio_at_once() {
+        const S: i64 = 1_000_000_000;
+        // Audio arrives 1 s at a time: the programme, then ads on a clock that
+        // starts at 10 s again. `(output second it starts to arrive, raw, length)`.
+        let spans = [(0, 7_000, 60), (60, 10, 30), (90, 10, 15), (105, 10, 30)];
+        // Each picture: `(output second it shows, raw time, audio span)`. The
+        // first is 17 s behind the live edge, the others `delay` s.
+        for delay in [3, 6, 7] {
+            let pictures = [
+                (17, 7_000, 0_usize),
+                (77 + delay, 10 + 17, 1),
+                (90 + delay, 10, 2),
+                (105 + delay, 10, 3),
+            ];
+            let mut epochs = EpochLog::default();
+            let mut map = super::AnchorMap::new(48_000, 3 * 48_000);
+            let mut ids = Vec::new();
+            for now in 0..130_i64 {
+                for (start, raw, len) in spans {
+                    if (start..start + len).contains(&now) {
+                        let at = (raw + now - start) * S;
+                        let id = epochs.push(at, at + S);
+                        if ids.last() != Some(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+                let shown = pictures.iter().enumerate().rev().find(|(_, p)| p.0 <= now);
+                let Some((index, (out, raw, span))) = shown else {
+                    continue;
+                };
+                map.observe(Some(PtsAnchor {
+                    generation: u64::try_from(index).unwrap() + 1,
+                    out0_ns: out * S,
+                    raw_pts0_ns: raw * S,
+                }));
+                map.settle(&mut epochs, now * 48_000);
+                let (_, placing) = map.anchors.back().unwrap();
+                let super::Placing::Of(owner) = placing else {
+                    panic!("{delay} s: at {now} s picture {index} still waits for its audio");
+                };
+                assert_eq!(
+                    owner.epoch, ids[*span],
+                    "{delay} s: at {now} s, picture {index}"
+                );
+            }
         }
     }
 
