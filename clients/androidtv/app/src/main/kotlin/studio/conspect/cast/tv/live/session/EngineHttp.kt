@@ -47,14 +47,24 @@ internal interface EngineHttp {
         contentType: String = "application/json"): EngineResponse
 }
 
-internal object UrlEngineHttp : EngineHttp {
-    private const val TIMEOUT_MS = 8_000
-    private const val MAX_BODY = 256 * 1024
+/** Production: the platform trust store, nothing else. */
+internal object UrlEngineHttp : EngineHttp by HttpsEngineHttp(null)
+
+/**
+ * [tls] replaces the trust decision for one client. Only instrumentation tests pass one (a pinned self-signed test
+ * receiver); app code always uses [UrlEngineHttp]. Hostname verification is left to the platform either way.
+ */
+internal class HttpsEngineHttp(private val tls: javax.net.ssl.SSLSocketFactory?) : EngineHttp {
+    private companion object {
+        const val TIMEOUT_MS = 8_000
+        const val MAX_BODY = 256 * 1024
+    }
 
     override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse {
         // Cleartext is refused by the manifest; refuse it here too so a typo can never send a credential in clear.
         require(url.startsWith("https://")) { "https required" }
         val conn = URL(url).openConnection() as HttpURLConnection
+        if (tls != null) (conn as javax.net.ssl.HttpsURLConnection).sslSocketFactory = tls
         try {
             conn.connectTimeout = TIMEOUT_MS
             conn.readTimeout = TIMEOUT_MS

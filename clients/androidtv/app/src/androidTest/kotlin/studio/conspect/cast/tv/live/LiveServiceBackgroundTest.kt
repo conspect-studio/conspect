@@ -18,6 +18,8 @@ import studio.conspect.cast.tv.live.service.LiveIntent
 import studio.conspect.cast.tv.live.service.LiveRig
 import studio.conspect.cast.tv.live.service.LiveService
 import studio.conspect.cast.tv.live.service.VideoSource
+import studio.conspect.cast.tv.live.session.EnginePublishLeases
+import studio.conspect.cast.tv.live.session.HttpsEngineHttp
 import studio.conspect.cast.tv.live.session.Lease
 import studio.conspect.cast.tv.live.session.LeaseSource
 import java.util.concurrent.atomic.AtomicBoolean
@@ -98,8 +100,14 @@ class LiveServiceBackgroundTest {
         // start-only: go live and leave it running, for the script's process-kill check.
         val seconds = if (mode == "start-only") 10 else checkNotNull(args.getString("moqSeconds")).toInt()
         val tls = MoqTls(listOf(checkNotNull(args.getString("moqFingerprint"))))
-        val url = "https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/?probe-publish=1"
-        val leases = ProbeLeases(url)
+        // moqReceiver=<https base>: the real moq-ingest receiver and the app's real lease client for every (re)dial,
+        // trusting only the receiver's pinned test certificate. Otherwise the probe with its fixed URL.
+        val receiver = args.getString("moqReceiver")
+        val leases: LeaseSource = if (receiver != null) {
+            EnginePublishLeases(HttpsEngineHttp(PinnedTls.factory(checkNotNull(args.getString("moqFingerprint")))),
+                receiver, checkNotNull(args.getString("moqSource")), { checkNotNull(args.getString("moqToken")) },
+                System::currentTimeMillis)
+        } else ProbeLeases("https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/?probe-publish=1")
         var publisher: MoqPublisher? = null
         LiveService.rigFactory = { _, _, changed ->
             LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
@@ -130,10 +138,10 @@ class LiveServiceBackgroundTest {
             val p = publisher
             val v = p?.sentVideo ?: 0; val a = p?.sentAudio ?: 0
             report("moq_bg_tick", "t=${(SystemClock.elapsedRealtime() - end) / 1000 + seconds},video=${v - lastV}," +
-                "audio=${a - lastA},leases=${leases.acquired}")
+                "audio=${a - lastA},leases=${(leases as? ProbeLeases)?.acquired ?: -1}")
             lastV = v; lastA = a
         }
-        report("moq_bg_done", "leases=${leases.acquired},video=${publisher?.sentVideo},audio=${publisher?.sentAudio}")
+        report("moq_bg_done", "leases=${(leases as? ProbeLeases)?.acquired ?: -1},video=${publisher?.sentVideo},audio=${publisher?.sentAudio}")
         if (mode == "start-only") {
             if ((publisher?.sentVideo ?: 0) > 0) report("moq_bg", "start-only-live")
             return

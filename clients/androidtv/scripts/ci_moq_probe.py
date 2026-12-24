@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import threading
 import sys
@@ -121,6 +122,51 @@ def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subpro
 
 
 BG_CLASS = 'studio.conspect.cast.tv.live.LiveServiceBackgroundTest'
+RECEIVER_HTTPS = 4446
+RECEIVER_SOURCE = 'phone'
+
+
+class Receiver:
+    """moq-ingest's real receiver (examples/moq_ingest_receiver): the lease API over HTTPS and MoQ ingest on QUIC,
+    both with one self-signed certificate the test pins. The app's own lease client mints every ticket."""
+
+    def __init__(self, binary: Path | None) -> None:
+        self.binary, self.proc, self.log = binary, None, None
+        self.token = secrets.token_urlsafe(24)
+        self.fingerprint = ''
+
+    def start(self, work: Path) -> None:
+        self.log = work / 'receiver.log'
+        env = dict(os.environ, MOQ_RECEIVER_BIND=f'[::]:{PORT + 10}', MOQ_RECEIVER_HTTP='[::1]:4445',
+                   MOQ_RECEIVER_HTTPS=f'[::]:{RECEIVER_HTTPS}', MOQ_RECEIVER_HOST='10.0.2.2',
+                   MOQ_RECEIVER_SOURCES=RECEIVER_SOURCE, MOQ_RECEIVER_TOKEN=self.token, MOQ_RECEIVER_SECS='3600')
+        if os.environ.get('MOQ_RECEIVER_LD_LIBRARY_PATH'):
+            env['LD_LIBRARY_PATH'] = os.environ['MOQ_RECEIVER_LD_LIBRARY_PATH']
+        self.proc = subprocess.Popen([str(self.binary)], stdout=self.log.open('w'), stderr=subprocess.STDOUT, env=env,
+                                     start_new_session=True)
+        for _ in range(600):
+            m = re.search(r'^READY https=\S+ .*cert_sha256=([0-9a-f]{64})', self.text(), re.M)
+            if m:
+                self.fingerprint = m[1]
+                return
+            if self.proc.poll() is not None:
+                raise cc.fail('receiver exited before READY')
+            time.sleep(0.5)
+        raise cc.fail('receiver not ready')
+
+    def base(self) -> str:
+        return f'https://10.0.2.2:{RECEIVER_HTTPS}'
+
+    def text(self) -> str:
+        return self.log.read_text() if self.log is not None and self.log.exists() else ''
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
 # Device events for the background leg, (start second, label, adb shell commands). Network loss defaults to 120 s
 # in CI; MOQ_BG_NET_LOSS_S=600 gives the 10-minute case (needs the longer job). The recents swipe is not scripted:
 # the instrumented process has no task of its own; LiveService.onTaskRemoved does nothing and is unit-tested.
@@ -225,7 +271,7 @@ def event_gaps(seconds: dict[int, tuple[int, int]], events: list[dict], window_s
     return rows
 
 
-def instrument_args(mode: str, fingerprint: str, tickets: list[str]) -> list[str]:
+def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: 'Receiver | None' = None) -> list[str]:
     """`am instrument` arguments. No empty value is ever passed: adb shell joins arguments into one command line, so
     an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
     args = ['am', 'instrument', '-w', '-r', '-e', 'class', BG_CLASS if mode in ('background', 'start-only') else TEST_CLASS,
@@ -235,17 +281,19 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str]) -> list[str
         args += ['-e', 'moqTickets', ','.join(tickets)]
     if mode == 'background':
         args += ['-e', 'moqSeconds', str(bg_seconds(bg_events()))]
+    if receiver is not None:
+        args += ['-e', 'moqReceiver', receiver.base(), '-e', 'moqSource', RECEIVER_SOURCE, '-e', 'moqToken', receiver.token]
     args.append(f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner')
     if any(a == '' or any(c.isspace() for c in a) for a in args):
         raise cc.fail('instrumentation argument would be split or lost by the device shell')
     return args
 
 
-def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: list[str]) -> str:
+def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: list[str], receiver=None) -> str:
     # Each query is a single-use ticket; no ticket is ever logged by this script.
     # The background leg runs for its whole event script; the others finish within minutes.
     timeout = bg_seconds(bg_events()) + 240 if mode == 'background' else 180
-    return device.shell(*instrument_args(mode, fingerprint, tickets), timeout=timeout)
+    return device.shell(*instrument_args(mode, fingerprint, tickets, receiver), timeout=timeout)
 
 
 class Probe:
@@ -273,12 +321,12 @@ class Probe:
             self.proc.kill()
 
 
-def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep) -> dict:
+def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, receiver=None) -> dict:
     """A system kill while live cannot be survived by design on Android 14+ (no camera or mic from the background):
     the honest path is "Broadcast interrupted, tap to resume". Start live (start-only leaves it running), then
     SIGKILL the app process as the low-memory killer would, and look for the notification. It is posted by the
     sticky restart or, failing that, at the next app start; which one posted it is reported, not assumed."""
-    out = device.raw('shell', *instrument_args('start-only', fingerprint, []), timeout=120).stdout.decode('utf-8', 'replace')
+    out = device.raw('shell', *instrument_args('start-only', fingerprint, [], receiver), timeout=120).stdout.decode('utf-8', 'replace')
     started = 'moq_bg=start-only-live' in out
     pid = device.raw('shell', 'pidof', es.APP_ID, timeout=30).stdout.decode().strip().split()
     killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
@@ -296,8 +344,27 @@ def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep) -> d
                 resume_offered_by=by)
 
 
+RECV_MAX_GAP_S = 3  # outside the network loss, no event may silence the receiver for longer than this
+RECV_RECOVER_S = 30  # after the network returns, media must arrive again within this
+
+
+def require_receiver(rows: list[dict]) -> list[str]:
+    """The owner's rule, judged where it matters: at the receiver. Returns the failures. The network-off window is
+    the one gap allowed; at network-on, media must be back within RECV_RECOVER_S."""
+    bad = []
+    for r in rows:
+        if r['event'] == 'network-off':
+            continue
+        if r['event'] == 'network-on':
+            if r['still_silent_at_end'] or r['longest_gap_s'] > RECV_RECOVER_S:
+                bad.append(f"network-on: media back only after {r['longest_gap_s']}s")
+        elif r['longest_gap_s'] > RECV_MAX_GAP_S or r['still_silent_at_end']:
+            bad.append(f"{r['event']}: receiver gap {r['longest_gap_s']}s")
+    return bad
+
+
 def run_background(device, fingerprint: str, logs: Path, run_instrument=None, events=None, sleep=time.sleep,
-                   receiver_text=lambda: '') -> dict:
+                   receiver_text=lambda: '', receiver=None) -> dict:
     """Start the live service publishing, then drive the device through the events while it runs."""
     run_instrument = run_instrument or instrument
     events = events if events is not None else bg_events()
@@ -308,8 +375,11 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         device.raw('shell', 'pm', 'grant', es.APP_ID,
                    'android.permission.' + perm, timeout=30)
     result: dict = {}
-    worker = threading.Thread(target=lambda: result.setdefault('out', run_instrument(device, 'background', fingerprint, [])),
-                              daemon=True)
+    if receiver is not None:
+        fingerprint, receiver_text = receiver.fingerprint, receiver.text
+    worker = threading.Thread(target=lambda: result.setdefault(
+        'out', run_instrument(device, 'background', fingerprint, [], receiver) if receiver is not None
+        else run_instrument(device, 'background', fingerprint, [])), daemon=True)
     began = time.monotonic()
     worker.start()
     done = []
@@ -338,8 +408,16 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     # Receiver evidence: per-second media as received, when the receiver prints it (moq-ingest RECV-SECOND). The
     # pinned probe does not; then the verdict above rests on sender counters only, and says so.
     recv = receiver_seconds(receiver_text())
+    verdict['evidence'] = 'real moq-ingest receiver (RECV-SECOND)' if receiver is not None else 'probe: sender counters'
     verdict['receiver'] = event_gaps(recv, done) if recv else 'none: receiver prints no per-second lines'
-    verdict['process_kill'] = kill_and_check_resume_offer(device, fingerprint)
+    for row in verdict['receiver'] if recv else []:
+        print(f"receiver {row['event']}: longest_gap_s={row['longest_gap_s']} recovered_after_s={row['recovered_after_s']}"
+              f"{' STILL SILENT' if row['still_silent_at_end'] else ''}", file=sys.stderr)
+    verdict['process_kill'] = kill_and_check_resume_offer(device, fingerprint, receiver=receiver)
+    receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
+                                                                       if receiver is not None else [])
+    if receiver_bad:
+        raise cc.fail('background leg at the receiver: ' + '; '.join(receiver_bad))
     if verdict['silent_seconds'] or not verdict['recovered'] or 'OK (1 test)' not in out:
         raise cc.fail(f'background leg: media stopped outside the network loss: {verdict["silent_seconds"][:20]} '
                       f'recovered={verdict["recovered"]}')
@@ -388,7 +466,7 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
     return play, publish, summary
 
 
-def collect(binary: Path, work: Path, logs: Path) -> dict:
+def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None = None) -> dict:
     sdk = Path(os.environ['ANDROID_HOME'])
     if not all(cs.port_free(port) for port in (5037, cs.ADB_PORT, *cs.CONSOLE_PORTS)):
         raise cc.fail('refusing to use an existing adb server or emulator')
@@ -400,6 +478,7 @@ def collect(binary: Path, work: Path, logs: Path) -> dict:
     device = cs.OwnedDevice(sdk)
     server = emulator = None
     probe = Probe()
+    receiver = Receiver(receiver_binary) if receiver_binary is not None else None
     try:
         server = cs.start_adb_server(device.adb, work / 'adb-server.log')
         emulator = subprocess.Popen(
@@ -415,7 +494,7 @@ def collect(binary: Path, work: Path, logs: Path) -> dict:
             raise cc.fail('instrumentation install failed')
         device.shell('logcat', '-c')
         play, publish, summary = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs,
-                                          background=lambda fp: run_background(device, fp, logs, receiver_text=probe.text))
+                                          background=lambda fp: run_background_with(device, fp, logs, probe, receiver, work))
         dumps = sorted((work / 'dump').iterdir())
         video = [p for p in dumps if p.suffix == '.h264']
         audio = [p for p in dumps if p.suffix == '.aac']
@@ -443,18 +522,31 @@ def collect(binary: Path, work: Path, logs: Path) -> dict:
                 (logs / 'logcat.log').write_text(cat)
             except Exception:
                 pass
+        if receiver is not None:
+            rtext = receiver.text()
+            if rtext:
+                (logs / 'receiver.log').write_text(redact(rtext).replace(receiver.token, '<redacted>'))
+            receiver.stop()
         cs.stop_owned(emulator, server)
         probe.stop()
 
 
-def run(binary: Path, out: Path) -> None:
+def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dict:
+    """The background leg against the real receiver when one is built, else against the probe."""
+    if receiver is None:
+        return run_background(device, fingerprint, logs, receiver_text=probe.text)
+    receiver.start(work)
+    return run_background(device, fingerprint, logs, receiver=receiver)
+
+
+def run(binary: Path, out: Path, receiver_binary: Path | None = None) -> None:
     head = os.environ.get('HEAD_SHA', '')
     if os.environ.get('GITHUB_ACTIONS') != 'true' or not re.fullmatch('[0-9a-f]{40}', head):
         raise cc.fail('requires GitHub Actions and an exact head')
     logs = out / 'logs'
     logs.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='conspect-moq-') as work:
-        result = collect(binary, Path(work), logs)
+        result = collect(binary, Path(work), logs, receiver_binary)
     evidence = out / 'evidence'
     evidence.mkdir(parents=True)
     record = dict(head_sha=head, mode='moq-probe', **result)
@@ -463,6 +555,6 @@ def run(binary: Path, out: Path) -> None:
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3:
-        sys.exit('usage: ci_moq_probe.py <probe-binary> <out-dir>')
-    run(Path(sys.argv[1]), Path(sys.argv[2]))
+    if len(sys.argv) not in (3, 4):
+        sys.exit('usage: ci_moq_probe.py <probe-binary> <out-dir> [moq-ingest-receiver-binary]')
+    run(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) == 4 else None)

@@ -192,6 +192,22 @@ class ReceiverTest(unittest.TestCase):
                 'longest_gap_ms=40 state=live degraded=-')
         self.assertEqual(mp.receiver_seconds(line), {7: (29, 47)})
 
+    def test_receiver_rule_allows_only_the_network_gap(self):
+        ok = dict(longest_gap_s=0, recovered_after_s=0, still_silent_at_end=False)
+        rows = [dict(ok, event='lock'), dict(event='network-off', longest_gap_s=600, recovered_after_s=None,
+                                              still_silent_at_end=True), dict(ok, event='network-on', longest_gap_s=8)]
+        self.assertEqual(mp.require_receiver(rows), [])
+        rows[0]['longest_gap_s'] = 4
+        rows[2] = dict(event='network-on', longest_gap_s=31, recovered_after_s=31, still_silent_at_end=False)
+        self.assertEqual(mp.require_receiver(rows), ['lock: receiver gap 4s', 'network-on: media back only after 31s'])
+
+    def test_receiver_args_carry_base_source_and_token(self):
+        r = mp.Receiver(None)
+        args = mp.instrument_args('background', 'ab' * 32, [], r)
+        self.assertIn('https://10.0.2.2:4446', args)
+        self.assertEqual(args[args.index('moqSource') + 1], 'phone')
+        self.assertEqual(args[args.index('moqToken') + 1], r.token)
+
     def test_two_sessions_in_one_second_are_summed(self):
         text = 'RECV-SECOND unix_ms=5000 session=1 video=10 audio=0\nRECV-SECOND unix_ms=5500 session=2 video=5 audio=20'
         self.assertEqual(mp.receiver_seconds(text), {5: (15, 20)})
