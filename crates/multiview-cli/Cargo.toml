@@ -240,6 +240,8 @@ multiview-h3 = { path = "../multiview-h3", features = ["test-client"] }
 http = "1"
 web-transport-trait = "0.4.0"
 noq = { package = "moq-noq", version = "=1.3.5", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# `tests/oauth_door.rs` (#1072): an HTTPS client that keeps redirects.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # The pipeline-ingest integration test needs the `ffmpeg` feature (a libav*
 # build + the `ffmpeg`/`ffprobe` CLIs at runtime).
@@ -259,6 +261,12 @@ required-features = ["tls"]
 [[test]]
 name = "frontdoor_h3"
 required-features = ["tls"]
+
+# Browser sign-in for MCP clients (#1072) on the front door with a static
+# certificate, and what each listener serves.
+[[test]]
+name = "oauth_door"
+required-features = ["tls", "catalogue"]
 
 # Invariants #1/#10 with the site (HLS, redirect) served by the front door
 # itself (ADR-0107 slice 6, #292): the real tick loop under stalled readers.
