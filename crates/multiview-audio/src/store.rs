@@ -910,14 +910,16 @@ pub fn audio_decode_loop_with_headers(
     );
 }
 
-/// [`audio_decode_loop`] for a LIVE source with no video to lock to. A stalled
-/// open or read aborts instead of hanging this thread, so a stop stays prompt.
+/// [`audio_decode_loop`] for a LIVE source with no video to lock to, opened with
+/// the operator's HTTP `headers`. A stalled open or read aborts instead of
+/// hanging this thread, so a stop stays prompt.
 #[cfg(feature = "ffmpeg")]
 pub fn audio_decode_loop_live(
     path: impl AsRef<std::path::Path>,
     layout: crate::format::ChannelLayout,
     store: &AudioStore,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    headers: &multiview_ffmpeg::HttpHeaders,
 ) {
     if stop.load(Ordering::Acquire) {
         return;
@@ -925,7 +927,7 @@ pub fn audio_decode_loop_live(
     let mut decoder = match crate::decode::AudioFileDecoder::open_live_stoppable(
         path.as_ref(),
         layout,
-        &multiview_ffmpeg::HttpHeaders::default(),
+        headers,
         stop,
     ) {
         Ok(decoder) => decoder,
