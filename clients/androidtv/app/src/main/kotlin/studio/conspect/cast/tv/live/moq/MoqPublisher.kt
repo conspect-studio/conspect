@@ -1,0 +1,242 @@
+package studio.conspect.cast.tv.live.moq
+
+import android.os.SystemClock
+import dev.moq.Moq
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import studio.conspect.cast.tv.live.adapt.LinkSample
+import studio.conspect.cast.tv.live.adapt.LiveQualityController
+import studio.conspect.cast.tv.live.adapt.QualityDecision
+import studio.conspect.cast.tv.live.media.EncodedUnit
+import studio.conspect.cast.tv.live.session.EnginePublishLeases
+import studio.conspect.cast.tv.live.session.IngestStatus
+import studio.conspect.cast.tv.live.session.Lease
+import studio.conspect.cast.tv.live.session.LeaseRefused
+import studio.conspect.cast.tv.live.session.LeaseSource
+import studio.conspect.cast.tv.live.session.LegEffect
+import studio.conspect.cast.tv.live.session.LegEvent
+import studio.conspect.cast.tv.live.session.LegFailure
+import studio.conspect.cast.tv.live.session.LegMachine
+import studio.conspect.cast.tv.live.session.LegState
+import studio.conspect.cast.tv.live.session.Transport
+import studio.conspect.cast.tv.live.session.TransportPolicy
+import uniffi.moq.MoqAudioFormat
+import uniffi.moq.MoqAudioInit
+import uniffi.moq.MoqBroadcastProducer
+import uniffi.moq.MoqDimensions
+import uniffi.moq.MoqFrame
+import uniffi.moq.MoqMediaProducer
+import uniffi.moq.MoqRoute
+import uniffi.moq.MoqVideoFormat
+import uniffi.moq.MoqVideoHint
+import uniffi.moq.MoqVideoInit
+
+/**
+ * What the publisher shows the user. [sending] is true ONLY when the engine itself says it is receiving
+ * (moq-ingest status `state == "receiving"`), never because the local socket is open.
+ */
+internal data class PublishView(
+    val leg: LegState,
+    val sending: Boolean,
+    val video: Boolean,
+    val audio: Boolean,
+    val tally: String,
+    val quality: QualityDecision?,
+)
+
+/**
+ * Publishes the phone's camera (H.264, Annex-B with inline SPS/PPS = AVC3) and mic (AAC-LC) to the engine over MoQ
+ * (#1070 slice 2). Encoders are owned by the caller and keep running across redials; this class owns the network
+ * leg: one single-use ticket per dial (`reconnect = false`), bounded backoff via [LegMachine], the engine status
+ * poll for "Sending", adaptive bitrate from QUIC stats, and the 409/403/408/422 endings.
+ *
+ * Writes never block the encoder threads: [video]/[audio] hand a unit to the current producer or drop it.
+ * Only the granted kinds are published (a lease granting only `camera` never gets an audio track).
+ */
+internal class MoqPublisher(
+    private val leases: LeaseSource,
+    private val tls: MoqTls,
+    private val wantVideo: Boolean,
+    private val wantAudio: Boolean,
+    private val videoHint: Pair<Int, Int>?,
+    /** AudioSpecificConfig from the AAC encoder; publishing waits for it when audio is wanted. */
+    private val audioConfig: () -> ByteArray?,
+    private val quality: LiveQualityController?,
+    private val requestKeyframe: () -> Unit,
+    private val applyQuality: (QualityDecision) -> Unit,
+    private val onView: (PublishView) -> Unit,
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime,
+) {
+    init { require(wantVideo || wantAudio) }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val machine = LegMachine(TransportPolicy(listOf(Transport.MOQ)))
+    private val lock = Any()
+    private var leg: Leg? = null
+    @Volatile private var videoOut: MoqMediaProducer? = null
+    @Volatile private var audioOut: MoqMediaProducer? = null
+    @Volatile private var status: IngestStatus? = null
+    @Volatile private var lastQuality: QualityDecision? = quality?.initial()
+    private var audioSinceCut = 0
+    @Volatile var sentVideo = 0L
+        private set
+    @Volatile var sentAudio = 0L
+        private set
+    @Volatile var droppedUnits = 0L
+        private set
+
+    private inner class Leg(val lease: Lease, val moq: Moq, val broadcast: MoqBroadcastProducer) {
+        val jobs = ArrayList<Job>()
+        fun close() {
+            jobs.forEach { it.cancel() }
+            runCatching { broadcast.finish() }
+            runCatching { moq.close() }
+            scope.launch { runCatching { leases.release(lease) } }
+        }
+    }
+
+    fun start() = post(LegEvent.Start)
+
+    /** Final. Called on user Stop, lock, background, permission loss. Never resumes. */
+    fun stop() = post(LegEvent.Stop)
+
+    /** Encoder thread. Never blocks: no producer = dropped. */
+    fun video(u: EncodedUnit) {
+        val p = videoOut ?: run { droppedUnits++; return }
+        try {
+            p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
+            sentVideo++
+        } catch (e: Throwable) { droppedUnits++; fail(e) }
+    }
+
+    fun audio(u: EncodedUnit) {
+        val p = audioOut ?: run { droppedUnits++; return }
+        try {
+            p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
+            sentAudio++
+            // One group per ~100 ms (moq-interop.md publish rule 6): bounded latency, low per-group overhead.
+            if (++audioSinceCut >= AUDIO_FRAMES_PER_GROUP) { audioSinceCut = 0; p.cut() }
+        } catch (e: Throwable) { droppedUnits++; fail(e) }
+    }
+
+    private fun fail(e: Throwable) {
+        if (synchronized(lock) { leg == null }) return
+        scope.launch { lost(classifyMoq(e)) }
+    }
+
+    private fun view() {
+        val s = synchronized(lock) { machine.state }
+        val st = status
+        onView(PublishView(s, s is LegState.Live && st?.receiving == true, st?.video == true, st?.audio == true,
+            st?.tally ?: "unknown", lastQuality))
+    }
+
+    private fun post(e: LegEvent) {
+        val effects = synchronized(lock) { machine.on(e) }
+        val terminal = synchronized(lock) { machine.state.terminal }
+        if (terminal || e is LegEvent.Lost) teardown()
+        view()
+        for (fx in effects) when (fx) {
+            is LegEffect.Dial -> scope.launch { dial() }
+            is LegEffect.ScheduleRetry -> scope.launch { delay(fx.delayMs); post(LegEvent.RetryDue(fx.attempt)) }
+            LegEffect.Teardown -> teardown()
+        }
+        if (terminal) scope.launch { delay(2_000); scope.cancel() }
+    }
+
+    private fun teardown() {
+        val old = synchronized(lock) { leg.also { leg = null } }
+        videoOut = null; audioOut = null
+        status = null
+        old?.close()
+    }
+
+    private fun lost(f: LegFailure) = post(LegEvent.Lost(f, nowMs()))
+
+    private suspend fun dial() {
+        val asc = if (wantAudio) waitFor(5_000) { audioConfig() } else null
+        if (wantAudio && asc == null) return lost(LegFailure.Codec("audio encoder produced no config"))
+        val lease = try { leases.acquire() } catch (e: LeaseRefused) { return lost(e.failure) }
+            catch (e: Throwable) { return lost(LegFailure.Network(e.javaClass.simpleName)) }
+        val grant = (leases as? EnginePublishLeases)?.lastGrant
+        val video = wantVideo && (grant?.camera ?: true)
+        val audio = wantAudio && (grant?.mic ?: true)
+        if (!video && !audio) { runCatching { leases.release(lease) }; return lost(LegFailure.Auth(403)) }
+        val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
+            runCatching { leases.release(lease) }; return lost(classifyMoq(e))
+        }
+        try {
+            val broadcast = moq.createBroadcast(lease.broadcast)
+            val v = if (video) broadcast.publishVideo(MoqVideoInit(MoqVideoFormat.AVC3, ByteArray(0),
+                hint = videoHint?.let { (w, h) -> MoqVideoHint(coded = MoqDimensions(w.toUInt(), h.toUInt())) })) else null
+            val a = if (audio) broadcast.publishAudio(MoqAudioInit(MoqAudioFormat.AAC, checkNotNull(asc))) else null
+            broadcast.announce(MoqRoute())
+            val l = Leg(lease, moq, broadcast)
+            val accepted = synchronized(lock) {
+                if (machine.state !is LegState.Connecting || leg != null) false else { leg = l; true }
+            }
+            if (!accepted) { l.close(); return }
+            audioSinceCut = 0
+            videoOut = v; audioOut = a
+            requestKeyframe() // every new session starts at an IDR with SPS/PPS
+            post(LegEvent.Flowing(nowMs())) // transport up; "Sending" still waits for the engine's own status
+            l.jobs += scope.launch { watchClosed(l) }
+            l.jobs += scope.launch { pollStatus(l) }
+            if (quality != null) l.jobs += scope.launch { adapt(l) }
+        } catch (e: Throwable) {
+            runCatching { moq.close() }; runCatching { leases.release(lease) }
+            lost(classifyMoq(e))
+        }
+    }
+
+    private suspend fun watchClosed(l: Leg) {
+        val failure = try { l.moq.session.closed(); null } catch (e: Throwable) { classifyMoq(e) }
+        if (synchronized(lock) { leg !== l }) return
+        // One status read decides why it ended (taken over, revoked, expired, refused) before any redial.
+        val ended = (leases as? EnginePublishLeases)?.let { runCatching { it.status(l.lease) }.getOrNull() }
+        lost(ended?.endFailure() ?: failure ?: LegFailure.Network("closed"))
+    }
+
+    private suspend fun pollStatus(l: Leg) {
+        val src = leases as? EnginePublishLeases ?: return
+        var misses = 0
+        while (synchronized(lock) { leg === l }) {
+            val s = runCatching { src.status(l.lease) }.getOrNull()
+            if (s != null) {
+                misses = 0
+                val changed = s.receiving != status?.receiving || s.tally != status?.tally || s.video != status?.video || s.audio != status?.audio
+                status = s
+                s.endFailure()?.let { if (it.permanent) { lost(it); return } }
+                if (changed) view()
+            } else if (++misses == 3 && status?.receiving == true) {
+                status = status?.copy(state = "unknown") // stop claiming "Sending" without the engine's word
+                view()
+            }
+            delay(1_000)
+        }
+    }
+
+    private suspend fun adapt(l: Leg) {
+        val c = checkNotNull(quality)
+        while (synchronized(lock) { leg === l }) {
+            delay(1_000)
+            val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
+            val d = c.update(LinkSample(st.estimatedSendRateBps?.toLong(), st.rttUs?.toLong(),
+                st.packetsSent?.toLong(), st.packetsLost?.toLong()))
+            if (d.reason != QualityDecision.Reason.HOLD) { lastQuality = d; applyQuality(d); view() }
+        }
+    }
+
+    private suspend fun <T> waitFor(ms: Long, get: () -> T?): T? {
+        val end = nowMs() + ms
+        while (nowMs() < end) { get()?.let { return it }; delay(20) }
+        return get()
+    }
+
+    companion object { const val AUDIO_FRAMES_PER_GROUP = 5 } // 5 x 1024 / 48 kHz = 107 ms
+}

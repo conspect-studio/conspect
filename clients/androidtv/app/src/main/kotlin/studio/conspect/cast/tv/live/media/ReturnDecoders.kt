@@ -167,7 +167,12 @@ internal class AudioDecoder(
         set(v) { field = v.coerceIn(0f, 1f); handler.post { track?.setVolume(if (muted) 0f else field) } }
     @Volatile var muted = false
         set(v) { field = v; handler.post { track?.setVolume(if (v) 0f else volume) } }
-    private var written = 0L // frames written to the track
+    private var written = 0L // frames written to the track since the last flush
+    /** Frames handed to the AudioTrack since start, and the peak |sample| of the last block (0..32767). */
+    @Volatile var playedFrames = 0L
+        private set
+    @Volatile var lastPeak = 0
+        private set
     private var firstMediaUs = Long.MIN_VALUE
     private var first = true
     private val ts = AudioTimestamp()
@@ -235,9 +240,10 @@ internal class AudioDecoder(
                 if (t != null && out != null && info.size > 0) {
                     if (firstMediaUs == Long.MIN_VALUE) firstMediaUs = info.presentationTimeUs - written * 1_000_000L / sampleRate
                     out.position(info.offset); out.limit(info.offset + info.size)
+                    lastPeak = peakOf(out.duplicate().order(java.nio.ByteOrder.nativeOrder()).asShortBuffer())
                     // Non-blocking write: a full track drops samples instead of stalling the decoder thread.
                     val n = t.write(out, info.size, AudioTrack.WRITE_NON_BLOCKING)
-                    if (n > 0) written += n / (2 * channels)
+                    if (n > 0) { written += n / (2 * channels); playedFrames += n / (2 * channels) }
                     if (first && n > 0) { first = false; listener.onFirstAudio() }
                     syncClock(t)
                 }
@@ -266,6 +272,12 @@ internal class AudioDecoder(
     }
 
     companion object { const val INPUT_CAPACITY = 24 }
+}
+
+internal fun peakOf(pcm: java.nio.ShortBuffer): Int {
+    var peak = 0
+    while (pcm.hasRemaining()) { val v = kotlin.math.abs(pcm.get().toInt()); if (v > peak) peak = v }
+    return minOf(peak, 32767)
 }
 
 /** Blocking helper for tests on device: wait up to [ms] for [cond]. */

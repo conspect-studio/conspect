@@ -89,6 +89,13 @@ internal class MoqReturnPlayer(
         }
     }
 
+    /** Local counters (decoder side). Not evidence of anything the engine did. */
+    val videoRendered: Long get() = video?.rendered ?: 0
+    val videoDropped: Long get() = video?.dropped ?: 0
+    val audioPlayedFrames: Long get() = audio?.playedFrames ?: 0
+    val audioPeak: Int get() = audio?.lastPeak ?: 0
+    val renewalCount: Int get() = renewals
+
     /** The explicit local action that starts playback. */
     fun start() = post(LegEvent.Start)
 
@@ -293,7 +300,7 @@ internal class MoqReturnPlayer(
             val idle = nowMs() - lastMediaMs
             if (idle > stallMs) { lost(LegFailure.Stalled); return }
             val s = runCatching { leg.moq.session.stats() }.getOrNull()
-            stats(PlayerStats(Transport.MOQ, 0, 0, renewals, reconnects, s?.rttUs?.toLong(), s?.estimatedRecvRateBps?.toLong()))
+            stats(PlayerStats(Transport.MOQ, videoRendered, videoDropped, renewals, reconnects, s?.rttUs?.toLong(), s?.estimatedRecvRateBps?.toLong()))
         }
     }
 }
