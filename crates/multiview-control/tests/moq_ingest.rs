@@ -944,6 +944,47 @@ async fn an_oversize_flood_degrades_and_never_closes_the_session() {
 
 const AUDIO_OPUS: &str = r#""audio":{"codec":"opus","sampleRate":48000,"numberOfChannels":2}"#;
 
+/// Security delta (catalog limits): a declared size or rate above the
+/// limits is refused at the start (422), but a phone that raises it
+/// mid-session through a new catalog keeps its broadcast: the session
+/// degrades (pictures over the cap are dropped by the decoder), sound goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mid_session_catalog_over_the_limits_degrades() {
+    let door = door(DEFAULT_LIMITS).await;
+    let body = lease(&door).await;
+    let lease_id = body["lease_id"].as_str().unwrap();
+    let mut p = publish(
+        &door,
+        body["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, AUDIO_OPUS),
+    )
+    .await
+    .unwrap();
+    let taken = take_publisher(&door.hub).await;
+    write_audio(&mut p.audio, 0, 5);
+    assert_eq!(drain(&taken, 5).await.len(), 5);
+    let uhd =
+        r#""video":{"codec":"avc3.640033","codedWidth":3840,"codedHeight":2160,"framerate":120.0}"#;
+    update_catalog(&mut p, &catalog_json(uhd, AUDIO_OPUS));
+    wait_until("the update is marked degraded", || {
+        state_of(&door.hub, lease_id).degraded == Some(Degradation::ResolutionTooHigh)
+    })
+    .await;
+    assert_eq!(state_of(&door.hub, lease_id).end_reason, None);
+    write_audio(&mut p.audio, 200_000, 20);
+    let audio = drain(&taken, 20).await;
+    assert!(audio.iter().all(|u| u.kind == UnitKind::Audio));
+    assert_eq!(audio.len(), 20, "sound goes on in the same session");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), p.connection.closed())
+            .await
+            .is_err(),
+        "the broadcast is not closed"
+    );
+    assert_eq!(door.hub.live_sessions(), 1);
+}
+
 /// Owner rule (4): video leaves (heat, battery, camera taken) while audio
 /// continues in the same session, and comes back later at a new coded size.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
