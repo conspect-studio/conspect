@@ -135,6 +135,10 @@ pub struct RoutedOutput {
     /// for a routed layout and the engine reports lifecycle for the
     /// programme canvas only, so they read `unknown`, never `not_used`.
     pub uncertain: BTreeSet<String>,
+    /// Stored layouts on air (or pending) on it whose cells cannot be read
+    /// (layout id -> reason slug, see [`StoredCells`]). Any source could be
+    /// on one, so every source not on programme reads `unknown`.
+    pub unreadable: BTreeMap<String, &'static str>,
 }
 
 /// Everything the derivation reads, sampled off the clock.
@@ -197,10 +201,11 @@ pub fn derive(inputs: &TallyInputs, source_id: &str, now: Instant) -> SourceTall
     if lost || (!on_main && inputs.has(&inputs.missing, source_id)) {
         return SourceTally::unknown(source_id);
     }
+    // An unreadable layout on any output could bind any source.
     let uncertain = inputs
         .outputs
         .values()
-        .any(|o| inputs.has(&o.uncertain, source_id));
+        .any(|o| !o.unreadable.is_empty() || inputs.has(&o.uncertain, source_id));
     let mut programmes = Vec::new();
     if on_main {
         programmes.push(MAIN.to_owned());
@@ -272,6 +277,7 @@ struct Streams {
 struct OpenStream {
     id: u64,
     source: String,
+    opened: Instant,
     replaced: Arc<tokio::sync::Notify>,
 }
 
@@ -280,6 +286,10 @@ struct OpenStream {
 pub const STREAMS_PER_HOLDER: usize = 4;
 /// ...and in total on this node; more are refused with 429.
 pub const STREAMS_TOTAL: usize = 512;
+/// A stream younger than this is never replaced (the newer one gets 429):
+/// clients that reconnect on `ended {"reason":"replaced"}` against the
+/// contract cannot evict each other faster than this.
+pub const REPLACE_MIN_AGE: Duration = Duration::from_secs(10);
 
 /// The latest tally of every known source, published by the sampler and read
 /// by streams: wait-free for readers, replaced only on change.
@@ -288,6 +298,7 @@ pub struct SourceTallyBoard {
     tx: tokio::sync::watch::Sender<Arc<BTreeMap<String, SourceTally>>>,
     held: Mutex<HashMap<String, Held>>,
     streams: Arc<Mutex<Streams>>,
+    replace_min_age: Duration,
 }
 
 impl Default for SourceTallyBoard {
@@ -347,15 +358,26 @@ impl SourceTallyBoard {
             tx,
             held: Mutex::new(HashMap::new()),
             streams: Arc::new(Mutex::new(Streams::default())),
+            replace_min_age: REPLACE_MIN_AGE,
         }
     }
 
-    /// Open a stream slot for `holder` on `source`, or `None` when it or
-    /// the node is at its limit. A holder at its limit that already streams
-    /// `source` replaces its oldest such stream (a reconnecting client whose
-    /// old connection has not closed yet): that stream ends.
+    /// The board with another minimum age before a stream can be replaced
+    /// (default [`REPLACE_MIN_AGE`]); for tests that cannot wait 10 s.
     #[must_use]
-    pub fn open_stream(&self, holder: &str, source: &str) -> Option<StreamSlot> {
+    pub fn with_replace_min_age(mut self, age: Duration) -> Self {
+        self.replace_min_age = age;
+        self
+    }
+
+    /// Open a stream slot for `holder` on `source` at `now`, or `None` when
+    /// it or the node is at its limit. A holder at its limit that already
+    /// streams `source` replaces its oldest such stream (a reconnecting
+    /// client whose old connection has not closed yet), which ends; but
+    /// only one at least [`REPLACE_MIN_AGE`] old (the board's setting),
+    /// else `None`.
+    #[must_use]
+    pub fn open_stream(&self, holder: &str, source: &str, now: Instant) -> Option<StreamSlot> {
         let mut streams = self
             .streams
             .lock()
@@ -366,6 +388,7 @@ impl SourceTallyBoard {
                 .by_holder
                 .get(holder)
                 .and_then(|m| m.iter().find(|s| s.source == source))
+                .filter(|s| now.saturating_duration_since(s.opened) >= self.replace_min_age)
                 .map(|s| s.id)?;
             if let Some(gone) = streams.release(holder, oldest) {
                 gone.replaced.notify_one();
@@ -384,6 +407,7 @@ impl SourceTallyBoard {
             .push(OpenStream {
                 id,
                 source: source.to_owned(),
+                opened: now,
                 replaced: Arc::clone(&replaced),
             });
         Some(StreamSlot {
@@ -392,6 +416,15 @@ impl SourceTallyBoard {
             id,
             replaced,
         })
+    }
+
+    /// Open streams on this node now.
+    #[must_use]
+    pub fn open_streams(&self) -> usize {
+        self.streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total
     }
 
     /// Publish `inputs` at `now`, applying [`HOLD`]; notifies subscribers
@@ -549,33 +582,60 @@ fn audio_source(
     None
 }
 
+/// A stored layout's bound sources, as far as they can be proven.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredCells {
+    /// The sources its cells bind.
+    Known(Vec<String>),
+    /// Its cells cannot be read now (the slug says why): any source could
+    /// be on it.
+    Unreadable(&'static str),
+}
+
+/// [`StoredCells::Unreadable`]: the library could not be read (load failed,
+/// store busy, or a store that cannot prove a cached copy current).
+pub const LIBRARY_UNAVAILABLE: &str = "library-unavailable";
+/// [`StoredCells::Unreadable`]: the library changed and its new revision is
+/// still loading off the sampler.
+pub const LIBRARY_LOADING: &str = "library-loading";
+/// [`StoredCells::Unreadable`]: the layout's body does not parse.
+pub const BODY_UNPARSEABLE: &str = "body-unparseable";
+/// [`StoredCells::Unreadable`]: no such layout in the library, and none
+/// landed on the output.
+pub const NOT_IN_LIBRARY: &str = "not-in-library";
+
 /// The sources bound by stored layout `id` on an output: from the layout
 /// that has landed on it (or is pending) when it is that layout, else from
 /// the library (`stored`).
 fn layout_cells(
     id: &str,
     landed: [Option<&crate::output_routing::LayoutBody>; 2],
-    stored: &dyn Fn(&str) -> Option<Vec<String>>,
-) -> Vec<String> {
+    stored: &dyn Fn(&str) -> StoredCells,
+) -> StoredCells {
     landed
         .into_iter()
         .flatten()
         .find(|body| body.0.id == id)
-        .map(|body| {
-            body.0
-                .layout
-                .cells
-                .iter()
-                .filter_map(|cell| cell.source.clone())
-                .collect()
-        })
-        .or_else(|| stored(id))
-        .unwrap_or_default()
+        .map_or_else(
+            || stored(id),
+            |body| {
+                StoredCells::Known(
+                    body.0
+                        .layout
+                        .cells
+                        .iter()
+                        .filter_map(|cell| cell.source.clone())
+                        .collect(),
+                )
+            },
+        )
 }
 
 /// Resolve each routed output's live and pending feeds and its audio.
 /// `tracks` maps a discrete track name to its route's input id; `stored`
 /// gives a library layout's bound sources (for a layout not yet landed).
+/// A layout whose cells cannot be read goes into
+/// [`RoutedOutput::unreadable`], never into an empty cell list.
 ///
 /// Every output counts as a viewer output (programme): the routing
 /// readback cannot tell a monitor output from one that goes to air. Only
@@ -585,22 +645,25 @@ pub fn routed_outputs(
     live: &crate::output_routing::RoutingLive,
     me: Option<&MeTally>,
     tracks: &BTreeMap<String, String>,
-    stored: &dyn Fn(&str) -> Option<Vec<String>>,
+    stored: &dyn Fn(&str) -> StoredCells,
 ) -> BTreeMap<String, RoutedOutput> {
     use crate::output_routing::RoutedFeed;
     live.outputs
         .iter()
         .map(|(id, o)| {
             let landed = [o.cells.layout.as_ref(), o.cells.pending_layout.as_ref()];
-            let uncertain = [o.current_feed(), o.pending_feed()]
-                .into_iter()
-                .flatten()
-                .filter_map(|feed| match feed {
-                    RoutedFeed::Layout(layout) => Some(layout_cells(&layout, landed, stored)),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
+            let mut uncertain = BTreeSet::new();
+            let mut unreadable = BTreeMap::new();
+            for feed in [o.current_feed(), o.pending_feed()].into_iter().flatten() {
+                if let RoutedFeed::Layout(layout) = feed {
+                    match layout_cells(&layout, landed, stored) {
+                        StoredCells::Known(cells) => uncertain.extend(cells),
+                        StoredCells::Unreadable(reason) => {
+                            unreadable.insert(layout, reason);
+                        }
+                    }
+                }
+            }
             let showing = o
                 .current_feed()
                 .as_ref()
@@ -629,6 +692,7 @@ pub fn routed_outputs(
                     pending,
                     audio,
                     uncertain,
+                    unreadable,
                 },
             )
         })
@@ -640,13 +704,199 @@ pub fn routed_outputs(
 pub const SAMPLE_EVERY: Duration = Duration::from_millis(100);
 
 /// What the sampler remembers between reads.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct SamplerCursor {
     composed: Option<u64>,
     composed_seen: Option<Instant>,
     applied: Option<u64>,
     applied_seen: Option<Instant>,
     drawn: u64,
+    library: LibraryCache,
+}
+
+/// Stored layout id -> its bound sources (`None`: the body does not parse).
+type Library = HashMap<String, Option<Vec<String>>>;
+
+/// What a cached [`Library`] was read at: the accepted snapshot (by
+/// pointer), or the repository's [`crate::repository::Repository::revision`].
+#[derive(Debug, Clone)]
+enum LibraryRevision {
+    Accepted(Arc<crate::boot_model::DesiredState>),
+    Store(u64),
+}
+
+/// [`LibraryCache::failed`]'s revision for a failed accepted-snapshot load.
+const ACCEPTED_FAILED: u64 = u64::MAX;
+
+/// After a failed library load, the next one starts no sooner than this.
+const LIBRARY_RETRY: Duration = Duration::from_secs(1);
+
+/// The layout library as the sampler reads it: used only while provably
+/// current, loaded from the repository off the sampler thread.
+#[derive(Debug, Default)]
+struct LibraryCache {
+    ready: Option<(LibraryRevision, Arc<Library>)>,
+    /// A repository load in flight, for this revision.
+    loading: Option<(u64, std::sync::mpsc::Receiver<Result<Library, String>>)>,
+    /// The last failed load: revision, when, and its error.
+    failed: Option<(u64, Instant, String)>,
+    /// Unreadable layouts already logged: (layout id, reason).
+    logged: BTreeSet<(String, &'static str)>,
+}
+
+impl LibraryCache {
+    /// The library, if it is provably current; else why not.
+    fn current(
+        &mut self,
+        state: &crate::state::AppState,
+        now: Instant,
+    ) -> Result<Arc<Library>, &'static str> {
+        if let Some(model) = &state.boot_model {
+            // A failed snapshot load is disk I/O: not retried every sample.
+            if self.failed.as_ref().is_some_and(|(at, when, _)| {
+                *at == ACCEPTED_FAILED && now.saturating_duration_since(*when) < LIBRARY_RETRY
+            }) {
+                return Err(LIBRARY_UNAVAILABLE);
+            }
+            match model.accepted() {
+                Ok(Some(desired)) => return Ok(self.accepted(desired)),
+                // No accepted snapshot: the repository is the library.
+                Ok(None) => {}
+                Err(error) => {
+                    self.log_failure(ACCEPTED_FAILED, now, error);
+                    return Err(LIBRARY_UNAVAILABLE);
+                }
+            }
+        }
+        // A store that cannot prove a copy current is never cached, and
+        // never queried on the sampler.
+        let Some(revision) = state.repository.revision() else {
+            return Err(LIBRARY_UNAVAILABLE);
+        };
+        self.poll(now);
+        if let Some((LibraryRevision::Store(at), library)) = &self.ready {
+            if *at == revision {
+                return Ok(Arc::clone(library));
+            }
+        }
+        if self.loading.is_some() {
+            return Err(LIBRARY_LOADING);
+        }
+        if self.failed.as_ref().is_some_and(|(at, when, _)| {
+            *at == revision && now.saturating_duration_since(*when) < LIBRARY_RETRY
+        }) {
+            return Err(LIBRARY_UNAVAILABLE);
+        }
+        self.start(state, revision);
+        Err(LIBRARY_LOADING)
+    }
+
+    /// The library of an accepted snapshot, parsed once per snapshot.
+    fn accepted(&mut self, desired: Arc<crate::boot_model::DesiredState>) -> Arc<Library> {
+        if let Some((LibraryRevision::Accepted(at), library)) = &self.ready {
+            if Arc::ptr_eq(at, &desired) {
+                return Arc::clone(library);
+            }
+        }
+        let library: Arc<Library> = Arc::new(
+            desired
+                .layouts
+                .iter()
+                .map(|l| {
+                    (
+                        l.id.clone(),
+                        crate::routes::routing::layout_cell_sources(&l.body),
+                    )
+                })
+                .collect(),
+        );
+        self.ready = Some((LibraryRevision::Accepted(desired), Arc::clone(&library)));
+        self.failed = None;
+        library
+    }
+
+    /// Collect a finished load.
+    fn poll(&mut self, now: Instant) {
+        let Some((revision, rx)) = &self.loading else {
+            return;
+        };
+        let revision = *revision;
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("library loader ended without a result".to_owned())
+            }
+        };
+        self.loading = None;
+        match result {
+            Ok(library) => {
+                self.ready = Some((LibraryRevision::Store(revision), Arc::new(library)));
+                self.failed = None;
+            }
+            Err(error) => self.log_failure(revision, now, error),
+        }
+    }
+
+    /// Load revision `revision` of the repository on its own thread: a slow
+    /// store never delays the sampler.
+    fn start(&mut self, state: &crate::state::AppState, revision: u64) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let repository = Arc::clone(&state.repository);
+        let spawned = std::thread::Builder::new()
+            .name("tally-layout-library".into())
+            .spawn(move || {
+                let result = repository
+                    .list_layouts()
+                    .map(|layouts| {
+                        layouts
+                            .into_iter()
+                            .map(|v| {
+                                let cells =
+                                    crate::routes::routing::layout_cell_sources(&v.layout.body);
+                                (v.layout.id, cells)
+                            })
+                            .collect()
+                    })
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => self.loading = Some((revision, rx)),
+            Err(error) => self.log_failure(revision, Instant::now(), error.to_string()),
+        }
+    }
+
+    /// Record a failed load; logged once per distinct error.
+    fn log_failure(&mut self, revision: u64, now: Instant, error: String) {
+        if self
+            .failed
+            .as_ref()
+            .is_none_or(|(_, _, last)| *last != error)
+        {
+            tracing::warn!(%error, "tally: the layout library cannot be read; layouts on outputs read unknown");
+        }
+        self.failed = Some((revision, now, error));
+    }
+
+    /// Log each unreadable layout once per reason, and its recovery.
+    fn log_unreadable(&mut self, outputs: &BTreeMap<String, RoutedOutput>) {
+        let now: BTreeSet<(String, &'static str)> = outputs
+            .values()
+            .flat_map(|o| o.unreadable.iter().map(|(id, r)| (id.clone(), *r)))
+            .collect();
+        for (layout, reason) in now.difference(&self.logged) {
+            tracing::warn!(
+                layout = %layout,
+                reason = *reason,
+                "tally: a stored layout on an output cannot be read; every source not on programme reads unknown"
+            );
+        }
+        for (layout, reason) in self.logged.difference(&now) {
+            tracing::info!(layout = %layout, reason = *reason, "tally: stored layout readable again");
+        }
+        self.logged = now;
+    }
 }
 
 /// Sample the engine's published state into `board` every [`SAMPLE_EVERY`],
@@ -746,7 +996,7 @@ pub fn sample(
         .iter()
         .filter_map(|r| Some((r.target_track.clone()?, r.input_id.clone())))
         .collect();
-    let outputs = sample_outputs(state, me.as_ref(), &tracks);
+    let outputs = sample_outputs(state, &mut cursor.library, me.as_ref(), &tracks, now);
     let sources = crate::routes::sources::accepted_sources_system(state);
     let aliases = sources
         .iter()
@@ -773,28 +1023,41 @@ pub fn sample(
 }
 
 /// The routed outputs as [`routed_outputs`] reads them, the layout library
-/// loaded only when a stored layout needs it.
+/// read only when a stored layout needs it, and only while provably current
+/// (see [`LibraryCache`]).
 fn sample_outputs(
     state: &crate::state::AppState,
+    cache: &mut LibraryCache,
     me: Option<&MeTally>,
     tracks: &BTreeMap<String, String>,
+    now: Instant,
 ) -> BTreeMap<String, RoutedOutput> {
     let Some(live) = state
         .output_routing
         .as_ref()
         .and_then(|control| control.routing.snapshot())
     else {
+        cache.logged.clear();
         return BTreeMap::new();
     };
-    let library = std::cell::OnceCell::new();
-    let stored = |id: &str| {
-        library
-            .get_or_init(|| crate::routes::routing::layout_sources(state).ok())
-            .as_ref()
-            .and_then(|l| l.get(id))
-            .map(|l| l.sources.clone())
+    let outputs = {
+        let library = std::cell::OnceCell::new();
+        let cache_cell = std::cell::RefCell::new(&mut *cache);
+        let stored = |id: &str| {
+            let library = library.get_or_init(|| cache_cell.borrow_mut().current(state, now));
+            match library {
+                Err(reason) => StoredCells::Unreadable(reason),
+                Ok(library) => match library.get(id) {
+                    Some(Some(cells)) => StoredCells::Known(cells.clone()),
+                    Some(None) => StoredCells::Unreadable(BODY_UNPARSEABLE),
+                    None => StoredCells::Unreadable(NOT_IN_LIBRARY),
+                },
+            }
+        };
+        routed_outputs(&live, me, tracks, &stored)
     };
-    routed_outputs(&live, me, tracks, &stored)
+    cache.log_unreadable(&outputs);
+    outputs
 }
 
 /// A keyer on air now whose fill or key has lost its signal: its sources
@@ -1009,11 +1272,11 @@ fn recheck(state: &crate::state::AppState, holder: &Holder, source_id: &str) -> 
         tag = "sources",
         params(("id" = String, Path, description = "Source id.")),
         responses(
-            (status = 200, description = "Server-sent events: `tally` (a SourceTally; snapshot on connect, then on change), `: hb` every second, `ended {reason}` when the contributor session ends (reason slug: user-stopped, operator-ended, member-removed, engine-unlinked, organisation-ended, account-ended, taken-over, session-ended) or the credential is revoked (`revoked`). `on_programme` and `audible` are held for at least 1 s; `unknown` means not certain.", body = SourceTally, content_type = "text/event-stream"),
+            (status = 200, description = "Server-sent events: `tally` (a SourceTally; snapshot on connect, then on change), `: hb` every second, `ended {reason}` when the contributor session ends (reason slug: user-stopped, operator-ended, member-removed, engine-unlinked, organisation-ended, account-ended, taken-over, session-ended) or the credential is revoked (`revoked`), or a newer stream of the same credential and source replaced this one (`replaced`; terminal: the client must not reconnect automatically). `on_programme` and `audible` are held for at least 1 s; `unknown` means not certain.", body = SourceTally, content_type = "text/event-stream"),
             (status = 401, description = "Missing, invalid or revoked credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not this session's source, or not authorized to read it.", body = crate::problem::Problem),
             (status = 410, description = "The contributor session ended; `detail` is the reason slug.", body = crate::problem::Problem),
-            (status = 429, description = "Too many open tally streams for this credential or this node. At the credential's limit, a stream for a source it already streams replaces its oldest one (which ends with `replaced`) instead.", body = crate::problem::Problem),
+            (status = 429, description = "Too many open tally streams for this credential or this node. At the credential's limit, a stream for a source it already streams replaces its oldest one (which ends with `replaced`) instead, unless that one is younger than 10 s.", body = crate::problem::Problem),
             (status = 503, description = "The session authority is unavailable.", body = crate::problem::Problem),
         ),
     )
@@ -1031,7 +1294,11 @@ pub(crate) async fn stream_tally(
         Err(response) => return response,
     };
     let board = Arc::clone(&state.source_tally);
-    let Some(slot) = board.open_stream(&holder.key(principal.as_deref()), &source_id) else {
+    let Some(slot) = board.open_stream(
+        &holder.key(principal.as_deref()),
+        &source_id,
+        Instant::now(),
+    ) else {
         return crate::problem::Problem::new(
             429,
             "too-many-streams",
@@ -1261,7 +1528,12 @@ mod tests {
             .into(),
             ..RoutingLive::default()
         };
-        let outputs = routed_outputs(&live, me.as_ref(), &tracks, &|_| None);
+        // `grid` is a readable stored layout binding a source of its own.
+        let library = |id: &str| match id {
+            "grid" => StoredCells::Known(vec!["cam9".to_owned()]),
+            _ => StoredCells::Unreadable(NOT_IN_LIBRARY),
+        };
+        let outputs = routed_outputs(&live, me.as_ref(), &tracks, &library);
         assert_eq!(outputs["direct"].showing, set(&["cam2"]));
         // The preview bus is a monitor; a stored layout shows no source
         // directly (its cells are uncertain, see below).
@@ -1308,9 +1580,9 @@ mod tests {
             ..RoutingLive::default()
         };
         let library = |id: &str| match id {
-            "grid" => Some(vec!["cam1".to_owned(), "gfx".to_owned()]),
-            "next" => Some(vec!["clip".to_owned()]),
-            _ => None,
+            "grid" => StoredCells::Known(vec!["cam1".to_owned(), "gfx".to_owned()]),
+            "next" => StoredCells::Known(vec!["clip".to_owned()]),
+            _ => StoredCells::Unreadable(NOT_IN_LIBRARY),
         };
         let outputs = routed_outputs(&readback, None, &BTreeMap::new(), &library);
         assert_eq!(outputs["wall"].uncertain, set(&["cam1", "gfx"]));
@@ -1340,7 +1612,9 @@ mod tests {
             outputs: [("out".to_owned(), fading)].into(),
             ..RoutingLive::default()
         };
-        let outputs = routed_outputs(&readback, None, &BTreeMap::new(), &|_| None);
+        let outputs = routed_outputs(&readback, None, &BTreeMap::new(), &|_| {
+            StoredCells::Unreadable(NOT_IN_LIBRARY)
+        });
         assert_eq!(outputs["out"].audio, set(&["cam1", "phone"]));
     }
 
@@ -1355,7 +1629,9 @@ mod tests {
             .into(),
             ..RoutingLive::default()
         };
-        let outputs = routed_outputs(&readback, None, &BTreeMap::new(), &|_| None);
+        let outputs = routed_outputs(&readback, None, &BTreeMap::new(), &|_| {
+            StoredCells::Unreadable(NOT_IN_LIBRARY)
+        });
         assert_eq!(outputs["out"].audio, set(&["cam1", "phone"]));
     }
 
@@ -1460,21 +1736,22 @@ mod tests {
     #[test]
     fn streams_are_limited_per_holder_and_in_total() {
         let board = SourceTallyBoard::new();
+        let now = Instant::now();
         let mine: Vec<_> = (0..STREAMS_PER_HOLDER)
-            .map(|i| board.open_stream("ces:a", &format!("cam{i}")).unwrap())
+            .map(|i| board.open_stream("ces:a", &format!("cam{i}"), now).unwrap())
             .collect();
-        assert!(board.open_stream("ces:a", "other").is_none());
-        assert!(board.open_stream("ces:b", "cam0").is_some());
+        assert!(board.open_stream("ces:a", "other", now).is_none());
+        assert!(board.open_stream("ces:b", "cam0", now).is_some());
         drop(mine);
         assert!(
-            board.open_stream("ces:a", "other").is_some(),
+            board.open_stream("ces:a", "other", now).is_some(),
             "released on drop"
         );
         let many: Vec<_> = (0..STREAMS_TOTAL)
-            .filter_map(|i| board.open_stream(&format!("k{i}"), "cam1"))
+            .filter_map(|i| board.open_stream(&format!("k{i}"), "cam1", now))
             .collect();
         assert_eq!(many.len(), STREAMS_TOTAL);
-        assert!(board.open_stream("another", "cam1").is_none());
+        assert!(board.open_stream("another", "cam1", now).is_none());
     }
 
     /// Review item 4: a holder at its limit reconnecting to a source it
@@ -1483,12 +1760,14 @@ mod tests {
     #[tokio::test]
     async fn a_reconnect_to_the_same_source_replaces_the_oldest_stream() {
         let board = SourceTallyBoard::new();
+        let t0 = Instant::now();
         let mut mine: Vec<_> = ["cam1", "cam2", "cam1", "cam3"]
             .iter()
-            .map(|s| board.open_stream("ces:a", s).unwrap())
+            .map(|s| board.open_stream("ces:a", s, t0).unwrap())
             .collect();
-        assert!(board.open_stream("ces:a", "cam4").is_none(), "429");
-        let newest = board.open_stream("ces:a", "cam1").expect("replaces");
+        let later = t0 + REPLACE_MIN_AGE;
+        assert!(board.open_stream("ces:a", "cam4", later).is_none(), "429");
+        let newest = board.open_stream("ces:a", "cam1", later).expect("replaces");
         // The oldest cam1 stream (index 0) ended; the others did not.
         tokio::time::timeout(Duration::from_secs(1), mine[0].replaced())
             .await
@@ -1501,13 +1780,63 @@ mod tests {
             );
         }
         // Still at the limit: no slot leaked or double-released.
-        assert!(board.open_stream("ces:a", "cam4").is_none());
+        assert_eq!(board.open_streams(), STREAMS_PER_HOLDER);
+        assert!(board.open_stream("ces:a", "cam4", later).is_none());
         drop(mine.remove(0));
+        assert_eq!(
+            board.open_streams(),
+            STREAMS_PER_HOLDER,
+            "no double release"
+        );
         assert!(
-            board.open_stream("ces:a", "cam4").is_none(),
+            board.open_stream("ces:a", "cam4", later).is_none(),
             "no double release"
         );
         drop(newest);
-        assert!(board.open_stream("ces:a", "cam4").is_some());
+        assert_eq!(board.open_streams(), STREAMS_PER_HOLDER - 1);
+        assert!(board.open_stream("ces:a", "cam4", later).is_some());
+    }
+
+    /// Lead's item 3: `replaced` is terminal, but clients that reconnect on
+    /// it anyway cannot churn. Five clients of one holder on one source,
+    /// each reopening as soon as it is replaced: within one
+    /// [`REPLACE_MIN_AGE`] at most the first round of replacements happens,
+    /// then every reopen is refused (429) until the streams age.
+    #[tokio::test]
+    async fn clients_reconnecting_on_replaced_cannot_evict_each_other_forever() {
+        let board = SourceTallyBoard::new();
+        let t0 = Instant::now();
+        let mut slots: Vec<_> = (0..STREAMS_PER_HOLDER)
+            .map(|_| board.open_stream("ces:a", "cam1", t0).unwrap())
+            .collect();
+        // The fifth client, and every replaced one reconnecting at once.
+        let mut replaced = 0_usize;
+        let mut refused = 0_usize;
+        let mut now = t0;
+        for _ in 0..100 {
+            now += Duration::from_millis(50);
+            match board.open_stream("ces:a", "cam1", now) {
+                Some(slot) => {
+                    replaced += 1;
+                    slots.push(slot);
+                }
+                None => refused += 1,
+            }
+        }
+        // 100 tries over 5 s: none of the open streams is 10 s old.
+        assert_eq!(replaced, 0, "nothing young is replaced");
+        assert_eq!(refused, 100);
+        assert_eq!(board.open_streams(), STREAMS_PER_HOLDER);
+        // Once old enough, one reconnect replaces one stream, and the new
+        // stream is itself protected for REPLACE_MIN_AGE.
+        let aged = t0 + REPLACE_MIN_AGE;
+        let newest = board.open_stream("ces:a", "cam1", aged).expect("replaces");
+        assert_eq!(board.open_streams(), STREAMS_PER_HOLDER);
+        let soon = aged + Duration::from_millis(50);
+        let second = board
+            .open_stream("ces:a", "cam1", soon)
+            .expect("the next oldest");
+        drop((newest, second, slots));
+        assert_eq!(board.open_streams(), 0);
     }
 }

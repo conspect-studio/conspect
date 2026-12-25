@@ -110,8 +110,15 @@ fn tallies(text: &str) -> Vec<serde_json::Value> {
 }
 
 fn harness(sessions: &Arc<Sessions>) -> (support::Harness, Arc<SourceTallyBoard>) {
+    harness_on(sessions, SourceTallyBoard::new())
+}
+
+fn harness_on(
+    sessions: &Arc<Sessions>,
+    board: SourceTallyBoard,
+) -> (support::Harness, Arc<SourceTallyBoard>) {
     let authority: Arc<dyn ContributorAuthority> = sessions.clone();
-    let board = Arc::new(SourceTallyBoard::new());
+    let board = Arc::new(board);
     let shared = Arc::clone(&board);
     let h = harness_with(move |mut state| {
         state.source_tally = shared;
@@ -366,14 +373,18 @@ async fn too_many_streams_for_one_holder_is_429() {
 }
 
 /// A contributor reconnecting before its old connections closed (it may
-/// only read its own source) is never locked out: at its limit the newest
-/// stream replaces the oldest, which ends `replaced`.
+/// only read its own source) is not locked out: at its limit the newest
+/// stream replaces the oldest (once that one is old enough), which ends
+/// `replaced`, and the node still counts exactly the holder's limit.
 #[tokio::test]
 async fn a_reconnecting_contributor_replaces_its_oldest_stream() {
     let sessions = Arc::new(Sessions {
         state: AtomicU8::new(0),
     });
-    let (h, _board) = harness(&sessions);
+    let (h, board) = harness_on(
+        &sessions,
+        SourceTallyBoard::new().with_replace_min_age(Duration::ZERO),
+    );
     let mut open = Vec::new();
     for _ in 0..multiview_control::source_tally::STREAMS_PER_HOLDER {
         let resp = send(
@@ -396,4 +407,58 @@ async fn a_reconnecting_contributor_replaces_its_oldest_stream() {
     let mut other = String::new();
     assert!(read_until(&mut open[1], &mut other, |t| t.contains("event: tally")).await);
     assert!(!other.contains("event: ended"), "{other}");
+    // The replaced slot was released at once; dropping its body releases
+    // nothing twice.
+    assert_eq!(
+        board.open_streams(),
+        multiview_control::source_tally::STREAMS_PER_HOLDER
+    );
+    drop(open.remove(0));
+    tokio::task::yield_now().await;
+    assert_eq!(
+        board.open_streams(),
+        multiview_control::source_tally::STREAMS_PER_HOLDER
+    );
+    drop(resp);
+    drop(open);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while board.open_streams() != 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(board.open_streams(), 0, "every slot released once");
+}
+
+/// `replaced` is terminal; a client that reconnects on it anyway cannot
+/// evict a stream younger than `REPLACE_MIN_AGE`: it gets 429.
+#[tokio::test]
+async fn a_young_stream_is_not_replaced_the_newcomer_gets_429() {
+    let sessions = Arc::new(Sessions {
+        state: AtomicU8::new(0),
+    });
+    let (h, board) = harness(&sessions);
+    let mut open = Vec::new();
+    for _ in 0..multiview_control::source_tally::STREAMS_PER_HOLDER {
+        let resp = send(
+            &h.router,
+            bearer("/api/v1/sources/phone/tally", "ces1-phone"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        open.push(resp.into_body());
+    }
+    for _ in 0..5 {
+        let resp = send(
+            &h.router,
+            bearer("/api/v1/sources/phone/tally", "ces1-phone"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(
+        board.open_streams(),
+        multiview_control::source_tally::STREAMS_PER_HOLDER
+    );
+    let mut text = String::new();
+    assert!(read_until(&mut open[0], &mut text, |t| t.contains("event: tally")).await);
+    assert!(!text.contains("event: ended"), "{text}");
 }

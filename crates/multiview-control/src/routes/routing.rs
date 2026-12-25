@@ -924,6 +924,12 @@ impl From<Vec<String>> for LayoutReadback {
     }
 }
 
+/// The sources a stored layout body binds; `None` when the body does not
+/// parse as a layout document.
+pub(crate) fn layout_cell_sources(body: &serde_json::Value) -> Option<Vec<String>> {
+    LayoutReadback::from_body(body).map(|r| r.sources)
+}
+
 /// [`LayoutSources`] for the accepted layouts library.
 pub(crate) fn layout_sources(state: &AppState) -> ControlResult<LayoutSources> {
     let layouts = match crate::routes::authoritative_layouts(state)? {

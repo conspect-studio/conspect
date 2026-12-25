@@ -18,6 +18,7 @@ mod rig;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use multiview_control::repository::Repository;
 use multiview_control::resource_store::ResourceInput;
 use multiview_control::source_tally::{
     derive, sample, SamplerCursor, SourceTallyBoard, SourceTallyState, TallyInputs, HOLD,
@@ -382,4 +383,339 @@ fn a_keyer_engaged_with_nothing_to_draw_reports_its_sources_missing() {
     assert!(s.missing.contains("gfx"), "{:?}", s.missing);
     assert_eq!(st(&s, "gfx", now).0, SourceTallyState::Unknown);
     assert_eq!(st(&s, "a", now).0, SourceTallyState::OnProgramme);
+}
+
+/// Review item 4: `keyers_missing` reached through the real `resolve`, not
+/// set by hand. A tied DSK in a background AUTO is redefined
+/// (`allow_on_air`) onto a fill whose only frames are oversize: the pair
+/// belongs to the old fill and is dropped, the new one is never fresh-fit,
+/// yet the keyer still has a weight in the flight. The engine reports it
+/// missing and its new fill reads `unknown`, never `not_used`.
+#[test]
+fn a_keyer_with_a_weight_and_no_pair_is_missing_through_resolve() {
+    let mut cfg = dsk("dsk1", "gfx", None, 1);
+    cfg.tie = true;
+    cfg.loss = multiview_config::KeyerLossPolicy::HoldLastGood;
+    let mut run = Run::with(&[cfg.clone()], &[]);
+    let now = Instant::now();
+    run.tick();
+    run.send(SwitcherVerb::Auto(FrameCount::try_from(8_u32).unwrap()));
+    run.tick();
+    run.tick();
+    // Sample first: drawn sets are resolved against the definitions at
+    // sample time, so sets from before the redefine stay with `gfx`.
+    let _ = run.sample(now);
+    cfg.fill = "dark".into();
+    let def = run.handle.resolve_keyer(&cfg).unwrap();
+    let verb = run
+        .handle
+        .keyer_set_verb(&run.handle.keyer_definitions().unwrap(), 0, def, true);
+    run.send(verb);
+    let mut seen = None;
+    for _ in 0..4 {
+        run.rig
+            .publish_sized("dark", 90, run.index, rig::SIDE * 2, rig::SIDE * 2);
+        let frame = run.tick();
+        if frame.drawn.keyer_missing(0) {
+            seen = Some(run.sample(now));
+            break;
+        }
+    }
+    let s = seen.expect("the engine reports the engaged keyer missing");
+    assert!(s.missing.contains("dark"), "{:?}", s.missing);
+    assert_eq!(st(&s, "dark", now).0, SourceTallyState::Unknown);
+    assert_ne!(st(&s, "dark", now).0, SourceTallyState::NotUsed);
+}
+
+// ---- Lead review item 1/2: stored layouts through the real library path ----
+
+mod library {
+    use multiview_control::error::{ControlError, ControlResult};
+    use multiview_control::output_routing::{
+        AudioPlanCost, CellOwners, OutputLive, OutputOutcome, OutputRouting, OutputTakeRequest,
+        PlanCost, PlanRefusal, RoutedAudio, RoutedFeed, RoutingLive, TakeSubmitError,
+    };
+    use multiview_control::repository::{LayoutInput, Repository, VersionedLayout};
+    use multiview_control::InMemoryRepository;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    /// The layout library, which can be made to fail (a load error or a busy
+    /// database) and counts its list queries and the threads they ran on.
+    #[derive(Default)]
+    pub(super) struct Library {
+        inner: InMemoryRepository,
+        pub(super) failing: AtomicBool,
+        pub(super) lists: AtomicUsize,
+        pub(super) threads: Mutex<Vec<String>>,
+    }
+
+    impl Repository for Library {
+        fn list_layouts(&self) -> ControlResult<Vec<VersionedLayout>> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.threads
+                .lock()
+                .unwrap()
+                .push(std::thread::current().name().unwrap_or_default().to_owned());
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(ControlError::Repository("database is locked".into()));
+            }
+            self.inner.list_layouts()
+        }
+        fn get_layout(&self, id: &str) -> ControlResult<VersionedLayout> {
+            self.inner.get_layout(id)
+        }
+        fn create_layout(&self, id: &str, input: LayoutInput) -> ControlResult<VersionedLayout> {
+            self.inner.create_layout(id, input)
+        }
+        fn update_layout(&self, id: &str, input: LayoutInput) -> ControlResult<VersionedLayout> {
+            self.inner.update_layout(id, input)
+        }
+        fn delete_layout(&self, id: &str) -> ControlResult<()> {
+            self.inner.delete_layout(id)
+        }
+        fn revision(&self) -> Option<u64> {
+            self.inner.revision()
+        }
+    }
+
+    /// One routed output whose readback is set by the test.
+    pub(super) struct Routing(pub(super) Mutex<Option<RoutingLive>>);
+
+    impl OutputRouting for Routing {
+        fn plan(&self, _: &str, _: &RoutedFeed) -> Result<PlanCost, PlanRefusal> {
+            Err(PlanRefusal::OutputKindUnroutable)
+        }
+        fn plan_audio(
+            &self,
+            _: &str,
+            _: Option<&RoutedFeed>,
+            _: Option<&RoutedAudio>,
+        ) -> Result<AudioPlanCost, PlanRefusal> {
+            Ok(AudioPlanCost::default())
+        }
+        fn try_take(&self, _: OutputTakeRequest) -> Result<(), TakeSubmitError> {
+            Err(TakeSubmitError::Unroutable)
+        }
+        fn snapshot(&self) -> Option<RoutingLive> {
+            self.0.lock().unwrap().clone()
+        }
+        fn subscribe_outcomes(&self) -> Option<std::sync::mpsc::Receiver<OutputOutcome>> {
+            None
+        }
+    }
+
+    /// Output `wall` on `bus` (on air), or on `program` with `bus` pending.
+    pub(super) fn wall(bus: &str, pending: bool) -> RoutingLive {
+        let (current, pending) = if pending {
+            ("program".to_owned(), Some((bus.to_owned(), 0)))
+        } else {
+            (bus.to_owned(), None)
+        };
+        RoutingLive {
+            outputs: [(
+                "wall".to_owned(),
+                OutputLive {
+                    cells: CellOwners::default(),
+                    bus: current,
+                    since_tick: 0,
+                    pending,
+                    degraded: false,
+                    audio: None,
+                    pending_audio: None,
+                    private_audio: false,
+                    audio_outgoing: Vec::new(),
+                },
+            )]
+            .into(),
+            ..RoutingLive::default()
+        }
+    }
+
+    pub(super) fn body(source: &str) -> serde_json::Value {
+        serde_json::json!({
+            "canvas": {"width": 640, "height": 360, "fps": "25/1"},
+            "layout": {"kind": "grid", "columns": ["1fr"], "rows": ["1fr"], "areas": ["a"]},
+            "cells": [{"id": "c", "area": "a", "source": {"input_id": source}}],
+        })
+    }
+
+    pub(super) fn input(body: serde_json::Value) -> LayoutInput {
+        LayoutInput {
+            name: "L".into(),
+            body,
+        }
+    }
+}
+
+impl Run {
+    /// This run with `library` as its layout store and `routing` as its
+    /// output routing.
+    fn with_library(
+        mut self,
+        library: &Arc<library::Library>,
+        routing: &Arc<library::Routing>,
+    ) -> Self {
+        self.state.repository = library.clone();
+        self.state = self.state.clone().with_output_routing(routing.clone());
+        self
+    }
+
+    /// Sample (each one a fresh tick, at `now`) until `done`, giving the
+    /// off-sampler library load time to land.
+    fn settle(&mut self, now: &mut Instant, done: impl Fn(&TallyInputs) -> bool) -> TallyInputs {
+        for _ in 0..200 {
+            self.tick();
+            let s = self.sample(*now);
+            if done(&s) {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            *now += Duration::from_millis(10);
+        }
+        panic!("the tally never settled");
+    }
+}
+
+fn unreadable(s: &TallyInputs) -> Vec<&'static str> {
+    s.outputs
+        .values()
+        .flat_map(|o| o.unreadable.values().copied())
+        .collect()
+}
+
+/// A stored layout whose cells cannot be read (library failing, body
+/// corrupt, id not in the library) on an output, on air or pending: every
+/// source that would read `not_used` reads `unknown`; `on_programme` stays.
+/// Once the layout is readable again, sources outside it read `not_used`.
+#[test]
+fn an_unreadable_stored_layout_makes_every_unused_source_unknown_until_readable() {
+    use multiview_control::source_tally::{BODY_UNPARSEABLE, LIBRARY_UNAVAILABLE, NOT_IN_LIBRARY};
+    for pending in [false, true] {
+        for case in ["failing", "corrupt", "missing"] {
+            let library = Arc::new(library::Library::default());
+            let routing = Arc::new(library::Routing(std::sync::Mutex::new(Some(
+                library::wall("aux:L", pending),
+            ))));
+            let mut run = Run::new().with_library(&library, &routing);
+            let name = format!("{case} pending={pending}");
+            match case {
+                "failing" => {
+                    library
+                        .create_layout("L", library::input(library::body("b")))
+                        .unwrap();
+                    library
+                        .failing
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                "corrupt" => {
+                    library
+                        .create_layout("L", library::input(serde_json::json!({"cells": 7})))
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let want = match case {
+                "failing" => LIBRARY_UNAVAILABLE,
+                "corrupt" => BODY_UNPARSEABLE,
+                _ => NOT_IN_LIBRARY,
+            };
+            let mut now = Instant::now();
+            let s = run.settle(&mut now, |s| unreadable(s) == [want]);
+            // gfx is in no layout and not on air: it would read not_used.
+            assert_eq!(st(&s, "gfx", now).0, SourceTallyState::Unknown, "{name}");
+            assert_eq!(st(&s, "dark", now).0, SourceTallyState::Unknown, "{name}");
+            assert_eq!(st(&s, "a", now).0, SourceTallyState::OnProgramme, "{name}");
+            // Recovery: the layout becomes readable (binding `b`).
+            match case {
+                "failing" => library
+                    .failing
+                    .store(false, std::sync::atomic::Ordering::SeqCst),
+                "corrupt" => {
+                    library
+                        .update_layout("L", library::input(library::body("b")))
+                        .unwrap();
+                }
+                _ => {
+                    library
+                        .create_layout("L", library::input(library::body("b")))
+                        .unwrap();
+                }
+            }
+            if case == "failing" {
+                // A failed load is retried after LIBRARY_RETRY, not every sample.
+                now += Duration::from_secs(2);
+            }
+            let s = run.settle(&mut now, |s| unreadable(s).is_empty());
+            assert_eq!(st(&s, "gfx", now).0, SourceTallyState::NotUsed, "{name}");
+            assert_eq!(
+                st(&s, "b", now).0,
+                SourceTallyState::Unknown,
+                "{name}: in L"
+            );
+            assert_eq!(st(&s, "a", now).0, SourceTallyState::OnProgramme, "{name}");
+        }
+    }
+}
+
+/// Review item 2: the library is read once per revision, never on the
+/// sampler thread, and a failing one is retried on a timer, not every
+/// sample.
+#[test]
+fn the_layout_library_is_loaded_off_the_sampler_once_per_revision() {
+    let library = Arc::new(library::Library::default());
+    library
+        .create_layout("L", library::input(library::body("dark")))
+        .unwrap();
+    let routing = Arc::new(library::Routing(std::sync::Mutex::new(Some(
+        library::wall("aux:L", false),
+    ))));
+    let mut run = Run::new().with_library(&library, &routing);
+    let mut now = Instant::now();
+    let s = run.settle(&mut now, |s| unreadable(s).is_empty());
+    assert_eq!(st(&s, "dark", now).0, SourceTallyState::Unknown);
+    for _ in 0..50 {
+        run.tick();
+        let _ = run.sample(now);
+    }
+    assert_eq!(library.lists.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // An edit moves the revision: one more load, and until it lands the
+    // layout is unreadable (never the stale cells).
+    library
+        .update_layout("L", library::input(library::body("gfx")))
+        .unwrap();
+    run.tick();
+    let s = run.sample(now);
+    assert_eq!(
+        unreadable(&s),
+        [multiview_control::source_tally::LIBRARY_LOADING]
+    );
+    let s = run.settle(&mut now, |s| unreadable(s).is_empty());
+    assert_eq!(st(&s, "dark", now).0, SourceTallyState::NotUsed);
+    assert_eq!(st(&s, "gfx", now).0, SourceTallyState::Unknown);
+    assert_eq!(library.lists.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Failing: one attempt per LIBRARY_RETRY at most.
+    library
+        .failing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    library
+        .update_layout("L", library::input(library::body("dark")))
+        .unwrap();
+    let _ = run.settle(&mut now, |s| {
+        unreadable(s) == [multiview_control::source_tally::LIBRARY_UNAVAILABLE]
+    });
+    let before = library.lists.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..20 {
+        run.tick();
+        let _ = run.sample(now);
+    }
+    assert_eq!(
+        library.lists.load(std::sync::atomic::Ordering::SeqCst),
+        before
+    );
+    let threads = library.threads.lock().unwrap().clone();
+    assert!(
+        threads.iter().all(|t| t == "tally-layout-library"),
+        "{threads:?}"
+    );
 }

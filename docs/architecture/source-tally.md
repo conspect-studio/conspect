@@ -71,6 +71,24 @@ Operator labels and external tally buses are not inputs.
     its sources, so it cannot prove a cell drawn. Its bound sources (from the
     layout landed on the output, else the library) read `unknown`, never
     `not_used`; a source also drawn on `main` stays `on_programme` there.
+  - **An unreadable stored layout** on an output (on air or pending) could
+    bind any source, so every source not on programme reads `unknown`; no
+    per-source guess. Unreadable means one of:
+    - the library cannot be read (load failed, database busy), or its new
+      revision is still loading;
+    - the layout's body does not parse;
+    - the id is not in the library and no body has landed on the output.
+
+    Each layout and reason is logged once, and once more when it is readable
+    again.
+  - **Library reads.** The sampler reads the library only while a stored
+    layout is routed and its body has not landed, and only while the copy is
+    provably current:
+    - the accepted snapshot, parsed once per snapshot;
+    - else the repository, cached by its write revision and loaded on a
+      helper thread, never the sampler's. A failed load is retried after
+      1 s. A store without a revision is never cached or queried by the
+      sampler: its layouts are unreadable.
   - **Covered cells.** A cell fully covered by another cell or a keyer still
     counts as `on_programme`; occlusion is not proven. Over-reporting to the
     person on camera is the safe side.
@@ -167,11 +185,17 @@ Operator labels and external tally buses are not inputs.
     grace.
 - **Limits.** At most 4 open streams per holder (a contributor token, keyed
   by a hash; a control key by its id) and 512 per node; more get 429
-  `too-many-streams`. A holder at its limit that opens a stream for a source
-  it already streams (a client reconnecting before its old connection
-  closed) replaces its oldest stream of that source instead: that stream
-  gets `event: ended {"reason":"replaced"}` and closes. A different source
-  still gets 429.
+  `too-many-streams`.
+  - **Replacement.** A holder at its limit that opens a stream for a source
+    it already streams (a client reconnecting before its old connection
+    closed) replaces its oldest stream of that source instead: that stream
+    gets `event: ended {"reason":"replaced"}` and closes. A different source
+    still gets 429.
+  - **`replaced` is terminal.** A client must not reconnect automatically
+    on it: another connection of the same credential took its place.
+  - **Bound.** A stream younger than 10 s (`REPLACE_MIN_AGE`) is never
+    replaced; the newcomer gets 429. Clients that ignore the contract and
+    reconnect on `replaced` cannot evict each other faster than that.
 
 ## Isolation
 

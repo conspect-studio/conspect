@@ -4673,6 +4673,67 @@ fn a_staged_audio_fade_publishes_its_outgoing_source_until_it_lands() {
     }
 }
 
+/// Lead review item 4: the outgoing label of a real staged fade reaches the
+/// tally. The engine fades output `b` from `src:bars` back to `program`;
+/// through the control adapter and `routed_outputs`, `bars` stays audible
+/// while the fade lands, and only then is no longer heard on `b`.
+#[test]
+fn a_real_fade_keeps_its_outgoing_source_audible_in_the_tally() {
+    use multiview_control::output_routing::OutputRouting;
+    use multiview_control::source_tally::{routed_outputs, StoredCells, NOT_IN_LIBRARY};
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
+    let slot = output_routing_slot();
+    let outputs = ["a", "b"].map(|id| RunOutput {
+        id: Some(id.to_owned()),
+        settings: 0,
+        feed_format: None,
+        base_format: None,
+        routable: true,
+        program_audio: true,
+        audio_capability: multiview_config::OutputAudioCapability::new(
+            multiview_config::TrackDelivery::None,
+            multiview_config::TrackCapacity::AtMost(0),
+        ),
+        codec_name: String::new(),
+    });
+    slot.store(Some(Arc::new(x.h.clone().with_outputs(outputs.into()))));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+    let heard = |adapter: &crate::output_routing_control::OutputRoutingAdapter| {
+        let live = adapter.snapshot().unwrap();
+        routed_outputs(&live, None, &std::collections::BTreeMap::new(), &|_| {
+            StoredCells::Unreadable(NOT_IN_LIBRARY)
+        })["b"]
+            .audio
+            .clone()
+    };
+    let t = x.run(0, 12);
+    x.h.try_take(audio_only("source", 1, bars_src())).unwrap();
+    x.tick(t);
+    let (outcome, next) = x.until(t + 1, "source", 60);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    let t = x.run(next, 12);
+    assert!(heard(&adapter).contains("bars"));
+    x.h.try_take(audio_only("return", 1, AudioChoice::Program))
+        .unwrap();
+    x.tick(t);
+    assert!(
+        !x.h.snapshot().outputs[1].audio_settled,
+        "the fade is in flight"
+    );
+    assert!(
+        heard(&adapter).contains("bars"),
+        "the outgoing source is heard while the fade lands"
+    );
+    let (outcome, next) = x.until(t + 1, "return", 60);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    x.run(next, 12);
+    assert!(heard(&adapter).is_empty(), "program adds no direct source");
+}
+
 #[test]
 fn discrete_track_owner_is_published_only_after_the_fade_settles() {
     let mut x = audio_harness(
