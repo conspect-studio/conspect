@@ -137,8 +137,9 @@ class InstrumentArgsTest(unittest.TestCase):
         publish = mp.instrument_args('publish', 'f' * 64, [])
         self.assertEqual(play[play.index('class') + 1], mp.TEST_CLASS + '#playsProbeOutput')
         self.assertEqual(publish[publish.index('class') + 1], mp.TEST_CLASS + '#publishesToProbe')
-        bg = mp.instrument_args('background', 'f' * 64, [])
-        self.assertEqual(bg[bg.index('class') + 1], mp.BG_CLASS)
+        for mode in ('background', 'start-only', 'resume', 'resume-late'):
+            bg = mp.instrument_args(mode, 'f' * 64, [])
+            self.assertEqual(bg[bg.index('class') + 1], mp.BG_CLASS)
 
     def test_refuses_an_argument_the_shell_would_split(self):
         with self.assertRaises(mp.es.Fail):
@@ -219,6 +220,23 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual((r['video_low_s'], r['audio_low_s']), (4, 3))
         self.assertEqual(r['worst'], dict(at_s=1, video=5, audio=4))
         self.assertEqual(r['steady_after_s'], 4)
+
+    def test_posted_by_reads_the_poster_extra(self):
+        self.assertIsNone(mp.posted_by('NotificationRecord(... pkg=studio.conspect.cast.tv)'))
+        dump = 'android.title=String (Broadcast interrupted)\n      conspect.by=String (watchdog)\n'
+        self.assertEqual(mp.posted_by(dump), 'watchdog')
+        self.assertEqual(mp.posted_by('android.title=String (Broadcast interrupted)'), 'unknown')
+
+    def test_require_kill(self):
+        good = dict(started_live=True, sigkilled=True, alert_after_s=1.2, alert_by='watchdog',
+                    tap_resumed=True, intent_kept_after_tap=True)
+        late = dict(good, tap_resumed=False, intent_kept_after_tap=False)
+        self.assertEqual(mp.require_kill({'resume': good, 'resume-late': late}), [])
+        self.assertEqual(len(mp.require_kill({'resume': dict(good, alert_after_s=None)})), 1)
+        self.assertEqual(len(mp.require_kill({'resume': dict(good, alert_after_s=12.0)})), 1)
+        self.assertEqual(len(mp.require_kill({'resume': dict(good, tap_resumed=None)})), 1)
+        self.assertEqual(len(mp.require_kill({'resume-late': dict(late, tap_resumed=True)})), 1)
+        self.assertEqual(len(mp.require_kill({'resume': dict(good, sigkilled=False)})), 1)
 
     def test_exit_reason_takes_the_newest(self):
         dump = ('ApplicationExitInfo #0:\n  timestamp=2026-12-25 pid=123 realUid=10150 packageUid=10150 definingUid=10150 user=0\n'

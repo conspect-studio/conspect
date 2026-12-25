@@ -46,6 +46,11 @@
             android:exported="false"
             android:hardwareAccelerated="true"
             android:theme="@android:style/Theme.Material.NoActionBar" />
+        <!-- Alerts within seconds when the live process dies (#1070). Own process, private, bound only by LiveService. -->
+        <service
+            android:name=".live.service.LiveWatchdog"
+            android:exported="false"
+            android:process=":watchdog" />
         <!-- The live screen (#1070): attaches to LiveService; rotation recreates it, nothing live restarts. -->
         <activity
             android:name=".live.ui.LiveActivity"

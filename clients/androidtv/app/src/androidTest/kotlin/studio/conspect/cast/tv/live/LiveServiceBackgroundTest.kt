@@ -14,6 +14,8 @@ import studio.conspect.cast.tv.live.media.PublishClock
 import studio.conspect.cast.tv.live.moq.MoqPublisher
 import studio.conspect.cast.tv.live.moq.MoqTls
 import studio.conspect.cast.tv.live.service.AudioSource
+import studio.conspect.cast.tv.live.service.LiveController
+import studio.conspect.cast.tv.live.service.LiveIntentStore
 import studio.conspect.cast.tv.live.service.LiveIntent
 import studio.conspect.cast.tv.live.service.LiveRig
 import studio.conspect.cast.tv.live.service.LiveService
@@ -98,9 +100,9 @@ class LiveServiceBackgroundTest {
 
     @Test fun keepsPublishingThroughDeviceEvents() {
         val mode = args.getString("moqMode")
-        assumeTrue(args.getString("moqProbe") == "ci-avd" && (mode == "background" || mode == "start-only"))
+        assumeTrue(args.getString("moqProbe") == "ci-avd" && mode in setOf("background", "start-only", "resume", "resume-late"))
         // start-only: go live and leave it running, for the script's process-kill check.
-        val seconds = if (mode == "start-only") 10 else checkNotNull(args.getString("moqSeconds")).toInt()
+        val seconds = if (mode != "background") 10 else checkNotNull(args.getString("moqSeconds")).toInt()
         val tls = MoqTls(listOf(checkNotNull(args.getString("moqFingerprint"))))
         // moqReceiver=<https base>: the real moq-ingest receiver and the app's real lease client for every (re)dial,
         // trusting only the receiver's pinned test certificate. Otherwise the probe with its fixed URL.
@@ -120,6 +122,30 @@ class LiveServiceBackgroundTest {
             }, changed).also { rig = it }
         }
         val ctx = instrumentation.targetContext
+        if (mode == "resume" || mode == "resume-late") {
+            // After the script's SIGKILL: this is a new app process. The tap target of "Broadcast interrupted, tap to
+            // resume" is ShellActivity with ACTION_RESUME_TAP (LiveNotifications.open); fire exactly that intent.
+            // resume-late first ages the persisted intent past the 5-minute window (the clock is simulated, not waited).
+            val store = LiveIntentStore(LiveService.intentFile(ctx))
+            val kept = store.load()
+            report("moq_bg_resume", "intent_kept=${kept != null}")
+            if (kept == null) return
+            if (mode == "resume-late") store.save(kept.copy(aliveAtMs = System.currentTimeMillis() - LiveController.RESUME_WINDOW_MS - 60_000))
+            instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_WAKEUP").close()
+            instrumentation.uiAutomation.executeShellCommand("wm dismiss-keyguard").close()
+            ctx.startActivity(Intent(ctx, studio.conspect.cast.tv.link.ShellActivity::class.java)
+                .setAction(LiveService.ACTION_RESUME_TAP).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            Thread.sleep(10_000)
+            val p = publisher
+            report("moq_bg_resume", "mode=$mode,video=${p?.sentVideo ?: 0},audio=${p?.sentAudio ?: 0}," +
+                "intent_after=${store.load() != null},resumed=${(p?.sentVideo ?: 0) > 0}")
+            if (p != null) {
+                ctx.startService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_STOP_CONFIRMED))
+                Thread.sleep(1_500)
+            }
+            LiveService.rigFactory = null
+            return
+        }
         val intent = LiveIntent("probe", "android-bg", camera = true, mic = true, iso = false, returnOn = false,
             startedAtMs = System.currentTimeMillis())
         // The tap: from a visible activity, as Android 14+ requires for camera and microphone foreground services.

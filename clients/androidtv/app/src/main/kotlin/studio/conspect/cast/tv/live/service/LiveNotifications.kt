@@ -161,14 +161,18 @@ internal object LiveNotifications {
         return version(false).setPublicVersion(version(true).build()).build()
     }
 
-    fun interrupted(context: Context): Notification = alert(context, context.getString(R.string.live_interrupted_title),
-        context.getString(R.string.live_interrupted_text), open(context, resume = true))
+    /** [by] names the poster in the notification extras (diagnostics: watchdog, sticky-restart, app-start). */
+    fun interrupted(context: Context, by: String = "app-start"): Notification = alert(context,
+        context.getString(R.string.live_interrupted_title), context.getString(R.string.live_interrupted_text),
+        open(context, resume = true), by)
 
     fun signInNeeded(context: Context): Notification = alert(context, context.getString(R.string.live_signin_title),
         context.getString(R.string.live_signin_text), open(context, resume = false))
 
-    private fun alert(context: Context, title: String, text: String, tap: PendingIntent): Notification =
+    private fun alert(context: Context, title: String, text: String, tap: PendingIntent, by: String? = null): Notification =
         builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
+            .setOnlyAlertOnce(true) // a second poster (sticky restart, app start) updates silently
+            .also { b -> by?.let { b.addExtras(android.os.Bundle().apply { putString("conspect.by", it) }) } }
             .setContentTitle(title).setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(tap).setAutoCancel(true)

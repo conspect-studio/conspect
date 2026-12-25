@@ -135,6 +135,15 @@ class ManifestTest(unittest.TestCase):
         ET.SubElement(self.root, 'uses-feature', {self.a+'name': 'android.hardware.camera.front'})
         self.reject()
 
+    def test_live_watchdog_is_private_and_in_its_own_process(self):
+        dog = next(s for s in self.root.findall('application/service') if s.get(self.a+'name') == '.live.service.LiveWatchdog')
+        for attr, value in ((self.a+'exported', 'true'), (self.a+'process', ''), (self.a+'foregroundServiceType', 'camera')):
+            old = dog.get(attr)
+            dog.set(attr, value)
+            self.reject()
+            if old is None: del dog.attrib[attr]
+            else: dog.set(attr, old)
+
     def test_private_iso_and_exported_launchers(self):
         for activity in self.root.findall('application/activity'):
             old = activity.get(self.a+'exported')

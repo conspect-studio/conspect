@@ -55,6 +55,11 @@ def check_privacy(root, app):
     require(live.get(A+'exported') == 'false' and not live.findall('intent-filter'), 'live service not private')
     require(set(live.get(A+'foregroundServiceType', '').split('|')) == {'camera', 'microphone', 'mediaPlayback'},
             'unexpected live service types')
+    dogs = [s for s in app.findall('service') if s.get(A+'name', '') in ('.live.service.LiveWatchdog', APP+'.live.service.LiveWatchdog')]
+    require(len(dogs) == 1, 'missing live watchdog')
+    dog, = dogs
+    require(dog.get(A+'exported') == 'false' and not dog.findall('intent-filter') and dog.get(A+'process') == ':watchdog'
+            and not dog.get(A+'foregroundServiceType'), 'live watchdog not private, separate and passive')
     for alias in app.findall('activity-alias'):
         target = alias.get(A+'targetActivity', '')
         require(not target.startswith(iso_prefixes), 'unexpected ISO alias')

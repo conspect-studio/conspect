@@ -122,6 +122,7 @@ def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subpro
 
 
 BG_CLASS = 'studio.conspect.cast.tv.live.LiveServiceBackgroundTest'
+BG_MODES = ('background', 'start-only', 'resume', 'resume-late')
 TEST_METHODS = {'play': 'playsProbeOutput', 'publish': 'publishesToProbe'}
 RECEIVER_HTTPS = 4446
 RECEIVER_SOURCE = 'phone'
@@ -305,7 +306,7 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: '
     an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
     # One method per run, so "OK (1 test)" is that leg's own result (run bb9a7505: the play leg passed, but the class
     # run also counted the skipped publish test as "OK (2 tests)").
-    test = BG_CLASS if mode in ('background', 'start-only') else TEST_CLASS + '#' + TEST_METHODS[mode]
+    test = BG_CLASS if mode in BG_MODES else TEST_CLASS + '#' + TEST_METHODS[mode]
     args = ['am', 'instrument', '-w', '-r', '-e', 'class', test,
             '-e', 'moqProbe', 'ci-avd',
             '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
@@ -353,11 +354,28 @@ class Probe:
             self.proc.kill()
 
 
-def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, receiver=None) -> dict:
-    """A system kill while live cannot be survived by design on Android 14+ (no camera or mic from the background):
-    the honest path is "Broadcast interrupted, tap to resume". Start live (start-only leaves it running), then
-    SIGKILL the app process as the low-memory killer would, and look for the notification. It is posted by the
-    sticky restart or, failing that, at the next app start; which one posted it is reported, not assumed."""
+def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, receiver=None, clock=time.monotonic) -> dict:
+    """A system kill while live cannot be survived on Android 14+ (no camera or mic from the background), so the user
+    must hear about it at once: "Broadcast interrupted, tap to resume", posted by the watchdog process when the live
+    process dies. Twice: SIGKILL the live process, time the alert and its poster (watchdog, sticky-restart,
+    app-start), then fire the notification's tap intent: once inside the 5-minute window (must be live again) and
+    once outside it (must open the preview, not go live)."""
+    rounds = {}
+    for mode in ('resume', 'resume-late'):
+        rounds[mode] = kill_round(device, fingerprint, mode, sleep, receiver, clock)
+    return rounds
+
+
+def posted_by(dump: str) -> str | None:
+    """Who posted "Broadcast interrupted" (the conspect.by extra), from `dumpsys notification --noredact`."""
+    if 'Broadcast interrupted' not in dump:
+        return None
+    m = re.search(r'conspect\.by=String \((\w[\w-]*)\)', dump)
+    return m.group(1) if m else 'unknown'
+
+
+def kill_round(device, fingerprint, mode, sleep, receiver, clock) -> dict:
+    device.raw('shell', 'cmd', 'notification', 'cancel_all', es.APP_ID, timeout=30)  # best effort; older shells lack it
     result: dict = {}
     worker = threading.Thread(target=lambda: result.setdefault('out', device.raw(
         'shell', *instrument_args('start-only', fingerprint, [], receiver), timeout=240).stdout.decode('utf-8', 'replace')),
@@ -366,23 +384,45 @@ def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, rece
     sleep(START_ONLY_LIVE_S)  # the test goes live within its 10 s, then holds the process up
     pid = device.raw('shell', 'pidof', es.APP_ID, timeout=30).stdout.decode().strip().split()
     killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
+    t0 = clock()
+    by, alert_s = None, None
+    while clock() - t0 < ALERT_WAIT_S:
+        by = posted_by(device.raw('shell', 'dumpsys', 'notification', '--noredact', timeout=30).stdout.decode('utf-8', 'replace'))
+        if by:
+            alert_s = round(clock() - t0, 1)
+            break
+        sleep(1)
+    restarted = bool(device.raw('shell', 'pidof', es.APP_ID, timeout=30).stdout.decode().strip())
     worker.join(timeout=60)
-    out = result.get('out', '')
-    started = 'moq_bg=start-only-live' in out
-    exits = device.raw('shell', 'dumpsys', 'activity', 'exit-info', es.APP_ID, timeout=30).stdout.decode('utf-8', 'replace')
-    reason = exit_reason(exits)
+    started = 'moq_bg=start-only-live' in result.get('out', '')
+    reason = exit_reason(device.raw('shell', 'dumpsys', 'activity', 'exit-info', es.APP_ID, timeout=30).stdout.decode('utf-8', 'replace'))
+    # The tap: the notification's own intent, from a new app process (see LiveServiceBackgroundTest resume modes).
+    tap = device.raw('shell', *instrument_args(mode, fingerprint, [], receiver), timeout=120).stdout.decode('utf-8', 'replace')
+    m = re.search(r'moq_bg_resume=mode=[\w-]+,video=(\d+),audio=(\d+),intent_after=(\w+),resumed=(\w+)', tap)
+    return dict(started_live=started, sigkilled=killed, exit_reason=reason, alert_after_s=alert_s, alert_by=by,
+                app_process_back_within_wait=restarted,
+                tap_resumed=(m[4] == 'true') if m else None, tap_video=int(m[1]) if m else None,
+                intent_kept_after_tap=(m[3] == 'true') if m else None)
 
-    def offered() -> bool:
-        notes = device.raw('shell', 'dumpsys', 'notification', '--noredact', timeout=30).stdout.decode('utf-8', 'replace')
-        return 'Broadcast interrupted' in notes
-    sleep(20)
-    by = 'sticky-restart' if offered() else None
-    if by is None:
-        device.raw('shell', 'am', 'start', '-n', es.APP_ID + '/.link.ShellActivity', timeout=30)
-        sleep(5)
-        by = 'next-app-start' if offered() else None
-    return dict(started_live=started, process_alive_while_live=bool(pid), sigkilled=killed, exit_reason=reason,
-                resume_offered_by=by)
+
+def require_kill(rounds: dict) -> list[str]:
+    """Alert within ALERT_MAX_S without opening the app; a tap inside the window resumes, outside it does not."""
+    bad = []
+    for mode, r in rounds.items():
+        if not (r['started_live'] and r['sigkilled']):
+            bad.append(f'{mode}: not killed while live ({r})')
+            continue
+        if r['alert_after_s'] is None or r['alert_after_s'] > ALERT_MAX_S:
+            bad.append(f'{mode}: no alert within {ALERT_MAX_S}s (by={r.get("alert_by")}, after={r["alert_after_s"]})')
+        if mode == 'resume' and r['tap_resumed'] is not True:
+            bad.append(f'resume: tap within 5 min did not go live again ({r.get("tap_video")} video units)')
+        if mode == 'resume-late' and (r['tap_resumed'] is not False or r['intent_kept_after_tap']):
+            bad.append('resume-late: tap after 5 min must open the preview, not go live')
+    return bad
+
+
+ALERT_WAIT_S = 30
+ALERT_MAX_S = 5
 
 
 START_ONLY_LIVE_S = 25
@@ -470,11 +510,15 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
               f" worst=+{w.get('at_s')}s:v{w.get('video')}/a{w.get('audio')} steady_after_s={row['steady_after_s']}"
               f"{' STILL SILENT' if row['still_silent_at_end'] else ''}", file=sys.stderr)
     verdict['process_kill'] = kill_and_check_resume_offer(device, fingerprint, receiver=receiver)
-    print('process kill: ' + ' '.join(f'{k}={v}' for k, v in verdict['process_kill'].items()), file=sys.stderr)
+    for mode, r in verdict['process_kill'].items():
+        print(f'process kill {mode}: ' + ' '.join(f'{k}={v}' for k, v in r.items()), file=sys.stderr)
+    kill_bad = require_kill(verdict['process_kill'])
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
                                                                        if receiver is not None else [])
     if receiver_bad:
         raise cc.fail('background leg at the receiver: ' + '; '.join(receiver_bad))
+    if kill_bad:
+        raise cc.fail('process kill: ' + '; '.join(kill_bad))
     if verdict['silent_seconds'] or not verdict['recovered'] or 'OK (1 test)' not in out:
         raise cc.fail(f'background leg: media stopped outside the network loss: {verdict["silent_seconds"][:20]} '
                       f'recovered={verdict["recovered"]}')

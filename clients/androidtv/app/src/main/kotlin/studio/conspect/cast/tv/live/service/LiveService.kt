@@ -4,7 +4,9 @@ import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.app.NotificationManager
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
+import android.content.ServiceConnection
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -53,7 +55,7 @@ class LiveService : Service() {
         @Volatile internal var rigFactory: ((Context, LiveIntent, onChanged: () -> Unit) -> MediaRig)? = null
 
         /** Called from the app's start: a persisted intent means the last process died while live. */
-        internal fun checkInterrupted(context: Context) {
+        internal fun checkInterrupted(context: Context, by: String = "app-start") {
             val intent = LiveIntentStore(intentFile(context)).load() ?: return
             val c = LiveController()
             val exit = lastExit(context)
@@ -63,7 +65,7 @@ class LiveService : Service() {
                 LiveEffect.PostInterrupted -> {
                     LiveNotifications.channels(context)
                     context.getSystemService(NotificationManager::class.java)
-                        ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(context))
+                        ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(context, by))
                 }
                 else -> {}
             }
@@ -115,7 +117,7 @@ class LiveService : Service() {
         if (intent == null) {
             // A sticky restart after the system killed us while live. Android 14+ does not allow camera or mic to be
             // reopened from here, so the persisted intent becomes "Broadcast interrupted, tap to resume".
-            if (controller.mode == LiveMode.Idle) checkInterrupted(this)
+            if (controller.mode == LiveMode.Idle) checkInterrupted(this, by = "sticky-restart")
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -146,8 +148,23 @@ class LiveService : Service() {
 
     override fun onTrimMemory(level: Int) { super.onTrimMemory(level); rig?.trimMemory() }
 
+    /** Bound to [LiveWatchdog] while live: if this process dies, the watchdog alerts at once. */
+    private val watchdogConn = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {}
+        override fun onServiceDisconnected(name: ComponentName?) { watching = false; watch(true) }
+    }
+    private var watching = false
+
+    private fun watch(on: Boolean) {
+        if (on && !watching) watching = runCatching {
+            bindService(Intent(this, LiveWatchdog::class.java), watchdogConn, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
+        }.getOrDefault(false)
+        else if (!on && watching) { watching = false; runCatching { unbindService(watchdogConn) } }
+    }
+
     override fun onDestroy() {
         // Destroyed while live only when the system kills us; the persisted intent stays for "tap to resume".
+        watch(false)
         rig?.release()
         releaseLocks()
         unwatchNetwork()
@@ -215,8 +232,9 @@ class LiveService : Service() {
 
     private fun apply(effects: List<LiveEffect>) {
         for (fx in effects) when (fx) {
-            is LiveEffect.Persist -> store.save(fx.intent)
-            LiveEffect.ClearIntent -> store.clear()
+            is LiveEffect.Persist -> { store.save(fx.intent); watch(true) }
+            // Cleared first, then unbound: the watchdog sees no intent and stays silent.
+            LiveEffect.ClearIntent -> { store.clear(); watch(false) }
             is LiveEffect.StartMedia -> {
                 everSent = false
                 if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { notifyLive(); publish() } }
