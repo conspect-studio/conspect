@@ -29,7 +29,7 @@
 mod support;
 
 use multiview_config::{MultiviewConfig, StartMode};
-use multiview_control::boot_model::{load_desired, BootModel};
+use multiview_control::boot_model::{accepted_family, desired_path_for, load_desired, BootModel};
 use multiview_control::{command_bus, AppState, EngineStateSnapshot, InMemoryRepository};
 use multiview_engine::EnginePublisher;
 use multiview_events::Event;
@@ -213,15 +213,18 @@ async fn accepted_snapshot_is_faster_than_a_fresh_disk_read_for_a_200_item_famil
     // not a difference in how the list itself is built).
     let old_list_ns = median_ns(SAMPLES, || {
         let desired = load_desired(&path).unwrap().expect("envelope");
-        // The exact family the OLD `accepted_resources`/`accepted_family`
-        // built from a freshly re-read-and-validated `desired` every call.
-        let list: Vec<_> = desired.config.overlays.clone();
+        // The same JSON bodies the NEW path builds. Without them this would
+        // compare a disk read with a JSON conversion (#1116).
+        let list: Vec<_> = desired
+            .config
+            .overlays
+            .iter()
+            .map(|overlay| serde_json::to_value(overlay).unwrap())
+            .collect();
         assert_eq!(list.len(), ITEMS);
     });
     let new_list_ns = median_ns(SAMPLES, || {
-        let entries =
-            multiview_control::boot_model::accepted_family(&state, "overlays", &state.overlays)
-                .unwrap();
+        let entries = accepted_family(&state, "overlays", &state.overlays).unwrap();
         assert_eq!(entries.len(), ITEMS);
     });
 
@@ -246,6 +249,21 @@ async fn accepted_snapshot_is_faster_than_a_fresh_disk_read_for_a_200_item_famil
         "200-item LIST must be faster with no removed disk read+parse+validate: \
          old={old_list_ns}ns new={new_list_ns}ns"
     );
+}
+
+/// R3-03, without a clock: with the accepted file unreadable on disk, reads still
+/// answer from memory. A read that goes back to the disk fails here every time.
+#[tokio::test]
+async fn reads_do_not_touch_the_accepted_file() {
+    let (_dir, path, state) = Box::pin(committed(3)).await;
+    std::fs::write(desired_path_for(&path), "not an envelope").unwrap();
+    assert!(load_desired(&path).is_err());
+
+    let entries = accepted_family(&state, "overlays", &state.overlays).unwrap();
+    assert_eq!(entries.len(), 3);
+    let model = state.boot_model.clone().expect("boot model");
+    let desired = model.accepted().unwrap().expect("envelope");
+    assert_eq!(desired.config.overlays.len(), 3);
 }
 
 /// R3-03: restart must still load the accepted state from disk (the cache is
