@@ -1,0 +1,142 @@
+# Runbook — account grants and the engine uplink (Android connect)
+
+## What it is and why
+
+An Android app signed in to a Conspect account connects to an engine with a
+short-lived **grant** the backend signs (`cgr1.…`). The engine checks the grant
+offline against the backend's **public** grant key, redeems it once for an engine
+session (`ces1.…`), and from then on serves WHIP publish and WHEP/MoQ return
+playback for that one object. Revokes reach the engine over its **uplink**, a
+WebSocket to the backend that proves the engine's device key.
+
+- Decided by: conspect#1070 step 4. Design note:
+  [account-sessions-and-uplink.md](../architecture/account-sessions-and-uplink.md).
+- Built only with the `heartbeat` Cargo feature (the `nvidia`, `apple`,
+  `linux-vaapi` and `full` presets). Other builds ignore every variable below.
+- **Off by default.** With `MULTIVIEW_ACCOUNT_GRANT_KEYS` unset nothing runs, no
+  file is read or written, no network call is made, and a redeem answers `503`.
+- Never affects the programme output: the uplink, the store and the sweep are
+  control-plane tasks (invariants #1 and #10). A misconfiguration is logged and
+  leaves grants off; the engine always starts.
+
+## The key: public half only
+
+The backend's signing key and its key id are provisioned on the API Worker by the
+web runbook `docs/runbooks/account-grant-signing-key.md` (conspect-studio/web).
+That runbook records the **public** key beside the private one in the same
+1Password item (field `public`, item "Conspect account grant signing key
+<kid>", vault `Aperim`), and the key id in field `kid`.
+
+The engine needs **only the public key and its id**. Never copy the private
+key (`credential` field) to an engine. The public key is not a secret, but keep
+it in the environment file rather than in the boot TOML so rotation is one edit.
+
+The engine's format is `kid:<public>`, where `<public>` is base64url (no
+padding) of the raw 32-byte Ed25519 public key, exactly as the web runbook
+derives it. Several keys are comma-separated (rotation overlap).
+
+## Turn it on
+
+The engine reads its environment from `/etc/conspect/env` (`root`-owned, read by
+`conspect.service`). Do not print that file; edit it in place.
+
+1. **Device identity.** The engine must already be linked to the organisation:
+   `MULTIVIEW_LICENCE_MACHINE_ID` (the engine id grants are issued to) and a
+   device key in `MULTIVIEW_LICENCE_DIR` (default `/var/lib/conspect/licence/`).
+   See [conspect-licensing.md](conspect-licensing.md). The licensing loop itself
+   does not need to run.
+2. **Trusted grant key.** Read the public key into the env file without echoing
+   it (on the operator workstation, then over the usual private SSH stdin pipe):
+
+   ```bash
+   KID=ag-2027-01   # the key id, from the 1Password item's `kid` field
+   ITEM="Conspect account grant signing key $KID"
+   PUB="$(op read "op://Aperim/$ITEM/public")"
+   # On the engine host: one line in /etc/conspect/env
+   #   MULTIVIEW_ACCOUNT_GRANT_KEYS=<kid>:<public>
+   ```
+
+3. **Uplink** (so revokes arrive; without it every start holds new sessions for
+   120 s and revokes reach the engine only through an operator):
+
+   ```text
+   MULTIVIEW_UPLINK=1
+   MULTIVIEW_UPLINK_ORG=<organisation id>          # else MULTIVIEW_LICENCE_ORG
+   MULTIVIEW_UPLINK_API=https://api.conspect.studio/v0   # else MULTIVIEW_LICENCE_API
+   MULTIVIEW_UPLINK_BINDING_ID=<binding id>        # else MULTIVIEW_LICENCE_BINDING_ID
+   ```
+
+   Each `MULTIVIEW_UPLINK_*` variable falls back to its `MULTIVIEW_LICENCE_*`
+   twin, so an engine already configured for licensing needs only
+   `MULTIVIEW_UPLINK=1`. The API base must be `https://` (plain `http://` is
+   refused except to a loopback host).
+4. **Public address** the app dials, reported to the backend:
+   `MULTIVIEW_PUBLIC_BASE_URL=https://<engine host>`.
+5. Optional: `MULTIVIEW_ACCOUNT_GRANT_ISSUER` only if the backend issues from a
+   non-default origin (default `https://api.conspect.studio`).
+6. Restart (the socket unit keeps the ports): `sudo systemctl restart conspect`.
+
+## Verify
+
+With an Admin API key (the bearer `admin.<secret>` piped privately as in
+[production-deploy-and-rollback.md](production-deploy-and-rollback.md); never
+printed):
+
+```bash
+curl -s -H "Authorization: Bearer $BEARER" https://$H/api/v1/account/status
+```
+
+Expect:
+
+| Field | Healthy value |
+| --- | --- |
+| `enabled` | `true` |
+| `store.restoredFrom` | `fresh` (first start) or `current` |
+| `store.damagedCopy` | `null` |
+| `clockSkew` | present within a minute of start, `warning: false` (fix time sync if `true`: more than 30 s off) |
+| `authorisationRefreshed` | `true` once the uplink's first revoke sync finished |
+
+Also check the log (`journalctl -u conspect`): no line starting `account grants
+OFF` or `engine uplink OFF`. Each such line names its cause (a malformed key, a
+missing machine id, a licence directory another process holds, an API base that
+is not `https://`).
+
+Then from the dashboard (or the backend), the engine reports its trusted key ids
+in its capabilities (`grantKeyIds`); the id you set must be listed. A phone's
+connect now succeeds; `GET /api/v1/account/sessions` (Admin) lists its session.
+
+## Store and recovery
+
+- `account-sessions.json` (in the licence directory, `0600`, hex digests only, no
+  tokens) keeps sessions across restarts; `account-sessions.json.prev` is the last
+  good generation; `account-sessions.lock` stops a second engine process using
+  the same directory (that process logs a warning and leaves grants off).
+- A damaged store never stops the engine. It is kept as
+  `account-sessions.json.corrupt-<unix seconds>` and `restoredFrom` says what
+  happened:
+  - `previous`: the last good generation was restored. Phones whose session
+    started after it get `401` and must connect again (a new grant).
+  - `empty`: nothing could be read. Every older phone gets `401`; new connects
+    answer `503` until the backend's full revoke sync arrives (needs the uplink).
+  Keep the `.corrupt-*` file for diagnosis; delete it once examined.
+
+## Rotate the grant key
+
+Follow the web runbook's rotation: add the new `newkid:<public>` to
+`MULTIVIEW_ACCOUNT_GRANT_KEYS` **beside** the old one, restart, confirm the new id
+in `grantKeyIds`, then swap the backend secret; after a day remove the old entry
+and restart. Running sessions never depend on the key, so rotation ends none.
+
+## Turn it off
+
+- **All of it:** remove `MULTIVIEW_ACCOUNT_GRANT_KEYS` from `/etc/conspect/env`
+  and restart. Redeems and every `ces1.` request answer `503`; running app
+  sessions end with the restart. `GET /api/v1/account/status` shows
+  `enabled: false`. The store files stay (turning it back on restores those
+  sessions); delete them only if the feature is retired for good.
+- **One session:** `DELETE /api/v1/account/sessions/{id}` (Admin) ends it at once
+  (`410 operator-ended` to the app).
+- **A leaked or wrong key:** remove that `kid:` entry and restart: new grants
+  signed with it are refused at once. End any session it opened as above.
+- **Uplink only:** remove `MULTIVIEW_UPLINK` and restart. Grants still work; each
+  start holds new sessions for 120 s, and revokes need an operator.
