@@ -40,6 +40,9 @@ internal class PkceRequest(val verifier: String, val challenge: String, val stat
     fun authorizeUrl(base: String = OAuthConfig.AUTHORIZE): String = base + "?" + form(
         "response_type" to "code", "client_id" to OAuthConfig.CLIENT_ID, "redirect_uri" to OAuthConfig.REDIRECT_URI,
         "scope" to OAuthConfig.SCOPE, "state" to state, "code_challenge" to challenge, "code_challenge_method" to "S256",
+        // A fresh authentication, never a silently reused browser session: the server's 30-day chain limit counts
+        // from the browser session's auth_time, so reuse could leave far less than 30 days.
+        "prompt" to "login",
     )
 
     /**

@@ -145,4 +145,35 @@ class AccessTokensTest {
         assertEquals(0L, ChainAge.status(0, 31 * d).daysLeft)
         assertEquals("Sign in again to keep connecting to the studio.", ChainAge.status(0, 31 * d).text)
     }
+
+    /** Re-login: new tokens stored first, then the old refresh token revoked once; never retried, even if it fails. */
+    @Test fun reLoginStoresTheNewTokensThenRevokesTheOldOnceWithoutRetry() {
+        val st = store(); st.save(Tokens("x", 0, "ref.old", null))
+        val calls = ArrayList<String>()
+        val http = object : EngineHttp {
+            override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse {
+                calls += "$url stored=${st.loadRefresh()} ${body.orEmpty()}"
+                throw java.io.IOException("lost")
+            }
+        }
+        val a = AccessTokens(http, st, { 0L }, "https://a/t", "https://a/revoke")
+        a.signedIn(Tokens("acc.new", 900_000, "ref.new", null))
+        assertEquals(1, calls.size)
+        assertTrue(calls[0], calls[0].startsWith("https://a/revoke stored=ref.new ") && "token=ref.old" in calls[0])
+        a.get(); a.get()
+        assertEquals("never retried", 1, calls.size)
+    }
+
+    @Test fun noRevokeWhenTheNewTokensCouldNotBeStored() {
+        val dir = Files.createTempDirectory("acc")
+        var fail = false
+        val sealer = object : Sealer {
+            override fun seal(plain: ByteArray, aad: ByteArray): ByteArray { if (fail) throw java.io.IOException("disk"); return plain }
+            override fun open(sealed: ByteArray, aad: ByteArray) = sealed
+        }
+        val st = TokenStore(dir.resolve("a.bin").toFile(), sealer); st.save(Tokens("x", 0, "ref.old", null)); fail = true
+        val http = Http(ArrayDeque())
+        AccessTokens(http, st, { 0L }, "https://a/t", "https://a/revoke").signedIn(Tokens("acc.new", 900_000, "ref.new", null))
+        assertTrue(http.forms.isEmpty())
+    }
 }

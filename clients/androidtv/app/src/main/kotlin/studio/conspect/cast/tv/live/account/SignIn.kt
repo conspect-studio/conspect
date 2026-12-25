@@ -54,7 +54,10 @@ internal class SignIn(
         if (r.status == 200 && r.body != null) {
             val t = runCatching { Tokens.fromTokenResponse(r.body, nowMs()) }.getOrElse { return Result.Refused("bad_token_response") }
             if (t.refresh == null) return Result.Refused("no_refresh_token")
-            return Result.SignedIn(t.withFirstAuth(nowMs()))
+            // The chain deadline is the ID token's auth_time + 30 days (the server's anchor), not when the app got
+            // the tokens. Missing or unreadable: the app's own time, the later and so the less safe guess is avoided
+            // by never stating more days than the server could allow (now is ≥ auth_time).
+            return Result.SignedIn(t.withFirstAuth(IdToken.authTimeMs(r.body) ?: nowMs()))
         }
         if (r.status >= 500) return Result.Unreachable
         val error = r.body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }?.takeIf { it.isNotEmpty() }
@@ -71,6 +74,20 @@ internal class SignIn(
         if (v.isEmpty() || s.isEmpty()) return null
         return PkceRequest(v, PkceRequest.challenge(v), s)
     }
+}
+
+/**
+ * `auth_time` (seconds) from the token response's ID token, as ms. Read only for the in-app deadline; the token
+ * arrived over TLS straight from the token endpoint (OIDC Core 3.1.3.7 allows that without a signature check), and
+ * nothing is authorised on it.
+ */
+internal object IdToken {
+    fun authTimeMs(tokenResponse: String): Long? = runCatching {
+        val jwt = JSONObject(tokenResponse).optString("id_token").takeIf { it.count { c -> c == '.' } == 2 } ?: return null
+        val payload = jwt.split('.')[1]
+        val json = String(java.util.Base64.getUrlDecoder().decode(payload.padEnd((payload.length + 3) / 4 * 4, '=')), Charsets.UTF_8)
+        JSONObject(json).optLong("auth_time", -1).takeIf { it > 0 }?.times(1000)
+    }.getOrNull()
 }
 
 /** This app installation's id for connect grants (a random UUID v4, kept in no-backup storage, never transferred). */

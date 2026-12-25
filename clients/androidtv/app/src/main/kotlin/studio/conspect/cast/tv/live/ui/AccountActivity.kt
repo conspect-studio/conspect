@@ -107,7 +107,7 @@ class AccountActivity : Activity() {
             val r = signIn.complete(checkNotNull(uri))
             main.post {
                 when (r) {
-                    is SignIn.Result.SignedIn -> { tokens.signedIn(r.tokens); afterSignIn() }
+                    is SignIn.Result.SignedIn -> io { tokens.signedIn(r.tokens); main.post { afterSignIn() } }
                     is SignIn.Result.Refused -> signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
                     SignIn.Result.Unreachable -> signedOut("Could not reach Conspect. Check the connection and try again.")
                 }

@@ -28,11 +28,23 @@ internal class AccessTokens(
     private val store: TokenStore,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val tokenUrl: String = OAuthConfig.TOKEN,
+    private val revokeUrl: String = OAuthConfig.REVOKE,
 ) {
     @Volatile private var cached: Tokens? = null
 
-    /** After an interactive sign-in: a new chain, first authenticated now. */
-    @Synchronized fun signedIn(t: Tokens) { cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()); unsaved = true; saveIfNeeded() }
+    /**
+     * After an interactive sign-in: a new chain. Switch to the new tokens, store them, and only then revoke the old
+     * refresh token — best effort and exactly once, never retried: until web#882 ships, revoking an already revoked
+     * token signs the person out of the whole family. Not revoked when the new ones could not be stored (the old
+     * one may still be the only token on disk). Network: call off the main thread.
+     */
+    @Synchronized fun signedIn(t: Tokens) {
+        val old = cached?.refresh ?: store.loadRefresh()
+        cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()); unsaved = true; saveIfNeeded()
+        if (old != null && old != t.refresh && !unsaved) {
+            runCatching { http.call("POST", revokeUrl, null, revokeForm(old), "application/x-www-form-urlencoded") }
+        }
+    }
 
     /** Days left before the server refuses this sign-in chain, for the in-app warning; null when signed out. */
     @Synchronized fun chain(): ChainAge.Status? =

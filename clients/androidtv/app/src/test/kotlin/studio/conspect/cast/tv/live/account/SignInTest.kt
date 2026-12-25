@@ -33,6 +33,20 @@ class SignInTest {
         assertEquals("openid offline_access account:fleet:read", p["scope"])
         assertEquals("S256", p["code_challenge_method"]); assertEquals(43, p["code_challenge"]!!.length)
         assertFalse(p.containsKey("client_secret"))
+        assertEquals("login", p["prompt"])          // fresh auth_time, never a reused browser session
+        assertFalse(p.containsKey("refresh_retry_id"))
+    }
+
+    /** The chain deadline comes from the ID token's auth_time, not from when the app received the tokens. */
+    @Test fun theChainStartIsTheIdTokensAuthTime() {
+        fun b64(s: String) = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray())
+        val idt = b64("{\"alg\":\"RS256\"}") + "." + b64("{\"sub\":\"u\",\"auth_time\":1700000000}") + ".sig"
+        val resp = EngineResponse(200, """{"token_type":"Bearer","access_token":"acc","expires_in":900,"refresh_token":"ref","id_token":"$idt"}""", null)
+        val s = SignIn(Http(ArrayDeque(listOf(resp))), file(), { 1_800_000_000_000L })
+        val state = params(s.begin())["state"]!!
+        val r = s.complete("studio.conspect.cast.tv:/oauth2/callback?code=abc&state=$state") as SignIn.Result.SignedIn
+        assertEquals(1_700_000_000_000L, r.tokens.firstAuthMs)
+        assertNull(IdToken.authTimeMs("""{"id_token":"not-a-jwt"}"""))
     }
 
     @Test fun aRedirectWithTheRightStateSignsInAndRecordsTheChainStart() {
