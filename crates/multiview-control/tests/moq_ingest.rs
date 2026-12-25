@@ -43,9 +43,20 @@ struct Door {
     _endpoint: H3Endpoint,
     hub: Arc<IngestHub>,
     router: axum::Router,
+    protocol: &'static str,
+    /// The version the publisher offers (the configured one, or the
+    /// in-band-setup `moq-transport-14` the door also accepts).
+    client: &'static str,
 }
 
 async fn door(limits: IngestLimits) -> Door {
+    door_on(limits, "moq-transport-16").await
+}
+
+/// The protocols the front door can be configured with (`moq_startup`).
+const PROTOCOLS: [&str; 2] = ["moq-transport-16", "moq-transport-18"];
+
+async fn door_on(limits: IngestLimits, protocol: &'static str) -> Door {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -60,7 +71,7 @@ async fn door(limits: IngestLimits) -> Door {
         HashMap::from([(SOURCE.to_owned(), SourcePolicy { audio: true })]),
         limits,
     ));
-    let runtime = Runtime::external("https://localhost/moq".into(), "moq-transport-16").unwrap();
+    let runtime = Runtime::external("https://localhost/moq".into(), protocol).unwrap();
     let wt: Arc<dyn WtHandler> = Arc::new(
         MoqWt::new(runtime, None)
             .unwrap()
@@ -93,7 +104,7 @@ async fn door(limits: IngestLimits) -> Door {
     let wiring = multiview_control::moq_publish::MoqIngest::new(
         Arc::clone(&hub),
         &format!("https://[::1]:{}/moq", addr.port()),
-        "moq-transport-16",
+        protocol,
         HashMap::from([(SOURCE.to_owned(), TOKEN.to_owned())]),
     );
     let router = support::harness_with(|state| state.with_moq_ingest(wiring)).router;
@@ -101,6 +112,8 @@ async fn door(limits: IngestLimits) -> Door {
         _endpoint: endpoint,
         hub,
         router,
+        protocol,
+        client: protocol,
     }
 }
 
@@ -195,12 +208,11 @@ async fn publish(
     let mut config = moq_tokio::connect::Config::default();
     config.tls.insecure = Some(true);
     config.bind = Some("[::1]:0".parse().unwrap());
-    config.version = vec!["moq-transport-16".parse().unwrap()];
+    config.version = vec![door.client.parse().unwrap()];
     let client = config
         .init(moq_tokio::quic::Config::default())
         .unwrap()
         .with_publisher(origin.consume());
-    let _ = door;
     let connection = tokio::time::timeout(
         TIMEOUT,
         client
@@ -1275,7 +1287,17 @@ async fn warmed(
 /// video unit of the burst must reach the hub, in order, within the lead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stalled_publishers_burst_is_delivered_whole() {
-    let door = door(DEFAULT_LIMITS).await;
+    for protocol in PROTOCOLS {
+        burst_on(protocol, protocol).await;
+    }
+    // A publisher on in-band setup (moq-transport-14) at a -16 door.
+    burst_on("moq-transport-16", "moq-transport-14").await;
+}
+
+async fn burst_on(protocol: &'static str, client: &'static str) {
+    let mut door = door_on(DEFAULT_LIMITS, protocol).await;
+    door.client = client;
+    let protocol = format!("{client} at a {protocol} door");
     let (mut p, _taken, seen, base) = warmed(&door).await;
     let (mut sent_v, mut sent_a) = (0usize, 0usize);
     // 3 s of media: 100 ms audio groups (5 x 20 ms), 500 ms video groups
@@ -1310,7 +1332,12 @@ async fn a_stalled_publishers_burst_is_delivered_whole() {
     assert_eq!(
         (got.0 - base.0, got.1 - base.1),
         (sent_v, sent_a),
-        "units delivered (video, audio) after a 500 ms stall and burst"
+        "{protocol}: units delivered (video, audio) after a 500 ms stall and burst"
+    );
+    eprintln!(
+        "{protocol}: stall 500 ms + burst: video {}/{sent_v}, audio {}/{sent_a}",
+        got.0 - base.0,
+        got.1 - base.1
     );
     let seen = seen.lock().unwrap();
     for kind in [UnitKind::Video, UnitKind::Audio] {
@@ -1422,4 +1449,33 @@ async fn a_stalled_group_does_not_hold_later_audio_past_the_budget() {
     let loss = taken.status.loss(UnitKind::Audio).get();
     assert_eq!(loss.groups_skipped, 1, "the stalled group is counted");
     drop(stuck);
+}
+
+/// The refusal reaches the publisher as its code, never a bare close (a
+/// bare close makes the app redial a permanent refusal for ever): the
+/// refusal lands right after connect, before the publisher's subscribe
+/// settles, so this is repeated to show the race is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_early_refusal_always_reaches_the_publisher_as_422() {
+    let door = door(DEFAULT_LIMITS).await;
+    let too_big = catalog_json(
+        r#""video":{"codec":"avc3.640033","codedWidth":3840,"codedHeight":2160}"#,
+        "",
+    );
+    let mut bare = 0;
+    for _ in 0..25 {
+        let body = lease(&door).await;
+        let p = publish(&door, body["url"].as_str().unwrap(), SOURCE, &too_big)
+            .await
+            .unwrap();
+        if closed_code(&p).await != Some(close_code::REFUSED) {
+            bare += 1;
+        }
+    }
+    assert_eq!(bare, 0, "refusals seen as a bare close, of 25");
+    // Every refused session is finished: none holds a session slot.
+    wait_until("refused sessions released", || {
+        door.hub.live_sessions() == 0
+    })
+    .await;
 }

@@ -2342,8 +2342,7 @@ impl IngestHub {
                 Some(code) => moq.abort(moq_net::Error::App(code)),
                 None => moq.abort(moq_net::Error::Cancel),
             }
-            let _ = tokio::time::timeout(Duration::from_millis(500), moq.closed()).await;
-            driver.abort();
+            close_on_wire(driver).await;
             self.finish(&claim);
             return;
         }
@@ -2365,10 +2364,22 @@ impl IngestHub {
             None => moq.abort(moq_net::Error::Cancel),
         }
         tracing::info!(source = %claim.source_id, lease = %claim.lease_id, reason = end.as_str(), "moq ingest session ended");
-        // Let the abort reach the wire, bounded.
-        let _ = tokio::time::timeout(Duration::from_millis(500), moq.closed()).await;
-        driver.abort();
+        close_on_wire(driver).await;
         self.finish(&claim);
+    }
+}
+
+/// Let an abort reach the wire, bounded. `Session::abort` only records the
+/// error: the driver task is what closes the transport with its code. Waiting
+/// on `closed()` alone and then aborting the driver could drop the session
+/// before the close was written, and the publisher saw a bare transport
+/// close instead of the refusal (and would redial a permanent refusal).
+async fn close_on_wire(mut driver: tokio::task::JoinHandle<moq_net::Error>) {
+    if tokio::time::timeout(Duration::from_millis(500), &mut driver)
+        .await
+        .is_err()
+    {
+        driver.abort();
     }
 }
 
@@ -2792,11 +2803,22 @@ pub fn track_budget(lead: Duration) -> Duration {
     lead.saturating_add(REORDER_MARGIN)
 }
 
-/// Groups in flight per track (a burst after a stall is a few; a hostile
-/// sender opening thousands is bounded: the oldest is abandoned).
-const MAX_OPEN_GROUPS: usize = 32;
-/// Units per track waiting for an earlier group (drop-oldest past it).
+/// Audio groups read at once (a burst after a stall is a few; a hostile
+/// sender opening thousands is bounded: past it a new group is skipped and
+/// counted). Audio frames are capped at `max_audio_frame` (16 KiB).
+const MAX_OPEN_AUDIO_GROUPS: usize = 32;
+/// Video groups read at once: a group is a GOP (0.5-2 s), so a 1 s burst
+/// is one or two; a video frame may be 2 MiB, so fewer readers.
+const MAX_OPEN_VIDEO_GROUPS: usize = 8;
+/// Units per track waiting for an earlier group.
 const MAX_HELD_UNITS: usize = 512;
+/// Bytes per track waiting for an earlier group (the ring's own byte cap):
+/// past either bound the waited-for group is abandoned, never grown.
+const MAX_HELD_BYTES: usize = RING_BYTES;
+/// Reader -> sequencer channel depth. A full channel parks the reader (the
+/// transport's flow control then holds the sender), so each reader holds at
+/// most the one frame it read.
+const GROUP_EVENTS: usize = 8;
 
 /// Per-kind delivery counters: what arrived too old to use.
 #[derive(Debug, Default)]
@@ -2889,6 +2911,7 @@ struct Sequencer {
     /// When a group above `next` first arrived while `next` was not done.
     blocked_since: Option<Instant>,
     held: usize,
+    held_bytes: usize,
 }
 
 impl Sequencer {
@@ -2898,6 +2921,7 @@ impl Sequencer {
             groups: std::collections::BTreeMap::new(),
             blocked_since: None,
             held: 0,
+            held_bytes: 0,
         }
     }
 
@@ -2931,6 +2955,7 @@ impl Sequencer {
                 let gap = std::mem::take(&mut head.oversize);
                 while let Some((pts, data)) = head.units.pop_front() {
                     self.held = self.held.saturating_sub(1);
+                    self.held_bytes = self.held_bytes.saturating_sub(data.len());
                     if !out(pts, data, gap) {
                         return None;
                     }
@@ -2954,7 +2979,9 @@ impl Sequencer {
                 return Some((lost_groups, lost_units));
             }
             let since = *self.blocked_since.get_or_insert_with(Instant::now);
-            let over = self.held > MAX_HELD_UNITS || self.groups.len() > MAX_OPEN_GROUPS;
+            let over = self.held > MAX_HELD_UNITS
+                || self.held_bytes > MAX_HELD_BYTES
+                || self.groups.len() > MAX_OPEN_AUDIO_GROUPS;
             if since.elapsed() < budget && !over {
                 return Some((lost_groups, lost_units));
             }
@@ -2962,6 +2989,9 @@ impl Sequencer {
             // next group that is here.
             if let Some(head) = self.groups.remove(&next) {
                 self.held = self.held.saturating_sub(head.units.len());
+                self.held_bytes = self
+                    .held_bytes
+                    .saturating_sub(head.units.iter().map(|(_, d)| d.len()).sum());
                 lost_units += u64::try_from(head.units.len()).unwrap_or(u64::MAX);
             }
             lost_groups += 1;
@@ -3007,7 +3037,11 @@ async fn pump_track(
     let subscription = moq_net::track::Subscription::default().with_max_age(age);
     let mut sub = track.subscribe(subscription).await.ok()?;
     let loss = status.loss(kind);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<GroupEvent>(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<GroupEvent>(GROUP_EVENTS);
+    let max_open = match kind {
+        UnitKind::Video => MAX_OPEN_VIDEO_GROUPS,
+        UnitKind::Audio => MAX_OPEN_AUDIO_GROUPS,
+    };
     let mut readers = tokio::task::JoinSet::new();
     let mut seq = Sequencer::new();
     let mut guard = TimestampGuard::default();
@@ -3023,7 +3057,7 @@ async fn pump_track(
             group = sub.recv_group(), if !ended => match group {
                 Ok(Some(group)) => {
                     if seq.wants(group.sequence) {
-                        if readers.len() >= MAX_OPEN_GROUPS {
+                        if readers.len() >= max_open {
                             // Bounded: never more readers than this.
                             loss.skip(1, 0);
                             continue;
@@ -3039,9 +3073,11 @@ async fn pump_track(
             },
             Some(event) = rx.recv() => match event {
                 GroupEvent::Unit(s, pts, data) => {
+                    let len = data.len();
                     if let Some(pending) = seq.entry(s) {
                         pending.units.push_back((pts, data));
                         seq.held += 1;
+                        seq.held_bytes += len;
                     } else {
                         loss.skip(0, 1);
                     }
