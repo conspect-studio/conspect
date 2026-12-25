@@ -1,0 +1,193 @@
+package studio.conspect.cast.tv.live.lab
+
+import android.app.Activity
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.database.Cursor
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import org.json.JSONObject
+import studio.conspect.cast.tv.live.media.LiveVideoConfig
+import studio.conspect.cast.tv.live.media.LiveVideoEncoder
+import studio.conspect.cast.tv.live.media.PublishClock
+import studio.conspect.cast.tv.live.moq.MoqPublisher
+import studio.conspect.cast.tv.live.moq.MoqTls
+import studio.conspect.cast.tv.live.service.AudioSource
+import studio.conspect.cast.tv.live.service.LiveController
+import studio.conspect.cast.tv.live.service.LiveIntent
+import studio.conspect.cast.tv.live.service.LiveIntentStore
+import studio.conspect.cast.tv.live.service.LiveRig
+import studio.conspect.cast.tv.live.service.LiveService
+import studio.conspect.cast.tv.live.service.VideoSource
+import studio.conspect.cast.tv.live.session.EnginePublishLeases
+import studio.conspect.cast.tv.live.session.HttpsEngineHttp
+import java.io.File
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLContext
+import javax.net.ssl.X509TrustManager
+import kotlin.math.PI
+import kotlin.math.sin
+
+/**
+ * DEBUG SOURCE SET ONLY (#1070): the emulator's process-kill check without instrumentation. An instrumented process
+ * is treated differently by the system (its death force-stops the package), so the kill, the alert and the tap are
+ * exercised on a normal app process:
+ *
+ *   am start -n <app>/.live.lab.LiveLabActivity --es op start --es receiver <https base> --es source <id>
+ *       --es token <ci token> --es pin <sha256>      go live with a pattern and a tone against the CI receiver
+ *   am start ... --es op age                         age the persisted intent past the 5-minute resume window
+ *   am start ... --es op status                      log whether an intent is persisted
+ *   am start ... --es op stop                        the user's stop
+ *
+ * The config (CI receiver and its per-run test token, never a real credential) is kept in a debug-only file so that
+ * [LiveLabInstaller] can install the same rig in a new process after the kill: the resume tap needs it. Never logged.
+ * Absent from the release APK: the manifest checker and the release dex check reject any ".live.lab." component.
+ */
+class LiveLabActivity : Activity() {
+    private var done = false
+
+    // onResume: the activity is visible, so Android 14+ allows the camera and microphone foreground service types.
+    override fun onResume() {
+        super.onResume()
+        if (done) return
+        done = true
+        val i = intent
+        when (i.getStringExtra("op")) {
+            "start" -> {
+                val cfg = JSONObject().put("receiver", i.getStringExtra("receiver")).put("source", i.getStringExtra("source"))
+                    .put("token", i.getStringExtra("token")).put("pin", i.getStringExtra("pin"))
+                labFile(this).writeText(cfg.toString())
+                LiveLabInstaller.install(this)
+                val live = LiveIntent("lab", "android-lab", camera = true, mic = true, iso = false, returnOn = false,
+                    startedAtMs = System.currentTimeMillis())
+                startForegroundService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START)
+                    .putExtra(LiveService.EXTRA_INTENT, live.toJson()))
+                Log.i(TAG, "op=start")
+            }
+            "age" -> {
+                val store = LiveIntentStore(LiveService.intentFile(this))
+                val kept = store.load()
+                kept?.let { store.save(it.copy(aliveAtMs = System.currentTimeMillis() - LiveController.RESUME_WINDOW_MS - 60_000)) }
+                Log.i(TAG, "op=age intent=${if (kept != null) "present" else "absent"}")
+            }
+            "status" -> Log.i(TAG, "op=status intent=${if (LiveIntentStore(LiveService.intentFile(this)).load() != null) "present" else "absent"}")
+            "stop" -> {
+                startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_STOP_CONFIRMED))
+                Log.i(TAG, "op=stop")
+            }
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ finish() }, 1_500)
+    }
+
+    companion object {
+        const val TAG = "LiveLab"
+        fun labFile(c: Context) = File(c.noBackupFilesDir, "live-lab.json")
+    }
+}
+
+/** Installs the lab rig at every start of the main process while a lab config exists (after a kill, too). */
+class LiveLabInstaller : ContentProvider() {
+    override fun onCreate(): Boolean { context?.let { if (LiveLabActivity.labFile(it).exists()) install(it) }; return true }
+    override fun query(u: Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?): Cursor? = null
+    override fun getType(u: Uri): String? = null
+    override fun insert(u: Uri, v: ContentValues?): Uri? = null
+    override fun delete(u: Uri, s: String?, a: Array<out String>?) = 0
+    override fun update(u: Uri, v: ContentValues?, s: String?, a: Array<out String>?) = 0
+
+    companion object {
+        fun install(context: Context) {
+            val cfg = runCatching { JSONObject(LiveLabActivity.labFile(context).readText()) }.getOrNull() ?: return
+            val pin = cfg.getString("pin")
+            LiveService.rigFactory = { _, _, changed ->
+                val leases = EnginePublishLeases(HttpsEngineHttp(pinned(pin)), cfg.getString("receiver"), cfg.getString("source"),
+                    { cfg.getString("token") }, System::currentTimeMillis)
+                var publisher: MoqPublisher? = null
+                val rig = LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
+                    MoqPublisher(leases, MoqTls(listOf(pin)), wantVideo = v, wantAudio = a, videoHint = 640 to 360,
+                        audioConfig = asc, quality = null, requestKeyframe = key, applyQuality = {}, onView = onView)
+                        .also { publisher = it }
+                }, changed)
+                // One line every 2 s while sending: the emulator check's app-side evidence (no ids, no URLs).
+                val h = Handler(Looper.getMainLooper())
+                val started = SystemClock.elapsedRealtime()
+                h.post(object : Runnable {
+                    override fun run() {
+                        publisher?.let { Log.i(LiveLabActivity.TAG, "sent video=${it.sentVideo} audio=${it.sentAudio} t=${(SystemClock.elapsedRealtime() - started) / 1000}") }
+                        if (SystemClock.elapsedRealtime() - started < 600_000) h.postDelayed(this, 2_000)
+                    }
+                })
+                rig
+            }
+            Log.i(LiveLabActivity.TAG, "rig installed")
+        }
+
+        private fun pinned(sha256Hex: String) = SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = throw CertificateException("no client certs")
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    val leaf = chain?.firstOrNull() ?: throw CertificateException("empty chain")
+                    val got = MessageDigest.getInstance("SHA-256").digest(leaf.encoded).joinToString("") { "%02x".format(it) }
+                    if (got != sha256Hex.lowercase()) throw CertificateException("not the lab pin")
+                }
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }), null)
+        }.socketFactory
+    }
+
+    private class Pattern : VideoSource {
+        override val domain = PublishClock.Domain.MONOTONIC
+        private val stop = AtomicBoolean()
+        private var t: Thread? = null
+        override fun start(encoder: LiveVideoEncoder, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
+            stop.set(false)
+            t = Thread {
+                var frame = 0
+                val period = 1_000_000_000L / cfg.fps
+                val start = System.nanoTime()
+                while (!stop.get()) {
+                    encoder.offerFilled(start + frame * period, { !stop.get() }) { planes ->
+                        val y = planes[0]; val b = y.buffer
+                        for (row in 0 until cfg.height step 8) for (col in 0 until cfg.width step 8) {
+                            val i = row * y.rowStride + col * y.pixelStride
+                            if (i < b.limit()) b.put(i, ((row + col + frame * 4) and 0xff).toByte())
+                        }
+                    }
+                    frame++
+                    val wait = (start + frame * period - System.nanoTime()) / 1_000_000
+                    if (wait > 0) Thread.sleep(wait)
+                }
+            }.apply { isDaemon = true; start() }
+        }
+        override fun stop() { stop.set(true); t?.join(1_000) }
+    }
+
+    private class Tone : AudioSource {
+        private val stop = AtomicBoolean()
+        private var t: Thread? = null
+        override fun start(sink: (ShortArray, Long) -> Unit, failed: (Exception) -> Unit) {
+            stop.set(false)
+            t = Thread {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                var sample = 0L
+                val start = System.nanoTime()
+                while (!stop.get()) {
+                    sink(ShortArray(1024) { i -> (8000 * sin(2 * PI * 440 * (sample + i) / 48_000)).toInt().toShort() },
+                        start + sample * 1_000_000_000L / 48_000)
+                    sample += 1024
+                    val wait = (start + sample * 1_000_000_000L / 48_000 - System.nanoTime()) / 1_000_000
+                    if (wait > 0) Thread.sleep(wait)
+                }
+            }.apply { isDaemon = true; start() }
+        }
+        override fun stop() { stop.set(true); t?.join(1_000) }
+    }
+}

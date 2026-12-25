@@ -47,6 +47,8 @@ ISO_ENTRY = "Record ISO offline"
 RECORDINGS = "Recordings"
 FIXTURE = es.APP_ID + "/.link.FixtureShellActivity"
 FIXTURE_CLASS = b"FixtureShellActivity"
+# Debug-only classes that must never reach a release APK (#1070 LiveLab: the emulator process-kill check).
+DEBUG_ONLY_CLASSES = (FIXTURE_CLASS, b"LiveLabActivity", b"LiveLabInstaller", b"live/lab/")
 DEBUG_APK = es.APKS[es.APP_APK]
 RELEASE_STATE = "release launcher shell: unlinked, unconfigured, no fixture"
 TEST_APK = es.APKS[es.TEST_APK]
@@ -578,8 +580,11 @@ def release_is_fixture_free(apk: pathlib.Path) -> None:
     """The release APK must hold no fixture class in any dex and no fixture activity in its manifest."""
     with zipfile.ZipFile(apk) as archive:
         for name in archive.namelist():
-            if (name.endswith(".dex") or name == "AndroidManifest.xml") and FIXTURE_CLASS in archive.read(name):
-                raise cc.fail(f"release APK contains the fixture ({name})")
+            if name.endswith(".dex") or name == "AndroidManifest.xml":
+                data = archive.read(name)
+                for marker in DEBUG_ONLY_CLASSES:
+                    if marker in data:
+                        raise cc.fail(f"release APK contains a debug-only class {marker.decode()} ({name})")
 
 
 def fixture_only_in_debug(source_root: pathlib.Path) -> None:

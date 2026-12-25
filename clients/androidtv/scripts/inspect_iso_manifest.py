@@ -55,6 +55,9 @@ def check_privacy(root, app):
     require(live.get(A+'exported') == 'false' and not live.findall('intent-filter'), 'live service not private')
     require(set(live.get(A+'foregroundServiceType', '').split('|')) == {'camera', 'microphone', 'mediaPlayback'},
             'unexpected live service types')
+    # The debug-only LiveLab (#1070, emulator process-kill check) never ships.
+    require(not any('.live.lab.' in c.get(A+'name', '') or c.get(A+'name', '').startswith('.live.lab')
+                    for c in app), 'debug live lab in the manifest')
     dogs = [s for s in app.findall('service') if s.get(A+'name', '') in ('.live.service.LiveWatchdog', APP+'.live.service.LiveWatchdog')]
     require(len(dogs) == 1, 'missing live watchdog')
     dog, = dogs

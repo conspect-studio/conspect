@@ -135,6 +135,13 @@ class ManifestTest(unittest.TestCase):
         ET.SubElement(self.root, 'uses-feature', {self.a+'name': 'android.hardware.camera.front'})
         self.reject()
 
+    def test_rejects_the_debug_live_lab(self):
+        import xml.etree.ElementTree as ET
+        app = self.root.find('application')
+        lab = ET.SubElement(app, 'activity', {self.a+'name': '.live.lab.LiveLabActivity', self.a+'exported': 'false'})
+        self.reject()
+        app.remove(lab)
+
     def test_live_watchdog_is_private_and_in_its_own_process(self):
         dog = next(s for s in self.root.findall('application/service') if s.get(self.a+'name') == '.live.service.LiveWatchdog')
         for attr, value in ((self.a+'exported', 'true'), (self.a+'process', ''), (self.a+'foregroundServiceType', 'camera')):

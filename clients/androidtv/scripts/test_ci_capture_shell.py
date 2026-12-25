@@ -78,6 +78,13 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaises(cs.es.Fail):
                     cs.release_is_fixture_free(self.apk(tmp, **{member: b"..FixtureShellActivity.."}))
 
+    def test_live_lab_in_dex_or_manifest_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for marker in (b"LiveLabActivity", b"LiveLabInstaller", b"Lstudio/conspect/cast/tv/live/lab/X;"):
+                for member in ("classes_dex", "AndroidManifest_xml"):
+                    with self.assertRaises(cs.es.Fail):
+                        cs.release_is_fixture_free(self.apk(tmp, **{member: b".." + marker + b".."}))
+
     def test_fixture_source_only_in_debug_or_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

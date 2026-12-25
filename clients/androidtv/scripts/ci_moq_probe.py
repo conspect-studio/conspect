@@ -122,7 +122,7 @@ def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subpro
 
 
 BG_CLASS = 'studio.conspect.cast.tv.live.LiveServiceBackgroundTest'
-BG_MODES = ('background', 'start-only', 'resume', 'resume-late')
+BG_MODES = ('background',)
 TEST_METHODS = {'play': 'playsProbeOutput', 'publish': 'publishesToProbe'}
 RECEIVER_HTTPS = 4446
 RECEIVER_SOURCE = 'phone'
@@ -307,11 +307,7 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: '
     # One method per run, so "OK (1 test)" is that leg's own result (run bb9a7505: the play leg passed, but the class
     # run also counted the skipped publish test as "OK (2 tests)").
     test = BG_CLASS if mode in BG_MODES else TEST_CLASS + '#' + TEST_METHODS[mode]
-    # start-only is SIGKILLed on purpose. Without --no-restart (Android 11+), the death of an instrumented process is
-    # an instrumentation crash and the system force-stops the whole package: the watchdog process dies with it and
-    # the sticky restart is cancelled (run 54173f39: "Crash of app ... running instrumentation"), so nothing the
-    # product does after a real kill could be observed.
-    args = ['am', 'instrument', '-w', '-r'] + (['--no-restart'] if mode == 'start-only' else []) + ['-e', 'class', test,
+    args = ['am', 'instrument', '-w', '-r', '-e', 'class', test,
             '-e', 'moqProbe', 'ci-avd',
             '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
     if tickets:
@@ -360,76 +356,129 @@ class Probe:
 
 def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, receiver=None, clock=time.monotonic) -> dict:
     """A system kill while live cannot be survived on Android 14+ (no camera or mic from the background), so the user
-    must hear about it at once: "Broadcast interrupted, tap to resume", posted by the watchdog process when the live
-    process dies. Twice: SIGKILL the live process, time the alert and its poster (watchdog, sticky-restart,
-    app-start), then fire the notification's tap intent: once inside the 5-minute window (must be live again) and
-    once outside it (must open the preview, not go live)."""
+    must be told at once: "Broadcast interrupted, tap to resume". Run on a NORMAL app process (the debug-only
+    LiveLabActivity, no instrumentation: an instrumented process's death force-stops the package). Per round: go
+    live, kill, time each poster separately from its LiveAlert line (watchdog, sticky-restart, app-start), record the
+    ActivityManager lines and whether :watchdog survived the kill, then tap (the notification's own intent via
+    am start) inside the 5-minute window (must be live again) or after it (must not go live)."""
+    if receiver is None:
+        return {'skipped': 'needs the real receiver (the lab publishes through engine leases)'}
     rounds = {}
-    for mode in ('resume', 'resume-late'):
-        rounds[mode] = kill_round(device, fingerprint, mode, sleep, receiver, clock)
+    for mode, kill in (('sigkill', 'sigkill'), ('lmk', 'lmk'), ('late-tap', 'sigkill')):
+        rounds[mode] = lab_round(device, fingerprint, receiver, mode, kill, sleep, clock)
     return rounds
 
 
-def posted_by(dump: str) -> str | None:
-    """Who posted "Broadcast interrupted" (the conspect.by extra), from `dumpsys notification --noredact`."""
-    if 'Broadcast interrupted' not in dump:
-        return None
-    m = re.search(r'conspect\.by=String \((\w[\w-]*)\)', dump)
-    return m.group(1) if m else 'unknown'
+LAB = es.APP_ID + '/.live.lab.LiveLabActivity'
+SHELL = es.APP_ID + '/.link.ShellActivity'
+RESUME_ACTION = 'studio.conspect.cast.tv.live.RESUME'
 
 
-def kill_round(device, fingerprint, mode, sleep, receiver, clock) -> dict:
-    device.raw('shell', 'cmd', 'notification', 'cancel_all', es.APP_ID, timeout=30)  # best effort; older shells lack it
-    result: dict = {}
-    worker = threading.Thread(target=lambda: result.setdefault('out', device.raw(
-        'shell', *instrument_args('start-only', fingerprint, [], receiver), timeout=240).stdout.decode('utf-8', 'replace')),
-        daemon=True)
-    worker.start()
-    sleep(START_ONLY_LIVE_S)  # the test goes live within its 10 s, then holds the process up
-    pid = device.raw('shell', 'pidof', es.APP_ID, timeout=30).stdout.decode().strip().split()
-    killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
-    t0 = clock()
-    by, alert_s = None, None
-    while clock() - t0 < ALERT_WAIT_S:
-        by = posted_by(device.raw('shell', 'dumpsys', 'notification', '--noredact', timeout=30).stdout.decode('utf-8', 'replace'))
-        if by:
-            alert_s = round(clock() - t0, 1)
-            break
-        sleep(1)
-    restarted = bool(device.raw('shell', 'pidof', es.APP_ID, timeout=30).stdout.decode().strip())
-    worker.join(timeout=60)
-    started = 'moq_bg=start-only-live' in result.get('out', '')
-    reason = exit_reason(device.raw('shell', 'dumpsys', 'activity', 'exit-info', es.APP_ID, timeout=30).stdout.decode('utf-8', 'replace'))
-    # The tap: the notification's own intent, from a new app process (see LiveServiceBackgroundTest resume modes).
-    tap = device.raw('shell', *instrument_args(mode, fingerprint, [], receiver), timeout=120).stdout.decode('utf-8', 'replace')
-    m = re.search(r'moq_bg_resume=mode=[\w-]+,video=(\d+),audio=(\d+),intent_after=(\w+),resumed=(\w+)', tap)
-    return dict(started_live=started, sigkilled=killed, exit_reason=reason, alert_after_s=alert_s, alert_by=by,
-                app_process_back_within_wait=restarted,
-                tap_resumed=(m[4] == 'true') if m else None, tap_video=int(m[1]) if m else None,
-                intent_kept_after_tap=(m[3] == 'true') if m else None)
+def lab_logs(device) -> str:
+    return device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveAlert:I', 'LiveLab:I', 'ActivityManager:I',
+                      timeout=30).stdout.decode('utf-8', 'replace')
+
+
+def epoch_of(log: str, pattern: str) -> float | None:
+    """Epoch seconds of the first logcat line (-v epoch) matching [pattern]."""
+    for line in log.splitlines():
+        if re.search(pattern, line):
+            m = re.match(r'\s*(\d+\.\d+)', line)
+            if m:
+                return float(m[1])
+    return None
+
+
+def sent_video(log: str) -> int:
+    counts = [int(v) for v in re.findall(r'LiveLab\s*: sent video=(\d+)', log)]
+    return max(counts) if counts else 0
+
+
+def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    sh('am', 'force-stop', es.APP_ID)
+    sh('cmd', 'notification', 'cancel_all', es.APP_ID)
+    sh('logcat', '-c')
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', receiver.base(),
+       '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', fingerprint, t=60)
+    sleep(12)
+    before = lab_logs(device)
+    live = sent_video(before) > 0
+    sh('input', 'keyevent', 'KEYCODE_HOME')  # off screen, as a real kill finds it
+    sleep(2)
+    pid = sh('pidof', es.APP_ID).strip().split()
+    dog_pid = sh('pidof', es.APP_ID + ':watchdog').strip().split()
+    killed_at = time.time()
+    if kill == 'lmk':
+        # The closest to a low-memory kill this image allows for a foreground service: ask the system to kill the
+        # app's background processes. A foreground service is protected, so this usually does NOTHING; reported.
+        sh('am', 'kill', es.APP_ID)
+        sleep(3)
+        killed = sh('pidof', es.APP_ID).strip().split() != pid
+    else:
+        killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
+    sleep(ALERT_WAIT_S)
+    log = lab_logs(device)
+    dog_alive = bool(dog_pid) and sh('pidof', es.APP_ID + ':watchdog').strip().split() == dog_pid
+
+    def after(pattern):
+        t = epoch_of(log, pattern)
+        return round(t - killed_at, 1) if t is not None else None
+    result = dict(live_before_kill=live, kill=kill, killed=killed, watchdog_pid_alive_after=dog_alive,
+                  watchdog_unbound_s=after(r'LiveAlert.*watchdog unbound'),
+                  watchdog_posted_s=after(r'LiveAlert.*posted by=watchdog'),
+                  sticky_posted_s=after(r'LiveAlert.*posted by=sticky-restart'),
+                  app_start_posted_s=after(r'LiveAlert.*posted by=app-start'),
+                  corrected=bool(re.search(r'LiveAlert.*corrected', log)),
+                  am_lines=[re.sub(r'^\s*\d+\.\d+\s+', '', l)[:200] for l in log.splitlines()
+                            if 'ActivityManager' in l and es.APP_ID in l][:12])
+    if not killed:
+        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+        sleep(3)
+        return result
+    if mode == 'late-tap':
+        sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'age', t=60)
+        sleep(2)
+    sh('logcat', '-c')
+    sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)  # what the notification's tap starts
+    sleep(12)
+    tap = lab_logs(device)
+    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'status', t=60)
+    sleep(2)
+    status = lab_logs(device)
+    result.update(tap_resumed=sent_video(tap) > 0, tap_video=sent_video(tap),
+                  intent_after_tap='present' if 'intent=present' in status else 'absent')
+    sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+    sleep(3)
+    return result
 
 
 def require_kill(rounds: dict) -> list[str]:
-    """Alert within ALERT_MAX_S without opening the app; a tap inside the window resumes, outside it does not."""
+    """The watchdog alone must alert within ALERT_MAX_S of a SIGKILL; a tap inside the window resumes, after it
+    does not. The lmk round is reported, not required (a foreground service is usually not killable that way)."""
+    if 'skipped' in rounds:
+        return []
     bad = []
     for mode, r in rounds.items():
-        if not (r['started_live'] and r['sigkilled']):
-            bad.append(f'{mode}: not killed while live ({r})')
+        if mode == 'lmk':
             continue
-        if r['alert_after_s'] is None or r['alert_after_s'] > ALERT_MAX_S:
-            bad.append(f'{mode}: no alert within {ALERT_MAX_S}s (by={r.get("alert_by")}, after={r["alert_after_s"]})')
-        if mode == 'resume' and r['tap_resumed'] is not True:
-            bad.append(f'resume: tap within 5 min did not go live again ({r.get("tap_video")} video units)')
-        if mode == 'resume-late' and (r['tap_resumed'] is not False or r['intent_kept_after_tap']):
-            bad.append('resume-late: tap after 5 min must open the preview, not go live')
+        if not (r['live_before_kill'] and r['killed']):
+            bad.append(f'{mode}: not killed while live (live={r["live_before_kill"]}, killed={r["killed"]})')
+            continue
+        if r['watchdog_posted_s'] is None or r['watchdog_posted_s'] > ALERT_MAX_S:
+            bad.append(f'{mode}: watchdog did not alert within {ALERT_MAX_S}s (after={r["watchdog_posted_s"]}, '
+                       f'sticky={r["sticky_posted_s"]})')
+        if mode == 'sigkill' and r.get('tap_resumed') is not True:
+            bad.append(f'sigkill: tap within 5 min did not go live again ({r.get("tap_video")} video units)')
+        if mode == 'late-tap' and (r.get('tap_resumed') is not False or r.get('intent_after_tap') != 'absent'):
+            bad.append('late-tap: tap after 5 min must open the preview, not go live, and clear the intent')
     return bad
 
 
-ALERT_WAIT_S = 30
+ALERT_WAIT_S = 15
 ALERT_MAX_S = 5
 
-
-START_ONLY_LIVE_S = 25
 
 
 def exit_reason(dump: str) -> str | None:
@@ -515,7 +564,10 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
               f"{' STILL SILENT' if row['still_silent_at_end'] else ''}", file=sys.stderr)
     verdict['process_kill'] = kill_and_check_resume_offer(device, fingerprint, receiver=receiver)
     for mode, r in verdict['process_kill'].items():
-        print(f'process kill {mode}: ' + ' '.join(f'{k}={v}' for k, v in r.items()), file=sys.stderr)
+        print(f'process kill {mode}: ' + (' '.join(f'{k}={v}' for k, v in r.items() if k != 'am_lines')
+                                          if isinstance(r, dict) else str(r)), file=sys.stderr)
+        for line in (r.get('am_lines', []) if isinstance(r, dict) else []):
+            print(f'process kill {mode} am: {line}', file=sys.stderr)
     kill_bad = require_kill(verdict['process_kill'])
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
                                                                        if receiver is not None else [])

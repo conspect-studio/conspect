@@ -132,17 +132,12 @@ class InstrumentArgsTest(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     mp.parse_status(bad, 'moq_play')
 
-    def test_only_the_killed_run_keeps_the_package_alive(self):
-        self.assertIn('--no-restart', mp.instrument_args('start-only', 'f' * 64, []))
-        for mode in ('background', 'play', 'publish', 'resume', 'resume-late'):
-            self.assertNotIn('--no-restart', mp.instrument_args(mode, 'f' * 64, ['t=a'] if mode == 'play' else []))
-
     def test_each_leg_runs_only_its_own_method(self):
         play = mp.instrument_args('play', 'f' * 64, ['ticket=a'])
         publish = mp.instrument_args('publish', 'f' * 64, [])
         self.assertEqual(play[play.index('class') + 1], mp.TEST_CLASS + '#playsProbeOutput')
         self.assertEqual(publish[publish.index('class') + 1], mp.TEST_CLASS + '#publishesToProbe')
-        for mode in ('background', 'start-only', 'resume', 'resume-late'):
+        for mode in ('background',):
             bg = mp.instrument_args(mode, 'f' * 64, [])
             self.assertEqual(bg[bg.index('class') + 1], mp.BG_CLASS)
 
@@ -226,22 +221,28 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(r['worst'], dict(at_s=1, video=5, audio=4))
         self.assertEqual(r['steady_after_s'], 4)
 
-    def test_posted_by_reads_the_poster_extra(self):
-        self.assertIsNone(mp.posted_by('NotificationRecord(... pkg=studio.conspect.cast.tv)'))
-        dump = 'android.title=String (Broadcast interrupted)\n      conspect.by=String (watchdog)\n'
-        self.assertEqual(mp.posted_by(dump), 'watchdog')
-        self.assertEqual(mp.posted_by('android.title=String (Broadcast interrupted)'), 'unknown')
+    def test_lab_log_parsing(self):
+        log = ('1798210000.100  1  2 I LiveLab : sent video=0 audio=3 t=0\n'
+               '1798210002.100  1  2 I LiveLab : sent video=57 audio=90 t=2\n'
+               '1798210010.500  3  4 I LiveAlert: posted by=watchdog\n')
+        self.assertEqual(mp.sent_video(log), 57)
+        self.assertEqual(mp.epoch_of(log, r'posted by=watchdog'), 1798210010.5)
+        self.assertIsNone(mp.epoch_of(log, r'posted by=sticky-restart'))
 
-    def test_require_kill(self):
-        good = dict(started_live=True, sigkilled=True, alert_after_s=1.2, alert_by='watchdog',
-                    tap_resumed=True, intent_kept_after_tap=True)
-        late = dict(good, tap_resumed=False, intent_kept_after_tap=False)
-        self.assertEqual(mp.require_kill({'resume': good, 'resume-late': late}), [])
-        self.assertEqual(len(mp.require_kill({'resume': dict(good, alert_after_s=None)})), 1)
-        self.assertEqual(len(mp.require_kill({'resume': dict(good, alert_after_s=12.0)})), 1)
-        self.assertEqual(len(mp.require_kill({'resume': dict(good, tap_resumed=None)})), 1)
-        self.assertEqual(len(mp.require_kill({'resume-late': dict(late, tap_resumed=True)})), 1)
-        self.assertEqual(len(mp.require_kill({'resume': dict(good, sigkilled=False)})), 1)
+    def test_require_kill_needs_the_watchdog_itself(self):
+        good = dict(live_before_kill=True, killed=True, watchdog_posted_s=1.8, sticky_posted_s=1.2,
+                    tap_resumed=True, tap_video=40, intent_after_tap='present')
+        late = dict(good, tap_resumed=False, tap_video=0, intent_after_tap='absent')
+        lmk = dict(good, killed=False, watchdog_posted_s=None)
+        self.assertEqual(mp.require_kill({'sigkill': good, 'lmk': lmk, 'late-tap': late}), [])
+        self.assertEqual(mp.require_kill({'skipped': 'probe'}), [])
+        # The sticky restart alone does not count: the watchdog must alert by itself.
+        self.assertEqual(len(mp.require_kill({'sigkill': dict(good, watchdog_posted_s=None)})), 1)
+        self.assertEqual(len(mp.require_kill({'sigkill': dict(good, watchdog_posted_s=6.0)})), 1)
+        self.assertEqual(len(mp.require_kill({'sigkill': dict(good, tap_resumed=None)})), 1)
+        self.assertEqual(len(mp.require_kill({'late-tap': dict(late, tap_resumed=True)})), 1)
+        self.assertEqual(len(mp.require_kill({'late-tap': dict(late, intent_after_tap='present')})), 1)
+        self.assertEqual(len(mp.require_kill({'sigkill': dict(good, killed=False)})), 1)
 
     def test_exit_reason_takes_the_newest(self):
         dump = ('ApplicationExitInfo #0:\n  timestamp=2026-12-25 pid=123 realUid=10150 packageUid=10150 definingUid=10150 user=0\n'
