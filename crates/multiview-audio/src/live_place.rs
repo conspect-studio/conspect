@@ -28,6 +28,9 @@ use crate::store::AudioStore;
 /// picture (shown on arrival), within ITU-R BT.1359's undetectable range
 /// for late audio (125 ms).
 pub const LIVE_LEAD: i64 = 4_800;
+/// [`LIVE_LEAD`] as a duration (at 48 kHz): how long a live sender's
+/// pictures wait so they meet their sound.
+pub const LIVE_LEAD_DURATION: std::time::Duration = std::time::Duration::from_millis(100);
 /// Below this lead the next read would hit unwritten frames: re-anchor.
 pub const LEAD_MIN: i64 = 960;
 /// Above this lead the sender has run far ahead (a burst after a stall that
