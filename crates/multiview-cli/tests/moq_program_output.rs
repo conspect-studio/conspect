@@ -6,7 +6,9 @@
 //! transport-free claim seam (the QUIC leg is proven separately in
 //! `multiview-control/tests/moq_ingest.rs`). The publisher connects LATE (well
 //! after the bus started reading), the case a phone in a show always hits.
-//! Needs the `ffmpeg` CLI with libx264 for the fixture (skips otherwise).
+//! Needs the `ffmpeg` CLI with libx264 for the fixture. Without it the test
+//! skips loudly, unless `CONSPECT_REQUIRE_FFMPEG_CLI=1` (set by the CI job
+//! that owns it), which makes a missing encoder a failure.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -37,6 +39,16 @@ const TICKS: u64 = 10 * FPS;
 const LATE: Duration = Duration::from_secs(3);
 /// Then publishes for this long.
 const PUBLISH: Duration = Duration::from_secs(5);
+
+/// A missing fixture tool: a failure where the tool is required, else a
+/// loud skip.
+fn missing(what: &str) {
+    assert!(
+        std::env::var("CONSPECT_REQUIRE_FFMPEG_CLI").as_deref() != Ok("1"),
+        "{what}, and CONSPECT_REQUIRE_FFMPEG_CLI=1 requires it"
+    );
+    eprintln!("SKIPPED: {what}");
+}
 
 fn tool(name: &str) -> bool {
     Command::new(name)
@@ -315,12 +327,12 @@ fn zero_crossing_hz(samples: &[f32]) -> f64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_phone_reaches_programme_pixels_and_tone() {
     if !tool("ffmpeg") {
-        eprintln!("ffmpeg CLI unavailable; skipping");
+        missing("ffmpeg CLI unavailable");
         return;
     }
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let Some(fixture) = fixture(dir.path(), PUBLISH.as_secs() + 1) else {
-        eprintln!("ffmpeg cannot encode the H.264/AAC fixture (libx264?); skipping");
+        missing("ffmpeg cannot encode the H.264/AAC fixture (libx264?)");
         return;
     };
     let playlist = dir.path().join("out/index.m3u8");
