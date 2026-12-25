@@ -397,9 +397,9 @@ async fn a_late_phone_reaches_programme_pixels_and_tone() {
     }
 
     // A/V offset: the first programme frame with the picture versus the first
-    // audio with the tone. The tone must not trail the picture by more than
-    // one frame plus 120 ms (the anchor lead), whatever the bus cursor was at
-    // connect.
+    // audio with the tone, either way at most one frame plus 20 ms, whatever
+    // the bus cursor was at connect: the picture waits the same lead the
+    // sound is placed ahead of the bus.
     let first_tone = pcm
         .chunks(480)
         .position(|c| rms(c) > 0.05)
@@ -407,7 +407,7 @@ async fn a_late_phone_reaches_programme_pixels_and_tone() {
         * 0.01;
     eprintln!("first picture {first_picture:.3} s, first tone {first_tone:.3} s");
     assert!(
-        first_tone - first_picture < 0.04 + 0.12 && first_picture - first_tone < 0.5,
+        (first_tone - first_picture).abs() <= 0.04 + 0.02,
         "A/V offset at connect: picture {first_picture:.3} s, tone {first_tone:.3} s"
     );
 }
