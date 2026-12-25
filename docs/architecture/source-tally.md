@@ -189,3 +189,11 @@ Operator labels and external tally buses are not inputs.
 - Occlusion: a fully covered cell counts as on programme.
 - The account-grant implementation of `ContributorAuthority` lands with the
   contributor-session store (`engine-uplink`).
+- DVE transitions: the engine's transition styles are MIX, DIP and WIPE
+  (`multiview-engine` `TransitionStyle`). A DVE exists only as a switcher
+  descriptor capability (`multiview-core` `switcher::descriptor`) and the
+  engine never draws one, so no DVE incoming source can be tallied. When the
+  engine gains a DVE, its incoming picture must be recorded in `Drawn`
+  from its first contributing frame like the others.
+- Stored layouts on routed outputs read `unknown`, not `on_programme`: there
+  is no per-cell drawn readback for a routed layout (see Rules).
