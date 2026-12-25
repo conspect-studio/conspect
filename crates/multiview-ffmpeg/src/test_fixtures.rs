@@ -68,6 +68,16 @@ pub const RECT_W: i32 = 400;
 /// Height of the subtitle bitmap rect (source px).
 pub const RECT_H: i32 = 60;
 
+/// Rows at the top of the picture whose brightness tells its second: see
+/// [`second_luma`].
+pub const SECOND_BAND_H: i32 = 64;
+
+/// The brightness of the top [`SECOND_BAND_H`] rows in second `second` of the clip.
+#[must_use]
+pub fn second_luma(second: i64) -> u8 {
+    u8::try_from(40 + second.clamp(0, 6) * 30).unwrap_or(u8::MAX)
+}
+
 /// Generate the DVB-sub MPEG-TS fixture at `path`: an `mpeg2video` program plus
 /// one `dvbsub` cue active from [`CUE_START_S`] (held for the decoder's default
 /// on-screen duration), tagged `language=eng`.
@@ -412,6 +422,16 @@ unsafe fn encode_video(
         }
         // A dim grey field: Y ~ 40, neutral chroma 128.
         fill_plane((*frame).data[0], (*frame).linesize[0], WIDTH, HEIGHT, 40);
+        // The top rows get brighter every second, so a test can tell which picture
+        // it is looking at.
+        let second = i / i64::from(FPS);
+        fill_plane(
+            (*frame).data[0],
+            (*frame).linesize[0],
+            WIDTH,
+            SECOND_BAND_H,
+            second_luma(second),
+        );
         fill_plane(
             (*frame).data[1],
             (*frame).linesize[1],
