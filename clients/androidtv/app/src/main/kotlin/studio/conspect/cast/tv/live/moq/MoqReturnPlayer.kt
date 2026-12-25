@@ -70,6 +70,9 @@ internal class MoqReturnPlayer(
     private val faults: (CodecFault) -> Unit = {},
     /** KEY_LOW_LATENCY on the video decoder (API 30+). A diagnostic switch for the probe; true in the app. */
     private val videoLowLatency: Boolean = true,
+    /** Delivery budgets; a diagnostic switch for the probe (maxAge 0 for the before/after delay comparison). */
+    private val audioSubscription: uniffi.moq.MoqSubscription = AUDIO_SUBSCRIPTION,
+    private val videoSubscription: uniffi.moq.MoqSubscription = VIDEO_SUBSCRIPTION,
 ) {
     private val stagesSeen = java.util.Collections.synchronizedSet(HashSet<String>())
     private fun reached(name: String) { if (stagesSeen.add(name)) stage(name) }
@@ -232,12 +235,12 @@ internal class MoqReturnPlayer(
         if (initial) createDecoders(v?.second, a?.second)
         if (v != null && surface != null) {
             val avcc = AvcConfig.parse(checkNotNull(v.second.description) { "video without avcC" })
-            val c = broadcast.subscribeMedia(v.first, v.second.container, VIDEO_SUBSCRIPTION)
+            val c = broadcast.subscribeMedia(v.first, v.second.container, videoSubscription)
             leg.consumers += c
             leg.jobs += scope.launch { pump(leg, c, isVideo = true, prefix = avcc.lengthSize) }
         }
         if (a != null) {
-            val c = broadcast.subscribeMedia(a.first, a.second.container, AUDIO_SUBSCRIPTION)
+            val c = broadcast.subscribeMedia(a.first, a.second.container, audioSubscription)
             leg.consumers += c
             leg.jobs += scope.launch { pump(leg, c, isVideo = false, prefix = 0) }
         }

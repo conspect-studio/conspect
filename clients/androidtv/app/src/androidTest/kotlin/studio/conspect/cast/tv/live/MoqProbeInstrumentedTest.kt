@@ -122,7 +122,8 @@ class MoqProbeInstrumentedTest {
 
     /** One player on [sink] for at most [forMs]; reports every codec fault in full and returns the player. */
     private fun play(tag: String, leases: LeaseSource, sink: Sink, lowLatency: Boolean, until: (MoqReturnPlayer) -> Boolean,
-            forMs: Long, states: ConcurrentLinkedQueue<String>, stages: ConcurrentLinkedQueue<String>, keep: Boolean = false): MoqReturnPlayer {
+            forMs: Long, states: ConcurrentLinkedQueue<String>, stages: ConcurrentLinkedQueue<String>, keep: Boolean = false,
+            maxAgeZero: Boolean = false): MoqReturnPlayer {
         val faults = ConcurrentLinkedQueue<String>()
         val player = MoqReturnPlayer(leases, sink.surface, tls, { states += it.toString() },
             stage = { stages += it; report("moq_play_stage", "$tag:$it") },
@@ -130,10 +131,18 @@ class MoqProbeInstrumentedTest {
                 faults += f.toString()
                 android.util.Log.w("MoqProbe", "$tag codec fault: $f")
                 report("moq_codec_fault", "$tag:$f")
-            }, videoLowLatency = lowLatency)
+            }, videoLowLatency = lowLatency,
+            audioSubscription = if (maxAgeZero) uniffi.moq.MoqSubscription() else studio.conspect.cast.tv.live.moq.AUDIO_SUBSCRIPTION,
+            videoSubscription = if (maxAgeZero) uniffi.moq.MoqSubscription() else studio.conspect.cast.tv.live.moq.VIDEO_SUBSCRIPTION)
         player.start()
         awaitTrue(forMs) { until(player) }
+        val a0 = player.audioPlayedFrames
+        val buffered = ArrayList<Long>()
+        repeat(8) { Thread.sleep(250); player.audioBufferedMs()?.let { buffered += it } }
+        val audio2s = player.audioPlayedFrames - a0
         report("moq_play_variant", "$tag:surface_frames=${sink.consumed()},rendered=${player.videoRendered}," +
+            "audio_frames2s=$audio2s,audio_buffered_ms(min/med/max)=${buffered.sorted().let { if (it.isEmpty()) "none" else "${it.first()}/${it[it.size / 2]}/${it.last()}" }}," +
+            "av_offset_ms=${player.avOffsetMs},audio_au_in=${player.audioUnitsIn}," +
             "dropped=${player.videoDropped},rebuilds=${player.videoRebuilds},codec=${player.videoCodecName}," +
             "faults=${faults.size},states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
         if (!keep) { player.stop(); Thread.sleep(300) }
@@ -147,11 +156,13 @@ class MoqProbeInstrumentedTest {
         // Diagnosis first (each a fresh ticket, all minted within the probe's 60 s lease clamp): the same stream
         // through (a) a GL-consumed SurfaceTexture, (b) the ImageReader without KEY_LOW_LATENCY. Reported, not
         // asserted: they tell a test-surface fault from a player or stream fault.
-        for ((tag, sinkOf, low) in listOf(Triple("gl-texture", ::glTextureSink, true), Triple("reader-nolowlat", ::imageReaderSink, false))) {
+        // The second variant also subscribes with maxAge 0 (the earlier default): the before for the delay report.
+        for ((tag, sinkOf, low) in listOf(Triple("gl-texture", ::glTextureSink, true), Triple("reader-nolowlat-maxage0", ::imageReaderSink, false))) {
             val sink = sinkOf()
             try {
                 play(tag, FixedLeases(listOf(all[if (tag == "gl-texture") 0 else 1]), "media"), sink, low,
-                    { it.videoRendered >= 90 }, 8_000, ConcurrentLinkedQueue(), ConcurrentLinkedQueue())
+                    { it.videoRendered >= 90 }, 8_000, ConcurrentLinkedQueue(), ConcurrentLinkedQueue(),
+                    maxAgeZero = tag.endsWith("maxage0"))
             } catch (e: Exception) { report("moq_play_variant", "$tag:error=${e.javaClass.simpleName}") } finally { sink.close() }
         }
         // The asserted run. The first lease carries a ticket the engine never issued (as an expired or revoked one):
