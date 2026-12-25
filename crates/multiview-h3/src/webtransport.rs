@@ -90,6 +90,11 @@ pub fn error_from_http3(code: u64) -> Option<u32> {
 
 /// `H3_WEBTRANSPORT_BUFFERED_STREAM_REJECTED`.
 pub const BUFFERED_STREAM_REJECTED: u64 = 0x3994_bd84;
+/// How long, after a local session close, the session's stream resets
+/// wait for the peer to act on the close capsule (see
+/// `SessionState::abandon`). Bounded by the session's stream count.
+const CLOSE_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// `H3_WEBTRANSPORT_SESSION_GONE`.
 pub const SESSION_GONE: u64 = 0x170d_7b68;
 
@@ -296,6 +301,9 @@ pub(crate) struct SessionState {
     session_id: u64,
     protocol: Option<String>,
     closed_tx: watch::Sender<Option<WtError>>,
+    /// A local close was requested (first wins); its capsule may still be
+    /// in flight.
+    closing: std::sync::atomic::AtomicBool,
     connect_send: tokio::sync::Mutex<Option<ConnectSend>>,
     /// The runtime the connection is served on (the front door's). Every
     /// task this session spawns runs there, whichever runtime or thread
@@ -320,6 +328,24 @@ impl SessionState {
         self.closed_tx.borrow().clone()
     }
 
+    /// Runs `abandon` (a stream reset or stop) now, or, after a local
+    /// close, once the peer has acted on it (closed the connection) or
+    /// [`CLOSE_LINGER`] passed. QUIC does not order frames across streams:
+    /// a reset seen before the close capsule ends the peer's session on its
+    /// own, and the peer (first close wins) never reads our code. A
+    /// refused publisher then sees a bare close and redials for ever.
+    fn abandon(self: &Arc<Self>, abandon: impl FnOnce() + Send + 'static) {
+        if !self.closing.load(std::sync::atomic::Ordering::Acquire) {
+            abandon();
+            return;
+        }
+        let conn = self.conn.clone();
+        self.runtime.spawn(async move {
+            let _ = tokio::time::timeout(CLOSE_LINGER, conn.closed()).await;
+            abandon();
+        });
+    }
+
     async fn wait_closed(&self) -> WtError {
         let mut rx = self.closed_tx.subscribe();
         let res = match rx.wait_for(Option::is_some).await {
@@ -331,27 +357,53 @@ impl SessionState {
         res
     }
 
-    /// Sends `CLOSE_WEBTRANSPORT_SESSION` on the CONNECT stream and finishes
-    /// it (best effort, bounded), on the connection's runtime: callable from
-    /// any runtime or from a plain thread.
-    fn send_close(self: &Arc<Self>, code: u32, reason: &str) {
+    /// Closes the session locally with `code`: sends
+    /// `CLOSE_WEBTRANSPORT_SESSION` on the CONNECT stream (best effort,
+    /// bounded), on the connection's runtime, callable from any runtime or
+    /// from a plain thread. First close wins; a no-op once the session is
+    /// closed.
+    ///
+    /// The capsule is queued BEFORE the session is marked closed: marking
+    /// resets the session's streams, and a peer that sees those resets first
+    /// ends its session on them and closes locally, never reading our code
+    /// (a refused publisher then saw a bare close and redialled). Once the
+    /// capsule is written (or could not be), the session is marked closed.
+    fn begin_close(self: &Arc<Self>, code: u32, reason: &str) {
+        if self.closed_now().is_some()
+            || self.closing.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let err = WtError::SessionClosed {
+            code,
+            reason: reason.to_owned(),
+        };
         let capsule = Bytes::from(capsule::encode_close(code, reason));
         let state = Arc::clone(self);
         self.runtime.spawn(async move {
             let mut guard = state.connect_send.lock().await;
-            if let Some(mut send) = guard.take() {
-                // Bounded: a peer that never grants flow-control credit
-                // cannot pin this task.
-                let write = async {
-                    send.send_data(capsule).await?;
-                    send.finish().await
-                };
-                if tokio::time::timeout(std::time::Duration::from_secs(5), write)
-                    .await
-                    .is_err()
-                {
-                    send.stop_stream(h3::error::Code::H3_NO_ERROR);
-                }
+            let Some(mut send) = guard.take() else {
+                drop(guard);
+                state.mark_closed(err);
+                return;
+            };
+            drop(guard);
+            let queued =
+                tokio::time::timeout(std::time::Duration::from_secs(1), send.send_data(capsule))
+                    .await;
+            // The capsule is in the send queue ahead of every reset.
+            state.mark_closed(err);
+            if !matches!(queued, Ok(Ok(()))) {
+                send.stop_stream(h3::error::Code::H3_NO_ERROR);
+                return;
+            }
+            // Bounded: a peer that never grants flow-control credit cannot
+            // pin this task.
+            if tokio::time::timeout(std::time::Duration::from_secs(5), send.finish())
+                .await
+                .is_err()
+            {
+                send.stop_stream(h3::error::Code::H3_NO_ERROR);
             }
         });
     }
@@ -371,12 +423,7 @@ struct Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        if self.state.mark_closed(WtError::SessionClosed {
-            code: 0,
-            reason: String::new(),
-        }) {
-            self.state.send_close(0, "");
-        }
+        self.state.begin_close(0, "");
     }
 }
 
@@ -424,6 +471,7 @@ impl WtSession {
             session_id,
             protocol,
             closed_tx: watch::channel(None).0,
+            closing: std::sync::atomic::AtomicBool::new(false),
             connect_send: tokio::sync::Mutex::new(Some(connect_send)),
             runtime,
         });
@@ -636,12 +684,7 @@ impl web_transport_trait::Session for WtSession {
 
     fn close(&self, code: u32, reason: &str) {
         let reason = capsule::truncate_reason(reason);
-        if self.inner.state.mark_closed(WtError::SessionClosed {
-            code,
-            reason: reason.to_owned(),
-        }) {
-            self.inner.state.send_close(code, reason);
-        }
+        self.inner.state.begin_close(code, reason);
     }
 
     async fn closed(&self) -> Self::Error {
@@ -649,9 +692,11 @@ impl web_transport_trait::Session for WtSession {
     }
 }
 
-/// Outgoing WebTransport stream. Reset (code 0) on drop unless finished.
+/// Outgoing WebTransport stream. Reset (code 0) on drop unless finished
+/// (after a local session close, only once the peer could read the close).
 pub struct WtSendStream {
-    stream: noq::SendStream,
+    /// Always `Some` until dropped (taken by `Drop` only).
+    stream: Option<noq::SendStream>,
     state: Arc<SessionState>,
     finished: bool,
 }
@@ -659,7 +704,7 @@ pub struct WtSendStream {
 impl WtSendStream {
     fn new(stream: noq::SendStream, state: &Arc<SessionState>) -> Self {
         Self {
-            stream,
+            stream: Some(stream),
             state: Arc::clone(state),
             finished: false,
         }
@@ -667,20 +712,32 @@ impl WtSendStream {
 
     fn check_session(&mut self) -> Result<(), WtError> {
         if let Some(err) = self.state.closed_now() {
-            let _ = self
-                .stream
-                .reset(noq::VarInt::from_u64(SESSION_GONE).unwrap_or(noq::VarInt::MAX));
             self.finished = true;
+            if let Some(mut stream) = self.stream.take() {
+                self.state.abandon(move || {
+                    let _ = stream
+                        .reset(noq::VarInt::from_u64(SESSION_GONE).unwrap_or(noq::VarInt::MAX));
+                });
+            }
             return Err(err);
         }
         Ok(())
+    }
+
+    fn stream(&mut self) -> Result<&mut noq::SendStream, WtError> {
+        self.stream.as_mut().ok_or(WtError::ClosedStream)
     }
 }
 
 impl Drop for WtSendStream {
     fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.stream.reset(wt_code(0));
+        if self.finished {
+            return;
+        }
+        if let Some(mut stream) = self.stream.take() {
+            self.state.abandon(move || {
+                let _ = stream.reset(wt_code(0));
+            });
         }
     }
 }
@@ -711,8 +768,8 @@ impl web_transport_trait::SendStream for WtSendStream {
         // (by the invariant above, nothing was committed in that case),
         // which makes the two outcomes mutually exclusive by construction
         // rather than by race-loser luck.
-        let stream = &mut self.stream;
-        let state = &self.state;
+        let state = Arc::clone(&self.state);
+        let stream = self.stream()?;
         let result: Result<usize, WtError> = poll_fn(|cx| {
             if let Poll::Ready(res) = Pin::new(&mut *stream).poll_write(cx, buf) {
                 return Poll::Ready(res.map_err(map_write_error));
@@ -723,33 +780,43 @@ impl web_transport_trait::SendStream for WtSendStream {
         })
         .await;
         if result.is_err() {
-            let _ = self
-                .stream
-                .reset(noq::VarInt::from_u64(SESSION_GONE).unwrap_or(noq::VarInt::MAX));
             self.finished = true;
+            if let Some(mut stream) = self.stream.take() {
+                self.state.abandon(move || {
+                    let _ = stream
+                        .reset(noq::VarInt::from_u64(SESSION_GONE).unwrap_or(noq::VarInt::MAX));
+                });
+            }
         }
         result
     }
 
     fn set_priority(&mut self, order: u8) {
-        let _ = self.stream.set_priority(i32::from(order));
+        if let Some(stream) = self.stream.as_mut() {
+            let _ = stream.set_priority(i32::from(order));
+        }
     }
 
     fn finish(&mut self) -> Result<(), Self::Error> {
         self.check_session()?;
         self.finished = true;
-        self.stream.finish().map_err(|_| WtError::ClosedStream)
+        self.stream()?.finish().map_err(|_| WtError::ClosedStream)
     }
 
     fn reset(&mut self, code: u32) {
         self.finished = true;
-        let _ = self.stream.reset(wt_code(code));
+        if let Some(mut stream) = self.stream.take() {
+            self.state.abandon(move || {
+                let _ = stream.reset(wt_code(code));
+            });
+        }
     }
 
     async fn closed(&mut self) -> Result<(), Self::Error> {
         let state = Arc::clone(&self.state);
+        let stream = self.stream()?;
         tokio::select! {
-            res = self.stream.stopped() => match res {
+            res = stream.stopped() => match res {
                 Ok(None) => Ok(()),
                 Ok(Some(code)) => Err(WtError::StreamStopped(error_from_http3(code.into_inner()).unwrap_or(0))),
                 Err(noq::StoppedError::ConnectionLost(e)) => Err(map_connection_error(&e)),
@@ -762,7 +829,8 @@ impl web_transport_trait::SendStream for WtSendStream {
 
 /// Incoming WebTransport stream. Stopped (code 0) on drop by noq.
 pub struct WtRecvStream {
-    stream: noq::RecvStream,
+    /// Always `Some` until abandoned (dropped, or the session closed).
+    stream: Option<noq::RecvStream>,
     prefix: Option<Bytes>,
     state: Arc<SessionState>,
 }
@@ -770,7 +838,7 @@ pub struct WtRecvStream {
 impl WtRecvStream {
     fn new(stream: noq::RecvStream, prefix: Option<Bytes>, state: &Arc<SessionState>) -> Self {
         Self {
-            stream,
+            stream: Some(stream),
             prefix: prefix.filter(|p| !p.is_empty()),
             state: Arc::clone(state),
         }
@@ -778,12 +846,33 @@ impl WtRecvStream {
 
     fn check_session(&mut self) -> Result<(), WtError> {
         if let Some(err) = self.state.closed_now() {
-            let _ = self
-                .stream
-                .stop(noq::VarInt::from_u64(SESSION_GONE).unwrap_or(noq::VarInt::MAX));
+            self.stop_gone();
             return Err(err);
         }
         Ok(())
+    }
+
+    fn stop_gone(&mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            self.state.abandon(move || {
+                let _ =
+                    stream.stop(noq::VarInt::from_u64(SESSION_GONE).unwrap_or(noq::VarInt::MAX));
+            });
+        }
+    }
+
+    fn stream(&mut self) -> Result<&mut noq::RecvStream, WtError> {
+        self.stream.as_mut().ok_or(WtError::ClosedStream)
+    }
+}
+
+impl Drop for WtRecvStream {
+    fn drop(&mut self) {
+        // noq stops an unread stream (code 0) on drop: after a local close,
+        // only once the peer had the chance to read the close.
+        if let Some(stream) = self.stream.take() {
+            self.state.abandon(move || drop(stream));
+        }
     }
 }
 
@@ -798,8 +887,8 @@ impl WtRecvStream {
     /// chunk in favour of the close branch and lose it. A fresh `ReadChunk`
     /// per poll is equivalent to one long-lived future: it holds no state.
     async fn next_chunk(&mut self, max: usize) -> Result<Option<Bytes>, WtError> {
-        let stream = &mut self.stream;
-        let state = &self.state;
+        let state = Arc::clone(&self.state);
+        let stream = self.stream()?;
         let result: Result<Option<Bytes>, WtError> = poll_fn(|cx| {
             let read = stream.read_chunk(max);
             let mut read = std::pin::pin!(read);
@@ -812,9 +901,7 @@ impl WtRecvStream {
         })
         .await;
         if result.is_err() {
-            let _ = self
-                .stream
-                .stop(noq::VarInt::from_u64(SESSION_GONE).unwrap_or(noq::VarInt::MAX));
+            self.stop_gone();
         }
         result
     }
@@ -871,13 +958,18 @@ impl web_transport_trait::RecvStream for WtRecvStream {
     }
 
     fn stop(&mut self, code: u32) {
-        let _ = self.stream.stop(wt_code(code));
+        if let Some(mut stream) = self.stream.take() {
+            self.state.abandon(move || {
+                let _ = stream.stop(wt_code(code));
+            });
+        }
     }
 
     async fn closed(&mut self) -> Result<(), Self::Error> {
         let state = Arc::clone(&self.state);
+        let stream = self.stream()?;
         tokio::select! {
-            res = self.stream.received_reset() => match res {
+            res = stream.received_reset() => match res {
                 Ok(None) => Ok(()),
                 Ok(Some(code)) => Err(WtError::StreamReset(error_from_http3(code.into_inner()).unwrap_or(0))),
                 Err(noq::ResetError::ConnectionLost(e)) => Err(map_connection_error(&e)),
@@ -898,7 +990,7 @@ pub(crate) async fn drive_connect_stream(mut recv: ConnectRecv, state: Arc<Sessi
         let data = tokio::select! {
             data = recv.recv_data() => data,
             // Closed locally (close() or the last handle dropped): stop
-            // reading; the close capsule is sent by `send_close`.
+            // reading; the close capsule is sent by `begin_close`.
             _ = state.wait_closed() => break None,
         };
         match data {
