@@ -26,11 +26,14 @@ class FeedGateTest {
         assertFalse("pending keyframe at or before last fed is not a switch", g.admitVideo(2, 1_033_333, true))
         assertNull(g.switched())
         assertTrue(g.admitVideo(2, 2_000_000, true))
+        // Picture switched; sound switches on its own matching unit (FeedGate splice), then the old feed retires.
+        assertNull("sound not yet switched", g.switched())
+        assertTrue(g.admitAudio(1, 0)); assertTrue(g.admitAudio(2, 21_333))
         assertEquals(2, g.active)
         assertEquals(1, g.switched()); assertNull(g.switched())
         assertFalse("old feed ignored after switch", g.admitVideo(1, 2_033_333, false))
         assertFalse(g.admitAudio(1, 2_100_000))
-        assertTrue(g.admitAudio(2, 2_010_000))
+        assertTrue(g.admitAudio(2, 42_666))
     }
 
     @Test fun aRebuiltVideoDecoderWaitsForAKeyframeWhileSoundGoesOn() {

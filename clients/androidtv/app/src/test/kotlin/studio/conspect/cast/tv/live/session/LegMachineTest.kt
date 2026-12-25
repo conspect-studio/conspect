@@ -159,13 +159,13 @@ class LegMachineTest {
     @Test fun leaseTimerFollowsTheWebPlayer() {
         val t = LeaseTimer(requestStartedMs = 1_000, expiresInMs = 60_000)
         assertEquals(61_000L, t.deadlineMs)
-        assertEquals(53_000L, t.renewAtMs)
-        assertEquals(56_000L, t.stopAtMs)
-        assertTrue(t.canRenew(54_500)); assertFalse(t.canRenew(54_501))
-        assertEquals(54_500L, t.retryRenewAt(53_500)); assertNull(t.retryRenewAt(54_000))
+        assertEquals(31_000L, t.renewAtMs)
+        assertEquals(60_000L, t.stopAtMs)
+        assertTrue(t.canRenew(58_500)); assertFalse(t.canRenew(58_501))
+        assertEquals(58_500L, t.retryRenewAt(57_500)); assertNull(t.retryRenewAt(58_000))
         val short = LeaseTimer(0, 10_000)
-        assertEquals(6_000L, short.renewAtMs)
-        assertEquals(9_000L, short.stopAtMs)
+        assertEquals(5_000L, short.renewAtMs)
+        assertEquals(9_500L, short.stopAtMs)
         assertThrows(IllegalArgumentException::class.java) { LeaseTimer(0, 0) }
         assertThrows(IllegalArgumentException::class.java) { LeaseTimer(0, 3_000_000_000L) }
     }
