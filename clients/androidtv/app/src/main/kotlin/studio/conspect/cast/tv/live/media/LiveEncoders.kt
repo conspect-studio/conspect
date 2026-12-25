@@ -65,7 +65,7 @@ internal class LiveVideoEncoder(
     private val handler = Handler(thread.looper)
     private val packetizer = AnnexBPacketizer()
     private val codec: MediaCodec
-    private val freeInputs = java.util.concurrent.ConcurrentLinkedQueue<Int>()
+    private val freeInputs = java.util.concurrent.LinkedBlockingQueue<Int>()
     @Volatile private var released = false
     @Volatile var frames = 0L
         private set
@@ -135,7 +135,10 @@ internal class LiveVideoEncoder(
         if (released) return false
         offered++
         val pts = stamp(timestampNs) ?: run { dropped++; return false }
-        val index = freeInputs.poll() ?: run { dropped++; droppedBusy++; return false }
+        // A brief encoder stall (tens of ms) is absorbed by waiting up to half a frame period on the camera thread;
+        // a slower encoder still drops (bounded: the camera never waits longer than that).
+        val index = freeInputs.poll() ?: freeInputs.poll(500L / cfg.fps, java.util.concurrent.TimeUnit.MILLISECONDS)
+            ?: run { dropped++; droppedBusy++; return false }
         try {
             val target = codec.getInputImage(index) ?: run { freeInputs.add(index); dropped++; return false }
             fill(target.planes)
