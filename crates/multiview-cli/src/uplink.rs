@@ -738,6 +738,33 @@ impl Drop for Running {
     }
 }
 
+/// Lock the licence directory and open the session store in it; `None` (with
+/// a warning) leaves account grants off.
+fn open_store(
+    trust: multiview_control::account_grant::GrantTrust,
+    lease_dir: &std::path::Path,
+) -> Option<(DirLock, Arc<AccountGrants>)> {
+    // Decision D4: a second engine on the same licence directory is detected
+    // and leaves account grants off (the first keeps serving), loudly.
+    let lock = match std::fs::create_dir_all(lease_dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| DirLock::acquire(lease_dir))
+    {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(%err, "account grants OFF: the licence directory is not ours alone");
+            return None;
+        }
+    };
+    match AccountGrants::persistent(trust, lease_dir.join(STORE_FILE)) {
+        Ok(g) => Some((lock, Arc::new(g))),
+        Err(err) => {
+            tracing::warn!(%err, "account grants OFF: the session store cannot be read");
+            None
+        }
+    }
+}
+
 /// Install account grants into `state` from the environment and start the
 /// uplink and the grace sweep. Everything is off unless [`GRANT_KEYS_ENV`] is
 /// set; the uplink runs only with [`UPLINK_ENV`]`=1` and complete licensing
@@ -774,24 +801,8 @@ pub fn install(
         keys,
     };
     let lease_dir = crate::licence::lease_dir_from_env();
-    // Decision D4: a second engine on the same licence directory is detected
-    // and leaves account grants off (the first keeps serving), loudly.
-    let lock = match std::fs::create_dir_all(&lease_dir)
-        .map_err(|e| e.to_string())
-        .and_then(|()| DirLock::acquire(&lease_dir))
-    {
-        Ok(lock) => lock,
-        Err(err) => {
-            tracing::warn!(%err, "account grants OFF: the licence directory is not ours alone");
-            return (state, None);
-        }
-    };
-    let grants = match AccountGrants::persistent(trust, lease_dir.join(STORE_FILE)) {
-        Ok(g) => Arc::new(g),
-        Err(err) => {
-            tracing::warn!(%err, "account grants OFF: the session store cannot be read");
-            return (state, None);
-        }
+    let Some((lock, grants)) = open_store(trust, &lease_dir) else {
+        return (state, None);
     };
     grants.set_return_excludes(return_excludes_from_config(config));
     let state = state.with_account_grants(Arc::clone(&grants));

@@ -3001,7 +3001,7 @@ mod tests {
                 binding
             })
             .collect::<Vec<_>>();
-        let mut registry = FeedRegistry::new(&bindings).unwrap();
+        let registry = FeedRegistry::new(&bindings).unwrap();
         let factory = registry.factory();
         let scoped = operator(None, Some(vec!["rung-0".into(), "program:program".into()]));
         let (sink, _) = Fence::ladder_channel(4);
