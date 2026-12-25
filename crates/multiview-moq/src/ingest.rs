@@ -508,6 +508,8 @@ pub struct IngestStatus {
     degraded: std::sync::atomic::AtomicU8,
     degraded_at_ms: AtomicU64,
     counters: [AtomicU64; 4],
+    /// Arrived too old to use: [video, audio].
+    loss: [TrackLoss; 2],
 }
 
 /// Cumulative per-session decode counters (receiver evidence).
@@ -534,6 +536,17 @@ impl IngestStatus {
             degraded: std::sync::atomic::AtomicU8::new(0),
             degraded_at_ms: AtomicU64::new(0),
             counters: Default::default(),
+            loss: Default::default(),
+        }
+    }
+
+    /// What `kind` lost as too old (groups/units the transport or the
+    /// reorder budget abandoned), cumulative for the session.
+    #[must_use]
+    pub fn loss(&self, kind: UnitKind) -> &TrackLoss {
+        match kind {
+            UnitKind::Video => &self.loss[0],
+            UnitKind::Audio => &self.loss[1],
         }
     }
 
@@ -1403,6 +1416,9 @@ pub struct IngestHub {
     live_sessions: Arc<AtomicUsize>,
     limits: IngestLimits,
     shutdown: watch::Sender<bool>,
+    /// Each source's track budget ([`track_budget`] of its lead), followed
+    /// live by its running pumps.
+    budgets: Mutex<HashMap<String, watch::Sender<Duration>>>,
 }
 
 impl std::fmt::Debug for IngestHub {
@@ -1484,6 +1500,7 @@ impl IngestHub {
             live_sessions: Arc::new(AtomicUsize::new(0)),
             limits,
             shutdown: watch::channel(false).0,
+            budgets: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2059,6 +2076,7 @@ impl IngestHub {
             status: Arc::clone(&lease.status),
             tracks: Arc::new(TracksCell::default()),
             ring,
+            budget: self.budget(source_id),
         };
         let snapshot = reservation_snapshot(&mut inner);
         drop(inner);
@@ -2172,6 +2190,33 @@ impl IngestHub {
         if same && state.publisher.is_none() {
             state.publisher = Some(publisher);
         }
+    }
+
+    /// Set how far behind real time `source_id` is played (its picture and
+    /// sound lead). Its running session's subscriptions follow at once:
+    /// groups up to [`track_budget`] late are still waited for.
+    pub fn set_lead(&self, source_id: &str, lead: Duration) {
+        let budget = track_budget(lead);
+        if let Ok(mut budgets) = self.budgets.lock() {
+            budgets
+                .entry(source_id.to_owned())
+                .or_insert_with(|| watch::channel(budget).0)
+                .send_replace(budget);
+        }
+    }
+
+    /// The budget a session of `source_id` subscribes with, following live
+    /// changes.
+    fn budget(&self, source_id: &str) -> watch::Receiver<Duration> {
+        self.budgets.lock().map_or_else(
+            |_| watch::channel(track_budget(DEFAULT_LEAD)).1,
+            |mut budgets| {
+                budgets
+                    .entry(source_id.to_owned())
+                    .or_insert_with(|| watch::channel(track_budget(DEFAULT_LEAD)).0)
+                    .subscribe()
+            },
+        )
     }
 
     /// The decode loop takes the current publisher for `source_id`, once its
@@ -2344,6 +2389,8 @@ pub struct IngestClaim {
     status: Arc<IngestStatus>,
     tracks: Arc<TracksCell>,
     ring: Arc<IngestRing>,
+    /// The source's track budget, followed live.
+    budget: watch::Receiver<Duration>,
 }
 
 impl std::fmt::Debug for IngestClaim {
@@ -2528,6 +2575,8 @@ async fn run_reader(
     let Ok(catalog_track) = broadcast.track("catalog.json") else {
         return Some(Refusal::BadCatalog);
     };
+    // The catalog is latest-wins (each group a whole catalog): the default
+    // max_age of zero, skipping a superseded one, is exactly right here.
     let Ok(mut catalogs) = catalog_track.subscribe(None).await else {
         return None;
     };
@@ -2646,6 +2695,7 @@ impl Pumps {
                 max,
                 Arc::clone(&claim.ring),
                 Arc::clone(&claim.status),
+                claim.budget.clone(),
             ))
         };
         let keep_video = matches!((&self.video, &want_video), (Some((have, _)), Some((want, _))) if have == want);
@@ -2726,10 +2776,222 @@ impl FloodGuard {
     }
 }
 
+/// How long a track waits for a group that is missing or stalled while
+/// later groups are already here, beyond the picture/sound lead: a late
+/// group inside the lead is still on time for the programme.
+pub const REORDER_MARGIN: Duration = Duration::from_millis(100);
+
+/// The default lead a live contribution is played behind (the audio placer's
+/// `LIVE_LEAD`; see `multiview_audio::live_place`).
+pub const DEFAULT_LEAD: Duration = Duration::from_millis(100);
+
+/// The per-track `max_age` and reorder budget for a source played `lead`
+/// behind real time.
+#[must_use]
+pub fn track_budget(lead: Duration) -> Duration {
+    lead.saturating_add(REORDER_MARGIN)
+}
+
+/// Groups in flight per track (a burst after a stall is a few; a hostile
+/// sender opening thousands is bounded: the oldest is abandoned).
+const MAX_OPEN_GROUPS: usize = 32;
+/// Units per track waiting for an earlier group (drop-oldest past it).
+const MAX_HELD_UNITS: usize = 512;
+
+/// Per-kind delivery counters: what arrived too old to use.
+#[derive(Debug, Default)]
+pub struct TrackLoss {
+    groups_skipped: AtomicU64,
+    units_skipped: AtomicU64,
+}
+
+/// A readout of [`TrackLoss`] (cumulative per session).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrackLossCounts {
+    /// Groups abandoned as too old: missing or stalled past the budget
+    /// (transport skip or our sequencer).
+    pub groups_skipped: u64,
+    /// Units (frames) inside those groups that never reached the ring.
+    pub units_skipped: u64,
+}
+
+impl TrackLoss {
+    fn skip(&self, groups: u64, units: u64) {
+        self.groups_skipped.fetch_add(groups, Ordering::Relaxed);
+        self.units_skipped.fetch_add(units, Ordering::Relaxed);
+    }
+
+    /// The counts so far.
+    #[must_use]
+    pub fn get(&self) -> TrackLossCounts {
+        TrackLossCounts {
+            groups_skipped: self.groups_skipped.load(Ordering::Relaxed),
+            units_skipped: self.units_skipped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// One event from a group reader.
+enum GroupEvent {
+    /// A decoded frame of group `seq`.
+    Unit(u64, u64, Bytes),
+    /// Group `seq` had an oversized frame: the rest of it is dropped.
+    Oversize(u64),
+    /// Group `seq` ended (finished, aborted or aged out).
+    End(u64),
+}
+
+/// Read one group into `tx`. Bounded: frames over `max_frame` are not read.
+async fn read_group(
+    mut group: moq_net::group::Consumer,
+    max_frame: usize,
+    tx: tokio::sync::mpsc::Sender<GroupEvent>,
+) {
+    let seq = group.sequence;
+    loop {
+        let Ok(Some(mut frame)) = group.next_frame().await else {
+            break;
+        };
+        // The legacy container adds a varint (≤ 8 bytes) to the payload.
+        if usize::try_from(frame.size).unwrap_or(usize::MAX) > max_frame.saturating_add(8) {
+            let _ = tx.send(GroupEvent::Oversize(seq)).await;
+            break;
+        }
+        let Ok(wire) = frame.read_all().await else {
+            break;
+        };
+        let Some((pts_us, data)) = decode_legacy_frame(wire) else {
+            continue;
+        };
+        if tx.send(GroupEvent::Unit(seq, pts_us, data)).await.is_err() {
+            return;
+        }
+    }
+    let _ = tx.send(GroupEvent::End(seq)).await;
+}
+
+/// A group the sequencer has seen.
+#[derive(Default)]
+struct Pending {
+    units: VecDeque<(u64, Bytes)>,
+    ended: bool,
+    oversize: bool,
+}
+
+/// Puts a track's groups back in sequence order. Groups are read in
+/// parallel (a burst after a stall, or streams reordered on the link);
+/// units go to the ring in sequence order. A group missing or stalled while
+/// later groups wait is abandoned once the newest waiting group arrived
+/// `budget` ago: inside the lead it is still on time, past it it is not.
+struct Sequencer {
+    next: Option<u64>,
+    groups: std::collections::BTreeMap<u64, Pending>,
+    /// When a group above `next` first arrived while `next` was not done.
+    blocked_since: Option<Instant>,
+    held: usize,
+}
+
+impl Sequencer {
+    fn new() -> Self {
+        Self {
+            next: None,
+            groups: std::collections::BTreeMap::new(),
+            blocked_since: None,
+            held: 0,
+        }
+    }
+
+    /// Whether `seq` is still wanted (not behind the release point).
+    fn wants(&self, seq: u64) -> bool {
+        self.next.is_none_or(|next| seq >= next)
+    }
+
+    fn entry(&mut self, seq: u64) -> Option<&mut Pending> {
+        if !self.wants(seq) {
+            return None;
+        }
+        if self.next.is_none() {
+            self.next = Some(seq);
+        }
+        Some(self.groups.entry(seq).or_default())
+    }
+
+    /// Hand on everything releasable in order; abandon the head once the
+    /// budget passed. Returns (units released, groups abandoned, units lost).
+    fn release(
+        &mut self,
+        budget: Duration,
+        mut out: impl FnMut(u64, Bytes, bool) -> bool,
+    ) -> Option<(u64, u64)> {
+        let (mut lost_groups, mut lost_units) = (0u64, 0u64);
+        loop {
+            let next = self.next?;
+            let head_done;
+            if let Some(head) = self.groups.get_mut(&next) {
+                let gap = std::mem::take(&mut head.oversize);
+                while let Some((pts, data)) = head.units.pop_front() {
+                    self.held = self.held.saturating_sub(1);
+                    if !out(pts, data, gap) {
+                        return None;
+                    }
+                }
+                if gap {
+                    out(0, Bytes::new(), true);
+                }
+                head_done = head.ended;
+            } else {
+                head_done = false;
+            }
+            let later = self.groups.range(next.saturating_add(1)..).next().is_some();
+            if head_done {
+                self.groups.remove(&next);
+                self.next = Some(next.saturating_add(1));
+                self.blocked_since = later.then(Instant::now);
+                continue;
+            }
+            if !later {
+                self.blocked_since = None;
+                return Some((lost_groups, lost_units));
+            }
+            let since = *self.blocked_since.get_or_insert_with(Instant::now);
+            let over = self.held > MAX_HELD_UNITS || self.groups.len() > MAX_OPEN_GROUPS;
+            if since.elapsed() < budget && !over {
+                return Some((lost_groups, lost_units));
+            }
+            // Abandon the head (missing, or stalled mid-group): resume at the
+            // next group that is here.
+            if let Some(head) = self.groups.remove(&next) {
+                self.held = self.held.saturating_sub(head.units.len());
+                lost_units += u64::try_from(head.units.len()).unwrap_or(u64::MAX);
+            }
+            lost_groups += 1;
+            let resume = self.groups.keys().next().copied().unwrap_or(next + 1);
+            lost_groups += resume.saturating_sub(next).saturating_sub(1);
+            self.next = Some(resume);
+            self.blocked_since = Some(Instant::now());
+            out(0, Bytes::new(), true);
+        }
+    }
+
+    /// When the head should be given up on, if it is blocking.
+    fn deadline(&self, budget: Duration) -> Option<Instant> {
+        self.blocked_since.map(|since| since + budget)
+    }
+}
+
 /// Read one track into the ring. Runtime limits degrade: an oversized frame
 /// is skipped unread (the ring flags a gap so video resyncs at the next
 /// keyframe), timestamp jumps re-anchor, ring overflow drops the oldest.
 /// Nothing here refuses: runtime media never ends a session.
+///
+/// The subscription's `max_age` is the source's budget (lead + margin), not
+/// moq's default of zero, which abandons a group as soon as a newer one
+/// lands: a sender stalled for half a second then bursting lost ~5 % of its
+/// audio that way. Groups are read in parallel and released in sequence
+/// order (see [`Sequencer`]), so reordering never reaches the decoder as a
+/// backwards jump and a stalled group never holds later ones past the
+/// budget. `budget` follows live changes of the source's lead.
+#[allow(clippy::too_many_arguments)]
 async fn pump_track(
     broadcast: moq_net::broadcast::Consumer,
     name: String,
@@ -2738,38 +3000,79 @@ async fn pump_track(
     max_frame: usize,
     ring: Arc<IngestRing>,
     status: Arc<IngestStatus>,
+    mut budget: watch::Receiver<Duration>,
 ) -> Option<Refusal> {
     let track = broadcast.track(&name).ok()?;
-    let mut sub = track.subscribe(None).await.ok()?;
+    let mut age = *budget.borrow_and_update();
+    let subscription = moq_net::track::Subscription::default().with_max_age(age);
+    let mut sub = track.subscribe(subscription).await.ok()?;
+    let loss = status.loss(kind);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<GroupEvent>(64);
+    let mut readers = tokio::task::JoinSet::new();
+    let mut seq = Sequencer::new();
     let mut guard = TimestampGuard::default();
     let mut flood = FloodGuard::new();
     let mut first = true;
+    let mut ended = false;
     loop {
-        let mut group = sub.recv_group().await.ok()??;
-        loop {
-            let Ok(Some(mut frame)) = group.next_frame().await else {
-                break;
-            };
-            // The legacy container adds a varint (≤ 8 bytes) to the payload.
-            if usize::try_from(frame.size).unwrap_or(usize::MAX) > max_frame.saturating_add(8) {
-                // Never refused at runtime (security review 4c): the body is
-                // not read into memory (the transport's own flow control
-                // bounds it), the app is told to lower its bitrate, and the
-                // next in-cap keyframe resumes.
-                if flood.hit() {
-                    tracing::warn!(track = %name, "moq oversize flood; frames skipped unread");
+        let wake = seq.deadline(age).map_or_else(
+            || tokio::time::Instant::now() + Duration::from_secs(3600),
+            tokio::time::Instant::from_std,
+        );
+        tokio::select! {
+            group = sub.recv_group(), if !ended => match group {
+                Ok(Some(group)) => {
+                    if seq.wants(group.sequence) {
+                        if readers.len() >= MAX_OPEN_GROUPS {
+                            // Bounded: never more readers than this.
+                            loss.skip(1, 0);
+                            continue;
+                        }
+                        let _ = seq.entry(group.sequence);
+                        readers.spawn(read_group(group, max_frame, tx.clone()));
+                    } else {
+                        // Behind what was already released: too late.
+                        loss.skip(1, 0);
+                    }
                 }
-                status.mark_degraded(Degradation::FrameTooLarge);
-                ring.mark_gap(kind);
-                // The rest of this group depends on the dropped frame.
-                break;
+                _ => ended = true,
+            },
+            Some(event) = rx.recv() => match event {
+                GroupEvent::Unit(s, pts, data) => {
+                    if let Some(pending) = seq.entry(s) {
+                        pending.units.push_back((pts, data));
+                        seq.held += 1;
+                    } else {
+                        loss.skip(0, 1);
+                    }
+                }
+                GroupEvent::Oversize(s) => {
+                    if flood.hit() {
+                        tracing::warn!(track = %name, "moq oversize flood; frames skipped unread");
+                    }
+                    status.mark_degraded(Degradation::FrameTooLarge);
+                    if let Some(pending) = seq.entry(s) {
+                        pending.oversize = true;
+                    }
+                }
+                GroupEvent::End(s) => {
+                    if let Some(pending) = seq.entry(s) {
+                        pending.ended = true;
+                    }
+                }
+            },
+            Some(_) = readers.join_next(), if !readers.is_empty() => {}
+            () = tokio::time::sleep_until(wake) => {}
+            Ok(()) = budget.changed() => {
+                age = *budget.borrow_and_update();
+                let _ = sub.update(moq_net::track::Subscription::default().with_max_age(age));
             }
-            let Ok(wire) = frame.read_all().await else {
-                break;
-            };
-            let Some((pts_us, data)) = decode_legacy_frame(wire) else {
-                continue;
-            };
+        }
+        let released = seq.release(age, |pts_us, data, gap| {
+            if gap {
+                ring.mark_gap(kind);
+                return true;
+            }
             let jumped = guard.observe(pts_us);
             if jumped {
                 status.mark_degraded(Degradation::TimestampJump);
@@ -2784,11 +3087,21 @@ async fn pump_track(
                 keyframe,
                 discontinuity,
             }) {
-                return None;
+                return false;
             }
             if ring.dropped() != before {
                 status.mark_degraded(Degradation::Overflow);
             }
+            true
+        });
+        let Some((groups, units)) = released else {
+            return None;
+        };
+        if groups > 0 {
+            loss.skip(groups, units);
+        }
+        if ended && readers.is_empty() && rx.is_empty() {
+            return None;
         }
     }
 }
