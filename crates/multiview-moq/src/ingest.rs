@@ -1268,12 +1268,13 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl ReservationStore {
-    fn write(&self, snapshot: &[(String, Reservation)]) {
+    fn write(&self, snapshot: &Snapshot) {
         let Some(path) = self.path.lock().ok().and_then(|p| p.clone()) else {
             return;
         };
         let (now, wall) = (Instant::now(), SystemTime::now());
         let map: serde_json::Map<String, serde_json::Value> = snapshot
+            .entries
             .iter()
             .map(|(source, r)| {
                 let until = r.left(now).and_then(|left| {
@@ -1319,7 +1320,22 @@ fn fresh_secret() -> [u8; 32] {
     out
 }
 
-fn reservation_snapshot(inner: &HubInner) -> Vec<(String, Reservation)> {
+/// Reservations copied under the hub lock, numbered in lock order so the
+/// writer can tell a newer snapshot from an older one written late.
+struct Snapshot {
+    seq: u64,
+    entries: Vec<(String, Reservation)>,
+}
+
+fn reservation_snapshot(inner: &mut HubInner) -> Snapshot {
+    inner.persist_seq += 1;
+    Snapshot {
+        seq: inner.persist_seq,
+        entries: reservation_entries(inner),
+    }
+}
+
+fn reservation_entries(inner: &HubInner) -> Vec<(String, Reservation)> {
     let now = Instant::now();
     inner
         .sources
@@ -1349,6 +1365,8 @@ struct SourceState {
 struct HubInner {
     sources: HashMap<String, SourceState>,
     tickets: HashMap<[u8; 32], TicketEntry>,
+    /// Sequence of the last reservation snapshot taken (under this lock).
+    persist_seq: u64,
 }
 
 /// The ingest registry: configured `moq` sources, their leases, tickets and
@@ -1638,7 +1656,7 @@ impl IngestHub {
 
     fn persist(&self) {
         let snapshot = match self.inner.lock() {
-            Ok(inner) => reservation_snapshot(&inner),
+            Ok(mut inner) => reservation_snapshot(&mut inner),
             Err(_) => return,
         };
         self.store.write(&snapshot);
@@ -1947,7 +1965,7 @@ impl IngestHub {
             tracks: Arc::new(TracksCell::default()),
             ring,
         };
-        let snapshot = reservation_snapshot(&inner);
+        let snapshot = reservation_snapshot(&mut inner);
         drop(inner);
         self.store.write(&snapshot);
         Ok(claim)
@@ -1983,7 +2001,7 @@ impl IngestHub {
         {
             state.reserved = None;
         }
-        let snapshot = reservation_snapshot(&inner);
+        let snapshot = reservation_snapshot(&mut inner);
         drop(inner);
         self.store.write(&snapshot);
         true
@@ -2261,7 +2279,7 @@ impl IngestClaim {
                     grant_id: self.grant_id.clone(),
                 }),
             };
-            let snapshot = reservation_snapshot(&inner);
+            let snapshot = reservation_snapshot(&mut inner);
             drop(inner);
             self.store.write(&snapshot);
         }
@@ -2310,7 +2328,7 @@ impl IngestClaim {
                 .is_some_and(|r| r.until.is_some() && r.grant_id == grant_id)
             {
                 state.reserved = None;
-                let snapshot = reservation_snapshot(&inner);
+                let snapshot = reservation_snapshot(&mut inner);
                 drop(inner);
                 store.write(&snapshot);
             }
@@ -3325,6 +3343,43 @@ mod tests {
             LeaseReject::Conflict
         );
         claim_with(&second, "phone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Security delta review: snapshots are copied under the hub lock but
+    /// written after it; a late, older snapshot must never overwrite a newer
+    /// one (a stopped source coming back reserved after a restart).
+    #[test]
+    fn an_older_reservation_snapshot_never_overwrites_a_newer_one() {
+        let dir = reservation_dir();
+        let file = dir.join("reservations.json");
+        let live_hub = hub();
+        live_hub.set_reservation_file(file.clone());
+        let (lease, claim) = claim_with(&live_hub, "phone");
+        // Taken while live (held), but its writer is overtaken ...
+        let held = live_hub
+            .inner
+            .lock()
+            .map(|mut inner| reservation_snapshot(&mut inner))
+            .unwrap();
+        assert_eq!(held.entries.len(), 1);
+        // ... by the user's stop, which drops the reservation and is written.
+        assert!(live_hub.release("cam", &lease.lease_id, lease.generation));
+        drop(claim);
+        let after_stop = std::fs::read_to_string(&file).unwrap();
+        assert!(!after_stop.contains("identity_hmac"), "{after_stop}");
+        // The late writer finishes now: the file must keep the newer state.
+        live_hub.store.write(&held);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("identity_hmac"),
+            "a late older snapshot overwrote the newer file: {text}"
+        );
+        let restarted = hub();
+        restarted.set_reservation_file(file);
+        restarted
+            .issue("cam", request("other"))
+            .expect("not reserved");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
