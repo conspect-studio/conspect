@@ -94,6 +94,10 @@ class LiveActivity : Activity() {
     private lateinit var noPicture: TextView
     private lateinit var rec: TextView
     private lateinit var isoInfo: TextView
+    private lateinit var pip: android.view.TextureView
+    private lateinit var pipLabel: TextView
+    private lateinit var pipFrame: View
+    private var pipSurface: android.view.Surface? = null
     private lateinit var isoOnly: TextView
     private lateinit var infoRight: TextView
     /** The first preview frame arrived (until then the panel says "Starting camera…"). */
@@ -280,6 +284,32 @@ class LiveActivity : Activity() {
         }
         top.addView(readinessChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(6) })
 
+        // The return picture-in-picture (board r4-04/05): shown only while the return really plays; the surface is
+        // handed to the return player when it starts (ReturnPreview).
+        pip = android.view.TextureView(this).apply {
+            contentDescription = "Return picture"
+            background = outline(0, WHITE, 8)
+            surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                    pipSurface = android.view.Surface(t); studio.conspect.cast.tv.live.service.ReturnPreview.surface = pipSurface
+                }
+                override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean {
+                    if (studio.conspect.cast.tv.live.service.ReturnPreview.surface === pipSurface)
+                        studio.conspect.cast.tv.live.service.ReturnPreview.surface = null
+                    pipSurface?.release(); pipSurface = null; return true
+                }
+                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {}
+            }
+        }
+        pipLabel = label(13f, WHITE, true).apply { text = "Return"; setPadding(dp(8), dp(4), dp(8), dp(4)) }
+        val pipBox = FrameLayout(this).apply { background = outline(0xff000000.toInt(), WHITE, 8) }
+        pipBox.addView(pip, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        pipBox.addView(pipLabel, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END))
+        picture.addView(pipBox, FrameLayout.LayoutParams(dp(168), dp(96), Gravity.BOTTOM or Gravity.END)
+            .apply { setMargins(0, 0, dp(16), dp(128)) })
+        pipFrame = pipBox
+
         // ISO format and time left (board r4-04), above the bottom edge of the picture.
         isoInfo = label(14f).apply {
             background = outline(SCRIM, SCRIM, 14, 0); setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -415,6 +445,9 @@ class LiveActivity : Activity() {
             infoRight.setTextColor(if (info.rightWarn) AMBER else WHITE)
             infoRight.setCompoundDrawablesRelative(info.rightIcon?.let { icon(res(it), 20, if (info.rightWarn) AMBER else WHITE) }, null, null, null)
         }
+        // The PiP only while the return plays: no picture is drawn that is not the engine's (no placeholder).
+        val rigNow = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
+        pipFrame.visibility = if (rigNow?.returnPlaying == true) View.VISIBLE else View.INVISIBLE
         paintMeter()
         slots.removeAllViews()
         for (b in s.buttons) slots.addView(slot(b), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -485,7 +518,12 @@ class LiveActivity : Activity() {
             Slot.GO_LIVE -> goLive()
             Slot.MIC -> if (service?.state()?.mode is LiveMode.Running) service?.toggleMute() else { wantMic = !wantMic; render() }
             Slot.RECORD_ISO -> { wantIso = !wantIso; render() }
-            Slot.RETURN -> { returnOn = !returnOn; render() }
+            Slot.RETURN -> {
+                returnOn = !returnOn
+                // While live: the rig starts or stops the return only; sending is untouched.
+                (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.returnOn(returnOn)
+                render()
+            }
             Slot.SWITCH, Slot.GOING_LIVE, Slot.STOP_LIVE, Slot.STOP_ISO -> {}
         }
     }

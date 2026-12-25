@@ -31,6 +31,19 @@ internal interface VideoSource {
 }
 
 /** A sound source (the mic, or a tone in tests): 1024-sample 48 kHz mono blocks stamped in CLOCK_MONOTONIC ns. */
+/**
+ * The engine's return to the phone (#1070 (a)): the mix-minus output for this source, played at the live edge. The
+ * engine makes the mix-minus; the app never plays programme sound that contains its own mic. Sound first; the picture
+ * goes to the screen's picture-in-picture surface when one is shown ([ReturnPreview]).
+ */
+internal interface ReturnLeg {
+    fun start()
+    fun stop()
+    fun networkChanged() {}
+    /** The return is playing (media flowing). */
+    val playing: Boolean
+}
+
 internal interface AudioSource {
     fun start(sink: (ShortArray, Long) -> Unit, failed: (Exception) -> Unit)
     fun stop()
@@ -58,7 +71,14 @@ internal class LiveRig(
      * no account flow (tests, lab), so a session hold is retried by the supervisor's slow timer only.
      */
     private val renewSession: ((done: (RenewOutcome, PersonReason?) -> Unit) -> Unit)? = null,
+    /** The return leg for an intent with the return on; null: no return output for this source (none is faked). */
+    private val returnFor: ((onChanged: () -> Unit) -> ReturnLeg?)? = null,
 ) : MediaRig {
+    private var returnLeg: ReturnLeg? = null
+    /** The return is playing: the screen shows the PiP and "Return on" as active only then. */
+    val returnPlaying: Boolean get() = returnLeg?.playing == true
+    /** A return output exists for this source (the slot can be offered). */
+    val returnAvailable: Boolean get() = returnFor != null
     /** Clears every hold while live (#1070): the legs redial ordinary failures, the supervisor what a redial cannot. */
     private val supervisor = LiveSupervisor(
         videoLadder = if (video != null) listOf(VideoStep(cfg.width, cfg.height, cfg.fps),
@@ -119,6 +139,19 @@ internal class LiveRig(
         startPublisher(wantVideo, wantAudio)
         if (wantVideo) startVideo()
         if (wantAudio) startAudio()
+        if (intent.returnOn) startReturn()
+    }.let {}
+
+    private fun startReturn() {
+        if (returnLeg != null) return
+        returnLeg = returnFor?.invoke(onChanged)?.also { it.start() }
+    }
+
+    /** The person turned the return on or off while live; sending is untouched either way. */
+    fun returnOn(on: Boolean) = h.post {
+        if (!running) return@post
+        if (on) startReturn() else { returnLeg?.stop(); returnLeg = null }
+        onChanged()
     }.let {}
 
     private fun startPublisher(wantVideo: Boolean, wantAudio: Boolean) {
@@ -229,7 +262,7 @@ internal class LiveRig(
 
     override fun cue(cue: LiveCue) { onChanged() }
 
-    override fun networkChanged() { publisher?.networkChanged() }
+    override fun networkChanged() { publisher?.networkChanged(); returnLeg?.networkChanged() }
 
     override fun trimMemory() {}
 
@@ -266,6 +299,7 @@ internal class LiveRig(
         stopVideo()
         runCatching { audio?.stop() }; aenc?.release(); aenc = null
         publisher?.stop(); publisher = null
+        returnLeg?.stop(); returnLeg = null
         view = null
     }.let {}
 

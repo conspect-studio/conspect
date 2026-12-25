@@ -42,6 +42,98 @@ internal object LivePreview {
 }
 
 /**
+ * Where the return is heard (#1070 (a)): headphones when any are connected (wired, USB, Bluetooth), else the
+ * loudspeaker, never the earpiece (a phone on a stand). Echo cancellation is on for the mic whenever the return is
+ * on the speaker. Pure choice; [ReturnRoute.apply] does the routing.
+ */
+internal enum class ReturnOutput { HEADPHONES, SPEAKER }
+
+internal object ReturnRoute {
+    private val HEADPHONE_TYPES = setOf(
+        android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES, android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        android.media.AudioDeviceInfo.TYPE_USB_HEADSET, android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, 26 /* TYPE_BLE_HEADSET, API 31 */)
+
+    fun choose(outputTypes: Collection<Int>, preferSpeaker: Boolean = false): ReturnOutput =
+        if (!preferSpeaker && outputTypes.any { it in HEADPHONE_TYPES }) ReturnOutput.HEADPHONES else ReturnOutput.SPEAKER
+
+    /** Echo cancellation is needed when the return comes out of the loudspeaker next to the mic. */
+    fun needsEchoCancel(o: ReturnOutput) = o == ReturnOutput.SPEAKER
+
+    /**
+     * Route voice-communication playback (the return's usage) to the choice. The audio MODE is never set: the call
+     * detector reads it, and our own playback must never look like a call.
+     */
+    fun apply(context: Context, preferSpeaker: Boolean = false): ReturnOutput {
+        val am = context.getSystemService(android.media.AudioManager::class.java) ?: return ReturnOutput.SPEAKER
+        val outs = am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
+        val choice = choose(outs.map { it.type }, preferSpeaker)
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                val want = if (choice == ReturnOutput.SPEAKER) android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else null
+                val dev = am.availableCommunicationDevices.firstOrNull { d ->
+                    if (want != null) d.type == want else d.type in HEADPHONE_TYPES }
+                if (dev != null) am.setCommunicationDevice(dev) else am.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = choice == ReturnOutput.SPEAKER
+            }
+        }
+        echoCancel = needsEchoCancel(choice)
+        return choice
+    }
+
+    fun clear(context: Context) {
+        val am = context.getSystemService(android.media.AudioManager::class.java) ?: return
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice()
+            else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
+        }
+        echoCancel = false
+    }
+
+    /** Read by the mic at start: attach the platform echo canceller. */
+    @Volatile var echoCancel = false
+}
+
+/** The live screen's return picture-in-picture surface (one process), like [LivePreview]. */
+internal object ReturnPreview {
+    @Volatile var surface: android.view.Surface? = null
+}
+
+/**
+ * The engine's return over MoQ ([MoqReturnPlayer]) as the rig's [ReturnLeg]: the mix-minus output, audio at the live
+ * edge (USAGE_VOICE_COMMUNICATION, so the mic's echo canceller hears it as far-end), the picture on the PiP surface
+ * when one is shown at start. A held leg (auth, session) is resumed by the rig's supervisor path, never by a stop.
+ */
+internal class MoqReturnLeg(private val context: Context, private val leases: studio.conspect.cast.tv.live.session.LeaseSource,
+    private val tls: studio.conspect.cast.tv.live.moq.MoqTls, private val changed: () -> Unit) : ReturnLeg {
+    private var player: studio.conspect.cast.tv.live.moq.MoqReturnPlayer? = null
+    @Volatile private var live = false
+    override val playing: Boolean get() = live
+    /** For the CI evidence: the player's own counters. */
+    val player_: studio.conspect.cast.tv.live.moq.MoqReturnPlayer? get() = player
+
+    override fun start() {
+        if (player != null) return
+        output = ReturnRoute.apply(context)
+        player = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, ReturnPreview.surface?.takeIf { it.isValid }, tls, { st ->
+            val now = st is studio.conspect.cast.tv.live.session.LegState.Live
+            if (now != live) { live = now; changed() }
+        }).also { it.start() }
+    }
+    override fun stop() {
+        player?.stop(); player = null
+        ReturnRoute.clear(context)
+        if (live) { live = false; changed() }
+    }
+    /** Where the return is heard now (the screen names it). */
+    @Volatile var output: ReturnOutput? = null
+        private set
+    override fun networkChanged() { player?.networkChanged() }
+}
+
+/**
  * The phone camera for the live rig (#1070): Camera2 into a YUV ImageReader at the encoder's size, each image offered
  * to the encoder on the camera's own thread and closed at once (never held: see [LiveVideoEncoder.offer]). Holds the
  * shared camera gate, so it never fights the ISO recorder. Un-mirrored pixels, as agreed with the receiver.
@@ -151,6 +243,9 @@ internal class MicAudioSource(private val context: Context) : AudioSource {
     private val stop = AtomicBoolean()
     private var t: Thread? = null
     private val token = Any()
+    @Volatile private var aec: android.media.audiofx.AcousticEchoCanceler? = null
+    /** The echo canceller is attached and enabled (reported; the emulator often has none). */
+    val echoCancelOn: Boolean get() = aec?.enabled == true
 
     @SuppressLint("MissingPermission")
     override fun start(sink: (ShortArray, Long) -> Unit, failed: (Exception) -> Unit) {
@@ -165,6 +260,11 @@ internal class MicAudioSource(private val context: Context) : AudioSource {
                 rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 48_000, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 1024 * 2 * 4))
                 check(rec.state == AudioRecord.STATE_INITIALIZED) { "mic init" }
+                // VOICE_COMMUNICATION usually brings the platform AEC; attach it explicitly so the return on the
+                // speaker is cancelled from what we send (the engine's mix-minus already keeps our mic out of it).
+                aec = if (android.media.audiofx.AcousticEchoCanceler.isAvailable())
+                    runCatching { android.media.audiofx.AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
+                    else null
                 rec.startRecording()
                 val ts = android.media.AudioTimestamp()
                 var frames = 0L
@@ -188,6 +288,7 @@ internal class MicAudioSource(private val context: Context) : AudioSource {
             } catch (e: Exception) {
                 if (!stop.get()) failed(e)
             } finally {
+                runCatching { aec?.release() }; aec = null
                 runCatching { rec?.stop() }; runCatching { rec?.release() }
                 microphoneGate.release(token)
             }

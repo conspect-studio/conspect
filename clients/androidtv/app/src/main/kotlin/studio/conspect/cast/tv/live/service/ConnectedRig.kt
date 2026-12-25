@@ -6,6 +6,7 @@ import android.hardware.camera2.CameraManager
 import studio.conspect.cast.tv.live.media.LiveVideoConfig
 import studio.conspect.cast.tv.live.moq.MoqPublisher
 import studio.conspect.cast.tv.live.moq.MoqTls
+import studio.conspect.cast.tv.live.session.EnginePlayLeases
 import studio.conspect.cast.tv.live.session.EnginePublishLeases
 import studio.conspect.cast.tv.live.session.HttpsEngineHttp
 import studio.conspect.cast.tv.live.session.PersonReason
@@ -24,13 +25,16 @@ internal class LiveDestination(
     val tls: MoqTls = MoqTls(),
     /** A fresh grant and engine session (the connected flow's [ConnectedPublish.renew]); runs off the rig thread. */
     val renew: (() -> Pair<RenewOutcome, PersonReason?>)? = null,
+    /** The engine's return output for this source (the mix-minus that excludes it), or null: no return offered. */
+    val returnOutputId: String? = null,
 ) {
     override fun toString() = "LiveDestination(<redacted>)"
 
     companion object {
         /** The connected flow's session for [publish]: its base URL and token move with every renewal. */
         fun of(publish: ConnectedPublish) = LiveDestination({ checkNotNull(publish.engineBaseUrl) }, publish.publish.id,
-            publish::sessionToken, renew = publish::renew)
+            publish::sessionToken, renew = publish::renew,
+            returnOutputId = publish.engine.returnFor(publish.publish.id)?.id)
     }
 }
 
@@ -55,6 +59,9 @@ internal object ConnectedRig {
         }, changed, renewSession = destination.renew?.let { renew -> { done ->
             // Network calls: on their own thread, never the rig's.
             Thread({ val (o, p) = renew(); done(o, p) }, "live-renew").start()
+        } }, returnFor = destination.returnOutputId?.let { out -> { changed2 ->
+            MoqReturnLeg(context, EnginePlayLeases(HttpsEngineHttp(null), destination.engineBaseUrl(), out, destination.sessionToken,
+                System::currentTimeMillis), destination.tls, changed2)
         } }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
 
