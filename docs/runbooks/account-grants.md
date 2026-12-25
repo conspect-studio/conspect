@@ -15,9 +15,15 @@ WebSocket to the backend that proves the engine's device key.
   `linux-vaapi` and `full` presets). Other builds ignore every variable below.
 - **Off by default.** With `MULTIVIEW_ACCOUNT_GRANT_KEYS` unset nothing runs, no
   file is read or written, no network call is made, and a redeem answers `503`.
-- Never affects the programme output: the uplink, the store and the sweep are
-  control-plane tasks (invariants #1 and #10). A misconfiguration is logged and
-  leaves grants off; the engine always starts.
+- Running it never affects the programme output: the uplink, the store and the
+  sweep are control-plane tasks (invariants #1 and #10). A misconfiguration is
+  logged and leaves grants off; the engine always starts.
+- **But every change below takes effect only on a restart, and restarting the
+  engine interrupts its programme output and drops every connected contributor
+  (inputs, phones, viewers) until they redial. Make each restart off air**, in a
+  maintenance window agreed with whoever is using the engine.
+- Needs an engine release containing conspect `59b4734e` (v0.1.10 and earlier
+  do not have account grants).
 
 ## The key: public half only
 
@@ -71,10 +77,18 @@ The engine reads its environment from `/etc/conspect/env` (`root`-owned, read by
    `MULTIVIEW_UPLINK=1`. The API base must be `https://` (plain `http://` is
    refused except to a loopback host).
 4. **Public address** the app dials, reported to the backend:
-   `MULTIVIEW_PUBLIC_BASE_URL=https://<engine host>`.
+   `MULTIVIEW_PUBLIC_BASE_URL=https://<engine host>`. It must be reachable
+   **from the phone's network** (usually the public internet, or the mobile
+   network), not only from the studio LAN: the app dials it directly for the
+   session, WHIP/WHEP and MoQ. An engine behind NAT with no public address or
+   port forward is **not reachable yet**: connect succeeds but the phone cannot
+   open the session. There is no relay or NAT traversal for account sessions
+   today (connect contract §7).
 5. Optional: `MULTIVIEW_ACCOUNT_GRANT_ISSUER` only if the backend issues from a
    non-default origin (default `https://api.conspect.studio`).
-6. Restart (the socket unit keeps the ports): `sudo systemctl restart conspect`.
+6. Restart, **off air** (the restart interrupts programme output and drops
+   connected contributors; the socket unit keeps the listening ports open):
+   `sudo systemctl restart conspect`.
 
 ## Verify
 
@@ -123,20 +137,30 @@ connect now succeeds; `GET /api/v1/account/sessions` (Admin) lists its session.
 ## Rotate the grant key
 
 Follow the web runbook's rotation: add the new `newkid:<public>` to
-`MULTIVIEW_ACCOUNT_GRANT_KEYS` **beside** the old one, restart, confirm the new id
-in `grantKeyIds`, then swap the backend secret; after a day remove the old entry
-and restart. Running sessions never depend on the key, so rotation ends none.
+`MULTIVIEW_ACCOUNT_GRANT_KEYS` **beside** the old one, restart **off air**,
+confirm the new id in `grantKeyIds`, then swap the backend secret; after a day
+remove the old entry and restart **off air** again.
+
+Changing the backend's key ends no session (running sessions never depend on the
+key). The engine restarts are a different matter: each one interrupts programme
+output and drops connected contributors, so plan both in a maintenance window.
 
 ## Turn it off
 
 - **All of it:** remove `MULTIVIEW_ACCOUNT_GRANT_KEYS` from `/etc/conspect/env`
-  and restart. Redeems and every `ces1.` request answer `503`; running app
-  sessions end with the restart. `GET /api/v1/account/status` shows
+  and restart (off air: the restart interrupts programme output and drops
+  connected contributors). Redeems and every `ces1.` request answer `503`;
+  running app sessions end with the restart. `GET /api/v1/account/status` shows
   `enabled: false`. The store files stay (turning it back on restores those
   sessions); delete them only if the feature is retired for good.
 - **One session:** `DELETE /api/v1/account/sessions/{id}` (Admin) ends it at once
-  (`410 operator-ended` to the app).
+  (`410 operator-ended` to the app). No restart: programme output and every
+  other contributor are unaffected.
 - **A leaked or wrong key:** remove that `kid:` entry and restart: new grants
-  signed with it are refused at once. End any session it opened as above.
-- **Uplink only:** remove `MULTIVIEW_UPLINK` and restart. Grants still work; each
-  start holds new sessions for 120 s, and revokes need an operator.
+  signed with it are refused from the restart on. Until then, whoever holds a
+  leaked key can mint new grants for this engine at any time. The restart
+  interrupts programme output and drops contributors, so if the engine is on
+  air, decide with whoever runs the show; meanwhile end any session the key
+  opened as above (no restart needed) and watch `GET /api/v1/account/sessions`.
+- **Uplink only:** remove `MULTIVIEW_UPLINK` and restart (off air). Grants still
+  work; each start holds new sessions for 120 s, and revokes need an operator.
