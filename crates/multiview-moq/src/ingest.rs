@@ -1239,6 +1239,10 @@ impl Reservation {
 #[derive(Debug, Default)]
 struct ReservationStore {
     path: Mutex<Option<std::path::PathBuf>>,
+    /// The one writer: held across a disk write (never with the hub lock),
+    /// holding the sequence of the last snapshot written. A snapshot older
+    /// than it is skipped, so the file only ever moves forward.
+    written: Mutex<u64>,
 }
 
 /// Write `bytes` to `path` atomically and privately: a uniquely named
@@ -1264,7 +1268,13 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     if renamed.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    renamed
+    renamed?;
+    // The rename itself is durable only once the directory is synced.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 impl ReservationStore {
@@ -1272,6 +1282,12 @@ impl ReservationStore {
         let Some(path) = self.path.lock().ok().and_then(|p| p.clone()) else {
             return;
         };
+        let Ok(mut written) = self.written.lock() else {
+            return;
+        };
+        if snapshot.seq <= *written {
+            return; // a newer snapshot is already on disk
+        }
         let (now, wall) = (Instant::now(), SystemTime::now());
         let map: serde_json::Map<String, serde_json::Value> = snapshot
             .entries
@@ -1293,11 +1309,12 @@ impl ReservationStore {
                 )
             })
             .collect();
-        let written = serde_json::to_vec(&serde_json::Value::Object(map))
+        let result = serde_json::to_vec(&serde_json::Value::Object(map))
             .map_err(std::io::Error::other)
             .and_then(|bytes| write_private(&path, &bytes));
-        if let Err(err) = written {
-            tracing::warn!(error = %err, "moq ingest reservations not persisted");
+        match result {
+            Ok(()) => *written = snapshot.seq,
+            Err(err) => tracing::warn!(error = %err, "moq ingest reservations not persisted"),
         }
     }
 }
