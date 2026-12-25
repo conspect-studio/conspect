@@ -265,14 +265,17 @@ mod tests {
         let block_real_s = BLOCK as f64 / (RATE as f64 * (1.0 + ppm / 1e6));
         while real_s < hours * 3600.0 {
             let place = clock.place(cursor, pts_us, BLOCK, false);
-            // The stretch emits frames * (1 + ppm/1e6) (resampler contract).
-            produced_out += BLOCK as f64 * place.ratio.frame_ratio();
-            let whole = produced_out.floor();
-            produced_out -= whole;
-            clock.wrote(whole as usize);
-            let lead = place.at - cursor;
-            last_lead = lead;
-            assert!((LEAD_MIN..=LEAD_MAX).contains(&lead) || place.reanchored);
+            // A runaway lead drains: the block is not written.
+            if !place.discard {
+                // The stretch emits frames * (1 + ppm/1e6) (resampler contract).
+                produced_out += BLOCK as f64 * place.ratio.frame_ratio();
+                let whole = produced_out.floor();
+                produced_out -= whole;
+                clock.wrote(whole as usize);
+                let lead = place.at - cursor;
+                last_lead = lead;
+                assert!((LEAD_MIN..=LEAD_MAX).contains(&lead) || place.reanchored);
+            }
             if real_s > 1800.0 {
                 worst = worst.max(clock.lead_error().abs() as i64);
             }
@@ -323,15 +326,36 @@ mod tests {
     }
 
     #[test]
-    fn an_underrun_or_a_runaway_lead_reanchors() {
+    fn a_late_burst_keeps_the_timeline_and_a_lasting_underrun_reanchors() {
         let mut clock = LiveAudioClock::new(48_000);
         clock.place(0, 0, BLOCK, false);
         clock.wrote(BLOCK);
-        // The bus overtook the writer (a stall shorter than GAP_US on the
-        // sender's clock but long in arrival): re-anchor ahead of it.
-        let late = clock.place(LIVE_LEAD + BLOCK as i64, 21_333, BLOCK, false);
-        assert!(late.reanchored);
-        assert_eq!(late.at, 2 * LIVE_LEAD + BLOCK as i64);
+        // The bus overtook the writer (a network stall): the late block is
+        // written from the cursor on its own timeline, not re-anchored, so
+        // it stays with its pictures.
+        let cursor = LIVE_LEAD + BLOCK as i64 + 100;
+        let late = clock.place(cursor, 21_333, BLOCK, false);
+        assert!(!late.reanchored);
+        assert_eq!((late.at, late.skip), (cursor, 100));
+        clock.wrote(BLOCK - 100);
+        // The path's delay grew for good: blocks keep arriving at real
+        // time with no lead. After STEADY_LOW, re-anchor ahead of the bus.
+        let (mut cursor, mut pts) = (cursor, 2 * 21_333);
+        let mut reanchored = None;
+        for _ in 0..40 {
+            cursor += BLOCK as i64;
+            let p = clock.place(cursor, pts, BLOCK, false);
+            pts += 21_333;
+            if p.reanchored {
+                reanchored = Some((p.at, cursor));
+                break;
+            }
+            if !p.discard {
+                clock.wrote(BLOCK - p.skip);
+            }
+        }
+        let (at, cursor) = reanchored.expect("a lasting underrun re-anchors");
+        assert_eq!(at, cursor + LIVE_LEAD);
     }
 
     /// Owner/lead requirement: a phone clock ±50 ppm off for 12 hours keeps
