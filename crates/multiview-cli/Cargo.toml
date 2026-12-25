@@ -252,6 +252,10 @@ required-features = ["ffmpeg"]
 name = "moq_program_output"
 required-features = ["moq-output"]
 
+[[test]]
+name = "moq_live_source"
+required-features = ["moq-output"]
+
 # The front-door TCP door's ACME TLS-ALPN-01 resolver wiring test needs the
 # `tls` feature (multiview-control's `acme_challenge_server_config` +
 # `StaticCertificateSource`, unix only).
