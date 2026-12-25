@@ -55,6 +55,11 @@ async fn door(limits: IngestLimits) -> Door {
 const PROTOCOLS: [&str; 2] = ["moq-transport-16", "moq-transport-18"];
 
 async fn door_on(limits: IngestLimits, protocol: &'static str) -> Door {
+    door_with(limits, protocol, &[(SOURCE, TOKEN)]).await
+}
+
+/// A door serving `sources` (id, token).
+async fn door_with(limits: IngestLimits, protocol: &'static str, sources: &[(&str, &str)]) -> Door {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -66,7 +71,10 @@ async fn door_on(limits: IngestLimits, protocol: &'static str) -> Door {
         )
         .unwrap();
     let hub = Arc::new(IngestHub::with_limits(
-        HashMap::from([(SOURCE.to_owned(), SourcePolicy { audio: true })]),
+        sources
+            .iter()
+            .map(|(id, _)| ((*id).to_owned(), SourcePolicy { audio: true }))
+            .collect(),
         limits,
     ));
     let runtime = Runtime::external("https://localhost/moq".into(), protocol).unwrap();
@@ -103,7 +111,10 @@ async fn door_on(limits: IngestLimits, protocol: &'static str) -> Door {
         Arc::clone(&hub),
         &format!("https://[::1]:{}/moq", addr.port()),
         protocol,
-        HashMap::from([(SOURCE.to_owned(), TOKEN.to_owned())]),
+        sources
+            .iter()
+            .map(|(id, token)| ((*id).to_owned(), (*token).to_owned()))
+            .collect(),
     );
     let router = support::harness_with(|state| state.with_moq_ingest(wiring)).router;
     Door {
@@ -138,11 +149,15 @@ async fn call(
 }
 
 async fn lease(door: &Door) -> serde_json::Value {
+    lease_for(door, SOURCE, TOKEN).await
+}
+
+async fn lease_for(door: &Door, source: &str, token: &str) -> serde_json::Value {
     let (status, body) = call(
         &door.router,
         "POST",
-        &format!("/api/v1/sources/{SOURCE}/moq-publish"),
-        Some(TOKEN),
+        &format!("/api/v1/sources/{source}/moq-publish"),
+        Some(token),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -308,9 +323,16 @@ async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 async fn take_publisher(hub: &IngestHub) -> multiview_moq::ingest::IngestPublisher {
+    take_publisher_of(hub, SOURCE).await
+}
+
+async fn take_publisher_of(
+    hub: &IngestHub,
+    source: &str,
+) -> multiview_moq::ingest::IngestPublisher {
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            if let Some(p) = hub.take_publisher(SOURCE) {
+            if let Some(p) = hub.take_publisher(source) {
                 return p;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1459,16 +1481,29 @@ async fn an_early_refusal_always_reaches_the_publisher_as_422() {
         "",
     );
     let mut bare = 0;
-    for _ in 0..25 {
+    for _ in 0..50 {
         let body = lease(&door).await;
         let p = publish(&door, body["url"].as_str().unwrap(), SOURCE, &too_big)
             .await
             .unwrap();
-        if closed_code(&p).await != Some(close_code::REFUSED) {
+        let err = tokio::time::timeout(TIMEOUT, p.connection.closed())
+            .await
+            .expect("session closed in time");
+        if !matches!(
+            &err,
+            Err(moq_tokio::Error::MoqNet(
+                moq_net::Error::App(close_code::REFUSED)
+                    | moq_net::Error::Session(moq_net::SessionError::App(close_code::REFUSED))
+            ))
+        ) {
+            eprintln!("refusal seen as {err:?}");
             bare += 1;
         }
+        // The slot was released before the close was sent: a redial loop
+        // of refused sessions never holds one.
+        assert_eq!(door.hub.live_sessions(), 0, "slot released by the close");
     }
-    assert_eq!(bare, 0, "refusals seen as a bare close, of 25");
+    assert_eq!(bare, 0, "refusals seen as a bare close, of 50");
     // Every refused session is finished: none holds a session slot.
     wait_until("refused sessions released", || {
         door.hub.live_sessions() == 0
@@ -1524,5 +1559,93 @@ async fn unfinished_groups_stay_bounded_and_later_audio_flows() {
     );
     assert!(counts(&seen).1 > base.1);
     assert_eq!(door.hub.live_sessions(), 1, "the session lives");
+    drop(open);
+}
+
+/// One session flooding its held-bytes budget (video groups that never
+/// finish, frames at the size limit) costs a healthy session on the same
+/// hub nothing: every one of the healthy session's units arrives. The
+/// budget is fixed per session, never a shared pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flooding_session_costs_another_nothing() {
+    const OTHER: &str = "phone-b";
+    const OTHER_TOKEN: &str = "source-token-b-0123456789";
+    let door = door_with(
+        DEFAULT_LIMITS,
+        "moq-transport-16",
+        &[(SOURCE, TOKEN), (OTHER, OTHER_TOKEN)],
+    )
+    .await;
+    let catalog = catalog_json(VIDEO_720, AUDIO_OPUS);
+    let flood_lease = lease_for(&door, SOURCE, TOKEN).await;
+    let flood = publish(
+        &door,
+        flood_lease["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog,
+    )
+    .await
+    .unwrap();
+    let _flood_taken = take_publisher_of(&door.hub, SOURCE).await;
+    let good_lease = lease_for(&door, OTHER, OTHER_TOKEN).await;
+    let mut good = publish(&door, good_lease["url"].as_str().unwrap(), OTHER, &catalog)
+        .await
+        .unwrap();
+    let good_taken = take_publisher_of(&door.hub, OTHER).await;
+    let seen = collect(&good_taken);
+    // The flood: 8 video groups, each one near-limit frame, never finished.
+    let big = DEFAULT_LIMITS.max_video_frame - 64;
+    let mut open = Vec::new();
+    for n in 0..8u64 {
+        let mut group = flood.video.append_group().unwrap();
+        let mut payload = vec![0, 0, 0, 1, 0x65];
+        payload.resize(big, 0x11);
+        let mut wire = bytes::BytesMut::new();
+        hang::container::Frame {
+            timestamp: hang::container::Timestamp::from_micros(n * 500_000).unwrap(),
+            payload: bytes::Bytes::from(payload),
+        }
+        .encode(&mut wire)
+        .unwrap();
+        group
+            .write_frame(
+                moq_net::Timestamp::from_micros(n * 500_000).unwrap(),
+                wire.freeze(),
+            )
+            .unwrap();
+        open.push(group);
+    }
+    // The healthy session, meanwhile: 3 s of video and audio.
+    let mut sent = (0, 0);
+    for g in 0..6u64 {
+        write_group(&mut good.video, g * 500_000, 14, 2_000);
+        sent.0 += 15;
+        for a in 0..5u64 {
+            write_audio_at(&mut good.audio, g * 5 + a, g * 500_000 + a * 100_000, 5);
+            sent.1 += 5;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while counts(&seen) != sent && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        counts(&seen),
+        sent,
+        "healthy units (video, audio) delivered"
+    );
+    let loss = good_taken.status.loss(UnitKind::Audio).get();
+    assert_eq!(
+        loss,
+        multiview_moq::ingest::TrackLossCounts::default(),
+        "healthy audio lost nothing"
+    );
+    let loss = good_taken.status.loss(UnitKind::Video).get();
+    assert_eq!(
+        loss,
+        multiview_moq::ingest::TrackLossCounts::default(),
+        "healthy video lost nothing"
+    );
     drop(open);
 }

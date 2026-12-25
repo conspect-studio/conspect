@@ -2270,15 +2270,22 @@ impl IngestHub {
         session: S,
         versions: moq_net::Versions,
     ) where
-        S: moq_net::web_transport_trait::Session,
+        S: moq_net::web_transport_trait::Session + Clone,
         moq_tokio::transport::Session<S>: moq_net::transport::poll::Boxable,
         <moq_tokio::transport::Session<S> as moq_net::web_transport_trait::poll::Session>::SendStream:
             moq_net::web_transport_trait::MaybeSync,
         <moq_tokio::transport::Session<S> as moq_net::web_transport_trait::poll::Session>::RecvStream:
             moq_net::web_transport_trait::MaybeSync,
 {
-        self.serve(claim, moq_tokio::transport::Session::new(session), versions)
-            .await;
+        let closer = session.clone();
+        let close_first = move |code: u32, reason: &str| closer.close(code, reason);
+        self.serve_with(
+            claim,
+            moq_tokio::transport::Session::new(session),
+            versions,
+            Some(&close_first),
+        )
+        .await;
     }
 
     /// Serve one claimed ingest session on the current runtime until it ends.
@@ -2298,6 +2305,38 @@ impl IngestHub {
         S::SendStream: moq_net::web_transport_trait::MaybeSync,
         S::RecvStream: moq_net::web_transport_trait::MaybeSync,
     {
+        self.serve_with(claim, session, versions, None).await;
+    }
+
+    /// [`serve`](Self::serve), with the transport's own close: a policy
+    /// end closes the transport session with the end's code BEFORE moq
+    /// aborts. moq resets its streams first and closes the session after,
+    /// and a publisher acting on a reset closes its side first, so it
+    /// reported a bare local close instead of the refusal (and redialled a
+    /// permanent refusal). With the close capsule queued first, the
+    /// transport holds the later resets until the peer has read it.
+    async fn serve_with<S>(
+        self: Arc<Self>,
+        claim: IngestClaim,
+        session: S,
+        versions: moq_net::Versions,
+        close_first: Option<&TransportClose>,
+    ) where
+        S: moq_net::transport::poll::Boxable,
+        S::SendStream: moq_net::web_transport_trait::MaybeSync,
+        S::RecvStream: moq_net::web_transport_trait::MaybeSync,
+    {
+        let abort = |moq: &moq_net::Session, end: EndReason| {
+            let err = match end.close_code() {
+                Some(code) => moq_net::Error::App(code),
+                None => moq_net::Error::Cancel,
+            };
+            if let Some(close) = close_first {
+                let code = moq_net::SessionError::from(&err).to_code();
+                close(code, &err.to_string());
+            }
+            moq.abort(err);
+        };
         let mut cancel = claim.fence.subscribe();
         let mut shutdown = self.shutdown.subscribe();
         let mut origin_config = moq_net::origin::Config::default();
@@ -2337,17 +2376,15 @@ impl IngestHub {
             accepted
         };
         let Some((moq, driver)) = accepted else {
+            tracing::info!(source = %claim.source_id, cancelled, "moq ingest handshake did not complete");
             self.finish(&claim);
             return;
         };
         if let Some(end) = claim.fence.reason() {
             let driver = tokio::spawn(moq_net::time::run(driver));
-            match end.close_code() {
-                Some(code) => moq.abort(moq_net::Error::App(code)),
-                None => moq.abort(moq_net::Error::Cancel),
-            }
-            close_on_wire(driver).await;
+            abort(&moq, end);
             self.finish(&claim);
+            close_on_wire(driver).await;
             return;
         }
         let driver = tokio::spawn(moq_net::time::run(driver));
@@ -2363,15 +2400,17 @@ impl IngestHub {
         };
         claim.fence.fire(end);
         let end = claim.fence.reason().unwrap_or(end);
-        match end.close_code() {
-            Some(code) => moq.abort(moq_net::Error::App(code)),
-            None => moq.abort(moq_net::Error::Cancel),
-        }
+        abort(&moq, end);
         tracing::info!(source = %claim.source_id, lease = %claim.lease_id, reason = end.as_str(), "moq ingest session ended");
-        close_on_wire(driver).await;
+        // The slot is free before the close is flushed: a refused phone
+        // redialling in a loop never holds a slot through the wait.
         self.finish(&claim);
+        close_on_wire(driver).await;
     }
 }
+
+/// The transport's own session close (code, reason).
+type TransportClose = dyn Fn(u32, &str) + Send + Sync;
 
 /// Let an abort reach the wire, bounded. `Session::abort` only records the
 /// error: the driver task is what closes the transport with its code. Waiting
@@ -2829,13 +2868,33 @@ const MAX_OPEN_AUDIO_GROUPS: usize = 32;
 const MAX_OPEN_VIDEO_GROUPS: usize = 8;
 /// Units per track waiting for an earlier group.
 const MAX_HELD_UNITS: usize = 512;
-/// Bytes per track waiting for an earlier group (the ring's own byte cap):
-/// past either bound the waited-for group is abandoned, never grown.
-const MAX_HELD_BYTES: usize = RING_BYTES;
-/// Reader -> sequencer channel depth. A full channel parks the reader (the
-/// transport's flow control then holds the sender), so each reader holds at
-/// most the one frame it read.
+/// Bytes a session's video track may hold between the transport and the
+/// ring: frames being read, queued to the sequencer, or waiting for an
+/// earlier group. A reader takes a frame's bytes before reading it and the
+/// unit gives them back when it reaches the ring, so this is a hard bound;
+/// at it, readers wait (the transport's flow control then holds the
+/// sender) and a head group that cannot complete is abandoned at the
+/// budget, which frees its bytes. Fixed per session, so a flooding session
+/// never takes bytes from another (`MAX_INGEST_SESSIONS` × this is the
+/// aggregate). Two 2 MiB frames: a 1 s burst of a 4 Mbit/s phone is
+/// 0.5 MiB.
+const HELD_VIDEO_BYTES: usize = 4 * 1024 * 1024;
+/// The same for audio: 256 KiB is over 10 s of 128 kbit/s Opus.
+const HELD_AUDIO_BYTES: usize = 256 * 1024;
+/// Reader -> sequencer channel depth (its bytes count in the held bound).
 const GROUP_EVENTS: usize = 8;
+
+/// A track's held-bytes budget: at least one frame of `max_frame`.
+fn held_budget(kind: UnitKind, max_frame: usize) -> usize {
+    let base = match kind {
+        UnitKind::Video => HELD_VIDEO_BYTES,
+        UnitKind::Audio => HELD_AUDIO_BYTES,
+    };
+    base.max(max_frame.saturating_add(8))
+}
+
+/// Bytes held by one unit, returned when it is released or dropped.
+type HeldBytes = tokio::sync::OwnedSemaphorePermit;
 
 /// Per-kind delivery counters: what arrived too old to use.
 #[derive(Debug, Default)]
@@ -2872,18 +2931,20 @@ impl TrackLoss {
 
 /// One event from a group reader.
 enum GroupEvent {
-    /// A decoded frame of group `seq`.
-    Unit(u64, u64, Bytes),
+    /// A decoded frame of group `seq`, with the bytes it holds.
+    Unit(u64, u64, Bytes, HeldBytes),
     /// Group `seq` had an oversized frame: the rest of it is dropped.
     Oversize(u64),
     /// Group `seq` ended (finished, aborted or aged out).
     End(u64),
 }
 
-/// Read one group into `tx`. Bounded: frames over `max_frame` are not read.
+/// Read one group into `tx`. Bounded: frames over `max_frame` are not read,
+/// and a frame is read only once its bytes fit in the track's `held` budget.
 async fn read_group(
     mut group: moq_net::group::Consumer,
     max_frame: usize,
+    held: Arc<tokio::sync::Semaphore>,
     tx: tokio::sync::mpsc::Sender<GroupEvent>,
 ) {
     let seq = group.sequence;
@@ -2896,13 +2957,21 @@ async fn read_group(
             let _ = tx.send(GroupEvent::Oversize(seq)).await;
             break;
         }
+        let want = u32::try_from(frame.size).unwrap_or(u32::MAX).max(1);
+        let Ok(permit) = Arc::clone(&held).acquire_many_owned(want).await else {
+            break;
+        };
         let Ok(wire) = frame.read_all().await else {
             break;
         };
         let Some((pts_us, data)) = decode_legacy_frame(wire) else {
             continue;
         };
-        if tx.send(GroupEvent::Unit(seq, pts_us, data)).await.is_err() {
+        if tx
+            .send(GroupEvent::Unit(seq, pts_us, data, permit))
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -2911,7 +2980,7 @@ async fn read_group(
 
 /// A group the sequencer has seen.
 struct Pending {
-    units: VecDeque<(u64, Bytes)>,
+    units: VecDeque<(u64, Bytes, HeldBytes)>,
     ended: bool,
     oversize: bool,
     /// When the group was first seen.
@@ -2943,7 +3012,6 @@ struct Sequencer {
     next: Option<u64>,
     groups: std::collections::BTreeMap<u64, Pending>,
     held: usize,
-    held_bytes: usize,
 }
 
 impl Sequencer {
@@ -2952,7 +3020,6 @@ impl Sequencer {
             next: None,
             groups: std::collections::BTreeMap::new(),
             held: 0,
-            held_bytes: 0,
         }
     }
 
@@ -2996,9 +3063,10 @@ impl Sequencer {
             let head_done;
             if let Some(head) = self.groups.get_mut(&next) {
                 let gap = std::mem::take(&mut head.oversize);
-                while let Some((pts, data)) = head.units.pop_front() {
+                while let Some((pts, data, bytes)) = head.units.pop_front() {
                     self.held = self.held.saturating_sub(1);
-                    self.held_bytes = self.held_bytes.saturating_sub(data.len());
+                    // The ring takes over the bound from here.
+                    drop(bytes);
                     if !out(pts, data, gap) {
                         return None;
                     }
@@ -3018,9 +3086,7 @@ impl Sequencer {
             let Some(since) = self.waiting_since() else {
                 return Some((lost_groups, lost_units));
             };
-            let over = self.held > MAX_HELD_UNITS
-                || self.held_bytes > MAX_HELD_BYTES
-                || self.groups.len() > MAX_OPEN_AUDIO_GROUPS;
+            let over = self.held > MAX_HELD_UNITS || self.groups.len() > MAX_OPEN_AUDIO_GROUPS;
             if since.elapsed() < budget && !over {
                 return Some((lost_groups, lost_units));
             }
@@ -3031,9 +3097,6 @@ impl Sequencer {
                     reader.abort();
                 }
                 self.held = self.held.saturating_sub(head.units.len());
-                self.held_bytes = self
-                    .held_bytes
-                    .saturating_sub(head.units.iter().map(|(_, d)| d.len()).sum());
                 lost_units += u64::try_from(head.units.len()).unwrap_or(u64::MAX);
             }
             lost_groups += 1;
@@ -3083,6 +3146,7 @@ async fn pump_track(
         UnitKind::Video => MAX_OPEN_VIDEO_GROUPS,
         UnitKind::Audio => MAX_OPEN_AUDIO_GROUPS,
     };
+    let held = Arc::new(tokio::sync::Semaphore::new(held_budget(kind, max_frame)));
     let mut readers = tokio::task::JoinSet::new();
     let mut seq = Sequencer::new();
     let mut guard = TimestampGuard::default();
@@ -3104,7 +3168,7 @@ async fn pump_track(
                             continue;
                         }
                         let sequence = group.sequence;
-                        let reader = readers.spawn(read_group(group, max_frame, tx.clone()));
+                        let reader = readers.spawn(read_group(group, max_frame, Arc::clone(&held), tx.clone()));
                         if let Some(pending) = seq.entry(sequence) {
                             pending.reader = Some(reader);
                         }
@@ -3116,12 +3180,10 @@ async fn pump_track(
                 _ => ended = true,
             },
             Some(event) = rx.recv() => match event {
-                GroupEvent::Unit(s, pts, data) => {
-                    let len = data.len();
+                GroupEvent::Unit(s, pts, data, bytes) => {
                     if let Some(pending) = seq.entry(s) {
-                        pending.units.push_back((pts, data));
+                        pending.units.push_back((pts, data, bytes));
                         seq.held += 1;
-                        seq.held_bytes += len;
                     } else {
                         loss.skip(0, 1);
                     }
