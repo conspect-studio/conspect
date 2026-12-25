@@ -408,7 +408,8 @@ impl OutputRouting for Routing {
         Ok(PlanCost {
             needs_encoder: false,
             sessions_in_use: 0,
-            sessions_max: 6,
+            sessions_max: None,
+            encoder_full: false,
             needs_aux_canvas: false,
         })
     }
