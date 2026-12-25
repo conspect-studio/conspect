@@ -1,3 +1,5 @@
+import contextlib
+import io
 import unittest
 
 import ci_moq_probe as mp
@@ -118,6 +120,17 @@ class InstrumentArgsTest(unittest.TestCase):
         args = mp.instrument_args('play', 'f' * 64, ['ticket=a', 'ticket=b'])
         self.assertEqual(args[args.index('moqTickets') + 1], 'ticket=a,ticket=b')
         self.assertEqual(args[-1], mp.es.TEST_APP_ID + '/androidx.test.runner.AndroidJUnitRunner')
+
+    def test_parse_status_needs_exactly_the_one_selected_test(self):
+        ok = 'INSTRUMENTATION_STATUS: moq_play=rendered=90,rate3s=88\n\nOK (1 test)\n'
+        self.assertEqual(mp.parse_status(ok, 'moq_play')['rate3s'], '88')
+        # A class run that also counted a skipped test, a failure, or a missing record never passes.
+        for bad in (ok.replace('OK (1 test)', 'OK (2 tests)'),
+                    ok.replace('OK (1 test)', 'FAILURES!!!\nTests run: 1,  Failures: 1'),
+                    'OK (1 test)\n', ok + ok):
+            with self.assertRaises(Exception):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    mp.parse_status(bad, 'moq_play')
 
     def test_each_leg_runs_only_its_own_method(self):
         play = mp.instrument_args('play', 'f' * 64, ['ticket=a'])

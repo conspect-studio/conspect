@@ -470,6 +470,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
               f" worst=+{w.get('at_s')}s:v{w.get('video')}/a{w.get('audio')} steady_after_s={row['steady_after_s']}"
               f"{' STILL SILENT' if row['still_silent_at_end'] else ''}", file=sys.stderr)
     verdict['process_kill'] = kill_and_check_resume_offer(device, fingerprint, receiver=receiver)
+    print('process kill: ' + ' '.join(f'{k}={v}' for k, v in verdict['process_kill'].items()), file=sys.stderr)
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
                                                                        if receiver is not None else [])
     if receiver_bad:
