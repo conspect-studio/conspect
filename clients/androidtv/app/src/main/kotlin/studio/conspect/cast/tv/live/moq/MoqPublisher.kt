@@ -89,6 +89,14 @@ internal class MoqPublisher(
     @Volatile private var status: IngestStatus? = null
     @Volatile private var lastQuality: QualityDecision? = quality?.initial()
     private var audioSinceCut = 0
+    /** A new leg sends nothing on video before an IDR (with SPS/PPS), so the engine never waits for the next one. */
+    @Volatile private var awaitingKey = true
+    /** Video units held back on a new leg until its first keyframe. */
+    @Volatile var droppedBeforeKey = 0L
+        private set
+    /** Legs whose video began, each on a keyframe by construction. */
+    @Volatile var legsStartingOnKey = 0L
+        private set
     @Volatile var sentVideo = 0L
         private set
     @Volatile var sentAudio = 0L
@@ -125,6 +133,11 @@ internal class MoqPublisher(
     /** Encoder thread. Never blocks: no producer = dropped. */
     fun video(u: EncodedUnit) {
         val p = videoOut ?: run { droppedOffline++; return }
+        if (awaitingKey) {
+            if (!u.key) { droppedBeforeKey++; return }
+            awaitingKey = false
+            legsStartingOnKey++
+        }
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
             sentVideo++
@@ -207,6 +220,7 @@ internal class MoqPublisher(
             }
             if (!accepted) { l.close(); return }
             audioSinceCut = 0
+            awaitingKey = true
             videoOut = v; audioOut = a
             requestKeyframe() // every new session starts at an IDR with SPS/PPS
             post(LegEvent.Flowing(nowMs())) // transport up; "Sending" still waits for the engine's own status

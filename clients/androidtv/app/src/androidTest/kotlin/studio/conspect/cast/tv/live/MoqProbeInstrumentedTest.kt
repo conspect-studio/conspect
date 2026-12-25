@@ -238,10 +238,12 @@ class MoqProbeInstrumentedTest {
             report("moq_publish", "video_sent=${publisher.sentVideo},audio_sent=${publisher.sentAudio}," +
                 "encoded=${video.frames},enc_dropped=${video.dropped},dropped_before_live=$offlineAtLive," +
                 "dropped_while_live=$lostLive,enc_dropped_while_live=$encLostLive," +
+                "held_before_key=${publisher.droppedBeforeKey},legs_on_key=${publisher.legsStartingOnKey}," +
                 "views=${views.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(publisher.sentVideo >= 150) { "too few video frames ${publisher.sentVideo}" }
             check(publisher.sentAudio >= 300) { "too few audio frames ${publisher.sentAudio}" }
             check(lostLive == 0L) { "units lost on a healthy live link: $lostLive" }
+            check(publisher.legsStartingOnKey >= 1) { "no leg started on a keyframe" }
             check(encLostLive <= 2) { "encoder dropped $encLostLive frames while live" }
         } finally {
             stop.set(true); feeder.join(2_000)
