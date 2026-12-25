@@ -325,8 +325,51 @@ async fn a_revoked_control_key_ends_its_open_stream() {
     assert!(text.contains(r#"{"reason":"revoked"}"#), "{text}");
 }
 
+/// The per-holder limit (#1070 review item 4): a holder at its limit is
+/// refused (429) a stream for a source it does not already stream; a
+/// stream for one it does replaces its oldest one of that source, which
+/// ends `replaced`. Other holders are not affected; a closed stream frees
+/// its slot.
 #[tokio::test]
 async fn too_many_streams_for_one_holder_is_429() {
+    let sessions = Arc::new(Sessions {
+        state: AtomicU8::new(0),
+    });
+    let (h, _board) = harness(&sessions);
+    let url = |s: &str| format!("/api/v1/sources/{s}/tally");
+    let mut open = Vec::new();
+    for source in ["phone", "cam1", "cam2", "cam3"] {
+        let resp = send(&h.router, bearer(&url(source), VIEWER_TOKEN)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        open.push(resp);
+    }
+    assert_eq!(
+        open.len(),
+        multiview_control::source_tally::STREAMS_PER_HOLDER
+    );
+    let resp = send(&h.router, bearer(&url("cam4"), VIEWER_TOKEN)).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    // Another holder is not affected.
+    let resp = send(&h.router, bearer(&url("phone"), "ces1-phone")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // A closed stream frees its slot.
+    drop(open.pop());
+    let resp = send(&h.router, bearer(&url("cam4"), VIEWER_TOKEN)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    open.push(resp);
+    assert_eq!(
+        send(&h.router, bearer(&url("cam3"), VIEWER_TOKEN))
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+/// A contributor reconnecting before its old connections closed (it may
+/// only read its own source) is never locked out: at its limit the newest
+/// stream replaces the oldest, which ends `replaced`.
+#[tokio::test]
+async fn a_reconnecting_contributor_replaces_its_oldest_stream() {
     let sessions = Arc::new(Sessions {
         state: AtomicU8::new(0),
     });
@@ -339,26 +382,18 @@ async fn too_many_streams_for_one_holder_is_429() {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        open.push(resp);
+        open.push(resp.into_body());
     }
     let resp = send(
         &h.router,
         bearer("/api/v1/sources/phone/tally", "ces1-phone"),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    // Another holder is not affected; a closed stream frees its slot.
-    let resp = send(
-        &h.router,
-        bearer("/api/v1/sources/phone/tally", VIEWER_TOKEN),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    drop(open.pop());
-    let resp = send(
-        &h.router,
-        bearer("/api/v1/sources/phone/tally", "ces1-phone"),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::OK, "replaces, not 429");
+    let mut text = String::new();
+    assert!(read_until(&mut open[0], &mut text, |t| t.contains("event: ended")).await);
+    assert!(text.contains(r#"{"reason":"replaced"}"#), "{text}");
+    let mut other = String::new();
+    assert!(read_until(&mut open[1], &mut other, |t| t.contains("event: tally")).await);
+    assert!(!other.contains("event: ended"), "{other}");
 }

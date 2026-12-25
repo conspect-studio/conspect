@@ -4547,7 +4547,10 @@ fn a_staged_audio_fade_publishes_its_outgoing_source_until_it_lands() {
         Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
     );
     let mut t = x.run(0, 12);
-    assert!(x.h.snapshot().outputs[1].audio_outgoing.is_empty());
+    assert_eq!(
+        x.h.snapshot().outputs[1].audio_outgoing,
+        Vec::<String>::new()
+    );
     for (op, choice, from, to) in [
         ("source", bars_src(), "program", "src:bars"),
         ("return", AudioChoice::Program, "src:bars", "program"),
@@ -4561,7 +4564,11 @@ fn a_staged_audio_fade_publishes_its_outgoing_source_until_it_lands() {
         let (outcome, next) = x.until(t + 1, op, 60);
         assert_eq!(outcome.outcome, TakeResult::Applied);
         t = x.run(next, 12);
-        assert!(x.h.snapshot().outputs[1].audio_outgoing.is_empty(), "{op}");
+        assert_eq!(
+            x.h.snapshot().outputs[1].audio_outgoing,
+            Vec::<String>::new(),
+            "{op}"
+        );
     }
 }
 

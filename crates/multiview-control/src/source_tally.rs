@@ -746,22 +746,7 @@ pub fn sample(
         .iter()
         .filter_map(|r| Some((r.target_track.clone()?, r.input_id.clone())))
         .collect();
-    let outputs = state
-        .output_routing
-        .as_ref()
-        .and_then(|control| control.routing.snapshot())
-        .map(|live| {
-            let library = std::cell::OnceCell::new();
-            let stored = |id: &str| {
-                library
-                    .get_or_init(|| crate::routes::routing::layout_sources(state).ok())
-                    .as_ref()
-                    .and_then(|l| l.get(id))
-                    .map(|l| l.sources.clone())
-            };
-            routed_outputs(&live, me.as_ref(), &tracks, &stored)
-        })
-        .unwrap_or_default();
+    let outputs = sample_outputs(state, me.as_ref(), &tracks);
     let sources = crate::routes::sources::accepted_sources_system(state);
     let aliases = sources
         .iter()
@@ -785,6 +770,31 @@ pub fn sample(
         aliases,
         known,
     }
+}
+
+/// The routed outputs as [`routed_outputs`] reads them, the layout library
+/// loaded only when a stored layout needs it.
+fn sample_outputs(
+    state: &crate::state::AppState,
+    me: Option<&MeTally>,
+    tracks: &BTreeMap<String, String>,
+) -> BTreeMap<String, RoutedOutput> {
+    let Some(live) = state
+        .output_routing
+        .as_ref()
+        .and_then(|control| control.routing.snapshot())
+    else {
+        return BTreeMap::new();
+    };
+    let library = std::cell::OnceCell::new();
+    let stored = |id: &str| {
+        library
+            .get_or_init(|| crate::routes::routing::layout_sources(state).ok())
+            .as_ref()
+            .and_then(|l| l.get(id))
+            .map(|l| l.sources.clone())
+    };
+    routed_outputs(&live, me, tracks, &stored)
 }
 
 /// A keyer on air now whose fill or key has lost its signal: its sources

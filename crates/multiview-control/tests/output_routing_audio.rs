@@ -144,7 +144,6 @@ struct FakeState {
     /// The audio label the output carries now (the plan compares it).
     carried: String,
     private_audio: bool,
-    audio_outgoing: Vec::new(),
     live: Option<RoutingLive>,
     settled_input: Option<String>,
 }

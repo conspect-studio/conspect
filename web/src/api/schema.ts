@@ -22795,7 +22795,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Too many open tally streams for this credential or this node. */
+            /** @description Too many open tally streams for this credential or this node. At the credential's limit, a stream for a source it already streams replaces its oldest one (which ends with `replaced`) instead. */
             429: {
                 headers: {
                     [name: string]: unknown;
