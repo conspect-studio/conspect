@@ -94,6 +94,10 @@ class LiveService : Service() {
     internal var rig: MediaRig? = null
     private val governor = DeviceGovernor()
     private var lastStep = DeviceStep.FULL
+    private val offScreen = OffScreenTracker()
+    /** Activities showing the broadcast (bound and resumed); zero means the user is away from the app. */
+    private var visibleScreens = 0
+    private var lastOngoing: Pair<String, String>? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -179,16 +183,30 @@ class LiveService : Service() {
     }
 
     private fun summary(i: LiveIntent): LiveSummary {
-        val sending = rig?.sending == true
-        val title = when { !sending -> R.string.live_title_trying; else -> R.string.live_title_sending }
-        val mic = when {
-            !i.mic -> R.string.live_mic_off
-            controller.inCall -> R.string.live_mic_in_call
-            controller.muted -> R.string.live_mic_muted
-            else -> R.string.live_mic_on
-        }
-        val since = System.currentTimeMillis() - ((controller.mode as? LiveMode.Running)?.let { SystemClock.elapsedRealtime() - it.sinceMs } ?: 0)
-        return LiveSummary(title, mic, i.mic, controller.muted, controller.confirmingStop, since)
+        val r = controller.mode as? LiveMode.Running
+        val live = r?.live ?: true
+        val now = SystemClock.elapsedRealtime()
+        val sending = when { !live -> Sending.NOTHING_LIVE; rig?.sending == true -> Sending.SENDING; else -> Sending.NOT_SENDING }
+        val facts = OffScreenFacts(sending, camera = i.camera, micOn = controller.micSending, micWanted = i.mic,
+            muted = controller.muted, inCall = controller.inCall, iso = r?.iso ?: i.iso,
+            notSendingS = offScreen.notSendingS(now), qualityLowered = lastStep != DeviceStep.FULL)
+        val since = System.currentTimeMillis() - (r?.let { now - it.sinceMs } ?: 0)
+        return LiveSummary(facts, live, i.destination, controller.confirmingStop, since)
+    }
+
+    /** An activity showing the broadcast came on screen or left it (binding alone is not "on screen"). */
+    internal fun screenVisible(on: Boolean) {
+        visibleScreens = maxOf(0, visibleScreens + if (on) 1 else -1)
+        post(offScreen.visibility(visibleScreens > 0, controller.mode is LiveMode.Running))
+    }
+
+    /** "Not sending for 4 min while you were away": read once by the screen that comes back. */
+    internal fun takeAwayNoteMs(): Long? = offScreen.takeAwayNoteMs()
+
+    private fun post(events: List<OffScreenEvent>) {
+        val r = controller.mode as? LiveMode.Running ?: return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        for (e in events) nm.notify(LiveNotifications.ID_EVENT, LiveNotifications.event(this, e, summary(r.intent)))
     }
 
     private fun apply(effects: List<LiveEffect>) {
@@ -240,6 +258,12 @@ class LiveService : Service() {
             if (facts.batteryPercent in 0..5 && !facts.charging) { apply(controller.on(LiveEvent.BatteryFlat)); return }
             val step = governor.update(facts, SystemClock.elapsedRealtime())
             if (step != lastStep) { lastStep = step; (rig as? LiveRig)?.deviceStep(step); notifyLive() }
+            val r = controller.mode as? LiveMode.Running
+            val events = offScreen.tick(SystemClock.elapsedRealtime(), sending = r?.live == true && rig?.sending == true,
+                inCall = controller.inCall, lowered = lastStep != DeviceStep.FULL)
+            if (events.isNotEmpty()) post(events)
+            // Re-post only when what it says changes (sending state, the one-minute mark), not every second.
+            r?.let { val now = NotificationModel.ongoing(summary(it.intent).facts); if (now != lastOngoing) notifyLive() }
             main.postDelayed(this, MONITOR_MS)
         }
     }
@@ -270,7 +294,9 @@ class LiveService : Service() {
 
     internal fun notifyLive() {
         val live = controller.mode as? LiveMode.Running ?: return
-        getSystemService(NotificationManager::class.java)?.notify(LiveNotifications.ID_LIVE, LiveNotifications.live(this, summary(live.intent)))
+        val s = summary(live.intent)
+        lastOngoing = NotificationModel.ongoing(s.facts)
+        getSystemService(NotificationManager::class.java)?.notify(LiveNotifications.ID_LIVE, LiveNotifications.live(this, s))
     }
 
     private fun stopSelfIfIdle() {

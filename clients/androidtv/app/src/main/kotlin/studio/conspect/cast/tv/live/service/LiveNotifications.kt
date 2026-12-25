@@ -10,25 +10,78 @@ import android.os.Build
 import studio.conspect.cast.tv.R
 
 /**
- * Notifications for the live service (owner decision, #1070). The persistent one shows the Sending state and the mic,
- * with Mute/Unmute and Stop (Stop confirms in place). Dismissing it (Android 13+ allows that for foreground services)
- * is the user's stop: [deleteIntent] carries [LiveService.ACTION_DISMISSED]. The high-priority channel carries
- * "Broadcast interrupted, tap to resume" and "Sign-in needed to keep sending". No URL, token or engine host in any text.
+ * Notifications for the live service (boards r4-15 and r4-28, #1070). The texts come from [NotificationModel].
+ *
+ * - The persistent notification is quiet and ongoing. It shows Mute/Unmute, Stop live, and Stop recording when an ISO
+ *   runs; the two stops are separate actions. Stop live confirms in place. Swiping the notification away re-posts it
+ *   ([LiveService.ACTION_DISMISSED]); nothing stops.
+ * - Transitions while the user is away go on the alert channel, with their priority and cue.
+ * - Every notification has a redacted public version for the lock screen: the state and the actions, but no
+ *   destination or organisation name. The private version names the destination only through the `%1$s` keys of
+ *   [NotificationModel.NAMES_ENGINE]. No URL, token or host appears anywhere.
  */
 internal object LiveNotifications {
     const val CHANNEL_LIVE = "live"
     const val CHANNEL_ALERT = "live-alert"
+    const val CHANNEL_QUIET = "live-quiet"
+    /** High importance, vibration only: transitions whose cue is a haptic (board r4-28). */
+    const val CHANNEL_HAPTIC = "live-haptic"
     const val ID_LIVE = 1070
     const val ID_ALERT = 1071
+    const val ID_EVENT = 1072
 
     fun channels(context: Context) {
         if (Build.VERSION.SDK_INT < 26) return
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         nm.createNotificationChannel(NotificationChannel(CHANNEL_LIVE, context.getString(R.string.live_channel),
-            NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
+            NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false); lockscreenVisibility = Notification.VISIBILITY_PRIVATE })
         nm.createNotificationChannel(NotificationChannel(CHANNEL_ALERT, context.getString(R.string.live_alert_channel),
-            NotificationManager.IMPORTANCE_HIGH))
+            NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true); lockscreenVisibility = Notification.VISIBILITY_PRIVATE })
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_HAPTIC, context.getString(R.string.live_haptic_channel),
+            NotificationManager.IMPORTANCE_HIGH).apply { setSound(null, null); enableVibration(true); lockscreenVisibility = Notification.VISIBILITY_PRIVATE })
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_QUIET, context.getString(R.string.live_quiet_channel),
+            NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
     }
+
+    /** Model key to resource. Keys in [NotificationModel.NAMES_ENGINE] also have a `_public` twin. */
+    internal fun res(key: String, public: Boolean): Int = when (key) {
+        "live_title_sending_camera_mic" -> if (public) R.string.live_title_sending_camera_mic_public else R.string.live_title_sending_camera_mic
+        "live_title_sending_camera" -> if (public) R.string.live_title_sending_camera_public else R.string.live_title_sending_camera
+        "live_title_sending_mic" -> if (public) R.string.live_title_sending_mic_public else R.string.live_title_sending_mic
+        "live_alert_left_text" -> if (public) R.string.live_alert_left_text_public else R.string.live_alert_left_text
+        "live_alert_operator_ended" -> if (public) R.string.live_alert_operator_ended_public else R.string.live_alert_operator_ended
+        "live_alert_taken_over" -> if (public) R.string.live_alert_taken_over_public else R.string.live_alert_taken_over
+        "live_title_not_sending" -> R.string.live_title_not_sending
+        "live_title_recording_only" -> R.string.live_title_recording_only
+        "live_title_stopping" -> R.string.live_title_stopping
+        "live_text_not_sending_for" -> R.string.live_text_not_sending_for
+        "live_text_still_trying" -> R.string.live_text_still_trying
+        "live_text_mic_in_call" -> R.string.live_text_mic_in_call
+        "live_text_mic_muted" -> R.string.live_text_mic_muted
+        "live_text_quality_lowered" -> R.string.live_text_quality_lowered
+        "live_text_and_recording" -> R.string.live_text_and_recording
+        "live_text_only_stop_ends" -> R.string.live_text_only_stop_ends
+        "live_alert_on_air_again" -> R.string.live_alert_on_air_again
+        "live_alert_on_air_camera_mic" -> R.string.live_alert_on_air_camera_mic
+        "live_alert_on_air_camera" -> R.string.live_alert_on_air_camera
+        "live_alert_on_air_mic" -> R.string.live_alert_on_air_mic
+        "live_alert_mic_taken" -> R.string.live_alert_mic_taken
+        "live_alert_picture_still_sent" -> R.string.live_alert_picture_still_sent
+        "live_alert_mic_back" -> R.string.live_alert_mic_back
+        "live_alert_mic_back_text" -> R.string.live_alert_mic_back_text
+        "live_alert_camera_back" -> R.string.live_alert_camera_back
+        "live_alert_camera_back_text" -> R.string.live_alert_camera_back_text
+        "live_alert_open_to_go_live" -> R.string.live_alert_open_to_go_live
+        "live_alert_storage_full" -> R.string.live_alert_storage_full
+        "live_alert_storage_full_text" -> R.string.live_alert_storage_full_text
+        "live_alert_quality_lowered" -> R.string.live_alert_quality_lowered
+        "live_alert_quality_lowered_text" -> R.string.live_alert_quality_lowered_text
+        else -> throw IllegalArgumentException("no string for $key")
+    }
+
+    private fun text(context: Context, key: String, public: Boolean, destination: String?): String =
+        if (key in NotificationModel.NAMES_ENGINE && !public && destination != null) context.getString(res(key, false), destination)
+        else context.getString(res(key, key in NotificationModel.NAMES_ENGINE))
 
     private fun builder(context: Context, channel: String): Notification.Builder =
         if (Build.VERSION.SDK_INT >= 26) Notification.Builder(context, channel)
@@ -46,51 +99,88 @@ internal object LiveNotifications {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    fun live(context: Context, s: LiveSummary): Notification {
+    private fun action(context: Context, icon: Int, label: Int, action: String, code: Int): Notification.Action =
+        @Suppress("DEPRECATION") Notification.Action.Builder(icon, context.getString(label), service(context, action, code)).build()
+
+    /** The persistent notification; [public] builds the lock-screen version. */
+    fun live(context: Context, s: LiveSummary): Notification = liveVersion(context, s, public = false)
+        .setPublicVersion(liveVersion(context, s, public = true).build()).build()
+
+    private fun liveVersion(context: Context, s: LiveSummary, public: Boolean): Notification.Builder {
+        val (titleKey, textKey) = NotificationModel.ongoing(s.facts)
+        val title = if (s.confirmingStop) context.getString(R.string.live_stop_ask_title) else text(context, titleKey, public, s.destination)
+        val body = if (s.confirmingStop) context.getString(if (s.facts.iso) R.string.live_stop_ask_text_iso else R.string.live_stop_ask_text)
+            else text(context, textKey, public, s.destination)
         val b = builder(context, CHANNEL_LIVE)
             .setSmallIcon(R.drawable.ic_cast_inline)
-            .setContentTitle(context.getString(s.title))
-            .setContentText(context.getString(s.mic))
+            .setContentTitle(title)
+            .setContentText(body)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(true).setUsesChronometer(true).setWhen(s.sinceWallMs)
             .setContentIntent(open(context, resume = false))
             .setDeleteIntent(service(context, LiveService.ACTION_DISMISSED, 3))
             .setCategory(Notification.CATEGORY_SERVICE)
-            // State, Mute and Stop work on the lock screen; the texts name no engine or organisation.
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setVisibility(if (public) Notification.VISIBILITY_PUBLIC else Notification.VISIBILITY_PRIVATE)
         if (s.confirmingStop) {
-            b.addAction(Notification.Action.Builder(null, context.getString(R.string.live_stop_confirm),
-                service(context, LiveService.ACTION_STOP_CONFIRMED, 4)).build())
-            b.addAction(Notification.Action.Builder(null, context.getString(R.string.live_keep_sending),
-                service(context, LiveService.ACTION_STOP_CANCEL, 5)).build())
+            b.addAction(action(context, R.drawable.ic_stop_live, R.string.live_stop_confirm, LiveService.ACTION_STOP_CONFIRMED, 4))
+            b.addAction(action(context, R.drawable.ic_cast_inline, R.string.live_keep_sending, LiveService.ACTION_STOP_CANCEL, 5))
         } else {
-            if (s.micWanted) b.addAction(Notification.Action.Builder(null,
-                context.getString(if (s.muted) R.string.live_unmute else R.string.live_mute),
-                service(context, LiveService.ACTION_TOGGLE_MUTE, 1)).build())
-            b.addAction(Notification.Action.Builder(null, context.getString(R.string.live_stop),
-                service(context, LiveService.ACTION_STOP_ASK, 2)).build())
+            if (s.facts.micWanted && s.live) b.addAction(action(context, R.drawable.ic_mic_mute,
+                if (s.facts.muted) R.string.live_unmute else R.string.live_mute, LiveService.ACTION_TOGGLE_MUTE, 1))
+            if (s.live) b.addAction(action(context, R.drawable.ic_stop_live, R.string.live_stop, LiveService.ACTION_STOP_ASK, 2))
+            // The ISO's own stop, with its own glyph; never on the lock-screen version (a recording is not "live").
+            if (s.facts.iso && !public) b.addAction(action(context, R.drawable.ic_stop_iso, R.string.live_stop_iso, LiveService.ACTION_STOP_ISO, 6))
         }
         if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-        return b.build()
+        return b
     }
 
-    fun interrupted(context: Context): Notification = alert(context, R.string.live_interrupted_title,
-        R.string.live_interrupted_text, open(context, resume = true))
+    /** A transition while away (board r4-28): its own priority and cue; the public version names nothing. */
+    fun event(context: Context, e: OffScreenEvent, s: LiveSummary): Notification {
+        val line = NotificationModel.alert(e, s.facts)
+        fun version(public: Boolean): Notification.Builder {
+            // The channel carries the cue on Android 8+: sound + haptic, haptic only, or nothing.
+            val channel = when (line.cue) { Cue.SOUND_AND_HAPTIC -> CHANNEL_ALERT; Cue.HAPTIC -> CHANNEL_HAPTIC; Cue.NONE -> CHANNEL_QUIET }
+            val body = text(context, line.text, public, s.destination)
+            val b = builder(context, channel).setSmallIcon(R.drawable.ic_cast_inline)
+                .setContentTitle(text(context, line.title, public, s.destination)).setContentText(body)
+                .setStyle(Notification.BigTextStyle().bigText(body))
+                .setContentIntent(open(context, resume = false)).setAutoCancel(true)
+                .setVisibility(if (public) Notification.VISIBILITY_PUBLIC else Notification.VISIBILITY_PRIVATE)
+                .setCategory(if (line.priority == Priority.HIGH) Notification.CATEGORY_STATUS else Notification.CATEGORY_SERVICE)
+            if (Build.VERSION.SDK_INT >= 26) b.setTimeoutAfter(if (line.priority == Priority.HIGH) 60_000 else 10_000)
+            else @Suppress("DEPRECATION") {
+                b.setPriority(when (line.priority) {
+                    Priority.HIGH -> Notification.PRIORITY_HIGH; Priority.DEFAULT -> Notification.PRIORITY_DEFAULT
+                    Priority.LOW -> Notification.PRIORITY_LOW })
+                b.setDefaults(when (line.cue) { Cue.SOUND_AND_HAPTIC -> Notification.DEFAULT_ALL; Cue.HAPTIC -> Notification.DEFAULT_VIBRATE; Cue.NONE -> 0 })
+            }
+            return b
+        }
+        return version(false).setPublicVersion(version(true).build()).build()
+    }
 
-    fun signInNeeded(context: Context): Notification = alert(context, R.string.live_signin_title,
-        R.string.live_signin_text, open(context, resume = false))
+    fun interrupted(context: Context): Notification = alert(context, context.getString(R.string.live_interrupted_title),
+        context.getString(R.string.live_interrupted_text), open(context, resume = true))
 
-    private fun alert(context: Context, title: Int, text: Int, tap: PendingIntent): Notification =
+    fun signInNeeded(context: Context): Notification = alert(context, context.getString(R.string.live_signin_title),
+        context.getString(R.string.live_signin_text), open(context, resume = false))
+
+    private fun alert(context: Context, title: String, text: String, tap: PendingIntent): Notification =
         builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
-            .setContentTitle(context.getString(title)).setContentText(context.getString(text))
-            .setStyle(Notification.BigTextStyle().bigText(context.getString(text)))
+            .setContentTitle(title).setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(tap).setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC) // names nothing
             .setCategory(Notification.CATEGORY_ERROR)
             .also { @Suppress("DEPRECATION") if (Build.VERSION.SDK_INT < 26) it.setPriority(Notification.PRIORITY_HIGH) }
             .build()
 }
 
-/** What the persistent notification shows; string resources only, so nothing sensitive can reach it. */
-internal data class LiveSummary(val title: Int, val mic: Int, val micWanted: Boolean, val muted: Boolean,
+/**
+ * What the notifications show. [destination] is the studio's display name (never a host or URL) and appears only in
+ * the private version. [live] is false once the user stopped live while the ISO records.
+ */
+internal data class LiveSummary(val facts: OffScreenFacts, val live: Boolean, val destination: String?,
     val confirmingStop: Boolean, val sinceWallMs: Long)

@@ -20,12 +20,15 @@ internal data class LiveIntent(
     val aliveAtMs: Long = startedAtMs,
     /** False once the user stopped live while the ISO keeps recording. */
     val sending: Boolean = true,
+    /** The studio's display name for the private notification ("Studio A"); never a host, URL or id. */
+    val destination: String? = null,
 ) {
     init { require(camera || mic) { "nothing to send" } }
 
     fun toJson(): String = JSONObject().put("v", 1).put("engine", engineId).put("object", objectId)
         .put("camera", camera).put("mic", mic).put("iso", iso).put("return", returnOn).put("started", startedAtMs)
-        .put("alive", aliveAtMs).put("sending", sending).toString()
+        .put("alive", aliveAtMs).put("sending", sending)
+        .also { o -> destination?.let { o.put("destination", it) } }.toString()
 
     companion object {
         fun parse(json: String): LiveIntent? = runCatching {
@@ -33,7 +36,7 @@ internal data class LiveIntent(
             require(o.getInt("v") == 1)
             LiveIntent(o.getString("engine"), o.getString("object"), o.getBoolean("camera"), o.getBoolean("mic"),
                 o.getBoolean("iso"), o.getBoolean("return"), o.getLong("started"), o.optLong("alive", o.getLong("started")),
-                o.optBoolean("sending", true))
+                o.optBoolean("sending", true), o.optString("destination").takeIf { it.isNotEmpty() })
         }.getOrNull()
     }
 }
