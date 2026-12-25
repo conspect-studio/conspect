@@ -14,7 +14,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use multiview_moq::ingest::{Degradation, EndReason, LeaseReject};
+use multiview_moq::ingest::{Degradation, EndReason, LeaseReject, TokenIssueReject};
 
 use crate::moq_publish::{self, CredentialReject, MoqIngest};
 pub use crate::moq_publish_api::{
@@ -79,6 +79,15 @@ fn credential_problem(source_id: &str, reject: CredentialReject) -> Response {
             .with_detail("this engine was unlinked from the account; a person must link it again")
             .with_instance(base(source_id))
             .into_response(),
+        CredentialReject::TokenChanged => {
+            Problem::new(403, "moq-token-changed", "Source token changed")
+                .with_detail(
+                    "the operator changed or removed this source's publish token; \
+             a person must give the publisher the new one (retrying will not help)",
+                )
+                .with_instance(base(source_id))
+                .into_response()
+        }
     }
 }
 
@@ -104,7 +113,7 @@ fn admit(
     state: &AppState,
     headers: &HeaderMap,
     source_id: &str,
-) -> Result<(MoqIngest, multiview_moq::ingest::LeaseRequest), Response> {
+) -> Result<(MoqIngest, moq_publish::Credential), Response> {
     let Some(ingest) = state.moq_ingest.clone() else {
         return Err(unavailable(source_id));
     };
@@ -118,9 +127,9 @@ fn admit(
             not_found(source_id)
         });
     }
-    let request = moq_publish::resolve(state, &ingest, bearer.as_deref(), source_id)
+    let credential = moq_publish::resolve(state, bearer.as_deref(), source_id)
         .map_err(|e| credential_problem(source_id, e))?;
-    Ok((ingest, request))
+    Ok((ingest, credential))
 }
 
 fn rfc3339(at: std::time::SystemTime) -> String {
@@ -143,12 +152,32 @@ pub(crate) async fn open(
     Path(source_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let (ingest, request) = match admit(&state, &headers, &source_id) {
+    let (ingest, credential) = match admit(&state, &headers, &source_id) {
         Ok(v) => v,
         Err(response) => return response,
     };
-    let identity_kind = request.identity.split(':').next().unwrap_or("").to_owned();
-    match ingest.hub.issue(&source_id, request) {
+    let identity_kind = credential.kind().to_owned();
+    let issued = match credential {
+        moq_publish::Credential::Request(request) => ingest.hub.issue(&source_id, request),
+        moq_publish::Credential::SourceToken(token) => {
+            match ingest
+                .hub
+                .issue_with_token(&source_id, &token, moq_publish::token_request())
+            {
+                Ok(lease) => Ok(lease),
+                Err(TokenIssueReject::Lease(reject)) => Err(reject),
+                Err(TokenIssueReject::NotFound) => Err(LeaseReject::NotFound),
+                Err(TokenIssueReject::Changed) => {
+                    return credential_problem(&source_id, CredentialReject::TokenChanged);
+                }
+                // Not a credential we know: as before, 403.
+                Err(TokenIssueReject::Mismatch | TokenIssueReject::NoToken) => {
+                    return credential_problem(&source_id, CredentialReject::Forbidden);
+                }
+            }
+        }
+    };
+    match issued {
         Ok(lease) => {
             state.audit(
                 &format!("moq-publish:{identity_kind}"),

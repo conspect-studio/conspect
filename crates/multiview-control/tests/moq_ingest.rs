@@ -603,7 +603,11 @@ async fn the_lease_route_follows_live_token_changes() {
     drop(publisher);
     // The same publisher (identity "token") redials with the new token.
     let (status, body) = call(&door.router, "POST", &route, Some(ROTATED)).await;
-    assert_eq!(status, StatusCode::CREATED, "the rotated token works: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the rotated token works: {body}"
+    );
 
     door.hub
         .set_source(SOURCE, SourcePolicy { audio: true }, None)
@@ -611,16 +615,17 @@ async fn the_lease_route_follows_live_token_changes() {
     let (status, body) = call(&door.router, "POST", &route, Some(ROTATED)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["type"], "/problems/moq-token-changed", "{body}");
-    let (status, body) = call(
-        &door.router,
-        "POST",
-        &route,
-        Some(support::OPERATOR_TOKEN),
-    )
-    .await;
+    let (status, body) = call(&door.router, "POST", &route, Some(support::OPERATOR_TOKEN)).await;
     assert_ne!(status, StatusCode::FORBIDDEN, "API keys still work: {body}");
-    assert_ne!(status, StatusCode::UNAUTHORIZED, "API keys still work: {body}");
+    assert_ne!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "API keys still work: {body}"
+    );
 
+    // The token publisher's redial reservation holds the source against
+    // the key's identity; an operator end frees it.
+    assert!(door.hub.end_source(SOURCE));
     let body = lease_with(&door, support::OPERATOR_TOKEN).await;
     let live = publish(
         &door,

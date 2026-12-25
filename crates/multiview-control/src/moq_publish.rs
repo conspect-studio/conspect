@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use multiview_moq::ingest::{Grants, IngestHub, LeaseRequest};
-use subtle::ConstantTimeEq;
 
 use crate::auth::Action;
 use crate::state::AppState;
@@ -96,7 +95,8 @@ pub type SessionCloser = Box<dyn FnOnce(multiview_moq::ingest::EndReason) + Send
 /// Shared account seam.
 pub type SharedPublishGrants = Arc<dyn PublishGrants>;
 
-/// Each `moq` source's static publish token, by source id.
+/// Each `moq` source's static publish token, by source id (boot seed; the
+/// hub holds the live definition, see [`IngestHub::set_source`]).
 pub type SourceTokens = HashMap<String, String>;
 
 /// The ingest wiring the control plane holds: the hub, the public base URL
@@ -109,27 +109,36 @@ pub struct MoqIngest {
     pub base_url: String,
     /// The negotiated `MoQ` protocol name.
     pub protocol: String,
-    tokens: Arc<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for MoqIngest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MoqIngest")
             .field("base_url", &self.base_url)
-            .field("tokens", &self.tokens.len())
             .finish_non_exhaustive()
     }
 }
 
 impl MoqIngest {
-    /// Wire `hub` behind `base_url` with each source's static `tokens`.
+    /// Wire `hub` behind `base_url`, seeding each listed source's static
+    /// token into the hub (a token for an unknown source is ignored; an
+    /// empty one is refused and logged without its text). Later changes go
+    /// to the hub directly ([`IngestHub::set_source`]); the route always
+    /// reads the hub's live definition.
     #[must_use]
     pub fn new(hub: Arc<IngestHub>, base_url: &str, protocol: &str, tokens: SourceTokens) -> Self {
+        for (source_id, token) in tokens {
+            let Some(policy) = hub.policy(&source_id) else {
+                continue;
+            };
+            if hub.set_source(&source_id, policy, Some(&token)).is_err() {
+                tracing::warn!(source = %source_id, "moq source token refused (empty)");
+            }
+        }
         Self {
             hub,
             base_url: base_url.trim_end_matches('/').to_owned(),
             protocol: protocol.to_owned(),
-            tokens: Arc::new(tokens),
         }
     }
 
@@ -153,6 +162,45 @@ pub enum CredentialReject {
     MemberRemoved,
     /// The engine was unlinked from the account (a person's decision).
     EngineUnlinked,
+    /// The source's static token was changed or removed by the operator:
+    /// the publisher needs the new one from a person (not a retry).
+    TokenChanged,
+}
+
+/// A resolved publish credential: a ready lease request, or the source's
+/// static token, checked by the hub against the same definition the lease
+/// is minted under.
+#[derive(Debug)]
+pub enum Credential {
+    /// An account grant, an API key, or auth disabled.
+    Request(LeaseRequest),
+    /// A static source token (not yet checked).
+    SourceToken(String),
+}
+
+impl Credential {
+    /// The audit identity kind.
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        match self {
+            Self::Request(request) => request.identity.split(':').next().unwrap_or(""),
+            Self::SourceToken(_) => "token",
+        }
+    }
+}
+
+/// The lease request a static source token stands for.
+#[must_use]
+pub fn token_request() -> LeaseRequest {
+    LeaseRequest {
+        identity: "token".to_owned(),
+        grants: Grants {
+            camera: true,
+            mic: true,
+        },
+        expires_at: SystemTime::now() + KEY_SESSION_TTL,
+        grant_id: None,
+    }
 }
 
 /// The bearer from `Authorization`.
@@ -177,22 +225,21 @@ pub fn bearer(headers: &axum::http::HeaderMap) -> Option<String> {
 /// [`CredentialReject`].
 pub fn resolve(
     state: &AppState,
-    ingest: &MoqIngest,
     bearer: Option<&str>,
     source_id: &str,
-) -> Result<LeaseRequest, CredentialReject> {
+) -> Result<Credential, CredentialReject> {
     let all = Grants {
         camera: true,
         mic: true,
     };
     let key_expiry = SystemTime::now() + KEY_SESSION_TTL;
     if state.auth_disabled {
-        return Ok(LeaseRequest {
+        return Ok(Credential::Request(LeaseRequest {
             identity: "local".to_owned(),
             grants: all,
             expires_at: key_expiry,
             grant_id: None,
-        });
+        }));
     }
     let bearer = bearer.ok_or(CredentialReject::Unauthorized)?;
     if let Some(grants) = state.publish_grants.as_ref() {
@@ -206,7 +253,7 @@ pub fn resolve(
                     GrantReject::MemberRemoved => CredentialReject::MemberRemoved,
                     GrantReject::EngineUnlinked => CredentialReject::EngineUnlinked,
                 })?;
-            return Ok(LeaseRequest {
+            return Ok(Credential::Request(LeaseRequest {
                 identity: format!("installation:{}", admission.installation),
                 grants: Grants {
                     camera: admission.camera,
@@ -214,7 +261,7 @@ pub fn resolve(
                 },
                 expires_at: admission.expires_at,
                 grant_id: Some(admission.grant_id),
-            });
+            }));
         }
     }
     if let Ok(principal) = state.api_keys.verify(bearer) {
@@ -224,20 +271,14 @@ pub fn resolve(
             .map_err(|_| CredentialReject::Forbidden)?;
         crate::auth::authorize_object(&principal, source_id)
             .map_err(|_| CredentialReject::Forbidden)?;
-        return Ok(LeaseRequest {
+        return Ok(Credential::Request(LeaseRequest {
             identity: format!("key:{}", principal.key_id),
             grants: all,
             expires_at: key_expiry,
             grant_id: None,
-        });
+        }));
     }
-    match ingest.tokens.get(source_id) {
-        Some(token) if bool::from(token.as_bytes().ct_eq(bearer.as_bytes())) => Ok(LeaseRequest {
-            identity: "token".to_owned(),
-            grants: all,
-            expires_at: key_expiry,
-            grant_id: None,
-        }),
-        _ => Err(CredentialReject::Forbidden),
-    }
+    // Anything else may be the source's static token: the hub checks it
+    // against its live definition when it mints (`issue_with_token`).
+    Ok(Credential::SourceToken(bearer.to_owned()))
 }

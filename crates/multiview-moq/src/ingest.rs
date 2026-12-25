@@ -2914,12 +2914,10 @@ mod tests {
         let hub = IngestHub::new(HashMap::new());
         hub.set_source("cam", SourcePolicy { audio: true }, Some(TOKEN_A))
             .unwrap();
-        for bad in [""] {
-            assert!(
-                hub.set_source("cam", SourcePolicy { audio: false }, Some(bad))
-                    .is_err()
-            );
-        }
+        assert!(
+            hub.set_source("cam", SourcePolicy { audio: false }, Some(""))
+                .is_err()
+        );
         let lease = token_lease(&hub, TOKEN_A).expect("old token still in force");
         assert!(lease.grants.mic, "old policy still in force");
     }

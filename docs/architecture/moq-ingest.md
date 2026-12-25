@@ -29,7 +29,7 @@ drive_moq (ingest thread, std, per source)
 * The lease route authorizes the `Authorization: Bearer` header, in this order:
   1. `ces1.` prefix → the account-engine session (`PublishGrants::authorize_publish`, owned by account-engines). The result is final: never retried as a key or token.
   2. A control-plane API key: Write role plus `authorize_object(source_id)` (BOLA).
-  3. The source's configured `token` (constant-time compare).
+  3. The source's configured `token`. The hub holds each source's live definition (policy and token SHA-256 digest, swapped together in one step on every applied config change; constant-time digest compare; the text is never stored, logged or rendered). A changed token works at once; the previous one is refused for new leases with `moq-token-changed` (403: a person must give the publisher the new token; retrying will not help), while a session already running stays up. A removed token is refused the same way while API keys and account grants keep working. A refused update leaves the old definition in force.
   With auth disabled (local mode), the request is a local admin.
 * Granted tracks: a key or token grants camera and mic (the mic only when the source has `audio = true`). An account session grants exactly its `camera`/`mic`. Publishing an ungranted kind closes the session.
 * Publisher identity is installation (session) / key id / `token`. A new ticket for the same identity replaces that identity's live session at once (its half-open leg is cancelled). The replaced session ends `superseded` with no person-code. A different identity gets `409` while a session is live or reserved.
@@ -102,7 +102,7 @@ The picture is shown upright with contain fit: black bars, never stretched or cr
 | `member_removed` (account) | 423 | yes | yes |
 | `engine_unlinked` (account) | 424 | yes | yes |
 
-408 is reserved and never sent: expiry no longer closes a session. `taken_over` is not produced today (another identity is refused at lease time). Lease-route refusals are `application/problem+json` with `type: /problems/<slug>`: `forbidden`, `unauthorized`, `member-removed`, `engine-unlinked` (403/401), `not-found`, `moq-publisher-conflict` (409), `moq-capacity` (429), `moq-unavailable`/`account-unavailable` (503). 409, 429 and 503 carry `Retry-After` (delta-seconds: the reservation left or 30 s while live; the oldest pending ticket; 30 s or 5 s). The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not. The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not.
+408 is reserved and never sent: expiry no longer closes a session. `taken_over` is not produced today (another identity is refused at lease time). Lease-route refusals are `application/problem+json` with `type: /problems/<slug>`: `forbidden`, `unauthorized`, `member-removed`, `engine-unlinked`, `moq-token-changed` (403/401), `not-found`, `moq-publisher-conflict` (409), `moq-capacity` (429), `moq-unavailable`/`account-unavailable` (503). 409, 429 and 503 carry `Retry-After` (delta-seconds: the reservation left or 30 s while live; the oldest pending ticket; 30 s or 5 s). The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not. The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not.
 
 ## Codec acceptance
 
