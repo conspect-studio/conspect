@@ -736,6 +736,71 @@ async fn refusals_are_typed_problems_with_retry_after() {
     assert!(response.headers().contains_key("retry-after"));
 }
 
+/// Security delta 3: the credential is checked before the source is looked
+/// up. A caller that does not authenticate gets the same answer for an
+/// unknown source as for a known one; and a status or close with a wrong
+/// bearer is refused like a lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unauthenticated_caller_cannot_tell_which_sources_exist() {
+    let door = door(DEFAULT_LIMITS).await;
+    let body = lease(&door).await;
+    let lease_id = body["lease_id"].as_str().unwrap();
+    for bearer in [None, Some("wrong"), Some(TOKEN)] {
+        let known = call(
+            &door.router,
+            "POST",
+            &format!("/api/v1/sources/{SOURCE}/moq-publish"),
+            // Another source's token is no credential here: like a wrong one.
+            bearer.map(|b| if b == TOKEN { "wrong" } else { b }),
+        )
+        .await;
+        let unknown = call(
+            &door.router,
+            "POST",
+            "/api/v1/sources/nope/moq-publish",
+            bearer,
+        )
+        .await;
+        assert_eq!(
+            (unknown.0, &unknown.1["type"]),
+            (known.0, &known.1["type"]),
+            "bearer {bearer:?}: unknown {unknown:?} vs known {known:?}"
+        );
+    }
+    let path = format!("/api/v1/sources/{SOURCE}/moq-publish/{lease_id}");
+    assert_eq!(
+        call(&door.router, "GET", &path, Some("wrong")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &door.router,
+            "DELETE",
+            &format!("{path}?generation={}", body["generation"]),
+            Some("wrong")
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&door.router, "GET", &path, Some(TOKEN)).await.0,
+        StatusCode::OK
+    );
+    // An authenticated Write key still learns a source does not exist.
+    assert_eq!(
+        call(
+            &door.router,
+            "POST",
+            "/api/v1/sources/nope/moq-publish",
+            Some(support::OPERATOR_TOKEN)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn policy_violations_close_the_session_with_422() {
     let limits = IngestLimits {
