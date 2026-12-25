@@ -1,5 +1,6 @@
 package studio.conspect.cast.tv.live.media
 
+import kotlin.math.roundToInt
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTimestamp
@@ -398,9 +399,29 @@ internal class AudioDecoder(
         // Full: drop the OLDEST queued frame, never the newest (dropping the newest keeps a standing delay forever).
         var refused = false
         while (!input.offer(frame)) { if (input.poll() != null) { edgeDroppedUnits++; refused = true } }
-        handler.post { trimToLiveEdge(frame.ptsUs); feed() }
+        val postedAt = SystemClock.uptimeMillis()
+        handler.post {
+            // How late this thread ran: large values mean the process was descheduled (an emulator stall), which
+            // tells a stall-caused underrun from a policy that oscillates.
+            lateMs = maxOf(lateMs * 7 / 8, SystemClock.uptimeMillis() - postedAt)
+            trimToLiveEdge(frame.ptsUs); feed()
+        }
         return !refused
     }
+
+    /** Decaying max of handler lateness, ms. Thread: handler. */
+    private var lateMs = 0L
+    private val edge = EdgeController()
+    private var seenUnderruns = 0
+    private var rateApplied = 1.0
+    /** Ahead figures refused as implausible (timestamp jumps: a looped source, a new leg). */
+    @Volatile var implausibleAhead = 0L
+        private set
+    /** Trim / underrun events with time, ahead, target and lateness ("t=12.3s trim ahead=412 target=150 late=3"). */
+    fun edgeEvents(): List<String> = edge.events()
+    val edgeTargetMs: Long get() = edge.targetMs
+    /** Share of the last [EdgeController.EVENTS] decisions spent at a corrected rate, as "fast/slow" counts. */
+    fun rateCounts(): String = edge.rateCounts()
 
     /**
      * Thread: handler. Return audio is talkback: it plays at the live edge, never behind it. When the newest received
@@ -409,10 +430,21 @@ internal class AudioDecoder(
      * Audio only: video follows the audio clock, so a late picture can never hold the sound back.
      */
     private fun trimToLiveEdge(newestUs: Long) {
-        val ahead = aheadMs(newestUs) ?: return
+        val played = lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
+        val ahead = LiveEdge.ahead(newestUs, played, System.nanoTime() - lastPlayedAtNs)
+        if (ahead == null) { implausibleAhead++; return }
+        val now = SystemClock.elapsedRealtime()
+        val u = underruns
+        if (u > seenUnderruns) { seenUnderruns = u; edge.underrun(now, ahead, lateMs) }
+        val d = edge.decide(now, ahead, lateMs)
+        if (d.rate != rateApplied) {
+            rateApplied = d.rate
+            runCatching { track?.playbackRate = (sampleRate * d.rate).roundToInt() }
+        }
+        if (!d.cut) return
         val inputs = input.toList()
         val plan = LiveEdge.plan(ahead, pending.map { Pair(it.buf.remaining() * 1000L / (sampleRate * channels * 2), it.started) },
-            inputs.map { it.ptsUs }, newestUs)
+            inputs.map { it.ptsUs }, newestUs, bound = 0, target = edge.targetMs)
         if (plan.isEmpty) return
         // Pending: whole unstarted buffers in order, the started head (if any) kept.
         var skip = plan.pendingFrom; var n = plan.pendingCount
@@ -437,7 +469,7 @@ internal class AudioDecoder(
      */
     fun aheadMs(newestUs: Long): Long? {
         val played = lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return null
-        return (newestUs - (played + (System.nanoTime() - lastPlayedAtNs) / 1_000)) / 1_000
+        return LiveEdge.ahead(newestUs, played, System.nanoTime() - lastPlayedAtNs)
     }
 
     /** Set by a trim: the next PCM written to the track fades in ([SpliceFade]). Thread: handler. */
@@ -464,6 +496,8 @@ internal class AudioDecoder(
         runCatching { track?.pause(); track?.flush(); track?.play() }
         pending.clear(); pendingBytes = 0
         written = 0; firstMediaUs = Long.MIN_VALUE; runs.clear()
+        // A new leg: what was audible belongs to the old timeline.
+        lastPlayedMediaUs = Long.MIN_VALUE
     }
 
     private fun feed() {
@@ -595,9 +629,24 @@ internal object LiveEdge {
     }
 
     /** [pending]: (ms, started) oldest first. [inputPtsUs]: coded frames waiting, oldest first. */
-    fun plan(aheadMs: Long, pending: List<Pair<Long, Boolean>>, inputPtsUs: List<Long>, newestUs: Long): Plan {
-        if (aheadMs <= BOUND_MS) return Plan(0, 0, 0, 0)
-        var excess = aheadMs - TARGET_MS
+    /** Plausible range of the ahead figure. Outside it the two timestamps are on different timelines. */
+    const val AHEAD_MIN_MS = -500L
+    const val AHEAD_MAX_MS = 10_000L
+
+    /**
+     * Newest received minus audible now, ms, or null when implausible. A looped source or a new leg restarts
+     * timestamps, and run cc16dc21's steady window read -28895 ms. The policy must never act on such a value.
+     */
+    fun ahead(newestUs: Long, playedMediaUs: Long, sincePlayedNs: Long): Long? {
+        if (sincePlayedNs < 0 || sincePlayedNs > 2_000_000_000L) return null // stale DAC timestamp
+        val ms = (newestUs - (playedMediaUs + sincePlayedNs / 1_000)) / 1_000
+        return ms.takeIf { it in AHEAD_MIN_MS..AHEAD_MAX_MS }
+    }
+
+    fun plan(aheadMs: Long, pending: List<Pair<Long, Boolean>>, inputPtsUs: List<Long>, newestUs: Long,
+             bound: Long = BOUND_MS, target: Long = TARGET_MS): Plan {
+        if (aheadMs <= bound || aheadMs <= target) return Plan(0, 0, 0, 0)
+        var excess = aheadMs - target
         val from = if (pending.firstOrNull()?.second == true) 1 else 0
         var pc = 0
         for (k in from until pending.size) {
@@ -614,7 +663,75 @@ internal object LiveEdge {
                 excess -= ms; ic++
             }
         }
-        return Plan(from, pc, ic, aheadMs - TARGET_MS - excess)
+        return Plan(from, pc, ic, aheadMs - target - excess)
+    }
+}
+
+/**
+ * The return-audio edge, pure (lead, run cc16dc21: 6 trims and 4 underruns a minute at a 177 ms median, i.e. the buffer
+ * swinging through both edges). Glitch-free beats the last 50 ms:
+ * - Adaptive target: starts at [START_MS]; every underrun raises it by [UNDERRUN_STEP_MS] (to [MAX_MS]), and after
+ *   [CALM_MS] with no underrun it falls by [SHRINK_STEP_MS] (to [MIN_MS]). It grows fast and shrinks slowly.
+ * - Small errors are corrected by rate, not by cutting: beyond ±[DEADBAND_MS] of the target the track plays
+ *   [RATE_STEP] (0.5 %) fast or slow, below the threshold where a voice audibly changes pitch.
+ * - A cut only for a large error (> target + [CUT_EXCESS_MS], e.g. a network burst), at most once per [CUT_GAP_MS].
+ * - An underrun while the thread ran late (> [LATE_MS]) is logged as a stall. It still raises the target, since the
+ *   ear heard it.
+ */
+internal class EdgeController {
+    companion object {
+        const val START_MS = 180L; const val MIN_MS = 150L; const val MAX_MS = 400L
+        const val UNDERRUN_STEP_MS = 40L; const val SHRINK_STEP_MS = 10L; const val CALM_MS = 30_000L
+        const val DEADBAND_MS = 30L; const val RATE_STEP = 0.005
+        const val CUT_EXCESS_MS = 200L; const val CUT_GAP_MS = 5_000L; const val LATE_MS = 50L
+        const val EVENTS = 64
+    }
+
+    data class Decision(val rate: Double, val cut: Boolean)
+
+    var targetMs = START_MS
+        private set
+    private var calmSince = -1L
+    private var lastCut = Long.MIN_VALUE / 2
+    private var startMs = -1L
+    private val log = ArrayDeque<String>()
+    private var fast = 0L; private var slow = 0L; private var even = 0L
+
+    private fun record(now: Long, kind: String, ahead: Long, late: Long) {
+        if (startMs < 0) startMs = now
+        val line = "t=${(now - startMs) / 100 / 10.0}s $kind ahead=$ahead target=$targetMs late=$late" +
+            if (late > LATE_MS) " stalled" else ""
+        synchronized(log) { log.addLast(line); while (log.size > EVENTS) log.removeFirst() }
+        runCatching { android.util.Log.i("ReturnEdge", line) }
+    }
+
+    fun events(): List<String> = synchronized(log) { log.toList() }
+    fun rateCounts(): String = "fast=$fast,slow=$slow,even=$even"
+
+    fun underrun(now: Long, ahead: Long, late: Long) {
+        targetMs = minOf(MAX_MS, targetMs + UNDERRUN_STEP_MS)
+        calmSince = now
+        record(now, "underrun", ahead, late)
+    }
+
+    fun decide(now: Long, ahead: Long, late: Long): Decision {
+        if (startMs < 0) startMs = now
+        if (calmSince < 0) calmSince = now
+        if (now - calmSince >= CALM_MS && targetMs > MIN_MS) {
+            targetMs = maxOf(MIN_MS, targetMs - SHRINK_STEP_MS); calmSince = now
+        }
+        if (ahead > targetMs + CUT_EXCESS_MS && now - lastCut >= CUT_GAP_MS) {
+            lastCut = now
+            record(now, "trim", ahead, late)
+            return Decision(1.0, cut = true)
+        }
+        val rate = when {
+            ahead > targetMs + DEADBAND_MS -> 1 + RATE_STEP
+            ahead < targetMs - DEADBAND_MS -> 1 - RATE_STEP
+            else -> 1.0
+        }
+        when { rate > 1 -> fast++; rate < 1 -> slow++; else -> even++ }
+        return Decision(rate, cut = false)
     }
 }
 

@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * is lost. In run 51786510274 and its successor the play leg got about 2/3 of the audio frames this way.
  *
  * Audio: 1 s. The transport must not decide what is too late to hear: a stall up to 1 s (the emulator showed 450-670
- * ms scheduling stalls) is delivered complete, and the decoder's live-edge policy (EDGE_BOUND_MS 250 → 150, whole AAC
+ * ms scheduling stalls) is delivered complete, and the decoder's live-edge policy (EdgeController: adaptive target, rate correction, cuts only for large errors; whole AAC
  * units, 5 ms fade) drops what is behind, counted in edge_dropped_units / trims_per_min. Past 1 s a stalled group is
  * skipped by the transport: that audio is too old to be worth decoding. Audio wins under contention (priority 2).
  * Video keeps 500 ms: a late picture is dropped by the renderer anyway and the next keyframe recovers.
@@ -151,6 +151,10 @@ internal class MoqReturnPlayer(
 
     val audioTrimEvents: Long get() = audio?.trimEvents ?: 0
     val audioUnderruns: Int get() = audio?.underruns ?: 0
+    val audioEdgeTargetMs: Long get() = audio?.edgeTargetMs ?: -1
+    val audioImplausibleAhead: Long get() = audio?.implausibleAhead ?: 0
+    fun audioRateCounts(): String = audio?.rateCounts() ?: "none"
+    fun audioEdgeEvents(): List<String> = audio?.edgeEvents().orEmpty()
 
     fun audioBufferedMs(): Long? {
         // The same end-to-end figure the live-edge bound acts on.

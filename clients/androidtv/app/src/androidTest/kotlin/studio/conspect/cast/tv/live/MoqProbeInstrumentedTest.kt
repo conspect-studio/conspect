@@ -214,7 +214,11 @@ class MoqProbeInstrumentedTest {
             repeat(120) { Thread.sleep(500); player.audioBufferedMs()?.let { steadyBuf += it } }
             val trims = player.audioTrimEvents - trims0; val under = player.audioUnderruns - under0
             report("moq_play_steady", "secs=60,trims=$trims,underruns=$under,audio_buffered_ms(min/med/max)=${spread(steadyBuf)}," +
+                "target_ms=${player.audioEdgeTargetMs},rate=(${player.audioRateCounts().replace(",", ";")})," +
+                "implausible_ahead=${player.audioImplausibleAhead}," +
                 "stages=(${player.audioStages().replace(",", ";")})")
+            // Each trim / underrun with its time, ahead, target and lateness ("stalled" = the thread ran > 50 ms late).
+            player.audioEdgeEvents().forEach { report("moq_play_edge", it.replace(" ", ",")) }
             check(trims <= STEADY_TRIMS_MAX) { "steady trimming: $trims live-edge trims in 60 s (limit $STEADY_TRIMS_MAX)" }
             check(under <= STEADY_UNDERRUNS_MAX) { "track underruns: $under in 60 s (limit $STEADY_UNDERRUNS_MAX)" }
         } finally {

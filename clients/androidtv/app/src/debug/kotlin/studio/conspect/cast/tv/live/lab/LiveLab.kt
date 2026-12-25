@@ -79,8 +79,9 @@ class LiveLabActivity : Activity() {
                 LiveLabInstaller.install(this)
                 val live = LiveIntent("lab", "android-lab", camera = true, mic = true, iso = false, returnOn = false,
                     startedAtMs = System.currentTimeMillis())
-                startForegroundService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START)
-                    .putExtra(LiveService.EXTRA_INTENT, live.toJson()))
+                val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START)
+                    .putExtra(LiveService.EXTRA_INTENT, live.toJson())
+                if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
                 Log.i(TAG, "op=start")
             }
             "age" -> {
