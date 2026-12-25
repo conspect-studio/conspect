@@ -2859,6 +2859,13 @@ fn subscription_age(budget: Duration) -> Duration {
     budget.max(MAX_STALL_DELIVERED)
 }
 
+/// The QUIC connection-wide receive window of an ingest connection (the
+/// endpoint's default, 16 MiB, stays for viewers). Bounds what one
+/// publisher can have in flight towards this host; at 200 ms rtt it still
+/// carries 8 MiB / 0.2 s ≈ 335 Mbit/s, far above any allowed rendition,
+/// and a 2 MiB keyframe fits four times.
+pub const INGEST_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+
 /// Audio groups read at once (a burst after a stall is a few; a hostile
 /// sender opening thousands is bounded: past it a new group is skipped and
 /// counted). Audio frames are capped at `max_audio_frame` (16 KiB).

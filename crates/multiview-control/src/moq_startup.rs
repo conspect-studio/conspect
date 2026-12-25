@@ -412,6 +412,7 @@ impl multiview_h3::WtHandler for MoqWt {
                     let (Some(hub), Ok(versions)) = (hub, versions) else {
                         return;
                     };
+                    session.set_receive_window(multiview_moq::ingest::INGEST_RECEIVE_WINDOW);
                     hub.serve_webtransport(ingest.0, session, versions).await;
                 });
             }
