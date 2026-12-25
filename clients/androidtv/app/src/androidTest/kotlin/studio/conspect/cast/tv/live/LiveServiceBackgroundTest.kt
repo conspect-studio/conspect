@@ -148,6 +148,9 @@ class LiveServiceBackgroundTest {
         report("moq_bg_done", "leases=${(leases as? ProbeLeases)?.acquired ?: -1},video=${publisher?.sentVideo},audio=${publisher?.sentAudio}")
         if (mode == "start-only") {
             if ((publisher?.sentVideo ?: 0) > 0) report("moq_bg", "start-only-live")
+            // Stay live while the script SIGKILLs this process. Ending the instrumentation would let the system
+            // tear the process down itself, which is not the kill under test.
+            Thread.sleep(120_000)
             return
         }
         // The user's stop, at the end of the scripted run only.

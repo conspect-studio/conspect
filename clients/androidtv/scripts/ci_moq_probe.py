@@ -354,10 +354,19 @@ def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, rece
     the honest path is "Broadcast interrupted, tap to resume". Start live (start-only leaves it running), then
     SIGKILL the app process as the low-memory killer would, and look for the notification. It is posted by the
     sticky restart or, failing that, at the next app start; which one posted it is reported, not assumed."""
-    out = device.raw('shell', *instrument_args('start-only', fingerprint, [], receiver), timeout=120).stdout.decode('utf-8', 'replace')
-    started = 'moq_bg=start-only-live' in out
+    result: dict = {}
+    worker = threading.Thread(target=lambda: result.setdefault('out', device.raw(
+        'shell', *instrument_args('start-only', fingerprint, [], receiver), timeout=240).stdout.decode('utf-8', 'replace')),
+        daemon=True)
+    worker.start()
+    sleep(START_ONLY_LIVE_S)  # the test goes live within its 10 s, then holds the process up
     pid = device.raw('shell', 'pidof', es.APP_ID, timeout=30).stdout.decode().strip().split()
     killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
+    worker.join(timeout=60)
+    out = result.get('out', '')
+    started = 'moq_bg=start-only-live' in out
+    exits = device.raw('shell', 'dumpsys', 'activity', 'exit-info', es.APP_ID, timeout=30).stdout.decode('utf-8', 'replace')
+    reason = exit_reason(exits)
 
     def offered() -> bool:
         notes = device.raw('shell', 'dumpsys', 'notification', '--noredact', timeout=30).stdout.decode('utf-8', 'replace')
@@ -368,8 +377,17 @@ def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, rece
         device.raw('shell', 'am', 'start', '-n', es.APP_ID + '/.link.ShellActivity', timeout=30)
         sleep(5)
         by = 'next-app-start' if offered() else None
-    return dict(started_live=started, process_alive_after_instrumentation=bool(pid), sigkilled=killed,
+    return dict(started_live=started, process_alive_while_live=bool(pid), sigkilled=killed, exit_reason=reason,
                 resume_offered_by=by)
+
+
+START_ONLY_LIVE_S = 25
+
+
+def exit_reason(dump: str) -> str | None:
+    """The newest ApplicationExitInfo reason of the app in `dumpsys activity exit-info` (e.g. SIGNALED)."""
+    m = re.search(r'reason=\d+ \(([A-Z_]+)\)', dump)
+    return m.group(1) if m else None
 
 
 RECV_MAX_GAP_S = 3  # outside the network loss, no event may silence the receiver for longer than this

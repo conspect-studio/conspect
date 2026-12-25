@@ -199,6 +199,13 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(r['worst'], dict(at_s=1, video=5, audio=4))
         self.assertEqual(r['steady_after_s'], 4)
 
+    def test_exit_reason_takes_the_newest(self):
+        dump = ('ApplicationExitInfo #0:\n  timestamp=2026-12-25 pid=123 realUid=10150 packageUid=10150 definingUid=10150 user=0\n'
+                '  process=studio.conspect.cast.tv reason=2 (SIGNALED) subreason=0 (UNKNOWN) status=9\n'
+                'ApplicationExitInfo #1:\n  process=studio.conspect.cast.tv reason=10 (USER_REQUESTED)\n')
+        self.assertEqual(mp.exit_reason(dump), 'SIGNALED')
+        self.assertIsNone(mp.exit_reason(''))
+
     def test_app_task_ids_from_stack_list(self):
         listing = ('RootTask id=1 bounds=[0,0][1080,2400] displayId=0 userId=0\n'
                    '  taskId=12: studio.conspect.cast.tv/.link.ShellActivity bounds=[0,0][1080,2400] userId=0 visible=true\n'
