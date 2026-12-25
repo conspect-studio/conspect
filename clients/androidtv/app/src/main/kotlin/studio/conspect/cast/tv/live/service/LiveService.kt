@@ -330,6 +330,7 @@ class LiveService : Service() {
     }
 
     private var networkWasLost = false
+    private var awaitingValidation = false
 
     private fun watchNetwork() {
         if (netCallback != null) return
@@ -342,7 +343,13 @@ class LiveService : Service() {
                     val first = lastNetwork == null && !networkWasLost
                     lastNetwork = network
                     networkWasLost = false
-                    if (changed && !first) rig?.networkChanged()
+                    if (changed && !first) { awaitingValidation = true; rig?.networkChanged() }
+                }
+            }
+            override fun onCapabilitiesChanged(network: Network, caps: android.net.NetworkCapabilities) {
+                // Validated (internet confirmed) can come after onAvailable: dial again then, as the first may fail.
+                if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) main.post {
+                    if (network == lastNetwork && awaitingValidation) { awaitingValidation = false; rig?.networkChanged() }
                 }
             }
             override fun onLost(network: Network) {

@@ -233,14 +233,22 @@ class MoqProbeInstrumentedTest {
             // healthy link, nothing may be lost: count from here.
             val offlineAtLive = publisher.droppedOffline
             val encDroppedAtLive = video.dropped
-            Thread.sleep(8_000)
+            // The encoder's own timing, a second at a time: worst input-to-output latency and busy refusals.
+            video.takeEncodeMaxMs()
+            val perSecond = ArrayList<String>()
+            var busy0 = video.droppedBusy
+            repeat(8) {
+                Thread.sleep(1_000)
+                perSecond += "${video.takeEncodeMaxMs()}ms/${video.droppedBusy - busy0}"
+                busy0 = video.droppedBusy
+            }
             val lostLive = publisher.droppedWrite + (publisher.droppedOffline - offlineAtLive)
             val encLostLive = video.dropped - encDroppedAtLive
             report("moq_publish", "video_sent=${publisher.sentVideo},audio_sent=${publisher.sentAudio}," +
                 "encoded=${video.frames},enc_dropped=${video.dropped},dropped_before_live=$offlineAtLive," +
                 "dropped_while_live=$lostLive,enc_dropped_while_live=$encLostLive," +
                 "held_before_key=${publisher.droppedBeforeKey},legs_on_key=${publisher.legsStartingOnKey}," +
-                "enc_busy=${video.droppedBusy},encoder=${video.encoderName}," +
+                "enc_busy=${video.droppedBusy},encoder=${video.encoderName},encode_max_ms/busy_per_s=${perSecond.joinToString(" ")}," +
                 "views=${views.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(publisher.sentVideo >= 150) { "too few video frames ${publisher.sentVideo}" }
             check(publisher.sentAudio >= 300) { "too few audio frames ${publisher.sentAudio}" }

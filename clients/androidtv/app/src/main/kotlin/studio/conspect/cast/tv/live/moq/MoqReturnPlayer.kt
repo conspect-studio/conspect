@@ -35,6 +35,16 @@ import uniffi.moq.MoqMediaConsumer
 import uniffi.moq.MoqVideo
 import java.util.concurrent.atomic.AtomicInteger
 
+
+/**
+ * Delivery budgets. With the defaults (maxAgeUs 0) every non-latest group is skipped at once, both by the relay cache
+ * and by the local jitter buffer: audio groups are ~100 ms each, so any group that is not the newest when it arrives
+ * is lost. In run 51786510274 and its successor the play leg got about 2/3 of the audio frames this way. Audio keeps a
+ * groups for up to 300 ms (the decoder holds at most 300 ms of PCM too) and wins under contention; video keeps 500 ms.
+ */
+internal val AUDIO_SUBSCRIPTION = uniffi.moq.MoqSubscription(priority = 2u, maxAgeUs = 300_000uL)
+internal val VIDEO_SUBSCRIPTION = uniffi.moq.MoqSubscription(priority = 1u, maxAgeUs = 500_000uL)
+
 /**
  * Plays an engine output (the mix-minus return) over MoQ (#1070 slice 1): H.264 to a Surface and AAC to an
  * AudioTrack, audio-mastered A/V sync, stall detection, bounded redial with a fresh lease per dial, and
@@ -207,12 +217,12 @@ internal class MoqReturnPlayer(
         if (initial) createDecoders(v?.second, a?.second)
         if (v != null && surface != null) {
             val avcc = AvcConfig.parse(checkNotNull(v.second.description) { "video without avcC" })
-            val c = broadcast.subscribeMedia(v.first, v.second.container, null)
+            val c = broadcast.subscribeMedia(v.first, v.second.container, VIDEO_SUBSCRIPTION)
             leg.consumers += c
             leg.jobs += scope.launch { pump(leg, c, isVideo = true, prefix = avcc.lengthSize) }
         }
         if (a != null) {
-            val c = broadcast.subscribeMedia(a.first, a.second.container, null)
+            val c = broadcast.subscribeMedia(a.first, a.second.container, AUDIO_SUBSCRIPTION)
             leg.consumers += c
             leg.jobs += scope.launch { pump(leg, c, isVideo = false, prefix = 0) }
         }
