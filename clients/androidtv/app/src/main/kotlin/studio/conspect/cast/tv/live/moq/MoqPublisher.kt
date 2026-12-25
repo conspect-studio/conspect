@@ -494,14 +494,19 @@ internal class AckWatch {
     private var sent = -1L
     private var received = -1L
     private var silentSinceMs = -1L
+    /** The last sample at which the peer had been heard: silence is measured from there, not from the first silent
+     * sample a step later (run 51856589238: 2593 ms to leave Sending on a 2 s budget). */
+    private var lastHeardMs = -1L
 
     fun sample(packetsSent: Long?, packetsReceived: Long?, nowMs: Long): Verdict {
         if (packetsSent == null || packetsReceived == null) return Verdict.OK
         val sentMore = sent >= 0 && packetsSent > sent
         val heard = received >= 0 && packetsReceived > received
         sent = packetsSent; received = packetsReceived
+        // Nothing sent since the last sample: no reply is owed, so the quiet time before it is not silence.
+        if (heard || !sentMore || lastHeardMs < 0) lastHeardMs = nowMs
         if (heard || !sentMore) { if (heard) silentSinceMs = -1; return Verdict.OK }
-        if (silentSinceMs < 0) silentSinceMs = nowMs
+        if (silentSinceMs < 0) silentSinceMs = lastHeardMs
         val silent = nowMs - silentSinceMs
         return when {
             silent >= SILENT_MS -> Verdict.DEAD
@@ -510,7 +515,8 @@ internal class AckWatch {
         }
     }
 
-    /** 1.5 s of total silence while sending (an ACK is due every couple of packets), plus at most one 250 ms
-     * sampling step and the ~200 ms since the last ACK: the leg is down within the 2 s lead asked for. */
-    companion object { const val SILENT_MS = 1_500L }
+    /** 1.25 s of total silence while sending, measured from the last sample that heard the peer (an ACK is due
+     * every couple of packets). With one 250 ms sampling step and the view's post, the screen leaves "Sending"
+     * within about 1.6 s of the cut: inside the 2 s lead asked for, with margin for a loaded emulator. */
+    companion object { const val SILENT_MS = 1_250L }
 }

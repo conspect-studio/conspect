@@ -17,13 +17,13 @@ class AckWatchTest {
         for (i in 0..40) { assertEquals(OK, w.sample(10L * i, 5L * i, t)); t += 250 }
     }
 
-    @Test fun sendingIntoSilenceIsDeadWithin1500msAndUnconfirmedAfter300ms() {
+    @Test fun sendingIntoSilenceIsDeadWithin1250msOfTheLastReplyAndUnconfirmedAfter300ms() {
         val w = AckWatch()
-        assertEquals(OK, w.sample(100, 50, 0))
-        assertEquals(OK, w.sample(110, 50, 250))      // silent since 250
-        assertEquals(SILENT, w.sample(120, 50, 750))  // 500 ms silent
-        assertEquals(SILENT, w.sample(130, 50, 1_500))
-        assertEquals(DEAD, w.sample(140, 50, 1_750))  // 1.5 s silent: down within 2 s of the last reply
+        assertEquals(OK, w.sample(100, 50, 0))        // last heard here
+        assertEquals(OK, w.sample(110, 50, 250))      // 250 ms silent
+        assertEquals(SILENT, w.sample(120, 50, 750))  // 750 ms silent
+        assertEquals(SILENT, w.sample(130, 50, 1_000))
+        assertEquals(DEAD, w.sample(140, 50, 1_250))  // 1.25 s since the peer was last heard: down well within 2 s
     }
 
     @Test fun nothingSentIsNeverSilenceAndAnyReplyResets() {
