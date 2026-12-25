@@ -58,4 +58,53 @@ class AccessTokensTest {
     @Test fun signedOutIsRefused() {
         assertEquals(ConnectedPublish.AccessResult.RefreshRefused, AccessTokens(Http(ArrayDeque()), store(), { 0L }, "https://a/t").get())
     }
+
+    /** The rotated token is on disk before the new access token is handed out. */
+    @Test fun aRotatedTokenIsWrittenBeforeUse() {
+        val order = ArrayList<String>()
+        val dir = Files.createTempDirectory("acc")
+        val s = object : Sealer {
+            override fun seal(plain: ByteArray, aad: ByteArray) = plain.also { order += "stored:" + String(plain).substringAfter("\"refresh\":\"").substringBefore('"') }
+            override fun open(sealed: ByteArray, aad: ByteArray) = sealed
+        }
+        val store = TokenStore(dir.resolve("a.bin").toFile(), s); store.save(Tokens("x", 0, "ref.1", null)); order.clear()
+        val a = AccessTokens(Http(ArrayDeque(listOf(ok("acc.2", "ref.2")))), store, { 0L }, "https://a/t")
+        val r = a.get(); order += "used:" + (r as ConnectedPublish.AccessResult.Token).value
+        assertEquals(listOf("stored:ref.2", "used:acc.2"), order)
+    }
+
+    /** A lost response: nothing changes on disk, the call is retried, and the old token is still what is sent. */
+    @Test fun aLostResponseKeepsTheStoredTokenAndRetries() {
+        val s = store(); s.save(Tokens("x", 0, "ref.1", null))
+        val http = Http(ArrayDeque(listOf(null, ok("acc.2", "ref.2"))))
+        val a = AccessTokens(http, s, { 0L }, "https://a/t")
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, a.get())
+        assertEquals("ref.1", s.loadRefresh())
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
+        assertTrue(http.forms.all { it.contains("refresh_token=ref.1") })
+        assertEquals("ref.2", s.loadRefresh())
+    }
+
+    /** A failed write keeps the new token in memory and stores it on the next call. */
+    @Test fun aFailedWriteIsRetried() {
+        var fail = true
+        val dir = Files.createTempDirectory("acc")
+        val sealer = object : Sealer {
+            override fun seal(plain: ByteArray, aad: ByteArray): ByteArray { if (fail) throw java.io.IOException("disk"); return plain }
+            override fun open(sealed: ByteArray, aad: ByteArray) = sealed
+        }
+        val store = TokenStore(dir.resolve("a.bin").toFile(), sealer)
+        val a = AccessTokens(Http(ArrayDeque(listOf(ok("acc.2", "ref.2")))), store, { 0L }, "https://a/t")
+        a.signedInWithoutStore(Tokens("acc.1", 0, "ref.1", null))
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
+        assertEquals(null, store.loadRefresh())
+        fail = false
+        a.get()
+        assertEquals("ref.2", store.loadRefresh())
+    }
+
+    @Test fun screenAndServiceShareOneInstance() {
+        val one = AccountSession.shared { AccessTokens(Http(ArrayDeque()), store(), { 0L }, "https://a/t") }
+        assertTrue(one === AccountSession.shared { error("second instance") })
+    }
 }
