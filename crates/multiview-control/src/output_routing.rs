@@ -613,6 +613,9 @@ pub struct OutputLive {
     pub pending_audio: Option<String>,
     /// Whether the output runs a private encoded audio bus now.
     pub private_audio: bool,
+    /// Sources still heard besides `audio` while an audio crossfade lands
+    /// (engine labels): `audio` already names the destination.
+    pub audio_outgoing: Vec<String>,
 }
 
 impl OutputLive {

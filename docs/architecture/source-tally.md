@@ -105,7 +105,9 @@ Operator labels and external tally buses are not inputs.
     - `track:<name>`, via that route's `input_id`;
     - `preview`, via the PVW source;
     - while an output's audio change lands, both the outgoing and the incoming
-      source.
+      source: a pending take's audio choice, and, once the crossfade is
+      staged (the engine label then already names the destination), the
+      engine's `audio_outgoing` labels until the fade completes.
 
   Heard but not seen is `not_used` + `audible: true`.
 - **Returns (mix-minus).** A return output carries the programme minus its
@@ -153,6 +155,9 @@ Operator labels and external tally buses are not inputs.
     closes. Slugs: `user-stopped`, `operator-ended`, `member-removed`,
     `engine-unlinked`, `organisation-ended`, `account-ended`, `taken-over`,
     `session-ended`.
+  - **Replaced** by a newer stream of the same holder and source at the
+    holder's limit: `event: ended {"reason":"replaced"}`, then the stream
+    closes.
   - **Revoked or forbidden credential:** `event: ended {"reason":"revoked"}`,
     then the stream closes. A revoked stream is never left open.
   - **Authority unavailable** 3 times in a row (`UNAVAILABLE_LIMIT`): the
@@ -162,7 +167,11 @@ Operator labels and external tally buses are not inputs.
     grace.
 - **Limits.** At most 4 open streams per holder (a contributor token, keyed
   by a hash; a control key by its id) and 512 per node; more get 429
-  `too-many-streams`.
+  `too-many-streams`. A holder at its limit that opens a stream for a source
+  it already streams (a client reconnecting before its old connection
+  closed) replaces its oldest stream of that source instead: that stream
+  gets `event: ended {"reason":"replaced"}` and closes. A different source
+  still gets 429.
 
 ## Isolation
 

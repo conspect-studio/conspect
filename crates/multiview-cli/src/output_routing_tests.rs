@@ -4536,6 +4536,35 @@ fn fabric_audio_does_not_claim_scheduled_sources_or_returns_to_program() {
     }
 }
 
+/// Source-tally review item 3: once a fade is staged the carried label
+/// already names its destination, so the source it fades from is published
+/// as `audio_outgoing` (still heard) until the fade lands, then cleared.
+#[test]
+fn a_staged_audio_fade_publishes_its_outgoing_source_until_it_lands() {
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
+    let mut t = x.run(0, 12);
+    assert!(x.h.snapshot().outputs[1].audio_outgoing.is_empty());
+    for (op, choice, from, to) in [
+        ("source", bars_src(), "program", "src:bars"),
+        ("return", AudioChoice::Program, "src:bars", "program"),
+    ] {
+        x.h.try_take(audio_only(op, 1, choice)).unwrap();
+        x.tick(t);
+        let view = &x.h.snapshot().outputs[1];
+        assert_eq!(view.audio, to);
+        assert!(!view.audio_settled, "{op}: the fade is in flight");
+        assert_eq!(view.audio_outgoing, vec![from.to_owned()], "{op}");
+        let (outcome, next) = x.until(t + 1, op, 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+        assert!(x.h.snapshot().outputs[1].audio_outgoing.is_empty(), "{op}");
+    }
+}
+
 #[test]
 fn discrete_track_owner_is_published_only_after_the_fade_settles() {
     let mut x = audio_harness(

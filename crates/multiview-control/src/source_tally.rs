@@ -259,11 +259,20 @@ struct Held {
     audible: Option<Instant>,
 }
 
-/// Open tally streams, per holder and in total.
+/// Open tally streams, per holder (oldest first) and in total.
 #[derive(Debug, Default)]
 struct Streams {
     total: usize,
-    by_holder: HashMap<String, usize>,
+    next: u64,
+    by_holder: HashMap<String, Vec<OpenStream>>,
+}
+
+/// One open stream as the limiter tracks it.
+#[derive(Debug)]
+struct OpenStream {
+    id: u64,
+    source: String,
+    replaced: Arc<tokio::sync::Notify>,
 }
 
 /// At most this many open tally streams per holder (a contributor session
@@ -287,11 +296,36 @@ impl Default for SourceTallyBoard {
     }
 }
 
-/// One open stream's slot; released on drop.
+/// One open stream's slot; released on drop, or when a newer stream of the
+/// same holder for the same source replaces it.
 #[derive(Debug)]
 pub struct StreamSlot {
     streams: Arc<Mutex<Streams>>,
     holder: String,
+    id: u64,
+    replaced: Arc<tokio::sync::Notify>,
+}
+
+impl StreamSlot {
+    /// Resolves once a newer stream replaced this one (its slot is already
+    /// released): the stream ends.
+    pub async fn replaced(&self) {
+        self.replaced.notified().await;
+    }
+}
+
+impl Streams {
+    /// Release stream `id` of `holder`; whether it was still counted.
+    fn release(&mut self, holder: &str, id: u64) -> Option<OpenStream> {
+        let mine = self.by_holder.get_mut(holder)?;
+        let at = mine.iter().position(|s| s.id == id)?;
+        let gone = mine.remove(at);
+        if mine.is_empty() {
+            self.by_holder.remove(holder);
+        }
+        self.total = self.total.saturating_sub(1);
+        Some(gone)
+    }
 }
 
 impl Drop for StreamSlot {
@@ -300,13 +334,7 @@ impl Drop for StreamSlot {
             .streams
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        streams.total = streams.total.saturating_sub(1);
-        if let Some(n) = streams.by_holder.get_mut(&self.holder) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                streams.by_holder.remove(&self.holder);
-            }
-        }
+        let _ = streams.release(&self.holder, self.id);
     }
 }
 
@@ -322,25 +350,47 @@ impl SourceTallyBoard {
         }
     }
 
-    /// Open a stream slot for `holder`, or `None` when it or the node is at
-    /// its limit.
+    /// Open a stream slot for `holder` on `source`, or `None` when it or
+    /// the node is at its limit. A holder at its limit that already streams
+    /// `source` replaces its oldest such stream (a reconnecting client whose
+    /// old connection has not closed yet): that stream ends.
     #[must_use]
-    pub fn open_stream(&self, holder: &str) -> Option<StreamSlot> {
+    pub fn open_stream(&self, holder: &str, source: &str) -> Option<StreamSlot> {
         let mut streams = self
             .streams
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mine = streams.by_holder.get(holder).copied().unwrap_or(0);
-        if mine >= STREAMS_PER_HOLDER || streams.total >= STREAMS_TOTAL {
+        let mine = streams.by_holder.get(holder).map_or(0, Vec::len);
+        if mine >= STREAMS_PER_HOLDER {
+            let oldest = streams
+                .by_holder
+                .get(holder)
+                .and_then(|m| m.iter().find(|s| s.source == source))
+                .map(|s| s.id)?;
+            if let Some(gone) = streams.release(holder, oldest) {
+                gone.replaced.notify_one();
+            }
+        } else if streams.total >= STREAMS_TOTAL {
             return None;
         }
+        let id = streams.next;
+        streams.next = streams.next.wrapping_add(1);
         streams.total = streams.total.saturating_add(1);
+        let replaced = Arc::new(tokio::sync::Notify::new());
         streams
             .by_holder
-            .insert(holder.to_owned(), mine.saturating_add(1));
+            .entry(holder.to_owned())
+            .or_default()
+            .push(OpenStream {
+                id,
+                source: source.to_owned(),
+                replaced: Arc::clone(&replaced),
+            });
         Some(StreamSlot {
             streams: Arc::clone(&self.streams),
             holder: holder.to_owned(),
+            id,
+            replaced,
         })
     }
 
@@ -563,10 +613,13 @@ pub fn routed_outputs(
                 .and_then(feed_source)
                 .into_iter()
                 .collect();
-            // Both ends of an audio change are heard while it lands.
+            // Both ends of an audio change are heard while it lands: a
+            // pending take's choice, and a staged fade's outgoing source
+            // (`audio` already names its destination).
             let audio = [o.audio.as_deref(), o.pending_audio.as_deref()]
                 .into_iter()
                 .flatten()
+                .chain(o.audio_outgoing.iter().map(String::as_str))
                 .filter_map(|label| audio_source(label, me, tracks))
                 .collect();
             (
@@ -950,7 +1003,7 @@ fn recheck(state: &crate::state::AppState, holder: &Holder, source_id: &str) -> 
             (status = 401, description = "Missing, invalid or revoked credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not this session's source, or not authorized to read it.", body = crate::problem::Problem),
             (status = 410, description = "The contributor session ended; `detail` is the reason slug.", body = crate::problem::Problem),
-            (status = 429, description = "Too many open tally streams for this credential or this node.", body = crate::problem::Problem),
+            (status = 429, description = "Too many open tally streams for this credential or this node. At the credential's limit, a stream for a source it already streams replaces its oldest one (which ends with `replaced`) instead.", body = crate::problem::Problem),
             (status = 503, description = "The session authority is unavailable.", body = crate::problem::Problem),
         ),
     )
@@ -968,7 +1021,7 @@ pub(crate) async fn stream_tally(
         Err(response) => return response,
     };
     let board = Arc::clone(&state.source_tally);
-    let Some(slot) = board.open_stream(&holder.key(principal.as_deref())) else {
+    let Some(slot) = board.open_stream(&holder.key(principal.as_deref()), &source_id) else {
         return crate::problem::Problem::new(
             429,
             "too-many-streams",
@@ -977,7 +1030,6 @@ pub(crate) async fn stream_tally(
         .into_response();
     };
     let stream = async_stream::stream! {
-        let _slot = slot;
         let mut rx = board.subscribe();
         let mut seq: u64 = 1;
         let mut last = board.get(&source_id);
@@ -994,6 +1046,12 @@ pub(crate) async fn stream_tally(
         loop {
             let mut heartbeat = false;
             tokio::select! {
+                () = slot.replaced() => {
+                    yield Ok(SseEvent::default()
+                        .event("ended")
+                        .data(serde_json::json!({ "reason": "replaced" }).to_string()));
+                    break;
+                }
                 _ = beat.tick() => heartbeat = true,
                 _ = reauth.tick() => {
                     match recheck(&state, &holder, &source_id) {
@@ -1172,6 +1230,7 @@ mod tests {
             audio: Some(audio.into()),
             pending_audio: pending_audio.map(str::to_owned),
             private_audio: false,
+            audio_outgoing: Vec::new(),
         }
     }
 
@@ -1257,6 +1316,22 @@ mod tests {
         assert_eq!(cam1.programmes, vec![MAIN.to_owned()]);
         // A source in no layout is unaffected.
         assert_eq!(derive(&run, "phone", now).state, SourceTallyState::NotUsed);
+    }
+
+    /// Review item 3: once a fade is staged the engine label already names
+    /// the destination; the source it fades from is still heard until the
+    /// fade lands and must stay audible (the engine's `audio_outgoing`).
+    #[test]
+    fn a_staged_audio_fade_keeps_its_outgoing_source_heard() {
+        use crate::output_routing::RoutingLive;
+        let mut fading = live("program", "src:phone", None);
+        fading.audio_outgoing = vec!["src:cam1".into()];
+        let readback = RoutingLive {
+            outputs: [("out".to_owned(), fading)].into(),
+            ..RoutingLive::default()
+        };
+        let outputs = routed_outputs(&readback, None, &BTreeMap::new(), &|_| None);
+        assert_eq!(outputs["out"].audio, set(&["cam1", "phone"]));
     }
 
     #[test]
@@ -1376,16 +1451,53 @@ mod tests {
     fn streams_are_limited_per_holder_and_in_total() {
         let board = SourceTallyBoard::new();
         let mine: Vec<_> = (0..STREAMS_PER_HOLDER)
-            .map(|_| board.open_stream("ces:a").unwrap())
+            .map(|i| board.open_stream("ces:a", &format!("cam{i}")).unwrap())
             .collect();
-        assert!(board.open_stream("ces:a").is_none());
-        assert!(board.open_stream("ces:b").is_some());
+        assert!(board.open_stream("ces:a", "other").is_none());
+        assert!(board.open_stream("ces:b", "cam0").is_some());
         drop(mine);
-        assert!(board.open_stream("ces:a").is_some(), "released on drop");
+        assert!(
+            board.open_stream("ces:a", "other").is_some(),
+            "released on drop"
+        );
         let many: Vec<_> = (0..STREAMS_TOTAL)
-            .filter_map(|i| board.open_stream(&format!("k{i}")))
+            .filter_map(|i| board.open_stream(&format!("k{i}"), "cam1"))
             .collect();
         assert_eq!(many.len(), STREAMS_TOTAL);
-        assert!(board.open_stream("another").is_none());
+        assert!(board.open_stream("another", "cam1").is_none());
+    }
+
+    /// Review item 4: a holder at its limit reconnecting to a source it
+    /// already streams replaces its oldest stream of that source (which
+    /// ends) instead of being refused; another source is still refused.
+    #[tokio::test]
+    async fn a_reconnect_to_the_same_source_replaces_the_oldest_stream() {
+        let board = SourceTallyBoard::new();
+        let mut mine: Vec<_> = ["cam1", "cam2", "cam1", "cam3"]
+            .iter()
+            .map(|s| board.open_stream("ces:a", s).unwrap())
+            .collect();
+        assert!(board.open_stream("ces:a", "cam4").is_none(), "429");
+        let newest = board.open_stream("ces:a", "cam1").expect("replaces");
+        // The oldest cam1 stream (index 0) ended; the others did not.
+        tokio::time::timeout(Duration::from_secs(1), mine[0].replaced())
+            .await
+            .expect("the oldest cam1 stream is told to end");
+        for slot in &mine[1..] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), slot.replaced())
+                    .await
+                    .is_err()
+            );
+        }
+        // Still at the limit: no slot leaked or double-released.
+        assert!(board.open_stream("ces:a", "cam4").is_none());
+        drop(mine.remove(0));
+        assert!(
+            board.open_stream("ces:a", "cam4").is_none(),
+            "no double release"
+        );
+        drop(newest);
+        assert!(board.open_stream("ces:a", "cam4").is_some());
     }
 }
