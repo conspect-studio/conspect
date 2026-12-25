@@ -727,6 +727,10 @@ struct ControlPlaneWiring {
     /// video-only). Only under `webrtc-native`.
     #[cfg(feature = "webrtc-native")]
     program_audio: Option<multiview_cli::preview::ProgramAudioSlot>,
+    /// The mix-minus return taps (#1070) the run publishes and the WHEP
+    /// provider reads. Only under `webrtc-native`.
+    #[cfg(feature = "webrtc-native")]
+    return_audio: multiview_cli::preview::ReturnAudioTaps,
 }
 
 /// Bring up the management control plane for a run (one wiring for BOTH run
@@ -894,6 +898,8 @@ async fn serve_control_plane(
         egress_registry,
         #[cfg(feature = "webrtc-native")]
         program_audio,
+        #[cfg(feature = "webrtc-native")]
+        return_audio,
     } = wiring;
     let (commands, command_rx) = command_bus(64);
     // The honesty keystone (ADR-W018): network kinds are declared live-appliable
@@ -1008,6 +1014,7 @@ async fn serve_control_plane(
             Arc::clone(&program_slot),
             Arc::clone(&shared_stores),
             program_audio,
+            return_audio,
             webrtc_registry,
             &egress_registry,
             multiview_cli::source_demand::installed_control_demand(),
@@ -1259,6 +1266,14 @@ async fn run_pipeline_until_ctrl_c(
             pipeline.set_program_audio_preview(slot.clone());
             slot
         });
+    // #1070: the WHEP fallback's mix-minus return taps, shared the same way.
+    // Empty unless an output declares `exclude`.
+    #[cfg(feature = "webrtc-native")]
+    let return_audio = {
+        let taps = multiview_cli::preview::ReturnAudioTaps::default();
+        pipeline.set_return_audio_previews(taps.clone());
+        taps
+    };
     // This program's cadence (the legacy single program's canvas fps) for the
     // engine `ProgramSet` member metadata.
     let cadence = pipeline.cadence();
@@ -1417,6 +1432,8 @@ async fn run_pipeline_until_ctrl_c(
                 egress_registry: pipeline.egress_registry(),
                 #[cfg(feature = "webrtc-native")]
                 program_audio: program_audio.clone(),
+                #[cfg(feature = "webrtc-native")]
+                return_audio: return_audio.clone(),
             },
             shutdown_rx,
         )
@@ -1994,6 +2011,8 @@ async fn run_software_until_ctrl_c(
                 // PCM is produced — a WHEP peer on this path is video-only.
                 #[cfg(feature = "webrtc-native")]
                 program_audio: None,
+                #[cfg(feature = "webrtc-native")]
+                return_audio: multiview_cli::preview::ReturnAudioTaps::default(),
             },
             shutdown_rx,
         )

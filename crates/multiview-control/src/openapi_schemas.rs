@@ -1389,6 +1389,11 @@ pub struct OutputAudioDoc {
     /// The selectable-track list (used only in `tracks` mode).
     #[serde(default)]
     pub tracks: Vec<String>,
+    /// Mix-minus return: declared source ids this output's program leaves out
+    /// (at most 8 distinct sets per document; needs the program bus; not with
+    /// `slots.audio`). Omitted or empty = the ordinary program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
 }
 
 /// `OpenAPI` mirror of `multiview_config::OutputTimedMetadata` (ADR-0088 §4):

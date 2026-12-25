@@ -3022,6 +3022,9 @@ pub struct Pipeline {
     /// Per runnable output (same order): the program-audio bit rate it
     /// selects in kbit/s (`None` = the run's program setting, #151).
     output_program_kbps: Vec<Option<u32>>,
+    /// Per runnable output (same order): its mix-minus exclusion set (#1070),
+    /// canonical order; `None` = the ordinary program.
+    output_return_sets: Vec<Option<Vec<String>>>,
     /// Per runnable output (same order): the language and label of each
     /// carried audio stream (the cast SRT rung's PMT descriptors and menu).
     output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>>,
@@ -3100,6 +3103,12 @@ pub struct Pipeline {
     /// the bake consumer thread — never the output-clock loop; a slow/absent WHEP
     /// consumer only loses the oldest blocks (inv #1/#10).
     program_audio_preview: Option<crate::preview::ProgramAudioSlot>,
+    /// The WHEP fallback's mix-minus return taps (#1070), shared with the
+    /// WHEP provider; `None` when no WHEP egress is wired.
+    return_audio_previews: Option<crate::preview::ReturnAudioTaps>,
+    /// Configured output ids with their declared exclusion set, in config
+    /// order (the WHEP `Output(id)` scope names the config id).
+    output_return_ids: Vec<(String, Option<Vec<String>>)>,
     /// The **effective-output subscription rendezvous** (t65): the bake consumer
     /// publishes this run's
     /// [`SubscriptionFactory`](crate::output_window_registry::SubscriptionFactory)
@@ -4127,7 +4136,7 @@ impl Pipeline {
             discrete_tracks.iter().map(|t| t.input_id.clone()).collect();
         let discrete_track_names: Vec<String> =
             discrete_tracks.iter().map(|t| t.name.clone()).collect();
-        apply_output_audio_selections(&mut outputs, &config.outputs, &discrete_tracks);
+        apply_output_audio_selections(&mut outputs, config, &discrete_tracks);
         // #343: an output at a rate other than Program's leaves the Program
         // egress (its runner, key and binding) and runs in a rate lane.
         let (outputs, rate_runnables) = output_lanes::split_rate_outputs(outputs, config);
@@ -4147,6 +4156,8 @@ impl Pipeline {
         let mut output_passthrough = Vec::with_capacity(outputs.len());
         let mut output_audio_tracks = Vec::with_capacity(outputs.len());
         let mut output_program_kbps = Vec::with_capacity(outputs.len());
+        let mut output_return_sets = Vec::with_capacity(outputs.len());
+        let mut output_return_ids = Vec::with_capacity(outputs.len());
         let mut output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>> =
             Vec::with_capacity(outputs.len());
         let mut output_audio_capabilities = Vec::with_capacity(outputs.len());
@@ -4264,6 +4275,11 @@ impl Pipeline {
             output_audio_tracks.push(tracks.clone());
             output_program_kbps
                 .push(declared.and_then(multiview_config::Output::program_audio_bitrate_kbps));
+            let return_set = declared
+                .and_then(multiview_config::Output::audio)
+                .and_then(multiview_config::OutputAudio::exclusion_set);
+            output_return_ids.push((output.id().to_owned(), return_set.clone()));
+            output_return_sets.push(return_set);
             // The language and label each carried stream advertises (the cast
             // SRT rung maps them onto PMT language descriptors and the app's
             // track menu).
@@ -4529,6 +4545,7 @@ impl Pipeline {
             output_passthrough,
             output_audio_tracks,
             output_program_kbps,
+            output_return_sets,
             output_audio_meta,
             output_audio_capabilities,
             declared_audio_outputs,
@@ -4568,6 +4585,8 @@ impl Pipeline {
             epoch,
             epoch_anchor: crate::timing_status::anchor_slot(),
             program_audio_preview: None,
+            return_audio_previews: None,
+            output_return_ids,
             window_subscriptions: crate::output_window_registry::window_subscription_slot(),
             output_routing: crate::output_routing::output_routing_slot(),
             boot_output_feeds: boot_output_feeds(config),
@@ -5039,8 +5058,6 @@ impl Pipeline {
                 gop: self.encode_cfg.gop.max(1),
                 base_keys,
                 base_force: base_force.clone(),
-                max_encoders: crate::output_routing::DEFAULT_MAX_ENCODERS,
-                max_per_principal: crate::output_routing::DEFAULT_MAX_PER_PRINCIPAL,
                 has_preview,
                 max_aux_canvases: self.max_aux_canvases,
                 formats,
@@ -5128,6 +5145,7 @@ impl Pipeline {
                 base_formats: self.rendition_formats.clone(),
                 convert_hook: self.convert_hook.clone(),
                 lane_taps: output_lanes::ProgramTaps::default(),
+                return_previews: Vec::new(),
                 subtitles: Box::new(
                     self.subtitle_run(subtitle_stores)
                         .with_tick_cell(subtitle_tick),
@@ -5607,6 +5625,15 @@ impl Pipeline {
         self.program_audio_preview = Some(slot);
     }
 
+    /// Attach the WHEP fallback's **mix-minus return taps** (#1070): at run
+    /// start the pipeline publishes one bounded drop-oldest slot per distinct
+    /// exclusion set into `taps` (and which output reads which), and the bake
+    /// consumer pushes each return's post-loudnorm block into its slot next to
+    /// the program tap push. No return declared = nothing published or pushed.
+    pub fn set_return_audio_previews(&mut self, taps: crate::preview::ReturnAudioTaps) {
+        self.return_audio_previews = Some(taps);
+    }
+
     /// Opt in with an explicit finite platform-measured reservation request.
     #[allow(dead_code)] // Explicit startup integration API; control owns request construction.
     pub fn set_optional_preview(&mut self, request: crate::preview_vertical::PreviewStartup) {
@@ -5683,6 +5710,18 @@ impl Pipeline {
     #[must_use]
     pub fn program_metrics(&self) -> ProgramMetricsSlot {
         Arc::clone(&self.program_metrics)
+    }
+
+    /// Test seam (#1070): give source `id` this audio store before the run,
+    /// so a test drives a known signal (a distinct tone per contributor)
+    /// through the real bus, encoder, dispatcher and window registry.
+    #[cfg(all(test, feature = "moq-output", feature = "gpl-codecs"))]
+    pub(crate) fn set_test_audio_store(
+        &mut self,
+        id: &str,
+        store: Arc<multiview_audio::store::AudioStore>,
+    ) {
+        self.audio_stores.insert(id.to_owned(), store);
     }
 
     /// The control-plane adapter for this exact run's canonical registry slot.
@@ -6091,6 +6130,8 @@ impl Pipeline {
                 self.output_audio_tracks
                     .insert(0, hls_audio.unwrap_or_default());
                 self.output_program_kbps.insert(0, hls_program_kbps);
+                // The internal anchor records the program, never a return.
+                self.output_return_sets.insert(0, None);
                 self.output_audio_capabilities.insert(
                     0,
                     multiview_config::OutputAudioCapability::new(
@@ -6833,13 +6874,77 @@ impl Pipeline {
             })
             .transpose()?
             .unwrap_or_default();
+        // #1070: one program-shaped return stream per distinct mix-minus
+        // exclusion set, after the bit-rate stages; outputs naming the set read
+        // its stage as their program slot. None declared = nothing opened.
+        // A `media_player` alias rides the bus under its player id, so sets
+        // are compared in their on-bus form.
+        let aliases = &self.player_aliases;
+        let on_bus = |set: &Option<Vec<String>>| bus_exclusion_set(set.as_deref(), aliases);
+        let output_on_bus: Vec<Option<Vec<String>>> =
+            self.output_return_sets.iter().map(on_bus).collect();
+        let lane_on_bus: Vec<Option<Vec<String>>> = self
+            .rate_outputs
+            .iter()
+            .map(|lane| on_bus(&lane.return_set))
+            .collect();
+        let return_sets = distinct_return_sets(output_on_bus.iter().chain(&lane_on_bus));
+        if !return_sets.is_empty() {
+            let encoder = audio_encoder
+                .as_mut()
+                .ok_or_else(|| PipelineError::Output {
+                    kind: "encode-audio",
+                    reason: "a mix-minus return needs program audio".to_owned(),
+                })?;
+            encoder
+                .open_program_returns(return_sets.len())
+                .map_err(|e| PipelineError::Output {
+                    kind: "encode-audio",
+                    reason: e.to_string(),
+                })?;
+        }
+        let first_return_stage = track_inputs.len() + 1 + program_rates.extra.len();
+        // The WHEP fallback's per-return taps, keyed by configured output id
+        // (fixed and rate-lane outputs alike). Published even when empty, so a
+        // rebuilt run never leaves a previous run's taps in place.
+        let return_previews: Vec<crate::preview::ProgramAudioSlot> = self
+            .return_audio_previews
+            .as_ref()
+            .map_or_else(Vec::new, |taps| {
+                let outputs = self
+                    .output_return_ids
+                    .iter()
+                    .map(|(id, set)| (id.clone(), on_bus(set)))
+                    .chain(
+                        self.rate_outputs
+                            .iter()
+                            .zip(&lane_on_bus)
+                            .map(|(lane, set)| (lane.id.clone(), set.clone())),
+                    )
+                    .filter_map(|(id, set)| {
+                        let set = set?;
+                        return_sets.iter().position(|s| *s == set).map(|i| (id, i))
+                    });
+                taps.publish(return_sets.len(), outputs)
+            });
         let output_program_stages: Vec<usize> = self
             .output_program_kbps
             .iter()
-            .map(|&kbps| program_rates.stage(kbps))
+            .zip(&output_on_bus)
+            .map(|(&kbps, set)| {
+                set.as_ref()
+                    .and_then(|set| return_sets.iter().position(|s| s == set))
+                    .map_or_else(|| program_rates.stage(kbps), |i| first_return_stage + i)
+            })
             .collect();
-        for lane in &mut self.rate_outputs {
-            lane.program_stage = program_rates.stage(lane.program_kbps);
+        for (lane, set) in self.rate_outputs.iter_mut().zip(&lane_on_bus) {
+            lane.program_stage = set
+                .as_ref()
+                .and_then(|set| return_sets.iter().position(|s| s == set))
+                .map_or_else(
+                    || program_rates.stage(lane.program_kbps),
+                    |i| first_return_stage + i,
+                );
         }
 
         // Truthful program-audio binding (t62 finding: silent drop → explicit
@@ -6894,6 +6999,11 @@ impl Pipeline {
         let route_demand = self.demand_sets.as_ref().map(|(_, audio)| audio.clone());
         let audio_bus = self.encode_cfg.audio.as_ref().map(|cfg| {
             let mut bus = program_audio_bus(cfg, self.cadence);
+            // #1070: return `i` of the bus is encoder return `i` (the sets
+            // are distinct and bounded, so each appends in order).
+            for set in &return_sets {
+                let _ = bus.add_return(set);
+            }
             // Route every per-source store onto the program bus at unity gain. The
             // route key is the source id; per-source gains / breakaways are a
             // control-plane concern (AUD-7) that re-points/re-gains these routes at
@@ -7071,6 +7181,7 @@ impl Pipeline {
             },
             *std::mem::take(&mut self.lane_hooks),
         );
+        consumer_routing.return_previews = return_previews;
         let prepared_lanes = lanes.map(|(prepared, taps)| {
             consumer_routing.lane_taps = taps;
             let links = prepared.push_links();
@@ -8662,6 +8773,23 @@ impl StreamEgress {
             generation: window_generation,
         };
         let mut opened_bindings = opened.bindings();
+        // #1070: an output carrying a mix-minus return is a different audio
+        // bus. Name it, so a MoQ family (grouped by bus) never ladders a return
+        // with the program and Program never resolves to one.
+        let first_return_stage = audio_encoder.as_ref().map_or(usize::MAX, |encoder| {
+            encoder.track_streams().len() + encoder.program_streams().len() - encoder.return_count()
+        });
+        for binding in &mut opened_bindings {
+            if let Some(&stage) = output_program_stages.get(binding.output_index) {
+                if stage >= first_return_stage {
+                    binding.bus_id = format!(
+                        "{}/return-{}",
+                        multiview_config::MAIN_PROGRAM,
+                        stage - first_return_stage
+                    );
+                }
+            }
+        }
         // An alternative is authorized as its parent output: the parent's id
         // is one of its dependencies.
         for binding in &mut opened_bindings {
@@ -9566,6 +9694,9 @@ struct ConsumerRouting {
     /// The rate lanes' Program taps (#343): the latch the bake consumer
     /// publishes to and the audio fan-out. Empty = zero work.
     lane_taps: output_lanes::ProgramTaps,
+    /// The WHEP fallback's mix-minus return taps (#1070), in return order.
+    /// Empty = no return or no WHEP egress: nothing is pushed.
+    return_previews: Vec<crate::preview::ProgramAudioSlot>,
     /// The subtitle-slot cue sampler (slice F #345), ticked once per item.
     /// Boxed for `clippy::large_futures`, like the router.
     subtitles: Box<crate::subtitle_slots::SubtitleRun>,
@@ -9599,7 +9730,8 @@ fn reformat_opener(
         cfg.bit_rate = settings.bit_rate;
         cfg.audio = None;
         let slot = gate.reserve(&cfg)?;
-        let encoder = VideoRenditionEncoder::new(&cfg).map_err(|e| e.to_string())?;
+        let encoder = VideoRenditionEncoder::new(&cfg)
+            .map_err(|e| crate::output_routing::OpenError::classify(&e.to_string()))?;
         let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(PipelineVideoWorker {
             encoder,
             pictures: None,
@@ -9750,18 +9882,26 @@ fn passthrough_opener(
     use multiview_ffmpeg::idr::CodecKind;
     let mut slates = crate::passthrough_live::SlateCache::default();
     Box::new(move |req| {
-        let cfg = configs
-            .get(req.settings)
-            .ok_or_else(|| "unknown rendition settings".to_owned())?;
-        let tap = crate::passthrough_tap::lookup(&req.source)
-            .ok_or_else(|| "source has no compressed tap".to_owned())?;
+        let cfg = configs.get(req.settings).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("unknown rendition settings".to_owned())
+        })?;
+        let tap = crate::passthrough_tap::lookup(&req.source).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("source has no compressed tap".to_owned())
+        })?;
         let codec = match req.slot.codec {
             multiview_output::passthrough::match_rules::PassCodec::H264 => CodecKind::H264,
             multiview_output::passthrough::match_rules::PassCodec::Hevc => CodecKind::Hevc,
-            _ => return Err("slot codec has no passthrough".to_owned()),
+            _ => {
+                return Err(crate::output_routing::OpenError::Failed(
+                    "slot codec has no passthrough".to_owned(),
+                ))
+            }
         };
-        let slate = slates.get_or_bake(req.settings, codec, || {
-            // Only a cold bake needs a slot. Release after the encoder closes.
+        // A cached slate opens nothing. A cold bake reserves first, so a
+        // full GPU is capacity before the cache stores the slate.
+        let slate = if let Some(slate) = slates.recall(req.settings, codec) {
+            slate
+        } else {
             let _slot = gate.reserve(cfg)?;
             let black = Nv12Image::solid(
                 cfg.width,
@@ -9771,13 +9911,16 @@ fn passthrough_opener(
                 128,
                 multiview_core::color::ColorInfo::default(),
             )
-            .map_err(|e| e.to_string())?;
-            crate::passthrough_live::bake_slate(cfg, &black, codec)
+            .map_err(|e| crate::output_routing::OpenError::Failed(e.to_string()))?;
+            let baked = crate::passthrough_live::bake_slate(cfg, &black, codec)
+                .map_err(|reason| crate::output_routing::OpenError::classify(&reason))?;
+            slates.store(req.settings, codec, baked)
+        };
+        let reader = tap.tap().subscribe().ok_or_else(|| {
+            crate::output_routing::OpenError::Failed(
+                "the source's tap has no free consumer".to_owned(),
+            )
         })?;
-        let reader = tap
-            .tap()
-            .subscribe()
-            .ok_or_else(|| "the source's tap has no free consumer".to_owned())?;
         let origin = Arc::clone(&origin);
         let now: crate::passthrough_live::NowNs = Box::new(move || {
             origin
@@ -9796,7 +9939,7 @@ fn passthrough_opener(
             &slate,
             now,
         )
-        .ok_or_else(|| "empty slate".to_owned())?
+        .ok_or_else(|| crate::output_routing::OpenError::Failed("empty slate".to_owned()))?
         .with_matcher(
             req.slot.clone(),
             Box::new(move || traits_tap.stream().map(|s| s.traits.clone())),
@@ -9902,7 +10045,11 @@ fn cuda_resident_lease_matches_one_picture_and_evicts_without_pinning_host() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn retiring_encoders_hold_physical_slots_across_openers() {
-    use crate::output_routing::{ReformatSettings, DEFAULT_MAX_ENCODERS};
+    use crate::output_routing::ReformatSettings;
+    // This test proves a retiring codec still occupies its physical slot
+    // across a replacement open. The count is the test's own overlap, not
+    // an admit cap (ADR-0122 removed the compiled encoder count).
+    const OVERLAP: usize = 6;
     use crate::routing_aux::PictureBus;
     let cfg = EncodeConfig::mpeg2(160, 120);
     let gate = LiveEncoderGate::default();
@@ -9912,7 +10059,7 @@ fn retiring_encoders_hold_physical_slots_across_openers() {
         Arc::new(|_| None),
         gate.clone(),
     );
-    let mut reset = reformat_opener(cfg.clone(), vec![cfg.clone()], gate);
+    let mut reset = reformat_opener(cfg.clone(), vec![cfg.clone()], gate.clone());
     let settings = ReformatSettings {
         codec_name: cfg.codec_name,
         width: cfg.width,
@@ -9923,20 +10070,24 @@ fn retiring_encoders_hold_physical_slots_across_openers() {
     let bus = PictureBus::Program;
     // The router may have forgotten every key while a reaper or a driver is
     // still holding these workers. A format replacement overlaps them too.
-    let mut retiring: Vec<_> = (0..DEFAULT_MAX_ENCODERS)
-        .map(|_| open(0, &bus).unwrap())
-        .collect();
-    assert!(reset(&settings, &bus).is_err());
-    drop(retiring.pop());
+    let mut retiring: Vec<_> = (0..OVERLAP).map(|_| open(0, &bus).unwrap()).collect();
+    assert_eq!(gate.occupied(), OVERLAP);
+    // A retiring codec stays charged, and it does not refuse the next open.
+    // The GPU encoder check is the capacity decision, not this count.
+    let replacement = reset(&settings, &bus).unwrap();
+    assert_eq!(gate.occupied(), OVERLAP + 1);
     let invalid = ReformatSettings {
         codec_name: "no_such_encoder".into(),
         ..settings.clone()
     };
     assert!(reset(&invalid, &bus).is_err());
-    let replacement = reset(&settings, &bus).unwrap();
-    assert!(open(0, &bus).is_err());
+    assert_eq!(gate.occupied(), OVERLAP + 1, "a failed open drops its slot");
+    drop(retiring.pop());
+    assert_eq!(gate.occupied(), OVERLAP);
     drop(replacement);
+    assert_eq!(gate.occupied(), OVERLAP - 1);
     let _next = open(0, &bus).unwrap();
+    assert_eq!(gate.occupied(), OVERLAP);
 }
 
 /// Shared only by the serial routing-open thread. Neither the output clock
@@ -9961,19 +10112,29 @@ impl Drop for EncoderSlot {
 }
 
 impl LiveEncoderGate {
-    fn reserve(&self, config: &EncodeConfig) -> Result<EncoderSlot, String> {
+    #[cfg(test)]
+    fn occupied(&self) -> usize {
+        self.occupied.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    // The `Result` is a full GPU. A build without `gpu` cannot return that
+    // error, but both builds share this signature.
+    #[cfg_attr(not(feature = "gpu"), allow(clippy::unnecessary_wraps))]
+    fn reserve(
+        &self,
+        config: &EncodeConfig,
+    ) -> Result<EncoderSlot, crate::output_routing::OpenError> {
         use std::sync::atomic::Ordering;
         let previous = self.occupied.fetch_add(1, Ordering::AcqRel);
         let slot = EncoderSlot(Arc::clone(&self.occupied));
-        if previous >= crate::output_routing::DEFAULT_MAX_ENCODERS {
-            return Err("dynamic encoder capacity still occupied".to_owned());
-        }
+        let _ = previous;
         #[cfg(feature = "gpu")]
         if config.codec_name.ends_with("_nvenc") {
-            let island = self
-                .island
-                .as_ref()
-                .ok_or_else(|| "NVENC: no admitted island for a live open".to_owned())?;
+            let island = self.island.as_ref().ok_or_else(|| {
+                crate::output_routing::OpenError::Failed(
+                    "NVENC: no admitted island for a live open".to_owned(),
+                )
+            })?;
             let source = self
                 .source
                 .get_or_init(crate::system_metrics::default_load_source);
@@ -9990,7 +10151,7 @@ fn check_live_encoder(
     cfg: &EncodeConfig,
     island: &LiveIsland,
     source: &dyn multiview_hal::LoadSource,
-) -> Result<(), String> {
+) -> Result<(), crate::output_routing::OpenError> {
     if !cfg.codec_name.ends_with("_nvenc") {
         return Ok(());
     }
@@ -9998,19 +10159,27 @@ fn check_live_encoder(
         .poll()
         .into_iter()
         .find(|load| load.device_id == island.device)
-        .ok_or_else(|| "NVENC: admitted device unavailable".to_owned())?;
+        .ok_or_else(|| {
+            crate::output_routing::OpenError::Failed(
+                "NVENC: admitted device unavailable".to_owned(),
+            )
+        })?;
     let ordinal = source
         .device_target(&load.device_id)
         .and_then(|info| info.cuda_ordinal);
     if ordinal.is_none() || ordinal != island.cuda_ordinal || ordinal != cfg.cuda_ordinal {
-        return Err("NVENC: admitted device identity changed".into());
+        return Err(crate::output_routing::OpenError::Failed(
+            "NVENC: admitted device identity changed".into(),
+        ));
     }
     if !crate::placement::live_encode_fits(
         &load,
         multiview_hal::Resolution::new(cfg.width, cfg.height),
         cfg.cadence,
     ) {
-        return Err("NVENC: not enough verified GPU headroom for a live encoder".into());
+        // The GPU encoder check is the capacity decision (ADR-0122). A
+        // missing device or a changed identity above stays a failed open.
+        return Err(crate::output_routing::OpenError::GpuFull);
     }
     Ok(())
 }
@@ -10026,9 +10195,9 @@ fn live_opener(
     gate: LiveEncoderGate,
 ) -> crate::output_routing::BusOpenFn {
     Box::new(move |settings, bus| {
-        let cfg = configs
-            .get(settings)
-            .ok_or_else(|| "unknown rendition settings".to_owned())?;
+        let cfg = configs.get(settings).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("unknown rendition settings".to_owned())
+        })?;
         let slot = gate.reserve(cfg)?;
         let resident = match bus {
             crate::routing_aux::PictureBus::Source(id)
@@ -10062,7 +10231,8 @@ fn live_opener(
         let (encoder, pictures) = match resident {
             Some((encoder, pictures)) => (encoder, Some(Arc::downgrade(&pictures))),
             None => (
-                VideoRenditionEncoder::new(cfg).map_err(|e| e.to_string())?,
+                VideoRenditionEncoder::new(cfg)
+                    .map_err(|e| crate::output_routing::OpenError::classify(&e.to_string()))?,
                 None,
             ),
         };
@@ -10261,12 +10431,14 @@ fn program_audio_job(
     item: &StreamItem,
     block: &multiview_audio::format::AudioBlock,
     tracks: Vec<Option<Vec<f32>>>,
+    returns: Vec<Vec<f32>>,
 ) -> crate::rendition_workers::AudioJob {
     crate::rendition_workers::AudioJob {
         tick: item.tick_index,
         frames: block.frame_count(),
         program: block.interleaved().to_vec(),
         tracks,
+        returns,
     }
 }
 
@@ -10530,7 +10702,7 @@ mod switcher_shed_audio_tests {
                     .expect("audio");
             worker
                 .offer_until(
-                    program_audio_job(&survivor, &block, Vec::new()),
+                    program_audio_job(&survivor, &block, Vec::new(), Vec::new()),
                     std::time::Instant::now() + std::time::Duration::from_secs(5),
                     || {},
                 )
@@ -10751,6 +10923,7 @@ fn consumer_main<D: WindowDelivery>(
         base_formats,
         convert_hook,
         lane_taps,
+        return_previews,
         mut subtitles,
         subtitle_exit,
     } = routing;
@@ -10965,24 +11138,39 @@ fn consumer_main<D: WindowDelivery>(
             encoder.codec_params().codec_config_bytes(),
             route_gain,
         );
-        // Stage 0 is the encoder's own rate, later stages the extra ones.
-        let bit_rates = encoder.program_bit_rates();
-        let tracks = encoder.track_streams().len();
+        // Each output's private buses open at the rate of the program-shaped
+        // stage it reads: the primary, a #151 bit-rate rendition, or its #1070
+        // mix-minus return (#1070 review F2: explicit, no fallback).
         router.set_audio_bit_rates(
             &output_program_stages
                 .iter()
-                .map(|stage| {
-                    bit_rates
-                        .get(stage.saturating_sub(tracks))
-                        .copied()
-                        .unwrap_or(encoder.config().bit_rate)
-                })
+                .map(|&stage| program_stage_bit_rate(encoder, stage))
                 .collect::<Vec<_>>(),
         );
+        // #1070 review F1: a return output's routed audio reads its return as
+        // its Program and never carries an excluded strip by any route.
+        let return_bus = audio_bus.as_ref();
+        for (output, &stage) in output_program_stages.iter().enumerate() {
+            if let Some(index) = return_index(encoder, stage) {
+                let excluded = return_bus
+                    .and_then(|bus| bus.return_exclusion(index))
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default();
+                router.set_audio_mix_minus(output, index, excluded);
+            }
+        }
         if let Some(handle) = audio_route.clone() {
             router.set_audio_aliases(Arc::new(move || handle.aliases()));
         }
     }
+    // #1070: one loudness normaliser per mix-minus return (state per bus), so
+    // a return equal in PCM to the program stays equal after normalisation.
+    let mut return_loudnorm: Vec<Option<multiview_audio::LoudnormProcessor>> =
+        audio_encoder.as_ref().map_or_else(Vec::new, |encoder| {
+            (0..encoder.return_count())
+                .map(|_| program_loudnorm(encoder.config()))
+                .collect()
+        });
     let mut audio_worker = match audio_encoder.take() {
         Some(encoder) => {
             let tx = event_tx.clone();
@@ -11377,6 +11565,42 @@ fn consumer_main<D: WindowDelivery>(
                 // intentionally ignore here (drop-oldest; inv #10).
                 let _ = slot.push(block.clone());
             }
+            if audio_worker.is_none() {
+                return Err(PipelineError::Output {
+                    kind: "encode-audio",
+                    reason: "audio bus has no encoder".to_owned(),
+                });
+            }
+            // #1070: this tick's mix-minus returns, fitted to the program
+            // block's frames (catch-up included), each through its own
+            // normaliser. None configured = empty, no work.
+            let returns: Vec<Vec<f32>> = {
+                #[cfg(feature = "overlay")]
+                let return_bus = audio_bus
+                    .as_mut()
+                    .ok_or_else(|| PipelineError::Engine("audio return bus missing".to_owned()))?;
+                #[cfg(not(feature = "overlay"))]
+                let return_bus = &mut *bus;
+                return_bus
+                    .take_returns(block.frame_count())
+                    .into_iter()
+                    .zip(return_loudnorm.iter_mut())
+                    .enumerate()
+                    .map(|(index, (mixed, norm))| {
+                        let block = match norm.as_mut() {
+                            Some(norm) => norm.process(mixed),
+                            None => mixed,
+                        };
+                        let interleaved = block.interleaved().to_vec();
+                        // The WHEP fallback hears this exact return block
+                        // (bounded drop-oldest; inv #10).
+                        if let Some(slot) = return_previews.get(index) {
+                            let _ = slot.push(block);
+                        }
+                        interleaved
+                    })
+                    .collect()
+            };
             // ADR-0108 §5.2: feed routed outputs' private audio buses from
             // this same tick's program block and per-source clean blocks
             // (no second store read). Never blocks; no take = no work.
@@ -11387,18 +11611,16 @@ fn consumer_main<D: WindowDelivery>(
                 let feed_bus = audio_bus
                     .as_ref()
                     .ok_or_else(|| PipelineError::Engine("audio bus missing".to_owned()))?;
+                // #1070 review F1: a mix-minus return output's Program is
+                // its own return, never this program block.
+                let return_pcm: Vec<&[f32]> = returns.iter().map(Vec::as_slice).collect();
                 router.feed_audio(
                     item.tick_index,
                     &block,
                     &feed_bus.input_tracks(),
+                    &return_pcm,
                     &mut dispatcher,
                 );
-            }
-            if audio_worker.is_none() {
-                return Err(PipelineError::Output {
-                    kind: "encode-audio",
-                    reason: "audio bus has no encoder".to_owned(),
-                });
             }
             // #152: discrete tracks, same tick, same sample budget (inv #3). The
             // per-track blocks are copied into the owned job; the encode runs on
@@ -11424,7 +11646,7 @@ fn consumer_main<D: WindowDelivery>(
                 Err(crate::rendition_workers::OfferRejection::Ended),
                 |worker| {
                     worker.offer_until(
-                        program_audio_job(&item, &block, tracks),
+                        program_audio_job(&item, &block, tracks, returns),
                         audio_deadline(
                             offer_deadline,
                             Instant::now(),
@@ -11596,6 +11818,17 @@ impl crate::rendition_workers::AudioEncodeWork for ProgramAudioWork {
                     })?,
             );
         }
+        for (index, samples) in job.returns.iter().enumerate() {
+            packets.append(
+                &mut self
+                    .encoder
+                    .encode_return_interleaved(index, samples, job.frames)
+                    .map_err(|e| PipelineError::Output {
+                        kind: "encode-audio-return",
+                        reason: e.to_string(),
+                    })?,
+            );
+        }
         Ok(packets)
     }
 
@@ -11660,6 +11893,66 @@ mod program_audio_rates_tests {
         let unused = ProgramAudioRates::new(128_000, 2, [None, None].into_iter());
         assert_eq!(unused.extra, Vec::<usize>::new());
     }
+}
+
+/// A configured exclusion set in its on-bus form: each `media_player` alias
+/// replaced by its player id (the channel its audio rides), sorted, unique.
+fn bus_exclusion_set(
+    set: Option<&[String]>,
+    aliases: &std::collections::HashMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut on_bus: Vec<String> = set?
+        .iter()
+        .map(|id| aliases.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .collect();
+    on_bus.sort();
+    on_bus.dedup();
+    Some(on_bus)
+}
+
+/// The program-shaped stage a binding's program slot reads, as an index into
+/// [`AudioRenditionEncoder::program_streams`]: stage 0 is the primary; the
+/// discrete tracks (`1..=tracks`) are not program-shaped.
+fn program_shaped_index(encoder: &AudioRenditionEncoder, stage: usize) -> Option<usize> {
+    let tracks = encoder.track_streams().len();
+    match stage {
+        0 => Some(0),
+        s if s > tracks => Some(s - tracks),
+        _ => None,
+    }
+}
+
+/// The AAC bit rate the program-shaped `stage` was opened at (#151 renditions
+/// and #1070 returns included). A routed output's private buses open at this
+/// rate so their stream matches the one the output reads (#1070 review F2).
+/// An unknown stage keeps the encoder's own rate.
+fn program_stage_bit_rate(encoder: &AudioRenditionEncoder, stage: usize) -> usize {
+    program_shaped_index(encoder, stage)
+        .and_then(|i| encoder.program_bit_rates().get(i).copied())
+        .unwrap_or(encoder.config().bit_rate)
+}
+
+/// The mix-minus return a binding's program `stage` is, if any (#1070).
+fn return_index(encoder: &AudioRenditionEncoder, stage: usize) -> Option<usize> {
+    let program = encoder.program_streams().len();
+    let first = program.checked_sub(encoder.return_count())?;
+    program_shaped_index(encoder, stage)
+        .and_then(|i| i.checked_sub(first))
+        .filter(|&i| i < encoder.return_count())
+}
+
+/// The distinct mix-minus exclusion sets (#1070) in first-declared order:
+/// return `i` of the bus and encoder is set `i`.
+fn distinct_return_sets<'a>(
+    per_output: impl Iterator<Item = &'a Option<Vec<String>>>,
+) -> Vec<Vec<String>> {
+    let mut sets: Vec<Vec<String>> = Vec::new();
+    for set in per_output.flatten() {
+        if !sets.contains(set) {
+            sets.push(set.clone());
+        }
+    }
+    sets
 }
 
 /// The opened program stream of dispatcher stage `stage`, from
@@ -17373,13 +17666,18 @@ fn declared_discrete_tracks(
 fn output_audio_selection(
     output: &Output,
     tracks: &[DeclaredTrack],
+    excluded: &[&str],
 ) -> multiview_output::AudioSelection {
     // `slots.audio`, when declared, is the output's selection (#342); the
     // resolution is shared with the control plane's cast-token authorization
     // (#418 review ABUSE-2), so both agree on what an output carries.
     // No selection resolves to the program only (the default).
     let names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
-    let (program, chosen) = output.carried_audio(&names);
+    let (program, mut chosen) = output.carried_audio(&names);
+    // #1070 review F3: a mix-minus return never carries a track fed by one of
+    // its excluded sources (`auto` omits it; an explicit one is refused at
+    // validation). Same rule as `MultiviewConfig::carried_audio`.
+    chosen.retain(|t| !excluded.contains(t));
     let slots = output.slots().map_or(&[][..], |s| s.audio.as_slice());
     multiview_output::AudioSelection {
         program,
@@ -17411,8 +17709,9 @@ fn output_audio_selection(
 fn cast_audio_selection(
     output: &Output,
     tracks: &[DeclaredTrack],
+    excluded: &[&str],
 ) -> (multiview_output::AudioSelection, Option<String>) {
-    let mut selection = output_audio_selection(output, tracks);
+    let mut selection = output_audio_selection(output, tracks, excluded);
     let slots = output.slots().map_or(&[][..], |s| s.audio.as_slice());
     for slot in slots.iter().skip(1) {
         let (Some(name), Some(language)) = (slot.track.as_deref(), slot.language.as_ref()) else {
@@ -17435,9 +17734,10 @@ fn cast_audio_selection(
 /// (matched by stable output id).
 fn apply_output_audio_selections(
     runnable: &mut [RunnableOutput],
-    outputs: &[Output],
+    config: &MultiviewConfig,
     tracks: &[DeclaredTrack],
 ) {
+    let outputs = &config.outputs;
     for r in runnable {
         let (id, sink) = match r {
             RunnableOutput::File { id, sink, .. }
@@ -17452,7 +17752,8 @@ fn apply_output_audio_selections(
                 ..
             } => {
                 if let Some(output) = outputs.iter().find(|o| o.id() == *id) {
-                    (*audio, *program_language) = cast_audio_selection(output, tracks);
+                    (*audio, *program_language) =
+                        cast_audio_selection(output, tracks, &config.excluded_tracks(output));
                 }
                 continue;
             }
@@ -17464,7 +17765,11 @@ fn apply_output_audio_selections(
             RunnableOutput::Aes67 { .. } => continue,
         };
         if let Some(output) = outputs.iter().find(|o| o.id() == id) {
-            sink.set_audio_selection(output_audio_selection(output, tracks));
+            sink.set_audio_selection(output_audio_selection(
+                output,
+                tracks,
+                &config.excluded_tracks(output),
+            ));
         }
     }
 }
@@ -22626,13 +22931,7 @@ fn open_and_stream(
     // The compressed passthrough tap (output-routing §12.5, #344 D2a): one
     // writer per connection, fed on the demux thread. Without a consumer it
     // costs one atomic load per video packet; it never blocks this thread.
-    let tap = plan.tap.clone();
-    let tap_origin = Arc::clone(&plan.output_origin);
-    let open_tap = move |input: &ffmpeg::format::context::Input, stream_index| {
-        tap_writer_for(tap.as_ref()?, &tap_origin, input, stream_index)
-    };
-    let tapped = plan.tap.clone();
-    let mut tap_writer = open_tap(&input, stream_index);
+    let mut tap_writer = tap_writer_for(plan, &input, stream_index, declared_fps);
     let mut managed = if plan.live {
         live_playout::Worker::selected(&plan.id, hls_fetcher.as_ref(), declared_fps)
     } else {
@@ -22640,28 +22939,11 @@ fn open_and_stream(
     };
     let track_arrival = managed.is_some();
     let live = plan.live;
-    let mut picture = PictureFollower::new(MovedPicture::beside(
-        &multiview_ffmpeg::program_streams(&input),
-        stream_index,
-    ));
-    let mut ours = stream_index;
-    let opened_with = input.streams().count();
+    let mut moved = MovedPicture::beside(&multiview_ffmpeg::program_streams(&input), stream_index);
     let reader = spawn_packet_reader(
         &plan.id,
         READ_AHEAD_PACKETS,
         move || {
-            if let Some((arrival, packet, first)) = picture.next_held() {
-                video_fence = video_fence.saturating_add(1);
-                if let (Some(writer), Some(bytes)) = (tap_writer.as_mut(), packet.data()) {
-                    writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
-                }
-                return Some(ReadItem::Packet(RoutedPacket {
-                    fence: video_fence,
-                    arrival: track_arrival.then_some(arrival),
-                    packet,
-                    moved: first,
-                }));
-            }
             let mut packet = ffmpeg::codec::packet::Packet::empty();
             match packet.read(&mut input) {
                 Err(ffmpeg::Error::Other { errno })
@@ -22678,55 +22960,24 @@ fn open_and_stream(
                     std::thread::sleep(Duration::from_millis(2));
                     None
                 }
-                Ok(()) if packet.stream() == ours || Some(packet.stream()) == sub_index => {
+                Ok(()) if packet.stream() == stream_index || Some(packet.stream()) == sub_index => {
                     last_device_frame = Instant::now();
-                    if packet.stream() == ours {
-                        picture.ours();
+                    if packet.stream() == stream_index {
+                        moved.ours();
                         video_fence = video_fence.saturating_add(1);
                         if let (Some(writer), Some(bytes)) = (tap_writer.as_mut(), packet.data()) {
                             writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
                         }
                     }
-                    Some(ReadItem::Packet(RoutedPacket {
-                        fence: video_fence,
-                        arrival: track_arrival.then_some(last_device_frame),
+                    Some(ReadItem::Packet((
+                        video_fence,
+                        track_arrival.then_some(last_device_frame),
                         packet,
-                        moved: false,
-                    }))
+                    )))
                 }
                 Ok(()) => {
-                    if live && is_video(&input, &packet) {
-                        let index = packet.stream();
-                        let at = packet_time(&input, &packet);
-                        // Only a new connection chooses a caption track, reads
-                        // metadata streams that appeared since, and reads all a
-                        // passthrough output must know about what it copies.
-                        let copied = || tapped.as_ref().is_some_and(|t| t.tap().has_consumers());
-                        let same = || {
-                            sub_index.is_none()
-                                && !copied()
-                                && !side_stream_since(&input, opened_with)
-                                && same_kind(&input, ours, index)
-                        };
-                        let (key, size) = (packet.is_key(), packet.size());
-                        let held = (Instant::now(), packet);
-                        match picture.other(index, at, key, size, held, same) {
-                            Moved::NotYet => {}
-                            Moved::Follow => {
-                                tracing::info!(
-                                    source = %journal_source,
-                                    from = ours,
-                                    to = index,
-                                    "the picture moved to another stream; following it"
-                                );
-                                ours = index;
-                                tap_writer = open_tap(&input, index);
-                            }
-                            Moved::Reconnect => {
-                                return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
-                            }
-                        }
-                        return None;
+                    if live && moved.other(&input, &packet) {
+                        return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
                     }
                     if let Some(&(kind, tb, pid)) = metadata_streams.get(&packet.stream()) {
                         if let Some(bytes) = packet.data() {
@@ -22751,7 +23002,7 @@ fn open_and_stream(
                 Err(other) => Some(ReadItem::Error(other.to_string())),
             }
         },
-        |routed| routed.packet.size(),
+        |(_, _, packet)| packet.size(),
     )?;
     // A live source queues about a segment before pacing starts (see
     // `LIVE_PREBUFFER`); a file/VOD starts at once.
@@ -22760,14 +23011,14 @@ fn open_and_stream(
         let tb_den = i128::from(time_base.den);
         prebuffer(
             &reader,
-            |RoutedPacket { packet: p, .. }| {
-                if Some(p.stream()) == sub_index || tb_den <= 0 {
+            |(_, _, p)| {
+                if p.stream() != stream_index || tb_den <= 0 {
                     return None;
                 }
                 let ts = p.pts().or_else(|| p.dts())?;
                 i64::try_from(i128::from(ts) * 1_000_000_000 * tb_num / tb_den).ok()
             },
-            |routed| routed.packet.size(),
+            |(_, _, packet)| packet.size(),
             LIVE_PREBUFFER,
             LIVE_PREBUFFER_DEADLINE,
             stop,
@@ -22778,7 +23029,7 @@ fn open_and_stream(
 
     if let Some(worker) = managed.as_mut() {
         worker.prebuffer(pending.iter().filter_map(|item| match item {
-            ReadItem::Packet(RoutedPacket { packet: p, .. }) if Some(p.stream()) != sub_index => {
+            ReadItem::Packet((_, _, p)) if p.stream() == stream_index => {
                 ticks_to_ns(p.pts().or_else(|| p.dts())?, time_base)
             }
             _ => None,
@@ -22792,9 +23043,6 @@ fn open_and_stream(
     let mut carried = std::collections::VecDeque::new();
     let mut skip = SkipThrough::default();
     let mut last_raw_pts: Option<i64> = None;
-    // After the picture moved to another stream: how many frames of the old one
-    // are still to come.
-    let mut old_frames: Option<usize> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
@@ -22805,9 +23053,6 @@ fn open_and_stream(
                 .receive_frame_with_cuda(|surface| surface)
                 .map_err(|e| e.to_string())?,
         } {
-            if starts_new_stream(&mut old_frames) {
-                normalizer.mark_discontinuity();
-            }
             if skip.drops(decoded.raw_pts) {
                 continue;
             }
@@ -23018,22 +23263,12 @@ fn open_and_stream(
             continue;
         };
         match item {
-            ReadItem::Packet(RoutedPacket {
-                fence,
-                arrival,
-                packet,
-                moved,
-            }) => {
-                let of_picture = Some(packet.stream()) != sub_index;
-                if of_picture {
+            ReadItem::Packet((fence, arrival, packet)) => {
+                if packet.stream() == stream_index {
                     if let (Some(worker), Some(arrival)) = (managed.as_mut(), arrival) {
                         worker.arrivals.submit(packet.pts(), arrival);
                     }
                     packet_gate.submitted(fence, packet.pts());
-                    if moved {
-                        let left = decoder.start_stream(&packet);
-                        old_frames = Some(left.map_err(|e| e.to_string())?);
-                    }
                     decoder.send_packet(&packet).map_err(|e| e.to_string())?;
                     if let Some(driver) = display.as_mut() {
                         driver.on_packet(&packet);
@@ -23795,11 +24030,12 @@ fn heartbeat_player_hold(
 /// the run's monotonic time source (wait-free); before a run seeds the writer
 /// skips packets (counted), so a passthrough clock never sees a mixed base.
 fn tap_writer_for(
-    tap: &Arc<crate::passthrough_tap::SourceTap>,
-    origin: &crate::timing_status::EpochAnchorSlot,
+    plan: &IngestPlan,
     input: &ffmpeg::format::context::Input,
     stream_index: usize,
+    declared_fps: Rational,
 ) -> Option<crate::passthrough_tap::TapWriter> {
+    let tap = plan.tap.as_ref()?;
     let stream = input.stream(stream_index)?;
     let params = stream.parameters();
     let (codec, framing) = multiview_ffmpeg::stream_framing(&params)?;
@@ -23808,7 +24044,7 @@ fn tap_writer_for(
         codec,
         framing,
         time_base: multiview_ffmpeg::from_ff_rational(stream.time_base()),
-        frame_rate: multiview_ffmpeg::from_ff_rational(stream.avg_frame_rate()),
+        frame_rate: declared_fps,
         profile: facts.profile,
         level: facts.level,
         width: facts.width,
@@ -23822,7 +24058,7 @@ fn tap_writer_for(
         extradata: facts.extradata,
         extradata_oversize: facts.extradata_oversize,
     };
-    let origin = Arc::clone(origin);
+    let origin = Arc::clone(&plan.output_origin);
     let now_ns = Box::new(move || {
         origin
             .load()
@@ -24119,8 +24355,8 @@ impl PtsWallClock {
 
 /// Notices when a live stream stops sending the picture on the video stream it
 /// opened with and sends it on another, as an ad break with its own PIDs does
-/// (#734). [`PictureFollower`] then carries on with that stream, or ends the
-/// connection so the reconnect opens it.
+/// (#734). The decoder, scaler and timeline are all bound to one stream, so the
+/// connection ends and the reconnect opens the stream that is there.
 #[derive(Debug, Default)]
 struct MovedPicture {
     /// Media time other video streams have sent since ours last did, in ns.
@@ -24166,6 +24402,26 @@ impl MovedPicture {
         self.last.clear();
     }
 
+    /// A packet of another stream arrived: whether the picture has moved.
+    fn other(
+        &mut self,
+        input: &ffmpeg::format::context::Input,
+        packet: &ffmpeg::codec::packet::Packet,
+    ) -> bool {
+        let Some(stream) = input
+            .stream(packet.stream())
+            .filter(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
+        else {
+            return false;
+        };
+        let time_base = multiview_ffmpeg::from_ff_rational(stream.time_base());
+        packet
+            .dts()
+            .or_else(|| packet.pts())
+            .and_then(|ticks| ticks_to_ns(ticks, time_base))
+            .is_some_and(|at| self.video(packet.stream(), at))
+    }
+
     /// Another video stream reached `at_ns`: whether the picture has moved.
     fn video(&mut self, index: usize, at_ns: i64) -> bool {
         if self.others.contains(&index) {
@@ -24182,181 +24438,6 @@ impl MovedPicture {
         }
         self.span_ns >= Self::AFTER_NS
     }
-}
-
-/// A packet on its way from the read-ahead thread to the decode loop.
-struct RoutedPacket {
-    /// Video packets read up to and including this one.
-    fence: u64,
-    /// When it was read, for a source that tracks arrivals.
-    arrival: Option<Instant>,
-    packet: ffmpeg::codec::packet::Packet,
-    /// The first of another video stream than the ones before it.
-    moved: bool,
-}
-
-/// What a packet of another video stream means for ours.
-#[derive(Debug, PartialEq, Eq)]
-enum Moved {
-    /// Ours may still come back.
-    NotYet,
-    /// The picture is on that stream now: its packets so far come from
-    /// [`PictureFollower::next_held`].
-    Follow,
-    /// The picture is on another stream, and only a new connection can show it.
-    Reconnect,
-}
-
-/// Follows the picture onto another video stream of the same connection (#734).
-///
-/// Until it is certain that ours stopped, the packets of the other stream are
-/// held from its first keyframe on. Then they are handed out, so nothing after
-/// that keyframe is lost. A live source is read ahead of the picture on screen,
-/// so the wait does not show.
-struct PictureFollower<P> {
-    watch: MovedPicture,
-    held: std::collections::VecDeque<P>,
-    bytes: usize,
-    /// More came than may be held.
-    overflowed: bool,
-    /// The held packets are the picture now.
-    following: bool,
-    /// The next one handed out is the first of its stream.
-    first: bool,
-}
-
-impl<P> PictureFollower<P> {
-    /// Well over [`MovedPicture::AFTER_NS`] at any usual bit rate.
-    const MAX_BYTES: usize = 32 * 1024 * 1024;
-
-    fn new(watch: MovedPicture) -> Self {
-        Self {
-            watch,
-            held: std::collections::VecDeque::new(),
-            bytes: 0,
-            overflowed: false,
-            following: false,
-            first: false,
-        }
-    }
-
-    /// Our own video stream sent a packet.
-    fn ours(&mut self) {
-        self.watch.ours();
-        self.held.clear();
-        self.bytes = 0;
-        self.overflowed = false;
-    }
-
-    /// Video stream `index`, not ours, sent `packet` of `size` bytes, which ends
-    /// at `at_ns`. `same` says whether the decode loop can carry on with it.
-    fn other(
-        &mut self,
-        index: usize,
-        at_ns: Option<i64>,
-        key: bool,
-        size: usize,
-        packet: P,
-        same: impl FnOnce() -> bool,
-    ) -> Moved {
-        if self.watch.others.contains(&index) {
-            return Moved::NotYet;
-        }
-        if key || !self.held.is_empty() {
-            self.bytes = self.bytes.saturating_add(size);
-            if self.bytes > Self::MAX_BYTES {
-                self.overflowed = true;
-                self.held.clear();
-            }
-            if !self.overflowed {
-                self.held.push_back(packet);
-            }
-        }
-        if !at_ns.is_some_and(|at| self.watch.video(index, at)) {
-            return Moved::NotYet;
-        }
-        // Two other streams at once: which one is ours is for a new connection.
-        let only = matches!(self.watch.last.as_slice(), [(one, _)] if *one == index);
-        if !only || self.held.is_empty() || !same() {
-            return Moved::Reconnect;
-        }
-        self.watch.ours();
-        self.bytes = 0;
-        self.following = true;
-        self.first = true;
-        Moved::Follow
-    }
-}
-
-impl PictureFollower<(Instant, ffmpeg::codec::packet::Packet)> {
-    /// The next held packet of the stream just followed, when it was read, and
-    /// whether it is the first.
-    fn next_held(&mut self) -> Option<(Instant, ffmpeg::codec::packet::Packet, bool)> {
-        if !self.following {
-            return None;
-        }
-        let next = self.held.pop_front();
-        self.following = next.is_some();
-        let (arrival, packet) = next?;
-        Some((arrival, packet, std::mem::take(&mut self.first)))
-    }
-}
-
-/// Whether the frame about to be shown is the first of another stream, on a clock
-/// of its own. `old_frames` counts the frames of the old stream still before it.
-fn starts_new_stream(old_frames: &mut Option<usize>) -> bool {
-    match old_frames.take() {
-        Some(0) => true,
-        left => {
-            *old_frames = left.map(|left| left.saturating_sub(1));
-            false
-        }
-    }
-}
-
-/// Whether `packet` is of a video stream.
-fn is_video(
-    input: &ffmpeg::format::context::Input,
-    packet: &ffmpeg::codec::packet::Packet,
-) -> bool {
-    input
-        .stream(packet.stream())
-        .is_some_and(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
-}
-
-/// The time of `packet` in ns, if it has one.
-fn packet_time(
-    input: &ffmpeg::format::context::Input,
-    packet: &ffmpeg::codec::packet::Packet,
-) -> Option<i64> {
-    let time_base = multiview_ffmpeg::from_ff_rational(input.stream(packet.stream())?.time_base());
-    ticks_to_ns(packet.dts().or_else(|| packet.pts())?, time_base)
-}
-
-/// Whether a caption or metadata stream appeared after the first `opened_with`.
-fn side_stream_since(input: &ffmpeg::format::context::Input, opened_with: usize) -> bool {
-    input.streams().skip(opened_with).any(|stream| {
-        let parameters = stream.parameters();
-        parameters.medium() == ffmpeg::media::Type::Subtitle
-            || matches!(
-                parameters.id(),
-                ffmpeg::codec::Id::SCTE_35 | ffmpeg::codec::Id::TIMED_ID3
-            )
-    })
-}
-
-/// Whether the decode loop of video stream `ours` can take the packets of
-/// `theirs`: the same clock rate and codec, one whose packets describe the
-/// picture themselves.
-fn same_kind(input: &ffmpeg::format::context::Input, ours: usize, theirs: usize) -> bool {
-    let (Some(a), Some(b)) = (input.stream(ours), input.stream(theirs)) else {
-        return false;
-    };
-    a.time_base() == b.time_base()
-        && a.parameters().id() == b.parameters().id()
-        && [a, b]
-            .iter()
-            .all(|stream| multiview_ffmpeg::in_band_headers(&stream.parameters()))
 }
 
 /// Packets a source's read-ahead queue holds (video + routed subtitle packets
@@ -28244,94 +28325,6 @@ mod eng2_timeline_tests {
             let mut moved = super::MovedPicture::beside(&programs, 0);
             let noticed = frames(0).position(|at| moved.video(index, at));
             assert_eq!(noticed, expected, "stream {index}");
-        }
-    }
-
-    /// #734: the packets of the stream the picture moved to are handed out from
-    /// its first keyframe, once it is certain, and none is lost after that.
-    #[test]
-    fn a_picture_that_moved_is_followed_from_its_first_keyframe() {
-        use super::{Moved, MovedPicture, PictureFollower};
-        const MS: i64 = 1_000_000;
-        // One stream at 25 fps with a keyframe each second, from frame 5 on.
-        let run = |follower: &mut PictureFollower<i64>, size: usize, same: bool| {
-            (0..200)
-                .find_map(|n| {
-                    let at = Some(n * 40 * MS);
-                    match follower.other(3, at, n % 25 == 5, size, n, || same) {
-                        Moved::NotYet => None,
-                        end => Some((n, end)),
-                    }
-                })
-                .expect("the move is noticed")
-        };
-        let new = || PictureFollower::new(MovedPicture::default());
-
-        let mut follower = new();
-        assert_eq!(run(&mut follower, 1_000, true), (100, Moved::Follow));
-        assert!(follower.following && follower.first);
-        assert_eq!(follower.held, (5..=100).collect::<Vec<_>>());
-
-        // A stream the decoder cannot carry on with, or more than may be held.
-        assert_eq!(run(&mut new(), 1_000, false), (100, Moved::Reconnect));
-        let mut follower = new();
-        assert_eq!(run(&mut follower, 1 << 20, true), (100, Moved::Reconnect));
-        assert!(follower.held.is_empty());
-
-        // Ours came back: nothing of the other stream is kept.
-        let mut follower = new();
-        for n in 0..50 {
-            let moved = follower.other(3, Some(n * 40 * MS), n == 0, 1_000, n, || true);
-            assert_eq!(moved, Moved::NotYet);
-        }
-        follower.ours();
-        assert!(follower.held.is_empty() && !follower.following);
-
-        // Two other streams at once, and another channel of the multiplex.
-        let mut follower = new();
-        let mut end = Moved::NotYet;
-        for n in 0..200 {
-            for index in [3, 4] {
-                if end == Moved::NotYet {
-                    end = follower.other(index, Some(n * 40 * MS), true, 1_000, n, || true);
-                }
-            }
-        }
-        assert_eq!(end, Moved::Reconnect);
-        let programs = [vec![0, 1], vec![3, 4]];
-        let mut follower = PictureFollower::new(MovedPicture::beside(&programs, 0));
-        for n in 0..500 {
-            let moved = follower.other(3, Some(n * 40 * MS), true, 1_000, n, || true);
-            assert_eq!(moved, Moved::NotYet);
-        }
-        assert!(follower.held.is_empty());
-    }
-
-    /// #734: the stream the picture moved to has its own clock. A small step
-    /// between the two is no pause and no repeat, like a large one.
-    #[test]
-    fn a_picture_that_moved_continues_whatever_the_new_clock_says() {
-        const FRAME: i64 = 3_600;
-        let cadence = Rational::new(25, 1);
-        for step in [-9 * 90_000, -FRAME, 5 * 90_000, 9_000 * 90_000] {
-            let mut normalizer =
-                PtsNormalizer::new(WrapBits::Mpeg33, Rational::new(1, 90_000), cadence);
-            let mut old_frames = None;
-            let mut shown = Vec::new();
-            // Ten frames of ours, of which three come out after the move.
-            for n in 0..20_i64 {
-                if n == 7 {
-                    old_frames = Some(3);
-                }
-                let raw = 1_000_000 + n * FRAME + if n < 10 { 0 } else { step };
-                if super::starts_new_stream(&mut old_frames) {
-                    normalizer.mark_discontinuity();
-                }
-                let at = timeline_pts(&mut normalizer, MediaTime::ZERO, Some(raw), MediaTime::ZERO);
-                shown.push(at.as_nanos());
-            }
-            let expected: Vec<i64> = (0..20).map(|n| n * 40_000_000).collect();
-            assert_eq!(shown, expected, "a step of {step} ticks");
         }
     }
 
@@ -37411,6 +37404,54 @@ mod media_url_for_log_tests {
     }
 }
 
+#[cfg(all(test, feature = "ffmpeg"))]
+mod program_stage_bit_rate_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{program_stage_bit_rate, return_index, AudioRenditionEncoder};
+
+    /// #1070 review F2: stages are [program, track 1, rendition 64k, return].
+    /// Each program-shaped stage reports the rate it was opened at, a return
+    /// reports the primary's (it opens at it) and is identified as return 0;
+    /// a discrete track is no program stage.
+    #[test]
+    fn every_program_shaped_stage_reports_its_own_rate_and_kind() {
+        let config = multiview_output::AudioEncodeConfig::aac(48_000, 2, 128_000);
+        let mut encoder = AudioRenditionEncoder::new(&config).unwrap();
+        encoder.open_tracks(1).unwrap();
+        encoder.open_program_renditions(&[64_000]).unwrap();
+        encoder.open_program_returns(1).unwrap();
+        assert_eq!(program_stage_bit_rate(&encoder, 0), 128_000);
+        assert_eq!(program_stage_bit_rate(&encoder, 2), 64_000);
+        assert_eq!(program_stage_bit_rate(&encoder, 3), 128_000);
+        // The review's question: the former `bit_rates[stage - tracks]`
+        // lookup indexed the same list, so a return got its own (primary)
+        // rate, not by a fallback. Recorded so the two never diverge.
+        let rates = encoder.program_bit_rates();
+        assert_eq!(rates, vec![128_000, 64_000, 128_000]);
+        for stage in [2_usize, 3] {
+            assert_eq!(
+                rates.get(stage - 1).copied(),
+                Some(program_stage_bit_rate(&encoder, stage))
+            );
+        }
+        assert_eq!(return_index(&encoder, 3), Some(0));
+        for stage in [0, 1, 2, 4] {
+            assert_eq!(return_index(&encoder, stage), None, "stage {stage}");
+        }
+        // The stage it reads and the private bus opened at its rate share
+        // one AudioSpecificConfig (a move needs it byte for byte).
+        let program_asc = encoder.codec_params().codec_config_bytes();
+        let return_params = &encoder.program_streams()[2].0;
+        assert_eq!(return_params.codec_config_bytes(), program_asc);
+        let private = AudioRenditionEncoder::new(&multiview_output::AudioEncodeConfig {
+            bit_rate: program_stage_bit_rate(&encoder, 3),
+            ..config
+        })
+        .unwrap();
+        assert_eq!(private.codec_params().codec_config_bytes(), program_asc);
+    }
+}
+
 #[cfg(test)]
 mod audio_slot_name_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -37437,19 +37478,33 @@ mod audio_slot_name_tests {
         let out = output(
             r#"[{"language":"en","name":"Main mix"},{"track":"eng","language":"en","name":"Commentary"}]"#,
         );
-        let (sel, _) = cast_audio_selection(&out, &tracks());
+        let (sel, _) = cast_audio_selection(&out, &tracks(), &[]);
         assert_eq!(sel.program_name.as_deref(), Some("Main mix"));
         assert_eq!(sel.tracks[0].title.as_deref(), Some("Commentary"));
         // Plain HLS resolves the same names.
-        let hls = output_audio_selection(&out, &tracks());
+        let hls = output_audio_selection(&out, &tracks(), &[]);
         assert_eq!(hls.program_name.as_deref(), Some("Main mix"));
         assert_eq!(hls.tracks[0].title.as_deref(), Some("Commentary"));
+    }
+
+    /// #1070 review F3: a return's muxer never opens a track fed by one of
+    /// its excluded sources, even under `auto`.
+    #[test]
+    fn a_return_never_opens_an_excluded_sources_track() {
+        let out: Output = serde_json::from_str(
+            r#"{"kind":"hls","id":"r","path":"/tmp/r/index.m3u8","codec":"h264","segment_ms":1000,"audio":{"mode":"auto","exclude":["a"]}}"#,
+        )
+        .unwrap();
+        let open = output_audio_selection(&out, &tracks(), &["eng"]);
+        assert!(open.program);
+        assert!(open.tracks.is_empty(), "excluded track opened");
+        assert_eq!(output_audio_selection(&out, &tracks(), &[]).tracks.len(), 1);
     }
 
     #[test]
     fn absent_names_fall_back_to_existing_behaviour() {
         let out = output(r#"[{"language":"en"},{"track":"eng"}]"#);
-        let (sel, _) = cast_audio_selection(&out, &tracks());
+        let (sel, _) = cast_audio_selection(&out, &tracks(), &[]);
         assert_eq!(sel.program_name, None);
         assert_eq!(sel.tracks[0].title.as_deref(), Some("Route title"));
     }
@@ -37695,3 +37750,7 @@ mod follower_state_tests {
         assert_eq!(f.observe(true, 701 + FOLLOWER_GRACE_TICKS), None);
     }
 }
+
+#[cfg(all(test, feature = "moq-output", feature = "gpl-codecs"))]
+#[path = "mix_minus_pipeline_tests.rs"]
+mod mix_minus_pipeline_tests;

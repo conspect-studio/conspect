@@ -1873,6 +1873,66 @@ impl MultiviewConfig {
             routing.validate(&source_ids, &selectable)?;
         }
 
+        // Mix-minus returns (#1070): every excluded id is a declared source and
+        // the distinct exclusion sets stay bounded. (`audio` with `slots.audio`
+        // is already refused by `validate_outputs`.)
+        let source_ids: Vec<&str> = self.sources.iter().map(|s| s.id.as_str()).collect();
+        let mut returns: Vec<Vec<String>> = Vec::new();
+        for output in &self.outputs {
+            let Some(declared) = output.audio() else {
+                continue;
+            };
+            declared.validate_exclude(&output.label(), &source_ids)?;
+            let Some(set) = declared.exclusion_set() else {
+                continue;
+            };
+            // Review F5: only an output whose programme audio is the encoded
+            // programme slot can carry a return. `webrtc` / `whip_push` carry
+            // no audio stream yet; NDI, AES67 and a display head read the
+            // programme PCM directly. Refused rather than silently ignored.
+            let unsupported = match output {
+                Output::Webrtc { .. } => Some("webrtc"),
+                Output::WhipPush { .. } => Some("whip_push"),
+                Output::Ndi { .. } => Some("ndi"),
+                Output::Aes67 { .. } => Some("aes67"),
+                Output::Display { .. } => Some("display"),
+                _ => None,
+            };
+            if let Some(kind) = unsupported {
+                return Err(ConfigError::Validation(format!(
+                    "output {:?}: a {kind} output cannot carry a mix-minus return (`exclude`); \
+                     use an hls, ll_hls, srt, rist, rtmp, rtsp_server or cast output and \
+                     its MoQ or WHEP preview (/api/v1/preview/outputs/{{id}}/moq, .../whep)",
+                    output.label()
+                )));
+            }
+            // Review F3: a return never carries an excluded source by its
+            // discrete track. An explicit `tracks` selection of one is refused
+            // (`auto` omits it, see [`Self::carried_audio`]).
+            if declared.mode == OutputAudioMode::Tracks {
+                for track in self.excluded_tracks(output) {
+                    if declared.tracks.iter().any(|t| t == track) {
+                        let source = self.track_excluded_by(output, track).unwrap_or_default();
+                        return Err(ConfigError::Validation(format!(
+                            "output {:?}: audio track {track:?} carries excluded source \
+                             {source:?}; a mix-minus return cannot deliver it",
+                            output.label()
+                        )));
+                    }
+                }
+            }
+            if !returns.contains(&set) {
+                returns.push(set);
+            }
+            if returns.len() > audio::MAX_MIX_MINUS_RETURNS {
+                return Err(ConfigError::Validation(format!(
+                    "output {:?}: more than {} distinct audio `exclude` sets",
+                    output.label(),
+                    audio::MAX_MIX_MINUS_RETURNS
+                )));
+            }
+        }
+
         for output in &self.outputs {
             // `slots.audio`, when declared, is the output's selection (#342).
             if let Some(selection) = output.effective_audio().as_ref() {
@@ -1888,6 +1948,74 @@ impl MultiviewConfig {
         }
 
         Ok(())
+    }
+
+    /// The player strip a source id rides the program bus under: a
+    /// `media_player` source rides as its player (ADR-M012); any other id is
+    /// itself.
+    fn audio_strip<'a>(&'a self, id: &'a str) -> &'a str {
+        self.sources
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| match &s.kind {
+                SourceKind::MediaPlayer { player } => Some(player.as_str()),
+                _ => None,
+            })
+            .unwrap_or(id)
+    }
+
+    /// The excluded source (as declared in `exclude`) feeding discrete
+    /// `track` of `output`, compared on the bus strip so an alias of the same
+    /// player matches; `None` when the track is fed by no excluded source.
+    fn track_excluded_by(&self, output: &Output, track: &str) -> Option<String> {
+        let exclude = &output.audio()?.exclude;
+        let routes = self.audio.as_ref()?.routes.as_slice();
+        routes
+            .iter()
+            .filter(|r| r.target_track.as_deref() == Some(track))
+            .find_map(|r| {
+                let strip = self.audio_strip(&r.input_id);
+                exclude
+                    .iter()
+                    .find(|x| self.audio_strip(x) == strip)
+                    .cloned()
+            })
+    }
+
+    /// The declared discrete tracks a mix-minus return `output` must never
+    /// carry (#1070 review F3): those fed by one of its excluded sources,
+    /// aliases resolved. Empty for an output without `exclude`.
+    #[must_use]
+    pub fn excluded_tracks(&self, output: &Output) -> Vec<&str> {
+        let Some(routing) = self.audio.as_ref() else {
+            return Vec::new();
+        };
+        if output.audio().is_none_or(|a| a.exclude.is_empty()) {
+            return Vec::new();
+        }
+        let mut tracks: Vec<&str> = Vec::new();
+        for route in &routing.routes {
+            if let Some(track) = route.target_track.as_deref() {
+                if !tracks.contains(&track) && self.track_excluded_by(output, track).is_some() {
+                    tracks.push(track);
+                }
+            }
+        }
+        tracks
+    }
+
+    /// [`Output::carried_audio`] with the mix-minus rule applied: a track
+    /// fed by one of the output's excluded sources is never carried (it is
+    /// refused when listed explicitly, so this only omits it from `auto`).
+    /// The single answer the engine and the control plane use.
+    #[must_use]
+    pub fn carried_audio<'a>(&self, output: &Output, declared: &[&'a str]) -> (bool, Vec<&'a str>) {
+        let (program, mut tracks) = output.carried_audio(declared);
+        let excluded = self.excluded_tracks(output);
+        if !excluded.is_empty() {
+            tracks.retain(|t| !excluded.contains(t));
+        }
+        (program, tracks)
     }
 
     /// The document-wide **selectable audio tracks**: the program bus (always

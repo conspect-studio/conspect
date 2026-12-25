@@ -23702,6 +23702,13 @@
           "mode"
         ],
         "properties": {
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Mix-minus return: declared source ids this output's program leaves out\n(at most 8 distinct sets per document; needs the program bus; not with\n`slots.audio`). Omitted or empty = the ordinary program."
+          },
           "mode": {
             "$ref": "#/components/schemas/OutputAudioModeDoc",
             "description": "`auto` (program + every declared track), `program` (mixed bus) or\n`tracks` (explicit selection)."
@@ -28640,7 +28647,7 @@
               "integer",
               "null"
             ],
-            "description": "The session limit (whole-system principals only).",
+            "description": "Sampled GPU encoder ceiling, if the driver reported one. Not a cap.",
             "minimum": 0
           }
         }

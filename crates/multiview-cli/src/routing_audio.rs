@@ -466,6 +466,17 @@ struct OutputAudio {
     delay: SourceDelay,
     /// A cast HEVC follower: carries its parent's audio, never its own.
     inert: bool,
+    /// #1070: a mix-minus return output. Its program is return `index`
+    /// (the PCM its own return stage encodes), and every strip in
+    /// `excluded` (bus strip ids, aliases resolved) is silence on every
+    /// route. Such an output never shares a steady encoder.
+    mix_minus: Option<MixMinus>,
+}
+
+/// A mix-minus return output's audio identity (#1070 review F1).
+struct MixMinus {
+    index: usize,
+    excluded: Vec<String>,
 }
 
 struct Retry {
@@ -608,7 +619,11 @@ struct Staged {
 /// One tick's PCM inputs, shared by every bus `feed` feeds.
 #[derive(Clone, Copy)]
 struct FeedCtx<'a> {
-    program: &'a AudioBlock,
+    /// The program PCM this output's Program choice reads: the shared
+    /// program block, or a mix-minus output's own return.
+    program: &'a [f32],
+    /// Bus strips this output must never carry (a mix-minus return's).
+    excluded: &'a [String],
     inputs: &'a [(&'a str, &'a AudioBlock)],
     aliases: &'a HashMap<String, String>,
     preview: Option<&'a str>,
@@ -627,6 +642,7 @@ impl FeedCtx<'_> {
             out,
             source,
             self.program,
+            self.excluded,
             self.inputs,
             self.aliases,
             self.preview,
@@ -828,6 +844,7 @@ impl RoutedAudio {
                     watch: None,
                     delay: SourceDelay::default(),
                     inert: false,
+                    mix_minus: None,
                 })
                 .collect(),
             config,
@@ -845,6 +862,16 @@ impl RoutedAudio {
             worker_hook: None,
             #[cfg(test)]
             encode_error: None,
+        }
+    }
+
+    /// Mark `output` as mix-minus return `index` leaving out the bus strips
+    /// `excluded` (#1070): its Program reads that return's PCM and an
+    /// excluded strip is silence on every choice (Source, Preview, Track,
+    /// Follow), so no route delivers it.
+    pub(crate) fn set_mix_minus(&mut self, output: usize, index: usize, excluded: Vec<String>) {
+        if let Some(o) = self.outputs.get_mut(output) {
+            o.mix_minus = Some(MixMinus { index, excluded });
         }
     }
 
@@ -2070,6 +2097,7 @@ impl RoutedAudio {
         tick: u64,
         program: &AudioBlock,
         inputs: &[(&str, &AudioBlock)],
+        returns: &[&[f32]],
         dispatcher: &mut RenditionDispatcher,
     ) {
         self.feed_tick = tick;
@@ -2091,7 +2119,8 @@ impl RoutedAudio {
         let aliases = self.aliases.as_ref().map(|load| load()).unwrap_or_default();
         let gain = Arc::clone(&self.route_gain);
         let ctx = FeedCtx {
-            program,
+            program: program.interleaved(),
+            excluded: &[],
             inputs,
             aliases: &aliases,
             preview: preview.as_deref(),
@@ -2114,17 +2143,61 @@ impl RoutedAudio {
         for key in failed_steady {
             self.fail_steady(key, dispatcher);
         }
-        self.feed_private(&ctx, dispatcher);
+        self.feed_private(&ctx, returns, dispatcher);
         self.settle(dispatcher);
         self.finish_retries(dispatcher);
         self.share_settled(dispatcher);
     }
 
-    fn feed_private(&mut self, ctx: &FeedCtx<'_>, dispatcher: &mut RenditionDispatcher) {
+    /// One tick of silence when some return output's PCM is missing or
+    /// short (it fails closed to silence, never to the program); else empty.
+    fn return_silence(&self, ctx: &FeedCtx<'_>, returns: &[&[f32]]) -> Vec<f32> {
+        let needed = self.outputs.iter().any(|o| {
+            o.mix_minus.as_ref().is_some_and(|m| {
+                returns
+                    .get(m.index)
+                    .is_none_or(|pcm| pcm.len() != ctx.program.len())
+            })
+        });
+        if needed {
+            vec![0.0; ctx.program.len()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn feed_private(
+        &mut self,
+        ctx: &FeedCtx<'_>,
+        returns: &[&[f32]],
+        dispatcher: &mut RenditionDispatcher,
+    ) {
         let mut failed = Vec::new();
         let mut refused = Vec::new();
         let mut staged_failed = Vec::new();
+        // A return whose PCM is missing or short fails closed to silence,
+        // never to the program (#1070 review F1).
+        let silence = self.return_silence(ctx, returns);
         for (output, o) in self.outputs.iter_mut().enumerate() {
+            // Only a return output with a live bus clones its (at most a few
+            // ids) exclusion; every other output reads the shared context.
+            let excluded: Vec<String>;
+            let own;
+            let ctx = if let Some(m) = o
+                .mix_minus
+                .as_ref()
+                .filter(|_| o.bus.is_some() || o.staged.is_some())
+            {
+                excluded = m.excluded.clone();
+                own = FeedCtx {
+                    program: return_pcm(m, ctx, returns, &silence),
+                    excluded: &excluded,
+                    ..*ctx
+                };
+                &own
+            } else {
+                ctx
+            };
             // Audio by source time (#344 D2b): a passthrough output's own
             // source is read `d` ticks back from its bounded ring.
             let delayed = Self::delay_source(o, ctx.inputs, ctx.block_start, &mut self.counters);
@@ -2495,7 +2568,10 @@ impl RoutedAudio {
     /// not the original output's dispatcher subscription.
     fn share_settled(&mut self, dispatcher: &mut RenditionDispatcher) {
         let eligible = |o: &OutputAudio, b: &PrivateBus| {
-            b.bind == Bind::Bound
+            // A return output's PCM depends on its own exclusion set: it
+            // never shares (#1070 review F1).
+            o.mix_minus.is_none()
+                && b.bind == Bind::Bound
                 && b.current != AudioSource::Program
                 && !(matches!(b.current, AudioSource::Source(_)) && o.source_time_capable)
                 && o.delay.target.is_none()
@@ -2767,6 +2843,22 @@ impl RoutedAudio {
     }
 }
 
+/// A mix-minus return output's Program PCM for this tick: its own return,
+/// or `silence` when that return is missing or not one tick long (#1070
+/// review F1: fail closed, never the program).
+fn return_pcm<'a>(
+    m: &MixMinus,
+    ctx: &FeedCtx<'a>,
+    returns: &[&'a [f32]],
+    silence: &'a [f32],
+) -> &'a [f32] {
+    returns
+        .get(m.index)
+        .copied()
+        .filter(|pcm| pcm.len() == ctx.program.len())
+        .unwrap_or(silence)
+}
+
 /// One tick of `src` as interleaved PCM of exactly `frames` frames.
 #[cfg(test)]
 fn source_pcm(
@@ -2782,7 +2874,8 @@ fn source_pcm(
     source_pcm_into(
         &mut out,
         src,
-        program,
+        program.interleaved(),
+        &[],
         inputs,
         &HashMap::new(),
         preview,
@@ -2798,7 +2891,8 @@ fn source_pcm(
 fn source_pcm_into(
     out: &mut Vec<f32>,
     src: &AudioSource,
-    program: &AudioBlock,
+    program: &[f32],
+    excluded: &[String],
     inputs: &[(&str, &AudioBlock)],
     aliases: &HashMap<String, String>,
     preview: Option<&str>,
@@ -2811,7 +2905,7 @@ fn source_pcm_into(
     // (input id, route gain applied?)
     let (id, gained) = match src {
         AudioSource::Program => {
-            out.extend_from_slice(program.interleaved());
+            out.extend_from_slice(program);
             return;
         }
         AudioSource::Silence => {
@@ -2827,6 +2921,11 @@ fn source_pcm_into(
     // route); the strip is the player's when the id is an alias (ADR-M012).
     let block = id.and_then(|id| {
         let strip = aliases.get(id).map_or(id, String::as_str);
+        // A mix-minus return never carries an excluded strip, by any route
+        // (alias, preview selector or discrete track): silence (#1070).
+        if excluded.iter().any(|x| x == strip || x == id) {
+            return None;
+        }
         inputs
             .iter()
             .find(|(i, _)| *i == strip)
@@ -3117,6 +3216,59 @@ mod tests {
             .iter()
             .all(|v| v.abs() < 1e-9));
         assert_eq!(pcm(AudioSource::Program, None).len(), 3840);
+    }
+
+    /// #1070 review F1: a mix-minus return output's Program is its return
+    /// PCM, and an excluded strip is silence on every route that names it:
+    /// directly, through a `media_player` alias, as the preview selection,
+    /// or as a discrete track. Another source still sounds.
+    #[test]
+    fn a_return_output_silences_its_excluded_strip_on_every_route() {
+        let ret = block(0.1, 1920);
+        let a = block(0.25, 1920);
+        let b = block(0.5, 1920);
+        let inputs = [("player", &a), ("b", &b)];
+        let aliases: HashMap<String, String> = [("alias".to_owned(), "player".to_owned())].into();
+        let excluded = ["player".to_owned()];
+        let gain: &(dyn Fn(&str) -> f32 + Send + Sync) = &|_| 1.0;
+        let pcm = |s: AudioSource, pv: Option<&str>| {
+            let mut out = Vec::new();
+            source_pcm_into(
+                &mut out,
+                &s,
+                ret.interleaved(),
+                &excluded,
+                &inputs,
+                &aliases,
+                pv,
+                gain,
+                1920,
+                2,
+            );
+            out
+        };
+        let all =
+            |v: Vec<f32>, want: f32| v.len() == 3840 && v.iter().all(|x| (x - want).abs() < 1e-7);
+        assert!(
+            all(pcm(AudioSource::Program, None), 0.1),
+            "program is the return"
+        );
+        for silenced in [
+            AudioSource::Source("player".into()),
+            AudioSource::Source("alias".into()),
+            AudioSource::Preview,
+            AudioSource::Track {
+                name: "t".into(),
+                input: "alias".into(),
+            },
+        ] {
+            assert!(
+                all(pcm(silenced.clone(), Some("alias")), 0.0),
+                "{silenced:?}"
+            );
+        }
+        assert!(all(pcm(AudioSource::Source("b".into()), None), 0.5));
+        assert!(all(pcm(AudioSource::Preview, Some("b")), 0.5));
     }
 
     /// PR 2 (#306, §5.1): `follow` on a routed layout carries the layout's
