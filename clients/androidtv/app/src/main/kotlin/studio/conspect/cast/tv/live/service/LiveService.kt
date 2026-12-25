@@ -55,20 +55,56 @@ class LiveService : Service() {
         @Volatile internal var rigFactory: ((Context, LiveIntent, onChanged: () -> Unit) -> MediaRig)? = null
 
         /** Called from the app's start: a persisted intent means the last process died while live. */
-        internal fun checkInterrupted(context: Context, by: String = "app-start") {
+        internal fun checkInterrupted(context: Context, by: String = "app-start", exitKnown: ExitKind? = null) {
             val intent = LiveIntentStore(intentFile(context)).load() ?: return
             val c = LiveController()
-            val exit = lastExit(context, intent.startedAtMs)
+            val exit = exitKnown ?: lastExit(context, intent.startedAtMs)
             for (fx in c.on(LiveEvent.Restored(intent, exit))) when (fx) {
                 LiveEffect.ClearIntent -> LiveIntentStore(intentFile(context)).clear()
-                is LiveEffect.RecordOutcome -> OutcomeStore(outcomeFile(context)).record(fx.outcome)
+                is LiveEffect.RecordOutcome -> {
+                    OutcomeStore(outcomeFile(context)).record(fx.outcome)
+                    android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} by=$by")
+                }
                 LiveEffect.PostInterrupted -> {
                     LiveNotifications.channels(context)
                     context.getSystemService(NotificationManager::class.java)
                         ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(context, by))
+                    // One line per poster (no ids, no URLs): lets the emulator check tell the watchdog, the sticky
+                    // restart and the app start apart.
+                    android.util.Log.i(ALERT_TAG, "posted by=$by")
                 }
                 else -> {}
             }
+        }
+
+        /** Log tag of the interrupted-alert posters. */
+        internal const val ALERT_TAG = "LiveAlert"
+
+        /**
+         * The recorded exit of the main (live) process since [sinceMs], or null while the system has not recorded it
+         * yet (the watchdog can learn of the death first).
+         */
+        internal fun recordedExit(context: Context, sinceMs: Long): ExitKind? {
+            if (Build.VERSION.SDK_INT < 30) return ExitKind.OTHER
+            val am = context.getSystemService(ActivityManager::class.java) ?: return ExitKind.OTHER
+            val last = runCatching {
+                am.getHistoricalProcessExitReasons(context.packageName, 0, 16)
+                    .firstOrNull { it.processName == context.packageName && it.timestamp >= sinceMs }
+            }.getOrNull() ?: return null
+            return if (last.reason == ApplicationExitInfo.REASON_USER_REQUESTED) ExitKind.USER_REQUESTED else ExitKind.OTHER
+        }
+
+        /**
+         * The user's stop arrived after the watchdog had already announced "interrupted": withdraw the alert, end the
+         * broadcast as "Stopped by you", clear the intent. Only while the intent is still there (no tap yet).
+         */
+        internal fun correctToStoppedByYou(context: Context) {
+            val store = LiveIntentStore(intentFile(context))
+            store.load() ?: return
+            store.clear()
+            OutcomeStore(outcomeFile(context)).record(Outcome.STOPPED_BY_YOU)
+            context.getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
+            android.util.Log.i(ALERT_TAG, "corrected to=STOPPED_BY_YOU")
         }
 
         /**
@@ -77,15 +113,7 @@ class LiveService : Service() {
          * exit from an earlier session, never decides (either could wrongly read as "Stopped by you"). No such exit
          * recorded yet (the watchdog can be told before the system records it): OTHER, so the user is told.
          */
-        private fun lastExit(context: Context, sinceMs: Long): ExitKind {
-            if (Build.VERSION.SDK_INT < 30) return ExitKind.OTHER
-            val am = context.getSystemService(ActivityManager::class.java) ?: return ExitKind.OTHER
-            val last = runCatching {
-                am.getHistoricalProcessExitReasons(context.packageName, 0, 16)
-                    .firstOrNull { it.processName == context.packageName && it.timestamp >= sinceMs }
-            }.getOrNull()
-            return if (last?.reason == ApplicationExitInfo.REASON_USER_REQUESTED) ExitKind.USER_REQUESTED else ExitKind.OTHER
-        }
+        private fun lastExit(context: Context, sinceMs: Long): ExitKind = recordedExit(context, sinceMs) ?: ExitKind.OTHER
     }
 
     /** Activities bind to attach a preview and read state; binding never starts or stops anything. */
