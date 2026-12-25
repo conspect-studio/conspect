@@ -1,10 +1,67 @@
 # Connect an MCP client to Conspect
 
-Conspect serves native Streamable HTTP at `/mcp` on its control listeners. It supports MCP `2026-07-28` (`server/discover`) and `2025-11-25` (`initialize`). Both use stateless POST requests and JSON replies. There is no GET/SSE session or session ID. Tools need an existing Conspect bearer credential on **every** request. Use a dedicated scoped Viewer key for observation, or a scoped Operator key when changes are required. An existing JWT can be used only when the deployment already validates it for the control API. MCP does not start an OAuth flow, issue keys, or accept cookies. It is unavailable when the control API runs with authentication disabled.
+Conspect serves native Streamable HTTP at `/mcp` on its control listeners. It supports MCP `2026-07-28` (`server/discover`) and `2025-11-25` (`initialize`). Both use stateless POST requests and JSON replies. There is no GET/SSE session or session ID. A client signs in with a browser, or sends an existing Conspect bearer credential on **every** request. With a bearer credential, use a dedicated scoped Viewer key for observation, or a scoped Operator key when changes are required. An existing JWT can be used only when the deployment already validates it for the control API. MCP does not issue Conspect keys or accept cookies. It is unavailable when the control API runs with authentication disabled.
 
-## Install
+## Sign in with a browser
 
-Confirm the exact HTTPS origin with the appliance operator. Open `/.well-known/api-catalog` or `/.well-known/ai-catalog.json` on that origin to locate `/mcp/server-card`; install the Streamable HTTP remote from that card if your host supports Server Cards. Otherwise, configure the URL as `<trusted-origin>/mcp` and set the `Authorization` header to `Bearer <existing-token>` through your host's secret settings. Check the destination before supplying the credential. Do not export it in shared client configuration. Hosts that only support OAuth or the obsolete HTTP+SSE transport cannot connect directly.
+Use this for clients that support OAuth, for example Claude, Claude Code, ChatGPT and VS Code. You need a Conspect key. The app never receives it.
+
+1. Add `https://<your Conspect host>/mcp` as a remote MCP server in the client. Do not add a header or a client secret.
+2. The client opens the Conspect page in your browser. Check the app web address and where you go back to. Continue only if you just started this yourself.
+3. Paste a Conspect key: the admin key or a scoped key.
+4. Choose **View only** or **Operate**. Operate can change what is on air.
+5. Choose **Connect**. The browser returns to the app.
+
+For Claude Code: `claude mcp add --transport http conspect https://<your Conspect host>/mcp`, then `/mcp` in a session to sign in.
+
+What the app can do:
+
+- It can never do more than the key allows. If the key's role or scopes change, the app's access changes with it.
+- It can use `/mcp` only. The REST API, WebSocket and media endpoints refuse its token.
+- It stays connected for up to 90 days. If it is not used for 30 days, it is disconnected sooner.
+- Audit entries name it as `oauth:<id>` and give the key in `parent_key_id`.
+
+### Disconnect an app
+
+An administrator can list and disconnect apps:
+
+```sh
+curl -fsS "$CONSPECT_ORIGIN/api/v1/connected-apps" -H "Authorization: Bearer $CONSPECT_TOKEN"
+curl -fsS -X DELETE "$CONSPECT_ORIGIN/api/v1/connected-apps/<id>" -H "Authorization: Bearer $CONSPECT_TOKEN"
+```
+
+The list is in `apps`. `sign_in_url` is the address to add in a client; it is `null` when the front door does not serve sign-in.
+
+`204` means disconnected. `404` means it was already gone. `503` means that the change was not saved: the app is refused now but may be able to connect again after a restart. Try again.
+
+To disconnect every app that used one key, change that key's secret or remove the key, then restart Conspect. With no `MULTIVIEW_CONTROL_TOKEN`, the admin key changes on every start, so apps connected with it are disconnected by a restart.
+
+### Requirements
+
+- The network front door with `[network] public_host` and HTTPS. The `[control]` listener does not serve sign-in.
+- Authentication enabled, and a run from a configuration file. Connections are stored in `.multiview/oauth` beside it. The path of the configuration directory must not contain a symlink, or sign-in stays off. On macOS, `/tmp` and `/var` are symlinks: use `/private/tmp` or `/private/var`, or keep the configuration somewhere else.
+- Outbound HTTPS from the server. For each sign-in it reads the app's public description from the app's own web address.
+
+### If it does not work
+
+| You see | Do this |
+|---|---|
+| The client says the server does not support sign-in | Check that `/.well-known/oauth-protected-resource/mcp` answers on the public host. If it is 404, check the requirements above. The log has `browser sign-in for MCP clients is ready` when it is on, and `browser sign-in for MCP clients is off` with an `error` when its storage cannot be used. |
+| "Conspect could not verify this app" | The server could not read the app's description, or the return address is not registered in it. Check outbound HTTPS. The log line `MCP sign-in refused: app not verified` has the `reason`. |
+| "This app sent a request Conspect cannot use" | The client asked for something that Conspect does not accept. Check that the URL in the client is exactly `https://<your Conspect host>/mcp`. |
+| "Conspect cannot connect apps right now" | Too many apps are connected (256 at most, counting sign-ins that are not finished). Disconnect unused apps in Settings, then try again. The log line `MCP sign-in refused` has `error="temporarily_unavailable"`. With `error="server_error"`, the server could not make a sign-in request: check the host. A disk that cannot save does not show this page; see the 503 row below. |
+| "This request has expired" | Pages last 5 minutes and work once. Start again from the app. |
+| "Too many attempts" | Wait for the time shown, then start again from the app. |
+| The app asks you to sign in again | It was disconnected, its key changed, or a sign-in answer was lost. |
+| Apps are disconnected after a change of the server clock | If the server clock is set more than 30 days ahead, connected apps are disconnected at their next renewal or at the next server start, and must sign in again. A step of more than 90 days ends them even if they were just used. The server cannot tell this from time that really passed. |
+| The app or the client reports 503 | Connected-app changes cannot be saved. The log has `MCP sign-in: token request failed` or `connected app could not be removed from storage`. Check the disk that holds the configuration directory. |
+| The log says `browser sign-in for MCP clients is off: check .multiview/oauth beside the configuration file (directory 0700, file 0600, no symlink)` | With `error=storage did not answer within 5 s`, check the disk, then restart. Otherwise: the directory must be 0700 and the file 0600, both owned by the service user. If the file is corrupt, move it away and restart. All apps must then sign in again. |
+
+Some clients cannot use this: they need Dynamic Client Registration, or they do not support client metadata documents. Gemini CLI was reported to be one of them in October 2026. Give these clients a bearer key as described next.
+
+## Install with a bearer key
+
+Confirm the exact HTTPS origin with the appliance operator. Open `/.well-known/api-catalog` or `/.well-known/ai-catalog.json` on that origin to locate `/mcp/server-card`; install the Streamable HTTP remote from that card if your host supports Server Cards. Otherwise, configure the URL as `<trusted-origin>/mcp` and set the `Authorization` header to `Bearer <existing-token>` through your host's secret settings. Check the destination before supplying the credential. Do not export it in shared client configuration. Hosts that only support the obsolete HTTP+SSE transport cannot connect directly.
 
 For Claude Code, for example, set `CONSPECT_ORIGIN` and `CONSPECT_TOKEN` in your local environment, then run (Claude Code expands the variables at connection time):
 
@@ -42,4 +99,5 @@ For the direct front door, set `[network] public_host` and `tcp_port` (falling b
 
 - `/.well-known/api-catalog`: RFC 9727 linkset for the APIs on this origin.
 - `/.well-known/ai-catalog.json` and `/mcp/server-card`: experimental AI Catalog and Server Card wire formats. SEP-2127 is Final as the extension charter; these formats are maintained separately and are not part of base MCP.
-- `/mcp`: use runtime `server/discover` for capability negotiation, not the server card. There is no OAuth metadata unless a separate deployment explicitly provisions OAuth outside this service.
+- `/mcp`: use runtime `server/discover` for capability negotiation, not the server card. Where browser sign-in is served, its 401 answer names the OAuth metadata.
+- `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-authorization-server`: on the front door only, and 404 when browser sign-in is off.

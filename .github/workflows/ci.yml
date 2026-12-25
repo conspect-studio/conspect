@@ -465,6 +465,10 @@ jobs:
           # keeps 50/50 ticks while the CA refuses).
           - crate: multiview-cli
             feature: acme
+          # Browser sign-in for MCP clients through the real front door (#1072):
+          # what each listener serves, and a hanging disk under the store.
+          - crate: multiview-cli
+            feature: tls catalogue
           # multiview-hal off-by-default features
           - crate: multiview-hal
             feature: i915-pmu
