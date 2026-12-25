@@ -33,11 +33,11 @@ class LiveScreenModelTest {
 
     @Test fun mutedAndInCallShareTheAmberPillAndThePictureStillGoes() {
         val muted = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, muted = true, iso = true))
-        assertEquals(Chip("Sending camera", ChipStyle.FILLED, "MIC MUTED"), muted.chip)
+        assertEquals(Chip("Sending camera", ChipStyle.FILLED, "MIC MUTED", Icon.ARROW_UP), muted.chip)
         assertEquals("Muted for live · still recording to ISO", muted.banner)
         assertEquals("ISO only", muted.micLabel)
         val call = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, inCall = true))
-        assertEquals(Chip("Sending camera", ChipStyle.FILLED, "MIC IN CALL"), call.chip)
+        assertEquals(Chip("Sending camera", ChipStyle.FILLED, "MIC IN CALL", Icon.ARROW_UP), call.chip)
         assertEquals("Mic in call · the picture is still being sent", call.banner)
         assertTrue(slot(call, Slot.MIC).amber); assertTrue(slot(muted, Slot.MIC).amber)
     }
