@@ -636,9 +636,9 @@ internal class AudioDecoder(
         const val INPUT_CAPACITY = 24; const val MAX_PENDING_MS = 300
         /** Live edge for return audio: trim when more than BOUND is queued ahead of the ear, down to TARGET. */
         const val EDGE_BOUND_MS = LiveEdge.BOUND_MS; const val EDGE_TARGET_MS = LiveEdge.TARGET_MS
-        const val TRACK_MS = 80
+        const val TRACK_MS = 200
         const val START_GRACE_MS = 2_000L
-        const val TRACK_CAP_MS = 400
+        const val TRACK_CAP_MS = 500
     }
 }
 
@@ -674,8 +674,14 @@ internal object LiveEdge {
         return ms.takeIf { it in AHEAD_MIN_MS..AHEAD_MAX_MS }
     }
 
-    /** The track's buffer level for an edge target: the target less ~100 ms kept upstream, 80..300 ms. */
-    fun trackLevelMs(targetMs: Long): Long = (targetMs - 100).coerceIn(80, 300)
+    /**
+     * The track's buffer level for an edge target: the target less ~100 ms kept upstream, 200..400 ms. The floor
+     * (lead, after run 51856589238: worst audio-thread stall 173 ms against an 80-120 ms track, 3 raw underruns) is
+     * the 200 ms fill: a stall of the writing thread up to ~200 ms plays out of the track instead of a gap. Delay and
+     * gaps are reported together (play steady: delay_ms with underruns and silent_ms).
+     */
+    fun trackLevelMs(targetMs: Long): Long = (targetMs - 100).coerceIn(TRACK_FLOOR_MS, 400)
+    const val TRACK_FLOOR_MS = 200L
 
     /** Media time of DAC frame [frame] in the run that started at written frame [runFrame] with media [runUs]. */
     fun mediaAt(runFrame: Long, runUs: Long, frame: Long, sampleRate: Int): Long = runUs + (frame - runFrame) * 1_000_000L / sampleRate
@@ -717,7 +723,8 @@ internal object LiveEdge {
  */
 internal class EdgeController {
     companion object {
-        const val START_MS = 180L; const val MIN_MS = 150L; const val MAX_MS = 400L
+        // The 200 ms track fill (trackLevelMs floor) plus ~100 ms kept upstream: 300 ms to start and at least.
+        const val START_MS = 300L; const val MIN_MS = 300L; const val MAX_MS = 500L
         const val UNDERRUN_STEP_MS = 40L; const val SHRINK_STEP_MS = 10L; const val CALM_MS = 30_000L
         const val DEADBAND_MS = 30L; const val RATE_STEP = 0.005
         const val CUT_EXCESS_MS = 200L; const val CUT_GAP_MS = 5_000L; const val LATE_MS = 50L

@@ -156,6 +156,7 @@ internal class MoqReturnPlayer(
     val audioSilentGaps: Int get() = audio?.silence?.gaps ?: 0
     fun audioStalls(): String = audio?.stalls?.toString() ?: "none"
     val audioEdgeTargetMs: Long get() = audio?.edgeTargetMs ?: -1
+    val audioTrackLevelMs: Long get() = audio?.trackLevelMs ?: -1
     val audioImplausibleAhead: Long get() = audio?.implausibleAhead ?: 0
     fun audioRateCounts(): String = audio?.rateCounts() ?: "none"
     fun audioEdgeEvents(): List<String> = audio?.edgeEvents().orEmpty()

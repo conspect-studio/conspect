@@ -302,7 +302,9 @@ class MoqProbeInstrumentedTest {
             val silent = player.audioSilentMs - silent0; val gaps = player.audioSilentGaps - gaps0
             // underruns: the raw AudioTrack count (never the gate's de-duplicated one). stalls: how late the audio
             // thread ran, since start (before=at the window start), stated beside the result, never a relaxation.
-            report("moq_play_steady", "secs=60,trims=$trims,underruns_raw=$under,silent_ms=$silent,silent_gaps=$gaps," +
+            // Delay and gaps together (lead): the median audible delay (buffered audio) first, then every gap.
+            val delayMed = steadyBuf.sorted().getOrNull(steadyBuf.size / 2)
+            report("moq_play_steady", "secs=60,delay_ms=$delayMed,track_level_ms=${player.audioTrackLevelMs},trims=$trims,underruns_raw=$under,silent_ms=$silent,silent_gaps=$gaps," +
                 "audio_thread_stalls=(before:${stalls0.replace(";", "/")};after:${player.audioStalls().replace(";", "/")}),audio_buffered_ms(min/med/max)=${spread(steadyBuf)}," +
                 "target_ms=${player.audioEdgeTargetMs},rate=(${player.audioRateCounts().replace(",", ";")})," +
                 "implausible_ahead=${player.audioImplausibleAhead},${player.renewalReport()}," +
