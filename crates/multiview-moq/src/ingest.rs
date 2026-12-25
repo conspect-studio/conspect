@@ -2636,6 +2636,43 @@ mod tests {
         );
     }
 
+    /// Item 6: the hub learns, changes and removes sources live. Removing
+    /// a source ends its session with its own reason and frees it; an engine
+    /// with no moq source at boot still has a hub to add one to.
+    #[test]
+    fn sources_are_added_changed_and_removed_live() {
+        let hub = IngestHub::new(HashMap::new());
+        assert!(!hub.has_sources());
+        assert_eq!(
+            hub.issue("cam", request("a")).unwrap_err(),
+            LeaseReject::NotFound
+        );
+        hub.set_source("cam", SourcePolicy { audio: false });
+        assert!(hub.has_sources() && hub.policy("cam").is_some());
+        let lease = hub.issue("cam", request("a")).unwrap();
+        assert!(!lease.grants.mic, "the live-added policy is in force");
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
+        // A changed policy applies to the next lease; the live session holds.
+        hub.set_source("cam", SourcePolicy { audio: true });
+        assert_eq!(claim.fence.reason(), None, "a policy change ends nothing");
+        // Removal ends the session with its own reason and frees the source.
+        hub.remove_source("cam");
+        assert_eq!(claim.fence.reason(), Some(EndReason::SourceRemoved));
+        assert!(EndReason::SourceRemoved.frees_source());
+        drop(claim);
+        assert_eq!(hub.live_sessions(), 0);
+        assert!(!hub.has_sources());
+        assert_eq!(
+            hub.issue("cam", request("b")).unwrap_err(),
+            LeaseReject::NotFound
+        );
+        // Re-added: free for anyone (no stale reservation).
+        hub.set_source("cam", SourcePolicy { audio: true });
+        assert!(hub.issue("cam", request("b")).is_ok());
+    }
+
     #[test]
     fn same_identity_replaces_and_another_identity_conflicts() {
         let hub = hub();
