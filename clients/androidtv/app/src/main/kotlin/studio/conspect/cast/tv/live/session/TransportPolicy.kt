@@ -84,6 +84,8 @@ internal enum class PersonReason(val code: String) {
     /** Only as a refusal (403/410): the user lost the right to send. A promotion is never a refusal, so never this. */
     ROLE_CHANGED("role-changed"), ENGINE_UNLINKED("engine-unlinked"), USER_STOPPED("user-stopped"),
     ORGANISATION_ENDED("organisation-ended"), ACCOUNT_ENDED("account-ended"),
+    /** The credential was revoked (by the user elsewhere, an admin, or the backend): never renewed by itself. */
+    REVOKED("revoked"),
 }
 
 internal sealed class Next {

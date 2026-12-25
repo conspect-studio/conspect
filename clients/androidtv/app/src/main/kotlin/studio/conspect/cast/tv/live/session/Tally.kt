@@ -44,7 +44,7 @@ internal sealed class TallyEvent {
     data class Ended(val reason: String) : TallyEvent() {
         /** The engine says why the session ended: a human decision ([PersonReason]), else null. */
         val person: PersonReason? get() = PersonReason.entries.firstOrNull { it.code == reason }
-        /** The credential was revoked or is not for this source: renew the session, do not redial with it. */
+        /** The credential was revoked: a person decision ([PersonReason.REVOKED]), never renewed by itself. */
         val revoked: Boolean get() = reason == "revoked"
     }
     data class Retry(val ms: Long) : TallyEvent()
@@ -117,7 +117,7 @@ internal class TallyWatch(private val staleMs: Long = STALE_MS) {
 internal sealed class TallyNext {
     /** Reconnect after [delayMs] (the server's `retry:` or the backoff). */
     data class Reconnect(val delayMs: Long) : TallyNext()
-    /** The session credential is gone (401, `revoked`, 410 session-ended): reconnect only with a renewed session. */
+    /** The session credential is gone (401, 410 session-ended): reconnect only with a renewed session. */
     data object NeedsSession : TallyNext()
     /** A human decision ended the session: show it; the publish leg's own hold handles the rest. */
     data class Person(val reason: PersonReason) : TallyNext()
@@ -137,7 +137,7 @@ internal class TallyPolicy(private var retryMs: Long = 2_000) {
 
     fun afterEnd(e: TallyEvent.Ended): TallyNext = when {
         e.person != null -> TallyNext.Person(checkNotNull(e.person))
-        e.revoked || e.reason == "session-ended" -> TallyNext.NeedsSession
+        e.reason == "session-ended" -> TallyNext.NeedsSession
         else -> TallyNext.NeedsSession
     }
 

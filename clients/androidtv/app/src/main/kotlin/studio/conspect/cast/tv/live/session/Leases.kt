@@ -130,6 +130,8 @@ internal data class IngestStatus(val state: String, val video: Boolean, val audi
      */
     fun endFailure(): LegFailure? {
         val r = endReason ?: return null
+        // moq-ingest's "revoked" is the TICKET (a fresh lease redials), not the engine session's revoked credential.
+        if (r == "revoked") return LegFailure.TicketRejected(403)
         PersonReason.entries.firstOrNull { it.code.replace('-', '_') == r }?.let { return LegFailure.PersonNeeded(it) }
         return when (r) {
             "refused" -> LegFailure.Codec("refused by ingest policy" + (refusal?.let { ": $it" } ?: ""))

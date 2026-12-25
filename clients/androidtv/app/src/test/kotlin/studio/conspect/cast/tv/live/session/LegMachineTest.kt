@@ -169,7 +169,7 @@ class LegMachineTest {
         for (r in PersonReason.entries) {
             assertEquals(LegFailure.PersonNeeded(r), LegFailure.fromHttp(410, "https://conspect.studio/problems/${r.code}"))
         }
-        assertEquals(8, PersonReason.entries.size)
+        assertEquals(9, PersonReason.entries.size)
         // role-changed stops only as a refusal: fromHttp is called for non-2xx answers only, so a promotion never is.
         assertEquals(LegFailure.PersonNeeded(PersonReason.ROLE_CHANGED), LegFailure.fromHttp(403, "https://conspect.studio/problems/role-changed"))
         assertNull(LegFailure.fromHttp(503, "https://conspect.studio/problems/account-grants-unavailable").hold)

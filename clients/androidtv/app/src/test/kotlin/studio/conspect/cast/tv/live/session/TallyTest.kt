@@ -66,7 +66,7 @@ class TallyTest {
     @Test fun reconnectPolicy() {
         val p = TallyPolicy()
         assertEquals(TallyNext.Person(PersonReason.MEMBER_REMOVED), p.afterEnd(TallyEvent.Ended("member-removed")))
-        assertEquals(TallyNext.NeedsSession, p.afterEnd(TallyEvent.Ended("revoked")))
+        assertEquals(TallyNext.Person(PersonReason.REVOKED), p.afterEnd(TallyEvent.Ended("revoked")))
         assertEquals(TallyNext.NeedsSession, p.afterEnd(TallyEvent.Ended("session-ended")))
         assertEquals(TallyNext.NeedsSession, p.afterFailure(401, null))
         assertEquals(TallyNext.Forbidden, p.afterFailure(403, null))
