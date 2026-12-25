@@ -616,6 +616,11 @@ pub struct OutputLive {
     /// Sources still heard besides `audio` while an audio crossfade lands
     /// (engine labels): `audio` already names the destination.
     pub audio_outgoing: Vec<String>,
+    /// Why a mix-minus return output carries silence instead of what
+    /// `audio` names: `excluded:<id>` (the routed source is one the return
+    /// leaves out) or `no_return` (its return bus is missing); `None`
+    /// otherwise (#1070 follow-up).
+    pub audio_silenced: Option<String>,
 }
 
 impl OutputLive {

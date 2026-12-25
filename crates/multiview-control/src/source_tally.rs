@@ -1508,6 +1508,7 @@ mod tests {
             pending_audio: pending_audio.map(str::to_owned),
             private_audio: false,
             audio_outgoing: Vec::new(),
+            audio_silenced: None,
         }
     }
 

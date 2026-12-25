@@ -48,8 +48,6 @@ pub struct EgressEntry {
     /// The drop-oldest feed the WHEP/WHIP driver drains (the consumer end; the
     /// pipeline keeps the paired [`EgressSink`] in its sink runner).
     pub feed: EgressFeed,
-    /// Whether this output carries the program Opus rendition.
-    pub audio: bool,
     /// The per-output policy distinguishing a WHEP-serve from a WHIP-push output.
     pub policy: OutputPolicy,
 }
@@ -100,17 +98,10 @@ impl EgressRegistry {
     /// the feed + its policy and returning the **sink** for the pipeline's sink
     /// runner. Called once per `webrtc`/`whip_push` output at build time.
     #[must_use]
-    pub fn register(&self, output_id: &str, audio: bool, policy: OutputPolicy) -> EgressSink {
+    pub fn register(&self, output_id: &str, policy: OutputPolicy) -> EgressSink {
         let (sink, feed) = egress_feed();
         if let Ok(mut map) = self.inner.lock() {
-            map.insert(
-                output_id.to_owned(),
-                EgressEntry {
-                    feed,
-                    audio,
-                    policy,
-                },
-            );
+            map.insert(output_id.to_owned(), EgressEntry { feed, policy });
         }
         sink
     }
@@ -190,13 +181,12 @@ impl WhepOutputProvider for CliWhepProvider {
             });
         };
         Self::authorize(token.as_ref(), auth)?;
-        // `want_audio = true`: the endpoint negotiates the Opus m-line only if the
-        // viewer's offer advertises it AND the output carries audio (the endpoint
-        // gates on the offer's m-lines), so passing `true` here is safe — a
-        // video-only output simply never has audio AUs to write.
+        // The answer advertises audio only while the output's producer
+        // really sends it (a running return pump); otherwise the viewer's
+        // audio m-line is answered inactive (#1070 review finding A).
         let negotiated = self
             .handle
-            .negotiate(output_id, offer, true)
+            .negotiate(output_id, offer, self.handle.produces_audio(output_id))
             .map_err(|e| Self::map_endpoint_error(&e))?;
         Ok(WhepOutputAnswer {
             session_id: negotiated.session_id.as_str().to_owned(),
@@ -266,10 +256,9 @@ pub struct WhipPushOutputSpec {
     pub url: String,
     /// The optional bearer token.
     pub token: Option<String>,
-    /// The program egress feed the client publishes.
+    /// The program egress feed the client publishes (its producer says
+    /// whether it carries audio).
     pub feed: EgressFeed,
-    /// Whether the output carries the program Opus rendition.
-    pub audio: bool,
 }
 
 /// Collect the configured `whip_push` outputs from the egress `registry` so the
@@ -284,7 +273,6 @@ pub fn whip_push_specs(registry: &EgressRegistry) -> Vec<WhipPushOutputSpec> {
                 url: url.clone(),
                 token: token.clone(),
                 feed: entry.feed.clone(),
-                audio: entry.audio,
             });
         }
     }
@@ -404,7 +392,6 @@ pub fn build_egress_registry(
                 let id = output.id();
                 let sink = registry.register(
                     &id,
-                    output.effective_audio().is_some(),
                     OutputPolicy::Whep {
                         max_viewers: *max_viewers,
                         token: token.clone(),
@@ -416,7 +403,6 @@ pub fn build_egress_registry(
                 let id = output.id();
                 let sink = registry.register(
                     &id,
-                    output.effective_audio().is_some(),
                     OutputPolicy::WhipPush {
                         url: url.clone(),
                         token: token.clone(),

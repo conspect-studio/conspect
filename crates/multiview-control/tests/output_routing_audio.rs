@@ -795,6 +795,7 @@ async fn track_impact_requires_the_settled_owner_not_a_name_or_pending_target() 
                         pending_audio: Some("track:deu".into()),
                         private_audio: true,
                         audio_outgoing: Vec::new(),
+                        audio_silenced: None,
                     },
                 )]
                 .into(),
@@ -849,6 +850,7 @@ async fn readback_effective_audio_is_the_live_audio_redacted_per_object() {
             pending_audio: Some("track:eng".into()),
             private_audio: true,
             audio_outgoing: Vec::new(),
+            audio_silenced: None,
         },
     );
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {

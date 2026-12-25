@@ -197,10 +197,28 @@ pub enum Boundary {
     /// After removal of the manifest is durable, before removing the data.
     RemoveData,
 }
+/// The exclusive lock on a root, shared by its store and leases.
+///
+/// Closing the file is not enough to release it: a child process that another
+/// thread is starting has a copy of the file until it runs its own program, and
+/// the lock lasts as long as any copy (#1096). So the last owner releases it.
+struct RootLock(File);
+impl RootLock {
+    fn acquire(file: File) -> Result<Self> {
+        fs::flock(&file, fs::FlockOperation::NonBlockingLockExclusive)?;
+        Ok(Self(file))
+    }
+}
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        // If this fails, closing the file still releases the lock as before.
+        let _ = fs::flock(&self.0, fs::FlockOperation::NonBlockingUnlock);
+    }
+}
 /// No output-clock caller may own or invoke this store. One process owns a root.
 pub struct ArtifactStore {
     root: File,
-    lock: File,
+    lock: Arc<RootLock>,
     pin_gate: Arc<Mutex<()>>,
     limits: Limits,
     used: u64,
@@ -249,13 +267,11 @@ impl ArtifactStore {
             Mode::empty(),
         )?
         .into();
-        let mut lock = open(&root, "lock", OFlags::CREATE | OFlags::RDWR)?;
+        let lock = open(&root, "lock", OFlags::CREATE | OFlags::RDWR)?;
         check_private(&lock)?;
-        fs::flock(&lock, fs::FlockOperation::NonBlockingLockExclusive)?;
+        let lock = Arc::new(RootLock::acquire(lock)?);
         let mut watermark = String::new();
-        Read::by_ref(&mut lock)
-            .take(32)
-            .read_to_string(&mut watermark)?;
+        (&lock.0).take(32).read_to_string(&mut watermark)?;
         let next = if watermark.is_empty() {
             1
         } else if watermark.len() == 20 {
@@ -362,10 +378,10 @@ impl ArtifactStore {
         self.next = self.next.checked_add(1).ok_or_else(invalid)?;
         // Reserve identity durably before exposing it, even if all objects are
         // later deleted. A torn watermark fails closed on the next open.
-        self.lock.seek(SeekFrom::Start(0))?;
-        self.lock
-            .write_all(format!("{:020}", self.next).as_bytes())?;
-        self.lock.sync_all()?;
+        let mut lock = &self.lock.0;
+        lock.seek(SeekFrom::Start(0))?;
+        lock.write_all(format!("{:020}", self.next).as_bytes())?;
+        lock.sync_all()?;
         self.root.sync_all()?;
         let file = open(
             &self.root,
@@ -482,7 +498,7 @@ impl ArtifactStore {
         file.seek(SeekFrom::Start(0))?;
         entry.pins.fetch_add(1, Ordering::SeqCst);
         Ok(Lease {
-            _lock: self.lock.try_clone()?,
+            _lock: Arc::clone(&self.lock),
             file,
             record: entry.record.clone(),
             pins: entry.pins.clone(),
@@ -688,7 +704,7 @@ impl Drop for Pending<'_> {
 /// own journal before they permit artifact cleanup.
 pub struct Lease {
     // Retain process ownership if a lease outlives its store handle.
-    _lock: File,
+    _lock: Arc<RootLock>,
     file: File,
     record: Artifact,
     pins: Arc<AtomicUsize>,
@@ -721,5 +737,31 @@ impl Drop for Lease {
         // on latency-sensitive output paths. A racing remover either observes
         // the old nonzero count and refuses or observes the completed release.
         self.pins.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArtifactStore, Limits};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// #1096: a child process being started holds a copy of every open file for a
+    /// moment. That must not keep the root locked after its store is gone.
+    #[test]
+    fn a_leftover_copy_of_the_lock_file_does_not_keep_the_root_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("store");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let limits = || Limits {
+            bytes: 1 << 20,
+            count: 16,
+        };
+        let store = ArtifactStore::open(&root, limits()).unwrap();
+        let copy = store.lock.0.try_clone().unwrap();
+        assert!(ArtifactStore::open(&root, limits()).is_err());
+        drop(store);
+        assert!(ArtifactStore::open(&root, limits()).is_ok());
+        drop(copy);
     }
 }

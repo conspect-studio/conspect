@@ -24759,6 +24759,13 @@
             "type": "object",
             "description": "The configured audio feed (`\"follow\"` unless set)."
           },
+          "audio_silenced": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Why a mix-minus return output is silent although its audio names a\nfeed (`effective_audio` is then `\"none\"`): `{\"reason\": \"excluded\",\n\"source\": id}` (the routed source is one its return leaves out;\n`{\"reason\": \"excluded\", \"redacted\": true}` when the caller may not\nread that source) or `{\"reason\": \"no_return\"}` (its return bus is\nmissing). Absent otherwise (#1070)."
+          },
           "configured_video": {
             "type": "object",
             "description": "The configured (persisted) video feed, redacted by the same rule. It\ndiffers from `video` after a refused start-up take or a fallback: the\noperator's intent is kept, Program is on air."
