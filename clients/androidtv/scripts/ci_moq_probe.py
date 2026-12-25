@@ -437,7 +437,8 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
     def after(pattern):
         t = epoch_of(log, pattern)
         return round(t - killed_at, 1) if t is not None else None
-    result = dict(live_before_kill=live, kill=kill, killed=killed, watchdog_pid_alive_after=dog_alive,
+    result = dict(live_before_kill=live, kill=kill, killed=killed,
+                  verdict=round_verdict(kill, live, killed), watchdog_pid_alive_after=dog_alive,
                   watchdog_unbound_s=after(r'LiveAlert.*watchdog unbound'),
                   watchdog_posted_s=after(r'LiveAlert.*posted by=watchdog'),
                   sticky_posted_s=after(r'LiveAlert.*posted by=sticky-restart'),
@@ -469,6 +470,14 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
 LIVE_WAIT_S = 20
 
 
+def round_verdict(kill: str, live: bool, killed: bool) -> str:
+    """'not tested' when the kill could not be made (lmk: a foreground service is not killable with `am kill` on this
+    image), so a report can never read it as passed. Otherwise require_kill decides."""
+    if kill == 'lmk' and live and not killed:
+        return 'not tested (the image could not kill a foreground service)'
+    return 'checked'
+
+
 def not_live_state(sh, log: str, kill: str) -> dict:
     """Why the lab never sent: its own lines, the system's, and whether the process and service exist."""
     own = [re.sub(r'^\s*\d+\.\d+\s+\d+\s+\d+\s+', '', l)[:200] for l in log.splitlines()
@@ -490,7 +499,7 @@ def require_kill(rounds: dict) -> list[str]:
     bad = []
     for mode, r in rounds.items():
         if mode == 'lmk':
-            continue
+            continue  # reported with its verdict ('not tested' unless a kill happened); never counted as passed
         if not r['live_before_kill']:
             bad.append(f'{mode}: the lab never went live (pid={r.get("app_pid")}, '
                        f'service={r.get("live_service_running")}, lab={r.get("lab_lines")}, am={r.get("am_lines")})')

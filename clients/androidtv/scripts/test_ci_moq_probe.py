@@ -244,6 +244,11 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(len(mp.require_kill({'late-tap': dict(late, intent_after_tap='present')})), 1)
         self.assertEqual(len(mp.require_kill({'sigkill': dict(good, killed=False)})), 1)
 
+    def test_lmk_without_a_kill_reads_not_tested(self):
+        self.assertTrue(mp.round_verdict('lmk', True, False).startswith('not tested'))
+        self.assertEqual(mp.round_verdict('lmk', True, True), 'checked')
+        self.assertEqual(mp.round_verdict('sigkill', True, False), 'checked')
+
     def test_a_lab_that_never_goes_live_fails_fast_with_its_state(self):
         calls = []
 

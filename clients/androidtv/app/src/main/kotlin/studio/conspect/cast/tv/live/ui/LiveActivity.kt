@@ -42,6 +42,10 @@ import kotlin.math.roundToInt
 class LiveActivity : Activity() {
     companion object {
         const val EXTRA_ENGINE = "engine"
+        private const val REQ_NOTIF = 43
+        /** What a refused notification permission costs, said plainly (Go live). */
+        const val NOTIFICATIONS_OFF = "If Android stops the broadcast, you will not be told until you open Conspect again, " +
+            "and Stop will not be in the notification shade. Sending still works."
         const val EXTRA_OBJECT = "object"
         const val EXTRA_DESTINATION = "destination"
         private const val REQ_PERMS = 7
@@ -293,7 +297,10 @@ class LiveActivity : Activity() {
             // Camera and mic are asked at the tap; the tap still counts once they are granted.
             requestPermissions(missing.toTypedArray(), REQ_PERMS); return
         }
-        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 0) // notifications: asked, never blocking
+        if (missing.isNotEmpty() && !notificationsAnswered) {
+            // Asked at the tap, before going live: the interrupted alert and the shade's Stop depend on it.
+            requestPermissions(missing.toTypedArray(), REQ_NOTIF); return
+        }
         ended = null; awayNote = null
         val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return
         val obj = intent.getStringExtra(EXTRA_OBJECT) ?: return
@@ -314,7 +321,31 @@ class LiveActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         if (code == REQ_PERMS && results.isNotEmpty() && results.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }) goLive()
+        else if (code == REQ_NOTIF) {
+            if (results.isNotEmpty() && results.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }) {
+                notificationsAnswered = true; goLive()
+            } else notificationsRefused()
+        }
         else render()
+    }
+
+    /** Answered once per screen: a refusal is not asked again on every Go live (Android would refuse silently anyway). */
+    private var notificationsAnswered = false
+
+    /**
+     * Notifications refused: say plainly what that costs, then let the person choose. The broadcast itself works
+     * (a foreground service runs without the permission), but nothing can tell them it stopped.
+     */
+    private fun notificationsRefused() {
+        AlertDialog.Builder(this)
+            .setTitle("Notifications are off")
+            .setMessage(NOTIFICATIONS_OFF)
+            .setPositiveButton("Go live anyway") { _, _ -> notificationsAnswered = true; goLive() }
+            .setNeutralButton("Open settings") { _, _ ->
+                runCatching { startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)) }
+            }
+            .setNegativeButton("Not now", null)
+            .show()
     }
 
     private fun shownOnce() {
