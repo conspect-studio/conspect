@@ -2268,15 +2268,40 @@ impl IngestHub {
                 .ok()?;
             request.with_subscriber(origin).ok().await.ok()
         };
-        let accepted = tokio::select! {
-            v = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake) => v.ok().flatten(),
-            _ = cancel.wait_for(Option::is_some) => None,
-            _ = shutdown.wait_for(|v| *v) => None,
+        let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake);
+        tokio::pin!(handshake);
+        let (accepted, cancelled) = tokio::select! {
+            v = &mut handshake => (v.ok().flatten(), false),
+            _ = cancel.wait_for(Option::is_some) => (None, true),
+            _ = shutdown.wait_for(|v| *v) => (None, false),
+        };
+        // Ended while the handshake ran (the publisher may already see its
+        // side as up): finish the handshake, bounded, so the close carries
+        // the end's code instead of a bare transport close.
+        let accepted = if cancelled {
+            tokio::time::timeout(Duration::from_secs(1), &mut handshake)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        } else {
+            accepted
         };
         let Some((moq, driver)) = accepted else {
             self.finish(&claim);
             return;
         };
+        if let Some(end) = claim.fence.reason() {
+            let driver = tokio::spawn(moq_net::time::run(driver));
+            match end.close_code() {
+                Some(code) => moq.abort(moq_net::Error::App(code)),
+                None => moq.abort(moq_net::Error::Cancel),
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(500), moq.closed()).await;
+            driver.abort();
+            self.finish(&claim);
+            return;
+        }
         let driver = tokio::spawn(moq_net::time::run(driver));
         claim.status.connected.store(true, Ordering::Release);
         tracing::info!(source = %claim.source_id, lease = %claim.lease_id, "moq ingest session up");
