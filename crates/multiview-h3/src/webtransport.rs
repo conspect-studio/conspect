@@ -485,6 +485,18 @@ pub(crate) struct SessionParts {
 }
 
 impl WtSession {
+    /// Sets this session's connection-wide QUIC receive window (bytes),
+    /// leaving every other connection on the endpoint's configured one. A
+    /// raise is granted at once; a cut stops new credit until the peer has
+    /// used the credit already granted (QUIC cannot take credit back), so
+    /// the bound is the larger of the two until then.
+    pub fn set_receive_window(&self, bytes: u32) {
+        self.inner
+            .state
+            .conn
+            .set_receive_window(noq::VarInt::from_u32(bytes));
+    }
+
     pub(crate) fn create(
         runtime: tokio::runtime::Handle,
         conn: noq::Connection,

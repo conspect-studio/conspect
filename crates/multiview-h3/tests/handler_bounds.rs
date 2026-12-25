@@ -622,3 +622,57 @@ fn closed_resolves_when_the_runtime_shuts_down() {
     #[allow(clippy::mem_forget, reason = "their runtime is gone")]
     std::mem::forget((server, client, stream, session));
 }
+
+/// Pushes 6 × 256 KiB on separate WebTransport streams the server never
+/// reads; returns the bytes that got through (its connection window).
+async fn pushed(client: &Client) -> usize {
+    let chunk = vec![0u8; 256 * 1024];
+    let mut total = 0;
+    let mut streams = Vec::new();
+    for _ in 0..6 {
+        let mut s = client.conn.open_uni().await.unwrap();
+        // The header too: once the window is used up nothing moves.
+        let sent = tokio::time::timeout(Duration::from_millis(500), async {
+            s.write_all(&[0x40, 0x54, 0x00]).await?;
+            s.write_all(&chunk).await
+        })
+        .await;
+        if let Ok(Ok(())) = sent {
+            total += chunk.len();
+        }
+        streams.push(s);
+    }
+    total
+}
+
+/// `set_receive_window` changes only its own connection's window: another
+/// connection to the same endpoint keeps the configured one. (Raised here:
+/// a raise is granted at once, while a cut only withholds credit until
+/// the credit already granted is used up.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_receive_window_set_on_one_session_leaves_other_connections_alone() {
+    const CONFIGURED: u32 = 512 * 1024;
+    let mut limits = H3Limits::default();
+    limits.quic.receive_window = CONFIGURED;
+    let (server, mut sessions, _dropped) = wt_server(limits, false).await;
+    let mut a = h3_client(&server).await;
+    let _a_stream = connect(&mut a).await;
+    let raised = tokio::time::timeout(TIMEOUT, sessions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut b = h3_client(&server).await;
+    let _b_stream = connect(&mut b).await;
+    let _other = tokio::time::timeout(TIMEOUT, sessions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    raised.set_receive_window(4 * CONFIGURED);
+    let raised_total = pushed(&a).await;
+    let other_total = pushed(&b).await;
+    assert_eq!(raised_total, 6 * 256 * 1024, "the raise did not apply");
+    assert!(
+        other_total <= 2 * 256 * 1024,
+        "the other connection was raised too: {other_total} bytes"
+    );
+}
