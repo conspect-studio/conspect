@@ -54,11 +54,11 @@ internal data class IsoTrack(
 
 internal data class IsoClipInfo(val width: Int, val height: Int, val durationUs: Long, val hasAudio: Boolean)
 
-/** The local recorder profile is AVC with an optional AAC track. Unexpected sound is a consent failure. */
+/** The local recorder profile is AVC (or HEVC, the live rig's high-resolution ISO) with an optional AAC track. Unexpected sound is a consent failure. */
 internal fun assessIso(tracks: List<IsoTrack>, microphone: Boolean): IsoClipInfo? {
     if (tracks.size != (if (microphone) 2 else 1)) return null
     if (tracks.any { !it.hasSample || it.durationUs <= 0 }) return null
-    val video = tracks.singleOrNull { it.mime == "video/avc" } ?: return null
+    val video = tracks.singleOrNull { it.mime == "video/avc" || it.mime == "video/hevc" } ?: return null
     if (video.width <= 0 || video.height <= 0) return null
     if (microphone && tracks.none { it.mime == "audio/mp4a-latm" }) return null
     return IsoClipInfo(video.width, video.height, video.durationUs, microphone)
@@ -91,7 +91,7 @@ internal object IsoClipProbe {
                     val tracks = List(extractor.trackCount) { index ->
                         val format = extractor.getTrackFormat(index)
                         val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
-                        val video = mime == MediaFormat.MIMETYPE_VIDEO_AVC
+                        val video = mime == MediaFormat.MIMETYPE_VIDEO_AVC || mime == MediaFormat.MIMETYPE_VIDEO_HEVC
                         extractor.selectTrack(index)
                         // Some muxers put the audio first. Seek each selected track independently.
                         extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)

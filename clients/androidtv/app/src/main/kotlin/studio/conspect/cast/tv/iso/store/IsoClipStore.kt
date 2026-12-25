@@ -156,7 +156,15 @@ class IsoClipStore(
                 if (dir.published()?.clip()?.microphone == true) dir.clearStaging()
                 else if (dir.publishedNames().isEmpty()) File(dir, INCOMPLETE).createNewFile()
                 null
-            } else publish(dir.name, Status.RECOVERED)
+            } else {
+                // A fragmented live take ended abruptly (kill, crash, flat battery): cut the torn tail back to its last
+                // whole fragment, then publish as RECOVERED. A plain MP4 is left as it is.
+                for (name in listOf(MIC, SILENT)) {
+                    val f = File(dir, name)
+                    if (f.regular()) runCatching { IsoFragments.truncateToFragments(f) }
+                }
+                publish(dir.name, Status.RECOVERED)
+            }
         } catch (_: IOException) {
             null
         }
