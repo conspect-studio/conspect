@@ -140,7 +140,8 @@ class LiveServiceBackgroundTest {
             Thread.sleep(1_000)
             val p = publisher
             val v = p?.sentVideo ?: 0; val a = p?.sentAudio ?: 0
-            report("moq_bg_tick", "t=${(SystemClock.elapsedRealtime() - end) / 1000 + seconds},video=${v - lastV}," +
+            // unix_ms: the device wall clock, matched per second against the receiver's RECV-SECOND unix_ms.
+            report("moq_bg_tick", "t=${(SystemClock.elapsedRealtime() - end) / 1000 + seconds},unix_ms=${System.currentTimeMillis()},video=${v - lastV}," +
                 "audio=${a - lastA},leases=${(leases as? ProbeLeases)?.acquired ?: -1},audio_lag_ms=${rig?.takeAudioLagMs() ?: -1}," +
                 "enc_busy=${rig?.videoBusyDrops() ?: -1}")
             lastV = v; lastA = a

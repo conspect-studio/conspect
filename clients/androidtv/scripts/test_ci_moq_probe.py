@@ -363,3 +363,37 @@ class LiveScreensTest(unittest.TestCase):
         self.assertEqual('camera+mic', r['source'])
         self.assertEqual('RuntimeError', r['live-sending']['error'])
         self.assertTrue(any('op' in a and 'stop' in a for a in calls))
+
+
+class DeliveryTest(unittest.TestCase):
+    def ticks(self, base, n, v=30, a=47, skip=()):
+        return ''.join(f'INSTRUMENTATION_STATUS: moq_bg_tick=t={i},unix_ms={(base + i) * 1000 + 300},video={v},audio={a},leases=1\n'
+                       for i in range(n) if i not in skip)
+
+    def recv(self, base, n, v=30, a=47, short=None, skipped=0):
+        out = ''
+        for i in range(n):
+            aa = a - (short or {}).get(i, 0)
+            out += (f'RECV-SECOND unix_ms={(base + i) * 1000 + 600} source=phone session=1 video={v} audio={aa} idr=0 bytes=1 '
+                    f'last_media_ms=1 longest_gap_ms=0 state=live degraded=- video_groups_skipped=0 video_units_skipped=0 '
+                    f'audio_groups_skipped={1 if skipped else 0} audio_units_skipped={skipped}\n')
+        return out
+
+    def test_the_cut_is_excluded_and_counts_are_matched_per_second(self):
+        events = [dict(event='network-off', unix_ms=1_000_050_000), dict(event='network-on', unix_ms=1_000_170_000)]
+        out = self.ticks(1_000_000, 300)
+        recv = ''.join(l for l in self.recv(1_000_000, 300).splitlines(True)
+                       if not 1_000_050 <= int(l.split('unix_ms=')[1].split()[0]) // 1000 < 1_000_200)
+        d = mp.delivery(out, recv, events, 120)
+        self.assertTrue(d['judged'] and d['audio_ok'])
+        self.assertEqual(d['audio_sent'], d['audio_received'])
+
+    def test_a_shortfall_fails_and_says_how_many_were_skipped(self):
+        d = mp.delivery(self.ticks(5, 200), self.recv(5, 200, short={10: 47, 11: 47}, skipped=40), [], 120)
+        self.assertFalse(d['audio_ok'])
+        self.assertEqual(40, d['skipped']['audio_units'])
+        self.assertAlmostEqual(1 - 94 / 9400, d['audio_ratio'], places=3)
+
+    def test_not_judged_without_wall_clock_ticks(self):
+        d = mp.delivery('INSTRUMENTATION_STATUS: moq_bg_tick=t=1,video=1,audio=1,leases=1\n', self.recv(5, 3), [], 120)
+        self.assertFalse(d['judged'])

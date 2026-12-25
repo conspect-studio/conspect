@@ -245,6 +245,42 @@ def bg_verdict(output: str, events, net_loss_s: int) -> dict:
 RECV_SECOND = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=\S+)? session=(\d+) video=(\d+) audio=(\d+)', re.M)
 
 
+RECV_SKIPS = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=\S+)? session=(\d+) .*?video_groups_skipped=(\d+) '
+                        r'video_units_skipped=(\d+) audio_groups_skipped=(\d+) audio_units_skipped=(\d+)', re.M)
+DELIVERY_MIN = 0.995
+
+
+def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: int) -> dict:
+    """Units sent on the phone vs units received at the receiver, for the whole session outside the deliberate network
+    cut (from network-off to network-on + 30 s), matched by device wall-clock second, never from expected rates.
+    Received is decoded at the receiver: delivery, not what a listener heard. Skip counters (cumulative per receiver
+    session, moq-ingest 406facf2) say whether a shortfall was skipped as too late or never arrived."""
+    sent: dict[int, list[int]] = {}
+    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=.*?unix_ms=(\d+),.*?video=(\d+),audio=(\d+)', output, re.M):
+        sent[int(m.group(1)) // 1000] = [int(m.group(2)), int(m.group(3))]
+    recv = receiver_seconds(receiver_text)
+    off = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'network-off'), None)
+    on = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'network-on'), None)
+    cut = set(range(off, (on if on is not None else off + net_loss_s) + 30)) if off is not None else set()
+    if not sent or not recv:
+        return dict(judged=False, why='no per-second sender unix_ms ticks or no receiver lines')
+    lo, hi = min(sent), max(sent)
+    secs = [t for t in range(lo, hi + 1) if t not in cut]
+    # The sender's second t is the unit's send time; one second of transport slack each side.
+    sv = sum(sent.get(t, [0, 0])[0] for t in secs); sa = sum(sent.get(t, [0, 0])[1] for t in secs)
+    rv = sum(recv.get(t, (0, 0))[0] for t in range(lo - 1, hi + 2) if t not in cut)
+    ra = sum(recv.get(t, (0, 0))[1] for t in range(lo - 1, hi + 2) if t not in cut)
+    skips = {}
+    for m in RECV_SKIPS.finditer(receiver_text):
+        skips[m.group(2)] = dict(video_groups=int(m.group(3)), video_units=int(m.group(4)),
+                                 audio_groups=int(m.group(5)), audio_units=int(m.group(6)))
+    total = {k: sum(v[k] for v in skips.values()) for k in ('video_groups', 'video_units', 'audio_groups', 'audio_units')}
+    audio = ra / sa if sa else 0.0
+    return dict(judged=True, seconds=len(secs), audio_sent=sa, audio_received=ra, audio_ratio=round(audio, 4),
+                video_sent=sv, video_received=rv, video_ratio=round(rv / sv, 4) if sv else None,
+                skipped=total, sessions=len(skips), audio_ok=audio >= DELIVERY_MIN)
+
+
 def receiver_seconds(probe_text: str) -> dict[int, tuple[int, int]]:
     """Receiver-side media per wall-clock second (summed over sessions), from the probe's RECV-SECOND lines."""
     out: dict[int, list[int]] = {}
@@ -672,9 +708,19 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     # Design gate 2 evidence, never a pass criterion: the real live screen, before and while sending.
     verdict['live_screens'] = live_screens(device, fingerprint, receiver, logs / 'screens')
     print('live screens: ' + json.dumps(verdict['live_screens']), file=sys.stderr)
+    if receiver is not None:
+        verdict['delivery'] = delivery(out, receiver_text(), done, NET_LOSS_S)
+        d = verdict['delivery']
+        print('delivery (outside the network cut, received = decoded at the receiver, not heard): ' +
+              ' '.join(f'{k}={v}' for k, v in d.items()), file=sys.stderr)
     kill_bad = require_kill(verdict['process_kill'])
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
                                                                        if receiver is not None else [])
+    d = verdict.get('delivery')
+    if d is not None and (not d.get('judged') or not d.get('audio_ok')):
+        receiver_bad.append(f"audio delivery {d.get('audio_received')}/{d.get('audio_sent')} = {d.get('audio_ratio')} "
+                            f"(min {DELIVERY_MIN}), skipped {d.get('skipped')}" if d.get('judged') else
+                            f"audio delivery not judged: {d.get('why')}")
     if receiver_bad:
         raise cc.fail('background leg at the receiver: ' + '; '.join(receiver_bad))
     if kill_bad:

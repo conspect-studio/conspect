@@ -208,8 +208,8 @@ jobs:
       # moq-ingest at the probe commit (lead-verified on origin). Replace with main once the ingest merges.
       PROBE_SHA: ca3b67c3c2ba7fed310fe06621e68f30b42b51c0
       # moq-ingest's real receiver (lease API over HTTPS, IngestHub, engine decode) for the background leg: receiver
-      # evidence per second (moq-ingest 013236de). Empty runs the background leg against the probe.
-      RECEIVER_SHA: 013236dec7c978ecffcae370e3f542477efc394e
+      # evidence per second, with per-session skip counters (moq-ingest 406facf2). Empty runs the background leg against the probe.
+      RECEIVER_SHA: 406facf2431b44bcc3d5216a553a02d97a5123fb
     defaults:
       run:
         shell: bash
