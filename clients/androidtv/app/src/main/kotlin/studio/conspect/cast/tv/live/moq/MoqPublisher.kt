@@ -74,6 +74,9 @@ internal class MoqPublisher(
     /** Diagnostic progress (no URLs or tickets): audio-config, lease, dialled, broadcast, tracks, announced,
      *  first-video, first-audio, engine-receiving. Each name is reported once. */
     private val stage: (String) -> Unit = {},
+    /** Diagnostic redial timeline, every time (no URLs or tickets): "<name> <elapsed ms>" for lost:<kind>, retry:<ms>,
+     *  dial, lease, dialled, announced, first-key. Splits a recovery into detection, backoff, lease, dial and key. */
+    private val timeline: (String) -> Unit = {},
 ) {
     private val stagesSeen = java.util.Collections.synchronizedSet(HashSet<String>())
     private fun reached(name: String) { if (stagesSeen.add(name)) stage(name) }
@@ -137,6 +140,7 @@ internal class MoqPublisher(
             if (!u.key) { droppedBeforeKey++; return }
             awaitingKey = false
             legsStartingOnKey++
+            mark("first-key")
         }
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
@@ -168,14 +172,18 @@ internal class MoqPublisher(
             st?.tally ?: "unknown", lastQuality))
     }
 
+    private fun mark(name: String) = timeline("$name ${nowMs()}")
+
     private fun post(e: LegEvent) {
+        if (e is LegEvent.Lost) mark("lost:${e.failure.javaClass.simpleName}")
         val effects = synchronized(lock) { machine.on(e) }
         val terminal = synchronized(lock) { machine.state.terminal }
         if (terminal || e is LegEvent.Lost) teardown()
         view()
         for (fx in effects) when (fx) {
             is LegEffect.Dial -> scope.launch { dial() }
-            is LegEffect.ScheduleRetry -> scope.launch { delay(fx.delayMs); post(LegEvent.RetryDue(fx.attempt)) }
+            is LegEffect.ScheduleRetry -> scope.launch {
+                mark("retry:${fx.delayMs}"); delay(fx.delayMs); post(LegEvent.RetryDue(fx.attempt)) }
             LegEffect.Teardown -> teardown()
         }
         if (terminal) scope.launch { delay(2_000); scope.cancel() }
@@ -191,12 +199,13 @@ internal class MoqPublisher(
     private fun lost(f: LegFailure) = post(LegEvent.Lost(f, nowMs()))
 
     private suspend fun dial() {
+        mark("dial")
         val asc = if (wantAudio) waitFor(5_000) { audioConfig() } else null
         if (wantAudio && asc == null) return lost(LegFailure.Codec("audio encoder produced no config"))
         if (asc != null) reached("audio-config")
         val lease = try { leases.acquire() } catch (e: LeaseRefused) { return lost(e.failure) }
             catch (e: Throwable) { return lost(LegFailure.Network(e.javaClass.simpleName)) }
-        reached("lease")
+        reached("lease"); mark("lease")
         val grant = (leases as? EnginePublishLeases)?.lastGrant
         val video = wantVideo && (grant?.camera ?: true)
         val audio = wantAudio && (grant?.mic ?: true)
@@ -205,7 +214,7 @@ internal class MoqPublisher(
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }
         try {
-            reached("dialled")
+            reached("dialled"); mark("dialled")
             val broadcast = moq.createBroadcast(lease.broadcast)
             reached("broadcast")
             val v = if (video) broadcast.publishVideo(MoqVideoInit(MoqVideoFormat.AVC3, ByteArray(0),
@@ -213,7 +222,7 @@ internal class MoqPublisher(
             val a = if (audio) broadcast.publishAudio(MoqAudioInit(MoqAudioFormat.AAC, checkNotNull(asc))) else null
             reached("tracks")
             broadcast.announce(MoqRoute())
-            reached("announced")
+            reached("announced"); mark("announced")
             val l = Leg(lease, moq, broadcast)
             val accepted = synchronized(lock) {
                 if (machine.state !is LegState.Connecting || leg != null) false else { leg = l; true }

@@ -273,8 +273,30 @@ def event_gaps(seconds: dict[int, tuple[int, int]], events: list[dict], window_s
                     recover = sec - start
                 run = 0
         rows.append(dict(event=ev['event'], longest_gap_s=longest, recovered_after_s=recover if longest else 0,
-                         still_silent_at_end=run > 0))
+                         still_silent_at_end=run > 0, **event_rates(seconds, start, end)))
     return rows
+
+
+AUDIO_NOMINAL = 48_000 / 1024  # AAC frames a second at 48 kHz
+
+
+def event_rates(seconds: dict[int, tuple[int, int]], start: int, end: int) -> dict:
+    """Stutter, not only silence: seconds below 80 % of the nominal rate in [start, end). Nominal video is the median
+    of the 10 s before the event (the device step may have lowered it); audio is fixed at 48000/1024 a second."""
+    before = sorted(seconds.get(s, (0, 0))[0] for s in range(start - 10, start))
+    video_nominal = before[len(before) // 2] if before else 0
+    low = []
+    for sec in range(start, end):
+        v, a = seconds.get(sec, (0, 0))
+        if (video_nominal and v < 0.8 * video_nominal) or a < 0.8 * AUDIO_NOMINAL:
+            low.append((sec - start, v, a))
+    worst = min(((sec - start,) + seconds.get(sec, (0, 0)) for sec in range(start, end)),
+                key=lambda x: min(x[1] / video_nominal if video_nominal else 1, x[2] / AUDIO_NOMINAL), default=None)
+    return dict(video_nominal=video_nominal,
+                video_low_s=sum(1 for _, v, _ in low if video_nominal and v < 0.8 * video_nominal),
+                audio_low_s=sum(1 for _, _, a in low if a < 0.8 * AUDIO_NOMINAL),
+                worst=dict(at_s=worst[0], video=worst[1], audio=worst[2]) if worst else None,
+                steady_after_s=(low[-1][0] + 1) if low else 0)
 
 
 def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: 'Receiver | None' = None) -> list[str]:
@@ -420,7 +442,10 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     verdict['evidence'] = 'real moq-ingest receiver (RECV-SECOND)' if receiver is not None else 'probe: sender counters'
     verdict['receiver'] = event_gaps(recv, done) if recv else 'none: receiver prints no per-second lines'
     for row in verdict['receiver'] if recv else []:
+        w = row['worst'] or {}
         print(f"receiver {row['event']}: longest_gap_s={row['longest_gap_s']} recovered_after_s={row['recovered_after_s']}"
+              f" video_low_s={row['video_low_s']}/{row['video_nominal']}fps audio_low_s={row['audio_low_s']}"
+              f" worst=+{w.get('at_s')}s:v{w.get('video')}/a{w.get('audio')} steady_after_s={row['steady_after_s']}"
               f"{' STILL SILENT' if row['still_silent_at_end'] else ''}", file=sys.stderr)
     verdict['process_kill'] = kill_and_check_resume_offer(device, fingerprint, receiver=receiver)
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']

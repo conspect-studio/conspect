@@ -12,6 +12,8 @@ internal data class DeviceFacts(
     val thermal: Int?,
     val batteryPercent: Int,
     val charging: Boolean,
+    /** A floor asked for by a slow encoder ([EncoderLoad]); never above LOWER_RESOLUTION. */
+    val encoder: DeviceStep = DeviceStep.FULL,
 )
 
 internal class DeviceGovernor(private val upHoldMs: Long = 60_000) {
@@ -35,7 +37,7 @@ internal class DeviceGovernor(private val upHoldMs: Long = 60_000) {
             f.batteryPercent <= 15 -> DeviceStep.LOWER_FRAME_RATE
             else -> DeviceStep.FULL
         }
-        return maxOf(heat, battery)
+        return maxOf(heat, battery, f.encoder)
     }
 
     /**

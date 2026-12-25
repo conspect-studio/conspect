@@ -93,6 +93,7 @@ class LiveService : Service() {
     /** The media side (camera/mic/encoders/publisher/return/ISO), built by [rigFactory] at start. */
     internal var rig: MediaRig? = null
     private val governor = DeviceGovernor()
+    private val encoderLoad = EncoderLoad()
     private var lastStep = DeviceStep.FULL
     private val offScreen = OffScreenTracker()
     /** Activities showing the broadcast (bound and resumed); zero means the user is away from the app. */
@@ -258,7 +259,9 @@ class LiveService : Service() {
             val call = mode == android.media.AudioManager.MODE_IN_CALL || mode == android.media.AudioManager.MODE_IN_COMMUNICATION ||
                 mode == android.media.AudioManager.MODE_RINGTONE
             if (call != controller.inCall) apply(controller.on(if (call) LiveEvent.CallStarted else LiveEvent.CallEnded))
-            val facts = deviceFacts()
+            val load = (rig as? LiveRig)?.takeVideoLoad()
+            val facts = deviceFacts().copy(encoder = load?.let { (busy, offered) -> encoderLoad.second(busy, offered, lastStep) }
+                ?: encoderLoad.floor)
             if (facts.batteryPercent in 0..5 && !facts.charging) { apply(controller.on(LiveEvent.BatteryFlat)); return }
             val step = governor.update(facts, SystemClock.elapsedRealtime())
             if (step != lastStep) { lastStep = step; (rig as? LiveRig)?.deviceStep(step); notifyLive() }
@@ -326,16 +329,24 @@ class LiveService : Service() {
         wifi?.let { if (it.isHeld) it.release() }; wifi = null
     }
 
+    private var networkWasLost = false
+
     private fun watchNetwork() {
         if (netCallback != null) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 main.post {
-                    val changed = lastNetwork != null && lastNetwork != network
+                    // A different network, or any network after none: redial now instead of waiting out the backoff.
+                    val changed = lastNetwork != network || networkWasLost
+                    val first = lastNetwork == null && !networkWasLost
                     lastNetwork = network
-                    if (changed) rig?.networkChanged()
+                    networkWasLost = false
+                    if (changed && !first) rig?.networkChanged()
                 }
+            }
+            override fun onLost(network: Network) {
+                main.post { if (network == lastNetwork) networkWasLost = true }
             }
         }
         cm.registerDefaultNetworkCallback(cb)

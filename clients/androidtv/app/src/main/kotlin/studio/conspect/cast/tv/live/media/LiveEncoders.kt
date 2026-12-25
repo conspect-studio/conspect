@@ -7,6 +7,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.SystemClock
 import android.os.HandlerThread
 import android.graphics.ImageFormat
 import android.media.Image
@@ -73,6 +74,11 @@ internal class LiveVideoEncoder(
     /** Of [dropped]: frames refused because the encoder had no free input (it is slower than the camera). */
     @Volatile var droppedBusy = 0L
         private set
+    /** Queue time of each input by pts, to measure the encoder's own latency (input queued → output ready). */
+    private val queuedAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    /** Largest encode latency (ms) since the last [takeEncodeMaxMs]. */
+    private val encodeMaxMs = java.util.concurrent.atomic.AtomicLong(0)
+    fun takeEncodeMaxMs(): Long = encodeMaxMs.getAndSet(0)
     /** The encoder chosen (for diagnostics: a software encoder on an emulator is much slower than a phone's). */
     val encoderName: String get() = runCatching { codec.name }.getOrDefault("?")
 
@@ -121,8 +127,13 @@ internal class LiveVideoEncoder(
     }
 
     /** As [offer], with the caller filling the codec's YUV planes (a synthetic source in instrumented tests). */
+    /** Frames offered by the camera (taken or refused). */
+    @Volatile var offered = 0L
+        private set
+
     fun offerFilled(timestampNs: Long, active: () -> Boolean, fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (released) return false
+        offered++
         val pts = stamp(timestampNs) ?: run { dropped++; return false }
         val index = freeInputs.poll() ?: run { dropped++; droppedBusy++; return false }
         try {
@@ -130,6 +141,7 @@ internal class LiveVideoEncoder(
             fill(target.planes)
             // Consent is checked again after the copy and before the frame enters the encoder.
             if (!active() || released) { freeInputs.add(index); return false }
+            if (queuedAt.size < 64) queuedAt[pts] = SystemClock.elapsedRealtime()
             codec.queueInputBuffer(index, 0, cfg.width * cfg.height * 3 / 2, pts, 0)
             return true
         } catch (e: IllegalStateException) {
@@ -162,6 +174,9 @@ internal class LiveVideoEncoder(
                         frames++
                         sink(EncodedUnit(unit.payload, info.presentationTimeUs, unit.keyframe))
                     }
+                }
+                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) queuedAt.remove(info.presentationTimeUs)?.let { t ->
+                    encodeMaxMs.accumulateAndGet(SystemClock.elapsedRealtime() - t, ::maxOf)
                 }
                 c.releaseOutputBuffer(index, false)
             } catch (e: Exception) { if (!released) onError(e) }
@@ -200,7 +215,8 @@ internal class LiveAudioEncoder(
     private val onError: (Exception) -> Unit,
 ) {
     companion object { const val RATE = 48_000; const val BLOCK = 1024 }
-    private val thread = HandlerThread("live-audio-enc").apply { start() }
+    // Audio priority, and never shared with video or UI work: a busy device must cost picture, not sound (#1070).
+    private val thread = HandlerThread("live-audio-enc", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
     private val handler = Handler(thread.looper)
     private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
     private val freeInputs = ArrayDeque<Int>()

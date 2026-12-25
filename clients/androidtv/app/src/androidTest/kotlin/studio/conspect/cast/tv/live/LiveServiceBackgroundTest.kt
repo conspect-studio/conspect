@@ -80,6 +80,8 @@ class LiveServiceBackgroundTest {
         override fun start(sink: (ShortArray, Long) -> Unit, failed: (Exception) -> Unit) {
             stop.set(false)
             t = Thread {
+                // As the real mic reader: audio priority (LocalMicSource).
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
                 var sample = 0L
                 val start = System.nanoTime()
                 while (!stop.get()) {
@@ -109,12 +111,13 @@ class LiveServiceBackgroundTest {
                 System::currentTimeMillis)
         } else ProbeLeases("https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/?probe-publish=1")
         var publisher: MoqPublisher? = null
+        var rig: LiveRig? = null
         LiveService.rigFactory = { _, _, changed ->
             LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
                 MoqPublisher(leases, tls, wantVideo = v, wantAudio = a, videoHint = 640 to 360, audioConfig = asc,
                     quality = null, requestKeyframe = key, applyQuality = {}, onView = onView,
-                    stage = { report("moq_bg_stage", it) }).also { publisher = it }
-            }, changed)
+                    stage = { report("moq_bg_stage", it) }, timeline = { report("moq_bg_leg", it) }).also { publisher = it }
+            }, changed).also { rig = it }
         }
         val ctx = instrumentation.targetContext
         val intent = LiveIntent("probe", "android-bg", camera = true, mic = true, iso = false, returnOn = false,
@@ -138,7 +141,8 @@ class LiveServiceBackgroundTest {
             val p = publisher
             val v = p?.sentVideo ?: 0; val a = p?.sentAudio ?: 0
             report("moq_bg_tick", "t=${(SystemClock.elapsedRealtime() - end) / 1000 + seconds},video=${v - lastV}," +
-                "audio=${a - lastA},leases=${(leases as? ProbeLeases)?.acquired ?: -1}")
+                "audio=${a - lastA},leases=${(leases as? ProbeLeases)?.acquired ?: -1},audio_lag_ms=${rig?.takeAudioLagMs() ?: -1}," +
+                "enc_busy=${rig?.videoBusyDrops() ?: -1}")
             lastV = v; lastA = a
         }
         report("moq_bg_done", "leases=${(leases as? ProbeLeases)?.acquired ?: -1},video=${publisher?.sentVideo},audio=${publisher?.sentAudio}")

@@ -183,9 +183,21 @@ class ReceiverTest(unittest.TestCase):
         events = [dict(event='lock', unix_ms=(base + 20) * 1000), dict(event='home', unix_ms=(base + 40) * 1000),
                   dict(event='network-off', unix_ms=(base + 48) * 1000)]
         rows = mp.event_gaps(secs, events, window_s=12)
-        self.assertEqual(rows[0], dict(event='lock', longest_gap_s=3, recovered_after_s=5, still_silent_at_end=False))
+        gap = {k: rows[0][k] for k in ('event', 'longest_gap_s', 'recovered_after_s', 'still_silent_at_end')}
+        self.assertEqual(gap, dict(event='lock', longest_gap_s=3, recovered_after_s=5, still_silent_at_end=False))
+        self.assertEqual(rows[0]['audio_low_s'], 3)  # the 3 silent seconds also count as low
         self.assertEqual(rows[1]['longest_gap_s'], 0)
         self.assertTrue(rows[2]['still_silent_at_end'])
+
+    def test_event_rates_count_stutter_not_only_silence(self):
+        # Run 51786510274 around activity-recreate: no silent second, yet audio fell to 4 of ~47 frames.
+        secs = {s: (30, 47) for s in range(90, 100)}
+        secs.update({100: (23, 50), 101: (5, 4), 102: (6, 9), 103: (3, 16), 104: (35, 80), 105: (30, 47), 106: (30, 47)})
+        r = mp.event_rates(secs, 100, 107)
+        self.assertEqual(r['video_nominal'], 30)
+        self.assertEqual((r['video_low_s'], r['audio_low_s']), (4, 3))
+        self.assertEqual(r['worst'], dict(at_s=1, video=5, audio=4))
+        self.assertEqual(r['steady_after_s'], 4)
 
     def test_app_task_ids_from_stack_list(self):
         listing = ('RootTask id=1 bounds=[0,0][1080,2400] displayId=0 userId=0\n'

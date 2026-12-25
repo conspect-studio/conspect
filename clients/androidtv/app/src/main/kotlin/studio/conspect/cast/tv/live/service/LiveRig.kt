@@ -54,6 +54,21 @@ internal class LiveRig(
     @Volatile var step: DeviceStep = DeviceStep.FULL
         private set
     private var clock: PublishClock? = null
+    /** Sender-side lateness: the largest capture-to-send delay of an audio frame since the last [takeAudioLagMs]. */
+    private val audioLagMs = java.util.concurrent.atomic.AtomicLong(0)
+    fun takeAudioLagMs(): Long = audioLagMs.getAndSet(0)
+    fun videoBusyDrops(): Long = venc?.droppedBusy ?: 0
+    private var loadOf: LiveVideoEncoder? = null
+    private var loadBusy = 0L
+    private var loadOffered = 0L
+
+    /** Since the last call: (frames refused for a busy encoder, frames offered). A rebuilt encoder starts at zero. */
+    fun takeVideoLoad(): Pair<Long, Long> {
+        val e = venc ?: return 0L to 0L
+        if (e !== loadOf) { loadOf = e; loadBusy = 0; loadOffered = 0 }
+        val busy = e.droppedBusy; val offered = e.offered
+        return ((busy - loadBusy) to (offered - loadOffered)).also { loadBusy = busy; loadOffered = offered }
+    }
 
     override val sending: Boolean get() = view?.sending == true
 
@@ -97,7 +112,11 @@ internal class LiveRig(
     private fun startAudio() {
         if (!running || audio == null) return
         val clk = checkNotNull(clock)
-        val enc = LiveAudioEncoder(64_000, { u -> publisher?.audio(u) }, {}) { e -> h.post { audioFailed(e) } }
+        val enc = LiveAudioEncoder(64_000, { u ->
+            publisher?.audio(u)
+            val lag = (clk.toUs(System.nanoTime(), PublishClock.Domain.MONOTONIC) - u.ptsUs) / 1000
+            audioLagMs.accumulateAndGet(lag, ::maxOf)
+        }, {}) { e -> h.post { audioFailed(e) } }
         aenc = enc
         audio.start({ pcm, ns ->
             val us = clk.toUs(ns, PublishClock.Domain.MONOTONIC)
