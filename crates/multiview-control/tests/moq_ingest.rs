@@ -343,6 +343,7 @@ async fn closed_code(publisher: &Publisher) -> Option<u16> {
                 close_code::OPERATOR_ENDED,
                 close_code::TAKEN_OVER,
                 close_code::REFUSED,
+                close_code::SOURCE_REMOVED,
             ]
             .into_iter()
             .find(|c| text.contains(&format!("App({c})")))
@@ -566,6 +567,96 @@ async fn the_same_publishers_redial_supersedes_its_old_session_silently() {
 }
 
 /// 409/429/503 carry `Retry-After` (delta-seconds) and a problem type.
+/// The lease route reads the hub's LIVE token (lead, item 6 security): a
+/// rotated token works at once, the old one is refused with its own problem
+/// type (`moq-token-changed`), the running session stays up, a removed token
+/// is refused while API keys keep working, a removed source ends its session
+/// as `source_removed`, and no token text appears in any response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lease_route_follows_live_token_changes() {
+    const ROTATED: &str = "rotated-token-9876543210";
+    let door = door(DEFAULT_LIMITS).await;
+    let body = lease(&door).await;
+    let first_lease = body["lease_id"].as_str().unwrap().to_owned();
+    let publisher = publish(
+        &door,
+        body["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, ""),
+    )
+    .await
+    .unwrap();
+    let route = format!("/api/v1/sources/{SOURCE}/moq-publish");
+
+    door.hub
+        .set_source(SOURCE, SourcePolicy { audio: true }, Some(ROTATED))
+        .unwrap();
+    let (status, body) = call(&door.router, "POST", &route, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["type"], "/problems/moq-token-changed", "{body}");
+    assert!(!body.to_string().contains(TOKEN) && !body.to_string().contains(ROTATED));
+    assert_eq!(
+        state_of(&door.hub, &first_lease).end_reason,
+        None,
+        "a token change never ends the running session"
+    );
+    drop(publisher);
+    // The same publisher (identity "token") redials with the new token.
+    let (status, body) = call(&door.router, "POST", &route, Some(ROTATED)).await;
+    assert_eq!(status, StatusCode::CREATED, "the rotated token works: {body}");
+
+    door.hub
+        .set_source(SOURCE, SourcePolicy { audio: true }, None)
+        .unwrap();
+    let (status, body) = call(&door.router, "POST", &route, Some(ROTATED)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["type"], "/problems/moq-token-changed", "{body}");
+    let (status, body) = call(
+        &door.router,
+        "POST",
+        &route,
+        Some(support::OPERATOR_TOKEN),
+    )
+    .await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "API keys still work: {body}");
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "API keys still work: {body}");
+
+    let body = lease_with(&door, support::OPERATOR_TOKEN).await;
+    let live = publish(
+        &door,
+        body["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, ""),
+    )
+    .await
+    .unwrap();
+    door.hub.remove_source(SOURCE);
+    assert_eq!(
+        closed_code(&live).await,
+        Some(multiview_moq::ingest::close_code::SOURCE_REMOVED)
+    );
+}
+
+async fn lease_with(door: &Door, bearer: &str) -> serde_json::Value {
+    let mut tries = 0;
+    loop {
+        let (status, body) = call(
+            &door.router,
+            "POST",
+            &format!("/api/v1/sources/{SOURCE}/moq-publish"),
+            Some(bearer),
+        )
+        .await;
+        if status == StatusCode::CREATED {
+            return body;
+        }
+        // A superseded or conflicting holder clears within moments.
+        tries += 1;
+        assert!(tries < 50, "{status} {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refusals_are_typed_problems_with_retry_after() {
     let door = door(DEFAULT_LIMITS).await;

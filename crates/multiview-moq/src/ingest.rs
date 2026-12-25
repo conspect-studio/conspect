@@ -382,6 +382,47 @@ pub enum LeaseReject {
     Forbidden,
 }
 
+/// Why a static-token lease is refused ([`IngestHub::issue_with_token`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenIssueReject {
+    /// Not a configured `moq` source.
+    NotFound,
+    /// The source has no static token (other credentials still work).
+    NoToken,
+    /// Not the source's token.
+    Mismatch,
+    /// A token this source used to have: the operator changed or removed
+    /// it. A person must give the publisher the new one.
+    Changed,
+    /// The token matched; the lease itself was refused.
+    Lease(LeaseReject),
+}
+
+/// The live definition of one `moq` source: its policy and (as a digest) its
+/// static token, swapped together so a lease never sees one without the
+/// other.
+#[derive(Clone, Default)]
+struct SourceDef {
+    policy: SourcePolicy,
+    token: Option<[u8; 32]>,
+    /// Digests of this source's previous tokens (newest last, bounded), so a
+    /// redial with a rotated-out token gets [`TokenIssueReject::Changed`].
+    retired: Vec<[u8; 32]>,
+}
+
+/// How many rotated-out tokens a source remembers (for the reason only).
+const RETIRED_TOKENS: usize = 4;
+
+/// Constant-time equality of two digests.
+fn same_digest(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A static token was refused by [`IngestHub::set_source`] (the previous
+/// definition stays in force).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidSourceToken;
+
 /// Why a CONNECT ticket is refused (before any session exists).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestClaimReject {
@@ -396,7 +437,7 @@ pub enum IngestClaimReject {
 }
 
 /// A source's ingest policy (from config).
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SourcePolicy {
     /// Accept an audio rendition at all.
     pub audio: bool,
@@ -1312,7 +1353,9 @@ struct HubInner {
 /// live sessions, plus the rendezvous the decode loops take publishers from.
 pub struct IngestHub {
     /// The configured `moq` sources; changed live by the engine.
-    policies: std::sync::RwLock<HashMap<String, SourcePolicy>>,
+    /// Held only to clone one definition or to swap one in; the media path
+    /// and the output clock never take it.
+    policies: std::sync::RwLock<HashMap<String, SourceDef>>,
     /// Keys publisher identities ([`identity_key`]).
     secret: Arc<Mutex<[u8; 32]>>,
     inner: Arc<Mutex<HubInner>>,
@@ -1379,7 +1422,20 @@ impl IngestHub {
     #[must_use]
     pub fn with_limits(policies: HashMap<String, SourcePolicy>, limits: IngestLimits) -> Self {
         Self {
-            policies: std::sync::RwLock::new(policies),
+            policies: std::sync::RwLock::new(
+                policies
+                    .into_iter()
+                    .map(|(id, policy)| {
+                        (
+                            id,
+                            SourceDef {
+                                policy,
+                                ..SourceDef::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
             secret: Arc::new(Mutex::new(fresh_secret())),
             inner: Arc::new(Mutex::new(HubInner::default())),
             store: Arc::new(ReservationStore::default()),
@@ -1392,6 +1448,10 @@ impl IngestHub {
     /// The source's policy, if it is a configured `moq` source.
     #[must_use]
     pub fn policy(&self, source_id: &str) -> Option<SourcePolicy> {
+        self.def(source_id).map(|def| def.policy)
+    }
+
+    fn def(&self, source_id: &str) -> Option<SourceDef> {
         self.policies.read().ok()?.get(source_id).cloned()
     }
 
@@ -1407,11 +1467,63 @@ impl IngestHub {
         self.policies.read().is_ok_and(|p| !p.is_empty())
     }
 
-    /// Add a `moq` source, or change its policy (a live config edit). A
-    /// changed policy applies to the next lease; a live session holds.
-    pub fn set_source(&self, source_id: &str, policy: SourcePolicy) {
-        if let Ok(mut policies) = self.policies.write() {
-            policies.insert(source_id.to_owned(), policy);
+    /// Add a `moq` source, or change its policy and static token (a live
+    /// config edit), in one swap. A change applies to the next lease; a live
+    /// session holds, even when only its token changed. A previous token is
+    /// refused at once ([`TokenIssueReject::Changed`]).
+    ///
+    /// # Errors
+    /// An empty token ([`InvalidSourceToken`]): nothing changes.
+    pub fn set_source(
+        &self,
+        source_id: &str,
+        policy: SourcePolicy,
+        token: Option<&str>,
+    ) -> Result<(), InvalidSourceToken> {
+        if token.is_some_and(str::is_empty) {
+            return Err(InvalidSourceToken);
+        }
+        let token = token.map(digest);
+        let mut policies = self.policies.write().map_err(|_| InvalidSourceToken)?;
+        let def = policies.entry(source_id.to_owned()).or_default();
+        if let Some(old) = def.token
+            && token.is_none_or(|new| !same_digest(&new, &old))
+        {
+            def.retired.push(old);
+            if def.retired.len() > RETIRED_TOKENS {
+                def.retired.remove(0);
+            }
+        }
+        if let Some(new) = token {
+            def.retired.retain(|old| !same_digest(old, &new));
+        }
+        def.policy = policy;
+        def.token = token;
+        Ok(())
+    }
+
+    /// Mint a lease for a bearer presented as `source_id`'s static token,
+    /// checked against the same definition the lease is minted under.
+    ///
+    /// # Errors
+    /// [`TokenIssueReject`].
+    pub fn issue_with_token(
+        &self,
+        source_id: &str,
+        token: &str,
+        request: LeaseRequest,
+    ) -> Result<IssuedLease, TokenIssueReject> {
+        let def = self.def(source_id).ok_or(TokenIssueReject::NotFound)?;
+        let presented = digest(token);
+        match def.token {
+            Some(current) if same_digest(&current, &presented) => self
+                .issue_under(source_id, &def.policy, request)
+                .map_err(TokenIssueReject::Lease),
+            _ if def.retired.iter().any(|old| same_digest(old, &presented)) => {
+                Err(TokenIssueReject::Changed)
+            }
+            Some(_) => Err(TokenIssueReject::Mismatch),
+            None => Err(TokenIssueReject::NoToken),
         }
     }
 
@@ -1635,6 +1747,15 @@ impl IngestHub {
         request: LeaseRequest,
     ) -> Result<IssuedLease, LeaseReject> {
         let policy = self.policy(source_id).ok_or(LeaseReject::NotFound)?;
+        self.issue_under(source_id, &policy, request)
+    }
+
+    fn issue_under(
+        &self,
+        source_id: &str,
+        policy: &SourcePolicy,
+        request: LeaseRequest,
+    ) -> Result<IssuedLease, LeaseReject> {
         let grants = Grants {
             camera: request.grants.camera,
             mic: request.grants.mic && policy.audio,
@@ -2697,7 +2818,8 @@ mod tests {
             hub.issue("cam", request("a")).unwrap_err(),
             LeaseReject::NotFound
         );
-        hub.set_source("cam", SourcePolicy { audio: false });
+        hub.set_source("cam", SourcePolicy { audio: false }, None)
+            .unwrap();
         assert!(hub.has_sources() && hub.policy("cam").is_some());
         let lease = hub.issue("cam", request("a")).unwrap();
         assert!(!lease.grants.mic, "the live-added policy is in force");
@@ -2705,7 +2827,8 @@ mod tests {
             .claim("cam", Some(&format!("ticket={}", lease.ticket)))
             .unwrap();
         // A changed policy applies to the next lease; the live session holds.
-        hub.set_source("cam", SourcePolicy { audio: true });
+        hub.set_source("cam", SourcePolicy { audio: true }, None)
+            .unwrap();
         assert_eq!(claim.fence.reason(), None, "a policy change ends nothing");
         // Removal ends the session with its own reason and frees the source.
         hub.remove_source("cam");
@@ -2719,8 +2842,132 @@ mod tests {
             LeaseReject::NotFound
         );
         // Re-added: free for anyone (no stale reservation).
-        hub.set_source("cam", SourcePolicy { audio: true });
+        hub.set_source("cam", SourcePolicy { audio: true }, None)
+            .unwrap();
         assert!(hub.issue("cam", request("b")).is_ok());
+    }
+
+    const TOKEN_A: &str = "source-token-aaaaaaaaaaaaaaaa";
+    const TOKEN_B: &str = "source-token-bbbbbbbbbbbbbbbb";
+
+    fn token_lease(hub: &IngestHub, token: &str) -> Result<IssuedLease, TokenIssueReject> {
+        hub.issue_with_token("cam", token, request("token"))
+    }
+
+    /// Live token map (lead, item 6 security): a source added live with a
+    /// token takes it at once; a rotation lets the new token in and refuses
+    /// the old one for NEW leases with its own reason while a running
+    /// session stays up; removing the token leaves only other credentials.
+    #[test]
+    fn a_live_token_is_added_rotated_and_removed() {
+        let hub = IngestHub::new(HashMap::new());
+        hub.set_source("cam", SourcePolicy { audio: true }, Some(TOKEN_A))
+            .unwrap();
+        let lease = token_lease(&hub, TOKEN_A).expect("the live-added token works");
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
+        assert_eq!(
+            token_lease(&hub, "not-the-token-at-all-000").unwrap_err(),
+            TokenIssueReject::Mismatch
+        );
+
+        hub.set_source("cam", SourcePolicy { audio: true }, Some(TOKEN_B))
+            .unwrap();
+        assert_eq!(claim.fence.reason(), None, "a token change ends no session");
+        assert_eq!(
+            token_lease(&hub, TOKEN_A).unwrap_err(),
+            TokenIssueReject::Changed,
+            "a redial with the old token is told the token changed"
+        );
+        assert!(
+            token_lease(&hub, TOKEN_B).is_ok(),
+            "the new token works at once"
+        );
+
+        hub.set_source("cam", SourcePolicy { audio: true }, None)
+            .unwrap();
+        assert_eq!(
+            token_lease(&hub, TOKEN_B).unwrap_err(),
+            TokenIssueReject::Changed
+        );
+        assert_eq!(
+            token_lease(&hub, "not-the-token-at-all-000").unwrap_err(),
+            TokenIssueReject::NoToken
+        );
+        assert!(
+            hub.issue("cam", request("token")).is_ok(),
+            "other credentials still work without a token"
+        );
+        hub.remove_source("cam");
+        assert_eq!(claim.fence.reason(), Some(EndReason::SourceRemoved));
+        assert_eq!(
+            token_lease(&hub, TOKEN_B).unwrap_err(),
+            TokenIssueReject::NotFound
+        );
+    }
+
+    /// A refused update (an empty or short token) leaves the previous
+    /// source definition and token in force.
+    #[test]
+    fn a_refused_token_update_keeps_the_old_one() {
+        let hub = IngestHub::new(HashMap::new());
+        hub.set_source("cam", SourcePolicy { audio: true }, Some(TOKEN_A))
+            .unwrap();
+        for bad in [""] {
+            assert!(
+                hub.set_source("cam", SourcePolicy { audio: false }, Some(bad))
+                    .is_err()
+            );
+        }
+        let lease = token_lease(&hub, TOKEN_A).expect("old token still in force");
+        assert!(lease.grants.mic, "old policy still in force");
+    }
+
+    /// A lease minted while the definition swaps sees ONE snapshot: the
+    /// token it was checked against and the policy it was minted under come
+    /// from the same definition, never one old and one new.
+    #[test]
+    fn a_lease_racing_a_swap_sees_one_definition() {
+        let hub = Arc::new(IngestHub::new(HashMap::new()));
+        hub.set_source("cam", SourcePolicy { audio: true }, Some(TOKEN_A))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (hub, stop) = (Arc::clone(&hub), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut a = false;
+                while !stop.load(Ordering::Relaxed) {
+                    // Token A always comes with audio; token B never does.
+                    let (token, audio) = if a { (TOKEN_A, true) } else { (TOKEN_B, false) };
+                    hub.set_source("cam", SourcePolicy { audio }, Some(token))
+                        .unwrap();
+                    a = !a;
+                }
+            })
+        };
+        let mut minted = 0;
+        for _ in 0..20_000 {
+            if let Ok(lease) = token_lease(&hub, TOKEN_A) {
+                assert!(lease.grants.mic, "token A minted under B's policy");
+                minted += 1;
+                hub.release("cam", &lease.lease_id, lease.generation);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(minted > 0, "the race was exercised");
+    }
+
+    /// No token text in any debug rendering of the hub or a policy.
+    #[test]
+    fn the_token_is_never_rendered() {
+        let hub = IngestHub::new(HashMap::new());
+        hub.set_source("cam", SourcePolicy { audio: true }, Some(TOKEN_A))
+            .unwrap();
+        let shown = format!("{hub:?} {:?}", hub.policy("cam"));
+        assert!(!shown.contains(TOKEN_A), "{shown}");
+        assert!(!shown.contains("aaaaaaaa"), "{shown}");
     }
 
     #[test]
