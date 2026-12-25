@@ -1877,6 +1877,10 @@ segment_ms = 1000
             load_source: Box::new(CountingLoadSource {
                 polls: std::sync::Arc::clone(&polls),
             }),
+            #[cfg(feature = "moq-output")]
+            moq_ingest: std::sync::Arc::new(multiview_moq::ingest::IngestHub::new(
+                std::collections::HashMap::new(),
+            )),
         };
 
         let (placement, slot) = spawner.decode_placement_for("live1");
@@ -1996,6 +2000,10 @@ segment_ms = 1000
             load_source: Box::new(CountingLoadSource {
                 polls: std::sync::Arc::clone(&polls),
             }),
+            #[cfg(feature = "moq-output")]
+            moq_ingest: std::sync::Arc::new(multiview_moq::ingest::IngestHub::new(
+                std::collections::HashMap::new(),
+            )),
         };
 
         let source: multiview_config::Source = serde_json::from_value(serde_json::json!({
@@ -5430,6 +5438,8 @@ impl Pipeline {
             island: Arc::clone(&self.live_island),
             #[cfg(feature = "gpu")]
             load_source: crate::system_metrics::default_load_source(),
+            #[cfg(feature = "moq-output")]
+            moq_ingest: Arc::clone(&self.moq_ingest),
         }
     }
 
@@ -6220,11 +6230,10 @@ impl Pipeline {
         self.switcher_state_dir = Some(state_dir.to_path_buf());
         // MoQ ingest reservations survive an engine restart: a publisher that
         // was live keeps its source and may redial within the grace period.
+        // Also with no `moq` source at boot: one may be added live.
         #[cfg(feature = "moq-output")]
-        if self.moq_ingest.has_sources() {
-            self.moq_ingest
-                .set_reservation_file(state_dir.join("moq-ingest-reservations.json"));
-        }
+        self.moq_ingest
+            .set_reservation_file(state_dir.join("moq-ingest-reservations.json"));
         for output in &mut self.outputs {
             if let RunnableOutput::Cast {
                 id,
@@ -13974,6 +13983,11 @@ struct LiveIngestSpawner {
     /// (NVML in production; injectable for the placement-consult tests).
     #[cfg(feature = "gpu")]
     load_source: Box<dyn multiview_hal::LoadSource + Send + Sync>,
+    /// The run's `MoQ` ingest hub: a live add/edit/remove of a `moq` source
+    /// updates its definition (policy + token, one swap) at once, so a phone
+    /// can publish before the source is routed.
+    #[cfg(feature = "moq-output")]
+    moq_ingest: Arc<multiview_moq::ingest::IngestHub>,
 }
 
 #[cfg(feature = "overlay")]
@@ -14009,6 +14023,7 @@ impl LiveIngestSpawner {
 
 impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
     fn catalogue(&self, spawn: &crate::live_sources::SourceSpawn) -> bool {
+        self.define_moq(&spawn.source);
         let Some((catalogue, manager)) = &self.demand else {
             return false;
         };
@@ -14095,6 +14110,9 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
     }
 
     fn update_policy(&self, spawn: &crate::live_sources::SourceSpawn) -> bool {
+        // A token is not media: a token-only edit lands here and keeps the
+        // running session; the hub takes the new definition either way.
+        self.define_moq(&spawn.source);
         let Some((catalogue, manager)) = &self.demand else {
             return false;
         };
@@ -14120,6 +14138,7 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
         registry: &crate::live_sources::StopRegistry,
     ) -> Option<crate::live_sources::SpawnedProducer> {
         let crate::live_sources::SourceSpawn { source, store } = spawn;
+        self.define_moq(&source);
         let audio = self.audio_route.load();
         // The hub has stopped both old rails before this same-id edit. Do not
         // let the replacement audio decode place B against A's video anchor
@@ -14130,7 +14149,11 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
             .load()
             .map_or(0, |anchor| anchor.generation);
         let produced = self.spawn_video(&source, store, registry, lifecycle, None);
-        if let Some(handle) = audio {
+        // A push kind's audio rides its video receive: `spawn_video` joined
+        // its store to the bus already.
+        let rides_video =
+            cfg!(feature = "moq-output") && matches!(source.kind, SourceKind::Moq { .. });
+        if let Some(handle) = audio.filter(|_| !rides_video) {
             let audio_store = produced.as_ref().and_then(|p| {
                 spawn_live_audio(&source, &p.stop, registry, lifecycle, anchor_floor)
             });
@@ -14159,6 +14182,9 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
     }
 
     fn source_removed(&self, id: &str) {
+        // Config removal (never routing): a moq session ends source_removed.
+        #[cfg(feature = "moq-output")]
+        self.moq_ingest.remove_source(id);
         #[cfg(feature = "overlay")]
         crate::caption_status::forget(id);
         #[cfg(feature = "youtube")]
@@ -14242,6 +14268,31 @@ fn spawn_live_audio(
 }
 
 impl LiveIngestSpawner {
+    /// Hand a live source definition to the `MoQ` ingest hub: a `moq` source
+    /// is (re)defined with its policy and token in one swap; any other kind
+    /// under that id is not a `moq` source (an edit away from `moq` ends a
+    /// session as `source_removed`).
+    #[cfg(feature = "moq-output")]
+    fn define_moq(&self, source: &Source) {
+        if let SourceKind::Moq { token, audio } = &source.kind {
+            let policy = multiview_moq::ingest::SourcePolicy { audio: *audio };
+            if self
+                .moq_ingest
+                .set_source(&source.id, policy, token.as_deref())
+                .is_err()
+            {
+                // Config validation refuses an empty token first.
+                tracing::warn!(source = %source.id, "moq source definition refused; the previous one stays");
+            }
+        } else if self.moq_ingest.policy(&source.id).is_some() {
+            self.moq_ingest.remove_source(&source.id);
+        }
+    }
+
+    #[cfg(not(feature = "moq-output"))]
+    #[allow(clippy::unused_self)]
+    fn define_moq(&self, _source: &Source) {}
+
     /// The video half of [`crate::live_sources::IngestSpawner::spawn`].
     #[allow(clippy::too_many_lines)]
     // reason: live caption setup shares source planning but runs only on the hub worker.
@@ -14290,6 +14341,19 @@ impl LiveIngestSpawner {
         plan.output_origin = Arc::clone(&self.output_origin);
         plan.display = decode_follows_layout(&source.kind).then(|| self.display.clone());
         plan.lifecycle = lifecycle;
+        #[cfg(feature = "moq-output")]
+        if let SourceLocation::Moq { audio } = &plan.location {
+            // The boot stamping's live twin: the hub, and (accepting audio,
+            // on a run with a program bus) a fresh store joined to the bus.
+            plan.moq_ingest = Some(Arc::clone(&self.moq_ingest));
+            if let Some(route) = self.audio_route.load().filter(|_| *audio) {
+                let store = crate::audio::new_store();
+                route.allow_unrouted_unity(&source.id);
+                if route.set_source_audio(&source.id, Some(Arc::clone(&store))) {
+                    plan.moq_audio_store = Some(store);
+                }
+            }
+        }
         plan.source_events = source_events_enabled(&source)
             .then(|| self.source_events.activate(&source.id, lifecycle))
             .flatten();

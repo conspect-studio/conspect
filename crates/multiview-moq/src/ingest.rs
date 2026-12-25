@@ -2032,8 +2032,36 @@ impl IngestHub {
         })
     }
 
+    /// Hand a taken publisher back (its decode rail stopped, e.g. the
+    /// source was unrouted, while the session lives on): the next rail start
+    /// picks the same session up without a redial. Refused (dropped) unless
+    /// it is still the source's live session and nothing newer was handed.
+    pub fn return_publisher(&self, source_id: &str, publisher: IngestPublisher) {
+        if publisher.fence.reason().is_some() || publisher.ring.is_ended() {
+            return;
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let Some(state) = inner.sources.get_mut(source_id) else {
+            return;
+        };
+        let live = state.live.clone();
+        let same = state.leases.iter().any(|lease| {
+            Some(&lease.lease_id) == live.as_ref()
+                && lease
+                    .ring
+                    .as_ref()
+                    .is_some_and(|ring| Arc::ptr_eq(ring, &publisher.ring))
+        });
+        if same && state.publisher.is_none() {
+            state.publisher = Some(publisher);
+        }
+    }
+
     /// The decode loop takes the current publisher for `source_id`, once its
-    /// catalog has been accepted. Once taken, the loop owns it until its ring ends.
+    /// catalog has been accepted. Once taken, the loop owns it until its ring ends
+    /// (or hands it back, [`Self::return_publisher`]).
     #[must_use]
     pub fn take_publisher(&self, source_id: &str) -> Option<IngestPublisher> {
         self.inner
@@ -2845,6 +2873,36 @@ mod tests {
         hub.set_source("cam", SourcePolicy { audio: true }, None)
             .unwrap();
         assert!(hub.issue("cam", request("b")).is_ok());
+    }
+
+    /// Item 6: a decode rail that stops (unrouted) hands the live session
+    /// back for the next start; a superseded or ended one is refused.
+    #[test]
+    fn a_stopped_rail_returns_only_the_live_session() {
+        let hub = hub();
+        let (_, first) = claim_with(&hub, "phone");
+        first.publish_tracks(&hub, Tracks::default());
+        let taken = hub.take_publisher("cam").expect("handed");
+        hub.return_publisher("cam", taken);
+        let again = hub.take_publisher("cam").expect("handed back");
+        // The same phone redials: the old publisher is stale now.
+        let (_, second) = claim_with(&hub, "phone");
+        second.publish_tracks(&hub, Tracks::default());
+        let current = hub.take_publisher("cam").expect("new session handed");
+        hub.return_publisher("cam", again);
+        assert!(
+            hub.take_publisher("cam").is_none(),
+            "a stale session is refused"
+        );
+        hub.return_publisher("cam", current.clone());
+        assert!(hub.take_publisher("cam").is_some());
+        second.fence().fire(EndReason::Closed);
+        hub.return_publisher("cam", current);
+        assert!(
+            hub.take_publisher("cam").is_none(),
+            "an ended session is refused"
+        );
+        drop(first);
     }
 
     const TOKEN_A: &str = "source-token-aaaaaaaaaaaaaaaa";

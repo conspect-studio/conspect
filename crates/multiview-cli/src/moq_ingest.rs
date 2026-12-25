@@ -115,6 +115,12 @@ pub fn drive_moq(drive: &MoqDrive<'_>, stop: &AtomicBool) {
         session = session.wrapping_add(1);
         tracing::info!(source = %drive.id, "moq publisher connected; ingesting");
         Session::new(drive, &publisher, session).run(stop);
+        if stop.load(Ordering::Acquire) {
+            // The rail stopped (unrouted, edited, shut down), not the
+            // publisher: hand the live session back for the next start.
+            hub.return_publisher(drive.id, publisher);
+            break;
+        }
         tracing::info!(source = %drive.id, "moq publisher gone; tile holds last-good → NO_SIGNAL");
     }
 }

@@ -1397,7 +1397,9 @@ async fn run_pipeline_until_ctrl_c(
                 moq_ingest: {
                     let tokens = multiview_cli::moq_ingest::source_tokens(&start.running);
                     let hub = pipeline.moq_ingest();
-                    hub.has_sources().then_some((hub, tokens))
+                    // Always wired: a `moq` source may be added live to a
+                    // run that booted with none (an unknown id is 404).
+                    Some((hub, tokens))
                 },
                 #[cfg(feature = "moq-output")]
                 moq_slot: Some(pipeline.window_subscriptions()),

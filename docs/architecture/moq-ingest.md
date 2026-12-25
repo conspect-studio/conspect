@@ -95,6 +95,7 @@ The picture is shown upright with contain fit: black bars, never stretched or cr
 | `superseded` (same publisher's newer lease) | none (plain cancel) | no | no (new session holds it) |
 | `stopped` (own `DELETE`) | none | no | yes |
 | `closed` (transport loss, idle) / `shutdown` | none | no | no: reserved 15 min |
+| `source_removed` (the source left the config) | 404 | yes | yes |
 | `revoked` (deliberate revoke) | 403 | no | yes |
 | `refused` | 422 | no (fix the stream) | yes |
 | `taken_over` (another installation) | 409 | yes | n/a |
@@ -102,7 +103,7 @@ The picture is shown upright with contain fit: black bars, never stretched or cr
 | `member_removed` (account) | 423 | yes | yes |
 | `engine_unlinked` (account) | 424 | yes | yes |
 
-408 is reserved and never sent: expiry no longer closes a session. `taken_over` is not produced today (another identity is refused at lease time). Lease-route refusals are `application/problem+json` with `type: /problems/<slug>`: `forbidden`, `unauthorized`, `member-removed`, `engine-unlinked`, `moq-token-changed` (403/401), `not-found`, `moq-publisher-conflict` (409), `moq-capacity` (429), `moq-unavailable`/`account-unavailable` (503). 409, 429 and 503 carry `Retry-After` (delta-seconds: the reservation left or 30 s while live; the oldest pending ticket; 30 s or 5 s). The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not. The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not.
+408 is reserved and never sent: expiry no longer closes a session. `taken_over` is not produced today (another identity is refused at lease time). Lease-route refusals are `application/problem+json` with `type: /problems/<slug>`: `forbidden`, `unauthorized`, `member-removed`, `engine-unlinked`, `moq-token-changed` (403/401), `not-found`, `moq-publisher-conflict` (409), `moq-capacity` (429), `moq-unavailable`/`account-unavailable` (503). 409, 429 and 503 carry `Retry-After` (delta-seconds: the reservation left or 30 s while live; the oldest pending ticket; 30 s or 5 s). The HTTP/3 front door alone serves ingest; the standalone MoQ listener does not.
 
 ## Codec acceptance
 
@@ -116,3 +117,11 @@ Real QUIC on `[::1]` (`crates/multiview-control/tests/moq_ingest.rs`), plus the 
 * e2e: moving pattern plus tone, with decoded pixels and tone energy checked in the source stores.
 * Negatives: wrong namespace, `?token=` refused, bad or used ticket, ungranted track, second publisher (409) versus same-identity replacement, revoke mid-stream ends the session, oversized frame and catalog, stalled publisher with bounded ring memory and no engine wait, reconnect with a new ticket, ticket redaction in logs and `Debug`.
 * Owner semantics: credential expiry does not cut or refuse; loss keeps the source reserved and the same publisher redials (another gets 409); reservations survive a restart; an oversized frame degrades and the session continues from the next keyframe; an over-cap picture degrades and an encoder restart within the cap recovers; audio continues while video is away and video returns at a new coded size.
+
+## Live sources
+
+`moq` sources are live config objects. The ingest hub and its routes exist on every engine built with `moq-output`, also one that booted with no `moq` source.
+* **Add**: the hub learns the source (policy and token) when the config change applies, before anything routes it. A phone can lease and publish at once: status `connected`, not yet decoding.
+* **Route / unroute / layout change**: these start or stop the decode rail only. They never end the session. A stopped rail hands the live session back to the hub, and the next start picks it up without a redial.
+* **Edit**: policy and token swap together; a running session stays up (see the token rules above). A media edit to another kind removes the `moq` definition.
+* **Remove**: the session ends `source_removed` (close 404, frees the source, waits for a person); its tickets burn and its reservation goes.
