@@ -575,6 +575,8 @@ fn counter() -> (Arc<std::sync::Mutex<Vec<EndReason>>>, Closer) {
 fn revoke_reasons_reach_closers_and_later_calls() {
     for (backend, reason, slug) in [
         ("explicit", EndReason::UserStopped, "user-stopped"),
+        ("explicit-self", EndReason::UserStopped, "user-stopped"),
+        ("explicit-other", EndReason::Revoked, "revoked"),
         (
             "membership-ended",
             EndReason::MemberRemoved,

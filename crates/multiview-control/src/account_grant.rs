@@ -331,8 +331,12 @@ pub type ReturnExcludes = Arc<dyn Fn(&str) -> Option<Vec<String>> + Send + Sync>
 #[serde(rename_all = "kebab-case")]
 pub enum EndReason {
     /// The app's own stop (its token closed the session), or the user's
-    /// explicit revoke from another device.
+    /// explicit revoke of their own grant (backend `explicit-self`; the older
+    /// `explicit` reads the same).
     UserStopped,
+    /// Another member (engineer or above) revoked this user's grant from the
+    /// account (backend `explicit-other`).
+    Revoked,
     /// An engine operator ended it locally.
     OperatorEnded,
     /// The user was removed from the organisation or lost the right to send.
@@ -360,6 +364,7 @@ impl EndReason {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::UserStopped => "user-stopped",
+            Self::Revoked => "revoked",
             Self::OperatorEnded => "operator-ended",
             Self::MemberRemoved => "member-removed",
             Self::EngineUnlinked => "engine-unlinked",
@@ -374,7 +379,8 @@ impl EndReason {
     #[must_use]
     pub fn from_backend(reason: &str) -> Self {
         match reason {
-            "explicit" => Self::UserStopped,
+            "explicit" | "explicit-self" => Self::UserStopped,
+            "explicit-other" => Self::Revoked,
             "membership-ended" => Self::MemberRemoved,
             "engine-unbound" => Self::EngineUnlinked,
             "organisation-ended" => Self::OrganisationEnded,
