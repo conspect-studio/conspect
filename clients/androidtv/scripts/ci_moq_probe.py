@@ -219,7 +219,7 @@ class Receiver:
 # in CI; MOQ_BG_NET_LOSS_S=600 gives the 10-minute case (needs the longer job). The recents swipe is not scripted:
 # the instrumented process has no task of its own; LiveService.onTaskRemoved does nothing and is unit-tested.
 NET_LOSS_S = int(os.environ.get('MOQ_BG_NET_LOSS_S', '120'))
-PATH_DEAD_S = 20
+PATH_DEAD_S = (2, 5, 20)
 # Runner firewall (GitHub-hosted runners have passwordless sudo); the emulator reaches the receiver through the host.
 HOST_FW = ('__host__:iptables', '__host__:ip6tables')
 # Lead (#1070): from a dead link to the live screen leaving "Sending".
@@ -260,10 +260,12 @@ def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[st
     t += 20
     out.append((t, 'call-end', [['__emu__', 'gsm', 'cancel', '5551234']]))
     t += 20
-    # A dead path while Android still reports the network up (lead): the runner drops the receiver's QUIC packets
-    # for PATH_DEAD_S. The live screen must leave "Sending" within 2 s, as it must at network-off.
-    add(PATH_DEAD_S, 'path-dead', *([c, '-I', 'INPUT', '-p', 'udp', '--dport', str(PORT + 10), '-j', 'DROP'] for c in HOST_FW))
-    add(30, 'path-restored', *([c, '-D', 'INPUT', '-p', 'udp', '--dport', str(PORT + 10), '-j', 'DROP'] for c in HOST_FW))
+    # A dead path while Android still reports the network up (lead): the runner drops the receiver's QUIC packets.
+    # 2 s (a cell handover: the same connection must carry on, no hedge wins), 5 s and 20 s. The live screen must
+    # leave "Sending" within 2 s of each, and the receiver's outage is reported per cut.
+    for secs in PATH_DEAD_S:
+        add(secs, f'path-dead-{secs}', *([c, '-I', 'INPUT', '-p', 'udp', '--dport', str(PORT + 10), '-j', 'DROP'] for c in HOST_FW))
+        add(30, f'path-restored-{secs}', *([c, '-D', 'INPUT', '-p', 'udp', '--dport', str(PORT + 10), '-j', 'DROP'] for c in HOST_FW))
     add(net_loss_s, 'network-off', ['cmd', 'connectivity', 'airplane-mode', 'enable'])
     add(60, 'network-on', ['cmd', 'connectivity', 'airplane-mode', 'disable'])
     return out
@@ -285,13 +287,39 @@ def host_run(cmd: list[str]) -> subprocess.CompletedProcess:
 VIEW = re.compile(r'^INSTRUMENTATION_STATUS: moq_bg_view=unix_ms=(\d+),leg=(\w+),sending=(true|false)', re.M)
 
 
+def path_cuts(output: str, events: list[dict]) -> list[dict]:
+    """Per dead-path cut (lead): the publisher's cumulative stall counters on the ticks (stalls, stalls_recovered,
+    hedges = a parallel leg took over), from the cut's start to 15 s after the path came back. The 2 s cut must be
+    ridden out on the same connection: no hedge switch and no redial (leg loss)."""
+    ticks = []
+    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=.*?unix_ms=(\d+),([^\r\n]*)', output, re.M):
+        kv = dict(x.split('=', 1) for x in m.group(2).split(',') if '=' in x)
+        ticks.append((int(m.group(1)), {k: int(kv[k]) for k in ('stalls', 'stalls_recovered', 'hedges', 'redials')
+                                        if k in kv and kv[k].lstrip('-').isdigit()}))
+    rows = []
+    for e in events:
+        if not e['event'].startswith('path-dead-'):
+            continue
+        secs = int(e['event'].rsplit('-', 1)[1])
+        back = next((r for r in events if r['event'] == f'path-restored-{secs}'), None)
+        lo = e.get('started_ms', e['unix_ms']); hi = (back['unix_ms'] if back else lo + secs * 1000) + 15_000
+        before = next((c for t, c in reversed(ticks) if t < lo), {})
+        after = next((c for t, c in reversed(ticks) if t <= hi), {})
+        d = {k: after.get(k, 0) - before.get(k, 0) for k in ('stalls', 'stalls_recovered', 'hedges', 'redials')}
+        row = dict(cut_s=secs, **d)
+        if secs <= 2:
+            row['same_connection'] = d['hedges'] == 0 and d['redials'] == 0
+        rows.append(row)
+    return rows
+
+
 def state_changes(output: str, events: list[dict]) -> list[dict]:
     """For each link-killing event, ms from the event's start to the first view that is not "Sending" (device wall
     clock against the runner's; the emulator takes the host clock). ok needs it within STATE_CHANGE_MAX_MS."""
     views = [(int(m.group(1)), m.group(2), m.group(3) == 'true') for m in VIEW.finditer(output)]
     rows = []
     for e in events:
-        if e['event'] not in ('network-off', 'path-dead'):
+        if e['event'] != 'network-off' and not e['event'].startswith('path-dead-'):
             continue
         at = e.get('started_ms', e['unix_ms'])
         before = [v for v in views if v[0] <= at]
@@ -312,9 +340,9 @@ def bg_verdict(output: str, events, net_loss_s: int) -> dict:
         raise cc.fail('background leg reported no ticks')
     off = next(t for t, label, _ in events if label == 'network-off')
     allowed = set(range(off, off + net_loss_s + 30))
-    dead = next((t for t, label, _ in events if label == 'path-dead'), None)
-    if dead is not None:
-        allowed |= set(range(dead, dead + PATH_DEAD_S + 30))
+    for t, label, _ in events:
+        if label.startswith('path-dead-'):
+            allowed |= set(range(t, t + int(label.rsplit('-', 1)[1]) + 30))
     first = min(t for t, (v, _) in ticks.items() if v > 0) if any(v for v, _ in ticks.values()) else None
     if first is None or first > 15:
         raise cc.fail('background leg never started sending')
@@ -350,10 +378,12 @@ def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: in
     off = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'network-off'), None)
     on = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'network-on'), None)
     cut = set(range(off, (on if on is not None else off + net_loss_s) + 30)) if off is not None else set()
-    dead = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'path-dead'), None)
-    restored = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'path-restored'), None)
-    if dead is not None:
-        cut |= set(range(dead, (restored if restored is not None else dead + PATH_DEAD_S) + 30))
+    for e in events:
+        if e['event'].startswith('path-dead-'):
+            secs = int(e['event'].rsplit('-', 1)[1])
+            back = next((r['unix_ms'] // 1000 for r in events if r['event'] == f'path-restored-{secs}'), None)
+            start = e['unix_ms'] // 1000
+            cut |= set(range(start, (back if back is not None else start + secs) + 30))
     if not sent or not recv:
         return dict(judged=False, why='no per-second sender unix_ms ticks or no receiver lines')
     lo, hi = min(sent), max(sent)
@@ -833,9 +863,9 @@ def require_receiver(rows: list[dict]) -> list[str]:
     the one gap allowed; at network-on, media must be back within RECV_RECOVER_S."""
     bad = []
     for r in rows:
-        if r['event'] in ('network-off', 'path-dead'):
+        if r['event'] == 'network-off' or r['event'].startswith('path-dead-'):
             continue
-        if r['event'] in ('network-on', 'path-restored'):
+        if r['event'] == 'network-on' or r['event'].startswith('path-restored-'):
             if r['still_silent_at_end'] or r['longest_gap_s'] > RECV_RECOVER_S:
                 bad.append(f"{r['event']}: media back only after {r['longest_gap_s']}s")
         elif r['longest_gap_s'] > RECV_MAX_GAP_S or r['still_silent_at_end']:
@@ -892,6 +922,9 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     verdict = bg_verdict(out, events, NET_LOSS_S)
     verdict['events'] = done
     verdict['state_change'] = state_changes(out, done)
+    verdict['path_cuts'] = path_cuts(out, done)
+    for row in verdict['path_cuts']:
+        print('path cut ' + ' '.join(f'{k}={v}' for k, v in row.items()), file=sys.stderr)
     for row in verdict['state_change']:
         print('state change ' + ' '.join(f'{k}={v}' for k, v in row.items()), file=sys.stderr)
     # Receiver evidence: per-second media as received, when the receiver prints it (moq-ingest RECV-SECOND). The
@@ -919,6 +952,8 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     kill_bad = require_kill(verdict['process_kill'])
     kill_bad += [f"{r['event']}: live screen left Sending after {r['ms']} ms (max {STATE_CHANGE_MAX_MS})"
                  for r in verdict['state_change'] if not r['ok']]
+    kill_bad += [f"{r['cut_s']} s dead path: not ridden out on the same connection ({r})"
+                 for r in verdict['path_cuts'] if r.get('same_connection') is False]
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
                                                                        if receiver is not None else [])
     d = verdict.get('delivery')

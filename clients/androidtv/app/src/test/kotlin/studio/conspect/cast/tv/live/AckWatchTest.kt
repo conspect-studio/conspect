@@ -3,6 +3,8 @@ package studio.conspect.cast.tv.live
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import studio.conspect.cast.tv.live.moq.AckWatch
+import studio.conspect.cast.tv.live.moq.StallPolicy
+import studio.conspect.cast.tv.live.moq.StallPolicy.Action
 import studio.conspect.cast.tv.live.moq.AckWatch.Verdict.DEAD
 import studio.conspect.cast.tv.live.moq.AckWatch.Verdict.OK
 import studio.conspect.cast.tv.live.moq.AckWatch.Verdict.SILENT
@@ -39,5 +41,40 @@ class AckWatchTest {
         val w = AckWatch()
         assertEquals(OK, w.sample(null, null, 0))
         assertEquals(OK, w.sample(null, 5, 10_000))
+    }
+
+    /** Lead: a 2 s handover stall must not cost the connection. Walks a silent path for [silentMs], then acks return. */
+    private fun walk(silentMs: Long): List<Action> {
+        val w = AckWatch(); var silent = false; var stalled = false; val out = ArrayList<Action>()
+        var t = 0L; var sent = 100L; var recv = 50L
+        w.sample(sent, recv, t)
+        while (t < silentMs + 1_000) {
+            t += 250; sent += 10
+            if (t > silentMs) recv += 5
+            val a = StallPolicy.on(w.sample(sent, recv, t), silent, stalled)
+            when (a) {
+                Action.HOLD_UNCONFIRMED -> silent = true
+                Action.STALL -> stalled = true
+                Action.RECOVER, Action.CONFIRM -> { silent = false; stalled = false }
+                Action.NONE -> {}
+            }
+            out += a
+        }
+        return out
+    }
+
+    @Test fun aShortSilenceOnlyHoldsUnitsUnconfirmedAndNeverStalls() {
+        val a = walk(1_000)
+        assertEquals(listOf(Action.HOLD_UNCONFIRMED, Action.CONFIRM), a.filter { it != Action.NONE })
+    }
+
+    @Test fun aTwoSecondStallShowsStalledOnceThenRecoversOnTheSameConnection() {
+        val a = walk(2_000).filter { it != Action.NONE }
+        assertEquals(listOf(Action.HOLD_UNCONFIRMED, Action.STALL, Action.RECOVER), a)
+    }
+
+    @Test fun aLongStallStaysStalledWithoutRepeatingTheStall() {
+        val a = walk(20_000).filter { it != Action.NONE }
+        assertEquals(listOf(Action.HOLD_UNCONFIRMED, Action.STALL, Action.RECOVER), a)
     }
 }

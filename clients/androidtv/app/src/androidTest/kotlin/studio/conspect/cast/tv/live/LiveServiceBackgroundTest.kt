@@ -151,7 +151,8 @@ class LiveServiceBackgroundTest {
             report("moq_bg_tick", "t=${(SystemClock.elapsedRealtime() - end) / 1000 + seconds},unix_ms=${System.currentTimeMillis()},video=${v - lastV}," +
                 "audio=${a - lastA},leases=${(leases as? ProbeLeases)?.acquired ?: -1},audio_lag_ms=${rig?.takeAudioLagMs() ?: -1}," +
                 "enc_busy=${rig?.videoBusyDrops() ?: -1},unconfirmed_video=${(p?.unconfirmedVideo ?: 0) - lastUv}," +
-                "unconfirmed_audio=${(p?.unconfirmedAudio ?: 0) - lastUa}")
+                "unconfirmed_audio=${(p?.unconfirmedAudio ?: 0) - lastUa},stalls=${p?.stalls ?: 0}," +
+                "stalls_recovered=${p?.stallsRecovered ?: 0},hedges=${p?.hedgeSwitches ?: 0},redials=${p?.redials ?: 0}")
             lastV = v; lastA = a; lastUv = p?.unconfirmedVideo ?: 0; lastUa = p?.unconfirmedAudio ?: 0
         }
         report("moq_bg_done", "leases=${(leases as? ProbeLeases)?.acquired ?: -1},video=${publisher?.sentVideo},audio=${publisher?.sentAudio}," +

@@ -495,7 +495,7 @@ class DeadLinkTest(unittest.TestCase):
     def test_state_change_is_timed_from_the_event_start(self):
         out = '\n'.join([self.view(1000, 'Live', True), self.view(11_800, 'Reconnecting', False),
                          self.view(30_000, 'Live', True), self.view(43_500, 'Reconnecting', False)])
-        rows = mp.state_changes(out, [dict(event='path-dead', started_ms=10_000, unix_ms=10_050),
+        rows = mp.state_changes(out, [dict(event='path-dead-2', started_ms=10_000, unix_ms=10_050),
                                       dict(event='network-off', started_ms=40_000, unix_ms=40_100)])
         self.assertEqual([1800, 3500], [r['ms'] for r in rows])
         self.assertEqual([True, False], [r['ok'] for r in rows])
@@ -506,15 +506,34 @@ class DeadLinkTest(unittest.TestCase):
         self.assertFalse(rows[0]['ok'])
         self.assertFalse(rows[0]['was_sending'])
 
-    def test_path_dead_drops_and_restores_receiver_quic_on_the_host_and_is_an_allowed_gap(self):
+    def test_path_dead_cuts_of_2_5_and_20_s_drop_and_restore_receiver_quic_and_are_allowed_gaps(self):
         ev = {label: (t, cmds) for t, label, cmds in mp.bg_events()}
-        t, cmds = ev['path-dead']
-        self.assertEqual(['__host__:iptables', '__host__:ip6tables'], [c[0] for c in cmds])
-        self.assertIn(str(mp.PORT + 10), cmds[0])
-        self.assertEqual('-I', cmds[0][1])
-        self.assertEqual('-D', ev['path-restored'][1][0][1])
-        self.assertEqual([], mp.require_receiver([dict(event='path-dead', longest_gap_s=25, still_silent_at_end=False)]))
-        self.assertTrue(mp.require_receiver([dict(event='path-restored', longest_gap_s=99, still_silent_at_end=False)]))
+        for secs in (2, 5, 20):
+            t, cmds = ev[f'path-dead-{secs}']
+            self.assertEqual(['__host__:iptables', '__host__:ip6tables'], [c[0] for c in cmds])
+            self.assertIn(str(mp.PORT + 10), cmds[0])
+            self.assertEqual('-I', cmds[0][1])
+            self.assertEqual('-D', ev[f'path-restored-{secs}'][1][0][1])
+            self.assertEqual(t + secs, ev[f'path-restored-{secs}'][0])
+        self.assertEqual([], mp.require_receiver([dict(event='path-dead-20', longest_gap_s=25, still_silent_at_end=False)]))
+        self.assertTrue(mp.require_receiver([dict(event='path-restored-5', longest_gap_s=99, still_silent_at_end=False)]))
+
+    def test_the_2_s_cut_must_stay_on_the_same_connection(self):
+        def tick(ms, stalls, rec, hedges, redials):
+            return (f'INSTRUMENTATION_STATUS: moq_bg_tick=t=1,unix_ms={ms},video=30,audio=47,leases=-1,audio_lag_ms=1,'
+                    f'enc_busy=0,unconfirmed_video=0,unconfirmed_audio=0,stalls={stalls},stalls_recovered={rec},'
+                    f'hedges={hedges},redials={redials}')
+        events = [dict(event='path-dead-2', started_ms=10_000, unix_ms=10_000),
+                  dict(event='path-restored-2', unix_ms=12_000),
+                  dict(event='path-dead-5', started_ms=60_000, unix_ms=60_000),
+                  dict(event='path-restored-5', unix_ms=65_000)]
+        ok = '\n'.join([tick(9_000, 0, 0, 0, 0), tick(13_000, 1, 1, 0, 0), tick(59_000, 1, 1, 0, 0), tick(70_000, 2, 1, 1, 0)])
+        rows = mp.path_cuts(ok, events)
+        self.assertEqual(dict(cut_s=2, stalls=1, stalls_recovered=1, hedges=0, redials=0, same_connection=True), rows[0])
+        self.assertEqual(1, rows[1]['hedges'])
+        self.assertNotIn('same_connection', rows[1])
+        bad = '\n'.join([tick(9_000, 0, 0, 0, 0), tick(13_000, 1, 0, 1, 0)])
+        self.assertFalse(mp.path_cuts(bad, events)[0]['same_connection'])
 
     def test_unconfirmed_units_count_as_sent_and_are_reported(self):
         tick = 'INSTRUMENTATION_STATUS: moq_bg_tick=t={t},unix_ms={ms},video=30,audio={a},leases=-1,audio_lag_ms=1,enc_busy=0,unconfirmed_video=0,unconfirmed_audio={u}'

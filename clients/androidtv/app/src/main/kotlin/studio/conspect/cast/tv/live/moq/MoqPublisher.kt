@@ -49,6 +49,8 @@ internal data class PublishView(
     val quality: QualityDecision?,
     /** Smoothed round trip of the live leg (QUIC stats), ms, or null before the first reading. */
     val rttMs: Long? = null,
+    /** The live leg is kept but nothing has been acknowledged for [AckWatch.SILENT_MS]: never shown as Sending. */
+    val stalled: Boolean = false,
 )
 
 /**
@@ -129,6 +131,7 @@ internal class MoqPublisher(
 
     private inner class Leg(val lease: Lease, val moq: Moq, val broadcast: MoqBroadcastProducer) {
         val jobs = ArrayList<Job>()
+        var video = false; var audio = false; var asc: ByteArray? = null
         fun close() {
             jobs.forEach { it.cancel() }
             runCatching { broadcast.finish() }
@@ -143,17 +146,29 @@ internal class MoqPublisher(
     fun resume() = post(LegEvent.Resume)
 
     /** The default network changed: a leg waiting to redial goes at once. */
-    fun networkChanged() { mark("network"); post(LegEvent.NetworkChanged(nowMs())) }
+    fun networkChanged() {
+        mark("network")
+        val retry = offline.also { offline = false } && heldRetry
+        heldRetry = false
+        post(LegEvent.NetworkChanged(nowMs()))
+        if (retry) mark("retry-after-network")
+    }
+    /** A retry fell due while offline and was held for the network. */
+    @Volatile private var heldRetry = false
 
     /**
      * Android reports no default network (lead, #1070): the live leg is down NOW, so the screen says Reconnecting
      * instead of "Sending" while units go into a dead connection. The redial waits for [networkChanged].
      */
     fun networkLost() {
+        offline = true
         if (synchronized(lock) { leg == null }) return
         mark("network-lost")
         lost(LegFailure.Network("network lost"))
     }
+
+    /** No default network: redial timers wait for [networkChanged] instead of dialling into nothing. */
+    @Volatile private var offline = false
 
     /** Final. Called on user Stop, lock, background, permission loss. Never resumes. */
     fun stop() = post(LegEvent.Stop)
@@ -195,8 +210,9 @@ internal class MoqPublisher(
     private fun view() {
         val s = synchronized(lock) { machine.state }
         val st = status
-        onView(PublishView(s, s is LegState.Live && st?.receiving == true, st?.video == true, st?.audio == true,
-            st?.tally ?: "unknown", lastQuality, rttMs))
+        val stalled = peerStalled
+        onView(PublishView(s, s is LegState.Live && st?.receiving == true && !stalled, st?.video == true, st?.audio == true,
+            st?.tally ?: "unknown", lastQuality, rttMs, stalled))
     }
 
     private fun mark(name: String) = timeline("$name ${nowMs()}")
@@ -210,7 +226,9 @@ internal class MoqPublisher(
         for (fx in effects) when (fx) {
             is LegEffect.Dial -> scope.launch { dial() }
             is LegEffect.ScheduleRetry -> scope.launch {
-                mark("retry:${fx.delayMs}"); delay(fx.delayMs); post(LegEvent.RetryDue(fx.attempt)) }
+                mark("retry:${fx.delayMs}"); delay(fx.delayMs)
+                // Offline: no dial loop; networkChanged redials from Reconnecting at once.
+                if (offline) { heldRetry = true; mark("retry-held-offline") } else post(LegEvent.RetryDue(fx.attempt)) }
             LegEffect.Teardown -> teardown()
         }
         if (terminal) scope.launch { delay(2_000); scope.cancel() }
@@ -218,13 +236,17 @@ internal class MoqPublisher(
 
     private fun teardown() {
         settlePending(confirmed = false)
+        cancelHedge("teardown")
         val old = synchronized(lock) { leg.also { leg = null } }
         videoOut = null; audioOut = null
         status = null
         old?.close()
     }
 
-    private fun lost(f: LegFailure) = post(LegEvent.Lost(f, nowMs()))
+    private fun lost(f: LegFailure) {
+        if (synchronized(lock) { leg != null }) redials++
+        post(LegEvent.Lost(f, nowMs()))
+    }
 
     private suspend fun dial() {
         mark("dial")
@@ -241,8 +263,13 @@ internal class MoqPublisher(
         val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }
+        install(lease, moq, video, audio, asc, hedged = false)
+    }
+
+    /** Broadcast, tracks and announce on a dialled connection, then make it the live leg. */
+    private fun install(lease: Lease, moq: Moq, video: Boolean, audio: Boolean, asc: ByteArray?, hedged: Boolean) {
         try {
-            reached("dialled"); mark("dialled")
+            reached("dialled"); mark(if (hedged) "hedge-announce" else "dialled")
             val broadcast = moq.createBroadcast(lease.broadcast)
             reached("broadcast")
             val v = if (video) broadcast.publishVideo(MoqVideoInit(MoqVideoFormat.AVC3, ByteArray(0),
@@ -256,22 +283,37 @@ internal class MoqPublisher(
             broadcast.announce(MoqRoute())
             reached("announced"); mark("announced")
             val l = Leg(lease, moq, broadcast)
+            l.video = video; l.audio = audio; l.asc = asc
+            var old: Leg? = null
             val accepted = synchronized(lock) {
-                if (machine.state !is LegState.Connecting || leg != null) false else { leg = l; true }
+                if (hedged) {
+                    // Only over the stalled live leg it was dialled for.
+                    if (machine.state !is LegState.Live || leg == null) false else { old = leg; leg = l; true }
+                } else if (machine.state !is LegState.Connecting || leg != null) false else { leg = l; true }
             }
             if (!accepted) { l.close(); return }
+            if (hedged) {
+                // The old leg's units written during the stall were never acknowledged.
+                settlePending(confirmed = false)
+                peerStalled = false
+                status = null
+                hedgeSwitches++
+                old?.close()
+                mark("hedge-won")
+            }
             audioSinceCut = 0
             awaitingKey = true
             videoOut = v; audioOut = a
             requestKeyframe() // every new session starts at an IDR with SPS/PPS
-            post(LegEvent.Flowing(nowMs())) // transport up; "Sending" still waits for the engine's own status
+            if (!hedged) post(LegEvent.Flowing(nowMs())) // transport up; "Sending" still waits for the engine's own status
+            else view()
             l.jobs += scope.launch { watchClosed(l) }
             l.jobs += scope.launch { watchAcks(l) }
             l.jobs += scope.launch { pollStatus(l) }
             if (quality != null) l.jobs += scope.launch { adapt(l) }
         } catch (e: Throwable) {
             runCatching { moq.close() }; runCatching { leases.release(lease) }
-            lost(classifyMoq(e))
+            if (!hedged) lost(classifyMoq(e))
         }
     }
 
@@ -283,23 +325,75 @@ internal class MoqPublisher(
         peerSilent = false
     }
 
+    /** The screen's truth: the live leg is kept, but nothing came back for [AckWatch.SILENT_MS]. */
+    @Volatile private var peerStalled = false
+    @Volatile private var hedge: Job? = null
+    /** Stalls seen, stalls that recovered on the same connection, and hedges that took over. */
+    @Volatile var stalls = 0L
+        private set
+    @Volatile var stallsRecovered = 0L
+        private set
+    @Volatile var hedgeSwitches = 0L
+        private set
+    /** Live legs lost (each one a redial): the 2 s dead-path cut must add none. */
+    @Volatile var redials = 0L
+        private set
+
     /**
-     * A dead path with the network still reported up (lead, #1070): QUIC keeps "sending" into it. Every 250 ms the
-     * connection's received-packet count is read; while we send and nothing at all comes back (no ACK, nothing) for
-     * [AckWatch.SILENT_MS], the leg is lost and redialled, so "Sending" ends within 2 s.
+     * A silent path (lead, #1070): showing the truth and dropping the connection are separate decisions. Every 250 ms
+     * the connection's received-packet count is read.
+     * - Sending with nothing back for 300 ms: units are counted unconfirmed until acks return.
+     * - [AckWatch.SILENT_MS]: the screen leaves "Sending" (stalled), the leg is KEPT (a cell handover often resumes on
+     *   the same QUIC connection, with a backlog the engine still takes up to 2 s late), and a hedge dials in parallel:
+     *   lease and QUIC connection only, nothing announced, so it cannot supersede the healthy leg.
+     * - Acks return first: back to Sending, the hedge is closed unannounced. The hedge connects first: it announces
+     *   and becomes the leg, the old one is closed. The old connection dying (idle timeout) is an ordinary loss.
      */
     private suspend fun watchAcks(l: Leg) {
         val w = AckWatch()
         while (synchronized(lock) { leg === l }) {
             delay(250)
             val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
-            when (w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), nowMs())) {
-                AckWatch.Verdict.OK -> if (peerSilent) settlePending(confirmed = true)
-                AckWatch.Verdict.SILENT -> peerSilent = true
-                AckWatch.Verdict.DEAD -> { mark("ack-silent"); lost(LegFailure.Network("no acknowledgements")); return }
+            when (StallPolicy.on(w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), nowMs()), peerSilent, peerStalled)) {
+                StallPolicy.Action.NONE -> {}
+                StallPolicy.Action.CONFIRM -> settlePending(confirmed = true)
+                StallPolicy.Action.RECOVER -> {
+                    settlePending(confirmed = true)
+                    peerStalled = false; stallsRecovered++; mark("stall-recovered"); cancelHedge("acks-back"); view()
+                }
+                StallPolicy.Action.HOLD_UNCONFIRMED -> peerSilent = true
+                StallPolicy.Action.STALL -> { peerStalled = true; stalls++; mark("stalled"); view(); startHedge(l) }
             }
         }
     }
+
+    private fun startHedge(l: Leg) {
+        if (hedge?.isActive == true || offline) return
+        hedge = scope.launch {
+            var attempt = 0
+            while (synchronized(lock) { leg === l } && peerStalled) {
+                mark("hedge-dial")
+                val lease = try { leases.acquire() } catch (e: Throwable) { null }
+                val moq = lease?.let { runCatching { dialMoq(it.url, tls) }.getOrNull() }
+                if (lease != null && moq == null) runCatching { leases.release(lease) }
+                if (moq != null) {
+                    if (synchronized(lock) { leg === l } && peerStalled) {
+                        install(checkNotNull(lease), moq, l.video, l.audio, l.asc, hedged = true)
+                    } else { runCatching { moq.close() }; runCatching { leases.release(lease) }; mark("hedge-unused") }
+                    return@launch
+                }
+                delay(Backoff.ms(attempt++))
+            }
+        }
+    }
+
+    private fun cancelHedge(why: String) {
+        val j = hedge ?: return
+        hedge = null
+        if (j.isActive) { mark("hedge-cancel:$why"); j.cancel() }
+    }
+
+    private object Backoff { fun ms(attempt: Int) = minOf(4_000L, 500L shl minOf(attempt, 3)) }
 
     private suspend fun watchClosed(l: Leg) {
         val failure = try { l.moq.session.closed(); null } catch (e: Throwable) { classifyMoq(e) }
@@ -350,6 +444,19 @@ internal class MoqPublisher(
     }
 
     companion object { const val AUDIO_FRAMES_PER_GROUP = 5 } // 5 x 1024 / 48 kHz = 107 ms
+}
+
+/**
+ * What one [AckWatch] verdict does to a live leg (lead, #1070), pure. A stall never closes the connection: it
+ * changes what the screen says and starts a parallel dial; acks returning undo it with no redial.
+ */
+internal object StallPolicy {
+    enum class Action { NONE, CONFIRM, RECOVER, HOLD_UNCONFIRMED, STALL }
+    fun on(v: AckWatch.Verdict, silent: Boolean, stalled: Boolean): Action = when (v) {
+        AckWatch.Verdict.OK -> when { stalled -> Action.RECOVER; silent -> Action.CONFIRM; else -> Action.NONE }
+        AckWatch.Verdict.SILENT -> if (silent) Action.NONE else Action.HOLD_UNCONFIRMED
+        AckWatch.Verdict.DEAD -> if (stalled) Action.NONE else Action.STALL
+    }
 }
 
 /**

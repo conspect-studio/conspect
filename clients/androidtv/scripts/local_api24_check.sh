@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Local NewApi check (not lint): compile main live/iso/account sources against the API 24 SDK android.jar and
+# against the full API; references that resolve only in the full API need an SDK_INT guard (or @RequiresApi) in the
+# 15 lines before the use. Prints every unguarded one; exit 1 if any.
+set -uo pipefail
+S=${ANDROID_SHIP_SCRATCH:?local tool dir with kotlinc, cp/*.jar, android-24-sdk.jar (platform-24 android.jar)}
+export JAVA_HOME=${JAVA_HOME:?}
+W=${1:-$PWD}
+OTHER=$(ls $S/cp/*.jar | grep -v android-all | tr '\n' ':')
+SRC="$W/main/kotlin/studio/conspect/cast/tv/live $W/main/kotlin/studio/conspect/cast/tv/iso/camera $W/main/kotlin/studio/conspect/cast/tv/iso/store $(ls $W/main/kotlin/studio/conspect/cast/tv/iso/*.kt) $W/main/kotlin/studio/conspect/cast/tv/Passphrase.kt /tmp/rstub /tmp/stubs3"
+rm -rf /tmp/apiL /tmp/apiH
+$S/kotlinc/kotlinc/bin/kotlinc -no-jdk -nowarn -jvm-target 1.8 -cp "$S/android-24-sdk.jar:$OTHER" -d /tmp/apiL $SRC > /tmp/apiL.log 2>&1
+$S/kotlinc/kotlinc/bin/kotlinc -nowarn -jvm-target 17 -cp "$(ls $S/cp/*.jar | tr '\n' ':')" -d /tmp/apiH $SRC > /tmp/apiH.log 2>&1
+python3 - <<'PY'
+import re, sys
+def errs(p):
+    out = {}
+    for m in re.finditer(r'^(\S+?\.kt):(\d+):\d+: error: (.*)$', open(p).read(), re.M):
+        out.setdefault((m.group(1), int(m.group(2))), m.group(3))
+    return out
+low, high = errs('/tmp/apiL.log'), errs('/tmp/apiH.log')
+bad = []
+for (f, line), msg in sorted(low.items()):
+    if (f, line) in high or 'cannot infer' in msg:
+        continue
+    lines = open(f).read().split('\n')
+    ctx = '\n'.join(lines[max(0, line - 16):line])
+    src = lines[line - 1]
+    if src.lstrip().startswith('import '):
+        continue  # the use sites are checked on their own lines
+    if re.search(r'SDK_INT\s*(>=|>|<)|@RequiresApi|@TargetApi', ctx):
+        continue  # a guard: `if (SDK_INT >= N)` around, or `if (SDK_INT < N) return` before
+    if re.fullmatch(r"unresolved reference '[A-Z][A-Z0-9_]+'\.", msg):
+        continue  # a static final constant: inlined at compile time (lint InlinedApi is a warning)
+    if "'isAllCaps'" in msg and re.search(r'isAllCaps\s*=', src):
+        continue  # the setter setAllCaps is API 14; only the getter is newer
+    if msg.startswith("unresolved reference 'it'") or msg.startswith("unresolved reference 'reason'"):
+        continue  # knock-on of an unresolved call on the same guarded block
+    bad.append(f'{f.split("/src/")[-1]}:{line}: {msg}')
+print(f'api24: {len(low)} lines differ from full API, {len(bad)} without an SDK_INT guard')
+for b in bad: print('  ' + b)
+sys.exit(1 if bad else 0)
+PY

@@ -36,6 +36,7 @@ def replay(art: Path, log: Path | None) -> dict:
         recv = found.get('receiver.log')
         done = events_from_log(log.read_text()) if log is not None else []
         result['state_change'] = mp.state_changes(out, done)
+        result['path_cuts'] = mp.path_cuts(out, done)
         if recv is not None and done:
             rtext = recv.read_text()
             rows = mp.receiver_seconds(rtext)
