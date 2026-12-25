@@ -105,6 +105,9 @@ internal class VideoDecoder(
     private var everFirst = false
     @Volatile var dropped = 0L
         private set
+    /** When the last rendered frame is due on screen (monotonic ns). */
+    @Volatile var lastRenderAtNs = 0L
+        private set
     @Volatile var rendered = 0L
         private set
     @Volatile var rebuilds = 0L
@@ -230,6 +233,7 @@ internal class VideoDecoder(
                     first = false
                     if (!everFirst) { everFirst = true; listener.onFirstFrame() }
                 }
+                lastRenderAtNs = at
                 listener.onRendered(info.presentationTimeUs)
             } catch (e: Exception) { fault(e) }
         }
@@ -301,6 +305,11 @@ internal class AudioDecoder(
     private var pendingBytes = 0
     private val drainTick = Runnable { drain() }
     @Volatile var lastPeak = 0
+        private set
+    /** The media time that reached the DAC at [lastPlayedAtNs] (AudioTrack timestamp): what is audible, when. */
+    @Volatile var lastPlayedMediaUs = Long.MIN_VALUE
+        private set
+    @Volatile var lastPlayedAtNs = 0L
         private set
     private var firstMediaUs = Long.MIN_VALUE
     private var first = true
@@ -415,6 +424,7 @@ internal class AudioDecoder(
     private fun syncClock(t: AudioTrack) {
         if (firstMediaUs == Long.MIN_VALUE || !t.getTimestamp(ts)) return
         val mediaUs = firstMediaUs + ts.framePosition * 1_000_000L / sampleRate
+        lastPlayedMediaUs = mediaUs; lastPlayedAtNs = ts.nanoTime
         synchronized(clockLock) { clock.followAudio(mediaUs, ts.nanoTime) }
     }
 

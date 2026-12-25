@@ -167,13 +167,21 @@ class MoqProbeInstrumentedTest {
             }
             val rendered0 = player.videoRendered
             val audio0 = player.audioPlayedFrames
-            Thread.sleep(3_000)
+            // Return delay on the device (receive to ear) and A/V offset, sampled every 250 ms over the 3 s.
+            val buffered = ArrayList<Long>(); val av = ArrayList<Long>()
+            repeat(12) {
+                Thread.sleep(250)
+                player.audioBufferedMs()?.let { buffered += it }
+                player.avOffsetMs?.let { av += it }
+            }
+            fun spread(x: List<Long>) = if (x.isEmpty()) "none" else x.sorted().let { "${it.first()}/${it[it.size / 2]}/${it.last()}" }
             val dv = player.videoRendered - rendered0
             val da = player.audioPlayedFrames - audio0
             report("moq_play", "rendered=${player.videoRendered},dropped=${player.videoDropped},rate3s=$dv," +
                 "audio_frames3s=$da,peak=${player.audioPeak},leases=${leases.acquired},images=${sink.consumed()}," +
                 "distinct_pictures=${sink.distinct()},rebuilds=${player.videoRebuilds}," +
                 "audio_decoded=${player.audioDecodedFrames},audio_dropped=${player.audioDroppedFrames}," +
+                "audio_buffered_ms(min/med/max)=${spread(buffered)},av_offset_ms=${spread(av)}," +
                 "audio_au_in=${player.audioUnitsIn},audio_au_admitted=${player.audioUnitsAdmitted},audio_au_refused=${player.audioUnitsRefused}," +
                 "states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(dv >= 45) { "video not advancing: $dv frames in 3 s" }

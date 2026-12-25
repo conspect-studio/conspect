@@ -119,6 +119,21 @@ internal class MoqReturnPlayer(
     val audioPeak: Int get() = audio?.lastPeak ?: 0
     val audioDecodedFrames: Long get() = audio?.decodedFrames ?: 0
     val audioDroppedFrames: Long get() = audio?.droppedFrames ?: 0
+    /**
+     * Return delay, measured on the device: for the newest audio unit, the media time minus the media time audible
+     * at that moment (from the AudioTrack timestamp). The receive-to-ear part of the delay; the sender's network
+     * part is added by the caller when it knows the sender clock. Null until audio plays.
+     */
+    fun audioBufferedMs(): Long? {
+        val a = audio ?: return null
+        val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return null
+        val playingNow = played + (System.nanoTime() - a.lastPlayedAtNs) / 1_000
+        return (lastAudioPtsUs - playingNow) / 1_000
+    }
+    /** A/V offset: the video frame rendered last minus the audio audible at that moment, ms (positive = video ahead). */
+    @Volatile var avOffsetMs: Long? = null
+        private set
+    @Volatile private var lastAudioPtsUs = 0L
     /** Audio access units: received from the relay, admitted by the gate, refused by a full decoder input. */
     @Volatile var audioUnitsIn = 0L
         private set
@@ -237,7 +252,13 @@ internal class MoqReturnPlayer(
                 override fun onConfigured() = reached("decoder-configured")
                 override fun onFirstDecoded() = reached("first-decoded")
                 override fun onFirstFrame() { reached("first-rendered"); mediaFlowing() }
-                override fun onRendered(ptsUs: Long) {}
+                override fun onRendered(ptsUs: Long) {
+                    // A/V offset: this frame's media time minus the audio audible when it is shown.
+                    val a = audio ?: return
+                    val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
+                    val at = video?.lastRenderAtNs ?: return
+                    avOffsetMs = (ptsUs - (played + (at - a.lastPlayedAtNs) / 1_000)) / 1_000
+                }
                 // Video fell behind: resync the picture only; audio keeps playing.
                 override fun onBacklog() { resyncGateOnly(); video?.flush() }
                 // The decoder rebuilds itself; playback only resyncs at the next keyframe. Never a leg failure.
@@ -272,7 +293,7 @@ internal class MoqReturnPlayer(
                 val f = consumer.next() ?: break
                 if (f.payload.isEmpty()) continue // moq-mux closes each group with an empty frame
                 val pts = f.timestampUs.toLong()
-                if (!isVideo) audioUnitsIn++
+                if (!isVideo) { audioUnitsIn++; lastAudioPtsUs = pts }
                 val admitted: Boolean
                 val retired: Int?
                 synchronized(lock) {
