@@ -10,8 +10,14 @@
 //! * connected apps are stored beside the configuration, and an unusable
 //!   store turns off sign-in only.
 #![cfg(all(feature = "tls", feature = "catalogue", unix))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
+#[allow(dead_code)] // reason: shared with `oauth_isolation`, which uses all of it.
 #[path = "support/oauth_run.rs"]
 mod oauth_run;
 

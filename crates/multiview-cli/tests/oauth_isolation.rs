@@ -7,7 +7,12 @@
 //! The real wiring (`bind_and_serve_with_moq`) on a static certificate. The
 //! save is blocked through multiview-control's `_test-seams` hook.
 #![cfg(all(feature = "tls", feature = "catalogue", unix))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 #[allow(dead_code)] // reason: shared with `oauth_door`, which uses all of it.
 #[path = "support/oauth_run.rs"]
