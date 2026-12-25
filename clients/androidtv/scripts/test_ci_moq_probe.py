@@ -359,6 +359,7 @@ class LiveScreensTest(unittest.TestCase):
         finally:
             mp.cc.screencap = orig
         self.assertTrue(r['live'])
-        self.assertEqual({'live-preview', 'live-sending', 'live-sending-muted', 'live'}, set(r))
+        self.assertEqual({'live-preview', 'live-sending', 'live-sending-muted', 'live', 'source'}, set(r))
+        self.assertEqual('camera+mic', r['source'])
         self.assertEqual('RuntimeError', r['live-sending']['error'])
         self.assertTrue(any('op' in a and 'stop' in a for a in calls))

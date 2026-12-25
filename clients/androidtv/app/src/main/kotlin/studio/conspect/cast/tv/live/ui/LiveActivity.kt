@@ -79,6 +79,7 @@ class LiveActivity : Activity() {
     private lateinit var readinessChip: TextView
     private lateinit var banner: TextView
     private lateinit var micRow: TextView
+    private lateinit var meter: MeterView
     private lateinit var studioChip: TextView
     private lateinit var tally: TextView
     private var previewSurface: android.view.Surface? = null
@@ -230,7 +231,11 @@ class LiveActivity : Activity() {
         }
         column.addView(bottom, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         micRow = label(14f).apply { minHeight = dp(40); gravity = Gravity.CENTER_VERTICAL }
-        bottom.addView(micRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        meter = MeterView(this, studio.conspect.cast.tv.live.service.MicLevel.STEPS)
+        val micLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        micLine.addView(micRow, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        micLine.addView(meter, LinearLayout.LayoutParams(dp(120), dp(24)).apply { leftMargin = dp(16) })
+        bottom.addView(micLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         slots = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         setContentView(root)
@@ -245,7 +250,9 @@ class LiveActivity : Activity() {
         if (!::micRow.isInitialized) return
         val lvl = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.micLevel ?: 0
         val n = studio.conspect.cast.tv.live.service.MicLevel.STEPS
-        micRow.text = "\uD83C\uDF99  $micLabel   " + "\u25AE".repeat(lvl) + "\u25AF".repeat(n - lvl)
+        micRow.text = micLabel
+        meter.level = lvl
+        meter.dim = service?.state()?.let { !it.micSending } ?: true
         micRow.contentDescription = "$micLabel, level $lvl of $n"
     }
 

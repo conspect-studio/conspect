@@ -423,17 +423,31 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
     sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
     sleep(4)
     shot('live-preview')
-    sh('logcat', '-c')
-    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', receiver.base(),
-       '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', fingerprint,
-       '--es', 'real', '1', t=60)
-    live = False
-    for _ in range(LIVE_WAIT_S // 2):
-        sleep(2)
-        if sent_video(lab_logs(device)) > 0:
-            live = True
+    live, source = False, None
+    # The emulator's own camera and mic first (what a phone shows); if that never sends, the lab pattern, so the
+    # sending state is still shown and the reason is recorded.
+    for real in ('1', '0'):
+        sh('logcat', '-c')
+        sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', receiver.base(),
+           '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', fingerprint,
+           '--es', 'real', real, t=60)
+        log = ''
+        for _ in range(LIVE_WAIT_S // 2):
+            sleep(2)
+            log = lab_logs(device)
+            if sent_video(log) > 0:
+                live, source = True, 'camera+mic' if real == '1' else 'pattern+tone'
+                break
+        if live:
             break
+        wide = device.raw('shell', 'logcat', '-d', '*:W', 'LiveLab:I', timeout=30).stdout.decode('utf-8', 'replace')
+        shots['not_live_' + ('camera' if real == '1' else 'pattern')] = [
+            redact(l)[-200:] for l in wide.splitlines()
+            if re.search(r'LiveLab|studio\.conspect|Camera|AudioRecord|FATAL|Exception', l)][-12:]
+        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+        sleep(2)
     shots['live'] = live
+    shots['source'] = source
     sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
     sleep(5)
     shot('live-sending')
