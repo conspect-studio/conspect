@@ -243,14 +243,7 @@ fn slot_cost(
 ) -> (SlotCost, Option<PatchRefusal>) {
     let global = principal.is_global();
     let refusal = if !planned.cost.fits() {
-        Some(refusal(
-            "capacity",
-            capacity_text(
-                principal,
-                planned.cost.sessions_in_use,
-                planned.cost.sessions_max,
-            ),
-        ))
+        Some(refusal("capacity", capacity_text(principal)))
     } else if history.is_some_and(|h| !h.fits) {
         Some(refusal(
             "frame-store-capacity",
@@ -265,7 +258,7 @@ fn slot_cost(
             new_encoders: u8::from(planned.cost.needs_encoder),
             converts: planned.converts,
             sessions_in_use: global.then_some(planned.cost.sessions_in_use),
-            sessions_max: global.then_some(planned.cost.sessions_max),
+            sessions_max: global.then_some(planned.cost.sessions_max).flatten(),
             fits: refusal.is_none(),
         },
         refusal,
