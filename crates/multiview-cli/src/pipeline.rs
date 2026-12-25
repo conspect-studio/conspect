@@ -7206,6 +7206,11 @@ impl Pipeline {
                     program: self.program_spec.id.clone(),
                     reason: e.to_string(),
                 })?;
+        // A bounded run waits for its encoder, so it is late whenever the encoder is
+        // slow, and must still deliver every tick (ADR-0025, #1118).
+        if matches!(policy, SendPolicy::BlockForExact) {
+            program.keep_every_tick();
+        }
         // Publish the Program's wait-free counters for the metrics route
         // (one store per run, never per tick).
         program_lateness.store(Some(program.lateness()));
@@ -34341,6 +34346,68 @@ segment_ms = 1000
                 ),
             };
             assert_subscription_observations(&observed);
+        });
+    }
+
+    /// ADR-0025, #1118: a bounded run has every tick, also when it falls far
+    /// behind the clock, as it does behind a slow encoder. It used to jump to the
+    /// present, and the encoder ended the run because of the missing ticks.
+    #[test]
+    fn a_bounded_run_that_falls_far_behind_still_has_every_tick() {
+        const TICKS: u64 = 300;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut pipeline = build_pipeline();
+            let clock = Arc::new(ManualTimeSource::new());
+            let emitted = Arc::new(AtomicU64::new(0));
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let driver = {
+                let (clock, emitted, done) =
+                    (Arc::clone(&clock), Arc::clone(&emitted), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let mut jumped = false;
+                    while !done.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                        // Once, 250 ticks at a time: more than are repeated in one go.
+                        let ticks = if !jumped && emitted.load(Ordering::Acquire) >= 5 {
+                            jumped = true;
+                            250
+                        } else {
+                            1
+                        };
+                        clock.advance(Duration::from_millis(40 * ticks));
+                    }
+                    jumped
+                })
+            };
+            let count = || -> TestSinkRunner {
+                Box::new(|rx| TestSinkOutcome {
+                    frames: rx.iter().count(),
+                })
+            };
+            let result = pipeline
+                .drive_streaming_for_test(
+                    StreamTestParams {
+                        time: clock,
+                        pacer: CooperativePacer,
+                        max_ticks: Some(TICKS),
+                        policy: SendPolicy::BlockForExact,
+                        runners: vec![count(), count(), count()],
+                        hot_tick_observer: Some(emitted),
+                        consumer_fault_after_ticks: None,
+                        shed_at_tick: None,
+                    },
+                    &StopSignal::new(),
+                )
+                .await;
+            done.store(true, Ordering::Release);
+            assert!(driver.join().unwrap(), "the clock never jumped");
+            let result = result.expect("a late bounded run completes");
+            assert_eq!(result.report.frames, TICKS);
+            assert_eq!(result.report.dropped, 0);
         });
     }
 

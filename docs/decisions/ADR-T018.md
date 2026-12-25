@@ -132,6 +132,13 @@ rather than collapsing to `next` and grinding, and sub-nanosecond-cadence *rejec
   hang). The engine's own tick tests and `SoftwareEngine::run_for*` pace one period per fresh compose
   for exactly this reason; the `huge_time_jump` resync test instead advances the clock per compose via
   its control hook, so its post-`skip_to` deadlines are met and the bounded run still completes.
+- **A bounded run never skips (#1118).** `--ticks N` and `Pipeline::run_for` promise every frame
+  (ADR-0025) and wait for a slow encoder, so they fall behind the wall clock whenever the encoder is
+  slower than real time. The resync then dropped ticks, and the encoder side ended the run because
+  they were missing. `EngineRuntime::keep_every_tick` turns the resync off for those runs: they emit
+  every tick late, with a fresh composite after at most `MAX_REPEATS_BETWEEN_CONTROL` repeats. Such a
+  run can take longer than its length in real time. Live runs never set it: for them inv #1 and the
+  resync above hold unchanged.
 - **Scope honesty:** this relieves **compositor** load (fewer composites under load). Re-emitted
   ticks still flow to the bake/encode consumer, so **encoder** load per tick is unchanged; under
   encode-bound overload the cadence-hold manifests as repeats feeding the existing
