@@ -2440,6 +2440,37 @@ mod tests {
         );
     }
 
+    /// Security review 4d: a wrong-path CONNECT (a ticket for `cam` sent
+    /// to `cam2`, e.g. a stale app config) burns the ticket and ends only
+    /// that lease as `Closed`: never `Revoked` (no account side effect), and
+    /// the live session and its reservation on `cam` are untouched.
+    #[test]
+    fn a_wrong_path_connect_burns_only_its_ticket() {
+        let hub = IngestHub::new(HashMap::from([
+            ("cam".to_owned(), SourcePolicy { audio: true }),
+            ("cam2".to_owned(), SourcePolicy { audio: true }),
+        ]));
+        let live = hub.issue("cam", request("a")).unwrap();
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", live.ticket)))
+            .unwrap();
+        let stray = hub.issue("cam", request("a")).unwrap();
+        let q = format!("ticket={}", stray.ticket);
+        assert_eq!(
+            hub.claim("cam2", Some(&q)).unwrap_err(),
+            IngestClaimReject::Forbidden
+        );
+        let status = hub.status("cam", &stray.lease_id).unwrap();
+        assert_eq!(status.state, LeaseState::Ended);
+        assert_ne!(status.end_reason, Some(EndReason::Revoked), "no revoke");
+        assert_eq!(claim.fence.reason(), None, "the live session continues");
+        assert_eq!(
+            hub.issue("cam", request("b")).unwrap_err(),
+            LeaseReject::Conflict,
+            "the reservation for a is kept"
+        );
+    }
+
     #[test]
     fn same_identity_replaces_and_another_identity_conflicts() {
         let hub = hub();
