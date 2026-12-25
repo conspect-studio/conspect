@@ -397,3 +397,23 @@ class DeliveryTest(unittest.TestCase):
     def test_not_judged_without_wall_clock_ticks(self):
         d = mp.delivery('INSTRUMENTATION_STATUS: moq_bg_tick=t=1,video=1,audio=1,leases=1\n', self.recv(5, 3), [], 120)
         self.assertFalse(d['judged'])
+
+
+class KillClockTest(unittest.TestCase):
+    def row(self, **kw):
+        r = dict(live_before_kill=True, killed=True, watchdog_posted_s=1.0, sticky_posted_s=2.0, tap_resumed=True,
+                 alert_before_kill=False)
+        r.update(kw)
+        return r
+
+    def test_an_alert_while_live_is_a_false_alarm(self):
+        bad = mp.require_kill({'sigkill': self.row(alert_before_kill=True)})
+        self.assertTrue(any('false alarm' in b for b in bad))
+
+    def test_an_alert_before_the_kill_on_the_device_clock_fails(self):
+        bad = mp.require_kill({'sigkill': self.row(watchdog_posted_s=-0.6)})
+        self.assertTrue(any('before the kill' in b for b in bad))
+
+    def test_device_now_falls_back_to_whole_seconds(self):
+        self.assertEqual(1700000000.25, mp.device_now(lambda *a: '1700000000.25\n'))
+        self.assertEqual(1700000000.0, mp.device_now(lambda *a: '1700000000.%N' if a[1].endswith('%N') else '1700000000'))

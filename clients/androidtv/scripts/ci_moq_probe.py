@@ -420,6 +420,15 @@ def lab_logs(device) -> str:
                       timeout=30).stdout.decode('utf-8', 'replace')
 
 
+def device_now(sh) -> float:
+    """The device's wall clock (epoch seconds), the same clock as logcat -v epoch. toybox date has %N; if a shell
+    prints it literally, whole seconds."""
+    try:
+        return float(sh('date', '+%s.%N').strip())
+    except ValueError:
+        return float(sh('date', '+%s').strip())
+
+
 def epoch_of(log: str, pattern: str) -> float | None:
     """Epoch seconds of the first logcat line (-v epoch) matching [pattern]."""
     for line in log.splitlines():
@@ -517,7 +526,10 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
     sleep(2)
     pid = sh('pidof', es.APP_ID).strip().split()
     dog_pid = sh('pidof', es.APP_ID + ':watchdog').strip().split()
-    killed_at = time.time()
+    # Both times from the DEVICE clock (logcat -v epoch is device time; the host's clock can differ). Any alert
+    # already posted before the kill would be a false alarm during a broadcast: recorded and failed.
+    pre = lab_logs(device)
+    killed_at = device_now(sh)
     if kill == 'lmk':
         # The closest to a low-memory kill this image allows for a foreground service: ask the system to kill the
         # app's background processes. A foreground service is protected, so this usually does NOTHING; reported.
@@ -533,7 +545,8 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
     def after(pattern):
         t = epoch_of(log, pattern)
         return round(t - killed_at, 1) if t is not None else None
-    result = dict(live_before_kill=live, kill=kill, killed=killed,
+    result = dict(live_before_kill=live, kill=kill, killed=killed, clock='device',
+                  alert_before_kill=bool(re.search(r'LiveAlert.*posted by=', pre)),
                   verdict=round_verdict(kill, live, killed), watchdog_pid_alive_after=dog_alive,
                   watchdog_unbound_s=after(r'LiveAlert.*watchdog unbound'),
                   watchdog_posted_s=after(r'LiveAlert.*posted by=watchdog'),
@@ -603,6 +616,10 @@ def require_kill(rounds: dict) -> list[str]:
         if not r['killed']:
             bad.append(f'{mode}: not killed while live (killed=False)')
             continue
+        if r.get('alert_before_kill'):
+            bad.append(f'{mode}: an interrupted alert was posted while still live, before the kill (false alarm)')
+        if r['watchdog_posted_s'] is not None and r['watchdog_posted_s'] < 0:
+            bad.append(f'{mode}: watchdog alert {r["watchdog_posted_s"]}s before the kill on the device clock')
         if r['watchdog_posted_s'] is None or r['watchdog_posted_s'] > ALERT_MAX_S:
             bad.append(f'{mode}: watchdog did not alert within {ALERT_MAX_S}s (after={r["watchdog_posted_s"]}, '
                        f'sticky={r["sticky_posted_s"]})')
