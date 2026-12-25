@@ -105,6 +105,11 @@ internal class VideoDecoder(
     private var everFirst = false
     @Volatile var dropped = 0L
         private set
+    /** The last frame the system reports as displayed, and when (System.nanoTime); 0 = never reported. */
+    @Volatile var displayedPtsUs = 0L
+        private set
+    @Volatile var displayedAtNs = 0L
+        private set
     /** When the last rendered frame is due on screen (monotonic ns). */
     @Volatile var lastRenderAtNs = 0L
         private set
@@ -133,6 +138,11 @@ internal class VideoDecoder(
             freeInputs.clear()
             c.setCallback(Callback(gen), handler)
             c.configure(f, surface, null, 0)
+            // The system's own render timestamp (API 23+): when the frame really reached the display, independent of
+            // our PlaybackClock. Used only for the A/V offset diagnostic. Not every surface reports it.
+            if (Build.VERSION.SDK_INT >= 23) runCatching {
+                c.setOnFrameRenderedListener({ _, ptsUs, systemNs -> displayedPtsUs = ptsUs; displayedAtNs = systemNs }, handler)
+            }
             c.start()
             codec = c
             codecName = runCatching { c.name }.getOrNull()
@@ -301,8 +311,19 @@ internal class AudioDecoder(
     @Volatile var droppedFrames = 0L
         private set
     /** Decoded PCM waiting for room in the track: a burst from the network is played late, not thrown away. */
-    private val pending = ArrayDeque<java.nio.ByteBuffer>()
-    private var pendingBytes = 0
+    private class Pcm(val buf: java.nio.ByteBuffer, val ptsUs: Long) { var started = false }
+    private val pending = ArrayDeque<Pcm>()
+    @Volatile private var pendingBytes = 0
+    /** Live-edge trims: AAC frames dropped from the input queue and ms of PCM dropped before the track. */
+    @Volatile var edgeDroppedUnits = 0L
+        private set
+    @Volatile var edgeDroppedPcmMs = 0L
+        private set
+    /**
+     * Written-frame index to media time, one entry per contiguous run of PCM. A live-edge trim (or a network gap)
+     * starts a new run, so the DAC position still maps to the right media time after frames were skipped.
+     */
+    private val runs = ArrayDeque<LongArray>()
     private val drainTick = Runnable { drain() }
     @Volatile var lastPeak = 0
         private set
@@ -310,6 +331,16 @@ internal class AudioDecoder(
     @Volatile var lastPlayedMediaUs = Long.MIN_VALUE
         private set
     @Volatile var lastPlayedAtNs = 0L
+        private set
+    /** Delay stages (diagnostics): newest pts given to the decoder, newest pts out of it. */
+    @Volatile var lastInPtsUs = Long.MIN_VALUE
+        private set
+    @Volatile var lastOutPtsUs = Long.MIN_VALUE
+        private set
+    /** PCM decoded but not yet taken by the AudioTrack, ms. */
+    val pendingMs: Long get() = pendingBytes * 1000L / (sampleRate * channels * 2)
+    /** PCM in the AudioTrack not yet at the DAC (written minus the timestamp's position, advanced to now), ms. */
+    @Volatile var trackMs = -1L
         private set
     private var firstMediaUs = Long.MIN_VALUE
     private var first = true
@@ -342,9 +373,39 @@ internal class AudioDecoder(
 
     fun push(frame: Coded): Boolean {
         if (released) return false
-        if (!input.offer(frame)) return false // audio backlog: drop the frame, the clock re-anchors
-        handler.post(::feed)
-        return true
+        // Full: drop the OLDEST queued frame, never the newest (dropping the newest keeps a standing delay forever).
+        var refused = false
+        while (!input.offer(frame)) { if (input.poll() != null) { edgeDroppedUnits++; refused = true } }
+        handler.post { trimToLiveEdge(frame.ptsUs); feed() }
+        return !refused
+    }
+
+    /**
+     * Thread: handler. Return audio is talkback: it plays at the live edge, never behind it. When the newest received
+     * audio is more than [EDGE_BOUND_MS] ahead of what is audible, drop whole coded frames (oldest first), then
+     * decoded PCM not yet in the track, until [EDGE_TARGET_MS] remains. One clean skip instead of a standing delay.
+     * Audio only: video follows the audio clock, so a late picture can never hold the sound back.
+     */
+    private fun trimToLiveEdge(newestUs: Long) {
+        val played = lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
+        val audibleNowUs = played + (System.nanoTime() - lastPlayedAtNs) / 1_000
+        if (newestUs - audibleNowUs <= EDGE_BOUND_MS * 1_000L) return
+        val inTrackMs = maxOf(0L, trackMs)
+        // Keep the newest EDGE_TARGET_MS in total: what is in the track counts first, then pending PCM, then input.
+        var keepUs = (EDGE_TARGET_MS - inTrackMs) * 1_000L
+        val pcmKeepMs = minOf(pendingMs, maxOf(0L, keepUs / 1_000))
+        // Whole decoded buffers only, never one the track has started (no torn AAC frame).
+        while (pendingMs > pcmKeepMs && pending.size > 1 && !pending.first().started) {
+            val old = pending.removeFirst(); pendingBytes -= old.buf.remaining()
+            edgeDroppedPcmMs += old.buf.remaining() * 1000L / (sampleRate * channels * 2)
+        }
+        keepUs -= pcmKeepMs * 1_000L
+        val keepFromUs = newestUs - maxOf(0L, keepUs)
+        while (input.size > 1) {
+            val head = input.peek() ?: break
+            if (head.ptsUs >= keepFromUs) break
+            input.poll(); edgeDroppedUnits++
+        }
     }
 
     fun flush() = handler.post {
@@ -352,7 +413,7 @@ internal class AudioDecoder(
         runCatching { codec?.flush(); codec?.start() }
         runCatching { track?.pause(); track?.flush(); track?.play() }
         pending.clear(); pendingBytes = 0
-        written = 0; firstMediaUs = Long.MIN_VALUE
+        written = 0; firstMediaUs = Long.MIN_VALUE; runs.clear()
     }
 
     private fun feed() {
@@ -366,6 +427,7 @@ internal class AudioDecoder(
                 if (frame.data.size > buf.capacity()) { freeInputs.addFirst(index); continue }
                 buf.put(frame.data)
                 c.queueInputBuffer(index, 0, frame.data.size, frame.ptsUs, 0)
+                lastInPtsUs = frame.ptsUs
             } catch (e: Exception) { listener.onError(e); return }
         }
     }
@@ -381,15 +443,16 @@ internal class AudioDecoder(
                     out.position(info.offset); out.limit(info.offset + info.size)
                     lastPeak = peakOf(out.duplicate().order(java.nio.ByteOrder.nativeOrder()).asShortBuffer())
                     decodedFrames += info.size / (2 * channels)
+                    lastOutPtsUs = info.presentationTimeUs
                     // Copy out (the codec buffer goes back now), queue, and write without blocking the codec thread.
                     val copy = java.nio.ByteBuffer.allocateDirect(info.size).order(java.nio.ByteOrder.nativeOrder())
                     copy.put(out); copy.flip()
-                    pending.addLast(copy); pendingBytes += info.size
+                    pending.addLast(Pcm(copy, info.presentationTimeUs)); pendingBytes += info.size
                     // Bounded: more than MAX_PENDING_MS waiting means the sink fell behind; drop the oldest.
                     val limit = sampleRate * channels * 2 * MAX_PENDING_MS / 1000
-                    while (pendingBytes > limit && pending.size > 1) {
-                        val old = pending.removeFirst(); pendingBytes -= old.remaining()
-                        droppedFrames += old.remaining() / (2 * channels)
+                    while (pendingBytes > limit && pending.size > 1 && !pending.first().started) {
+                        val old = pending.removeFirst(); pendingBytes -= old.buf.remaining()
+                        droppedFrames += old.buf.remaining() / (2 * channels)
                     }
                     drain()
                 }
@@ -405,7 +468,18 @@ internal class AudioDecoder(
         val t = track ?: return
         handler.removeCallbacks(drainTick)
         while (pending.isNotEmpty()) {
-            val b = pending.first()
+            val p = pending.first()
+            val b = p.buf
+            if (!p.started) {
+                // A new run when this PCM does not continue the last one (a live-edge trim or a network gap; 20 ms slack).
+                p.started = true
+                val last = runs.lastOrNull()
+                val expected = last?.let { it[1] + (written - it[0]) * 1_000_000L / sampleRate }
+                if (expected == null || kotlin.math.abs(p.ptsUs - expected) > 20_000L) {
+                    runs.addLast(longArrayOf(written, p.ptsUs))
+                    while (runs.size > 64) runs.removeFirst()
+                }
+            }
             val want = b.remaining()
             val n = t.write(b, want, AudioTrack.WRITE_NON_BLOCKING)
             if (n < 0) { pending.clear(); pendingBytes = 0; return }
@@ -423,8 +497,11 @@ internal class AudioDecoder(
 
     private fun syncClock(t: AudioTrack) {
         if (firstMediaUs == Long.MIN_VALUE || !t.getTimestamp(ts)) return
-        val mediaUs = firstMediaUs + ts.framePosition * 1_000_000L / sampleRate
+        val run = runs.lastOrNull { it[0] <= ts.framePosition } ?: runs.firstOrNull() ?: return
+        val mediaUs = run[1] + (ts.framePosition - run[0]) * 1_000_000L / sampleRate
         lastPlayedMediaUs = mediaUs; lastPlayedAtNs = ts.nanoTime
+        val atDacNow = ts.framePosition + (System.nanoTime() - ts.nanoTime) * sampleRate / 1_000_000_000L
+        trackMs = (written - atDacNow) * 1000L / sampleRate
         synchronized(clockLock) { clock.followAudio(mediaUs, ts.nanoTime) }
     }
 
@@ -439,7 +516,11 @@ internal class AudioDecoder(
         }
     }
 
-    companion object { const val INPUT_CAPACITY = 24; const val MAX_PENDING_MS = 300 }
+    companion object {
+        const val INPUT_CAPACITY = 24; const val MAX_PENDING_MS = 300
+        /** Live edge for return audio: trim when more than BOUND is queued ahead of the ear, down to TARGET. */
+        const val EDGE_BOUND_MS = 250L; const val EDGE_TARGET_MS = 150L
+    }
 }
 
 internal fun peakOf(pcm: java.nio.ShortBuffer): Int {

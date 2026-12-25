@@ -127,6 +127,22 @@ internal class MoqReturnPlayer(
      * at that moment (from the AudioTrack timestamp). The receive-to-ear part of the delay; the sender's network
      * part is added by the caller when it knows the sender clock. Null until audio plays.
      */
+    /**
+     * Where the audio delay sits, ms: received-but-not-decoded (newest received pts minus newest decoded pts, i.e. the
+     * player's input queue plus the codec), decoded PCM waiting for the AudioTrack, and the AudioTrack itself.
+     * Join backlog (the relay's groups delivered at subscribe) shows as [joinBurstMs].
+     */
+    fun audioStages(): String {
+        val a = audio ?: return "none"
+        val dec = if (a.lastOutPtsUs == Long.MIN_VALUE) -1 else (lastAudioPtsUs - a.lastOutPtsUs) / 1_000
+        return "recv_to_decoded=$dec,pcm_pending=${a.pendingMs},track=${a.trackMs},join_burst=$joinBurstMs"
+    }
+    /** Media span (ms) delivered within the first 200 ms after the first audio unit: the relay's backlog at join. */
+    @Volatile var joinBurstMs = -1L
+        private set
+    @Volatile private var firstAudioAtNs = 0L
+    @Volatile private var firstAudioPtsUs = 0L
+
     fun audioBufferedMs(): Long? {
         val a = audio ?: return null
         val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return null
@@ -256,11 +272,16 @@ internal class MoqReturnPlayer(
                 override fun onFirstDecoded() = reached("first-decoded")
                 override fun onFirstFrame() { reached("first-rendered"); mediaFlowing() }
                 override fun onRendered(ptsUs: Long) {
-                    // A/V offset: this frame's media time minus the audio audible when it is shown.
+                    // A/V offset from two independent clocks: the system's display timestamp of a video frame
+                    // (OnFrameRenderedListener) against the AudioTrack's DAC timestamp. Our own schedule (renderAtNs)
+                    // is NOT used: it follows the audio clock, so it would read 0 by construction. No display
+                    // timestamp from this surface: stays null ("unmeasured").
                     val a = audio ?: return
+                    val v = video ?: return
                     val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
-                    val at = video?.lastRenderAtNs ?: return
-                    avOffsetMs = (ptsUs - (played + (at - a.lastPlayedAtNs) / 1_000)) / 1_000
+                    if (v.displayedAtNs == 0L) return
+                    val audibleThen = played + (v.displayedAtNs - a.lastPlayedAtNs) / 1_000
+                    avOffsetMs = (v.displayedPtsUs - audibleThen) / 1_000
                 }
                 // Video fell behind: resync the picture only; audio keeps playing.
                 override fun onBacklog() { resyncGateOnly(); video?.flush() }
@@ -296,7 +317,12 @@ internal class MoqReturnPlayer(
                 val f = consumer.next() ?: break
                 if (f.payload.isEmpty()) continue // moq-mux closes each group with an empty frame
                 val pts = f.timestampUs.toLong()
-                if (!isVideo) { audioUnitsIn++; lastAudioPtsUs = pts }
+                if (!isVideo) {
+                    audioUnitsIn++; lastAudioPtsUs = pts
+                    val now = System.nanoTime()
+                    if (firstAudioAtNs == 0L) { firstAudioAtNs = now; firstAudioPtsUs = pts }
+                    else if (now - firstAudioAtNs <= 200_000_000L) joinBurstMs = (pts - firstAudioPtsUs) / 1_000
+                }
                 val admitted: Boolean
                 val retired: Int?
                 synchronized(lock) {
