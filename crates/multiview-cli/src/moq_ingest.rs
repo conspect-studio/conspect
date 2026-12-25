@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use multiview_audio::store::AudioStore;
 use multiview_compositor::pipeline::{CanvasColor, Nv12Image};
-use multiview_core::time::{MediaTime, Rational};
+use multiview_core::time::Rational;
 use multiview_framestore::TileStore;
 use multiview_moq::ingest::{
     AudioCodec, Degradation, EndReason, IngestHub, IngestPublisher, IngestUnit, Refusal, Tracks,
@@ -133,9 +133,6 @@ const RATE_SOFT_NUM: u32 = 5;
 /// Past it the session sheds to keyframes only (never refused at runtime:
 /// security review 4c), until a window is back under the line.
 const RATE_HOSTILE_FACTOR: u32 = 4;
-/// Pictures held back to meet their sound (the live audio lead) at most: at
-/// 60 fps 100 ms is 6; a full line drops its oldest picture (invariant #10).
-const PICTURE_DELAY_CAP: usize = 8;
 
 /// Consecutive flood windows before the session sheds to keyframes only.
 const RATE_HOSTILE_WINDOWS: u32 = 3;
@@ -172,10 +169,7 @@ struct VideoPath {
     /// Flooding: only keyframes reach the decoder (bounded decode cost).
     keyframes_only: bool,
     /// Decoded pictures waiting out the audio lead: (due, picture, pts).
-    delayed: std::collections::VecDeque<(Instant, Arc<Nv12Image>, MediaTime)>,
-    /// How long a picture waits: the audio lead while the session has sound
-    /// (the sound is placed that far ahead of the bus), else zero.
-    delay: Duration,
+    delayed: crate::live_av::PictureDelay,
 }
 
 enum AudioDecoder {
@@ -246,8 +240,10 @@ impl<'a> Session<'a> {
                 Duration::ZERO
             };
             let next_due = self.video.as_mut().and_then(|video| {
-                video.delay = delay;
-                video.release(self.drive)
+                video.delayed.set_delay(delay);
+                video
+                    .delayed
+                    .release(self.drive.store, self.drive.lifecycle)
             });
             let Some(unit) = ring.pop() else {
                 let idle = Duration::from_millis(5);
@@ -285,11 +281,7 @@ impl<'a> Session<'a> {
                 let _ = path.drain(self.drive, self.publisher);
             }
         }
-        path.delay = Duration::ZERO;
-        for entry in &mut path.delayed {
-            entry.0 = Instant::now();
-        }
-        path.release(self.drive);
+        path.delayed.flush(self.drive.store, self.drive.lifecycle);
     }
 
     fn refuse(&self, refusal: Refusal) {
@@ -437,8 +429,7 @@ impl VideoPath {
             keyframes_only: false,
             arrivals: 0,
             arrivals_start: Instant::now(),
-            delayed: std::collections::VecDeque::with_capacity(PICTURE_DELAY_CAP),
-            delay: Duration::ZERO,
+            delayed: crate::live_av::PictureDelay::new(),
         }
     }
 
@@ -541,39 +532,11 @@ impl VideoPath {
                 .normalizer
                 .normalize(picture.raw_pts, 0)
                 .unwrap_or(picture.meta.pts);
-            if self.delayed.len() >= PICTURE_DELAY_CAP {
-                self.delayed.pop_front();
-            }
             self.delayed
-                .push_back((Instant::now() + self.delay, Arc::new(image), pts));
-            self.release(drive);
+                .push(drive.store, drive.lifecycle, Arc::new(image), pts);
             // Every decoded picture follows a keyframe (the loop gates on one).
             publisher.status.mark_video_decoded(true);
         }
-    }
-
-    /// Show the pictures whose delay has passed; returns when the next one is
-    /// due.
-    fn release(&mut self, drive: &MoqDrive<'_>) -> Option<Instant> {
-        let now = Instant::now();
-        while let Some((due, _, _)) = self.delayed.front() {
-            if *due > now {
-                return Some(*due);
-            }
-            let Some((_, image, pts)) = self.delayed.pop_front() else {
-                break;
-            };
-            drive.store.publish_arc_with_source_time(
-                image,
-                pts,
-                Some(multiview_framestore::tile::SourceFrameTime {
-                    event_clock: None,
-                    pts,
-                    generation: drive.lifecycle,
-                }),
-            );
-        }
-        None
     }
 }
 

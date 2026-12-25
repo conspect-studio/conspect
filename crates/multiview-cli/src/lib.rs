@@ -295,6 +295,8 @@ pub mod cast_output;
 /// Bounded process exit after a fatal fault or a stop signal (#309).
 pub mod exit_watchdog;
 /// The `MoQ` ingest drive loop (docs/architecture/moq-ingest.md).
+#[cfg(any(feature = "moq-output", feature = "webrtc-native"))]
+pub mod live_av;
 #[cfg(feature = "moq-output")]
 pub mod moq_ingest;
 /// Existing encoded output conversion and authorized MoQ family adapter.
