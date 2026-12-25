@@ -7146,13 +7146,16 @@ impl Pipeline {
                 let Some(index) = return_sets.iter().position(|s| *s == set) else {
                     continue;
                 };
-                let (pump, _thread) =
-                    crate::webrtc_return_audio::spawn_return_egress(id, index, sink.clone())
-                        .map_err(|e| PipelineError::Output {
-                            kind: "encode-audio",
-                            reason: format!("webrtc return pump for {id}: {e}"),
-                        })?;
-                pumps.push(pump);
+                // A return failure never ends the run: the output stays
+                // video-only (and advertises no audio).
+                match crate::webrtc_return_audio::spawn_return_egress(id, index, sink.clone()) {
+                    Ok((pump, _thread)) => pumps.push(pump),
+                    Err(e) => tracing::warn!(
+                        output = %id,
+                        error = %e,
+                        "webrtc return pump did not start; output video-only"
+                    ),
+                }
             }
             consumer_routing.webrtc_returns = pumps;
         }
