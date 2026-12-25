@@ -107,10 +107,15 @@ class LiveControllerTest {
         assertEquals(DeviceStep.FULL, g.update(DeviceFacts(1, 80, false), 0))
         assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(DeviceFacts(3, 80, false), 1))
         assertEquals(DeviceStep.AUDIO_ONLY, g.update(DeviceFacts(5, 80, false), 2))
-        // Cooler: one step per minute, never a jump.
+        // Cooler: nothing changes until every cause has been clear for a full minute, then back to FULL.
         assertEquals(DeviceStep.AUDIO_ONLY, g.update(DeviceFacts(0, 80, false), 10))
-        assertEquals(DeviceStep.LOWER_RESOLUTION, g.update(DeviceFacts(0, 80, false), 60_010))
-        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(DeviceFacts(0, 80, false), 120_010))
+        assertEquals(DeviceStep.AUDIO_ONLY, g.update(DeviceFacts(0, 80, false), 60_009))
+        assertEquals(DeviceStep.FULL, g.update(DeviceFacts(0, 80, false), 60_010))
+        // Back to warm within the minute restarts the hold for that level.
+        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(DeviceFacts(3, 80, false), 60_011))
+        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(DeviceFacts(0, 80, false), 90_000))
+        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(DeviceFacts(0, 80, false), 149_999))
+        assertEquals(DeviceStep.FULL, g.update(DeviceFacts(0, 80, false), 150_000))
         // Low battery on its own degrades; a charger lifts it.
         assertEquals(DeviceStep.AUDIO_ONLY, DeviceGovernor().update(DeviceFacts(null, 4, false), 0))
         assertEquals(DeviceStep.FULL, DeviceGovernor().update(DeviceFacts(null, 4, true), 0))
