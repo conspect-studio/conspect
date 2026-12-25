@@ -93,4 +93,17 @@ class EdgeControllerTest {
         assertTrue(g.counts(6, 70_000))                          // a real one later counts
         assertFalse(g.counts(6, 70_100))                         // and only once
     }
+
+    /** Run f386d714: one stall showed as three underruns within a second. It is one event, raising the target once. */
+    @Test fun aBurstOfUnderrunsFromOneStallCountsOnce() {
+        val g = UnderrunGate(2_000); g.restart(0, 0)
+        assertTrue(g.counts(1, 14_800)); assertFalse(g.counts(2, 14_810)); assertFalse(g.counts(3, 14_820))
+        assertTrue(g.counts(4, 15_900))
+    }
+
+    @Test fun theTrackLevelFollowsTheTarget() {
+        assertEquals(80L, LiveEdge.trackLevelMs(EdgeController.START_MS))
+        assertEquals(160L, LiveEdge.trackLevelMs(260))
+        assertEquals(300L, LiveEdge.trackLevelMs(EdgeController.MAX_MS))
+    }
 }

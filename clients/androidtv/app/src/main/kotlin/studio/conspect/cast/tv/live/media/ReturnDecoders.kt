@@ -387,10 +387,12 @@ internal class AudioDecoder(
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 // Run 76152a50: the track itself held 224-270 ms of the ~300 ms return delay at the old 200 ms size.
                 // Talkback wants the live edge: ~80 ms (or the device minimum), the network burst cushion is upstream.
-                .setBufferSizeInBytes(maxOf(min, sampleRate * channels * 2 * TRACK_MS / 1000))
+                // Capacity for stalls; the level in use starts at TRACK_MS and follows the edge target (setTrackLevel).
+                .setBufferSizeInBytes(maxOf(min, sampleRate * channels * 2 * TRACK_CAP_MS / 1000))
                 .setTransferMode(AudioTrack.MODE_STREAM)
             if (Build.VERSION.SDK_INT >= 26) builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             track = builder.build().also { it.setVolume(if (muted) 0f else volume); it.play() }
+            setTrackLevel()
         } catch (e: Exception) { listener.onError(e) }
     }
 
@@ -407,6 +409,20 @@ internal class AudioDecoder(
             trimToLiveEdge(frame.ptsUs); feed()
         }
         return !refused
+    }
+
+    /**
+     * The AudioTrack's buffer level follows the edge target ([LiveEdge.trackLevelMs]). Run f386d714: all 11 steady
+     * underruns came while the audio thread ran 90-180 ms late, i.e. the 80 ms track ran dry with PCM waiting
+     * upstream. Only the track's own level absorbs a stall of the writing thread. API 24+ (minSdk).
+     */
+    @Volatile var trackLevelMs = TRACK_MS.toLong()
+        private set
+    private fun setTrackLevel() {
+        val t = track ?: return
+        val ms = LiveEdge.trackLevelMs(edge.targetMs)
+        runCatching { t.setBufferSizeInFrames((sampleRate * ms / 1000).toInt()) }
+            .onSuccess { trackLevelMs = it.toLong() * 1000 / sampleRate }
     }
 
     /** Decaying max of handler lateness, ms. Thread: handler. */
@@ -435,8 +451,10 @@ internal class AudioDecoder(
         if (ahead == null) { implausibleAhead++; return }
         val now = SystemClock.elapsedRealtime()
         val u = underruns
-        if (underrunGate.counts(u, now)) edge.underrun(now, ahead, lateMs)
+        if (underrunGate.counts(u, now)) { edge.underrun(now, ahead, lateMs); setTrackLevel() }
+        val before = edge.targetMs
         val d = edge.decide(now, ahead, lateMs)
+        if (edge.targetMs != before) setTrackLevel()
         if (d.rate != rateApplied) {
             rateApplied = d.rate
             runCatching { track?.playbackRate = (sampleRate * d.rate).roundToInt() }
@@ -612,6 +630,7 @@ internal class AudioDecoder(
         const val EDGE_BOUND_MS = LiveEdge.BOUND_MS; const val EDGE_TARGET_MS = LiveEdge.TARGET_MS
         const val TRACK_MS = 80
         const val START_GRACE_MS = 2_000L
+        const val TRACK_CAP_MS = 400
     }
 }
 
@@ -646,6 +665,9 @@ internal object LiveEdge {
         val ms = (newestUs - (playedMediaUs + (sincePlayedNs / 1_000 * rate).toLong())) / 1_000
         return ms.takeIf { it in AHEAD_MIN_MS..AHEAD_MAX_MS }
     }
+
+    /** The track's buffer level for an edge target: the target less ~100 ms kept upstream, 80..300 ms. */
+    fun trackLevelMs(targetMs: Long): Long = (targetMs - 100).coerceIn(80, 300)
 
     /** Media time of DAC frame [frame] in the run that started at written frame [runFrame] with media [runUs]. */
     fun mediaAt(runFrame: Long, runUs: Long, frame: Long, sampleRate: Int): Long = runUs + (frame - runFrame) * 1_000_000L / sampleRate
@@ -773,14 +795,20 @@ internal object SpliceFade {
  * Which track underruns count against the edge. Starting the track or a new leg starves it by design. Those, and
  * any within [graceMs] after, never raise the target.
  */
-internal class UnderrunGate(private val graceMs: Long) {
+internal class UnderrunGate(private val graceMs: Long, private val burstMs: Long = 1_000) {
     private var seen = 0
     private var graceUntil = Long.MIN_VALUE
+    private var lastCounted = Long.MIN_VALUE / 2
     fun restart(count: Int, nowMs: Long) { seen = count; graceUntil = nowMs + graceMs }
-    /** True when new underruns appeared outside the grace window. */
+    /**
+     * True when new underruns appeared outside the grace window. One stall shows as a burst of underruns (run
+     * f386d714: three at t=14.8 s); within [burstMs] of a counted one they are the same event and raise nothing.
+     */
     fun counts(count: Int, nowMs: Long): Boolean {
         if (count <= seen) return false
         seen = count
-        return nowMs >= graceUntil
+        if (nowMs < graceUntil || nowMs - lastCounted < burstMs) return false
+        lastCounted = nowMs
+        return true
     }
 }
