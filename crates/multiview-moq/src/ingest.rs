@@ -1515,12 +1515,6 @@ impl IngestHub {
         self.policies.read().ok()?.get(source_id).cloned()
     }
 
-    fn knows(&self, source_id: &str) -> bool {
-        self.policies
-            .read()
-            .is_ok_and(|p| p.contains_key(source_id))
-    }
-
     /// Whether any `moq` source is configured.
     #[must_use]
     pub fn has_sources(&self) -> bool {
@@ -1573,7 +1567,15 @@ impl IngestHub {
         token: &str,
         request: LeaseRequest,
     ) -> Result<IssuedLease, TokenIssueReject> {
-        let def = self.def(source_id).ok_or(TokenIssueReject::NotFound)?;
+        // Lock order: `policies`, then `inner`. The definition stays read-
+        // locked until the lease is minted, so a removal cannot slip between
+        // the check and the mint (it would leave a ticket for a source that
+        // no longer exists, which a later source with the same id inherits).
+        let policies = self
+            .policies
+            .read()
+            .map_err(|_| TokenIssueReject::NotFound)?;
+        let def = policies.get(source_id).ok_or(TokenIssueReject::NotFound)?;
         self.at("issue:defined");
         let presented = digest(token);
         match def.token {
@@ -1591,23 +1593,40 @@ impl IngestHub {
     /// Remove a `moq` source (a live config edit): its sessions end with
     /// [`EndReason::SourceRemoved`], its tickets burn, its reservation goes.
     /// Routing or unrouting the source never calls this.
+    ///
+    /// One step: the definition stays write-locked until every lease and
+    /// ticket of it has ended, so a re-add (or a lease) waits for the removal
+    /// and a re-added id starts clean: no live slot, no reservation, no ticket.
     pub fn remove_source(&self, source_id: &str) {
-        let known = self
-            .policies
-            .write()
-            .is_ok_and(|mut p| p.remove(source_id).is_some());
-        if known {
-            self.at("remove:undefined");
-            self.end_all(source_id, EndReason::SourceRemoved);
+        let Ok(mut policies) = self.policies.write() else {
+            return;
+        };
+        if policies.remove(source_id).is_none() {
+            return;
+        }
+        self.at("remove:undefined");
+        let snapshot = self.end_all(source_id, EndReason::SourceRemoved);
+        drop(policies);
+        if let Some(snapshot) = snapshot {
+            self.store.write(&snapshot);
         }
     }
 
-    fn end_all(&self, source_id: &str, reason: EndReason) {
-        if let Ok(mut inner) = self.inner.lock() {
+    /// End every lease of `source_id` under the hub lock; returns the
+    /// reservation snapshot to write once the caller's locks are released.
+    fn end_all(&self, source_id: &str, reason: EndReason) -> Option<Snapshot> {
+        let mut inner = self.inner.lock().ok()?;
+        {
             let now = Instant::now();
             inner.tickets.retain(|_, t| t.source != source_id);
             if let Some(state) = inner.sources.get_mut(source_id) {
                 state.reserved = None;
+                if reason == EndReason::SourceRemoved && state.live.take().is_some() {
+                    // The definition is gone: its session's slot goes with
+                    // it, so a re-added id is never refused by the old one.
+                    state.publisher = None;
+                    self.live_sessions.fetch_sub(1, Ordering::AcqRel);
+                }
                 for lease in &mut state.leases {
                     lease.fence.fire(reason);
                     if !lease.claimed && lease.ended_at.is_none() {
@@ -1616,7 +1635,7 @@ impl IngestHub {
                 }
             }
         }
-        self.persist();
+        Some(reservation_snapshot(&mut inner))
     }
 
     /// The limits in force.
@@ -1648,10 +1667,13 @@ impl IngestHub {
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         });
         let (now, wall) = (Instant::now(), SystemTime::now());
-        if let (Some(serde_json::Value::Object(map)), Ok(mut inner)) = (restored, self.inner.lock())
+        // Lock order: `policies` before `inner`.
+        let policies = self.policies.read().ok();
+        if let (Some(serde_json::Value::Object(map)), Some(policies), Ok(mut inner)) =
+            (restored, policies.as_ref(), self.inner.lock())
         {
             for (source, entry) in map {
-                if !self.knows(&source) {
+                if !policies.contains_key(&source) {
                     continue;
                 }
                 let Some(identity) = entry
@@ -1750,10 +1772,17 @@ impl IngestHub {
     /// Operator end: stop the source's live session (as `OperatorEnded`), burn its
     /// pending tickets and drop its reservation. `false` for an unknown source.
     pub fn end_source(&self, source_id: &str) -> bool {
-        if !self.knows(source_id) {
+        let Ok(policies) = self.policies.read() else {
+            return false;
+        };
+        if !policies.contains_key(source_id) {
             return false;
         }
-        self.end_all(source_id, EndReason::OperatorEnded);
+        let snapshot = self.end_all(source_id, EndReason::OperatorEnded);
+        drop(policies);
+        if let Some(snapshot) = snapshot {
+            self.store.write(&snapshot);
+        }
         true
     }
 
@@ -1808,8 +1837,10 @@ impl IngestHub {
         source_id: &str,
         request: LeaseRequest,
     ) -> Result<IssuedLease, LeaseReject> {
-        let policy = self.policy(source_id).ok_or(LeaseReject::NotFound)?;
-        self.issue_under(source_id, &policy, request)
+        // Lock order and reason: see `issue_with_token`.
+        let policies = self.policies.read().map_err(|_| LeaseReject::NotFound)?;
+        let def = policies.get(source_id).ok_or(LeaseReject::NotFound)?;
+        self.issue_under(source_id, &def.policy, request)
     }
 
     fn issue_under(
