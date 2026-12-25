@@ -349,6 +349,19 @@ export class CastController {
     });
   }
 
+  /**
+   * Our picker opened `session`, perhaps long after its start ended. It belongs
+   * to the start in flight; a session that plays is left alone; with nobody to
+   * use it, it is ended.
+   */
+  private picked(session: CastSession | null): void {
+    if (session === null || this.watch !== null) return;
+    const starting = this.busy && this.generation === this.lastStart;
+    if (!starting && session.getMediaSession() !== null) return;
+    this.unplayed = session;
+    if (!starting) this.endUnplayed();
+  }
+
   /** End the session our picker opened if nothing was loaded on it. */
   private endUnplayed(): void {
     const session = this.unplayed;
@@ -449,7 +462,7 @@ export class CastController {
       const pick = (): Promise<{ readonly error: unknown } | null> => {
         this.emit({ status: 'connecting' });
         return context.requestSession().then(() => {
-          this.unplayed = context.getCurrentSession();
+          this.picked(context.getCurrentSession());
           return null;
         }, (error: unknown) => ({ error }));
       };

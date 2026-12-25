@@ -319,6 +319,29 @@ describe('CastController', () => {
       expect(sdk.endSession).toHaveBeenCalledTimes(1);
     });
 
+    it('ends a session chosen after a second start failed', async () => {
+      const choose = await stoppedWhileChoosing();
+      api.create.mockRejectedValueOnce(refusal(409, 'cast-capacity'));
+      await controller.start(PROGRAM);
+      expect(controller.getSnapshot().status).toBe('error');
+      choose();
+      await flush();
+      expect(sdk.endSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('a picker that resolves late never ends the cast that plays by then', async () => {
+      const choose = await stoppedWhileChoosing();
+      await controller.start(PROGRAM);
+      expect(controller.getSnapshot()).toMatchObject({ status: 'buffering', streamId: 'cs-1' });
+      choose();
+      await flush();
+      api.create.mockRejectedValueOnce(refusal(409, 'cast-capacity'));
+      await controller.start({ ...PROGRAM, key: 'feed:other' });
+      await flush();
+      expect(sdk.endSession).not.toHaveBeenCalled();
+      expect(controller.getSnapshot()).toMatchObject({ status: 'buffering', streamId: 'cs-1' });
+    });
+
     it('leaves a session alone that was only found', async () => {
       await sdk.context.requestSession();
       sdk.requestSession.mockClear();
