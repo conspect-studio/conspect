@@ -4413,7 +4413,7 @@ impl Pipeline {
             .filter(|(_, pins)| !pins.is_empty())
             .collect();
         let boot_audio_routes = crate::source_demand::audio_route_items(config.audio.as_ref());
-        Ok(Self {
+        let pipeline = Self {
             catalogue,
             demand: None,
             demand_config,
@@ -4561,7 +4561,10 @@ impl Pipeline {
             window_dependencies: Arc::new(window_dependency_axes(config)),
             #[cfg(test)]
             consumer_stall_for_test: None,
-        })
+        };
+        #[cfg(feature = "webrtc-native")]
+        pipeline.declare_webrtc_return_audio();
+        Ok(pipeline)
     }
 
     /// Attach the Conspect tile-watermark signal (S3, ADR-0050 §5): the wait-free
@@ -5512,6 +5515,43 @@ impl Pipeline {
                         .or_insert(Rails::AUDIO);
                 }
             }
+        }
+        #[cfg(feature = "webrtc-native")]
+        self.declare_webrtc_return_audio();
+    }
+
+    /// The WebRTC outputs that will have a mix-minus return pump, with the
+    /// return set each hears (on-bus form). The ONE predicate both the
+    /// registration-time `produces_audio` flag and the `drive_streaming`
+    /// spawn read, so they cannot disagree: an exclusion set, an egress
+    /// sink, program audio enabled, and an Opus encoder in this build.
+    #[cfg(feature = "webrtc-native")]
+    fn webrtc_return_outputs(&self) -> Vec<(String, Vec<String>)> {
+        if self.encode_cfg.audio.is_none() || !multiview_ffmpeg::opus_encoder_available() {
+            return Vec::new();
+        }
+        self.output_return_ids
+            .iter()
+            .filter(|(id, _)| self.egress_sinks.contains_key(id))
+            .filter_map(|(id, set)| {
+                Some((
+                    id.clone(),
+                    bus_exclusion_set(set.as_deref(), &self.player_aliases)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Set each WebRTC output's `produces_audio` flag from
+    /// [`Self::webrtc_return_outputs`], before any endpoint is served: a WHEP
+    /// viewer or WHIP push negotiating before the engine starts already
+    /// advertises the return it will carry (#1070 review). The pump clears
+    /// it only if it cannot start or its encoder fails.
+    #[cfg(feature = "webrtc-native")]
+    fn declare_webrtc_return_audio(&self) {
+        let returns = self.webrtc_return_outputs();
+        for (id, sink) in &self.egress_sinks {
+            sink.set_produces_audio(returns.iter().any(|(r, _)| r == id));
         }
     }
 
@@ -7138,23 +7178,26 @@ impl Pipeline {
         #[cfg(feature = "webrtc-native")]
         {
             let mut pumps = Vec::new();
-            for (id, set) in &self.output_return_ids {
-                let set = bus_exclusion_set(set.as_deref(), &self.player_aliases);
-                let (Some(set), Some(sink)) = (set, self.egress_sinks.get(id)) else {
+            for (id, set) in self.webrtc_return_outputs() {
+                let Some(sink) = self.egress_sinks.get(&id) else {
                     continue;
                 };
                 let Some(index) = return_sets.iter().position(|s| *s == set) else {
+                    sink.set_produces_audio(false);
                     continue;
                 };
                 // A return failure never ends the run: the output stays
-                // video-only (and advertises no audio).
-                match crate::webrtc_return_audio::spawn_return_egress(id, index, sink.clone()) {
+                // video-only (and stops advertising audio).
+                match crate::webrtc_return_audio::spawn_return_egress(&id, index, sink.clone()) {
                     Ok((pump, _thread)) => pumps.push(pump),
-                    Err(e) => tracing::warn!(
-                        output = %id,
-                        error = %e,
-                        "webrtc return pump did not start; output video-only"
-                    ),
+                    Err(e) => {
+                        sink.set_produces_audio(false);
+                        tracing::warn!(
+                            output = %id,
+                            error = %e,
+                            "webrtc return pump did not start; output video-only"
+                        );
+                    }
                 }
             }
             consumer_routing.webrtc_returns = pumps;

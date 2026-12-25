@@ -92,13 +92,12 @@ pub fn spawn_return_egress(
 ) -> std::io::Result<(ReturnEgress, JoinHandle<()>)> {
     let (tx, rx) = sync_channel(HANDOFF_DEPTH);
     let id = output_id.to_owned();
-    let flag = sink.clone();
+    // The output's `produces_audio` flag was declared at registration (the
+    // pipeline's shared predicate); the pump only clears it on a failure and
+    // restores it when its encoder opens again.
     let handle = std::thread::Builder::new()
         .name(format!("webrtc-return-{output_id}"))
         .spawn(move || pump(&id, &rx, &sink))?;
-    // The one source of truth for "this output sends audio": its pump runs
-    // (#1070 review finding A). Negotiation reads it from the feed.
-    flag.set_produces_audio(true);
     Ok((
         ReturnEgress {
             return_index,
@@ -128,6 +127,13 @@ fn pump(id: &str, rx: &Receiver<Positioned>, sink: &EgressSink) {
         if run.is_none() {
             match multiview_ffmpeg::OpusEncoder::new(RETURN_OPUS_BIT_RATE) {
                 Ok(encoder) => {
+                    if failed {
+                        // Recovered: new sessions advertise audio again; a
+                        // push connected meanwhile stays video-only until
+                        // its next reconnect.
+                        tracing::info!(output = id, "return Opus encoder recovered");
+                        failed = false;
+                    }
                     sink.set_produces_audio(true);
                     run = Some(Run {
                         encoder,

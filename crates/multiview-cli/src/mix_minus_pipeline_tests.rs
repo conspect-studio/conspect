@@ -1027,3 +1027,86 @@ fn a_webrtc_return_output_carries_its_return_as_opus_on_its_egress_feed() {
     let (a, b, c, d) = (0, 1, 2, 3);
     check("webrtc rtc_a", 1, l, &[b, c], &[a, d]);
 }
+
+/// #1070 review: WHEP outputs and WHIP lanes are served before the engine
+/// starts. An output that will have a return pump advertises its audio from
+/// registration: a WHEP offer and a WHIP push offer made after the build,
+/// before `drive_streaming`, carry live audio. Without program audio the
+/// same `exclude` output can have no pump: inactive / no `m=audio`.
+#[cfg(feature = "webrtc-native")]
+#[test]
+fn a_return_output_advertises_audio_from_registration_before_the_engine_starts() {
+    let mut text = config();
+    text.push_str(
+        "[[outputs]]\nid = \"rtc_a\"\nkind = \"webrtc\"\nlabel = \"rtc a\"\ncodec = \"h264\"\n\
+         [outputs.audio]\nmode = \"program\"\nexclude = [\"phone_a\"]\n\
+         [[outputs]]\nid = \"push_a\"\nkind = \"whip_push\"\nlabel = \"push a\"\n\
+         url = \"https://[2001:db8::15]:8443/whip/a\"\n\
+         [outputs.audio]\nmode = \"program\"\nexclude = [\"phone_a\"]\n\
+         [[outputs]]\nid = \"rtc_plain\"\nkind = \"webrtc\"\nlabel = \"rtc plain\"\ncodec = \"h264\"\n",
+    );
+    let config = MultiviewConfig::load_from_toml(&text).unwrap();
+    let answer_audio = |pipeline: &Pipeline| {
+        let registry = pipeline.egress_registry();
+        let (endpoint, whep) = multiview_webrtc::transport::WhepServeEndpoint::bind(
+            multiview_webrtc::config::EndpointConfig {
+                udp_port: 0,
+                advertised_addresses: vec!["2001:db8::1".parse().unwrap()],
+                ..multiview_webrtc::config::EndpointConfig::default()
+            },
+        )
+        .unwrap();
+        let mut out = BTreeMap::new();
+        for (id, entry) in registry.entries() {
+            let audio = match &entry.policy {
+                crate::webrtc_outputs::OutputPolicy::Whep { .. } => {
+                    whep.register_output(&id, 8, entry.feed.clone());
+                    let sdp = whep
+                        .negotiate(&id, &viewer_offer(), whep.produces_audio(&id))
+                        .unwrap()
+                        .answer_sdp;
+                    let section = &sdp[sdp.find("m=audio").unwrap()..];
+                    if section.contains("a=sendonly") {
+                        "sendonly"
+                    } else {
+                        "inactive"
+                    }
+                }
+                crate::webrtc_outputs::OutputPolicy::WhipPush { .. } => {
+                    let lane = multiview_webrtc::transport::PushLane::new(
+                        multiview_webrtc::transport::WhipPushSpec {
+                            feed: entry.feed.clone(),
+                            host_candidates: vec!["[2001:db8::1]:8189".parse().unwrap()],
+                            tcp_candidates: Vec::new(),
+                        },
+                        crate::webrtc_outputs::build_push_signaller(
+                            "https://[2001:db8::15]:8443/whip/a".into(),
+                            None,
+                        )
+                        .unwrap(),
+                    );
+                    if lane.offer().unwrap().sdp.contains("m=audio") {
+                        "m=audio"
+                    } else {
+                        "no audio"
+                    }
+                }
+            };
+            out.insert(id, audio);
+        }
+        drop(endpoint);
+        out
+    };
+    // Program audio on (as `--program-audio` does before the run).
+    let mut pipeline = Pipeline::build(&config).unwrap();
+    pipeline.enable_program_audio();
+    let got = answer_audio(&pipeline);
+    assert_eq!(got["rtc_a"], "sendonly", "{got:?}");
+    assert_eq!(got["push_a"], "m=audio", "{got:?}");
+    assert_eq!(got["rtc_plain"], "inactive", "{got:?}");
+    // No program audio: no pump can start, so nothing advertises audio.
+    let pipeline = Pipeline::build(&config).unwrap();
+    let got = answer_audio(&pipeline);
+    assert_eq!(got["rtc_a"], "inactive", "{got:?}");
+    assert_eq!(got["push_a"], "no audio", "{got:?}");
+}

@@ -134,7 +134,16 @@ of a run and again after a gap restart: constant, never accumulating.
 A `webrtc` or
 `whip_push` output without `exclude` carries video only, and says so: the
 one source of truth for "this output sends audio" is its egress feed's
-`produces_audio` flag, which only a running return pump sets. The WHEP answer
+`produces_audio` flag. It is declared when the pipeline is built (and again
+when program audio is enabled), before any WHEP or WHIP endpoint is served,
+from the same predicate the engine uses to spawn the pump: an exclusion set,
+program audio on, and an Opus encoder in the build. A viewer or push that
+negotiates before the engine starts therefore already gets live audio; the
+first Opus reaches it on that session when the pump starts. The flag is
+cleared only when that output's pump cannot start or its encoder fails, and
+set again when the encoder opens. A connected push is never torn down by the
+flag: it keeps its video (logged once) and picks the audio up at its next
+reconnect. The WHEP answer
 then answers a viewer's audio m-line `inactive` (mid and BUNDLE kept) and the
 WHIP push offer has no `m=audio`. That includes `mode = "program"` without
 `exclude`: plain WebRTC outputs carry no programme audio today (a tracked
