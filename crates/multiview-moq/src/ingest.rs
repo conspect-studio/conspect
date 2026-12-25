@@ -1092,7 +1092,7 @@ pub struct IngestPublisher {
 struct Lease {
     lease_id: String,
     generation: u64,
-    identity: String,
+    identity: IdentityKey,
     grants: Grants,
     grant_id: Option<String>,
     fence: SessionFence,
@@ -1108,21 +1108,75 @@ struct TicketEntry {
     minted: Instant,
 }
 
+/// A publisher identity as the hub keeps it: a keyed hash, so neither memory
+/// dumps nor the persisted file hold the identity itself.
+type IdentityKey = [u8; 32];
+
+/// HMAC-SHA-256 (RFC 2104) of `identity` under the hub's secret.
+fn identity_key(secret: &[u8; 32], identity: &str) -> IdentityKey {
+    let pad = |byte: u8| {
+        let mut block = [byte; 64];
+        for (b, k) in block.iter_mut().zip(secret) {
+            *b ^= k;
+        }
+        block
+    };
+    let inner = Sha256::new()
+        .chain_update(pad(0x36))
+        .chain_update(identity.as_bytes())
+        .finalize();
+    Sha256::new()
+        .chain_update(pad(0x5c))
+        .chain_update(inner)
+        .finalize()
+        .into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+fn unhex(text: &str) -> Option<IdentityKey> {
+    let mut out = [0u8; 32];
+    if text.len() != 64 {
+        return None;
+    }
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (slot, pair) in out.iter_mut().zip(pairs) {
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
 /// A source held for one publisher identity. `until: None` while its
-/// session is live; a deadline once it ended without an explicit stop.
+/// session is live; a deadline once it ended without an explicit stop. The
+/// deadline is monotonic while running (a wall-clock step cannot stretch or
+/// cut it); the wall clock is used only to persist it across a restart, and
+/// a restored deadline is clamped to [`RESERVATION_GRACE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Reservation {
-    identity: String,
-    until: Option<SystemTime>,
+    identity: IdentityKey,
+    until: Option<Instant>,
+    /// The account grant the holder published under: revoking it drops the
+    /// reservation too.
+    grant_id: Option<String>,
 }
 
 impl Reservation {
-    fn active(&self, now: SystemTime) -> bool {
+    fn active(&self, now: Instant) -> bool {
         self.until.is_none_or(|until| until > now)
     }
 
-    fn holds_against(&self, identity: &str, now: SystemTime) -> bool {
-        self.active(now) && self.identity != identity
+    fn holds_against(&self, identity: &IdentityKey, now: Instant) -> bool {
+        self.active(now) && &self.identity != identity
+    }
+
+    fn left(&self, now: Instant) -> Option<Duration> {
+        self.until.map(|until| until.saturating_duration_since(now))
     }
 }
 
@@ -1133,38 +1187,86 @@ struct ReservationStore {
     path: Mutex<Option<std::path::PathBuf>>,
 }
 
+/// Write `bytes` to `path` atomically and privately: a uniquely named
+/// sibling temp file created `0600`, synced, then renamed over `path`.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let name = path
+        .file_name()
+        .map_or_else(|| "moq".into(), |n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let written = options.open(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    let renamed = written.and_then(|()| std::fs::rename(&tmp, path));
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    renamed
+}
+
 impl ReservationStore {
     fn write(&self, snapshot: &[(String, Reservation)]) {
         let Some(path) = self.path.lock().ok().and_then(|p| p.clone()) else {
             return;
         };
+        let (now, wall) = (Instant::now(), SystemTime::now());
         let map: serde_json::Map<String, serde_json::Value> = snapshot
             .iter()
             .map(|(source, r)| {
-                let until = r.until.and_then(|u| {
-                    u.duration_since(SystemTime::UNIX_EPOCH)
+                let until = r.left(now).and_then(|left| {
+                    (wall + left)
+                        .duration_since(SystemTime::UNIX_EPOCH)
                         .ok()
                         .and_then(|d| u64::try_from(d.as_millis()).ok())
                 });
                 (
                     source.clone(),
-                    serde_json::json!({ "identity": r.identity, "until_unix_ms": until }),
+                    serde_json::json!({
+                        "identity_hmac": hex(&r.identity),
+                        "until_unix_ms": until,
+                        "grant_id": r.grant_id,
+                    }),
                 )
             })
             .collect();
-        let tmp = path.with_extension("json.tmp");
         let written = serde_json::to_vec(&serde_json::Value::Object(map))
             .map_err(std::io::Error::other)
-            .and_then(|bytes| std::fs::write(&tmp, bytes))
-            .and_then(|()| std::fs::rename(&tmp, &path));
+            .and_then(|bytes| write_private(&path, &bytes));
         if let Err(err) = written {
             tracing::warn!(error = %err, "moq ingest reservations not persisted");
         }
     }
 }
 
+/// The hub's identity-hash secret, kept beside the reservation file (`0600`)
+/// so a restart can match the restored hashes; created on first use.
+fn load_or_create_secret(path: &std::path::Path) -> Option<[u8; 32]> {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        return unhex(text.trim());
+    }
+    let secret = fresh_secret();
+    write_private(path, hex(&secret).as_bytes()).ok()?;
+    Some(secret)
+}
+
+fn fresh_secret() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    out[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    out
+}
+
 fn reservation_snapshot(inner: &HubInner) -> Vec<(String, Reservation)> {
-    let now = SystemTime::now();
+    let now = Instant::now();
     inner
         .sources
         .iter()
@@ -1199,6 +1301,8 @@ struct HubInner {
 /// live sessions, plus the rendezvous the decode loops take publishers from.
 pub struct IngestHub {
     policies: HashMap<String, SourcePolicy>,
+    /// Keys publisher identities ([`identity_key`]).
+    secret: Arc<Mutex<[u8; 32]>>,
     inner: Arc<Mutex<HubInner>>,
     store: Arc<ReservationStore>,
     live_sessions: Arc<AtomicUsize>,
@@ -1257,6 +1361,7 @@ impl IngestHub {
     pub fn with_limits(policies: HashMap<String, SourcePolicy>, limits: IngestLimits) -> Self {
         Self {
             policies,
+            secret: Arc::new(Mutex::new(fresh_secret())),
             inner: Arc::new(Mutex::new(HubInner::default())),
             store: Arc::new(ReservationStore::default()),
             live_sessions: Arc::new(AtomicUsize::new(0)),
@@ -1294,30 +1399,51 @@ impl IngestHub {
     /// that was live at the restart is reserved for [`RESERVATION_GRACE`]
     /// from now. Unknown sources and lapsed entries are ignored.
     pub fn set_reservation_file(&self, path: std::path::PathBuf) {
-        let restored = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        let now = SystemTime::now();
+        // Without the secret the stored hashes match no one: restore nothing
+        // rather than hold a source for an identity nobody can prove.
+        let secret = load_or_create_secret(&path.with_extension("key"));
+        if let (Some(secret), Ok(mut slot)) = (secret, self.secret.lock()) {
+            *slot = secret;
+        }
+        let restored = secret.and_then(|_| {
+            std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        });
+        let (now, wall) = (Instant::now(), SystemTime::now());
         if let (Some(serde_json::Value::Object(map)), Ok(mut inner)) = (restored, self.inner.lock())
         {
             for (source, entry) in map {
                 if !self.policies.contains_key(&source) {
                     continue;
                 }
-                let Some(identity) = entry.get("identity").and_then(|v| v.as_str()) else {
+                let Some(identity) = entry
+                    .get("identity_hmac")
+                    .and_then(|v| v.as_str())
+                    .and_then(unhex)
+                else {
                     continue;
                 };
-                let until = match entry
+                // Clamped to the grace: a wall clock stepped back across the
+                // restart, or an edited file, cannot hold a source longer.
+                let left = match entry
                     .get("until_unix_ms")
                     .and_then(serde_json::Value::as_u64)
                 {
-                    Some(ms) => SystemTime::UNIX_EPOCH + Duration::from_millis(ms),
-                    None => now + RESERVATION_GRACE,
+                    Some(ms) => (SystemTime::UNIX_EPOCH + Duration::from_millis(ms))
+                        .duration_since(wall)
+                        .unwrap_or(Duration::ZERO)
+                        .min(RESERVATION_GRACE),
+                    None => RESERVATION_GRACE,
                 };
-                if until > now {
+                if !left.is_zero() {
                     inner.sources.entry(source).or_default().reserved = Some(Reservation {
-                        identity: identity.to_owned(),
-                        until: Some(until),
+                        identity,
+                        until: Some(now + left),
+                        grant_id: entry
+                            .get("grant_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
                     });
                 }
             }
@@ -1326,6 +1452,11 @@ impl IngestHub {
             *slot = Some(path);
         }
         self.persist();
+    }
+
+    fn key_of(&self, identity: &str) -> IdentityKey {
+        let secret = self.secret.lock().map_or([0; 32], |s| *s);
+        identity_key(&secret, identity)
     }
 
     fn persist(&self) {
@@ -1350,8 +1481,7 @@ impl IngestHub {
                 .sources
                 .get(source_id)
                 .and_then(|s| s.reserved.as_ref())
-                .and_then(|r| r.until)
-                .and_then(|until| until.duration_since(SystemTime::now()).ok())
+                .and_then(|r| r.left(Instant::now()))
                 .map_or(30, |left| left.as_secs()),
             LeaseReject::Capacity => inner
                 .tickets
@@ -1470,17 +1600,18 @@ impl IngestHub {
             .values()
             .filter(|t| t.source == source_id)
             .count();
+        let identity = self.key_of(&request.identity);
         let state = inner.sources.entry(source_id.to_owned()).or_default();
         if let Some(live) = &state.live
             && let Some(lease) = state.leases.iter().find(|l| &l.lease_id == live)
-            && lease.identity != request.identity
+            && lease.identity != identity
         {
             return Err(LeaseReject::Conflict);
         }
         if state
             .reserved
             .as_ref()
-            .is_some_and(|r| r.holds_against(&request.identity, SystemTime::now()))
+            .is_some_and(|r| r.holds_against(&identity, now))
         {
             return Err(LeaseReject::Conflict);
         }
@@ -1493,7 +1624,7 @@ impl IngestHub {
         state.leases.push(Lease {
             lease_id: lease_id.clone(),
             generation,
-            identity: request.identity,
+            identity,
             grants,
             grant_id: request.grant_id,
             fence: SessionFence::new(),
@@ -1575,11 +1706,11 @@ impl IngestHub {
         if state.leases[idx].fence.reason().is_some() {
             return Err(IngestClaimReject::Unauthorized);
         }
-        let identity = state.leases[idx].identity.clone();
+        let identity = state.leases[idx].identity;
         if state
             .reserved
             .as_ref()
-            .is_some_and(|r| r.holds_against(&identity, SystemTime::now()))
+            .is_some_and(|r| r.holds_against(&identity, now))
         {
             state.leases[idx].fence.fire(EndReason::Revoked);
             state.leases[idx].ended_at = Some(now);
@@ -1622,8 +1753,9 @@ impl IngestHub {
         state.live = Some(lease.lease_id.clone());
         state.publisher = None;
         state.reserved = Some(Reservation {
-            identity: identity.clone(),
+            identity,
             until: None,
+            grant_id: state.leases[idx].grant_id.clone(),
         });
         let lease = &state.leases[idx];
         let claim = IngestClaim {
@@ -1670,7 +1802,7 @@ impl IngestHub {
             lease.ended_at = Some(now);
         }
         // The publisher's explicit stop: its redial reservation goes too.
-        let identity = lease.identity.clone();
+        let identity = lease.identity;
         if state
             .reserved
             .as_ref()
@@ -1704,13 +1836,12 @@ impl IngestHub {
         } else {
             LeaseState::Connected
         };
-        let now = SystemTime::now();
+        let now = Instant::now();
         let reserved_ms = state
             .reserved
             .as_ref()
             .filter(|r| ended && r.identity == lease.identity && r.active(now))
-            .and_then(|r| r.until)
-            .and_then(|until| until.duration_since(now).ok())
+            .and_then(|r| r.left(now))
             .map(|left| u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
         Some(LeaseStatus {
             lease_id: lease.lease_id.clone(),
@@ -1867,7 +1998,7 @@ pub struct IngestClaim {
     handed: AtomicBool,
     source_id: String,
     lease_id: String,
-    identity: String,
+    identity: IdentityKey,
     grants: Grants,
     grant_id: Option<String>,
     fence: SessionFence,
@@ -1924,8 +2055,9 @@ impl IngestClaim {
             state.reserved = match self.fence.reason() {
                 Some(reason) if reason.frees_source() => None,
                 _ => Some(Reservation {
-                    identity: self.identity.clone(),
-                    until: Some(SystemTime::now() + RESERVATION_GRACE),
+                    identity: self.identity,
+                    until: Some(now + RESERVATION_GRACE),
+                    grant_id: self.grant_id.clone(),
                 }),
             };
             let snapshot = reservation_snapshot(&inner);
@@ -1943,15 +2075,45 @@ impl IngestClaim {
     /// A sync, idempotent closer that ends this session as `Revoked`
     /// (handed to the account `bind_session`).
     pub fn closer(&self) -> Box<dyn FnOnce() + Send> {
-        let fence = self.fence.clone();
-        Box::new(move || fence.fire(EndReason::Revoked))
+        let reasoned = self.reasoned_closer();
+        Box::new(move || reasoned(EndReason::Revoked))
     }
 
     /// A sync, idempotent closer that ends this session with the given
     /// reason (an account seam that knows why: member removed, unlinked).
+    ///
+    /// A reason that frees the source also drops a redial reservation held
+    /// under this session's grant (the session may already have ended).
     pub fn reasoned_closer(&self) -> Box<dyn FnOnce(EndReason) + Send> {
         let fence = self.fence.clone();
-        Box::new(move |reason| fence.fire(reason))
+        let hub = Arc::clone(&self.hub);
+        let store = Arc::clone(&self.store);
+        let source_id = self.source_id.clone();
+        let grant_id = self.grant_id.clone();
+        Box::new(move |reason| {
+            fence.fire(reason);
+            if !reason.frees_source() || grant_id.is_none() {
+                return;
+            }
+            let Ok(mut inner) = hub.lock() else {
+                return;
+            };
+            let Some(state) = inner.sources.get_mut(&source_id) else {
+                return;
+            };
+            // Only an ended session's grace hold; a live one is dropped by
+            // its own teardown when the fence above ends it.
+            if state
+                .reserved
+                .as_ref()
+                .is_some_and(|r| r.until.is_some() && r.grant_id == grant_id)
+            {
+                state.reserved = None;
+                let snapshot = reservation_snapshot(&inner);
+                drop(inner);
+                store.write(&snapshot);
+            }
+        })
     }
 
     /// End the session before it is served (e.g. `bind_session` refused).

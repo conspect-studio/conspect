@@ -25,7 +25,7 @@ drive_moq (ingest thread, std, per source)
 
 ## Auth model
 
-* The QUIC CONNECT never carries a long-lived credential. It carries only a server-minted ticket: 128-bit random, single use, 30 s to first use. It is stored as SHA-256, compared in constant time, and redacted (`ticket=<redacted>`) in every log line, error and `Debug`. A `?token=` query is refused (`401`) without touching the ticket store.
+* The QUIC CONNECT never carries a long-lived credential. It carries only a server-minted ticket: 128-bit random, single use, 30 s to first use. It is stored only as its SHA-256 digest and looked up by that digest in a hash map (SipHash over the digest: the lookup's timing depends on the digest, never on the ticket text, so no prefix of a valid ticket can be learnt), and redacted (`ticket=<redacted>`) in every log line, error and `Debug`. A `?token=` query is refused (`401`) without touching the ticket store.
 * The lease route authorizes the `Authorization: Bearer` header, in this order:
   1. `ces1.` prefix → the account-engine session (`PublishGrants::authorize_publish`, owned by account-engines). The result is final: never retried as a key or token.
   2. A control-plane API key: Write role plus `authorize_object(source_id)` (BOLA).
@@ -39,7 +39,7 @@ drive_moq (ingest thread, std, per source)
 
 * Grant or engine-session **expiry never closes a live publish**: `expires_at` only bounds minting. A minted ticket stays good for its 30 s TTL. Only the publisher's own `DELETE`, an operator end (`IngestHub::end_source`) or a revoke closes the session.
 * **Loss keeps the source.** Transport loss, an idle timeout, a network change or an engine restart ends the session as `closed`/`shutdown` but leaves the source **reserved** for the same publisher identity for `RESERVATION_GRACE` (15 min, policy). The publisher may redial at any time in that window: a new lease and ticket, with no operator action. Another identity gets `409` until the grace passes or the reservation is cleared by an explicit stop. Meanwhile the tile shows last-good, then `NO_SIGNAL` (the WHIP rules). The status of the ended lease reports `reserved_ms`.
-* Reservations persist to `<state_dir>/moq-ingest-reservations.json` (atomic rename) and are restored at start-up. A source that was live when the engine died is reserved for a fresh grace from the restart.
+* Reservations persist to `<state_dir>/moq-ingest-reservations.json` and are restored at start-up. The file holds no identity: only an HMAC-SHA-256 of it under a per-engine secret kept beside it (`moq-ingest-reservations.key`); both are written `0600` through a uniquely named temp file, `fsync`ed, then renamed. A restored reservation is never a credential: it grants no ticket and no session, it only refuses other identities until a lease with a valid credential arrives. While running, deadlines are monotonic (a wall-clock step does not stretch or cut them); on restore a deadline is clamped to the grace. A source that was live when the engine died is reserved for a fresh grace from the restart. Revoking the grant of a session that already ended (member removed, engine unlinked, revoked) drops its reservation.
 * **Runtime limits degrade; they do not close.** Each one drops, resyncs at the next keyframe and reports `degraded` in the status for 5 s:
 
 | Condition | Action | Reported |
