@@ -118,6 +118,10 @@ Real QUIC on `[::1]` (`crates/multiview-control/tests/moq_ingest.rs`), plus the 
 * Negatives: wrong namespace, `?token=` refused, bad or used ticket, ungranted track, second publisher (409) versus same-identity replacement, revoke mid-stream ends the session, oversized frame and catalog, stalled publisher with bounded ring memory and no engine wait, reconnect with a new ticket, ticket redaction in logs and `Debug`.
 * Owner semantics: credential expiry does not cut or refuse; loss keeps the source reserved and the same publisher redials (another gets 409); reservations survive a restart; an oversized frame degrades and the session continues from the next keyframe; an over-cap picture degrades and an encoder restart within the cap recovers; audio continues while video is away and video returns at a new coded size.
 
+## Catalog `flip`
+
+`video.flip` is accepted and **ignored**: the engine never mirrors. A phone's front camera sends un-mirrored pixels, and `flip` describes the phone's own selfie preview. Mirroring would show text and gestures backwards on the programme, and refusing would break any app that sets the field for its preview. Rotation (`video.rotation`, quarter turns) is applied.
+
 ## Live sources
 
 `moq` sources are live config objects. The ingest hub and its routes exist on every engine built with `moq-output`, also one that booted with no `moq` source.

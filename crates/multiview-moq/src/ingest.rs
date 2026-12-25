@@ -846,7 +846,9 @@ pub struct VideoTrack {
     /// Clockwise quarter turns (0..=3) to show the picture upright (catalog
     /// `video.rotation`); the engine rotates before fitting.
     pub quarter_turns: u8,
-    /// Mirror horizontally after rotating (catalog `video.flip`).
+    /// The catalog's `video.flip`, recorded only: the engine never mirrors
+    /// (phones send un-mirrored pixels; `flip` describes their own
+    /// preview), so it is neither applied nor refused.
     pub flip: bool,
 }
 
@@ -3212,6 +3214,11 @@ mod tests {
                 .quarter_turns,
             3
         );
+        // Item 8b: `flip` is accepted and ignored (never refused, never
+        // mirrored): phones send un-mirrored pixels and set it for their own
+        // preview; the programme must show the scene the right way round.
+        let flipped = format!(r#"{{"video":{{"renditions":{{{v}}},"flip":true}}}}"#);
+        assert!(select_tracks(flipped.as_bytes(), both, &DEFAULT_LIMITS).is_ok());
         let skew = format!(r#"{{"video":{{"renditions":{{{v}}},"rotation":45}}}}"#);
         assert_eq!(
             select_tracks(skew.as_bytes(), both, &DEFAULT_LIMITS).unwrap_err(),
