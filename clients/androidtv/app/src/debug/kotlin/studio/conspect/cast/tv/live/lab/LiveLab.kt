@@ -87,10 +87,10 @@ class LiveLabActivity : Activity() {
             "start" -> {
                 val cfg = JSONObject().put("receiver", i.getStringExtra("receiver")).put("source", i.getStringExtra("source"))
                     .put("token", i.getStringExtra("token")).put("pin", i.getStringExtra("pin"))
-                    .put("real", i.getStringExtra("real") == "1")
+                    .put("real", i.getStringExtra("real") == "1").put("iso", i.getStringExtra("iso") == "1")
                 labFile(this).writeText(cfg.toString())
                 LiveLabInstaller.install(this)
-                val live = LiveIntent("lab", "android-lab", camera = true, mic = true, iso = false, returnOn = false,
+                val live = LiveIntent("lab", "android-lab", camera = true, mic = true, iso = i.getStringExtra("iso") == "1", returnOn = false,
                     startedAtMs = System.currentTimeMillis())
                 val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START)
                     .putExtra(LiveService.EXTRA_INTENT, live.toJson())
@@ -102,6 +102,19 @@ class LiveLabActivity : Activity() {
                 val kept = store.load()
                 kept?.let { store.save(it.copy(aliveAtMs = System.currentTimeMillis() - LiveController.RESUME_WINDOW_MS - 60_000)) }
                 Log.i(TAG, "op=age intent=${if (kept != null) "present" else "absent"}")
+            }
+            // The ISO kill round (#1070, lead: an abrupt end loses seconds, not the take): after a SIGKILL mid-take, the
+            // library's first use runs recovery; report each take by status name and size (no ids beyond the path).
+            "recover" -> studio.conspect.cast.tv.iso.IsoController.get(this).library({ st ->
+                st.list().map { c -> c to runCatching { st.playbackFile(c.id) }.getOrNull() }
+            }) { r ->
+                val clips = r.getOrNull().orEmpty()
+                val root = noBackupFilesDir.canonicalPath
+                for ((c, f) in clips) {
+                    val rel = f?.canonicalPath?.takeIf { it.startsWith("$root/") }?.removePrefix("$root/")
+                    Log.i(TAG, "op=recover clip status=${c.status} bytes=${c.bytes} path=no_backup/$rel")
+                }
+                Log.i(TAG, "op=recover clips=${clips.size} ok=${r.isSuccess}")
             }
             "status" -> Log.i(TAG, "op=status intent=${if (LiveIntentStore(LiveService.intentFile(this)).load() != null) "present" else "absent"}")
             "stop" -> {
@@ -144,7 +157,7 @@ class LiveLabInstaller : ContentProvider() {
                     MoqPublisher(leases, MoqTls(listOf(pin)), wantVideo = v, wantAudio = a, videoHint = 640 to 360,
                         audioConfig = asc, quality = null, requestKeyframe = key, applyQuality = {}, onView = onView)
                         .also { publisher = it }
-                }, changed)
+                }, changed, isoFor = if (cfg.optBoolean("iso")) studio.conspect.cast.tv.live.service.RigIso(context, camId ?: "0") else null)
                 // One line every 2 s while sending: the emulator check's app-side evidence (no ids, no URLs).
                 val h = Handler(Looper.getMainLooper())
                 val started = SystemClock.elapsedRealtime()

@@ -677,3 +677,21 @@ class OpenEveryScreenTest(unittest.TestCase):
             mp.open_every_screen(self.dev(crash_on='live'), Path(d), sleep=lambda s: None)
         self.assertIn('live:', str(cm.exception))
         self.assertIn('FATAL EXCEPTION', str(cm.exception))
+
+
+class IsoKillVerdictTest(unittest.TestCase):
+    """#1070 (lead): a SIGKILL mid-take loses seconds of the ISO, never the take."""
+    good = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, picture_span_us_floor=24_000_000)
+
+    def test_a_recovered_take_within_two_seconds_passes(self):
+        self.assertEqual([], mp.iso_kill_verdict([dict(status='RECOVERED')], self.good, 25.5))
+
+    def test_more_than_two_seconds_lost_fails(self):
+        bad = mp.iso_kill_verdict([dict(status='RECOVERED')], self.good, 26.5)
+        self.assertTrue(any('max loss' in b for b in bad))
+
+    def test_no_take_a_wrong_status_or_a_bad_file_fails(self):
+        self.assertTrue(mp.iso_kill_verdict([], None, 25))
+        self.assertTrue(mp.iso_kill_verdict([dict(status='INTERRUPTED')], self.good, 25))
+        self.assertTrue(mp.iso_kill_verdict([dict(status='RECOVERED')], dict(error='x'), 25))
+        self.assertTrue(mp.iso_kill_verdict([dict(status='RECOVERED')], dict(self.good, gaps_over_100ms=1), 25))

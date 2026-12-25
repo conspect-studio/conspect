@@ -896,6 +896,88 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
 
 
 LIVE_WAIT_S = 20
+ISO_KILL_AFTER_S = 25
+ISO_KILL_MAX_LOSS_S = 2.0
+
+
+def iso_kill_verdict(recovered: list[dict], iso: dict | None, recorded_s: float) -> list[str]:
+    """The ISO after a SIGKILL mid-take (lead): exactly one take, published as RECOVERED, decodes strictly with
+    ordered pictures and no gap over 100 ms, and reaches to within ISO_KILL_MAX_LOSS_S of the kill."""
+    bad = []
+    if len(recovered) != 1:
+        bad.append(f'{len(recovered)} takes after the kill (want 1)')
+    elif recovered[0]['status'] != 'RECOVERED':
+        bad.append(f"take published as {recovered[0]['status']}, not RECOVERED")
+    if iso is None:
+        bad.append('no recovered file to inspect')
+    elif iso.get('error'):
+        bad.append(f"recovered file: {iso['error']}")
+    else:
+        for k in ('gaps_over_100ms', 'regressions', 'repeats', 'video_packet_order_violations'):
+            if iso.get(k):
+                bad.append(f'ISO {k}={iso[k]}')
+        span = (iso.get('picture_span_us_floor') or 0) / 1e6
+        if recorded_s - span > ISO_KILL_MAX_LOSS_S:
+            bad.append(f'kept {span:.1f} s of about {recorded_s:.1f} s recorded (max loss {ISO_KILL_MAX_LOSS_S} s)')
+    return bad
+
+
+def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -> dict:
+    """#1070 (lead): an abrupt end may lose a few seconds of the ISO, never the take. Live with the rig ISO from the
+    lab (a normal app process: an instrumented one is force-stopped on death), SIGKILL about ISO_KILL_AFTER_S into
+    the take, then the lab's recover op opens the library (recovery runs first), pull the published file and
+    inspect it strictly. recorded_s is measured from the ISO's first log line to the kill (device clock)."""
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    sh('am', 'force-stop', es.APP_ID)
+    sh('run-as', es.APP_ID, 'rm', '-rf', 'no_backup/iso-clips')
+    sh('logcat', '-c')
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', receiver.base(), '--es', 'iso', '1',
+       '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', receiver.fingerprint, t=60)
+    live = False
+    for _ in range(LIVE_WAIT_S // 2):
+        sleep(2)
+        if sent_video(lab_logs(device)) > 0:
+            live = True
+            break
+    if not live:
+        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+        raise cc.fail('ISO kill: never went live')
+    began = device_now(sh)
+    sleep(ISO_KILL_AFTER_S)
+    pid = sh('pidof', es.APP_ID).strip().split()
+    killed_at = device_now(sh)
+    killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
+    sleep(3)
+    sh('logcat', '-c')
+    # The lab config would re-install the rig at the next start; the recover op only opens the library.
+    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'recover', t=60)
+    sleep(6)
+    log = lab_logs(device)
+    leg_logcat(device, 'iso-kill', logs)
+    recovered = [dict(status=m[1], bytes=int(m[2]), path=m[3]) for m in
+                 re.finditer(r'op=recover clip status=(\w+) bytes=(\d+) path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log)]
+    sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+    iso = None
+    if recovered and '..' not in recovered[0]['path']:
+        data = device.checked('exec-out', 'run-as', es.APP_ID, 'cat', recovered[0]['path'], timeout=120)
+        clip = work / 'iso-kill.mp4'
+        clip.write_bytes(data)
+        try:
+            iso = inspect_iso.inspect(clip, True, require_ordered_video=True)
+        except ValueError as exc:
+            iso = dict(error=str(exc))
+        iso['bytes'] = len(data)
+    # The take starts a moment after live begins; the ~2 s live wait above makes this an upper bound on loss.
+    recorded_s = round(killed_at - began, 1)
+    bad = ([] if killed else ['the kill could not be made']) + iso_kill_verdict(recovered, iso, recorded_s)
+    v = dict(killed=killed, recorded_s=recorded_s, recovered=[{k: r[k] for k in ('status', 'bytes')} for r in recovered],
+             iso=iso, ok=not bad, failures=bad)
+    print('ISO kill: ' + json.dumps(v), file=sys.stderr)
+    (logs / 'iso-kill.json').write_text(json.dumps(v, indent=1))
+    if bad:
+        raise cc.fail('; '.join(bad))
+    return v
 
 
 def round_verdict(kill: str, live: bool, killed: bool) -> str:
@@ -1341,6 +1423,10 @@ def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dic
         bg = dict(bg or {}, combined=run_combined(device, receiver, logs, work / 'tickets.txt.refill', work))
     except es.Fail as exc:
         failures.append(f'combined: {exc}')
+    try:
+        bg = dict(bg or {}, iso_kill=iso_kill_round(device, receiver, logs, work))
+    except es.Fail as exc:
+        failures.append(f'ISO kill: {exc}')
     if failures:
         raise cc.fail('; '.join(failures))
     return bg
