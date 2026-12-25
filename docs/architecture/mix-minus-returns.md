@@ -120,7 +120,18 @@ push both carry the return.
 The RTP timestamp is the bus sample position, a pure function of the tick
 counter, plus the Opus PTS within a contiguous run. It therefore shares its
 origin with the video's 90 kHz stamps. After a dropped block, the encoder
-restarts at the next block's position instead of sliding. A `webrtc` output
+restarts at the next block's position instead of sliding.
+
+Measured sound-versus-picture offset (`webrtc_return_audio` test
+`a_sound_lands_on_its_timeline_frame_at_start_and_after_a_restart`): FFmpeg's
+libopus encoder returns packet PTS already shifted by its `initial_padding`
+(the first packet of a run is stamped -312 samples, 6.5 ms before the run's
+first frame). RTP carries no pre-skip, so a receiver plays the decoded
+lookahead from that earlier stamp and every sample lands on its own timeline
+frame. A tone onset is heard 2 samples (0.04 ms) after its frame at the start
+of a run and again after a gap restart: constant, never accumulating.
+
+A `webrtc` output
 without `exclude` is unchanged: it carries video only. NDI, AES67 and display
 outputs still refuse `exclude`, because they read the programme PCM directly.
 

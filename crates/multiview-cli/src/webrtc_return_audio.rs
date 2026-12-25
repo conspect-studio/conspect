@@ -221,4 +221,121 @@ mod tests {
             assert!(pair[1] > pair[0], "monotonic: {stamps:?}");
         }
     }
+
+    /// Stereo block of `frames` frames on the timeline from `start`: silence,
+    /// then a 1 kHz tone (amplitude 0.5) from timeline frame `onset` on.
+    fn tone_from(start: i64, frames: usize, onset: i64) -> AudioBlock {
+        let mut samples = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let t = start + i64::try_from(n).unwrap();
+            let v = if t >= onset {
+                let phase = 2.0 * std::f64::consts::PI * 1_000.0 * (t - onset) as f64 / 48_000.0;
+                (0.5 * phase.sin()) as f32
+            } else {
+                0.0
+            };
+            samples.extend([v, v]);
+        }
+        AudioBlock::from_interleaved(AudioFormat::new(48_000, ChannelLayout::Stereo), samples)
+            .unwrap()
+    }
+
+    /// Review Q3 (lead): where a sound lands against the picture. A WebRTC
+    /// receiver plays each Opus packet's decoded samples from that packet's
+    /// RTP timestamp (RTP carries no pre-skip), so this places every decoded
+    /// packet at its stamp and finds a tone onset placed at a known
+    /// output-timeline frame: at the start of a run and after a gap restart
+    /// (a new encoder, its lookahead again). The offset is measured, not
+    /// assumed, and must not grow per restart.
+    #[test]
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation
+    )]
+    fn a_sound_lands_on_its_timeline_frame_at_start_and_after_a_restart() {
+        const TICK: i64 = 1920;
+        // Run 1: ticks 0..6, onset mid-tick 3. Gap: tick 6 dropped.
+        // Run 2: ticks 7..14, onset mid-tick 10 (run 2 starts silent until
+        // its own onset). 13 blocks: under the hand-off depth, so nothing is
+        // dropped but the gap itself.
+        let onsets = [3 * TICK + 700, 10 * TICK + 300];
+        let (sink, feed) = egress_feed();
+        let (mut egress, handle) = spawn_return_egress("w", 0, sink).unwrap();
+        for i in (0..6).chain(7..14) {
+            let onset = if i < 6 { onsets[0] } else { onsets[1] };
+            egress.offer(i * TICK, tone_from(i * TICK, 1920, onset));
+        }
+        assert_eq!(egress.dropped(), 0);
+        drop(egress);
+        handle.join().unwrap();
+        // The receiver: unwrap the 32-bit stamp around 0, decode in order,
+        // restart the decoder on a discontinuity (a new run).
+        let mut packets = Vec::new();
+        while let Some(sample) = feed.pop() {
+            let raw = i64::from(sample.rtp_timestamp);
+            packets.push((
+                if raw >= 1 << 31 { raw - (1 << 32) } else { raw },
+                sample.data,
+            ));
+        }
+        let first_stamp = packets[0].0;
+        let mut timeline: Vec<f64> = vec![0.0; usize::try_from(15 * TICK - first_stamp).unwrap()];
+        let mut decoder = None;
+        let mut next = None;
+        let mut runs = 0;
+        for (stamp, data) in &packets {
+            if next != Some(*stamp) {
+                decoder = Some(
+                    multiview_ffmpeg::OpusDecoder::new(multiview_core::time::Rational::new(
+                        1, 48_000,
+                    ))
+                    .unwrap(),
+                );
+                runs += 1;
+            }
+            let dec = decoder.as_mut().unwrap();
+            dec.push(data, Some(*stamp)).unwrap();
+            let mut at = *stamp;
+            while let Some(block) = dec.receive_block().unwrap() {
+                for pair in block.interleaved.chunks(2) {
+                    if let Some(slot) = usize::try_from(at - first_stamp)
+                        .ok()
+                        .and_then(|i| timeline.get_mut(i))
+                    {
+                        *slot = f64::from(pair[0]);
+                    }
+                    at += 1;
+                }
+            }
+            next = Some(stamp + 960);
+        }
+        assert_eq!(runs, 2, "the gap restarts the encoder once");
+        let mut offsets = Vec::new();
+        for (onset, from) in onsets.iter().zip([0, 7 * TICK]) {
+            let heard = (usize::try_from(from - first_stamp).unwrap()..timeline.len())
+                .find(|&i| timeline[i].abs() > 0.1)
+                .map(|i| i64::try_from(i).unwrap() + first_stamp)
+                .unwrap();
+            offsets.push(heard - onset);
+        }
+        let ms: Vec<f64> = offsets.iter().map(|o| *o as f64 / 48.0).collect();
+        eprintln!(
+            "first stamp {first_stamp} (timeline frame of the run start: 0); \
+             onset offset at start {} samples ({:.2} ms), after a restart {} samples ({:.2} ms)",
+            offsets[0], ms[0], offsets[1], ms[1]
+        );
+        // The rising tone crosses 0.1 within a quarter period (12 samples)
+        // of its onset; Opus may smear it by a few more.
+        for o in &offsets {
+            assert!(
+                (0..=48).contains(o),
+                "within 1 ms of the frame: {offsets:?}"
+            );
+        }
+        assert!(
+            (offsets[1] - offsets[0]).abs() <= 8,
+            "a restart adds no offset: {offsets:?}"
+        );
+    }
 }
