@@ -219,6 +219,8 @@ describe('CastController', () => {
       const first = controller.start(PROGRAM);
       await vi.advanceTimersByTimeAsync(PICKER_BY_MS + 100);
       await controller.stop();
+      expect(sdk.endSession).toHaveBeenCalledTimes(1); // by Stop: nothing was loaded on it
+      sdk.endSession.mockClear();
       await controller.start(PROGRAM);
       expect(sdk.loadMedia).toHaveBeenCalledTimes(1);
       answer(streamDoc({ id: 'cs-old' }));
@@ -227,6 +229,109 @@ describe('CastController', () => {
       expect(sdk.endSession).not.toHaveBeenCalled();
       expect(api.remove).toHaveBeenCalledWith('cs-old');
       expect(controller.getSnapshot().streamId).toBe('cs-1');
+    });
+
+    /** Start, let the early picker open a session, then answer with a stream that is not ready yet. */
+    async function pickedFirst(ready: boolean): Promise<void> {
+      void controller.start(PROGRAM);
+      await vi.advanceTimersByTimeAsync(PICKER_BY_MS + 100);
+      expect(sdk.requestSession).toHaveBeenCalledTimes(1);
+      const stream = streamDoc({ ready, segments: 0 });
+      api.create.mockImplementation(() => Promise.resolve(stream));
+      api.get.mockImplementation(() => Promise.resolve(stream));
+      answer(stream);
+      await flush();
+    }
+
+    it('ends the session it opened early when the stream never becomes ready', async () => {
+      await pickedFirst(false);
+      await vi.advanceTimersByTimeAsync(17_000);
+      expect(controller.getSnapshot().status).toBe('error');
+      expect(sdk.endSession).toHaveBeenCalledTimes(1);
+      expect(sdk.endSession).toHaveBeenCalledWith(true);
+      expect(api.remove).toHaveBeenCalledWith('cs-1');
+    });
+
+    it('ends the session it opened early when LOAD fails', async () => {
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- CAF rejects with the bare code string
+      sdk.loadMedia.mockImplementationOnce(() => Promise.reject('load_media_failed'));
+      await pickedFirst(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sdk.loadMedia).toHaveBeenCalledTimes(1);
+      expect(controller.getSnapshot().status).toBe('error');
+      expect(sdk.endSession).toHaveBeenCalledTimes(1);
+      expect(api.remove).toHaveBeenCalledWith('cs-1');
+    });
+
+    it('ends the session it opened early when Stop comes during the ready wait', async () => {
+      await pickedFirst(false);
+      // The DELETE is still unanswered when the start notices the Stop.
+      api.remove.mockImplementationOnce(() => new Promise((resolve) => { setTimeout(resolve, 2_000); }));
+      void controller.stop();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(controller.getSnapshot().status).toBe('idle');
+      expect(sdk.endSession).toHaveBeenCalledTimes(1);
+      expect(api.remove).toHaveBeenCalledWith('cs-1');
+      expect(sdk.loadMedia).not.toHaveBeenCalled();
+    });
+
+    /** Start, Stop while the operator still chooses; returns what lets the picker open its session. */
+    async function stoppedWhileChoosing(): Promise<() => void> {
+      const open = sdk.requestSession.getMockImplementation();
+      let choose = (): void => undefined;
+      sdk.requestSession.mockImplementationOnce(() => new Promise((resolve) => {
+        choose = (): void => { void open?.(); resolve(); };
+      }));
+      void controller.start(PROGRAM);
+      await vi.advanceTimersByTimeAsync(PICKER_BY_MS + 100);
+      expect(sdk.requestSession).toHaveBeenCalledTimes(1);
+      await controller.stop();
+      expect(sdk.endSession).not.toHaveBeenCalled();
+      return () => { choose(); };
+    }
+
+    it('ends at once a session chosen after Stop', async () => {
+      const choose = await stoppedWhileChoosing();
+      choose();
+      await flush();
+      expect(sdk.endSession).toHaveBeenCalledTimes(1);
+      answer(streamDoc());
+      await flush();
+      expect(sdk.endSession).toHaveBeenCalledTimes(1);
+      expect(api.remove).toHaveBeenCalledWith('cs-1');
+    });
+
+    it('leaves a session chosen after Stop to a newer start, which ends it when it fails', async () => {
+      const choose = await stoppedWhileChoosing();
+      const stream = streamDoc({ id: 'cs-new', ready: false, segments: 0 });
+      let answerNew = (): void => undefined;
+      api.create.mockImplementationOnce(() => new Promise((resolve) => { answerNew = (): void => { resolve(stream); }; }));
+      api.get.mockImplementation(() => Promise.resolve(stream));
+      void controller.start(PROGRAM);
+      await flush();
+      choose();
+      await flush();
+      answerNew();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sdk.endSession).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(17_000);
+      expect(controller.getSnapshot().status).toBe('error');
+      expect(sdk.endSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a session alone that was only found', async () => {
+      await sdk.context.requestSession();
+      sdk.requestSession.mockClear();
+      const started = controller.start(PROGRAM);
+      await vi.advanceTimersByTimeAsync(PICKER_BY_MS + 100);
+      expect(sdk.requestSession).not.toHaveBeenCalled();
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- CAF rejects with the bare code string
+      sdk.loadMedia.mockImplementationOnce(() => Promise.reject('load_media_failed'));
+      answer(streamDoc());
+      await started;
+      expect(controller.getSnapshot().status).toBe('error');
+      expect(sdk.endSession).not.toHaveBeenCalled();
+      expect(api.remove).toHaveBeenCalledWith('cs-1');
     });
 
     it('a cancelled picker returns to idle and deletes the stream when it comes', async () => {
