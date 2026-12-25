@@ -26,6 +26,22 @@ import studio.conspect.cast.tv.live.media.PublishClock
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
+ * The on-screen preview surface of the live screen, shared with the service's camera (one process). The screen sets
+ * it while visible and clears it when its surface goes; the live camera adds it as a second capture target, so the
+ * person sees exactly what is sent, and drops it again without touching what is sent.
+ */
+internal object LivePreview {
+    @Volatile var surface: android.view.Surface? = null
+        private set
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+    fun set(s: android.view.Surface?) { if (s !== surface) { surface = s; listeners.forEach { it() } } }
+    fun listen(l: () -> Unit) { listeners += l }
+    fun unlisten(l: () -> Unit) { listeners -= l }
+    /** True while the service's camera owns the device (the screen then does not open its own preview camera). */
+    @Volatile var liveCameraOpen = false
+}
+
+/**
  * The phone camera for the live rig (#1070): Camera2 into a YUV ImageReader at the encoder's size, each image offered
  * to the encoder on the camera's own thread and closed at once (never held: see [LiveVideoEncoder.offer]). Holds the
  * shared camera gate, so it never fights the ISO recorder. Un-mirrored pixels, as agreed with the receiver.
@@ -57,24 +73,15 @@ internal class CameraVideoSource(private val context: Context, private val camer
             try { if (active.get()) encoder.offer(img) { active.get() } } finally { img.close() }
         }, h)
         val fail = { e: Exception -> if (active.get()) failed(e) }
+        handler = h; fps = cfg.fps; onFail = fail
+        LivePreview.listen(previewChanged)
+        LivePreview.liveCameraOpen = true
         try {
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
                     if (!active.get()) { d.close(); return }
                     device = d
-                    @Suppress("DEPRECATION")
-                    d.createCaptureSession(listOf(r.surface), object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(s: CameraCaptureSession) {
-                            runCatching {
-                                val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                                    addTarget(r.surface)
-                                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(cfg.fps, cfg.fps))
-                                }.build()
-                                s.setRepeatingRequest(req, null, h)
-                            }.onFailure { fail(it as? Exception ?: RuntimeException(it)) }
-                        }
-                        override fun onConfigureFailed(s: CameraCaptureSession) { fail(IllegalStateException("session")) }
-                    }, h)
+                    session()
                 }
                 override fun onDisconnected(d: CameraDevice) { d.close(); fail(IllegalStateException("disconnected")) }
                 override fun onError(d: CameraDevice, error: Int) { d.close(); fail(IllegalStateException("camera error $error")) }
@@ -82,8 +89,49 @@ internal class CameraVideoSource(private val context: Context, private val camer
         } catch (e: Exception) { fail(e) }
     }
 
+    private var handler: Handler? = null
+    private var fps = 30
+    private var onFail: (Exception) -> Unit = {}
+    private var session: CameraCaptureSession? = null
+    private var previewInSession: android.view.Surface? = null
+    private val previewChanged: () -> Unit = { handler?.post { if (active.get() && LivePreview.surface !== previewInSession) session() } }
+
+    /** Camera thread. (Re)build the capture session: the encoder's reader, plus the screen's preview when shown. */
+    private fun session() {
+        val d = device ?: return; val r = reader ?: return; val h = handler ?: return
+        val preview = LivePreview.surface?.takeIf { it.isValid }
+        previewInSession = preview
+        runCatching { session?.close() }; session = null
+        val targets = listOfNotNull(r.surface, preview)
+        try {
+            @Suppress("DEPRECATION")
+            d.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (!active.get()) { s.close(); return }
+                    session = s
+                    runCatching {
+                        val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                            targets.forEach { addTarget(it) }
+                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+                        }.build()
+                        s.setRepeatingRequest(req, null, h)
+                    }.onFailure { onFail(it as? Exception ?: RuntimeException(it)) }
+                }
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    // A preview surface that went away between the check and the build: send without it.
+                    if (preview != null && LivePreview.surface !== preview) session() else onFail(IllegalStateException("session"))
+                }
+            }, h)
+        } catch (e: Exception) {
+            if (preview != null) { LivePreview.set(null); session() } else onFail(e)
+        }
+    }
+
     override fun stop() {
         active.set(false)
+        LivePreview.unlisten(previewChanged)
+        LivePreview.liveCameraOpen = false
+        runCatching { session?.close() }; session = null
         runCatching { device?.close() }; device = null
         runCatching { reader?.close() }; reader = null
         thread?.quitSafely(); thread = null
@@ -97,6 +145,9 @@ internal class CameraVideoSource(private val context: Context, private val camer
  * audio priority. Holds the shared microphone gate. Muting is the rig's gate (silence), not a stop.
  */
 internal class MicAudioSource(private val context: Context) : AudioSource {
+    /** The last block's level, 0..[MicLevel.STEPS] (the meter on the live screen; shown even when muted for live). */
+    @Volatile var level = 0
+        private set
     private val stop = AtomicBoolean()
     private var t: Thread? = null
     private val token = Any()
@@ -126,6 +177,7 @@ internal class MicAudioSource(private val context: Context) : AudioSource {
                         n += r
                     }
                     if (stop.get()) break
+                    level = MicLevel.of(block)
                     // Capture time of the block's first sample: the record timestamp (API 24) maps a frame to its time.
                     val ns = if (rec.getTimestamp(ts, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS)
                         ts.nanoTime + (frames - ts.framePosition) * 1_000_000_000L / 48_000
@@ -145,4 +197,16 @@ internal class MicAudioSource(private val context: Context) : AudioSource {
     override fun stop() { stop.set(true); t?.join(1_000); t = null }
 
     private object AudioTimestamp { const val TIMEBASE_MONOTONIC = android.media.AudioTimestamp.TIMEBASE_MONOTONIC }
+}
+
+/** The mic meter: peak of a 21 ms block on a dBFS scale, -54..0 dB in [STEPS] steps (the boards' 8-segment meter). */
+internal object MicLevel {
+    const val STEPS = 8
+    fun of(block: ShortArray): Int {
+        var peak = 0
+        for (v in block) { val a = kotlin.math.abs(v.toInt()); if (a > peak) peak = a }
+        if (peak <= 0) return 0
+        val db = 20 * kotlin.math.log10(peak / 32768.0)
+        return kotlin.math.round((db + 54) / 54 * STEPS).toInt().coerceIn(0, STEPS)
+    }
 }

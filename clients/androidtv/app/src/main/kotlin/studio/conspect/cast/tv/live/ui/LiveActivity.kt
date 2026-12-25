@@ -78,6 +78,13 @@ class LiveActivity : Activity() {
     private lateinit var readinessChip: TextView
     private lateinit var banner: TextView
     private lateinit var micRow: TextView
+    private lateinit var studioChip: TextView
+    private lateinit var tally: TextView
+    private var previewSurface: android.view.Surface? = null
+    /** The meter repaints at 10 Hz while the screen is shown (the level is a volatile read, no binder call). */
+    private val meterTick = object : Runnable {
+        override fun run() { if (resumed) { paintMeter(); root.postDelayed(this, 100) } }
+    }
     private lateinit var slots: LinearLayout
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
@@ -112,6 +119,7 @@ class LiveActivity : Activity() {
         service?.screenVisible(true)
         service?.takeAwayNoteMs()?.let { awayNote = "Not sending for ${it / 60_000} min while you were away" }
         render()
+        root.post(meterTick)
     }
 
     override fun onPause() {
@@ -143,14 +151,48 @@ class LiveActivity : Activity() {
 
     private fun build() {
         root = FrameLayout(this).apply { setBackgroundColor(0xff0a0c10.toInt()); fitsSystemWindows = true }
-        // The preview: the camera feed attaches here once the camera adapter is wired (not in this slice).
-        val preview = View(this).apply { setBackgroundColor(0xff1b2230.toInt()); contentDescription = "Camera preview" }
+        // The preview is the live camera's own second target (LivePreview): exactly what is sent, never a second
+        // camera. Before Go live the frame stays dark ("Camera starts when you go live").
+        val preview = android.view.TextureView(this).apply {
+            contentDescription = "Camera preview"
+            surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                    t.setDefaultBufferSize(1280, 720)
+                    previewSurface = android.view.Surface(t)
+                    studio.conspect.cast.tv.live.service.LivePreview.set(previewSurface)
+                }
+                override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean {
+                    // Detach from the camera first; the texture is released by the view after this returns.
+                    if (studio.conspect.cast.tv.live.service.LivePreview.surface === previewSurface)
+                        studio.conspect.cast.tv.live.service.LivePreview.set(null)
+                    previewSurface?.release(); previewSurface = null
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {}
+            }
+        }
+        root.addView(View(this).apply { setBackgroundColor(0xff1b2230.toInt()) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(column, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), 0) }
         column.addView(top, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        // Board r4-05: studio name left, tally chip right, above the state chip.
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        studioChip = label(15f, bold = true).apply {
+            background = outline(0xcc0a0c10.toInt(), 0xcc0a0c10.toInt(), 20); setPadding(dp(14), dp(8), dp(14), dp(8))
+            text = intent.getStringExtra(EXTRA_DESTINATION) ?: "Studio"
+        }
+        tally = label(15f).apply {
+            background = outline(0xcc0a0c10.toInt(), 0xff8a94a6.toInt(), 20); setPadding(dp(14), dp(8), dp(14), dp(8))
+            text = "Tally unknown"; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        bar.addView(studioChip)
+        bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        bar.addView(tally)
+        top.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
         val chipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
             minimumHeight = dp(48); setPadding(dp(16), dp(6), dp(16), dp(6))
@@ -192,6 +234,17 @@ class LiveActivity : Activity() {
 
     // ---- state ---------------------------------------------------------------------------------------------------
 
+    private var micLabel = "Phone mic"
+
+    /** "Phone mic ▮▮▮▮▮▯▯▯" (8 segments); dimmed when not sent for live, as on the board. */
+    private fun paintMeter() {
+        if (!::micRow.isInitialized) return
+        val lvl = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.micLevel ?: 0
+        val n = studio.conspect.cast.tv.live.service.MicLevel.STEPS
+        micRow.text = "\uD83C\uDF99  $micLabel   " + "\u25AE".repeat(lvl) + "\u25AF".repeat(n - lvl)
+        micRow.contentDescription = "$micLabel, level $lvl of $n"
+    }
+
     private fun facts(): ScreenFacts {
         val c = service?.state()
         val r = c?.mode as? LiveMode.Running
@@ -227,7 +280,8 @@ class LiveActivity : Activity() {
         val note = s.banner ?: awayNote
         banner.visibility = if (note != null) View.VISIBLE else View.GONE
         banner.text = note
-        micRow.text = s.micLabel
+        micLabel = s.micLabel
+        paintMeter()
         slots.removeAllViews()
         for (b in s.buttons) slots.addView(slot(b), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
     }

@@ -69,7 +69,9 @@ internal class LiveRig(
     /** The supervisor's notices for the live screen and notification (Renewing, SignInNeeded, AudioOnly, ...). */
     @Volatile var notices: Set<Notice> = emptySet()
         private set
-    /** The publish leg is held for a new session (the engine ended or forgot ours): nothing reaches the studio. */
+    /** The mic meter 0..8 (from the mic source when it measures; 0 otherwise). */
+    val micLevel: Int get() = (audio as? MicAudioSource)?.level ?: 0
+        /** The publish leg is held for a new session (the engine ended or forgot ours): nothing reaches the studio. */
     val sessionLost: Boolean get() = (view?.leg as? LegState.Held)?.kind == studio.conspect.cast.tv.live.session.HoldKind.SESSION
     private val thread = HandlerThread("live-rig").apply { start() }
     private val h = Handler(thread.looper)
