@@ -454,3 +454,13 @@ class RefillTest(unittest.TestCase):
         self.assertEqual('renewsPlaybackLeasesWithoutGaps', mp.TEST_METHODS['renew'])
         args = mp.instrument_args('renew', 'f' * 64, [])
         self.assertIn(mp.TEST_CLASS + '#renewsPlaybackLeasesWithoutGaps', args)
+
+
+class TickFormatTest(unittest.TestCase):
+    def test_bg_verdict_reads_the_ticks_the_app_prints_since_unix_ms(self):
+        # Run 51848850468 failed "no ticks": the regex predated the unix_ms field (21e8f13e). The app's real line:
+        line = 'INSTRUMENTATION_STATUS: moq_bg_tick=t={t},unix_ms=1798235228048,video=30,audio=47,leases=-1,audio_lag_ms=3,enc_busy=16'
+        out = '\n'.join(line.format(t=t) for t in range(1, 40))
+        v = mp.bg_verdict(out, mp.bg_events(), 120)
+        self.assertEqual(39, v['seconds'])
+        self.assertEqual([], v['silent_seconds'])

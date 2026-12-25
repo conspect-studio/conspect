@@ -272,7 +272,7 @@ def bg_seconds(events) -> int:
 def bg_verdict(output: str, events, net_loss_s: int) -> dict:
     """Per-second sender ticks: media must flow in every second outside the network loss and 30 s after it."""
     ticks = {}
-    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=t=(-?\d+),video=(\d+),audio=(\d+),leases=(-?\d+)', output, re.M):
+    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=t=(-?\d+),(?:unix_ms=\d+,)?video=(\d+),audio=(\d+),leases=(-?\d+)', output, re.M):
         ticks[int(m.group(1))] = (int(m.group(2)), int(m.group(3)))
     if not ticks:
         raise cc.fail('background leg reported no ticks')
