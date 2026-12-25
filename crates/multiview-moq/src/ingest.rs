@@ -2540,6 +2540,32 @@ async fn run_reader(
                     // alike: an update cannot smuggle an ungranted track.
                     let tracks = match select_tracks(&bytes, claim.grants, &limits) {
                         Ok(t) => t,
+                        // A size or rate raised mid-session degrades: the
+                        // decoder drops pictures over the cap (and marks it),
+                        // sound and the broadcast go on. Refused at start.
+                        Err(
+                            refusal @ (Refusal::ResolutionTooHigh | Refusal::FrameRateTooHigh),
+                        ) if !first => {
+                            let uncapped = IngestLimits {
+                                max_width: u32::MAX,
+                                max_height: u32::MAX,
+                                max_fps: u32::MAX,
+                                ..limits
+                            };
+                            match select_tracks(&bytes, claim.grants, &uncapped) {
+                                Ok(t) => {
+                                    claim.status().mark_degraded(
+                                        if refusal == Refusal::ResolutionTooHigh {
+                                            Degradation::ResolutionTooHigh
+                                        } else {
+                                            Degradation::FrameRateTooHigh
+                                        },
+                                    );
+                                    t
+                                }
+                                Err(other) => return Some(other),
+                            }
+                        }
                         Err(refusal) => return Some(refusal),
                     };
                     first = false;
