@@ -317,9 +317,10 @@ pub trait Challenger: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>;
 }
 
-/// The production challenger (a blocking rustls client on a blocking thread).
+/// The production challenger: an async rustls client (never a blocking client,
+/// whose internal runtime cannot live inside the engine's).
 pub struct HttpChallenger {
-    client: reqwest::blocking::Client,
+    client: reqwest::Client,
 }
 
 impl HttpChallenger {
@@ -328,7 +329,7 @@ impl HttpChallenger {
     /// # Errors
     /// The TLS client could not be built.
     pub fn new() -> Result<Self, String> {
-        reqwest::blocking::Client::builder()
+        reqwest::Client::builder()
             .timeout(DIAL_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -337,28 +338,37 @@ impl HttpChallenger {
     }
 }
 
+/// The nonce of a challenge body, bounded.
+fn nonce_of(body: &[u8]) -> Result<String, String> {
+    if body.len() > 4096 {
+        return Err("challenge body too large".to_owned());
+    }
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    v.get("nonce")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty() && n.len() <= 256)
+        .map(str::to_owned)
+        .ok_or_else(|| "challenge without nonce".to_owned())
+}
+
 impl Challenger for HttpChallenger {
     fn challenge(
         &self,
         url: String,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>
     {
-        let client = self.client.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let res = client.get(&url).send().map_err(|e| e.to_string())?;
-                if !res.status().is_success() {
-                    return Err(format!("challenge status {}", res.status().as_u16()));
-                }
-                let v: Value = res.json().map_err(|e| e.to_string())?;
-                v.get("nonce")
-                    .and_then(Value::as_str)
-                    .filter(|n| !n.is_empty() && n.len() <= 256)
-                    .map(str::to_owned)
-                    .ok_or_else(|| "challenge without nonce".to_owned())
-            })
-            .await
-            .map_err(|e| e.to_string())?
+            let res = self
+                .client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            if !res.status().is_success() {
+                return Err(format!("challenge status {}", res.status().as_u16()));
+            }
+            let body = res.bytes().await.map_err(|e| e.without_url().to_string())?;
+            nonce_of(&body)
         })
     }
 }

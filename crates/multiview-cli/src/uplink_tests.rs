@@ -410,3 +410,36 @@ async fn the_loop_reports_capabilities_then_applies_and_acks_the_revoke_sync() {
         .unwrap()
         .unwrap();
 }
+
+/// The production challenger is built and used inside the engine's tokio runtime
+/// (regression: a blocking client built on a runtime thread panicked at start).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_http_challenger_works_inside_the_runtime() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tcp.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(
+            head.starts_with("GET /v0/devices/mch_1/link/challenge?orgId=org_1 "),
+            "{head}"
+        );
+        let body = r#"{"nonce":"abc123","expiresAtMs":1}"#;
+        let res = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tcp.write_all(res.as_bytes()).await.unwrap();
+    });
+    let challenger = HttpChallenger::new().unwrap();
+    let nonce = challenger
+        .challenge(format!(
+            "http://[::1]:{port}/v0/devices/mch_1/link/challenge?orgId=org_1"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(nonce, "abc123");
+}
