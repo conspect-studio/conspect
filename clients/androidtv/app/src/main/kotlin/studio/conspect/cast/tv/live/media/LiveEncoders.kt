@@ -117,7 +117,9 @@ internal class LiveVideoEncoder(
             dropped++; return false
         }
         val src = image.planes
-        return offerFilled(image.timestamp, active) { dst ->
+        // Never waits: [image] is a camera buffer. Holding it could starve the capture request that also feeds the ISO
+        // recorder (Camera2 stalls a request when one of its streams has no free buffer). A busy encoder drops it.
+        return offerFilled(image.timestamp, active, waitMs = 0) { dst ->
             for (i in 0..2) {
                 val d = if (i == 0) 1 else 2
                 copyPlane(src[i].buffer, src[i].rowStride, src[i].pixelStride,
@@ -131,13 +133,19 @@ internal class LiveVideoEncoder(
     @Volatile var offered = 0L
         private set
 
-    fun offerFilled(timestampNs: Long, active: () -> Boolean, fill: (Array<Image.Plane>) -> Unit): Boolean {
+    /**
+     * [waitMs]: how long the caller's thread may wait for a free encoder input before the frame is dropped. Only a
+     * caller that owns its frame (a copy, a synthetic source) may wait; the default is half a frame period. Audio has
+     * its own encoder and threads, so no wait here can delay it.
+     */
+    fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long = 500L / cfg.fps,
+                    fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (released) return false
         offered++
         val pts = stamp(timestampNs) ?: run { dropped++; return false }
-        // A brief encoder stall (tens of ms) is absorbed by waiting up to half a frame period on the camera thread;
-        // a slower encoder still drops (bounded: the camera never waits longer than that).
-        val index = freeInputs.poll() ?: freeInputs.poll(500L / cfg.fps, java.util.concurrent.TimeUnit.MILLISECONDS)
+        // A brief encoder stall is absorbed by waiting up to [waitMs] on the caller's own thread (never a camera
+        // buffer, see [offer]); a slower encoder still drops.
+        val index = freeInputs.poll() ?: (if (waitMs > 0) freeInputs.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS) else null)
             ?: run { dropped++; droppedBusy++; return false }
         try {
             val target = codec.getInputImage(index) ?: run { freeInputs.add(index); dropped++; return false }
