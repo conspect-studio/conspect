@@ -180,3 +180,18 @@ class ManifestTest(unittest.TestCase):
             del component.attrib[self.a+'enabled']
         app.set(self.a+'debuggable', 'true')
         self.reject()
+
+    def test_the_oauth_redirect_is_the_only_extra_entry_point(self):
+        account = next(x for x in self.root.findall('application/activity') if x.get(self.a+'name') == '.live.ui.AccountActivity')
+        data = account.find('intent-filter/data')
+        for attr, value in ((self.a+'path', '/'), (self.a+'scheme', 'https'), (self.a+'host', 'evil.example')):
+            old = data.get(attr)
+            data.set(attr, value)
+            self.reject()
+            if old is None: del data.attrib[attr]
+            else: data.set(attr, old)
+        extra = ET.SubElement(account, 'intent-filter')
+        ET.SubElement(extra, 'action', {self.a+'name': 'android.intent.action.MAIN'})
+        self.reject()
+        account.remove(extra)
+        check_manifest(ET.tostring(self.root))

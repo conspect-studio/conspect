@@ -95,13 +95,26 @@ def check_manifest(data):
         require(name and name not in activities, 'ambiguous activity')
         activities[name] = activity
     for suffix, category in (('.iso.ui.IsoActivity', None), ('.iso.library.IsoLibraryActivity', None),
-                             ('.live.ui.LiveActivity', None),
+                             ('.live.ui.LiveActivity', None), ('.live.ui.AccountActivity', 'OAUTH'),
                              ('.link.ShellActivity', 'LAUNCHER'), ('.MainActivity', 'LEANBACK_LAUNCHER')):
         activity = activities.get(APP+suffix)
         require(activity is not None and activity.get(A+'enabled', 'true') == 'true', 'missing or disabled route')
         if category is None:
             require(activity.get(A+'exported') == 'false' and not activity.findall('intent-filter'),
                     'unexpected ISO entry point')
+            continue
+        if category == 'OAUTH':
+            # The connected flow's sign-in (#1070): reachable ONLY as the registered OAuth redirect. Exactly one
+            # filter: VIEW + DEFAULT + BROWSABLE, the private-use scheme and the exact callback path, no host.
+            require(activity.get(A+'exported') == 'true', 'missing OAuth redirect')
+            groups = activity.findall('intent-filter')
+            require(len(groups) == 1, 'unexpected OAuth entry point')
+            g, = groups
+            require([x.get(A+'name') for x in g.findall('action')] == ['android.intent.action.VIEW'] and
+                    sorted(x.get(A+'name') for x in g.findall('category')) ==
+                    ['android.intent.category.BROWSABLE', 'android.intent.category.DEFAULT'] and
+                    [dict(x.attrib) for x in g.findall('data')] ==
+                    [{A+'scheme': APP, A+'path': '/oauth2/callback'}], 'unexpected OAuth entry point')
             continue
         require(activity.get(A+'exported') == 'true', 'missing exported launcher')
         require(any(any(a.get(A+'name') == 'android.intent.action.MAIN' for a in group.findall('action'))
