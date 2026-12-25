@@ -4394,6 +4394,10 @@ msgstr "Could not raise the ticket"
 msgid "Could not reach the control plane. Is it running?"
 msgstr "Could not reach the control plane. Is it running?"
 
+#: src/api/castStreams.ts
+msgid "Could not reach the server. Check the connection and try again."
+msgstr "Could not reach the server. Check the connection and try again."
+
 #: src/pages/WindyRecording.tsx
 msgid "Could not read recording details."
 msgstr "Could not read recording details."
@@ -4467,10 +4471,6 @@ msgstr "Could not set the volume"
 #: src/pages/DeviceDetailPage.tsx
 msgid "Could not show the test pattern"
 msgstr "Could not show the test pattern"
-
-#: src/pages/CastPage.tsx
-msgid "Could not start"
-msgstr "Could not start"
 
 #: src/pages/DevicesPage.tsx
 msgid "Could not start the scan"
@@ -5429,6 +5429,10 @@ msgstr "Display nodes"
 #: src/pages/CastPage.tsx
 msgid "Displays · {0, plural, one {# selected} other {# selected}}"
 msgstr "Displays · {0, plural, one {# selected} other {# selected}}"
+
+#: src/api/castStreams.ts
+msgid "Displays cannot reach this engine: it has no public https address for casts. Set cast_media_base in the control settings and restart the engine."
+msgstr "Displays cannot reach this engine: it has no public https address for casts. Set cast_media_base in the control settings and restart the engine."
 
 #: src/pages/CastPage.tsx
 msgid "Displays on the network"
@@ -15332,6 +15336,10 @@ msgstr "The capture result is unknown. Check job status before trying again."
 msgid "The cast ended because its stream expired."
 msgstr "The cast ended because its stream expired."
 
+#: src/api/castStreams.ts
+msgid "The cast output changed to another feed while the cast was starting. Try again."
+msgstr "The cast output changed to another feed while the cast was starting. Try again."
+
 #: src/cast/castLoad.ts
 msgid "The Cast receiver could not load the media."
 msgstr "The Cast receiver could not load the media."
@@ -15900,6 +15908,10 @@ msgstr "The small text document two WebRTC peers exchange to agree how to talk: 
 msgid "The source has been quiet long enough that the engine is actively re-establishing it. The tile still shows the last good frame, now with a reconnect indicator, so an operator can tell a frozen feed from a live one."
 msgstr "The source has been quiet long enough that the engine is actively re-establishing it. The tile still shows the last good frame, now with a reconnect indicator, so an operator can tell a frozen feed from a live one."
 
+#: src/api/castStreams.ts
+msgid "The source has no picture yet. Try again in a few seconds."
+msgstr "The source has no picture yet. Try again in a few seconds."
+
 #: src/iptv/SourceLinks.tsx
 msgid "The source keeps its URL and settings but stops following upstream changes."
 msgstr "The source keeps its URL and settings but stops following upstream changes."
@@ -16115,6 +16127,14 @@ msgstr "this device"
 #: src/resources/FormControls.tsx
 msgid "This device is already a member of the group."
 msgstr "This device is already a member of the group."
+
+#: src/api/castStreams.ts
+msgid "This display plays 1280x720 at most, and every cast output of that size is in use. Stop the cast on it and try again."
+msgstr "This display plays 1280x720 at most, and every cast output of that size is in use. Stop the cast on it and try again."
+
+#: src/api/castStreams.ts
+msgid "This display plays 1280x720 at most, and there is no usable cast output of that size. Add one and try again."
+msgstr "This display plays 1280x720 at most, and there is no usable cast output of that size. Add one and try again."
 
 #: src/pages/SyncGroupsPage.tsx
 msgid "this document's shape isn't editable in this UI; it is preserved as authored"

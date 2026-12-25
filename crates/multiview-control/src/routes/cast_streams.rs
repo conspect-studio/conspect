@@ -457,6 +457,7 @@ fn choose(
             "No cast output can be used: add an output with kind = \"cast\" (or check that the engine is running)",
         )));
     }
+    let all = usable.clone();
     if limit_to_720p {
         usable.retain(|(s, _)| (1..=1280).contains(&s.width) && (1..=720).contains(&s.height));
         if usable.is_empty() {
@@ -490,10 +491,16 @@ fn choose(
     if let Some(found) = usable.iter().find(|(s, _)| free(s)) {
         return Ok(Choice::Take(found.clone()));
     }
+    // A free output that this display cannot play is not "in use".
     Err(Box::new(cast_problem(
         409,
         "cast-capacity",
-        "Every cast output is in use: add a cast output or stop a cast",
+        if all.iter().any(|(s, _)| free(s)) {
+            "This display plays 1280x720 at most, and every cast output of that size is in use: \
+             stop the cast on it or add another 1280x720 cast output"
+        } else {
+            "Every cast output is in use: add a cast output or stop a cast"
+        },
     )))
 }
 
@@ -577,10 +584,10 @@ async fn authorized_feed(
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "The role cannot write, or the caller may not read the output (object AND output axis) or the feed (a layout: its whole source closure), or a feed the output was taken to while the stream was being created.", body = crate::problem::Problem),
             (status = 404, description = "Unknown output.", body = crate::problem::Problem),
-            (status = 409, description = "`cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused:*`).", body = crate::problem::Problem),
+            (status = 409, description = "`cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused-*`; `refused-feed-not-fresh`: the feed had no picture for about 10 s).", body = crate::problem::Problem),
             (status = 422, description = "`unknown-feed` / `layout-not-admissible`, or a malformed body.", body = crate::problem::Problem),
             (status = 429, description = "Over 4 creations in a burst, then 1/s, per principal; see Retry-After.", body = crate::problem::Problem),
-            (status = 503, description = "`engine-busy`: the take could not be enqueued or did not settle within 3 s.", body = crate::problem::Problem),
+            (status = 503, description = "`engine-busy`: the take could not be enqueued or did not settle in time (at most 12 s).", body = crate::problem::Problem),
         ),
     )
 )]
@@ -592,7 +599,17 @@ pub(crate) async fn create_cast_stream(
     principal.role.require(Action::Write)?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
     Ok(
-        match mint_stream(&state, &principal, origin, &req, false, None).await? {
+        match mint_stream(
+            &state,
+            &principal,
+            origin,
+            &req,
+            false,
+            None,
+            state.cast_streams.feed_wait(),
+        )
+        .await?
+        {
             Ok(minted) => {
                 let doc = stream_doc(&state, minted.view, Some(&minted.token));
                 (StatusCode::CREATED, Json(doc)).into_response()
@@ -612,8 +629,10 @@ pub(crate) struct Minted {
 
 /// Create a cast stream for `principal` exactly as `POST /cast/streams`
 /// does (authorization of both ends, limiter, feed choice, take, activate,
-/// audit). `display` is where the stream will play, when known. `Ok(Err(response))` is a refusal to answer as it is; the owner of
-/// the stream is `principal`, authenticated by `origin` (ABUSE-3).
+/// audit). `display` is where the stream will play, when known; `feed_wait`
+/// is how long to wait for a feed without a picture. `Ok(Err(response))` is a
+/// refusal to answer as it is; the owner of the stream is `principal`,
+/// authenticated by `origin` (ABUSE-3). Every refusal is logged once.
 pub(crate) async fn mint_stream(
     state: &AppState,
     principal: &Principal,
@@ -621,6 +640,52 @@ pub(crate) async fn mint_stream(
     req: &CreateCastStream,
     limit_to_720p: bool,
     display: Option<Display<'_>>,
+    feed_wait: std::time::Duration,
+) -> ControlResult<Result<Minted, Response>> {
+    let started = std::time::Instant::now();
+    let mut start = Start {
+        limit_to_720p,
+        display,
+        feed_wait,
+        output: None,
+        feed: None,
+    };
+    let refused = match mint(state, principal, origin, req, &mut start).await {
+        Ok(Ok(minted)) => return Ok(Ok(minted)),
+        Ok(Err(response)) => response,
+        Err(error) => error.into_response(),
+    };
+    let outcome = refused
+        .extensions()
+        .get::<crate::problem::ProblemType>()
+        .map_or("unknown", |kind| kind.0.trim_start_matches("/problems/"));
+    tracing::warn!(
+        output = start.output.as_deref().unwrap_or("-"),
+        feed = start.feed.as_deref().unwrap_or("-"),
+        outcome,
+        waited_ms = started.elapsed().as_millis(),
+        "cast: start refused"
+    );
+    Ok(Err(refused))
+}
+
+/// One stream creation: how to choose and wait, and what it resolved so far
+/// (only names the server knows, for the log: never the request's text).
+struct Start<'a> {
+    limit_to_720p: bool,
+    display: Option<Display<'a>>,
+    feed_wait: std::time::Duration,
+    output: Option<String>,
+    feed: Option<String>,
+}
+
+/// [`mint_stream`] without the log.
+async fn mint(
+    state: &AppState,
+    principal: &Principal,
+    origin: crate::cast_streams::AuthOrigin,
+    req: &CreateCastStream,
+    start: &mut Start<'_>,
 ) -> ControlResult<Result<Minted, Response>> {
     let state = state.clone();
     let principal = principal.clone();
@@ -649,16 +714,7 @@ pub(crate) async fn mint_stream(
         return Ok(Err(unavailable("The engine is not running a cast output")));
     }
     let (choice, feed, layout_body) = if let Some(output) = chosen_output {
-        match by_output(
-            &state,
-            &principal,
-            &output,
-            wanted.as_ref(),
-            layout,
-            display,
-        )
-        .await?
-        {
+        match by_output(&state, &principal, &output, wanted.as_ref(), layout, start).await? {
             Ok(found) => found,
             Err(response) => return Ok(Err(response)),
         }
@@ -678,14 +734,26 @@ pub(crate) async fn mint_stream(
                     )))
                 }
             };
-            make_room(&state, &principal, display).await;
-            match choose(&state, &principal, &routed, limit_to_720p) {
+            start.feed = Some(routed.bus_name());
+            make_room(&state, &principal, start.display).await;
+            match choose(&state, &principal, &routed, start.limit_to_720p) {
                 Ok(choice) => (choice, routed, body),
                 Err(response) => return Ok(Err(*response)),
             }
         }
     };
-    open_stream(&state, &principal, origin, choice, feed, layout_body).await
+    let (Choice::Shows((_, output)) | Choice::Take((_, output))) = &choice;
+    start.output = Some(output.clone());
+    open_stream(
+        &state,
+        &principal,
+        origin,
+        choice,
+        feed,
+        layout_body,
+        start.feed_wait,
+    )
+    .await
 }
 
 /// Where a new stream will play: `(receiver id, address)`.
@@ -713,7 +781,7 @@ async fn by_output(
     output: &str,
     wanted: Option<&VideoFeed>,
     layout: Option<crate::routes::output_routing::LayoutRead>,
-    display: Option<Display<'_>>,
+    start: &mut Start<'_>,
 ) -> ControlResult<Result<Opened, Response>> {
     let Some(candidate) = candidates(state, principal)
         .into_iter()
@@ -724,6 +792,7 @@ async fn by_output(
             id: output.to_owned(),
         });
     };
+    start.output = Some(candidate.1.clone());
     if let Some(error) = &candidate.0.last_error {
         return Ok(Err(unavailable(error.clone())));
     }
@@ -755,7 +824,8 @@ async fn by_output(
             )))
         }
     };
-    make_room(state, principal, display).await;
+    start.feed = Some(routed.bus_name());
+    make_room(state, principal, start.display).await;
     if shows.as_ref() == Some(&routed) {
         return Ok(Ok((Choice::Shows(candidate), routed, body)));
     }
@@ -810,6 +880,72 @@ fn arm_or_release(
     })
 }
 
+/// The problem of a take the engine refused.
+fn take_refused(feed: &RoutedFeed, outcome: &str) -> Response {
+    let detail = if outcome == crate::cast_streams::lifecycle::FEED_NOT_FRESH {
+        let what = match feed {
+            RoutedFeed::Source(_) => "source",
+            RoutedFeed::Layout(_) => "layout",
+            _ => "feed",
+        };
+        format!("The {what} has no picture: check it, or try again in a few seconds")
+    } else {
+        format!("The engine refused the take onto the cast output ({outcome})")
+    };
+    cast_problem(409, &outcome.replace(':', "-"), detail)
+}
+
+/// The answer to a take that did not get the feed on the output.
+fn take_problem(
+    feed: &RoutedFeed,
+    result: crate::cast_streams::lifecycle::TakeResult,
+) -> Option<Response> {
+    use crate::cast_streams::lifecycle::TakeResult;
+    match result {
+        TakeResult::Applied | TakeResult::AlreadyShown => None,
+        TakeResult::Refused(outcome) => Some(take_refused(feed, &outcome)),
+        TakeResult::Forbidden => Some(
+            ControlError::Forbidden(
+                "not authorized for this feed or cast output any more".to_owned(),
+            )
+            .into_response(),
+        ),
+        TakeResult::TimedOut => Some(ControlError::EngineBusy.into_response()),
+        TakeResult::NotEnqueued(crate::output_routing::TakeSubmitError::Busy) => {
+            Some(ControlError::EngineBusy.into_response())
+        }
+        TakeResult::NotEnqueued(crate::output_routing::TakeSubmitError::Unroutable) => {
+            Some(crate::routes::output_routing::unroutable_kind())
+        }
+    }
+}
+
+/// A claim whose take is in flight. Dropped before it is settled (the request
+/// was cancelled or its client went away), it ends the claim like a refused
+/// take does.
+struct TakingClaim<'a> {
+    state: &'a AppState,
+    id: &'a str,
+    settled: bool,
+}
+
+impl TakingClaim<'_> {
+    /// A take that may still land: let the output linger and be taken back
+    /// to Program like any ended cast.
+    fn end(&self) {
+        self.state.cast_streams.remove(self.id);
+        crate::cast_streams::lifecycle::sweep_now(self.state);
+    }
+}
+
+impl Drop for TakingClaim<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.end();
+        }
+    }
+}
+
 /// Claim, prepare the output (take + activate) and answer `201`.
 async fn open_stream(
     state: &AppState,
@@ -818,8 +954,9 @@ async fn open_stream(
     choice: Choice,
     feed: RoutedFeed,
     layout: Option<crate::output_routing::LayoutBody>,
+    feed_wait: std::time::Duration,
 ) -> ControlResult<Result<Minted, Response>> {
-    use crate::cast_streams::lifecycle::{take_and_wait, TakeResult};
+    use crate::cast_streams::lifecycle::{take_when_fresh, TakeResult};
     use crate::cast_streams::ClaimError;
     let (take, (status, output)) = match choice {
         Choice::Shows(c) => (false, c),
@@ -852,37 +989,31 @@ async fn open_stream(
         return Ok(Err(unavailable("The engine is not running a cast output")));
     };
     if take {
-        let result = take_and_wait(state, &status.id, &feed, layout, &principal.key_id).await;
+        let mut taking = TakingClaim {
+            state,
+            id: &claim.id,
+            settled: false,
+        };
+        let key = &principal.key_id;
+        let result =
+            take_when_fresh(state, &claim.id, &status.id, &feed, layout, key, feed_wait).await;
+        taking.settled = true;
         // Anything enqueued may have moved (or still move) the output.
         let enqueued = !matches!(result, TakeResult::NotEnqueued(_));
-        let refused = match result {
-            TakeResult::Applied => None,
-            TakeResult::Refused(outcome) => Some(cast_problem(
-                409,
-                &outcome.replace(':', "-"),
-                format!("The engine refused the take onto the cast output ({outcome})"),
-            )),
-            TakeResult::TimedOut => Some(ControlError::EngineBusy.into_response()),
-            TakeResult::NotEnqueued(crate::output_routing::TakeSubmitError::Busy) => {
-                Some(ControlError::EngineBusy.into_response())
-            }
-            TakeResult::NotEnqueued(crate::output_routing::TakeSubmitError::Unroutable) => {
-                Some(crate::routes::output_routing::unroutable_kind())
-            }
-        };
+        let landed = result == TakeResult::Applied;
+        let refused = take_problem(&feed, result);
         if let Some(response) = refused {
             if enqueued {
-                // A take that may still land: let the output linger and be
-                // taken back to Program like any ended cast.
-                state.cast_streams.mark_moved(&status.id);
-                state.cast_streams.remove(&claim.id);
+                taking.end();
             } else {
                 state.cast_streams.release_claim(&claim.id, claim.first);
+                crate::cast_streams::lifecycle::sweep_now(state);
             }
-            crate::cast_streams::lifecycle::sweep_now(state);
             return Ok(Err(response));
         }
-        state.cast_streams.mark_moved(&status.id);
+        if landed {
+            state.cast_streams.mark_moved(&status.id, &feed, true);
+        }
     }
     // Pre-roll only when no take was needed: the buffered packets are the
     // picture the receiver asked for.

@@ -10143,7 +10143,7 @@ export interface components {
             new_encoders: number;
             /** @description Live-opened encoder sessions in use (whole-system principals only). */
             sessions_in_use?: number | null;
-            /** @description The session limit (whole-system principals only). */
+            /** @description Sampled GPU encoder ceiling, if the driver reported one. Not a cap. */
             sessions_max?: number | null;
         };
         /**
@@ -12815,7 +12815,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `engine-busy`: the take onto the cast output did not settle within 3 s. */
+            /** @description `engine-busy`: the take onto the cast output did not settle in time (at most 12 s). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -13146,7 +13146,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused:*`). */
+            /** @description `cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused-*`; `refused-feed-not-fresh`: the feed had no picture for about 10 s). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13173,7 +13173,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `engine-busy`: the take could not be enqueued or did not settle within 3 s. */
+            /** @description `engine-busy`: the take could not be enqueued or did not settle in time (at most 12 s). */
             503: {
                 headers: {
                     [name: string]: unknown;

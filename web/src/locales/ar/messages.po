@@ -4394,6 +4394,10 @@ msgstr ""
 msgid "Could not reach the control plane. Is it running?"
 msgstr ""
 
+#: src/api/castStreams.ts
+msgid "Could not reach the server. Check the connection and try again."
+msgstr "تعذّر الوصول إلى الخادم. تحقق من الاتصال وأعد المحاولة."
+
 #: src/pages/WindyRecording.tsx
 msgid "Could not read recording details."
 msgstr ""
@@ -4467,10 +4471,6 @@ msgstr "تعذّر ضبط مستوى الصوت"
 #: src/pages/DeviceDetailPage.tsx
 msgid "Could not show the test pattern"
 msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Could not start"
-msgstr "تعذّر البدء"
 
 #: src/pages/DevicesPage.tsx
 msgid "Could not start the scan"
@@ -5429,6 +5429,10 @@ msgstr ""
 #: src/pages/CastPage.tsx
 msgid "Displays · {0, plural, one {# selected} other {# selected}}"
 msgstr "الشاشات · {0, plural, zero {لم تُحدد أي شاشة} one {محددة: شاشة واحدة} two {محددة: شاشتان} few {محددة: # شاشات} many {محددة: # شاشة} other {محددة: # شاشة}}"
+
+#: src/api/castStreams.ts
+msgid "Displays cannot reach this engine: it has no public https address for casts. Set cast_media_base in the control settings and restart the engine."
+msgstr "لا يمكن للشاشات الوصول إلى هذا المحرك: ليس له عنوان https عام للبث. اضبط cast_media_base في إعدادات التحكم وأعد تشغيل المحرك."
 
 #: src/pages/CastPage.tsx
 msgid "Displays on the network"
@@ -15332,6 +15336,10 @@ msgstr ""
 msgid "The cast ended because its stream expired."
 msgstr "انتهى البث لأن صلاحية التدفق انقضت."
 
+#: src/api/castStreams.ts
+msgid "The cast output changed to another feed while the cast was starting. Try again."
+msgstr "تغيّر مخرج البث إلى تغذية أخرى أثناء بدء البث. أعد المحاولة."
+
 #: src/cast/castLoad.ts
 msgid "The Cast receiver could not load the media."
 msgstr "تعذّر على مستقبِل Cast تحميل الوسائط."
@@ -15900,6 +15908,10 @@ msgstr ""
 msgid "The source has been quiet long enough that the engine is actively re-establishing it. The tile still shows the last good frame, now with a reconnect indicator, so an operator can tell a frozen feed from a live one."
 msgstr ""
 
+#: src/api/castStreams.ts
+msgid "The source has no picture yet. Try again in a few seconds."
+msgstr "لا توجد صورة من المصدر بعد. أعد المحاولة بعد بضع ثوانٍ."
+
 #: src/iptv/SourceLinks.tsx
 msgid "The source keeps its URL and settings but stops following upstream changes."
 msgstr ""
@@ -16115,6 +16127,14 @@ msgstr "هذا الجهاز"
 #: src/resources/FormControls.tsx
 msgid "This device is already a member of the group."
 msgstr ""
+
+#: src/api/castStreams.ts
+msgid "This display plays 1280x720 at most, and every cast output of that size is in use. Stop the cast on it and try again."
+msgstr "تعرض هذه الشاشة دقة 1280x720 كحد أقصى، وجميع مخارج البث بهذا الحجم قيد الاستخدام. أوقف البث عليها وأعد المحاولة."
+
+#: src/api/castStreams.ts
+msgid "This display plays 1280x720 at most, and there is no usable cast output of that size. Add one and try again."
+msgstr "تعرض هذه الشاشة دقة 1280x720 كحد أقصى، ولا يوجد مخرج بث صالح للاستخدام بهذا الحجم. أضف مخرجًا وأعد المحاولة."
 
 #: src/pages/SyncGroupsPage.tsx
 msgid "this document's shape isn't editable in this UI; it is preserved as authored"
