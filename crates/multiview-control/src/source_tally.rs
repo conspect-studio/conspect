@@ -130,6 +130,11 @@ pub struct RoutedOutput {
     /// Sources whose audio the output carries directly (and, during an
     /// audio change, the outgoing one).
     pub audio: BTreeSet<String>,
+    /// Sources the output may be showing, unprovably: the cells of a stored
+    /// layout on air (or pending) on it. No per-cell drawn readback exists
+    /// for a routed layout and the engine reports lifecycle for the
+    /// programme canvas only, so they read `unknown`, never `not_used`.
+    pub uncertain: BTreeSet<String>,
 }
 
 /// Everything the derivation reads, sampled off the clock.
@@ -192,6 +197,10 @@ pub fn derive(inputs: &TallyInputs, source_id: &str, now: Instant) -> SourceTall
     if lost || (!on_main && inputs.has(&inputs.missing, source_id)) {
         return SourceTally::unknown(source_id);
     }
+    let uncertain = inputs
+        .outputs
+        .values()
+        .any(|o| inputs.has(&o.uncertain, source_id));
     let mut programmes = Vec::new();
     if on_main {
         programmes.push(MAIN.to_owned());
@@ -211,7 +220,7 @@ pub fn derive(inputs: &TallyInputs, source_id: &str, now: Instant) -> SourceTall
             .any(|o| inputs.has(&o.pending, source_id));
     let state = if !programmes.is_empty() {
         SourceTallyState::OnProgramme
-    } else if inputs.gap {
+    } else if inputs.gap || uncertain {
         // It may have been drawn in a set we never read.
         return SourceTally::unknown(source_id);
     } else if on_preview {
@@ -458,7 +467,8 @@ pub fn me_tally(
 }
 
 /// The source a routed feed shows directly. Programme and clean show what
-/// `main` shows; the preview bus and stored layouts are monitors.
+/// `main` shows; the preview bus is a monitor; a stored layout's cells are
+/// [`layout_cells`].
 fn feed_source(feed: &crate::output_routing::RoutedFeed) -> Option<String> {
     use crate::output_routing::RoutedFeed;
     match feed {
@@ -489,17 +499,58 @@ fn audio_source(
     None
 }
 
+/// The sources bound by stored layout `id` on an output: from the layout
+/// that has landed on it (or is pending) when it is that layout, else from
+/// the library (`stored`).
+fn layout_cells(
+    id: &str,
+    landed: [Option<&crate::output_routing::LayoutBody>; 2],
+    stored: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Vec<String> {
+    landed
+        .into_iter()
+        .flatten()
+        .find(|body| body.0.id == id)
+        .map(|body| {
+            body.0
+                .layout
+                .cells
+                .iter()
+                .filter_map(|cell| cell.source.clone())
+                .collect()
+        })
+        .or_else(|| stored(id))
+        .unwrap_or_default()
+}
+
 /// Resolve each routed output's live and pending feeds and its audio.
-/// `tracks` maps a discrete track name to its route's input id.
+/// `tracks` maps a discrete track name to its route's input id; `stored`
+/// gives a library layout's bound sources (for a layout not yet landed).
+///
+/// Every output counts as a viewer output (programme): the routing
+/// readback cannot tell a monitor output from one that goes to air. Only
+/// the preview bus is a monitor feed.
 #[must_use]
 pub fn routed_outputs(
     live: &crate::output_routing::RoutingLive,
     me: Option<&MeTally>,
     tracks: &BTreeMap<String, String>,
+    stored: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> BTreeMap<String, RoutedOutput> {
+    use crate::output_routing::RoutedFeed;
     live.outputs
         .iter()
         .map(|(id, o)| {
+            let landed = [o.cells.layout.as_ref(), o.cells.pending_layout.as_ref()];
+            let uncertain = [o.current_feed(), o.pending_feed()]
+                .into_iter()
+                .flatten()
+                .filter_map(|feed| match feed {
+                    RoutedFeed::Layout(layout) => Some(layout_cells(&layout, landed, stored)),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
             let showing = o
                 .current_feed()
                 .as_ref()
@@ -524,6 +575,7 @@ pub fn routed_outputs(
                     showing,
                     pending,
                     audio,
+                    uncertain,
                 },
             )
         })
@@ -645,7 +697,17 @@ pub fn sample(
         .output_routing
         .as_ref()
         .and_then(|control| control.routing.snapshot())
-        .map(|live| routed_outputs(&live, me.as_ref(), &tracks))
+        .map(|live| {
+            let library = std::cell::OnceCell::new();
+            let stored = |id: &str| {
+                library
+                    .get_or_init(|| crate::routes::routing::layout_sources(state).ok())
+                    .as_ref()
+                    .and_then(|l| l.get(id))
+                    .map(|l| l.sources.clone())
+            };
+            routed_outputs(&live, me.as_ref(), &tracks, &stored)
+        })
         .unwrap_or_default();
     let sources = crate::routes::sources::accepted_sources_system(state);
     let aliases = sources
@@ -1130,9 +1192,10 @@ mod tests {
             .into(),
             ..RoutingLive::default()
         };
-        let outputs = routed_outputs(&live, me.as_ref(), &tracks);
+        let outputs = routed_outputs(&live, me.as_ref(), &tracks, &|_| None);
         assert_eq!(outputs["direct"].showing, set(&["cam2"]));
-        // A stored layout and the preview bus are monitors, not programme.
+        // The preview bus is a monitor; a stored layout shows no source
+        // directly (its cells are uncertain, see below).
         assert!(outputs["wall"].showing.is_empty());
         assert!(outputs["pvw"].showing.is_empty());
         assert!(outputs["pgm"].showing.is_empty());
@@ -1156,6 +1219,46 @@ mod tests {
         assert_eq!(state(&run, "phone", now), (SourceTallyState::NotUsed, true));
     }
 
+    /// Review item 2: a camera in a stored layout on an output is never
+    /// `not_used`. Control cannot prove a routed layout's cell drawn (no
+    /// per-cell readback, no aux lifecycle), so it reads `unknown`; drawn
+    /// on `main` it stays on programme. The library supplies the cells of a
+    /// layout not yet landed; a pending layout's cells are uncertain too.
+    #[test]
+    fn a_stored_layout_on_an_output_makes_its_cameras_unknown_never_not_used() {
+        use crate::output_routing::RoutingLive;
+        let now = Instant::now();
+        let mut pending = live("program", "program", None);
+        pending.pending = Some(("aux:next".into(), 0));
+        let readback = RoutingLive {
+            outputs: [
+                ("wall".to_owned(), live("aux:grid", "program", None)),
+                ("out".to_owned(), pending),
+            ]
+            .into(),
+            ..RoutingLive::default()
+        };
+        let library = |id: &str| match id {
+            "grid" => Some(vec!["cam1".to_owned(), "gfx".to_owned()]),
+            "next" => Some(vec!["clip".to_owned()]),
+            _ => None,
+        };
+        let outputs = routed_outputs(&readback, None, &BTreeMap::new(), &library);
+        assert_eq!(outputs["wall"].uncertain, set(&["cam1", "gfx"]));
+        assert_eq!(outputs["out"].uncertain, set(&["clip"]));
+        let mut run = me_run(now);
+        run.outputs = outputs;
+        // Without the layout, gfx would read not_used.
+        assert_eq!(derive(&run, "gfx", now).state, SourceTallyState::Unknown);
+        assert_eq!(derive(&run, "clip", now).state, SourceTallyState::Unknown);
+        // Drawn on main: certain, on programme.
+        let cam1 = derive(&run, "cam1", now);
+        assert_eq!(cam1.state, SourceTallyState::OnProgramme);
+        assert_eq!(cam1.programmes, vec![MAIN.to_owned()]);
+        // A source in no layout is unaffected.
+        assert_eq!(derive(&run, "phone", now).state, SourceTallyState::NotUsed);
+    }
+
     #[test]
     fn an_audio_change_keeps_the_outgoing_source_heard_while_it_lands() {
         use crate::output_routing::RoutingLive;
@@ -1167,7 +1270,7 @@ mod tests {
             .into(),
             ..RoutingLive::default()
         };
-        let outputs = routed_outputs(&readback, None, &BTreeMap::new());
+        let outputs = routed_outputs(&readback, None, &BTreeMap::new(), &|_| None);
         assert_eq!(outputs["out"].audio, set(&["cam1", "phone"]));
     }
 

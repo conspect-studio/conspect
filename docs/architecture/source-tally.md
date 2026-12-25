@@ -62,9 +62,15 @@ Operator labels and external tally buses are not inputs.
   since the last sample, or a routed output's on-air feed shows it directly:
   `src:<id>`, or a cell input bound to it. `programmes` names each one: `main`
   and `output:<id>`.
-  - **Monitors are not programme.** Stored-layout walls (`aux:`) and the
-    preview bus are not programme. A routed `program`/`clean` output shows
-    what `main` shows.
+  - **Every routed output is a viewer output.** The routing readback cannot
+    tell an output that goes to air from a monitor, so none is assumed a
+    monitor; only the preview bus is a monitor feed. A routed
+    `program`/`clean` output shows what `main` shows.
+  - **Stored layouts on an output** (`aux:<id>`, on air or pending): control
+    has no per-cell drawn readback for a routed layout and no lifecycle for
+    its sources, so it cannot prove a cell drawn. Its bound sources (from the
+    layout landed on the output, else the library) read `unknown`, never
+    `not_used`; a source also drawn on `main` stays `on_programme` there.
   - **Covered cells.** A cell fully covered by another cell or a keyer still
     counts as `on_programme`; occlusion is not proven. Over-reporting to the
     person on camera is the safe side.
@@ -78,6 +84,10 @@ Operator labels and external tally buses are not inputs.
   - the source is not on this run;
   - its signal is lost (`NoSignal`, `Reconnecting`);
   - it was selected with a weight but its picture was missing (a slate);
+  - a keyer on air (weight > 0) had no picture to draw, or its fill or key
+    reads `Reconnecting`/`NoSignal` (a held last-good pair; a stale one is
+    still its own picture and stays on programme);
+  - it is bound in a stored layout on a routed output (see above);
   - the sampler hit a gap, unless the source was seen drawn;
   - the session authority has been unavailable 3 times in a row (see
     Delivery).
