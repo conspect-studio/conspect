@@ -1,6 +1,6 @@
 //! The device-PoP wire against the Worker's golden vectors (ADR-0042).
 //!
-//! The backend is the reference. `tests/fixtures/device-pop-golden-vectors.json`
+//! The backend is the reference. `device_pop_golden_vectors.json`
 //! is a byte copy of conspect-studio/web
 //! `apps/signer/test/fixtures/device-pop-golden-vectors.json` (copied at web main
 //! aded5770, last changed there in 217a0ab2; SHA-256 pinned below so a local edit cannot drift silently;
@@ -15,15 +15,16 @@
     clippy::items_after_statements,
     clippy::doc_markdown
 )]
-#![cfg(feature = "heartbeat")]
 
 use ed25519_dalek::{Signer as _, SigningKey, Verifier as _};
-use multiview_licence::device_pop::{
-    canonical_pop_preimage_from_hash, pop_header_value, pop_htu, pop_sig_structure,
-    verify_pop_header, PopRequest,
-};
-use multiview_licence::heartbeat::DeviceSigner;
 use sha2::{Digest as _, Sha256};
+
+use super::testing::{verify_pop_header, PopRequest};
+use super::{
+    canonical_pop_preimage, canonical_pop_preimage_from_hash, device_link_pop_header,
+    pop_header_value, pop_htu, pop_sig_structure, DeviceLinkTarget,
+};
+use crate::heartbeat::{DeviceSigner, PopError};
 
 /// SHA-256 of the copied fixture (see the module note).
 const FIXTURE_SHA256: &str = "57e2a87b3fd0baa0b11de5473ae42da0675c78a345850871b7b4515d684d5910";
@@ -37,7 +38,7 @@ fn hex(s: &str) -> Vec<u8> {
 
 #[test]
 fn the_pre_image_and_sig_structure_match_the_worker_golden_vectors() {
-    let raw = include_str!("fixtures/device-pop-golden-vectors.json");
+    let raw = include_str!("device_pop_golden_vectors.json");
     assert_eq!(
         hex_lower(&Sha256::digest(raw.as_bytes())),
         FIXTURE_SHA256,
@@ -118,15 +119,8 @@ fn the_header_is_the_detached_envelope_the_worker_decodes() {
     assert_eq!(&bytes[..expected.len()], expected.as_slice());
     assert_eq!(bytes.len(), expected.len() + 64);
     // The signature verifies over the Sig_structure of the recomputed pre-image.
-    let pre = multiview_licence::device_pop::canonical_pop_preimage(
-        "GET",
-        "https://x/v0/a?b=c",
-        b"",
-        "bnd_1",
-        &nonce,
-        iat,
-    )
-    .unwrap();
+    let pre =
+        canonical_pop_preimage("GET", "https://x/v0/a?b=c", b"", "bnd_1", &nonce, iat).unwrap();
     let sig = ed25519_dalek::Signature::from_slice(&bytes[expected.len()..]).unwrap();
     signer
         .0
@@ -295,15 +289,8 @@ fn an_independent_cose_decoder_sees_a_detached_sign1() {
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].0, Label::Int(256));
     // Verify the signature over the detached payload's Sig_structure with coset.
-    let pre = multiview_licence::device_pop::canonical_pop_preimage(
-        "POST",
-        "https://api.example/v0/x",
-        b"",
-        "bnd_1",
-        NONCE,
-        IAT,
-    )
-    .unwrap();
+    let pre = canonical_pop_preimage("POST", "https://api.example/v0/x", b"", "bnd_1", NONCE, IAT)
+        .unwrap();
     let vk = signer().0.verifying_key();
     sign1
         .verify_detached_signature(&pre, b"", |sig, tbs| {
@@ -311,4 +298,159 @@ fn an_independent_cose_decoder_sees_a_detached_sign1() {
             vk.verify(tbs, &s).map_err(|e| e.to_string())
         })
         .unwrap();
+}
+
+/// CBOR length heads at the 1-byte/2-byte boundaries (23/24 inline vs `0x18`,
+/// 255/256 `0x18` vs `0x19`) for text (`htu`, `instance_id`): the pre-image
+/// carries exactly the Worker's shortest-form head, and the proof verifies.
+#[test]
+fn text_lengths_at_the_cbor_head_boundaries() {
+    let pk = signer().public_key_raw();
+    for (len, head) in [
+        (23_usize, vec![0x77]),
+        (24, vec![0x78, 24]),
+        (255, vec![0x78, 0xff]),
+        (256, vec![0x79, 0x01, 0x00]),
+    ] {
+        let id = "i".repeat(len);
+        let pre = canonical_pop_preimage("POST", "https://x/", b"", &id, NONCE, IAT).unwrap();
+        let mut tail = head.clone();
+        tail.extend_from_slice(id.as_bytes());
+        assert!(pre.ends_with(&tail), "instance_id of {len}");
+
+        let base = "https://x/";
+        let htu = format!("{base}{}", "p".repeat(len - base.len()));
+        assert_eq!(htu.len(), len);
+        let pre = canonical_pop_preimage("POST", &htu, b"", "bnd_1", NONCE, IAT).unwrap();
+        let mut field = vec![0x63, b'h', b't', b'u'];
+        field.extend_from_slice(&head);
+        field.extend_from_slice(htu.as_bytes());
+        assert!(
+            pre.windows(field.len()).any(|w| w == field.as_slice()),
+            "htu of {len}"
+        );
+        let p = pop_header_value(&signer(), "POST", &htu, b"", &id, NONCE, IAT).unwrap();
+        let mut r = req(&htu, b"");
+        r.instance_id = &id;
+        assert_eq!(verify_pop_header(&pk, &p, &r), Some(IAT), "{len}");
+    }
+}
+
+/// The byte-string heads at the same boundaries, through the `Sig_structure`
+/// payload (the pre-image is a bstr there): 23/24/255/256-byte payloads.
+#[test]
+fn byte_string_lengths_at_the_cbor_head_boundaries() {
+    for (len, head) in [
+        (23_usize, vec![0x57]),
+        (24, vec![0x58, 24]),
+        (255, vec![0x58, 0xff]),
+        (256, vec![0x59, 0x01, 0x00]),
+    ] {
+        let payload = vec![0xab_u8; len];
+        let sig = pop_sig_structure(&payload);
+        let mut tail = head.clone();
+        tail.extend_from_slice(&payload);
+        assert!(sig.ends_with(&tail), "{len}");
+        // array(4) "Signature1" h'a10127' h'' first.
+        assert_eq!(
+            &sig[..17],
+            &[
+                0x84, 0x6a, b'S', b'i', b'g', b'n', b'a', b't', b'u', b'r', b'e', b'1', 0x43, 0xa1,
+                0x01, 0x27, 0x40
+            ]
+        );
+    }
+}
+
+/// The public entry point admits only the uplink: the `/link` upgrade (GET) and
+/// the in-band re-auth (REAUTH), each with an empty body.
+#[test]
+fn the_device_link_proof_admits_only_the_uplink() {
+    let pk = signer().public_key_raw();
+    let url = "https://api.example/v0/devices/mch_1/link?orgId=org_1&nonce=ab";
+    let p = device_link_pop_header(
+        &signer(),
+        DeviceLinkTarget::Link { url },
+        "bnd_1",
+        NONCE,
+        IAT,
+    )
+    .unwrap();
+    let r = PopRequest {
+        htm: "GET",
+        htu: url,
+        body: b"",
+        instance_id: "bnd_1",
+        nonce_hex: NONCE,
+    };
+    assert_eq!(verify_pop_header(&pk, &p, &r), Some(IAT));
+
+    let p = device_link_pop_header(
+        &signer(),
+        DeviceLinkTarget::Reauth { device_id: "mch_1" },
+        "bnd_1",
+        NONCE,
+        IAT,
+    )
+    .unwrap();
+    let r = PopRequest {
+        htm: "REAUTH",
+        htu: "conspect:device-reauth:mch_1",
+        body: b"",
+        instance_id: "bnd_1",
+        nonce_hex: NONCE,
+    };
+    assert_eq!(verify_pop_header(&pk, &p, &r), Some(IAT));
+
+    for bad in [
+        "https://api.example/v0/organisations/org_1/heartbeat",
+        "https://api.example/v0/organisations/org_1/activate",
+        "https://api.example/v0/organisations/org_1/rebind",
+        "https://api.example/v0/organisations/org_1/deactivate",
+        "https://api.example/v0/devices//link",
+        "https://api.example/v0/devices/mch_1/link/extra",
+        "wss://api.example/v0/devices/mch_1/link",
+        "conspect:device-reauth:mch_1",
+        "not a url",
+    ] {
+        assert!(
+            matches!(
+                device_link_pop_header(
+                    &signer(),
+                    DeviceLinkTarget::Link { url: bad },
+                    "bnd_1",
+                    NONCE,
+                    IAT
+                ),
+                Err(PopError::Target(_))
+            ),
+            "{bad}"
+        );
+    }
+    assert!(matches!(
+        device_link_pop_header(
+            &signer(),
+            DeviceLinkTarget::Reauth { device_id: "" },
+            "bnd_1",
+            NONCE,
+            IAT
+        ),
+        Err(PopError::Target(_))
+    ));
+}
+
+/// The licensing loop must not send this (correct) proof until the lease fix
+/// (conspect#1104): a valid proof on a licensing route advances the server
+/// while the engine cannot install what it gets back.
+#[test]
+fn the_licensing_module_does_not_reference_the_device_link_proof() {
+    let src = include_str!("heartbeat.rs");
+    let code: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for name in ["device_pop", "device_link_pop_header", "DeviceLinkTarget"] {
+        assert!(!code.contains(name), "heartbeat.rs references {name}");
+    }
 }

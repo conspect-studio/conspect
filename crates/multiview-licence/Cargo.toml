@@ -133,6 +133,9 @@ default = []
 # `heartbeat` feature (the shipped deploy presets) turns it on and supplies the
 # live HTTP transport. The pure data/verify model stays compiled either way.
 heartbeat = ["dep:p256", "dep:base64", "dep:hex", "dep:tokio", "dep:coset", "dep:sha2", "dep:serde_json", "dep:url"]
+# Exposes `device_pop::testing` (a reference proof verifier) to other crates'
+# tests and fakes. Never enabled by a shipped build.
+test-support = ["heartbeat"]
 
 [lints]
 workspace = true

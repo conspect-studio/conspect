@@ -296,7 +296,10 @@ golden vectors `apps/signer/test/fixtures/device-pop-golden-vectors.json`, ADR-0
 
 `multiview_licence::device_pop` now implements that wire (hand-encoded; byte-checked
 against the golden vectors, whose copy is SHA-256-pinned in
-`tests/device_pop_golden.rs`). The engine uplink (`/link`, in-band re-auth) uses it.
+`src/device_pop_tests.rs`). Its only public entry, `device_link_pop_header`, accepts only
+the uplink's targets (the `/devices/{id}/link` upgrade and the in-band re-auth); it will
+be used by the engine uplink (#1070). A test checks the licensing module never
+references it.
 
 **The licensing loop does not switch yet** (conspect#1104). Its old encoder is now
 crate-private (`unverified_licensing_pop_*`) with its bytes pinned by a test. Reason: the

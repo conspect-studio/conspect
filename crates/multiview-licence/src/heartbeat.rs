@@ -218,6 +218,10 @@ pub enum PopError {
     /// well-formed pre-image, but the guardrails forbid `unwrap`/`expect`).
     #[error("device-PoP COSE_Sign1 could not be built: {0}")]
     Cose(String),
+    /// A device-link proof was asked for a target that is not the uplink
+    /// (`device_pop::DeviceLinkTarget`).
+    #[error("device-PoP target is not the device link: {0}")]
+    Target(String),
 }
 
 /// The device key seam: the bound Ed25519 device keypair the PoP proof is signed
@@ -310,7 +314,7 @@ pub(crate) fn unverified_licensing_pop_preimage(
 
 /// **Known not to match the backend; kept on purpose for the licensing loop
 /// (conspect#1104).**
-/// The backend's wire is [`crate::device_pop::unverified_licensing_pop_header`] (detached
+/// The backend's wire is [`crate::device_pop`] (detached
 /// payload, canonical key order, `body_sha256`, unprotected `iat`). The licensing
 /// calls keep this older encoding until the engine can also install the lease the
 /// backend returns: a proof that succeeds while the install fails leaves the server
