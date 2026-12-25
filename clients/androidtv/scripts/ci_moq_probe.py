@@ -307,7 +307,11 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: '
     # One method per run, so "OK (1 test)" is that leg's own result (run bb9a7505: the play leg passed, but the class
     # run also counted the skipped publish test as "OK (2 tests)").
     test = BG_CLASS if mode in BG_MODES else TEST_CLASS + '#' + TEST_METHODS[mode]
-    args = ['am', 'instrument', '-w', '-r', '-e', 'class', test,
+    # start-only is SIGKILLed on purpose. Without --no-restart (Android 11+), the death of an instrumented process is
+    # an instrumentation crash and the system force-stops the whole package: the watchdog process dies with it and
+    # the sticky restart is cancelled (run 54173f39: "Crash of app ... running instrumentation"), so nothing the
+    # product does after a real kill could be observed.
+    args = ['am', 'instrument', '-w', '-r'] + (['--no-restart'] if mode == 'start-only' else []) + ['-e', 'class', test,
             '-e', 'moqProbe', 'ci-avd',
             '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
     if tickets:

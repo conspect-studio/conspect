@@ -132,6 +132,11 @@ class InstrumentArgsTest(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     mp.parse_status(bad, 'moq_play')
 
+    def test_only_the_killed_run_keeps_the_package_alive(self):
+        self.assertIn('--no-restart', mp.instrument_args('start-only', 'f' * 64, []))
+        for mode in ('background', 'play', 'publish', 'resume', 'resume-late'):
+            self.assertNotIn('--no-restart', mp.instrument_args(mode, 'f' * 64, ['t=a'] if mode == 'play' else []))
+
     def test_each_leg_runs_only_its_own_method(self):
         play = mp.instrument_args('play', 'f' * 64, ['ticket=a'])
         publish = mp.instrument_args('publish', 'f' * 64, [])

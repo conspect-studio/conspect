@@ -58,7 +58,7 @@ class LiveService : Service() {
         internal fun checkInterrupted(context: Context, by: String = "app-start") {
             val intent = LiveIntentStore(intentFile(context)).load() ?: return
             val c = LiveController()
-            val exit = lastExit(context)
+            val exit = lastExit(context, intent.startedAtMs)
             for (fx in c.on(LiveEvent.Restored(intent, exit))) when (fx) {
                 LiveEffect.ClearIntent -> LiveIntentStore(intentFile(context)).clear()
                 is LiveEffect.RecordOutcome -> OutcomeStore(outcomeFile(context)).record(fx.outcome)
@@ -71,11 +71,19 @@ class LiveService : Service() {
             }
         }
 
-        /** Android 11+: a stop from the task manager / settings is REASON_USER_REQUESTED, the user's stop. */
-        private fun lastExit(context: Context): ExitKind {
+        /**
+         * Android 11+: a stop from the task manager / settings is REASON_USER_REQUESTED, the user's stop. Only the main
+         * (live) process counts, and only an exit after this broadcast started: the watchdog process's own exit, or an
+         * exit from an earlier session, never decides (either could wrongly read as "Stopped by you"). No such exit
+         * recorded yet (the watchdog can be told before the system records it): OTHER, so the user is told.
+         */
+        private fun lastExit(context: Context, sinceMs: Long): ExitKind {
             if (Build.VERSION.SDK_INT < 30) return ExitKind.OTHER
             val am = context.getSystemService(ActivityManager::class.java) ?: return ExitKind.OTHER
-            val last = runCatching { am.getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull() }.getOrNull()
+            val last = runCatching {
+                am.getHistoricalProcessExitReasons(context.packageName, 0, 16)
+                    .firstOrNull { it.processName == context.packageName && it.timestamp >= sinceMs }
+            }.getOrNull()
             return if (last?.reason == ApplicationExitInfo.REASON_USER_REQUESTED) ExitKind.USER_REQUESTED else ExitKind.OTHER
         }
     }
