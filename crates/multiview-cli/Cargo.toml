@@ -247,6 +247,11 @@ noq = { package = "moq-noq", version = "=1.3.5", default-features = false, featu
 name = "pipeline_ingest"
 required-features = ["ffmpeg"]
 
+# MoQ ingest into programme OUTPUT (pixels + tone after compositor and mix).
+[[test]]
+name = "moq_program_output"
+required-features = ["moq-output"]
+
 # The front-door TCP door's ACME TLS-ALPN-01 resolver wiring test needs the
 # `tls` feature (multiview-control's `acme_challenge_server_config` +
 # `StaticCertificateSource`, unix only).
