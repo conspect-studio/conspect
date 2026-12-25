@@ -2160,7 +2160,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                     } else {
                         assert_eq!(pkt.payload_type, self.audio_pt);
                         self.audio.push(pkt.timestamp);
-                        self.opus.push((pkt.timestamp, pkt.payload.to_vec()));
+                        self.opus.push((pkt.timestamp, pkt.payload.clone()));
                     }
                 }
             }
