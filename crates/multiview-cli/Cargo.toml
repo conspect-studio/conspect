@@ -260,6 +260,10 @@ required-features = ["moq-output"]
 name = "whip_live_source"
 required-features = ["webrtc-native"]
 
+[[test]]
+name = "whip_program_output"
+required-features = ["webrtc-native"]
+
 # The front-door TCP door's ACME TLS-ALPN-01 resolver wiring test needs the
 # `tls` feature (multiview-control's `acme_challenge_server_config` +
 # `StaticCertificateSource`, unix only).
