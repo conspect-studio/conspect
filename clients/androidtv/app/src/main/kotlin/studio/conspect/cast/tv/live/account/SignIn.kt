@@ -85,7 +85,7 @@ internal object IdToken {
     fun authTimeMs(tokenResponse: String): Long? = runCatching {
         val jwt = JSONObject(tokenResponse).optString("id_token").takeIf { it.count { c -> c == '.' } == 2 } ?: return null
         val payload = jwt.split('.')[1]
-        val json = String(java.util.Base64.getUrlDecoder().decode(payload.padEnd((payload.length + 3) / 4 * 4, '=')), Charsets.UTF_8)
+        val json = String(Base64Url.decode(payload), Charsets.UTF_8) // java.util.Base64 is API 26; minSdk 24
         JSONObject(json).optLong("auth_time", -1).takeIf { it > 0 }?.times(1000)
     }.getOrNull()
 }

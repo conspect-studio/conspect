@@ -104,4 +104,18 @@ internal object Base64Url {
         }
         return out.toString()
     }
+
+    /** Decodes base64url with or without padding (the inverse of [encodeToString]). Throws on a foreign character. */
+    fun decode(s: String): ByteArray {
+        val body = s.trimEnd('=')
+        val out = java.io.ByteArrayOutputStream(body.length * 3 / 4)
+        var acc = 0; var bits = 0
+        for (c in body) {
+            val v = ALPHABET.indexOf(c)
+            require(v >= 0) { "not base64url" }
+            acc = (acc shl 6) or v; bits += 6
+            if (bits >= 8) { bits -= 8; out.write(acc ushr bits and 0xff) }
+        }
+        return out.toByteArray()
+    }
 }

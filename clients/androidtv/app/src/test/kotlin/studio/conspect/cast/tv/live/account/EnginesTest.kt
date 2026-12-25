@@ -99,5 +99,9 @@ class EnginesTest {
         val cases = mapOf("" to "", "f" to "Zg", "fo" to "Zm8", "foo" to "Zm9v", "foob" to "Zm9vYg", "fooba" to "Zm9vYmE", "foobar" to "Zm9vYmFy")
         for ((k, v) in cases) assertEquals(v, Base64Url.encodeToString(k.toByteArray()))
         assertEquals("-__-", Base64Url.encodeToString(byteArrayOf(0xfb.toByte(), 0xff.toByte(), 0xfe.toByte())))
+        // decode (ID token payloads; java.util.Base64 is API 26): the inverse, with or without padding.
+        for (k in cases.keys) assertEquals(k, String(Base64Url.decode(Base64Url.encodeToString(k.toByteArray()))))
+        assertEquals("fo", String(Base64Url.decode("Zm8=")))
+        assertEquals(listOf(0xfb, 0xff, 0xfe), Base64Url.decode("-__-").map { it.toInt() and 0xff })
     }
 }
