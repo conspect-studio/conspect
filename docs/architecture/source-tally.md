@@ -182,13 +182,22 @@ Operator labels and external tally buses are not inputs.
 - On the clock, the recorder compares the drawn set with the last one and
   allocates only when it changed.
 
+## Contributor authority
+
+The account sessions (`account_grant::AccountGrants`) implement
+`ContributorAuthority`, installed with the store
+(`AppState::with_account_grants`). A `ces1.` publish session (camera or mic)
+reads the tally of exactly the object it publishes; a play session, another
+object or a guessed token is refused. The check is a pure read (it never ends
+an echoing play, binds a leg or touches the redial grace). An ended session's
+stream gets `ended` with the session's own reason slug (`taken-over`,
+`revoked`, `member-removed`, ...) and closes.
+
 ## Not covered
 
 - Multiple programmes: there is one, `main`; `programmes` already carries
   names, so a second needs no wire change.
 - Occlusion: a fully covered cell counts as on programme.
-- The account-grant implementation of `ContributorAuthority` lands with the
-  contributor-session store (`engine-uplink`).
 - DVE transitions: the engine's transition styles are MIX, DIP and WIPE
   (`multiview-engine` `TransitionStyle`). A DVE exists only as a switcher
   descriptor capability (`multiview-core` `switcher::descriptor`) and the

@@ -770,3 +770,157 @@ async fn account_status_is_admin_and_reports_store_and_clock() {
     assert_eq!(body["clockSkew"]["seconds"], 40);
     assert_eq!(body["clockSkew"]["warning"], true);
 }
+
+/// Read a tally SSE body until `until` holds, the stream ends (`true`), or
+/// the deadline passes (`false`).
+async fn read_sse(body: &mut Body, text: &mut String, until: impl Fn(&str) -> bool) -> bool {
+    use http_body_util::BodyExt as _;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while !until(text) {
+        let Ok(frame) = tokio::time::timeout_at(deadline, body.frame()).await else {
+            return false;
+        };
+        match frame {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    text.push_str(&String::from_utf8_lossy(data));
+                }
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// The stream has closed: no frame other than end of body follows.
+async fn closed(body: &mut Body) -> bool {
+    use http_body_util::BodyExt as _;
+    matches!(
+        tokio::time::timeout(Duration::from_secs(8), body.frame()).await,
+        Ok(None)
+    )
+}
+
+fn tally(path: &str, token: &str) -> Request<Body> {
+    let mut r = req("GET", path, Some(token), None);
+    r.headers_mut()
+        .insert(header::ACCEPT, "text/event-stream".parse().unwrap());
+    r
+}
+
+/// Source tally (#1070): a `ces1.` publish session reads the tally of exactly
+/// the object it publishes; another source and a play session are 403.
+#[tokio::test]
+async fn a_session_reads_tally_only_for_the_object_it_publishes() {
+    let w = world(true);
+    let (_, publish) = open(&w, &grant("phone-cam", &["publish_camera"], "grt_p", None)).await;
+    let (_, mic) = open(&w, &grant("phone-mic", &["publish_mic"], "grt_m", None)).await;
+    let (_, play) = open(
+        &w,
+        &grant("ret1", &["play_return"], "grt_v", Some(("ins", "ins_2"))),
+    )
+    .await;
+    for (path, token, want) in [
+        ("/api/v1/sources/phone-cam/tally", &publish, StatusCode::OK),
+        ("/api/v1/sources/phone-mic/tally", &mic, StatusCode::OK),
+        (
+            "/api/v1/sources/cam1/tally",
+            &publish,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/v1/sources/phone-mic/tally",
+            &publish,
+            StatusCode::FORBIDDEN,
+        ),
+        ("/api/v1/sources/ret1/tally", &play, StatusCode::FORBIDDEN),
+        (
+            "/api/v1/sources/phone-cam/tally",
+            &play,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let res = send(&w.router, tally(path, token)).await;
+        assert_eq!(res.status(), want, "{path}");
+    }
+    let guessed = format!("ces1.{}", "A".repeat(43));
+    let res = send(
+        &w.router,
+        tally("/api/v1/sources/phone-cam/tally", &guessed),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// An open tally stream ends when its session ends, with that exact reason,
+/// and closes; a later open is 410 with the same reason.
+#[tokio::test]
+async fn a_tally_stream_ends_with_its_session_and_the_exact_reason() {
+    let w = world(true);
+    for (jti, reason, slug) in [
+        ("grt_e1", EndReason::OperatorEnded, "operator-ended"),
+        ("grt_e2", EndReason::MemberRemoved, "member-removed"),
+    ] {
+        let (id, token) = open(&w, &grant("phone-cam", &["publish_camera"], jti, None)).await;
+        let res = send(&w.router, tally("/api/v1/sources/phone-cam/tally", &token)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        let mut text = String::new();
+        assert!(read_sse(&mut body, &mut text, |t| t.contains("event: tally")).await);
+        if reason == EndReason::OperatorEnded {
+            assert!(w.grants.end_session_with(&id, reason, SystemTime::now()));
+        } else {
+            w.grants
+                .revoke_grants(
+                    &[Revoke {
+                        grant_id: jti.to_owned(),
+                        reason,
+                    }],
+                    SystemTime::now(),
+                )
+                .unwrap();
+        }
+        assert!(read_sse(&mut body, &mut text, |t| t.contains("event: ended")).await);
+        assert!(
+            text.contains(&format!(r#"{{"reason":"{slug}"}}"#)),
+            "{text}"
+        );
+        assert!(closed(&mut body).await, "the stream closes after ended");
+        let res = send(&w.router, tally("/api/v1/sources/phone-cam/tally", &token)).await;
+        assert_eq!(res.status(), StatusCode::GONE);
+        assert!(body_json(res).await.to_string().contains(slug));
+    }
+}
+
+/// A session revoked by another member, or taken over by a newer grant for
+/// the object, gets `ended` with that reason and no further events.
+#[tokio::test]
+async fn a_revoked_or_taken_over_session_gets_no_further_tally_events() {
+    let w = world(true);
+    let (_, first) = open(&w, &grant("phone-cam", &["publish_camera"], "grt_a", None)).await;
+    let res = send(&w.router, tally("/api/v1/sources/phone-cam/tally", &first)).await;
+    let mut body = res.into_body();
+    let mut text = String::new();
+    assert!(read_sse(&mut body, &mut text, |t| t.contains("event: tally")).await);
+    let (_, second) = open(&w, &grant("phone-cam", &["publish_camera"], "grt_b", None)).await;
+    assert!(read_sse(&mut body, &mut text, |t| t.contains("event: ended")).await);
+    assert!(text.contains(r#"{"reason":"taken-over"}"#), "{text}");
+    assert!(closed(&mut body).await, "no events after taken-over");
+
+    let res = send(&w.router, tally("/api/v1/sources/phone-cam/tally", &second)).await;
+    let mut body = res.into_body();
+    let mut text = String::new();
+    assert!(read_sse(&mut body, &mut text, |t| t.contains("event: tally")).await);
+    w.grants
+        .revoke_grants(
+            &[Revoke {
+                grant_id: "grt_b".to_owned(),
+                reason: EndReason::from_backend("explicit-other"),
+            }],
+            SystemTime::now(),
+        )
+        .unwrap();
+    assert!(read_sse(&mut body, &mut text, |t| t.contains("event: ended")).await);
+    assert!(text.contains(r#"{"reason":"revoked"}"#), "{text}");
+    assert!(closed(&mut body).await, "no events after revoked");
+}

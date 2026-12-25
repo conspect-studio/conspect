@@ -1991,6 +1991,9 @@ impl AppState {
     /// Install the account-grant store (Android connect).
     #[must_use]
     pub fn with_account_grants(mut self, grants: Arc<crate::account_grant::AccountGrants>) -> Self {
+        // Its sessions are also the source-tally contributor authority.
+        let authority: Arc<dyn crate::source_tally::ContributorAuthority> = grants.clone();
+        self.contributor_authority = Some(authority);
         self.account_grants = grants;
         self
     }
