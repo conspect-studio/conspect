@@ -39,10 +39,15 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Delivery budgets. With the defaults (maxAgeUs 0) every non-latest group is skipped at once, both by the relay cache
  * and by the local jitter buffer: audio groups are ~100 ms each, so any group that is not the newest when it arrives
- * is lost. In run 51786510274 and its successor the play leg got about 2/3 of the audio frames this way. Audio keeps a
- * groups for up to 300 ms (the decoder holds at most 300 ms of PCM too) and wins under contention; video keeps 500 ms.
+ * is lost. In run 51786510274 and its successor the play leg got about 2/3 of the audio frames this way.
+ *
+ * Audio: 1 s. The transport must not decide what is too late to hear: a stall up to 1 s (the emulator showed 450-670
+ * ms scheduling stalls) is delivered complete, and the decoder's live-edge policy (EDGE_BOUND_MS 250 → 150, whole AAC
+ * units, 5 ms fade) drops what is behind, counted in edge_dropped_units / trims_per_min. Past 1 s a stalled group is
+ * skipped by the transport: that audio is too old to be worth decoding. Audio wins under contention (priority 2).
+ * Video keeps 500 ms: a late picture is dropped by the renderer anyway and the next keyframe recovers.
  */
-internal val AUDIO_SUBSCRIPTION = uniffi.moq.MoqSubscription(priority = 2u, maxAgeUs = 300_000uL)
+internal val AUDIO_SUBSCRIPTION = uniffi.moq.MoqSubscription(priority = 2u, maxAgeUs = 1_000_000uL)
 internal val VIDEO_SUBSCRIPTION = uniffi.moq.MoqSubscription(priority = 1u, maxAgeUs = 500_000uL)
 
 /**

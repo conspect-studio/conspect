@@ -219,6 +219,10 @@ internal class MoqPublisher(
             reached("broadcast")
             val v = if (video) broadcast.publishVideo(MoqVideoInit(MoqVideoFormat.AVC3, ByteArray(0),
                 hint = videoHint?.let { (w, h) -> MoqVideoHint(coded = MoqDimensions(w.toUInt(), h.toUInt())) })) else null
+            // Publisher max age (TRACK_INFO "Publisher Max Age", the ceiling on any subscriber's max_age): moq-ffi
+            // 0.4.27 publishVideo/publishAudio accept the track with hang's container track_info, max_age = 30 s
+            // (hang 0.21.24 container::MAX_AGE; moq-net's own default is 5 s), and the Init structs expose no field to
+            // change it. 30 s is above anything the engine asks for (up to ~1.5 s), so the app leaves it.
             val a = if (audio) broadcast.publishAudio(MoqAudioInit(MoqAudioFormat.AAC, checkNotNull(asc))) else null
             reached("tracks")
             broadcast.announce(MoqRoute())
