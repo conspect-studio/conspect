@@ -153,6 +153,9 @@ internal class MoqReturnPlayer(
     /** A/V offset: the video frame rendered last minus the audio audible at that moment, ms (positive = video ahead). */
     @Volatile var avOffsetMs: Long? = null
         private set
+    /** Frames whose "rendered" time equalled the requested release time (no independent display clock). */
+    @Volatile var echoed = 0L
+        private set
     @Volatile private var lastAudioPtsUs = 0L
     /** Audio access units: received from the relay, admitted by the gate, refused by a full decoder input. */
     @Volatile var audioUnitsIn = 0L
@@ -281,6 +284,11 @@ internal class MoqReturnPlayer(
                     val v = video ?: return
                     val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
                     if (v.displayedAtNs == 0L) return
+                    // The emulator's surface echoes the requested release time as the "rendered" time, which is our own
+                    // schedule (it follows the audio clock): then the offset is 0 by construction, not measured.
+                    if (kotlin.math.abs(v.displayedAtNs - v.lastRenderAtNs) < 200_000L && v.displayedPtsUs == ptsUs) {
+                        echoed++; return
+                    }
                     val audibleThen = played + (v.displayedAtNs - a.lastPlayedAtNs) / 1_000
                     avOffsetMs = (v.displayedPtsUs - audibleThen) / 1_000
                 }

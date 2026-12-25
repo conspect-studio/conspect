@@ -365,7 +365,9 @@ internal class AudioDecoder(
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate).setChannelMask(mask)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(maxOf(min, sampleRate * channels * 2 / 5)) // ~200 ms
+                // Run 76152a50: the track itself held 224-270 ms of the ~300 ms return delay at the old 200 ms size.
+                // Talkback wants the live edge: ~80 ms (or the device minimum), the network burst cushion is upstream.
+                .setBufferSizeInBytes(maxOf(min, sampleRate * channels * 2 * TRACK_MS / 1000))
                 .setTransferMode(AudioTrack.MODE_STREAM)
             if (Build.VERSION.SDK_INT >= 26) builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             track = builder.build().also { it.setVolume(if (muted) 0f else volume); it.play() }
@@ -545,6 +547,7 @@ internal class AudioDecoder(
         const val INPUT_CAPACITY = 24; const val MAX_PENDING_MS = 300
         /** Live edge for return audio: trim when more than BOUND is queued ahead of the ear, down to TARGET. */
         const val EDGE_BOUND_MS = 250L; const val EDGE_TARGET_MS = 150L
+        const val TRACK_MS = 80
     }
 }
 

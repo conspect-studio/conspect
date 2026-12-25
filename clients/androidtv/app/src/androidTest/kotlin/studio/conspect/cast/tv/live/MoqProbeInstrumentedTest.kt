@@ -142,7 +142,7 @@ class MoqProbeInstrumentedTest {
         val audio2s = player.audioPlayedFrames - a0
         report("moq_play_variant", "$tag:surface_frames=${sink.consumed()},rendered=${player.videoRendered}," +
             "audio_frames2s=$audio2s,audio_buffered_ms(min/med/max)=${buffered.sorted().let { if (it.isEmpty()) "none" else "${it.first()}/${it[it.size / 2]}/${it.last()}" }}," +
-            "av_offset_ms=${player.avOffsetMs ?: "unmeasured"},stages=(${player.audioStages().replace(",", ";")}),audio_au_in=${player.audioUnitsIn}," +
+            "av_offset_ms=${player.avOffsetMs ?: "unmeasured"},display_echoed=${player.echoed},stages=(${player.audioStages().replace(",", ";")}),audio_au_in=${player.audioUnitsIn}," +
             "dropped=${player.videoDropped},rebuilds=${player.videoRebuilds},codec=${player.videoCodecName}," +
             "faults=${faults.size},states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
         if (!keep) { player.stop(); Thread.sleep(300) }
@@ -192,7 +192,7 @@ class MoqProbeInstrumentedTest {
                 "audio_frames3s=$da,peak=${player.audioPeak},leases=${leases.acquired},images=${sink.consumed()}," +
                 "distinct_pictures=${sink.distinct()},rebuilds=${player.videoRebuilds}," +
                 "audio_decoded=${player.audioDecodedFrames},audio_dropped=${player.audioDroppedFrames}," +
-                "audio_buffered_ms(min/med/max)=${spread(buffered)},av_offset_ms=${if (av.isEmpty()) "unmeasured" else spread(av)},stages=(${player.audioStages().replace(",", ";")})," +
+                "audio_buffered_ms(min/med/max)=${spread(buffered)},av_offset_ms=${if (av.isEmpty()) "unmeasured" else spread(av)},display_echoed=${player.echoed},stages=(${player.audioStages().replace(",", ";")})," +
                 "audio_au_in=${player.audioUnitsIn},audio_au_admitted=${player.audioUnitsAdmitted},audio_au_refused=${player.audioUnitsRefused}," +
                 "states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(dv >= 45) { "video not advancing: $dv frames in 3 s" }
