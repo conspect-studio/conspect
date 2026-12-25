@@ -914,9 +914,16 @@ impl Drop for Claim {
 /// request target as an in-band path rather than a parsed URL; both paths
 /// hand the raw query here, so URL-only extraction never rejects a valid
 /// browser ticket.
+/// The ticket of a viewer CONNECT query. A query that also carries a
+/// `token=` is refused outright (a long-lived credential in a URL is what
+/// proxies and logs keep), before the ticket is looked at, so it is not spent.
 fn ticket_of(query: Option<&str>) -> Option<String> {
     query.and_then(|query| {
-        url::form_urlencoded::parse(query.as_bytes())
+        let mut params = url::form_urlencoded::parse(query.as_bytes());
+        if params.clone().any(|(k, _)| k == "token") {
+            return None;
+        }
+        params
             .find(|(k, _)| k == "ticket")
             .map(|(_, v)| v.into_owned())
     })
