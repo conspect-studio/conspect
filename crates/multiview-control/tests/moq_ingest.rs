@@ -1364,3 +1364,62 @@ async fn reordered_groups_are_delivered_in_sequence() {
         "audio in sequence order: {pts:?}"
     );
 }
+
+/// A group that stalls mid-way (its stream stuck on the link) must not hold
+/// the audio behind it past the budget (lead + margin, 200 ms by default):
+/// later groups flow on time, the stalled group's missing tail is counted
+/// as skipped, never waited for forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_group_does_not_hold_later_audio_past_the_budget() {
+    let door = door(DEFAULT_LIMITS).await;
+    let (mut p, taken, seen, base) = warmed(&door).await;
+    // Group 1: two frames, then never finished.
+    let mut stuck = p
+        .audio
+        .create_group(moq_net::group::Info::from(1u64))
+        .unwrap();
+    for n in 0..2u64 {
+        let pts = 100_000 + n * 20_000;
+        let mut wire = bytes::BytesMut::new();
+        hang::container::Frame {
+            timestamp: hang::container::Timestamp::from_micros(pts).unwrap(),
+            payload: bytes::Bytes::from_static(&[0xfc, 0xff, 0xfe]),
+        }
+        .encode(&mut wire)
+        .unwrap();
+        stuck
+            .write_frame(moq_net::Timestamp::from_micros(pts).unwrap(), wire.freeze())
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let written = std::time::Instant::now();
+    for seq in 2..8u64 {
+        write_audio_at(&mut p.audio, seq, seq * 100_000, 5);
+    }
+    let want = base.1 + 2 + 30;
+    wait_until("later audio delivered", || counts(&seen).1 >= want).await;
+    let last_at = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, u)| u.kind == UnitKind::Audio)
+        .map(|(at, _)| *at)
+        .max()
+        .unwrap();
+    let held = last_at.duration_since(written);
+    assert!(
+        held < Duration::from_millis(600),
+        "later audio held {held:?} behind a stalled group"
+    );
+    let pts: Vec<u64> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, u)| u.kind == UnitKind::Audio)
+        .map(|(_, u)| u.pts_us)
+        .collect();
+    assert!(pts.windows(2).all(|w| w[0] < w[1]), "in order: {pts:?}");
+    let loss = taken.status.loss(UnitKind::Audio).get();
+    assert_eq!(loss.groups_skipped, 1, "the stalled group is counted");
+    drop(stuck);
+}

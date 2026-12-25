@@ -27,14 +27,17 @@
 //! ```text
 //! READY http=<addr> quic=<addr> cert_sha256=<hex> sources=<ids> token=<token>
 //! RECV-SESSION source=<id> session=<n> lease=<id> open unix_ms=<ms>
-//! RECV-SECOND unix_ms=<ms> source=<id> session=<n> video=<frames> audio=<blocks> idr=<n> bytes=<n> last_media_ms=<ms|-> longest_gap_ms=<ms> state=<..> degraded=<..|->
+//! RECV-SECOND unix_ms=<ms> source=<id> session=<n> video=<frames> audio=<blocks> idr=<n> bytes=<n> last_media_ms=<ms|-> longest_gap_ms=<ms> state=<..> degraded=<..|-> video_groups_skipped=<n> video_units_skipped=<n> audio_groups_skipped=<n> audio_units_skipped=<n>
 //! RECV-SESSION source=<id> session=<n> lease=<id> close unix_ms=<ms> reason=<end_reason> reserved_ms=<ms|->
 //! ```
 //! `RECV-SECOND` counts are per wall-clock second (decoded pictures, decoded
 //! audio blocks, IDR access units in, encoded bytes in). It is printed for
 //! every second a session is open, zero rows included, so a gap is visible.
 //! `longest_gap_ms` is the session's longest stretch without decoded media
-//! so far. Run: `cargo run -p multiview-cli --features moq-output --example
+//! so far. The `*_skipped` counters are cumulative for the session: groups
+//! (and the units inside them) that arrived too late to use, abandoned by
+//! the transport or by the reorder budget (lead + 100 ms). A unit missing
+//! from the per-second counts but not counted here was never sent. Run: `cargo run -p multiview-cli --features moq-output --example
 //! moq_ingest_receiver`.
 #![allow(
     clippy::print_stdout,
@@ -389,9 +392,11 @@ async fn main() {
                 t.last_media_unix_ms
             };
             t.longest_gap_ms = t.longest_gap_ms.max(now_ms.saturating_sub(since));
+            let vloss = t.status.loss(multiview_moq::ingest::UnitKind::Video).get();
+            let aloss = t.status.loss(multiview_moq::ingest::UnitKind::Audio).get();
             let status = hub.status(&t.source, &t.lease);
             println!(
-                "RECV-SECOND unix_ms={now_ms} source={id} session={} video={video} audio={audio} idr={idr} bytes={bytes} last_media_ms={} longest_gap_ms={} state={} degraded={}",
+                "RECV-SECOND unix_ms={now_ms} source={id} session={} video={video} audio={audio} idr={idr} bytes={bytes} last_media_ms={} longest_gap_ms={} state={} degraded={} video_groups_skipped={} video_units_skipped={} audio_groups_skipped={} audio_units_skipped={}",
                 t.session,
                 status
                     .as_ref()
@@ -403,6 +408,10 @@ async fn main() {
                     .as_ref()
                     .and_then(|s| s.degraded)
                     .map_or("-", multiview_moq::ingest::Degradation::as_str),
+                vloss.groups_skipped,
+                vloss.units_skipped,
+                aloss.groups_skipped,
+                aloss.units_skipped,
             );
         }
         if secs.is_some_and(|s| started.elapsed() >= Duration::from_secs(s)) {
