@@ -113,6 +113,19 @@ pub(super) struct Slot {
     pub moved: Vec<RoutedFeed>,
     /// When its last stream ended (lingering), `None` while it has streams.
     pub empty_since: Option<u64>,
+    /// Lingers added because someone else was moving the output.
+    pub deferred: u8,
+}
+
+/// The most lingers added for a take of someone else that never settles; the
+/// output is left to it then. The engine bounds a dispatcher move in windows,
+/// not in time, so the wait needs its own end.
+const MAX_DEFERRED: u8 = 6;
+
+/// Whether `bus` is someone else's picture on an output the cast API took to
+/// `moved`. Program is nobody's.
+pub(super) fn foreign(moved: &[RoutedFeed], bus: &str) -> bool {
+    bus != RoutedFeed::Program.bus_name() && !moved.iter().any(|feed| feed.bus_name() == bus)
 }
 
 /// A take the control plane committed on an output and the engine has not
@@ -421,8 +434,6 @@ pub struct Ended {
     pub output: String,
     /// The output's config id (the engine id).
     pub config_id: String,
-    /// The feed of its last stream.
-    pub feed: RoutedFeed,
     /// The feeds the cast API took it to: taken back to Program while it
     /// shows one of them ([`super::lifecycle::finish`]).
     pub moved: Vec<RoutedFeed>,
@@ -660,10 +671,12 @@ impl Registry {
     /// over. O(streams + slots).
     /// `sinks`: the engine status of every cast output by config id
     /// (`None`: unavailable; an output missing from it is unavailable too).
+    /// `routing`: see [`super::CastStreams::sweep_with`].
     pub(super) fn sweep(
         &mut self,
         now: u64,
         sinks: Option<&HashMap<String, SinkMark>>,
+        routing: Option<&crate::output_routing::RoutingLive>,
     ) -> Vec<Ended> {
         let before = self.entries.len();
         for entry in self.entries.iter_mut().filter(|e| e.expired(now)) {
@@ -689,14 +702,25 @@ impl Registry {
         for (config_id, slot) in &mut self.slots {
             if counts.get(config_id.as_str()).copied().unwrap_or(0) > 0 {
                 slot.empty_since = None;
+                slot.deferred = 0;
                 continue;
             }
             let since = *slot.empty_since.get_or_insert(now);
             if now >= since.saturating_add(linger) {
+                // That take can still be refused: decide after it settled.
+                // The slot stays, so a new claim finds it as it is.
+                let moving = routing
+                    .and_then(|r| r.outputs.get(config_id))
+                    .and_then(|o| o.pending.as_ref())
+                    .is_some_and(|(bus, _)| foreign(&slot.moved, bus));
+                if moving && !slot.moved.is_empty() && slot.deferred < MAX_DEFERRED {
+                    slot.deferred += 1;
+                    slot.empty_since = Some(now);
+                    continue;
+                }
                 ended.push(Ended {
                     output: slot.api_id.clone(),
                     config_id: config_id.clone(),
-                    feed: slot.feed.clone(),
                     moved: slot.moved.clone(),
                 });
             }

@@ -53,6 +53,8 @@ pub enum TakeResult {
     Refused(String),
     /// No outcome in time.
     TimedOut,
+    /// The stream's owner may not read the feed or the output any more.
+    Forbidden,
     /// The take could not be enqueued.
     NotEnqueued(TakeSubmitError),
 }
@@ -104,10 +106,12 @@ pub fn submit_take(
 /// feed has no picture yet for up to `feed_wait` ([`FEED_WAIT`]; zero: one
 /// take). The engine keeps its refusal rule for every take and never waits
 /// for this: only the caller's request does. It gives up when someone else
-/// took the output between two of its takes. Answers within `feed_wait` +
+/// took the output between two of its takes, and when the owner of `stream`
+/// lost a grant the feed needs (checked before each re-issued take). Answers within `feed_wait` +
 /// [`LAST_TAKE_GRACE`] (at least [`TAKE_WAIT`]).
 pub async fn take_when_fresh(
     state: &AppState,
+    stream: &str,
     config_id: &str,
     feed: &RoutedFeed,
     layout: Option<crate::output_routing::LayoutBody>,
@@ -131,6 +135,10 @@ pub async fn take_when_fresh(
         }
         refused = true;
         tokio::time::sleep_until(taken + RETAKE_INTERVAL).await;
+        let body = layout.as_ref().map(|body| body.0.as_ref());
+        if !super::reauth::may_take(state, stream, config_id, feed, body) {
+            return TakeResult::Forbidden;
+        }
         // The readback can still show our own refused take as pending.
         let wanted = feed.bus_name();
         if let Some((bus, pending)) = shown(state, config_id) {
@@ -200,10 +208,9 @@ async fn take_and_wait(
 /// Finish the outputs whose last stream ended: deactivate each and, when the
 /// cast API moved its feed, take it back to Program (no wait).
 ///
-/// Only a feed the cast API put there is taken back: an output that shows
-/// someone else's feed is left alone, and one that someone else is moving
-/// lingers again, because that take can still be refused. An output already
-/// on Program, or without a readback, is taken to Program as well: that cuts
+/// Only a feed the cast API put there is taken back: an output that shows, or
+/// is being taken to, someone else's feed is left alone. An output already on
+/// Program, or without a readback, is taken to Program as well: that cuts
 /// nobody's picture, and it registers the move with the labeller. The sink is
 /// deactivated in every case.
 pub fn finish(state: &AppState, ended: &[super::Ended]) {
@@ -214,17 +221,11 @@ pub fn finish(state: &AppState, ended: &[super::Ended]) {
             }
         }
         if !end.moved.is_empty() {
-            let foreign = |bus: &str| {
-                bus != RoutedFeed::Program.bus_name()
-                    && !end.moved.iter().any(|feed| feed.bus_name() == bus)
-            };
-            match shown(state, &end.config_id) {
-                Some((_, Some(pending))) if foreign(&pending) => {
-                    state.cast_streams.linger_again(end);
-                    continue;
-                }
-                Some((bus, None)) if foreign(&bus) => continue,
-                _ => {}
+            let theirs = shown(state, &end.config_id).is_some_and(|(bus, pending)| {
+                super::registry::foreign(&end.moved, &pending.unwrap_or(bus))
+            });
+            if theirs {
+                continue;
             }
             let op = cast_operation_id();
             if let Err(error) = submit_take(
@@ -245,7 +246,13 @@ pub fn finish(state: &AppState, ended: &[super::Ended]) {
 /// call and the 5 s timer).
 pub fn sweep_now(state: &AppState) {
     let sinks = super::reauth::sinks(state);
-    let ended = state.cast_streams.sweep_with(sinks.as_ref());
+    let routing = state
+        .output_routing
+        .as_ref()
+        .and_then(|control| control.routing.snapshot());
+    let ended = state
+        .cast_streams
+        .sweep_with(sinks.as_ref(), routing.as_ref());
     finish(state, &ended);
 }
 

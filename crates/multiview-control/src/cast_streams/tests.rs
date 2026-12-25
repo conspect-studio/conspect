@@ -133,7 +133,6 @@ fn first_shared_then_linger_and_end() {
         vec![Ended {
             output: "o".into(),
             config_id: "c1".into(),
-            feed: RoutedFeed::Source("s".into()),
             moved: vec![RoutedFeed::Source("s".into())],
         }]
     );

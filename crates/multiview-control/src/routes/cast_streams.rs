@@ -977,13 +977,20 @@ async fn open_stream(
             settled: false,
         };
         let key = &principal.key_id;
-        let result = take_when_fresh(state, &status.id, &feed, layout, key, feed_wait).await;
+        let result =
+            take_when_fresh(state, &claim.id, &status.id, &feed, layout, key, feed_wait).await;
         taking.settled = true;
         // Anything enqueued may have moved (or still move) the output.
         let enqueued = !matches!(result, TakeResult::NotEnqueued(_));
         let refused = match result {
             TakeResult::Applied => None,
             TakeResult::Refused(outcome) => Some(take_refused(&feed, &outcome)),
+            TakeResult::Forbidden => Some(
+                ControlError::Forbidden(
+                    "not authorized for this feed or cast output any more".to_owned(),
+                )
+                .into_response(),
+            ),
             TakeResult::TimedOut => Some(ControlError::EngineBusy.into_response()),
             TakeResult::NotEnqueued(crate::output_routing::TakeSubmitError::Busy) => {
                 Some(ControlError::EngineBusy.into_response())

@@ -228,6 +228,8 @@ struct FakeRouting {
     refuse: Mutex<Option<String>>,
     /// How takes behave while the feed has no routed picture (#745).
     slow: Mutex<Option<SlowFeed>>,
+    /// Outcomes do not say which feed they are about.
+    feedless: std::sync::atomic::AtomicBool,
     /// The engine publishes no readback.
     blind: std::sync::atomic::AtomicBool,
     no_encoder: Mutex<bool>,
@@ -278,6 +280,7 @@ impl FakeRouting {
             takes: Mutex::new(Vec::new()),
             refuse: Mutex::new(None),
             slow: Mutex::new(None),
+            feedless: std::sync::atomic::AtomicBool::new(false),
             blind: std::sync::atomic::AtomicBool::new(false),
             no_encoder: Mutex::new(false),
             plan_refusal: Mutex::new(None),
@@ -362,7 +365,7 @@ impl OutputRouting for FakeRouting {
             output: take.output,
             tick: 1,
             outcome,
-            feed: take.video,
+            feed: take.video.filter(|_| !self.feedless.load(Ordering::SeqCst)),
             audio: None,
         });
         Ok(())
@@ -1049,17 +1052,25 @@ async fn a_foreign_take_after_a_cast_ended_is_never_taken_back() {
     assert_eq!(rig.routing.bus("cast-1"), "src:secret-cam");
 }
 
-/// The same when that take is to the very feed the cast had put there.
+/// The same when that take is to the very feed the cast had put there, also
+/// when only the take's record names the feed.
 #[tokio::test]
 async fn a_foreign_take_of_the_same_feed_is_never_taken_back() {
+    for feedless in [false, true] {
+        same_feed_take(feedless).await;
+    }
+}
+
+async fn same_feed_take(feedless: bool) {
     let rig = rig();
     let (status, doc) = create(&rig, OPERATOR_TOKEN, source_a()).await;
     assert_eq!(status, StatusCode::CREATED, "{doc}");
     let path = format!("/api/v1/cast/streams/{}", doc["id"].as_str().unwrap());
     let _ = send(&rig.router, delete(&path, OPERATOR_TOKEN)).await;
+    rig.routing.feedless.store(feedless, Ordering::SeqCst);
     take_settled(&rig, "same", serde_json::json!({"source": "a"})).await;
     end_linger(&rig);
-    assert_eq!(taken_back(&rig), 0);
+    assert_eq!(taken_back(&rig), 0, "feedless: {feedless}");
     assert_eq!(rig.routing.bus("cast-1"), "src:a");
 }
 
@@ -1079,6 +1090,76 @@ async fn a_pending_foreign_take_defers_the_take_back() {
     end_linger(&rig);
     assert_eq!(taken_back(&rig), 1, "it was refused: ours goes back");
     assert!(rig.state.cast_streams.slots().is_empty(), "a slot is left");
+}
+
+/// A foreign take that never settles is waited for a bounded time, then the
+/// output is left to it.
+#[tokio::test]
+async fn a_foreign_take_that_never_settles_ends_the_linger() {
+    let rig = rig();
+    let (status, doc) = create(&rig, OPERATOR_TOKEN, source_a()).await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    let path = format!("/api/v1/cast/streams/{}", doc["id"].as_str().unwrap());
+    let _ = send(&rig.router, delete(&path, OPERATOR_TOKEN)).await;
+    show(&rig, "src:a", Some("src:secret-cam"));
+    for _ in 0..10 {
+        end_linger(&rig);
+    }
+    assert!(rig.state.cast_streams.slots().is_empty(), "still lingering");
+    assert_eq!(taken_back(&rig), 0);
+    assert_eq!(*rig.cast.deactivations.lock().unwrap(), vec!["cast-1"]);
+}
+
+/// A new cast on an output whose take-back was deferred is not given the old
+/// cast's feeds: when it ends, that feed can be someone else's.
+#[tokio::test]
+async fn a_new_cast_does_not_inherit_the_old_feeds() {
+    let rig = rig();
+    let (_, doc) = create(&rig, OPERATOR_TOKEN, source_a()).await;
+    let path = format!("/api/v1/cast/streams/{}", doc["id"].as_str().unwrap());
+    let _ = send(&rig.router, delete(&path, OPERATOR_TOKEN)).await;
+    show(&rig, "src:a", Some("src:foreign"));
+    end_linger(&rig);
+    assert_eq!(rig.state.cast_streams.slots().len(), 1, "deferred");
+    show(&rig, "src:a", None);
+    let next = serde_json::json!({"feed": {"source": "secret-cam"}, "output": "output-0"});
+    let (status, doc) = create(&rig, OPERATOR_TOKEN, next).await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    let path = format!("/api/v1/cast/streams/{}", doc["id"].as_str().unwrap());
+    let _ = send(&rig.router, delete(&path, OPERATOR_TOKEN)).await;
+    show(&rig, "src:a", None);
+    end_linger(&rig);
+    assert_eq!(taken_back(&rig), 0, "src:a is not this cast's feed");
+}
+
+/// The caller's grants are checked again before each re-issued take: a source,
+/// the output or the whole key taken away during the wait stops the start.
+#[tokio::test]
+async fn a_grant_lost_during_the_wait_stops_the_takes() {
+    for lost in ["a", "output-0", "key"] {
+        let rig = rig();
+        slow_feed(&rig, Duration::from_millis(100), None);
+        let revoke = async {
+            while rig.routing.takes().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let keys = &rig.state.api_keys;
+            if lost == "key" {
+                assert!(keys.revoke("cs-scoped"));
+            } else {
+                let mut principal = keys.principal_for_key("cs-scoped").unwrap();
+                let left = principal.scoped_object_ids.take().unwrap();
+                principal.scoped_object_ids =
+                    Some(left.into_iter().filter(|id| id != lost).collect());
+                assert!(keys.set_principal("cs-scoped", principal));
+            }
+        };
+        let ((status, doc), ()) = tokio::join!(create(&rig, SCOPED, source_a()), revoke);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{lost}: {doc}");
+        assert_eq!(doc["type"], "/problems/forbidden");
+        assert_eq!(rig.routing.takes().len(), 1, "{lost}: no further take");
+        assert_nothing_left(&rig);
+    }
 }
 
 /// Our own take is taken back while it is still in progress, and also when
