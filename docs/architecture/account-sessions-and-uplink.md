@@ -18,6 +18,9 @@ of revokes over its uplink.
 | `MULTIVIEW_LICENCE_ORG`, `MULTIVIEW_LICENCE_API`, `MULTIVIEW_LICENCE_MACHINE_ID`, `MULTIVIEW_LICENCE_BINDING_ID` | The licensing settings the uplink falls back to: organisation, API base, this engine's machine id (the grant `aud`, always read from here), the binding id (the proof `instance_id`). `MULTIVIEW_LICENCE_ROOT` and `MULTIVIEW_LICENCE_TOKEN` are not needed by the uplink. |
 | `MULTIVIEW_LICENCE_DIR` | The lease directory. The device key, `account-sessions.json` (hex digests only, 0600), its last good generation `account-sessions.json.prev` and the lock `account-sessions.lock` live here. |
 
+Operator steps (turn on, verify, rotate, turn off):
+[runbooks/account-grants.md](../runbooks/account-grants.md).
+
 The uplink is built only with the `heartbeat` feature (the device key lives
 there). A misconfiguration is logged and leaves grants disabled; the engine
 always starts.
