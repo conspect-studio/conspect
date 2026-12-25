@@ -6,8 +6,7 @@
 //! ([`AccountGrants::redeem`]) and receives an opaque **engine session token**
 //! (`ces1.` + 256 random bits, base64url). The session token is what WHIP,
 //! WHEP, the `MoQ` playback lease and the `MoQ` publish route accept from then
-//! on, until the grant's session end (`sxp`) or a revoke. It never gains rights
-//! and is never extended.
+//! on. It never gains rights.
 //!
 //! Verification of a grant, in order: prefix and shape; `alg` = `EdDSA` (no
 //! `none`, no HMAC); `kid` names a trusted key (several during rotation);
@@ -16,11 +15,15 @@
 //! operations well formed; `jti` not revoked and not redeemed before (replay).
 //!
 //! Session tokens are kept only as their SHA-256 digest and never logged.
-//! Sessions end on expiry ([`AccountGrants::sweep`], and every check refuses an
-//! expired session even before the sweep runs), on revoke
-//! ([`AccountGrants::revoke_grants`]), on close or on an operator's local end
-//! ([`AccountGrants::end_session`]). Ending a session fires every transport
-//! closer bound to it ([`AccountGrants::bind_session`]).
+//! Owner rule (contract draft 3): only a human decision ends a running session.
+//! The grant's session end (`sxp`, the app's `endsAt`) limits only redeeming;
+//! a running session and its redials continue past it. A session ends on a
+//! revoke ([`AccountGrants::revoke_grants`], issued by the backend for human
+//! decisions), the app's own close, an engine operator's local end
+//! ([`AccountGrants::end_session`]), a takeover by a newer grant for the same
+//! object, or when every transport has been away for the redial grace
+//! ([`AccountGrants::sweep`]). Ending a session fires every transport closer
+//! bound to it ([`AccountGrants::bind_session`]).
 //!
 //! **One publish check.** [`AccountGrants::authorize_publish`] is the single
 //! function both WHIP and the `MoQ` publish route call for a `ces1.` bearer.
