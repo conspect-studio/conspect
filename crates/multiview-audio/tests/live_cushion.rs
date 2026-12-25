@@ -1,0 +1,170 @@
+//! The live-audio cushion under network stalls: a phone sends 20 ms audio
+//! frames in real time; the network stalls for `stall` ms, then delivers the
+//! backlog in one burst (as QUIC does after a stall). The program bus reads
+//! the store one tick per 40 ms. Each sample carries its sender frame number,
+//! so the bus output shows what was heard, what was dropped and whether
+//! anything played twice.
+//!
+//! Prints the stall × lead table (`--nocapture`): heard dropout, repeats and
+//! the A/V offset after the stall. Pictures are shown `lead` after arrival
+//! (`PictureDelay`), so the sound is in sync with them when it plays at the
+//! session's anchor (sender time + lead). The offset is the heard frame's
+//! sender time minus where the anchor says it should be.
+#![allow(
+    clippy::unwrap_used,
+    clippy::print_stderr,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
+
+use multiview_audio::format::{AudioBlock, AudioFormat, ChannelLayout};
+use multiview_audio::live_place::LiveAudioPlacer;
+use multiview_audio::store::AudioStore;
+
+const RATE: i64 = 48_000;
+/// Bus tick (25 fps).
+const TICK: i64 = 1_920;
+/// Opus frame: 20 ms.
+const FRAME: i64 = 960;
+/// Frame numbers are encoded as sample values `n * STEP` (exact in f32).
+const STEP: f32 = 1.0 / 65_536.0;
+
+/// What the bus heard.
+#[derive(Debug, Default, Clone)]
+struct Heard {
+    /// Frames of silence after audio started, in ms (the heard dropout).
+    dropout_ms: i64,
+    /// Sender frames heard more than once.
+    repeats: usize,
+    /// Times a heard frame was older than the one before it.
+    order_breaks: usize,
+    /// Largest |offset from the session anchor| of a frame heard after
+    /// the stall (ms; 0 means in sync with its pictures).
+    av_offset_ms: f64,
+    /// Sender frames never heard.
+    lost_ms: i64,
+}
+
+/// One run: 6 s of sender audio; the network stalls `stall_ms` at 2 s.
+fn run(lead_ms: i64, stall_ms: i64) -> Heard {
+    let format = AudioFormat::new(48_000, ChannelLayout::Mono);
+    let store = AudioStore::new(format, 96_000);
+    // The bus has been reading silence for a while.
+    for _ in 0..25 {
+        let _ = store.read(TICK as usize);
+    }
+    let mut placer = LiveAudioPlacer::with_lead(format, lead_ms * 48);
+    let total_frames = 6 * RATE / FRAME; // 300 sender frames
+    let stall_at = 2 * RATE; // sender sample time the stall starts
+    let stall = stall_ms * 48;
+    // Arrival (in bus samples since start) of each sender frame.
+    let arrival = |n: i64| -> i64 {
+        let sent = n * FRAME + FRAME; // available once captured
+        if sent > stall_at && sent <= stall_at + stall {
+            stall_at + stall // the burst at the stall's end
+        } else {
+            sent
+        }
+    };
+    let mut heard = Vec::<(i64, f32)>::new(); // (bus sample, value)
+    let mut now = 0i64; // bus samples since start
+    let mut next_frame = 0i64;
+    let end = 6 * RATE + 2 * RATE;
+    let mut anchor: Option<i64> = None; // bus position of sender sample 0
+    while now < end {
+        // Deliver everything that arrived by now (a burst arrives at once).
+        while next_frame < total_frames && arrival(next_frame) <= now {
+            let base = next_frame as f32 * STEP + STEP;
+            let samples = vec![base; FRAME as usize];
+            let block = AudioBlock::from_interleaved(format, samples).unwrap();
+            let pts_us = next_frame * 20_000;
+            let placed = placer.place(&store, pts_us, &block, false).unwrap();
+            if anchor.is_none() {
+                anchor = Some(placed.at - store.read_cursor() + now - next_frame * FRAME);
+            }
+            next_frame += 1;
+        }
+        let read = store.read(TICK as usize);
+        for (i, s) in read.interleaved().iter().enumerate() {
+            heard.push((now + i as i64, *s));
+        }
+        now += TICK;
+    }
+    let anchor = anchor.unwrap();
+    // Decode what was heard. A sample of frame n is exactly (n+1)*STEP
+    // (faded samples are fractions of it and are skipped).
+    let mut out = Heard::default();
+    let first = heard.iter().position(|(_, v)| *v != 0.0).unwrap();
+    let last = heard.iter().rposition(|(_, v)| *v != 0.0).unwrap();
+    out.dropout_ms = heard[first..=last]
+        .iter()
+        .filter(|(_, v)| *v == 0.0)
+        .count() as i64
+        * 1000
+        / RATE;
+    let mut samples = std::collections::BTreeMap::<i64, i64>::new();
+    let mut first_heard = std::collections::BTreeMap::<i64, i64>::new();
+    let mut prev = -1i64;
+    for (t, v) in &heard {
+        let n = (v / STEP).round() as i64 - 1;
+        if *v == 0.0 || (v - (n + 1) as f32 * STEP).abs() > STEP / 4.0 {
+            continue;
+        }
+        if n < prev {
+            out.order_breaks += 1;
+        }
+        prev = n;
+        *samples.entry(n).or_default() += 1;
+        first_heard.entry(n).or_insert(*t);
+    }
+    out.repeats = samples.values().filter(|c| **c > FRAME).count();
+    out.lost_ms = (total_frames - samples.len() as i64) * 20;
+    for (n, t) in &first_heard {
+        if n * FRAME > stall_at {
+            // Where it played vs where the anchor says (a trimmed or
+            // faded-in frame starts later by its cut; at most one frame).
+            let off = (t - anchor - n * FRAME) as f64 * 1000.0 / RATE as f64;
+            out.av_offset_ms = out.av_offset_ms.max(off.abs());
+        }
+    }
+    out
+}
+
+#[test]
+fn a_stall_costs_one_clean_dropout_no_repeats_and_keeps_sync() {
+    let leads = [100i64, 250, 500];
+    let stalls = [100i64, 250, 500, 1000];
+    eprintln!("stall_ms lead_ms | dropout_ms lost_ms repeats order_breaks av_offset_ms");
+    let mut failures = Vec::new();
+    for stall in stalls {
+        for lead in leads {
+            let h = run(lead, stall);
+            eprintln!(
+                "{stall:>8} {lead:>7} | {:>10} {:>7} {:>7} {:>12} {:>12.1}",
+                h.dropout_ms, h.lost_ms, h.repeats, h.order_breaks, h.av_offset_ms
+            );
+            if h.repeats != 0 || h.order_breaks != 0 {
+                failures.push(format!("{stall}/{lead}: repeated or reordered audio {h:?}"));
+            }
+            // A/V within one video frame (40 ms) + 20 ms.
+            if h.av_offset_ms > 60.0 {
+                failures.push(format!("{stall}/{lead}: A/V offset {h:?}"));
+            }
+            // The dropout is never longer than the stall itself (plus a
+            // tick of bus granularity) and absent when the lead covers it.
+            if h.dropout_ms > stall + 40 {
+                failures.push(format!(
+                    "{stall}/{lead}: dropout longer than the stall {h:?}"
+                ));
+            }
+            if stall + 40 < lead && h.dropout_ms > 0 {
+                failures.push(format!("{stall}/{lead}: the lead should cover it {h:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

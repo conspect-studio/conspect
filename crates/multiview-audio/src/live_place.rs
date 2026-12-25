@@ -183,6 +183,14 @@ impl LiveAudioPlacer {
         }
     }
 
+    /// A placer targeting `lead` frames. Not honoured yet: the lead is
+    /// [`LIVE_LEAD`] (the cushion work makes it per source).
+    #[must_use]
+    pub fn with_lead(format: AudioFormat, lead: i64) -> Self {
+        let _ = lead;
+        Self::new(format)
+    }
+
     /// The placement arithmetic (re-anchor count, current correction).
     #[must_use]
     pub const fn clock(&self) -> &LiveAudioClock {
