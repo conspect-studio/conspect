@@ -2498,27 +2498,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "h3"
-version = "0.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f4e2c6a913fc1792a3f22d0e4b6f48378956aec17a6dc5a59b52c2e7138944e"
-dependencies = [
- "bytes",
- "fastrand",
- "futures-util",
- "http 1.6.0",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
 name = "h3-datagram"
-version = "0.0.3"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33506259bf069eb8ea1163917f9712bcb0826a8f347ea8d56eba19a3c6f00640"
+checksum = "9d2c9f77921668673721ae40f17c729fc48b9e38a663858097cea547484fdf0f"
 dependencies = [
  "bytes",
- "h3 0.0.9",
+ "h3",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -4286,7 +4273,7 @@ version = "0.1.4"
 dependencies = [
  "bytes",
  "futures-util",
- "h3 0.0.8",
+ "h3",
  "h3-datagram",
  "http 1.6.0",
  "http-body 1.1.0",
@@ -5936,9 +5923,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.49"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",
