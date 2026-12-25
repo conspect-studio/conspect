@@ -223,6 +223,9 @@ pub mod source_event_test_inject;
 /// (invariant #10).
 pub mod system_capabilities;
 pub mod system_metrics;
+/// The engine uplink client (Android connect): revoke sync over the backend hub.
+#[cfg(feature = "heartbeat")]
+pub mod uplink;
 /// Live WHEP preview egress provider (ADR-P006), gated behind `webrtc-native`:
 /// wires the native `multiview-webrtc` `WhepEgress` into the control plane so a
 /// browser can WHEP-play a preview tap over real DTLS/SRTP, with audio, on all

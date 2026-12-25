@@ -639,6 +639,15 @@ where
     if let Some(whep_output) = whep_output {
         state = state.with_whep_output(whep_output);
     }
+    // Account grants and the engine uplink (Android connect, conspect#1070): off
+    // unless MULTIVIEW_ACCOUNT_GRANT_KEYS is set. A control-plane task only; its
+    // guard lives with the server (dropped on shutdown).
+    #[cfg(feature = "heartbeat")]
+    let (next, uplink) = crate::uplink::install(state, config);
+    #[cfg(feature = "heartbeat")]
+    {
+        state = next;
+    }
 
     // IPTV-ORG source browser (ADR-M015): catalogue sync, link tracker and the
     // bounded deep probe, all on the control plane (invariants #1/#10). Wired only
@@ -781,6 +790,8 @@ where
     let shutdown = async move {
         let _reconciler = reconciler;
         let _fill_refresh = fill_refresh;
+        #[cfg(feature = "heartbeat")]
+        let _uplink = uplink;
         #[cfg(feature = "moq-output")]
         let outgoing = outgoing;
         shutdown.await;
