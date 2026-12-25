@@ -423,13 +423,15 @@ async fn revoke_closes_the_live_publish_and_later_use_is_410() {
     assert_eq!(ok.status(), StatusCode::CREATED);
     assert_eq!(w.whip.active_sessions(), 1);
     assert_eq!(
-        w.grants.revoke_grants(
-            &[Revoke {
-                grant_id: "grt_r".to_owned(),
-                reason: EndReason::MemberRemoved,
-            }],
-            SystemTime::now()
-        ),
+        w.grants
+            .revoke_grants(
+                &[Revoke {
+                    grant_id: "grt_r".to_owned(),
+                    reason: EndReason::MemberRemoved,
+                }],
+                SystemTime::now()
+            )
+            .map(|o| o.ended),
         Ok(1)
     );
     assert_eq!(w.whip.active_sessions(), 0, "revoke tears the publish down");

@@ -330,7 +330,8 @@ fn revoke_ends_live_session_and_refuses_later_redeem() {
         }),
     );
     assert_eq!(
-        s.revoke_grants(&[rv("grt_1", EndReason::MemberRemoved)], now()),
+        s.revoke_grants(&[rv("grt_1", EndReason::MemberRemoved)], now())
+            .map(|o| o.ended),
         Ok(1)
     );
     assert_eq!(fired.load(Ordering::SeqCst), 1);
@@ -601,7 +602,10 @@ fn revoke_reasons_reach_closers_and_later_calls() {
         s.bind_session(&o.session_id, SessionTransport::Moq, closer);
         let r = EndReason::from_backend(backend);
         assert_eq!(r, reason);
-        assert_eq!(s.revoke_grants(&[rv("grt_1", r)], now()), Ok(1));
+        assert_eq!(
+            s.revoke_grants(&[rv("grt_1", r)], now()).map(|o| o.ended),
+            Ok(1)
+        );
         assert_eq!(*seen.lock().unwrap(), vec![reason]);
         assert_eq!(
             s.authorize_publish(&o.session_token, "phone-cam", now())
@@ -774,7 +778,8 @@ fn sessions_and_revokes_survive_a_restart_with_hashes_only() {
         )
         .unwrap();
     assert_eq!(
-        s.revoke_grants(&[rv("grt_gone", EndReason::MemberRemoved)], now()),
+        s.revoke_grants(&[rv("grt_gone", EndReason::MemberRemoved)], now())
+            .map(|o| o.ended),
         Ok(1)
     );
     let text = std::fs::read_to_string(&path).unwrap();
@@ -850,7 +855,8 @@ fn a_backend_that_never_finishes_the_sync_delays_new_sessions_for_sync_wait_only
                 reason: EndReason::MemberRemoved,
             }],
             now()
-        ),
+        )
+        .map(|o| o.ended),
         Ok(1)
     );
 }
@@ -873,4 +879,45 @@ fn every_reconnect_restarts_the_sync_wait() {
         .err(),
         Some(AccountReject::Unavailable)
     );
+}
+
+/// Review finding 3: a revoke the store cannot remember (its bounded memory is
+/// full) is never reported as applied, so the uplink does not acknowledge it
+/// and the backend resends; a running session it names is still ended.
+#[test]
+fn a_revoke_beyond_the_memory_bound_is_not_reported_applied_but_still_ends_sessions() {
+    let s = store();
+    let o = s.redeem(&sign(&claims()), now()).unwrap();
+    let filler: Vec<Revoke> = (0..MAX_REMEMBERED)
+        .map(|i| rv(&format!("grt_fill_{i}"), EndReason::UserStopped))
+        .collect();
+    let applied = s.revoke_grants(&filler, now()).unwrap();
+    assert_eq!(applied.stored.len(), MAX_REMEMBERED);
+    let applied = s
+        .revoke_grants(
+            &[
+                rv("grt_1", EndReason::MemberRemoved),
+                rv("grt_never_seen", EndReason::MemberRemoved),
+                rv("grt_fill_0", EndReason::UserStopped),
+            ],
+            now(),
+        )
+        .unwrap();
+    assert_eq!(applied.ended, 1, "the live session still ends");
+    assert_eq!(
+        applied.stored,
+        vec!["grt_fill_0".to_owned()],
+        "only an id already remembered counts as stored"
+    );
+    assert_eq!(
+        s.authorize_publish(&o.session_token, "phone-cam", now())
+            .err(),
+        Some(AccountReject::Ended(EndReason::MemberRemoved))
+    );
+    // Once memory frees (the old revokes age out), the resend is stored.
+    let later = now() + MAX_SESSION + Duration::from_secs(1);
+    let applied = s
+        .revoke_grants(&[rv("grt_never_seen", EndReason::MemberRemoved)], later)
+        .unwrap();
+    assert_eq!(applied.stored, vec!["grt_never_seen".to_owned()]);
 }

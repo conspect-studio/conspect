@@ -191,20 +191,32 @@ pub fn handle_frame(grants: &AccountGrants, text: &str, now: SystemTime) -> Vec<
                 .map_or(EndReason::Ended, EndReason::from_backend),
         })
         .collect();
-    if let Err(err) = grants.revoke_grants(&revokes, now) {
-        tracing::warn!(%err, "account grant revokes not persisted; not acknowledged (the backend resends)");
-        return Vec::new();
-    }
-    let mut out: Vec<Reply> = revokes
+    let outcome = match grants.revoke_grants(&revokes, now) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            tracing::warn!(%err, "account grant revokes not persisted; not acknowledged (the backend resends)");
+            return Vec::new();
+        }
+    };
+    // Acknowledge only what is stored (review finding 3): an id the bounded
+    // memory refused stays owed and the backend resends it.
+    let mut out: Vec<Reply> = outcome
+        .stored
         .chunks(MAX_ACK)
         .map(|chunk| {
-            let ids: Vec<&str> = chunk.iter().map(|r| r.grant_id.as_str()).collect();
             Reply::Send(
-                serde_json::json!({ "type": "grant-revoke-ack", "grantIds": ids }).to_string(),
+                serde_json::json!({ "type": "grant-revoke-ack", "grantIds": chunk }).to_string(),
             )
         })
         .collect();
-    if frame.get("final").and_then(Value::as_bool) == Some(true) {
+    let all_stored = outcome.stored.len() == revokes.len();
+    if !all_stored {
+        tracing::warn!(
+            refused = revokes.len() - outcome.stored.len(),
+            "account grant revoke memory full; those revokes stay unacknowledged until it frees"
+        );
+    }
+    if all_stored && frame.get("final").and_then(Value::as_bool) == Some(true) {
         grants.revoke_sync_complete(now);
     }
     if out.is_empty() {

@@ -396,6 +396,16 @@ impl EndReason {
 /// A transport closer: told why its leg ends. Must not block.
 pub type Closer = Box<dyn FnOnce(EndReason) + Send>;
 
+/// What [`AccountGrants::revoke_grants`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeOutcome {
+    /// How many live sessions ended.
+    pub ended: usize,
+    /// The grant ids safe to acknowledge: remembered as revoked (or ids no
+    /// grant can carry). Any other id stays owed.
+    pub stored: Vec<String>,
+}
+
 /// One revoke from the backend's sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revoke {
@@ -994,24 +1004,47 @@ impl AccountGrants {
     }
 
     /// Apply revokes from the backend: refuse the grants from now on and end
-    /// every session opened with them, each with its reason. Returns how many
-    /// live sessions ended once the revokes are **persisted**; acknowledge them
-    /// to the backend only after `Ok`.
+    /// every session opened with them, each with its reason. Acknowledge to
+    /// the backend only the [`RevokeOutcome::stored`] ids, and only after `Ok`
+    /// (the revokes are then persisted).
+    ///
+    /// A revoke is **stored** when its id is remembered (refused at redeem
+    /// until the grant could no longer be redeemed anyway). The memory is
+    /// bounded ([`MAX_REMEMBERED`]); when it is full a new id is refused, not
+    /// evicting an older one: evicting would make an acknowledged revoke
+    /// redeemable again, while refusing only leaves it unacknowledged, so the
+    /// backend resends it until it fits (entries age out after
+    /// [`MAX_SESSION`]). A running session the revoke names is ended either
+    /// way.
     ///
     /// # Errors
     /// The store file could not be written (the revokes are applied in memory
     /// but must not be acknowledged).
-    pub fn revoke_grants(&self, revokes: &[Revoke], now: SystemTime) -> Result<usize, String> {
+    pub fn revoke_grants(
+        &self,
+        revokes: &[Revoke],
+        now: SystemTime,
+    ) -> Result<RevokeOutcome, String> {
         let mut ended: Vec<(Vec<Closer>, EndReason)> = Vec::new();
+        let mut stored = Vec::new();
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             Self::forget_old(&mut state, now);
             for r in revokes {
-                if state.revoked.len() < MAX_REMEMBERED && ids_ok(&r.grant_id) {
+                if !ids_ok(&r.grant_id) {
+                    // No grant with such an id verifies, so it can never be
+                    // redeemed: safe to acknowledge (never resent forever).
+                    stored.push(r.grant_id.clone());
+                    continue;
+                }
+                if state.revoked.contains_key(&r.grant_id) {
+                    stored.push(r.grant_id.clone());
+                } else if state.revoked.len() < MAX_REMEMBERED {
                     // Remember for the longest a grant can be redeemed.
                     state
                         .revoked
                         .insert(r.grant_id.clone(), (now + MAX_SESSION, r.reason));
+                    stored.push(r.grant_id.clone());
                 }
                 let keys: Vec<[u8; 32]> = state
                     .sessions
@@ -1029,7 +1062,7 @@ impl AccountGrants {
             Self::fire(closers, reason);
         }
         self.persist()?;
-        Ok(n)
+        Ok(RevokeOutcome { ended: n, stored })
     }
 
     /// End one session with a reason. Returns whether it was live.

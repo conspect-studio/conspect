@@ -558,3 +558,31 @@ async fn the_challenger_is_https_only_unless_loopback() {
     let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
     assert!(accepted.is_err(), "no connection was attempted");
 }
+
+/// Review finding 3: an id the store could not keep is not acknowledged (the
+/// backend resends it); the stored ones are.
+#[test]
+fn only_stored_revokes_are_acknowledged() {
+    let grants = AccountGrants::new(trust());
+    let fill: Vec<String> = (0..multiview_control::account_grant::MAX_REMEMBERED)
+        .map(|i| format!("grt_f{i}"))
+        .collect();
+    for chunk in fill.chunks(400) {
+        let ids: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        let _ = handle_frame(&grants, &page(&ids, false, None), SystemTime::now());
+    }
+    let out = handle_frame(
+        &grants,
+        &page(&["grt_f0", "grt_new"], true, None),
+        SystemTime::now(),
+    );
+    assert_eq!(
+        out,
+        vec![Reply::Send(
+            serde_json::json!({"type": "grant-revoke-ack", "grantIds": ["grt_f0"]}).to_string()
+        )]
+    );
+    // A page with an unstored id does not complete the sync: the engine is not
+    // shown as refreshed until the backend's resend is stored.
+    assert!(!grants.authorisation_refreshed(SystemTime::now()));
+}
