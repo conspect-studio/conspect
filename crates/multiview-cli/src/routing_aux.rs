@@ -670,6 +670,9 @@ pub struct AuxInputs {
     pub cadence: Rational,
     /// Ticks from the clock.
     pub rx: Receiver<AuxTick>,
+    /// The channel's dropped-tick counter: a waiting tick skipped for a newer
+    /// one counts like one dropped at a full channel.
+    pub dropped: Arc<AtomicU64>,
     /// The active feeds.
     pub feeds: AuxFeeds,
     /// Store lookup over the live catalogue.
@@ -850,11 +853,37 @@ fn lower_priority() {
     tracing::info!("routing-aux: runs at normal priority (no priority control in this build)");
 }
 
+/// The newest waiting tick, or `tick` when none waits. After a slow pass older
+/// ticks wait: working them off in order keeps every picture a full queue
+/// behind for as long as a pass costs more than a tick (#745). Never blocks.
+fn newest_tick(
+    rx: &Receiver<AuxTick>,
+    mut tick: AuxTick,
+    backoff: &BackOff,
+    dropped: &AtomicU64,
+) -> AuxTick {
+    while let Ok(newer) = rx.try_recv() {
+        // An odd tick is no picture at the halved cadence: never give up a
+        // waiting even one for it.
+        if backoff.skips(newer.index) {
+            continue;
+        }
+        if !backoff.skips(tick.index) {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        tick = newer;
+    }
+    tick
+}
+
 fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
     let mut state = AuxState::default();
     let mut backoff = BackOff::new(inputs.tick_ns);
     let mut watched: Option<Arc<multiview_engine::lateness::TickLateness>> = None;
-    while let Ok(tick) = inputs.rx.recv() {
+    while let Ok(mut tick) = inputs.rx.recv() {
+        if !state.needs_every_tick() {
+            tick = newest_tick(&inputs.rx, tick, &backoff, &inputs.dropped);
+        }
         if let Some(metrics) = inputs
             .program_lateness
             .as_ref()
@@ -1281,6 +1310,16 @@ impl SourcePlan {
 }
 
 impl AuxState {
+    /// A layout that reads its own earlier pictures needs one per tick: a
+    /// skipped tick is a gap in its history.
+    fn needs_every_tick(&self) -> bool {
+        self.feeds_seen.as_ref().is_some_and(|feeds| {
+            feeds.iter().any(
+                |f| matches!(&f.bus, PictureBus::Layout(layout) if layout.has_private_history()),
+            )
+        })
+    }
+
     /// Defensive admission for direct registry publishers, in addition to
     /// the router's take/set preflight. Existing writers take precedence.
     /// A coalesced publication may shrink one writer and grow another:
@@ -2116,6 +2155,7 @@ mod tests {
     use multiview_compositor::pipeline::CanvasColor;
     use multiview_core::time::MediaTime;
     use multiview_engine::aux_tick_channel;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     fn canvas() -> AuxCanvas {
@@ -2272,6 +2312,7 @@ mod tests {
         tx.active_flag().store(true, Ordering::Release);
         let handle = spawn_routing_aux(AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(feeds)),
             stores,
             preview_selection: None,
@@ -2342,6 +2383,7 @@ mod tests {
         tx.me_layout_flag().store(true, Ordering::Release);
         let mut handle = spawn_routing_aux(AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(Vec::new())),
             stores,
             preview_selection: None,
@@ -2436,6 +2478,7 @@ mod tests {
     ) -> AuxInputs {
         AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(feeds)),
             stores: with_me_layouts(stores, Some(Arc::clone(set))),
             preview_selection: preview,
@@ -3557,6 +3600,86 @@ mod tests {
         }
     }
 
+    /// #745: after a slow pass the thread composes the newest waiting tick. It
+    /// does not work off the older ones first: with more than one tick of work
+    /// per pass that keeps every routed picture a full queue behind.
+    #[test]
+    fn a_slow_pass_is_followed_by_the_newest_tick() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        cam.publish(gradient(640, 480, canvas().color), tick(0).pts);
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new((entered_tx, gate));
+        let first = AtomicBool::new(true);
+        let stores: StoreLookup = Arc::new(move |id: &str| {
+            if first.swap(false, Ordering::SeqCst) {
+                let gate = gate.lock().unwrap();
+                let _ = gate.0.send(());
+                let _ = gate.1.recv();
+            }
+            (id == "cam").then(|| Arc::clone(&cam))
+        });
+        let feed = AuxFeed::new(PictureBus::Source("cam".to_owned()));
+        let slot = Arc::clone(&feed.slot);
+        let (tx, _handle) = spawn_with(stores, vec![feed]);
+        tx.offer(tick(0));
+        entered.recv_timeout(Duration::from_secs(60)).unwrap();
+        for i in 1..=4 {
+            tx.offer(tick(i));
+        }
+        assert_eq!(tx.dropped_counter().load(Ordering::Relaxed), 0);
+        release.send(()).unwrap();
+        assert!(wait_for(|| slot.latest.load().is_some_and(|f| f.tick == 4)));
+        assert_eq!(
+            slot.composed.load(Ordering::Relaxed),
+            2,
+            "ticks 1 to 3 are skipped, not worked off"
+        );
+    }
+
+    #[test]
+    fn the_newest_waiting_tick_is_taken_and_the_skipped_ones_count() {
+        let pick = |halved: bool, first: u64, waiting: &[u64]| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for &i in waiting {
+                tx.send(tick(i)).unwrap();
+            }
+            let mut backoff = BackOff::new(1);
+            backoff.halved = halved;
+            let dropped = AtomicU64::new(0);
+            let picked = newest_tick(&rx, tick(first), &backoff, &dropped);
+            (picked.index, dropped.into_inner())
+        };
+        assert_eq!(pick(false, 1, &[]), (1, 0));
+        assert_eq!(pick(false, 1, &[2, 3, 4]), (4, 3));
+        // Halved: the newest even tick wins, and an odd one is never a loss.
+        assert_eq!(pick(true, 1, &[2, 3, 4, 5]), (4, 1));
+        assert_eq!(pick(true, 4, &[5]), (4, 0));
+        assert_eq!(pick(true, 5, &[]), (5, 0));
+    }
+
+    /// A layout that reads its own earlier pictures gets every tick.
+    #[test]
+    fn a_layout_with_history_is_never_skipped_ahead() {
+        let mut empty = cell(0., 0., 1., 1., "unused");
+        empty.source = None;
+        let mut body = (*wall_body(1, vec![empty])).clone();
+        body.cell_indices.insert("back".to_owned(), 0);
+        let plain = LayoutRef::new(Arc::new(body));
+        let history = plain
+            .clone()
+            .with_clean_feedback([("back", 1)], MAX_HISTORY_BYTES)
+            .unwrap();
+        for (layout, every) in [(plain, false), (history, true)] {
+            let state = AuxState {
+                feeds_seen: Some(Arc::new(vec![AuxFeed::new(PictureBus::Layout(layout))])),
+                ..AuxState::default()
+            };
+            assert_eq!(state.needs_every_tick(), every);
+        }
+        assert!(!AuxState::default().needs_every_tick());
+    }
+
     #[test]
     fn a_panicking_compose_sets_failed_and_ends_the_thread() {
         let stores: StoreLookup = Arc::new(|_id: &str| panic!("injected compose panic"));
@@ -3994,6 +4117,7 @@ codec = "h264"
         tx.active_flag().store(true, Ordering::Release);
         let mut handle = spawn_routing_aux(AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(vec![feed])),
             stores,
             preview_selection: None,
@@ -4095,6 +4219,7 @@ codec = "h264"
         tx.active_flag().store(true, Ordering::Release);
         let handle = spawn_routing_aux(AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(feeds)),
             stores,
             preview_selection: None,

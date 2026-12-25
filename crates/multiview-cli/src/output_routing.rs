@@ -56,6 +56,10 @@ pub const TAKE_MAILBOX: usize = 64;
 pub const OUTCOME_CAPACITY: usize = 64;
 /// A take whose feed is not fresh is refused after this many ticks (§4.5).
 pub const TAKE_PRIME_DEADLINE_TICKS: u64 = 50;
+/// The oldest routed picture a take accepts (500 ms at 30 fps, like a source's
+/// live hold). An aux thread that needs more than one tick per pass publishes
+/// pictures that are a few ticks old: late, not absent (#745).
+const TAKE_FRESH_LAG_TICKS: u64 = 15;
 /// A live open must deliver within this many ticks of admission (§4.3).
 pub const OPEN_DEADLINE_TICKS: u64 = 90;
 /// At most one forced IDR per this many ticks per encoder (§4.2).
@@ -4352,10 +4356,11 @@ impl OutputRouter {
     fn slot_fresh(&self, feed: &FeedKey, tick: u64) -> bool {
         // A halved aux cadence (§7 back-off) composes every second tick: a
         // picture one tick older is still on time.
-        let lag = if self.aux.halved.load(Ordering::Relaxed) {
-            2
-        } else {
-            1
+        let lag = match feed.0 {
+            // Its picture can still be that of the selection before.
+            PictureBus::Preview if self.aux.halved.load(Ordering::Relaxed) => 2,
+            PictureBus::Preview => 1,
+            _ => TAKE_FRESH_LAG_TICKS,
         };
         self.feeds
             .get(feed)

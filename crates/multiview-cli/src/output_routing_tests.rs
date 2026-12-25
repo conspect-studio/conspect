@@ -8147,6 +8147,119 @@ fn a_deleted_layout_falls_its_outputs_back_to_program() {
     );
 }
 
+/// #745: an aux thread that needs more than one tick per pass (it still
+/// composes the picture the output just left, whose encoder lingers) publishes
+/// late, but it does publish. Such a layout is late, not absent: the take
+/// applies. A canvas that stopped publishing is still refused.
+#[test]
+fn a_take_of_a_late_but_composing_layout_applies() {
+    for (stops, want) in [
+        (false, TakeResult::Applied),
+        (true, TakeResult::Refused(RefuseReason::FeedNotFresh)),
+    ] {
+        let mut x = harness(2, 6, None);
+        let l1 = layout_bus("L1");
+        x.tick(0);
+        x.h.try_take(take("late", 1, l1.clone())).unwrap();
+        x.tick(1);
+        let mut outcome = None;
+        for t in 2..TAKE_PRIME_DEADLINE_TICKS + 40 {
+            // A pass takes 2 ticks, so its picture is 2 to 3 ticks old when
+            // the router sees it. The stopped canvas shows tick 4 for ever,
+            // seen first when it is over the limit.
+            let from = if stops { 5 + TAKE_FRESH_LAG_TICKS } else { 8 };
+            if t >= from && t % 2 == 0 {
+                if let Some(slot) = x.r.slot(&l1) {
+                    slot.latest
+                        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+                            tick: if stops { 4 } else { t - 2 },
+                            generation: 1,
+                            frame: canvas(),
+                        })));
+                }
+            }
+            x.tick(t);
+            if let Some(o) = x.outcomes.try_iter().next() {
+                outcome = Some(o.outcome);
+                break;
+            }
+        }
+        assert_eq!(outcome, Some(want), "stops: {stops}");
+    }
+}
+
+/// #745: the aux thread skips ticks, the outputs never do. A layout published
+/// only every third tick still gives its output one window per tick, before,
+/// across and after the move, and Program is untouched.
+#[test]
+fn a_layout_composed_every_third_tick_gives_one_window_per_tick() {
+    let mut x = harness(2, 6, None);
+    let l1 = layout_bus("L1");
+    x.tick(0);
+    x.h.try_take(take("late", 1, l1.clone())).unwrap();
+    let last = 60;
+    for t in 1..=last {
+        if t % 3 == 0 {
+            if let Some(slot) = x.r.slot(&l1) {
+                slot.latest
+                    .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+                        tick: t - 2,
+                        generation: 1,
+                        frame: canvas(),
+                    })));
+            }
+        }
+        x.tick(t);
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    let pts: Vec<i64> = x
+        .windows_of(1)
+        .iter()
+        .filter_map(|w| w.first().map(|p| p.0))
+        .collect();
+    assert!(pts.len() > 50, "{pts:?}");
+    assert!(pts.windows(2).all(|w| w[1] == w[0] + 1), "{pts:?}");
+    program_is_contiguous(&x, last);
+}
+
+/// #745: a refused take drops its feed. The next take of the same layout starts
+/// with an empty slot: a picture of the dropped feed, however recent, and one
+/// that a slow pass still publishes there, never count for it.
+#[test]
+fn a_retake_never_sees_a_picture_from_before_the_feed_was_released() {
+    let mut x = harness(2, 6, None);
+    let l1 = layout_bus("L1");
+    x.tick(0);
+    x.h.try_take(take("first", 1, l1.clone())).unwrap();
+    x.tick(1);
+    let old = x.r.slot(&l1).unwrap();
+    let mut t = 1;
+    while x.r.slot(&l1).is_some() {
+        t += 1;
+        x.tick(t);
+        assert!(t < TAKE_PRIME_DEADLINE_TICKS + 10);
+    }
+    assert_eq!(
+        x.results(),
+        vec![TakeResult::Refused(RefuseReason::FeedNotFresh)]
+    );
+    x.h.try_take(take("again", 1, l1.clone())).unwrap();
+    for _ in 0..=TAKE_PRIME_DEADLINE_TICKS {
+        t += 1;
+        old.latest
+            .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+                tick: t,
+                generation: 1,
+                frame: canvas(),
+            })));
+        x.tick(t);
+    }
+    assert_eq!(
+        x.results(),
+        vec![TakeResult::Refused(RefuseReason::FeedNotFresh)]
+    );
+}
+
 /// PR 2 (#306, §7): while the aux cadence is halved, a routed picture one
 /// tick old is still fresh and a skipped tick is not a hold, so a layout
 /// composed every second tick neither degrades nor falls back.
