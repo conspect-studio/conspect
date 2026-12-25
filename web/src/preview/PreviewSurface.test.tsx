@@ -314,7 +314,8 @@ it('reports stills on issuer failure and retries with fresh relay credentials be
   expect(await view.findByRole('alert')).toHaveTextContent('configuration failed');
   expect(view.container.textContent).not.toContain('not-for-display');
   expect(await view.findByTestId('jpeg-rung')).toBeInTheDocument();
-  expect(onTransport.mock.calls.at(-1)?.[0]).toBe('jpeg');
+  // Reported from an effect, which can run after the picture is there.
+  await waitFor(() => { expect(onTransport.mock.calls.at(-1)?.[0]).toBe('jpeg'); });
   expect(pcFactory).not.toHaveBeenCalled();
   fireEvent.click(view.getByRole('button', { name: /retry live preview/i }));
   await waitFor(() => { expect(pcFactory).toHaveBeenCalledWith({ iceServers: [server], iceTransportPolicy: 'relay' }); });

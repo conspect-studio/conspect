@@ -283,10 +283,12 @@ impl OutputRouting for FakeRouting {
         if let Some(refusal) = *self.plan_refusal.lock().unwrap() {
             return Err(refusal);
         }
+        let needs_encoder = *self.no_encoder.lock().unwrap();
         Ok(PlanCost {
-            needs_encoder: *self.no_encoder.lock().unwrap(),
+            needs_encoder,
             sessions_in_use: 4,
-            sessions_max: 4,
+            sessions_max: None,
+            encoder_full: needs_encoder,
             needs_aux_canvas: false,
         })
     }

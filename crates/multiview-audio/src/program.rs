@@ -112,6 +112,22 @@ pub struct ProgramBus {
     /// [`mix`](ProgramBus::mix) can retire it on the tick the ramp finishes.
     fading_out: Vec<(RoutePoint, RoutePoint)>,
     format: AudioFormat,
+    /// Mix-minus returns (#1070): each is the program minus a set of input ids,
+    /// summed in the same pass as the program. Empty unless a return is
+    /// registered, so a bus without returns does no extra work.
+    returns: Vec<ReturnBus>,
+}
+
+/// The most mix-minus returns one bus computes (each one is a full extra sum
+/// per mix; see `docs/architecture/mix-minus-returns.md`).
+pub const MAX_RETURN_BUSES: usize = 8;
+
+/// One mix-minus return: the excluded input ids and the interleaved samples
+/// mixed since the consumer last took them.
+#[derive(Debug)]
+struct ReturnBus {
+    exclude: Vec<String>,
+    pending: Vec<f32>,
 }
 
 impl ProgramBus {
@@ -125,7 +141,66 @@ impl ProgramBus {
             routes: Vec::new(),
             fading_out: Vec::new(),
             format,
+            returns: Vec::new(),
         }
+    }
+
+    /// Register a mix-minus return: from now on every mix also sums the program
+    /// **without** the strips whose input id is in `exclude`, from the very same
+    /// blocks, gains, ramps and cross-fades (so mute, live gain, member
+    /// join/leave and hot-swap act on the return on the same sample). Returns
+    /// the return's index, or `None` when [`MAX_RETURN_BUSES`] are registered.
+    /// An identical exclusion set (order-insensitive) reuses its index.
+    pub fn add_return(&mut self, exclude: &[String]) -> Option<usize> {
+        let mut exclude = exclude.to_vec();
+        exclude.sort();
+        exclude.dedup();
+        if let Some(index) = self.returns.iter().position(|r| r.exclude == exclude) {
+            return Some(index);
+        }
+        if self.returns.len() >= MAX_RETURN_BUSES {
+            return None;
+        }
+        self.returns.push(ReturnBus {
+            exclude,
+            pending: Vec::new(),
+        });
+        Some(self.returns.len() - 1)
+    }
+
+    /// The number of registered mix-minus returns.
+    #[must_use]
+    pub fn return_count(&self) -> usize {
+        self.returns.len()
+    }
+
+    /// The strips mix-minus return `index` leaves out (sorted), as registered.
+    #[must_use]
+    pub fn return_exclusion(&self, index: usize) -> Option<&[String]> {
+        self.returns.get(index).map(|r| r.exclude.as_slice())
+    }
+
+    /// Take every return's samples mixed since the last take, each fitted to
+    /// exactly `frames` frames: the latest `frames` are kept, and a shortfall is
+    /// silence at the front. The consumer passes the frame count of the program
+    /// block it just took, so each return stays sample-locked to the program on
+    /// the same output tick. Nothing is retained past one second of audio
+    /// between takes (bounded; drop oldest).
+    pub fn take_returns(&mut self, frames: usize) -> Vec<AudioBlock> {
+        let channels = self.format.channel_count();
+        let want = frames.saturating_mul(channels);
+        self.returns
+            .iter_mut()
+            .map(|r| {
+                let pending = std::mem::take(&mut r.pending);
+                let mut samples = Vec::with_capacity(want);
+                samples.resize(want.saturating_sub(pending.len()), 0.0);
+                let skip = pending.len().saturating_sub(want);
+                samples.extend_from_slice(pending.get(skip..).unwrap_or_default());
+                AudioBlock::from_interleaved(self.format, samples)
+                    .unwrap_or_else(|_| AudioBlock::silence(self.format, frames))
+            })
+            .collect()
     }
 
     /// Route a source's audio store onto the program bus at linear `program_gain`,
@@ -536,6 +611,7 @@ impl ProgramBus {
                 mixer,
                 routes,
                 format,
+                returns,
                 ..
             } = self;
             for (index, (point, store)) in routes.iter().enumerate() {
@@ -562,10 +638,39 @@ impl ProgramBus {
             // submits exactly `frames`); with no sources it is empty — fall back
             // to a full budget of silence so the program bus is never short or
             // absent.
-            match mixer.mix_program() {
+            let program = match mixer.mix_program() {
                 Some(block) if block.frame_count() == frames => block,
                 _ => AudioBlock::silence(*format, frames),
+            };
+            // Mix-minus returns: the same submitted blocks and envelopes (read
+            // before the ramps advance below), minus the excluded strips. A set
+            // that excludes no routed strip is the program itself.
+            let cap = usize::try_from(format.sample_rate())
+                .unwrap_or(usize::MAX)
+                .max(frames)
+                .saturating_mul(format.channel_count());
+            for ret in returns.iter_mut() {
+                if mixer.routes_any(&ret.exclude) {
+                    // Every routed strip submitted `frames`, so the mix is
+                    // `frames` long; anything else degrades to silence.
+                    let len = ret.pending.len();
+                    if let Some(block) = mixer
+                        .mix_program_excluding(&ret.exclude)
+                        .filter(|block| block.frame_count() == frames)
+                    {
+                        ret.pending.extend_from_slice(block.interleaved());
+                    } else {
+                        ret.pending.resize(len + program.interleaved().len(), 0.0);
+                    }
+                } else {
+                    ret.pending.extend_from_slice(program.interleaved());
+                }
+                if ret.pending.len() > cap {
+                    let drop = ret.pending.len() - cap;
+                    ret.pending.drain(..drop);
+                }
             }
+            program
         };
 
         // Advance every in-flight ramp by this tick's budget, then retire any

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GIB = 1024 ** 3
@@ -209,8 +210,33 @@ def environment():
     require('CARGO_TARGET_DIR' not in env, 'unset CARGO_TARGET_DIR: use only worktree-local targets')
     for name in ('CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR'):
         require(name not in env, f'unset {name}')
+    cargo_config(env)
     env.update(CARGO_BUILD_JOBS='2', CARGO_INCREMENTAL='0')
     return env
+
+
+def cargo_config(env):
+    """Refuse a cargo configuration file that moves build output off the sampled targets.
+
+    Cargo reads `.cargo/config.toml` (or `config`) in the checkout, in every directory
+    above it, and in its home. One that includes other files, or cannot be read, is
+    refused too: what it sets is then unknown.
+    """
+    # Cargo starts in the checkout, and takes a relative home from there.
+    home = ROOT / (env.get('CARGO_HOME') or pathlib.Path.home() / '.cargo')
+    for folder in [*(place / '.cargo' for place in (ROOT, *ROOT.parents)), home]:
+        for config in (folder / 'config.toml', folder / 'config'):
+            if not config.is_file():
+                continue
+            try:
+                settings = tomllib.loads(config.read_text())
+            except (OSError, ValueError) as error:
+                raise RuntimeError(f'unreadable cargo configuration {config}: {error}') from error
+            build = settings.get('build', {})
+            require('include' not in settings and isinstance(build, dict)
+                    and not {'target-dir', 'build-dir'} & set(build),
+                    f'cargo configuration {config} can move build output: '
+                    'use only worktree-local targets')
 
 
 def prerequisites(env):
@@ -303,6 +329,10 @@ def command_timeout(label):
 
 def stop_process_group(process):
     # Always address only the new session we own, even if its leader has exited.
+    # Group 1 is never ours: signalling it reaches every process this user has. Nor
+    # is the group this script runs in, which its caller may share.
+    require(type(process.pid) is int and process.pid > 1 and process.pid != os.getpgrp(),
+            f'refusing to signal process group {process.pid!r}')
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -321,6 +351,9 @@ def stop_process_group(process):
 def run_command(command, log, env, timeout_seconds=600, sample=None):
     # The docs variant builds nothing, so it samples targets without the disk floor.
     resources_sample = sample or resources
+    if env is not None:
+        # Again before each command: a file may have appeared while this one waited.
+        cargo_config(env)
     before = resources_sample()
     peak = before
     print('+', shlex.join(command), 'log:', log.relative_to(ROOT), flush=True)
