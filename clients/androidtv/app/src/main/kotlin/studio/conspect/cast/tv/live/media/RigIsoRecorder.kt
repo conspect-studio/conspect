@@ -5,9 +5,9 @@ import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.os.Handler
 import android.os.HandlerThread
+import studio.conspect.cast.tv.iso.store.FragmentedIsoWriter
 import studio.conspect.cast.tv.iso.IsoCapacity
 import studio.conspect.cast.tv.iso.camera.copyPlane
 import java.io.File
@@ -22,11 +22,14 @@ import java.util.concurrent.TimeUnit
  * it (the rig replaces only the live encoder). Not a network path: nothing here is ever sent.
  *
  * Threads: frames and PCM come in on the source threads, never waiting (a busy encoder drops, counted); both codecs
- * and the muxer run on one "rig-iso" thread, so the muxer is single-threaded. [finish] ends both streams (EOS), waits
- * for the encoders to drain, and closes the muxer (moov written).
+ * run on one "rig-iso" thread. The file is a durable fragmented MP4 ([FragmentedIsoWriter]) written on its own
+ * "rig-iso-file" thread, which also fsyncs each ~1 s fragment, so a slow disk never stalls an encoder callback; its
+ * queue is bounded (overflow drops, counted, and fails the take as incomplete). An abrupt end (kill, crash, flat
+ * battery) leaves every fsynced fragment; the store cuts the torn tail at recovery. No 4 GB limit on any Android.
+ * [finish] ends both streams (EOS), waits for the encoders to drain, and closes the file.
  */
 internal class RigIsoRecorder(
-    file: File,
+    private val file: File,
     private val width: Int,
     private val height: Int,
     private val fps: Int,
@@ -38,19 +41,28 @@ internal class RigIsoRecorder(
     private val onError: (Exception) -> Unit,
     private val videoBits: Int = IsoCapacity.VIDEO_BITS,
     private val audioBits: Int = IsoCapacity.AUDIO_BITS,
+    /** Session wall-clock start of the capture, stored in the file for alignment with the live recording. */
+    private val captureStartUnixMs: Long = System.currentTimeMillis(),
 ) {
     private val thread = HandlerThread("rig-iso").apply { start() }
     private val handler = Handler(thread.looper)
     private val video: MediaCodec
     private val audio: MediaCodec?
-    private val muxer = MediaMuxer(file.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    private val fileThread = HandlerThread("rig-iso-file").apply { start() }
+    private val fileHandler = Handler(fileThread.looper)
+    /** File thread only. */
+    private var writer: FragmentedIsoWriter? = null
+    private val queuedBytes = java.util.concurrent.atomic.AtomicLong()
+    private val rotation = rotationDegrees
+    private var videoFormat: MediaFormat? = null
+    private var audioFormat: MediaFormat? = null
     private val freeVideo = LinkedBlockingQueue<Int>()
     private val freeAudio = ArrayDeque<Int>()
     private val pendingPcm = ArrayDeque<Pair<ShortArray, Long>>()
     private var videoTrack = -1
     private var audioTrack = -1
     private var muxing = false
-    /** Samples that arrived before the muxer could start (both formats known): bounded, then dropped and counted. */
+    /** Samples that arrived before the file could open (both formats known): bounded, then dropped and counted. */
     private val early = ArrayDeque<Triple<Boolean, ByteArray, MediaCodec.BufferInfo>>()
     private var lastAudioUs = -1L
     @Volatile private var accepting = true
@@ -69,10 +81,15 @@ internal class RigIsoRecorder(
         private set
     @Volatile var bytes = 0L
         private set
+    /** Samples dropped because the file thread fell more than [MAX_QUEUED] bytes behind (a stalled disk). */
+    @Volatile var fileDrops = 0L
+        private set
+    /** Fragments written and fsynced. */
+    @Volatile var fragments = 0
+        private set
 
     init {
         require(width % 2 == 0 && height % 2 == 0 && fps in 1..60)
-        muxer.setOrientationHint(rotationDegrees)
         val cfg = LiveVideoConfig(width, height, fps, videoBits)
         val name = pickAvcEncoder(cfg)
         video = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -168,12 +185,9 @@ internal class RigIsoRecorder(
             if (buf != null && info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                 // AAC PTS must not go backwards in the file: a repeated stamp is nudged by 1 µs.
                 if (!isVideo) { if (info.presentationTimeUs <= lastAudioUs) info.presentationTimeUs = lastAudioUs + 1; lastAudioUs = info.presentationTimeUs }
-                if (muxing) {
-                    buf.position(info.offset); buf.limit(info.offset + info.size)
-                    muxer.writeSampleData(if (isVideo) videoTrack else audioTrack, buf, info)
-                    counted(isVideo, info.size)
-                } else if (early.size < 240) {
-                    val bytes = ByteArray(info.size); buf.position(info.offset); buf.get(bytes)
+                val bytes = ByteArray(info.size); buf.position(info.offset); buf.get(bytes)
+                if (muxing) toFile(isVideo, bytes, info.presentationTimeUs, info.flags)
+                else if (early.size < 240) {
                     early.addLast(Triple(isVideo, bytes, MediaCodec.BufferInfo().apply { set(0, info.size, info.presentationTimeUs, info.flags) }))
                 } else if (isVideo) framesDropped++
             }
@@ -187,21 +201,67 @@ internal class RigIsoRecorder(
         bytes += size
     }
 
+    /** Encoder thread: hand one sample to the file thread, never waiting. A stalled disk drops (counted) and fails. */
+    private fun toFile(isVideo: Boolean, bytes: ByteArray, ptsUs: Long, flags: Int) {
+        if (failed) return
+        if (queuedBytes.get() + bytes.size > MAX_QUEUED) {
+            fileDrops++
+            fail(java.io.IOException("ISO file thread behind"))
+            return
+        }
+        queuedBytes.addAndGet(bytes.size.toLong())
+        counted(isVideo, bytes.size)
+        val key = flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+        fileHandler.post {
+            queuedBytes.addAndGet(-bytes.size.toLong())
+            val w = writer ?: return@post
+            try {
+                val data = if (isVideo) FragmentedIsoWriter.lengthPrefixed(FragmentedIsoWriter.annexB(java.nio.ByteBuffer.wrap(bytes))) { n ->
+                    val t = n[0].toInt() and 0x1f; t != 7 && t != 8 && t != 9
+                } else bytes
+                w.add(if (isVideo) 0 else 1, data, ptsUs, key)
+                fragments = w.fragments
+            } catch (e: Exception) {
+                // Disk full or an I/O fault: everything fsynced so far stays; the take ends as incomplete. Live goes on.
+                w.abandon(); writer = null
+                main { fail(e) }
+            }
+        }
+    }
+
+    private fun main(work: () -> Unit) = handler.post(work)
+
     private fun formatReady(isVideo: Boolean, format: MediaFormat) {
         try {
-            if (isVideo) videoTrack = muxer.addTrack(format) else audioTrack = muxer.addTrack(format)
+            if (isVideo) { videoFormat = format; videoTrack = 0 } else { audioFormat = format; audioTrack = 1 }
             if (videoTrack >= 0 && (audio == null || audioTrack >= 0) && !muxing) {
-                muxer.start(); muxing = true
-                // The first video sample in the file is a keyframe: earlier non-key video is dropped.
-                var keySeen = false
-                for ((v, bytes, info) in early) {
-                    if (v && !keySeen) { if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME == 0) continue; keySeen = true }
-                    muxer.writeSampleData(if (v) videoTrack else audioTrack, java.nio.ByteBuffer.wrap(bytes), info)
-                    counted(v, bytes.size)
+                val tracks = trackSpecs(checkNotNull(videoFormat), audioFormat)
+                val opened = java.util.concurrent.CountDownLatch(1)
+                var openError: Exception? = null
+                fileHandler.post {
+                    try { writer = FragmentedIsoWriter(file, tracks, captureStartUnixMs = captureStartUnixMs) }
+                    catch (e: Exception) { openError = e }
+                    opened.countDown()
                 }
+                opened.await(2, TimeUnit.SECONDS)
+                openError?.let { throw it }
+                muxing = true
+                // The writer starts at the first video keyframe; it refuses earlier non-key video itself.
+                for ((v, bytes, info) in early) toFile(v, bytes, info.presentationTimeUs, info.flags)
                 early.clear()
             }
         } catch (e: Exception) { fail(e) }
+    }
+
+    private fun trackSpecs(v: MediaFormat, a: MediaFormat?): List<FragmentedIsoWriter.TrackSpec> {
+        fun csd(f: MediaFormat, k: String): ByteArray = checkNotNull(f.getByteBuffer(k)).let { b -> ByteArray(b.remaining()).also { b.duplicate().get(it) } }
+        val sps = FragmentedIsoWriter.annexB(java.nio.ByteBuffer.wrap(csd(v, "csd-0"))).first()
+        val pps = FragmentedIsoWriter.annexB(java.nio.ByteBuffer.wrap(csd(v, "csd-1"))).first()
+        val list = mutableListOf(FragmentedIsoWriter.TrackSpec(FragmentedIsoWriter.Codec.Avc(FragmentedIsoWriter.avcC(sps, pps)),
+            90_000, width, height, rotation))
+        if (a != null) list += FragmentedIsoWriter.TrackSpec(FragmentedIsoWriter.Codec.Aac(csd(a, "csd-0"), LiveAudioEncoder.RATE, 1, audioBits),
+            LiveAudioEncoder.RATE)
+        return list
     }
 
     private inner class VideoCallback : MediaCodec.Callback() {
@@ -229,6 +289,11 @@ internal class RigIsoRecorder(
         videoEnded = true
         runCatching { video.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM) }.onFailure { videoDone.countDown() }
     }
+
+    companion object {
+        /** File-thread backlog limit: ~10 s at 5 Mb/s, ~1.4 s at 45 Mb/s. Beyond it the disk cannot keep up. */
+        const val MAX_QUEUED = 8L * 1024 * 1024
+    }
     private fun endAudio(index: Int) {
         val a = audio ?: return
         if (audioEnded) return
@@ -238,7 +303,7 @@ internal class RigIsoRecorder(
 
     /**
      * Ends the take: no more input, end-of-stream into both encoders, wait for them to drain (bounded), close the
-     * muxer. Returns true when the file was closed cleanly (moov written) with at least one video sample. Blocking:
+     * file. Returns true when the file was closed cleanly (last fragment fsynced) with at least one video sample. Blocking:
      * call off the rig and camera threads.
      */
     fun finish(timeoutMs: Long = 3_000): Boolean {
@@ -248,17 +313,27 @@ internal class RigIsoRecorder(
             freeAudio.removeFirstOrNull()?.let { endAudio(it) }
         }
         val drained = videoDone.await(timeoutMs, TimeUnit.MILLISECONDS) and audioDone.await(timeoutMs, TimeUnit.MILLISECONDS)
-        val closed = CountDownLatch(1)
-        var ok = false
+        val stopped = CountDownLatch(1)
         handler.post {
             runCatching { video.stop() }; runCatching { video.release() }
             runCatching { audio?.stop() }; runCatching { audio?.release() }
-            ok = muxing && videoSamples > 0 && runCatching { muxer.stop() }.isSuccess
-            runCatching { muxer.release() }
+            stopped.countDown()
+        }
+        stopped.await(timeoutMs, TimeUnit.MILLISECONDS)
+        thread.quitSafely()
+        // The file thread runs after every queued sample: the last fragment, fsynced.
+        val closed = CountDownLatch(1)
+        var ok = false
+        fileHandler.post {
+            val w = writer
+            ok = w != null && videoSamples > 0 && runCatching { w.close() }.isSuccess
+            if (w != null) fragments = w.fragments
+            writer = null
             closed.countDown()
         }
-        closed.await(timeoutMs, TimeUnit.MILLISECONDS)
-        thread.quitSafely()
+        // A slow disk may need longer than the encoders: the queue is at most MAX_QUEUED bytes.
+        closed.await(timeoutMs + 5_000, TimeUnit.MILLISECONDS)
+        fileThread.quitSafely()
         return ok && !failed && drained
     }
 }

@@ -134,6 +134,8 @@ class IsoClipStore(
             silent.regular() && !mic.exists() -> silent
             else -> return null
         }
+        // A fragmented take that ended on a fault (encoder error, disk full) keeps every whole fragment.
+        if (status != Status.COMPLETE && source.length() > 0) runCatching { IsoFragments.truncateToFragments(source) }
         val valid = source.length() > 0 && validator(source, source == mic)
         // Flush valid media on the I/O worker before making it playable or reclaiming inputs.
         // A reported sync error leaves the pending name for recovery, not an invalid clip.
