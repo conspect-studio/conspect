@@ -1016,7 +1016,7 @@ async fn a_foreign_take_during_the_wait_is_never_taken_back() {
     assert_eq!(status, StatusCode::CONFLICT, "{doc}");
     assert_eq!(doc["type"], "/problems/superseded");
     end_linger(&rig);
-    assert!(rig.state.cast_streams.slots().is_empty());
+    assert!(rig.state.cast_streams.slots().is_empty(), "a slot is left");
     assert_eq!(taken_back(&rig), 0);
     assert_eq!(rig.routing.bus("cast-1"), "src:secret-cam");
 }
@@ -1078,7 +1078,7 @@ async fn a_pending_foreign_take_defers_the_take_back() {
     show(&rig, "src:a", None);
     end_linger(&rig);
     assert_eq!(taken_back(&rig), 1, "it was refused: ours goes back");
-    assert!(rig.state.cast_streams.slots().is_empty());
+    assert!(rig.state.cast_streams.slots().is_empty(), "a slot is left");
 }
 
 /// Our own take is taken back while it is still in progress, and also when

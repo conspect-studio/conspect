@@ -2004,9 +2004,10 @@ impl multiview_engine::RailDriver<Nv12Image> for SlowRail {
 #[test]
 fn a_slow_source_keeps_opening_across_refused_takes() {
     let rail = Arc::new(SlowRail::default());
+    let driver: Arc<dyn multiview_engine::RailDriver<Nv12Image>> = Arc::<SlowRail>::clone(&rail);
     let manager = multiview_engine::DemandManager::new(
         multiview_engine::SourceRegistry::new(),
-        Arc::clone(&rail) as Arc<dyn multiview_engine::RailDriver<Nv12Image>>,
+        driver,
         multiview_engine::DemandConfig::default(),
     );
     manager.start();
