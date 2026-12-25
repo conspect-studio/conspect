@@ -277,7 +277,7 @@ impl DeviceSigner for TestSigner {
 type Backend = (
     std::net::SocketAddr,
     tokio::sync::mpsc::Receiver<String>,
-    tokio::sync::oneshot::Receiver<Option<String>>,
+    tokio::sync::oneshot::Receiver<Option<i64>>,
 );
 
 /// A fake backend hub on `[::1]`: records the proof header and every text frame,
@@ -289,18 +289,43 @@ async fn fake_backend() -> Backend {
     let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (seen_tx, seen_rx) = tokio::sync::mpsc::channel::<String>(16);
-    let (pop_tx, pop_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let (pop_tx, pop_rx) = tokio::sync::oneshot::channel::<Option<i64>>();
     tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut pop_tx = Some(pop_tx);
         let cb =
             |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
              res: tokio_tungstenite::tungstenite::handshake::server::Response| {
-                let pop = req
-                    .headers()
-                    .get("Conspect-Device-PoP")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
+                // Verify as the Worker does: the proof over GET, the URL the
+                // server sees (`http://<Host><path?query>`), the empty body, the
+                // binding id and the nonce from the query.
+                let header = |name: &str| {
+                    req.headers()
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                };
+                let host = header("host").unwrap_or_default();
+                let htu = format!("http://{host}{}", req.uri());
+                let nonce = req
+                    .uri()
+                    .query()
+                    .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("nonce=")))
+                    .unwrap_or_default()
+                    .to_owned();
+                let pop = header("Conspect-Device-PoP").and_then(|proof| {
+                    multiview_licence::device_pop::verify_pop_header(
+                        &TestSigner(SigningKey::from_bytes(&[7; 32])).public_key_raw(),
+                        &proof,
+                        &multiview_licence::device_pop::PopRequest {
+                            htm: req.method().as_str(),
+                            htu: &htu,
+                            body: b"",
+                            instance_id: "bnd_1",
+                            nonce_hex: &nonce,
+                        },
+                    )
+                });
                 if let Some(tx) = pop_tx.take() {
                     let _ = tx.send(pop);
                 }
@@ -371,8 +396,8 @@ async fn the_loop_reports_capabilities_then_applies_and_acks_the_revoke_sync() {
         .unwrap()
         .unwrap();
     assert!(
-        pop.is_some_and(|p| !p.is_empty()),
-        "the upgrade carries the device proof"
+        pop.is_some(),
+        "the upgrade carries a device proof the backend's verifier accepts"
     );
     let first: Value = serde_json::from_str(
         &tokio::time::timeout(Duration::from_secs(10), seen_rx.recv())

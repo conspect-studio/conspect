@@ -389,7 +389,7 @@ pub struct Uplink {
 
 impl Uplink {
     fn proof(&self, htm: &str, htu: &str, nonce: &str) -> Result<String, String> {
-        multiview_licence::heartbeat::pop_header_value(
+        multiview_licence::device_pop::pop_header_value(
             self.signer.as_ref(),
             htm,
             htu,
