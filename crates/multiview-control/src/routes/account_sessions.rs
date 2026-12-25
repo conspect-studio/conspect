@@ -142,6 +142,53 @@ pub(crate) async fn list(State(state): State<AppState>, principal: Principal) ->
         .into_response()
 }
 
+/// The engine's account-grant health for the operator (decisions D1, D3).
+#[derive(serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub(crate) struct AccountStatus {
+    /// Whether account grants are configured.
+    enabled: bool,
+    /// Where the session store was restored from at start.
+    store: crate::account_grant::StoreStatus,
+    /// The engine clock against the backend's, when measured.
+    #[serde(rename = "clockSkew")]
+    clock_skew: Option<crate::account_grant::ClockSkew>,
+    /// Whether the backend confirmed this engine's revokes recently.
+    #[serde(rename = "authorisationRefreshed")]
+    authorisation_refreshed: bool,
+}
+
+/// `GET /api/v1/account/status` — account-grant health (Admin).
+#[cfg_attr(
+    feature = "openapi",
+    utoipa::path(
+        get,
+        path = "/api/v1/account/status",
+        tag = "account",
+        responses(
+            (status = 200, description = "Store restore source, clock skew, refresh state.", body = AccountStatus),
+            (status = 401, description = "No API key.", body = crate::problem::Problem),
+            (status = 403, description = "Not an Admin key.", body = crate::problem::Problem),
+        ),
+    )
+)]
+pub(crate) async fn status(State(state): State<AppState>, principal: Principal) -> Response {
+    if let Err(err) = principal.role.require(Action::Administer) {
+        return err.into_response();
+    }
+    let g = &state.account_grants;
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(AccountStatus {
+            enabled: g.enabled(),
+            store: g.store_status(),
+            clock_skew: g.clock_skew(),
+            authorisation_refreshed: g.authorisation_refreshed(std::time::SystemTime::now()),
+        }),
+    )
+        .into_response()
+}
+
 /// `DELETE /api/v1/account/sessions/{session_id}` — end a session.
 #[cfg_attr(
     feature = "openapi",

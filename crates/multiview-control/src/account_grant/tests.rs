@@ -1130,3 +1130,31 @@ fn with_no_readable_generation_the_store_starts_empty_and_waits_for_a_full_sync(
     r.revoke_sync_complete(now());
     assert!(r.redeem_at(&sign(&claims()), now(), t0).is_ok());
 }
+
+/// Decision D3: the backend's clock (its HTTP `Date`) against ours; more than
+/// [`CLOCK_SKEW_WARN`] apart is flagged for the operator.
+#[test]
+fn clock_skew_is_measured_and_flagged_beyond_thirty_seconds() {
+    let s = store();
+    assert_eq!(s.clock_skew(), None);
+    let server = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+    assert_eq!(server, from_unix(784_111_777));
+    s.note_backend_time(server, server + Duration::from_secs(12));
+    assert_eq!(
+        s.clock_skew(),
+        Some(ClockSkew {
+            seconds: 12,
+            warning: false
+        })
+    );
+    s.note_backend_time(server, server - Duration::from_secs(45));
+    assert_eq!(
+        s.clock_skew(),
+        Some(ClockSkew {
+            seconds: -45,
+            warning: true
+        })
+    );
+    assert!(parse_http_date("not a date").is_none());
+    assert!(parse_http_date(&"x".repeat(200)).is_none());
+}

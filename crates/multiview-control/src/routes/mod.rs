@@ -1940,6 +1940,7 @@ pub fn signalling_router() -> Router<AppState> {
             "/account/sessions",
             post(account_sessions::open).get(account_sessions::list),
         )
+        .route("/account/status", get(account_sessions::status))
         .route(
             "/account/sessions/{session_id}",
             axum::routing::delete(account_sessions::close),

@@ -353,16 +353,33 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// A fetched challenge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Challenge {
+    /// The single-use nonce the proof binds.
+    pub nonce: String,
+    /// The backend's clock (its HTTP `Date`), when sent (decision D3).
+    pub server_date: Option<SystemTime>,
+}
+
 /// The network seam: fetch a challenge nonce.
 pub trait Challenger: Send + Sync {
-    /// GET the challenge URL and return its `nonce`.
+    /// GET the challenge URL and return its `nonce` and the backend's `Date`.
     ///
     /// # Errors
     /// A transport or decoding failure (a short text, no secrets).
     fn challenge(
         &self,
         url: String,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Challenge, String>> + Send + '_>>;
+}
+
+/// Record the backend's clock against the engine's (decision D3): the skew is
+/// shown to the operator and warned beyond 30 s. No `Date`: nothing changes.
+pub fn note_challenge_time(grants: &AccountGrants, server_date: Option<SystemTime>) {
+    if let Some(server) = server_date {
+        grants.note_backend_time(server, SystemTime::now());
+    }
 }
 
 /// The production challenger: an async rustls client (never a blocking client,
@@ -405,7 +422,7 @@ impl Challenger for HttpChallenger {
     fn challenge(
         &self,
         url: String,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Challenge, String>> + Send + '_>>
     {
         Box::pin(async move {
             let res = self
@@ -417,8 +434,16 @@ impl Challenger for HttpChallenger {
             if !res.status().is_success() {
                 return Err(format!("challenge status {}", res.status().as_u16()));
             }
+            let server_date = res
+                .headers()
+                .get(reqwest::header::DATE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(multiview_control::account_grant::parse_http_date);
             let body = res.bytes().await.map_err(|e| e.without_url().to_string())?;
-            nonce_of(&body)
+            Ok(Challenge {
+                nonce: nonce_of(&body)?,
+                server_date,
+            })
         })
     }
 }
@@ -487,12 +512,13 @@ impl Uplink {
         use futures_util::{SinkExt as _, StreamExt as _};
         use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 
-        let nonce = tokio::time::timeout(
+        let Challenge { nonce, server_date } = tokio::time::timeout(
             DIAL_TIMEOUT,
             self.challenger.challenge(self.settings.challenge_url()),
         )
         .await
         .map_err(|_| "challenge timed out".to_owned())??;
+        note_challenge_time(&self.grants, server_date);
         let https = self.settings.link_url(&nonce);
         // Never send the proof in plaintext over a network (finding 4).
         api_transport(&https)?;
@@ -565,12 +591,14 @@ impl Uplink {
     }
 
     async fn reauth_frame(&self) -> Result<String, String> {
-        let nonce = tokio::time::timeout(
+        let Challenge { nonce, server_date } = tokio::time::timeout(
             DIAL_TIMEOUT,
             self.challenger.challenge(self.settings.challenge_url()),
         )
         .await
         .map_err(|_| "reauth challenge timed out".to_owned())??;
+        // Re-measured every REAUTH_EVERY, so a drifting clock shows up.
+        note_challenge_time(&self.grants, server_date);
         let pop = self.proof(
             multiview_licence::device_pop::DeviceLinkTarget::Reauth {
                 device_id: &self.settings.device_id,
@@ -613,6 +641,9 @@ pub const PUBLIC_BASE_URL_ENV: &str = "MULTIVIEW_PUBLIC_BASE_URL";
 /// Env: `1` runs the uplink (off by default).
 pub const UPLINK_ENV: &str = "MULTIVIEW_UPLINK";
 /// How often expired grace sessions are swept.
+/// The advisory lock file in the licence directory (decision D4).
+const LOCK_FILE: &str = "account-sessions.lock";
+
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// The persisted session store's file name in the lease directory.
 const STORE_FILE: &str = "account-sessions.json";
@@ -621,10 +652,47 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// An advisory, non-blocking exclusive lock on the licence directory's
+/// account-session state (decision D4): two engine processes sharing one
+/// directory would overwrite each other's session store and both answer for
+/// the same engine. Released when dropped (or the process ends).
+#[derive(Debug)]
+pub struct DirLock(#[allow(dead_code)] std::fs::File);
+
+impl DirLock {
+    /// Take the lock in `dir` (`account-sessions.lock`, created `0600`).
+    ///
+    /// # Errors
+    /// Another process holds it, or the lock file cannot be opened.
+    pub fn acquire(dir: &std::path::Path) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let path = dir.join(LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+            |e| {
+                format!(
+                    "another engine process holds {} (two engines on one licence \
+                     directory?): {e}",
+                    path.display()
+                )
+            },
+        )?;
+        Ok(Self(file))
+    }
+}
+
 /// The handles the server keeps alive; dropping it stops the uplink and the sweep.
 pub struct Running {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stop: tokio::sync::watch::Sender<bool>,
+    _lock: DirLock,
 }
 
 impl Drop for Running {
@@ -676,6 +744,18 @@ pub fn install(
         keys,
     };
     let lease_dir = crate::licence::lease_dir_from_env();
+    // Decision D4: a second engine on the same licence directory is detected
+    // and leaves account grants off (the first keeps serving), loudly.
+    let lock = match std::fs::create_dir_all(&lease_dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| DirLock::acquire(&lease_dir))
+    {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(%err, "account grants OFF: the licence directory is not ours alone");
+            return (state, None);
+        }
+    };
     let grants = match AccountGrants::persistent(trust, lease_dir.join(STORE_FILE)) {
         Ok(g) => Arc::new(g),
         Err(err) => {
@@ -745,7 +825,14 @@ pub fn install(
             }
         },
     }
-    (state, Some(Running { tasks, stop }))
+    (
+        state,
+        Some(Running {
+            tasks,
+            stop,
+            _lock: lock,
+        }),
+    )
 }
 
 #[cfg(test)]

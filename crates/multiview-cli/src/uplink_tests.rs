@@ -257,9 +257,14 @@ impl Challenger for FixedChallenger {
     fn challenge(
         &self,
         _url: String,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Challenge, String>> + Send + '_>>
     {
-        Box::pin(async { Ok("00112233445566778899aabbccddeeff".repeat(2)) })
+        Box::pin(async {
+            Ok(Challenge {
+                nonce: "00112233445566778899aabbccddeeff".repeat(2),
+                server_date: None,
+            })
+        })
     }
 }
 
@@ -454,19 +459,24 @@ async fn the_http_challenger_works_inside_the_runtime() {
         );
         let body = r#"{"nonce":"abc123","expiresAtMs":1}"#;
         let res = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
         tcp.write_all(res.as_bytes()).await.unwrap();
     });
     let challenger = HttpChallenger::new(Transport::PlainLoopback).unwrap();
-    let nonce = challenger
+    let challenge = challenger
         .challenge(format!(
             "http://[::1]:{port}/v0/devices/mch_1/link/challenge?orgId=org_1"
         ))
         .await
         .unwrap();
-    assert_eq!(nonce, "abc123");
+    assert_eq!(challenge.nonce, "abc123");
+    // Decision D3: the backend's clock comes with it.
+    assert_eq!(
+        challenge.server_date,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777))
+    );
 }
 
 /// The default configuration: without `MULTIVIEW_ACCOUNT_GRANT_KEYS` nothing is
@@ -585,4 +595,30 @@ fn only_stored_revokes_are_acknowledged() {
     // A page with an unstored id does not complete the sync: the engine is not
     // shown as refreshed until the backend's resend is stored.
     assert!(!grants.authorisation_refreshed(SystemTime::now()));
+}
+
+/// Decision D3: each challenge's `Date` is compared with the engine clock and
+/// recorded on the grant store (shown on GET /api/v1/account/status).
+#[tokio::test]
+async fn the_challenge_date_is_recorded_as_clock_skew() {
+    let grants = Arc::new(AccountGrants::new(trust()));
+    let server = SystemTime::now() - Duration::from_secs(90);
+    note_challenge_time(&grants, Some(server));
+    let skew = grants.clock_skew().unwrap();
+    assert!(skew.warning);
+    assert!((89..=92).contains(&skew.seconds), "{skew:?}");
+    note_challenge_time(&grants, None);
+    assert_eq!(grants.clock_skew(), Some(skew), "no Date: unchanged");
+}
+
+/// Decision D4: a second process on the same licence directory is detected
+/// (an advisory lock) and does not open the shared session store.
+#[test]
+fn a_second_owner_of_the_licence_directory_is_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = DirLock::acquire(dir.path()).unwrap();
+    let second = DirLock::acquire(dir.path()).unwrap_err();
+    assert!(second.contains("another engine process"), "{second}");
+    drop(first);
+    assert!(DirLock::acquire(dir.path()).is_ok(), "released on drop");
 }

@@ -425,6 +425,31 @@ pub struct RevokeOutcome {
     pub stored: Vec<String>,
 }
 
+/// Beyond this the engine's clock and the backend's disagree enough to matter
+/// (a grant's 60 s redeem window, `iat` skew): flagged to the operator (D3).
+pub const CLOCK_SKEW_WARN: Duration = Duration::from_secs(30);
+
+/// The engine clock minus the backend's, last measured (decision D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ClockSkew {
+    /// Engine clock minus backend clock, seconds (positive: engine ahead).
+    pub seconds: i64,
+    /// Whether it exceeds [`CLOCK_SKEW_WARN`].
+    pub warning: bool,
+}
+
+/// Parse an HTTP `Date` header (RFC 9110 IMF-fixdate). Bounded; `None` when
+/// malformed.
+#[must_use]
+pub fn parse_http_date(value: &str) -> Option<SystemTime> {
+    if value.len() > 64 {
+        return None;
+    }
+    let t = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    u64::try_from(t.timestamp()).ok().map(from_unix)
+}
+
 /// Where the session store was restored from at start (decision D1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -509,6 +534,7 @@ pub struct AccountGrants {
     /// Serialises file writes (a later snapshot never loses to an older one).
     write_lock: Mutex<()>,
     store_status: StoreStatus,
+    clock_skew: Mutex<Option<ClockSkew>>,
 }
 
 impl std::fmt::Debug for AccountGrants {
@@ -567,6 +593,7 @@ impl AccountGrants {
                 restored_from: StoreSource::Memory,
                 damaged_copy: None,
             },
+            clock_skew: Mutex::new(None),
         }
     }
 
@@ -644,6 +671,36 @@ impl AccountGrants {
         s.store_status = status;
         s.store_path = Some(path);
         Ok(s)
+    }
+
+    /// Record the backend's time (`server`, from its HTTP `Date`) against the
+    /// engine's (`local`, when the response arrived). Warns beyond
+    /// [`CLOCK_SKEW_WARN`] (decision D3).
+    pub fn note_backend_time(&self, server: SystemTime, local: SystemTime) {
+        let secs = |t: SystemTime| i64::try_from(to_unix(t)).unwrap_or(i64::MAX);
+        let seconds = secs(local).saturating_sub(secs(server));
+        let warning = seconds.unsigned_abs() > CLOCK_SKEW_WARN.as_secs();
+        if warning {
+            tracing::warn!(
+                skew_seconds = seconds,
+                "the engine clock differs from the Conspect backend by more than {}s: \
+                 grants may be refused (fix the time sync)",
+                CLOCK_SKEW_WARN.as_secs()
+            );
+        }
+        *self
+            .clock_skew
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(ClockSkew { seconds, warning });
+    }
+
+    /// The last measured clock skew against the backend (decision D3).
+    #[must_use]
+    pub fn clock_skew(&self) -> Option<ClockSkew> {
+        *self
+            .clock_skew
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The session store's start-up state (decision D1), for the operator.

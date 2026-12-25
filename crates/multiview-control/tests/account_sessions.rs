@@ -743,3 +743,30 @@ async fn whep_delete_with_the_session_token_and_dead_legs_detach_once() {
     assert_eq!(w.moq.fenced.load(Ordering::SeqCst), 1);
     assert!(!w.grants.sessions()[0].connected);
 }
+
+/// Decisions D1/D3: the operator sees the store's restore source, the clock
+/// skew and the refresh state (Admin only).
+#[tokio::test]
+async fn account_status_is_admin_and_reports_store_and_clock() {
+    let w = world(true);
+    let denied = send(
+        &w.router,
+        req("GET", "/api/v1/account/status", Some(OPERATOR_TOKEN), None),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let now = SystemTime::now();
+    w.grants
+        .note_backend_time(now - Duration::from_secs(40), now);
+    let ok = send(
+        &w.router,
+        req("GET", "/api/v1/account/status", Some(ADMIN_TOKEN), None),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = body_json(ok).await;
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["store"]["restoredFrom"], "memory");
+    assert_eq!(body["clockSkew"]["seconds"], 40);
+    assert_eq!(body["clockSkew"]["warning"], true);
+}
