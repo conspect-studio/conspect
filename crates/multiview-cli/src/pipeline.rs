@@ -1881,6 +1881,8 @@ segment_ms = 1000
             moq_ingest: std::sync::Arc::new(multiview_moq::ingest::IngestHub::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "webrtc-native")]
+            webrtc_registry: crate::webrtc_ingest::WhipRegistry::new(),
         };
 
         let (placement, slot) = spawner.decode_placement_for("live1");
@@ -2004,6 +2006,8 @@ segment_ms = 1000
             moq_ingest: std::sync::Arc::new(multiview_moq::ingest::IngestHub::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "webrtc-native")]
+            webrtc_registry: crate::webrtc_ingest::WhipRegistry::new(),
         };
 
         let source: multiview_config::Source = serde_json::from_value(serde_json::json!({
@@ -5440,6 +5444,8 @@ impl Pipeline {
             load_source: crate::system_metrics::default_load_source(),
             #[cfg(feature = "moq-output")]
             moq_ingest: Arc::clone(&self.moq_ingest),
+            #[cfg(feature = "webrtc-native")]
+            webrtc_registry: self.webrtc_registry.clone(),
         }
     }
 
@@ -13988,6 +13994,10 @@ struct LiveIngestSpawner {
     /// can publish before the source is routed.
     #[cfg(feature = "moq-output")]
     moq_ingest: Arc<multiview_moq::ingest::IngestHub>,
+    /// The run's WHIP publisher rendezvous, stamped on a live-planned
+    /// `webrtc` source exactly as boot stamps it.
+    #[cfg(feature = "webrtc-native")]
+    webrtc_registry: crate::webrtc_ingest::WhipRegistry,
 }
 
 #[cfg(feature = "overlay")]
@@ -14151,8 +14161,10 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
         let produced = self.spawn_video(&source, store, registry, lifecycle, None);
         // A push kind's audio rides its video receive: `spawn_video` joined
         // its store to the bus already.
-        let rides_video =
-            cfg!(feature = "moq-output") && matches!(source.kind, SourceKind::Moq { .. });
+        let rides_video = (cfg!(feature = "moq-output")
+            && matches!(source.kind, SourceKind::Moq { .. }))
+            || (cfg!(feature = "webrtc-native")
+                && matches!(source.kind, SourceKind::Webrtc { .. }));
         if let Some(handle) = audio.filter(|_| !rides_video) {
             let audio_store = produced.as_ref().and_then(|p| {
                 spawn_live_audio(&source, &p.stop, registry, lifecycle, anchor_floor)
@@ -14341,6 +14353,18 @@ impl LiveIngestSpawner {
         plan.output_origin = Arc::clone(&self.output_origin);
         plan.display = decode_follows_layout(&source.kind).then(|| self.display.clone());
         plan.lifecycle = lifecycle;
+        #[cfg(feature = "webrtc-native")]
+        if let SourceLocation::Webrtc { audio } = &plan.location {
+            // The boot stamping's live twin (item 7).
+            plan.webrtc_registry = Some(self.webrtc_registry.clone());
+            if let Some(route) = self.audio_route.load().filter(|_| *audio) {
+                let store = crate::audio::new_store();
+                route.allow_unrouted_unity(&source.id);
+                if route.set_source_audio(&source.id, Some(Arc::clone(&store))) {
+                    plan.webrtc_audio_store = Some(store);
+                }
+            }
+        }
         #[cfg(feature = "moq-output")]
         if let SourceLocation::Moq { audio } = &plan.location {
             // The boot stamping's live twin: the hub, and (accepting audio,
