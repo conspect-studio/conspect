@@ -16,6 +16,7 @@ An earlier version of this note asked for an epoch identity shared by both rails
 - **Delay.** A picture anchor's `output time - raw time`, minus that, is how long after reaching the live edge the picture shows. For the right epoch it is about the same from one picture to the next (prebuffer plus jitter hold). For another ad on the same clock it is off by the time between the two ads.
 - **Choice.** An anchor goes with the epoch whose delay is within 9 s of the previous picture's. Of epochs that fit alike, the one that holds the raw time wins, or else the one nearest to it: the programme's clock runs on through a break, so both sides of it fit, and the audio just after the break can be missing.
 - **Stalls.** When none fits but the picture is further on the same clock than the one before it, the feed stalled and carries on: it stays with that epoch. An ad that starts the clock again is not further on.
+- **Later.** When none fits because the picture shows much later than the one before it, as after a slow reconnect, it goes with the newest epoch if that one holds its raw time and no earlier picture went with it, and audio is still arriving. Otherwise it may be the picture of the next ad, whose audio is still to come.
 - **Waiting.** Otherwise, when none fits, the audio is still to come and the anchor maps nothing for now. After 10 s it falls back to raw time, as before, but only to an epoch within two minutes: audio that opens again inside a break knows only the programme's picture, which is on another clock.
 - **Keeping.** An anchor keeps its epoch as soon as that epoch holds its raw time, and in any case once its picture has been on for 10 s. So the next ad does not take it over, and an old picture never maps the audio of a later ad.
 - **Splices.** A backwards jump of more than 8 s starts an epoch (it was 10 s), so 10 s ads are told apart.
@@ -24,6 +25,7 @@ Limits:
 
 - Two ads on the same clock that start less than about 9 s apart cannot be told apart. An ad that restarts its clock less than 8 s after the last one is not seen as a splice at all.
 - A delay under 2 s was measured on audio that arrived late, as after an audio reconnect. It is not used for the next picture.
+- A picture that skipped a whole ad, with the audio of the next one still to come, can be taken for a late picture of the skipped ad.
 - The first picture of a connection has nothing to compare with, and goes by raw time and the shortest believable delay.
 
 This runs on the audio placement thread, on at most 128 anchors and 16 epochs. The output clock is not involved.
