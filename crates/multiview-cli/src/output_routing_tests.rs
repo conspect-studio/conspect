@@ -8188,6 +8188,32 @@ fn a_take_of_a_late_but_composing_layout_applies() {
     }
 }
 
+/// #745: an aux thread that stopped (wedged) is refused also when its last
+/// picture is recent: only a picture of a tick since the take began counts.
+#[test]
+fn a_take_of_a_layout_that_just_froze_is_refused() {
+    for age in [2, 5, 10] {
+        let mut x = harness(3, 6, None);
+        let l1 = layout_bus("L1");
+        let mut t = on_layout(&mut x, &l1);
+        for _ in 1..age {
+            t += 1;
+            x.tick(t);
+        }
+        x.h.try_take(take("frozen", 2, l1.clone())).unwrap();
+        for _ in 0..=TAKE_PRIME_DEADLINE_TICKS + 1 {
+            t += 1;
+            x.tick(t);
+        }
+        assert_eq!(
+            x.results(),
+            vec![TakeResult::Refused(RefuseReason::FeedNotFresh)],
+            "age {age}"
+        );
+        assert_eq!(x.d.binding_video_key(2), Some(0), "stays on Program");
+    }
+}
+
 /// #745: the aux thread skips ticks, the outputs never do. A layout published
 /// only every third tick still gives its output one window per tick, before,
 /// across and after the move, and Program is untouched.
@@ -8314,6 +8340,129 @@ fn a_lingering_layout_is_not_composed_until_it_is_taken_again() {
         .collect();
     assert!(pts.windows(2).all(|w| w[1] == w[0] + 1), "{pts:?}");
     program_is_contiguous(&x, t);
+}
+
+/// A live encoder whose submitted pictures can be read back (a formatted tap).
+struct TapEnc {
+    inner: FakeEnc,
+    meter: Arc<FormattedMeter>,
+}
+
+impl VideoEncodeWorker for TapEnc {
+    fn encode(&mut self, item: BakedTick) -> Result<Vec<EncodedPacket>, PipelineError> {
+        self.meter.record(&item);
+        self.inner.encode(item)
+    }
+    fn reorder_bound(&self) -> ReorderBound {
+        self.inner.reorder_bound()
+    }
+    fn finish(&mut self) -> Result<Vec<EncodedPacket>, PipelineError> {
+        self.inner.finish()
+    }
+    fn force_keyframe(&mut self) {
+        self.inner.force_keyframe();
+    }
+}
+
+impl LiveEncoder for TapEnc {
+    fn formatted_tap(&self) -> FormattedTap {
+        FormattedTap::new(&self.meter)
+    }
+    fn start_at(&mut self, t0: u64) {
+        self.inner.start_at(t0);
+    }
+    fn time_base(&self) -> Rational {
+        self.inner.time_base()
+    }
+    fn move_gate(&self) -> MoveGate {
+        self.inner.move_gate()
+    }
+}
+
+/// #745: an idle feed starves no delayed reader. A reader is bound to the
+/// output it was opened on: when that output leaves the encoder, the return
+/// cell is retired and the reader gives nothing, before the feed goes idle.
+#[test]
+fn no_formatted_reader_outlives_the_output_that_left_its_encoder() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let open: OpenFn = Box::new(|_| {
+        let enc: Box<dyn LiveEncoder> = Box::new(TapEnc {
+            inner: FakeEnc {
+                forced: false,
+                encoded: Arc::default(),
+            },
+            meter: Arc::default(),
+        });
+        Ok(enc)
+    });
+    let mut x = harness(2, 6, Some(open));
+    let PictureBus::Layout(mut wall) = layout_bus("wall") else {
+        panic!("layout fixture")
+    };
+    let body = Arc::get_mut(&mut wall.body).unwrap();
+    body.layout.cells[0].source = None;
+    body.cell_indices.insert("empty".into(), 0);
+    let bus = PictureBus::Layout(wall);
+    let mut t = on_layout(&mut x, &bus);
+    x.h.try_take(take("cam", 0, src())).unwrap();
+    let mut run = |x: &mut Harness, ticks: u64| {
+        for _ in 0..ticks {
+            t += 1;
+            x.tick_layouts(t, std::slice::from_ref(&bus));
+        }
+        t
+    };
+    let now = run(&mut x, 40);
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    let (_keys, epoch) = return_authority();
+    let format = PictureFormat {
+        width: 16,
+        height: 16,
+        color: CanvasColor::default().output_tag(),
+        alpha: false,
+    };
+    let reviewed = x.h.snapshot();
+    let lease =
+        x.h.try_formatted_return(
+            &reviewed,
+            FormattedReturn {
+                epoch,
+                upstream: 0,
+                source: "cam",
+                destination: 1,
+                layout: "wall",
+                cell: "empty",
+                format,
+                delay: 2,
+                budget: usize::MAX,
+                window: now..now + 1_000,
+            },
+        )
+        .unwrap();
+    let reader = reviewed.outputs[0]
+        .formatted
+        .subscribe_delay(format, 2, usize::MAX)
+        .unwrap();
+    let now = run(&mut x, 10);
+    assert!(lease.applied_tick().is_some());
+    let PictureBus::Layout(active) = x.r.outputs[1].bus.clone() else {
+        panic!("layout fixture")
+    };
+    assert!(active.delayed_picture(0, now, &[]).is_some(), "on air");
+    assert!(reader.at(now).is_some());
+    x.h.try_take(take("away", 0, PictureBus::Program)).unwrap();
+    let idle = |x: &Harness| x.r.health.get(&(src(), None)).is_some_and(|h| h.idle);
+    for _ in 0..60 {
+        let now = run(&mut x, 1);
+        if idle(&x) {
+            assert!(lease.finished(), "the return is retired first");
+            for at in now..now + 3 {
+                assert!(active.delayed_picture(0, at, &[]).is_none());
+                assert!(reader.at(at).is_none(), "nothing to starve");
+            }
+        }
+    }
+    assert!(idle(&x), "the encoder lingers");
 }
 
 /// #745: a layout that reads its own history is composed during its linger too:

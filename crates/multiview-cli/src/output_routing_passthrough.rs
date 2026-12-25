@@ -1119,6 +1119,18 @@ impl OutputRouter {
     /// the principal that patched the output.
     #[allow(clippy::too_many_lines)]
     // reason: one bridge state machine (open, warm, move, reuse, admission).
+    /// Whether a passthrough output may take `feed` as its picture bridge. That
+    /// move has no fresh gate, so the feed must be composed all the time.
+    pub(super) fn may_bridge(&self, feed: &super::FeedKey) -> bool {
+        let PictureBus::Source(id) = &feed.0 else {
+            return false;
+        };
+        self.pass
+            .candidates
+            .iter()
+            .any(|c| c.source == *id && self.feed_key(c.output, &feed.0) == *feed)
+    }
+
     fn advance_bridge(&mut self, pos: usize, tick: u64, dispatcher: &mut RenditionDispatcher) {
         let Some(c) = self.pass.candidates.get(pos) else {
             return;

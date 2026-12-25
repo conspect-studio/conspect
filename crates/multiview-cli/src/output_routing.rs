@@ -4356,23 +4356,40 @@ impl OutputRouter {
         self.cfg.gop.saturating_add(3)
     }
 
+    /// The tick and the age of the feed's newest picture.
+    fn slot_age(&self, feed: &FeedKey, tick: u64) -> Option<(u64, u64)> {
+        let frame = self.feeds.get(feed)?.slot.latest.load()?;
+        Some((frame.tick, tick.checked_sub(frame.tick)?))
+    }
+
     fn slot_fresh(&self, feed: &FeedKey, tick: u64) -> bool {
         // A halved aux cadence (§7 back-off) composes every second tick: a
         // picture one tick older is still on time.
-        let lag = match feed.0 {
-            // Its picture can still be that of the selection before.
-            PictureBus::Preview if self.aux.halved.load(Ordering::Relaxed) => 2,
-            PictureBus::Preview => 1,
-            _ => TAKE_FRESH_LAG_TICKS,
+        let lag = if self.aux.halved.load(Ordering::Relaxed) {
+            2
+        } else {
+            1
         };
-        self.feeds
-            .get(feed)
-            .and_then(|f| f.slot.latest.load())
-            .is_some_and(|frame| frame.tick <= tick && tick - frame.tick <= lag)
+        self.slot_age(feed, tick).is_some_and(|(_, age)| age <= lag)
     }
 
-    fn feed_fresh(&self, feed: &FeedKey, tick: u64, pts: MediaTime) -> bool {
+    /// Whether the feed composes, only late (#745): its picture is of a tick
+    /// since the take began. The last picture of an aux thread that stopped
+    /// never is, however recent. Not for Preview: a late picture there can be
+    /// of the selection before.
+    fn slot_late(&self, feed: &FeedKey, tick: u64, started: u64) -> bool {
+        feed.0 != PictureBus::Preview
+            && self
+                .slot_age(feed, tick)
+                .is_some_and(|(of, age)| of >= started && age <= TAKE_FRESH_LAG_TICKS)
+    }
+
+    fn feed_fresh(&self, feed: &FeedKey, tick: u64, pts: MediaTime, started: u64) -> bool {
         let bus = &feed.0;
+        let composing = || {
+            !self.aux.failed.load(Ordering::Acquire)
+                && (self.slot_fresh(feed, tick) || self.slot_late(feed, tick, started))
+        };
         let source: Option<Arc<str>> = match bus {
             // Program and Clean are always fresh (§4.5): both come from the
             // bake consumer's own Program canvas.
@@ -4383,13 +4400,13 @@ impl OutputRouter {
             // A layout is fresh once its canvas is composing: a dead cell
             // shows its slate, so a layout never waits on one source.
             PictureBus::Layout(_) => {
-                return !self.aux.failed.load(Ordering::Acquire) && self.slot_fresh(feed, tick);
+                return composing();
             }
         };
         let live = source
             .and_then(|id| (self.aux.stores)(&id))
             .is_some_and(|store: Arc<TileStore<Nv12Image>>| store.state_at(pts).is_live());
-        live && !self.aux.failed.load(Ordering::Acquire) && self.slot_fresh(feed, tick)
+        live && composing()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4543,7 +4560,7 @@ impl OutputRouter {
                         continue;
                     }
                     let feed = self.feed_key(index, &bus);
-                    if !self.feed_fresh(&feed, tick, pts) {
+                    if !self.feed_fresh(&feed, tick, pts, started) {
                         if tick.saturating_sub(started) >= TAKE_PRIME_DEADLINE_TICKS {
                             self.refuse_pending(
                                 index,
@@ -5136,7 +5153,9 @@ impl OutputRouter {
     /// Mark each aux feed read only by lingering encoders as idle; `true` when
     /// a mark changed. Its encoder stays open on its last picture and its
     /// sources stay up, so a take adopts it at +0 encoders after one pass.
-    /// A layout with history goes on: a pause would be a gap in it.
+    /// A layout with history goes on: a pause would be a gap in it. So does
+    /// the picture a passthrough output may move back to without a fresh gate.
+    /// A formatted reader needs no exception: it ends with its output's move.
     fn sync_idle(&mut self, wanted: &[FeedKey]) -> bool {
         let mut changed = false;
         for key in wanted.iter().filter(|(bus, _)| aux_composed(bus)) {
@@ -5152,7 +5171,7 @@ impl OutputRouter {
                 });
             let history =
                 |f: &AuxFeed| matches!(&f.bus, PictureBus::Layout(l) if l.has_private_history());
-            let idle = !used && !self.feeds.get(key).is_some_and(history);
+            let idle = !used && !self.may_bridge(key) && !self.feeds.get(key).is_some_and(history);
             let health = self.health.entry(key.clone()).or_default();
             if health.idle == idle {
                 continue;
