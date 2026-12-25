@@ -214,6 +214,10 @@ impl WhepOutputProvider for CliWhepProvider {
             .map(|id| self.handle.live_viewer_count(id))
             .sum()
     }
+
+    fn is_live(&self, output_id: &str, session_id: &str) -> bool {
+        self.handle.is_live(output_id, session_id)
+    }
 }
 
 /// Whether the config (via the egress `registry`) has any WHEP-serve output (so

@@ -1,6 +1,6 @@
 # ADR-I007: CONSPECT-3 device proof-of-possession (PoP) on the heartbeat client
 
-- **Status:** Accepted
+- **Status:** Accepted; amended 2026-12-25 (see [Amendment](#amendment-2026-12-25-the-backends-pop-wire-uplink-only-for-now))
 - **Area:** Implementation build-out
 - **Date:** 2026-06-17
 - **Source:** operator (Conspect API v0.9.0 is now **enforcing** device-PoP on the device-mutating ops; the merged renew-only heartbeat client — account-JWT only, no PoP — is rejected `pop-invalid`, so leases can no longer renew). Refines [ADR-0096](ADR-0096.md) D2 and [ADR-I006](ADR-I006.md) decision point 11.
@@ -277,3 +277,36 @@ be replayed; replay only when it is unknown whether the server received the requ
 - **Forward-compat**: activate/rebind/deactivate also require PoP; the same
   `canonical_pop_preimage` + `pop_header_value` + `DeviceSigner` seam serve them when those
   slices land (only `htm`/`htu`/body differ).
+
+## Amendment 2026-12-25: the backend's PoP wire (uplink only for now)
+
+The rule-26 follow-up above was never closed. Checked against a local backend (`wrangler
+dev` of conspect-studio/web, a real engine; the backend audit records `pop_failed
+reason=malformed`), not against production: the proof this ADR specifies does not match
+what the backend verifies. The backend is the reference (web `apps/signer/src/device-pop.ts`,
+golden vectors `apps/signer/test/fixtures/device-pop-golden-vectors.json`, ADR-0042):
+
+- pre-image keys in RFC 8949 canonical order `htm, htu, iat, nonce, body_sha256,
+  instance_id` (the key is `body_sha256`, not `sha256_body`);
+- `htu` is the request URL as the Worker reads it, **with** the query;
+- envelope `[h'a10127', {256: iat}, nil, sig]`: a **detached** payload and the `iat` in
+  unprotected label 256; the signature covers `["Signature1", h'a10127', h'', pre-image]`;
+- renew, rebind and deactivate bind the **binding id** the body names (`instanceId:
+  binding.id`), not the configured instance id.
+
+`multiview_licence::device_pop` now implements that wire (hand-encoded; byte-checked
+against the golden vectors, whose copy is SHA-256-pinned in
+`src/device_pop_tests.rs`). Its only public entry, `device_link_pop_header`, accepts only
+the uplink's targets (the `/devices/{id}/link` upgrade and the in-band re-auth); it is
+used by the engine uplink (`multiview-cli` `uplink.rs`, #1070). A test checks the licensing module never
+references it.
+
+**The licensing loop does not switch yet** (conspect#1104). Its old encoder is now
+crate-private (`unverified_licensing_pop_*`) with its bytes pinned by a test. Reason: the
+engine cannot yet install the lease the backend returns (the signed body carries
+`instance_id`, no `serial`/`instance_binding_id`, and `not_after` in seconds), so a proof
+that succeeds would make the server advance its lease chain while the engine installs
+nothing: then a permanent `lease-stale` with a clone signal on heartbeat, or a consumed
+seat and `instance-id-mismatch` on activate. The proof and the lease fix switch together,
+after an owner decision on the enforcement change for configured engines.
+

@@ -964,6 +964,9 @@ pub struct AppState {
     /// Isolation-safe (invariant #10): a WHIP publisher is an ingest source that
     /// can never back-pressure the engine.
     pub whip: crate::whip::SharedWhip,
+    /// Backend account grants and engine sessions (Android connect). Disabled by
+    /// default: every `cgr1`/`ces1` bearer is refused `503` until trust is set.
+    pub account_grants: Arc<crate::account_grant::AccountGrants>,
     /// The WHEP **output-viewer** transport seam (ADR-0049 §5.1): a browser
     /// `POST`s an SDP offer to `/api/v1/whep/{output_id}` to play the real encoded
     /// program rendition. The default ([`NoWhepOutput`](crate::whep_output::NoWhepOutput))
@@ -1290,6 +1293,7 @@ impl AppState {
             #[cfg(all(feature = "acme", unix))]
             tls: None,
             whip: crate::whip::no_whip(),
+            account_grants: Arc::new(crate::account_grant::AccountGrants::disabled()),
             whep_output: crate::whep_output::no_whep_output(),
             cast_webrtc: std::sync::Arc::new(crate::cast_webrtc::NoCastWebRtc),
             cast_srt: std::sync::Arc::new(crate::cast_srt::NoCastSrt),
@@ -1870,6 +1874,13 @@ impl AppState {
     #[must_use]
     pub fn with_whep(mut self, whep: crate::preview::SharedWhep) -> Self {
         self.whep = whep;
+        self
+    }
+
+    /// Install the account-grant store (Android connect).
+    #[must_use]
+    pub fn with_account_grants(mut self, grants: Arc<crate::account_grant::AccountGrants>) -> Self {
+        self.account_grants = grants;
         self
     }
 

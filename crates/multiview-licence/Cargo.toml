@@ -87,6 +87,9 @@ hex = { version = "0.4", default-features = false, features = ["alloc"], optiona
 # pre-image) and sign via the closure seam; the Ed25519 SIGNING is deterministic
 # (RFC 8032 — no RNG), so the leaf crate stays no-RNG in non-test code.
 coset = { version = "0.4", optional = true }
+# The device-PoP `htu` is the request URL the Worker sees (`c.req.url`, WHATWG
+# normalised); the `url` crate implements the same WHATWG URL standard.
+url = { version = "2", optional = true }
 # SHA-256 of the request body for the PoP pre-image (`sha256(body)`). `sha2` (and
 # its `digest` trait) is `MIT OR Apache-2.0`, deny-clean, and ALREADY in this
 # crate's graph (the `p256` ECDSA closure pulls it), so it adds no new crate.
@@ -129,7 +132,10 @@ default = []
 # default so the baseline build is network-free and `cargo deny`-clean; the cli
 # `heartbeat` feature (the shipped deploy presets) turns it on and supplies the
 # live HTTP transport. The pure data/verify model stays compiled either way.
-heartbeat = ["dep:p256", "dep:base64", "dep:hex", "dep:tokio", "dep:coset", "dep:sha2", "dep:serde_json"]
+heartbeat = ["dep:p256", "dep:base64", "dep:hex", "dep:tokio", "dep:coset", "dep:sha2", "dep:serde_json", "dep:url"]
+# Exposes `device_pop::testing` (a reference proof verifier) to other crates'
+# tests and fakes. Never enabled by a shipped build.
+test-support = ["heartbeat"]
 
 [lints]
 workspace = true

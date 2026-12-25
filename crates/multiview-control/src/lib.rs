@@ -39,6 +39,8 @@
 #![warn(missing_docs)]
 
 pub mod account_audit;
+/// Backend account grants and engine sessions (conspect#1070 step 4).
+pub mod account_grant;
 #[cfg(all(feature = "acme", unix))]
 pub mod acme;
 pub mod alarm_ingest;

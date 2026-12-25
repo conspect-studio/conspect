@@ -357,6 +357,17 @@ impl WhipHandle {
         true
     }
 
+    /// Whether `session_id` is still the live publisher of `source_id`: `false`
+    /// once it was released, reaped (ICE/DTLS death, idle) or replaced.
+    #[must_use]
+    pub fn is_live(&self, source_id: &str, session_id: &str) -> bool {
+        let id = SessionId::from_str(session_id);
+        self.inner
+            .live_by_source
+            .lock()
+            .is_ok_and(|live| live.get(source_id) == Some(&id))
+    }
+
     /// The number of currently-live ingest publishers (telemetry / tests).
     #[must_use]
     pub fn live_publisher_count(&self) -> usize {
