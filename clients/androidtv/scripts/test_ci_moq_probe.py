@@ -119,6 +119,14 @@ class InstrumentArgsTest(unittest.TestCase):
         self.assertEqual(args[args.index('moqTickets') + 1], 'ticket=a,ticket=b')
         self.assertEqual(args[-1], mp.es.TEST_APP_ID + '/androidx.test.runner.AndroidJUnitRunner')
 
+    def test_each_leg_runs_only_its_own_method(self):
+        play = mp.instrument_args('play', 'f' * 64, ['ticket=a'])
+        publish = mp.instrument_args('publish', 'f' * 64, [])
+        self.assertEqual(play[play.index('class') + 1], mp.TEST_CLASS + '#playsProbeOutput')
+        self.assertEqual(publish[publish.index('class') + 1], mp.TEST_CLASS + '#publishesToProbe')
+        bg = mp.instrument_args('background', 'f' * 64, [])
+        self.assertEqual(bg[bg.index('class') + 1], mp.BG_CLASS)
+
     def test_refuses_an_argument_the_shell_would_split(self):
         with self.assertRaises(mp.es.Fail):
             mp.instrument_args('play', 'f f', [])

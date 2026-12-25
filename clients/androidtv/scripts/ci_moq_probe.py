@@ -122,6 +122,7 @@ def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subpro
 
 
 BG_CLASS = 'studio.conspect.cast.tv.live.LiveServiceBackgroundTest'
+TEST_METHODS = {'play': 'playsProbeOutput', 'publish': 'publishesToProbe'}
 RECEIVER_HTTPS = 4446
 RECEIVER_SOURCE = 'phone'
 
@@ -302,7 +303,10 @@ def event_rates(seconds: dict[int, tuple[int, int]], start: int, end: int) -> di
 def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: 'Receiver | None' = None) -> list[str]:
     """`am instrument` arguments. No empty value is ever passed: adb shell joins arguments into one command line, so
     an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
-    args = ['am', 'instrument', '-w', '-r', '-e', 'class', BG_CLASS if mode in ('background', 'start-only') else TEST_CLASS,
+    # One method per run, so "OK (1 test)" is that leg's own result (run bb9a7505: the play leg passed, but the class
+    # run also counted the skipped publish test as "OK (2 tests)").
+    test = BG_CLASS if mode in ('background', 'start-only') else TEST_CLASS + '#' + TEST_METHODS[mode]
+    args = ['am', 'instrument', '-w', '-r', '-e', 'class', test,
             '-e', 'moqProbe', 'ci-avd',
             '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
     if tickets:
