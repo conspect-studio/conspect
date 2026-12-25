@@ -2,6 +2,8 @@ package studio.conspect.cast.tv.live.account
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 import studio.conspect.cast.tv.live.session.EngineHttp
 import studio.conspect.cast.tv.live.session.EngineResponse
@@ -106,5 +108,41 @@ class AccessTokensTest {
     @Test fun screenAndServiceShareOneInstance() {
         val one = AccountSession.shared { AccessTokens(Http(ArrayDeque()), store(), { 0L }, "https://a/t") }
         assertTrue(one === AccountSession.shared { error("second instance") })
+    }
+
+    /** web#882: no refresh while the token still works and the link is known bad; none at all while it is valid. */
+    @Test fun refreshOnlyWhenNeededAndNotOnABadLinkWhileTheTokenWorks() {
+        var now = 0L
+        val http = Http(ArrayDeque(listOf(ok("acc.2", "ref.2"))))
+        val a = AccessTokens(http, store(), { now }, "https://a/t")
+        a.signedIn(Tokens("acc.1", 900_000, "ref.1", null))
+        now = 500_000
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.1"), a.get())
+        now = 870_000 // inside the 60 s early-refresh window, still valid
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.1"), a.get(linkBad = true))
+        assertTrue(http.forms.isEmpty())
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get(linkBad = false))
+        assertEquals(1, http.forms.size)
+    }
+
+    @Test fun theChainStartIsRecordedAtSignInAndSurvivesRefreshAndRestart() {
+        var now = 1_000L
+        val st = store()
+        val a = AccessTokens(Http(ArrayDeque(listOf(ok("acc.2", "ref.2")))), st, { now }, "https://a/t")
+        a.signedIn(Tokens("acc.1", 0, "ref.1", null))
+        now = 2_000; a.get()
+        assertEquals(1_000L, st.loadFirstAuthMs())
+        val restarted = AccessTokens(Http(ArrayDeque()), st, { 1_000L + 26L * 86_400_000 }, "https://a/t")
+        val c = checkNotNull(restarted.chain())
+        assertEquals(4L, c.daysLeft); assertTrue(c.warn); assertFalse(c.nearForGoLive)
+        assertEquals("Sign in again within 4 days to keep connecting to the studio.", c.text)
+    }
+
+    @Test fun chainAgeThresholds() {
+        val d = 86_400_000L
+        assertNull(ChainAge.status(0, 20 * d).text)
+        assertTrue(ChainAge.status(0, 28 * d + 1).nearForGoLive)
+        assertEquals(0L, ChainAge.status(0, 31 * d).daysLeft)
+        assertEquals("Sign in again to keep connecting to the studio.", ChainAge.status(0, 31 * d).text)
     }
 }

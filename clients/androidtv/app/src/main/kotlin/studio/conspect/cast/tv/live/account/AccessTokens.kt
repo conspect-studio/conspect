@@ -31,8 +31,12 @@ internal class AccessTokens(
 ) {
     @Volatile private var cached: Tokens? = null
 
-    /** After an interactive sign-in. */
-    @Synchronized fun signedIn(t: Tokens) { cached = t; unsaved = true; saveIfNeeded() }
+    /** After an interactive sign-in: a new chain, first authenticated now. */
+    @Synchronized fun signedIn(t: Tokens) { cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()); unsaved = true; saveIfNeeded() }
+
+    /** Days left before the server refuses this sign-in chain, for the in-app warning; null when signed out. */
+    @Synchronized fun chain(): ChainAge.Status? =
+        (cached?.firstAuthMs ?: store.loadFirstAuthMs())?.let { ChainAge.status(it, nowMs()) }
 
     /** Tests: a session whose store write already failed. */
     @Synchronized internal fun signedInWithoutStore(t: Tokens) { cached = t }
@@ -45,15 +49,22 @@ internal class AccessTokens(
         if (unsaved && runCatching { store.save(t) }.isSuccess) unsaved = false
     }
 
-    @Synchronized fun get(): ConnectedPublish.AccessResult {
+    /**
+     * The access token, refreshed only now that it is needed (no timer refreshes). [linkBad]: the network is known to
+     * be failing; a token that still works (inside the 60 s early-refresh skew but not expired) is used as is rather
+     * than risk a refresh whose reply is lost (web#882: a replayed refresh token revokes the whole family).
+     */
+    @Synchronized fun get(linkBad: Boolean = false): ConnectedPublish.AccessResult {
         saveIfNeeded()
-        cached?.takeIf { it.accessValid(nowMs()) }?.let { return ConnectedPublish.AccessResult.Token(it.access) }
+        cached?.takeIf { it.accessValid(nowMs()) || (linkBad && it.accessValid(nowMs(), skewMs = 0)) }
+            ?.let { return ConnectedPublish.AccessResult.Token(it.access) }
         val refresh = cached?.refresh ?: store.loadRefresh() ?: return ConnectedPublish.AccessResult.RefreshRefused
         val r = runCatching {
             http.call("POST", tokenUrl, null, refreshForm(refresh), "application/x-www-form-urlencoded")
         }.getOrElse { return ConnectedPublish.AccessResult.Unreachable }
         if (r.status == 200 && r.body != null) {
-            val t = runCatching { Tokens.fromTokenResponse(r.body, nowMs(), refresh) }
+            val first = cached?.firstAuthMs ?: store.loadFirstAuthMs()
+            val t = runCatching { Tokens.fromTokenResponse(r.body, nowMs(), refresh).withFirstAuth(first) }
                 .getOrElse { return ConnectedPublish.AccessResult.Unreachable }
             cached = t
             unsaved = t.refresh != refresh
@@ -72,4 +83,28 @@ internal class AccessTokens(
 internal object AccountSession {
     @Volatile private var instance: AccessTokens? = null
     @Synchronized fun shared(make: () -> AccessTokens): AccessTokens = instance ?: make().also { instance = it }
+}
+
+/**
+ * The server ends a sign-in chain 30 days after its first authentication. The app warns in the last [WARN_DAYS] days
+ * and at Go live when [NEAR_DAYS] or fewer remain; it never stops a running broadcast for it (a refused refresh after
+ * that is the ordinary sign-in alert).
+ */
+internal object ChainAge {
+    const val LIMIT_DAYS = 30L; const val WARN_DAYS = 5L; const val NEAR_DAYS = 2L
+    private const val DAY = 86_400_000L
+
+    data class Status(val daysLeft: Long, val warn: Boolean, val nearForGoLive: Boolean) {
+        /** The in-app line, or null when there is nothing to say. */
+        val text: String? get() = when {
+            daysLeft <= 0 -> "Sign in again to keep connecting to the studio."
+            warn -> "Sign in again within ${daysLeft} day${if (daysLeft == 1L) "" else "s"} to keep connecting to the studio."
+            else -> null
+        }
+    }
+
+    fun status(firstAuthMs: Long, nowMs: Long): Status {
+        val left = ((firstAuthMs + LIMIT_DAYS * DAY) - nowMs).let { if (it <= 0) 0 else (it + DAY - 1) / DAY }
+        return Status(left, left <= WARN_DAYS, left <= NEAR_DAYS)
+    }
 }

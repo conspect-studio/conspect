@@ -71,6 +71,7 @@ class LiveActivity : Activity() {
     private var returnOn = true
     private var ended: EndReason? = null
     private var awayNote: String? = null
+    private var chainAnswered = false
 
     private lateinit var root: FrameLayout
     private lateinit var chip: TextView
@@ -277,7 +278,8 @@ class LiveActivity : Activity() {
         pill.text = s.chip.pill
         readinessChip.visibility = if (s.readinessChip != null) View.VISIBLE else View.GONE
         readinessChip.text = s.readinessChip?.let { "⚠  $it ›" }
-        val note = s.banner ?: awayNote
+        // The sign-in chain ends 30 days after sign-in (server rule): said in the last days, never a stop.
+        val note = s.banner ?: awayNote ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
         banner.visibility = if (note != null) View.VISIBLE else View.GONE
         banner.text = note
         micLabel = s.micLabel
@@ -356,6 +358,14 @@ class LiveActivity : Activity() {
         if (missing.isNotEmpty() && !notificationsAnswered) {
             // Asked at the tap, before going live: the interrupted alert and the shade's Stop depend on it.
             requestPermissions(missing.toTypedArray(), REQ_NOTIF); return
+        }
+        val chain = studio.conspect.cast.tv.live.service.LiveConnection.chain()
+        if (chain != null && chain.nearForGoLive && !chainAnswered) {
+            AlertDialog.Builder(this)
+                .setMessage("${chain.text}\nA broadcast that is running keeps sending; after the limit it cannot reconnect until you sign in.")
+                .setPositiveButton("Go live") { _, _ -> chainAnswered = true; goLive() }
+                .setNegativeButton("Not now", null).show()
+            return
         }
         ended = null; awayNote = null
         val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return

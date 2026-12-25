@@ -72,6 +72,9 @@ internal object ConnectedRig {
  */
 internal object LiveConnection {
     @Volatile var current: ConnectedPublish? = null
+    /** The signed-in account's tokens (set by the sign-in screen), for the 30-day chain warning. */
+    @Volatile var account: studio.conspect.cast.tv.live.account.AccessTokens? = null
+    fun chain(): studio.conspect.cast.tv.live.account.ChainAge.Status? = account?.chain()
     /** Hooks of the running rig, so a sign-in completed on any screen reaches its supervisor. */
     @Volatile internal var onSignedIn: (() -> Unit)? = null
 

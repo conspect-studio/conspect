@@ -14,7 +14,11 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * Tokens are never logged: [Tokens.toString] redacts them, and nothing here writes to Logcat.
  */
-internal class Tokens(val access: String, val accessExpiresAtMs: Long, val refresh: String?, val subject: String?) {
+internal class Tokens(val access: String, val accessExpiresAtMs: Long, val refresh: String?, val subject: String?,
+                      /** When the person last signed in interactively: the server ends the chain 30 days after it. */
+                      val firstAuthMs: Long? = null) {
+    fun withFirstAuth(ms: Long?) = Tokens(access, accessExpiresAtMs, refresh, subject, ms)
+
     override fun toString() = "Tokens(access=<redacted>, refresh=${if (refresh == null) "none" else "<redacted>"}, " +
         "expires=$accessExpiresAtMs)"
 
@@ -69,7 +73,8 @@ internal class TokenStore(private val file: File, private val sealer: Sealer) {
 
     @Synchronized fun save(t: Tokens) {
         val refresh = t.refresh ?: return clear()
-        val json = JSONObject().put("v", 1).put("refresh", refresh).put("sub", t.subject ?: JSONObject.NULL).toString()
+        val json = JSONObject().put("v", 1).put("refresh", refresh).put("sub", t.subject ?: JSONObject.NULL)
+            .put("auth_at", t.firstAuthMs ?: JSONObject.NULL).toString()
         val tmp = File(file.parentFile, file.name + ".tmp")
         tmp.writeBytes(sealer.seal(json.toByteArray(Charsets.UTF_8), aad))
         check(tmp.renameTo(file)) { "could not store account" }
@@ -86,6 +91,14 @@ internal class TokenStore(private val file: File, private val sealer: Sealer) {
             clear()
             null
         }
+    }
+
+    /** When the stored chain was first authenticated, or null (signed out, or stored before this was recorded). */
+    @Synchronized fun loadFirstAuthMs(): Long? {
+        if (!file.isFile) return null
+        return runCatching {
+            JSONObject(String(sealer.open(file.readBytes(), aad), Charsets.UTF_8)).optLong("auth_at", -1).takeIf { it > 0 }
+        }.getOrNull()
     }
 
     @Synchronized fun clear() {
