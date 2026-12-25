@@ -22,6 +22,18 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Android 11+ package visibility: find a browser that offers Custom Tabs for sign-in (#1070). -->
+    <queries>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+
     <application
         android:name=".ConspectApp"
         android:allowBackup="false"
@@ -51,6 +63,20 @@
             android:name=".live.service.LiveWatchdog"
             android:exported="false"
             android:process=":watchdog" />
+        <!-- The connected flow (#1070): sign in (Custom Tab + PKCE), engines, connect. The only exported part is the
+             registered OAuth redirect; the code is useless without the verifier kept in no-backup storage. -->
+        <activity
+            android:name=".live.ui.AccountActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="studio.conspect.cast.tv" android:path="/oauth2/callback" />
+            </intent-filter>
+        </activity>
         <!-- The live screen (#1070): attaches to LiveService; rotation recreates it, nothing live restarts. -->
         <activity
             android:name=".live.ui.LiveActivity"

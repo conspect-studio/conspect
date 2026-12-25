@@ -46,7 +46,7 @@ open class ShellActivity : Activity() {
             onOfflineSetup = {
                 // Never forward launch extras, deep links or grants to the private setup screen.
                 startActivity(Intent().setClassName(this, "$packageName.iso.ui.IsoActivity"))
-            }) { dispatch(it) }
+            }, onSignIn = { startActivity(Intent(this, studio.conspect.cast.tv.live.ui.AccountActivity::class.java)) }) { dispatch(it) }
         setContentView(screen.root)
         draw()
         resumeIfTapped(intent)

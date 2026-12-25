@@ -96,6 +96,9 @@ class LiveActivity : Activity() {
         wantMic = state?.getBoolean("mic") ?: true
         returnOn = state?.getBoolean("return") ?: true
         build()
+        // From "Sign in to keep sending": sign in now; the running broadcast resumes itself afterwards.
+        if (state == null && intent.getBooleanExtra(EXTRA_SIGN_IN, false))
+            startActivity(Intent(this, AccountActivity::class.java).putExtra(AccountActivity.EXTRA_RESUME, true))
         // Outcome of the last broadcast, shown once ("Stopped by you", "Ended: battery").
         when (OutcomeStore(LiveService.outcomeFile(this)).take()) {
             Outcome.ENDED_BATTERY -> ended = EndReason.BATTERY
@@ -373,7 +376,9 @@ class LiveActivity : Activity() {
         // The real rig from the connected flow's open session. Without one (signed out, process restarted) nothing
         // can send: say so instead of starting a broadcast that cannot reach the studio.
         if (LiveService.rigFactory == null && !studio.conspect.cast.tv.live.service.LiveConnection.installFor(engine, obj)) {
-            AlertDialog.Builder(this).setMessage("Connect to the studio again to go live.").setPositiveButton("OK", null).show()
+            AlertDialog.Builder(this).setMessage("Connect to the studio again to go live.")
+                .setPositiveButton("Connect") { _, _ -> startActivity(Intent(this, AccountActivity::class.java)); finish() }
+                .setNegativeButton("Not now", null).show()
             return
         }
         val i = LiveIntent(engine, obj, camera = true, mic = wantMic, iso = wantIso, returnOn = returnOn,

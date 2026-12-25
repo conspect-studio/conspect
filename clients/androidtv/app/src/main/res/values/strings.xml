@@ -100,6 +100,7 @@
     <string name="live_interrupted_text">Android closed Conspect. Nothing is sent until you tap.</string>
     <string name="live_signin_title">Sign in again</string>
     <string name="live_signin_text">Sending continues. Sign in when you can.</string>
+    <string name="connected_sign_in">Sign in to go live</string>
     <string name="live_signin_lost_title">Sign in to keep sending</string>
     <string name="live_signin_lost_text">Not reaching the studio until you sign in. Recording on the phone continues. Tap to sign in; sending resumes straight after.</string>
     <!-- Off-screen notification states (board r4-28). %1$s is the destination name, private version only. -->
