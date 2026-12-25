@@ -192,6 +192,10 @@ internal class MoqReturnPlayer(
     private var splicesBefore = 0
     /** One line per renewal attempt and outcome (no URLs): the evidence a gap is explained by. */
     val renewalLog = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    /** Monotonic ms (System.nanoTime / 1e6, the DAC timestamp clock) of each leg switch (renewal promotion), for splitting splice gaps from stall gaps. */
+    val switchTimes = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+    /** Silence gaps (end time, ms) as the listener heard them, newest last. */
+    fun audioRecentGaps(): List<Pair<Long, Long>> = audio?.silence?.recentGaps().orEmpty()
     fun renewalReport(): String = "renewals=$renewals,attempts=$renewalAttempts,failures=$renewalFailures,overlap_ms=$overlapMs,splices=$audioSplices"
 
     /** The explicit local action that starts playback. */
@@ -415,6 +419,7 @@ internal class MoqReturnPlayer(
         }
         old?.close()
         renewals++
+        switchTimes += System.nanoTime() / 1_000_000
         overlapMs += (nowMs() - pendingSinceMs).coerceAtLeast(0)
         current?.let { scheduleRenewal(it) }
     }

@@ -840,15 +840,37 @@ internal class SilenceMeter(private val floorMs: Long = 5) {
         private set
     @Volatile var gaps = 0
         private set
+    private val recent = ArrayDeque<Pair<Long, Long>>()
+    /** The last ≤64 gaps as (monotonic ms at the gap's end, System.nanoTime / 1e6; length ms). */
+    @Synchronized fun recentGaps(): List<Pair<Long, Long>> = recent.toList()
     @Synchronized fun at(framePosition: Long, nanoTime: Long, framesPerSecond: Double) {
         if (lastFrame >= 0 && nanoTime > lastNs && framePosition >= lastFrame) {
             val wallMs = (nanoTime - lastNs) / 1_000_000.0
             val playedMs = (framePosition - lastFrame) * 1000.0 / framesPerSecond
             val gap = (wallMs - playedMs).toLong()
-            if (gap >= floorMs) { silentMs += gap; gaps++ }
+            if (gap >= floorMs) {
+                silentMs += gap; gaps++
+                // When (the DAC timestamp at the gap's end, CLOCK_MONOTONIC ms, as System.nanoTime) and how long: lets a
+                // report tell a renewal splice's gap from a stall's. Bounded.
+                recent.addLast(nanoTime / 1_000_000 to gap)
+                while (recent.size > 64) recent.removeFirst()
+            }
         }
         lastFrame = framePosition; lastNs = nanoTime
     }
+}
+
+/**
+ * Lead: report a renewal's splice gap apart from stall gaps. A gap ending within [windowMs] after a leg switch is the
+ * splice's; every other gap in [fromMs, toMs] is a stall's. Returns (splice ms, splice gaps, stall ms, stall gaps).
+ */
+internal fun splitGaps(gaps: List<Pair<Long, Long>>, switches: List<Long>, fromMs: Long, toMs: Long, windowMs: Long = 1_000): List<Long> {
+    var spliceMs = 0L; var splices = 0L; var stallMs = 0L; var stalls = 0L
+    for ((end, len) in gaps) {
+        if (end < fromMs || end > toMs) continue
+        if (switches.any { end >= it && end - it <= windowMs }) { spliceMs += len; splices++ } else { stallMs += len; stalls++ }
+    }
+    return listOf(spliceMs, splices, stallMs, stalls)
 }
 
 /** Audio-thread lateness: count over 50 ms, over 100 ms, and the worst, ms. */

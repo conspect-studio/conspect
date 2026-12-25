@@ -104,7 +104,7 @@ class MoqProbeInstrumentedTest {
                 val target = player.renewalCount + 1
                 val failures0 = player.renewalFailures
                 val reconnects0 = states.count { it.startsWith("Reconnecting") }
-                val t0 = SystemClock.elapsedRealtime()
+                val t0 = SystemClock.elapsedRealtime(); val m0 = System.nanoTime() / 1_000_000
                 // A renewal lands within one lease life; a failed one shows as a failure plus a redial.
                 while (SystemClock.elapsedRealtime() - t0 < 75_000 &&
                     player.renewalCount < target && player.renewalFailures == failures0) Thread.sleep(250)
@@ -113,7 +113,10 @@ class MoqProbeInstrumentedTest {
                 lastSilent = player.audioSilentMs; lastGaps = player.audioSilentGaps
                 val line = "n=$renewal,faults=${faults.joinToString("+").ifEmpty { "none" }},renewed=${player.renewalCount >= target}," +
                     "failed=${player.renewalFailures > failures0},silent_ms=$silent,silent_gaps=$gaps," +
-                    "redials=${states.count { it.startsWith("Reconnecting") } - reconnects0},${player.renewalReport()}"
+                    "redials=${states.count { it.startsWith("Reconnecting") } - reconnects0}," +
+                    studio.conspect.cast.tv.live.media.splitGaps(player.audioRecentGaps(), player.switchTimes.toList(), m0, System.nanoTime() / 1_000_000)
+                        .let { (sm, sn, tm, tn) -> "splice_gap_ms=$sm,splice_gaps=$sn,stall_gap_ms=$tm,stall_gaps=$tn," } +
+                    player.renewalReport()
                 switches += line; report("moq_renew_switch", line)
                 if (expectGap) {
                     check(player.renewalFailures > failures0) { "renewal failure not counted: $line" }

@@ -124,4 +124,11 @@ class EdgeControllerTest {
         step(20, 23)                                 // 3 ms is timestamp jitter, not a gap
         assertEquals(3, m.gaps)
     }
+
+    /** Lead: the renewal report states the splice's gap apart from stall gaps. */
+    @Test fun gapsSplitIntoSpliceAndStall() {
+        val gaps = listOf(1_000L to 20L, 5_100L to 35L, 5_900L to 10L, 7_000L to 50L, 20_000L to 99L)
+        assertEquals(listOf(45L, 2L, 70L, 2L), splitGaps(gaps, listOf(5_000L), 0, 10_000))
+        assertEquals(listOf(0L, 0L, 0L, 0L), splitGaps(gaps, listOf(5_000L), 10_001, 19_999))
+    }
 }
