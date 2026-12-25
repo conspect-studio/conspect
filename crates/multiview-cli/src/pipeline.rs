@@ -21851,7 +21851,7 @@ fn drive_webrtc_producer(
                         }
                     }
                 };
-                publish_webrtc_audio(plan, &unit, dec, &mut rebaser, store);
+                publish_webrtc_audio(&plan.id, &unit, dec, &mut rebaser, store);
             }
             // `MediaEvent` is `#[non_exhaustive]`: a future media kind we do not
             // decode is sampled away (never an error, never a stall — inv #1/#2).
@@ -21917,7 +21917,7 @@ fn publish_webrtc_video(
 /// `AudioStore` at the rebased absolute frame index (ADR-T013). Never paces.
 #[cfg(feature = "webrtc-native")]
 fn publish_webrtc_audio(
-    plan: &IngestPlan,
+    id: &str,
     unit: &multiview_input::webrtc::route::MediaUnit,
     decoder: &mut multiview_ffmpeg::OpusDecoder,
     rebaser: &mut multiview_input::rtp_audio::RtpAudioRebaser,
@@ -21930,7 +21930,7 @@ fn publish_webrtc_audio(
     let raw_ts = u32::try_from(unit.raw_pts.unwrap_or(0) & i64::from(u32::MAX)).unwrap_or(0);
     let anchor = rebaser.rebase(raw_ts, 0, unit.discontinuity);
     if let Err(err) = decoder.push(&unit.data, unit.raw_pts) {
-        tracing::debug!(source = %plan.id, error = %err, "opus push dropped a frame");
+        tracing::debug!(source = %id, error = %err, "opus push dropped a frame");
         return;
     }
     let mut frame = anchor.store_frame;
@@ -21942,14 +21942,14 @@ fn publish_webrtc_audio(
                 };
                 let frames = i64::try_from(block.frame_count()).unwrap_or(0);
                 if let Err(err) = store.publish_at(frame, &block) {
-                    tracing::debug!(source = %plan.id, error = %err, "webrtc audio publish rejected");
+                    tracing::debug!(source = %id, error = %err, "webrtc audio publish rejected");
                     return;
                 }
                 frame = frame.saturating_add(frames);
             }
             Ok(None) => return,
             Err(err) => {
-                tracing::debug!(source = %plan.id, error = %err, "webrtc audio decode error");
+                tracing::debug!(source = %id, error = %err, "webrtc audio decode error");
                 return;
             }
         }
@@ -37754,3 +37754,138 @@ mod follower_state_tests {
 #[cfg(all(test, feature = "moq-output", feature = "gpl-codecs"))]
 #[path = "mix_minus_pipeline_tests.rs"]
 mod mix_minus_pipeline_tests;
+
+/// Item 3 (lead): do WHIP and AES67 audio reach a program bus that has been
+/// reading the store since boot? The bus cursor sits at uptime x 48 kHz when a
+/// sender connects; audio anchored at store frame 0 is never heard.
+#[cfg(all(test, any(feature = "aes67", feature = "webrtc-native")))]
+mod late_sender_audio_anchor_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    /// A store the bus has been reading for `seconds` (25 fps ticks).
+    fn store_read_for(seconds: u32) -> Arc<multiview_audio::store::AudioStore> {
+        let store = crate::audio::new_store();
+        for _ in 0..seconds * 25 {
+            let _ = store.read(1_920);
+        }
+        store
+    }
+
+    /// Mean square of the next second the bus reads.
+    fn next_second_energy(store: &multiview_audio::store::AudioStore) -> f64 {
+        let mut sum = 0.0;
+        let mut n = 0usize;
+        for _ in 0..25 {
+            for s in store.read(1_920).interleaved() {
+                sum += f64::from(*s) * f64::from(*s);
+                n += 1;
+            }
+        }
+        sum / n.max(1) as f64
+    }
+
+    #[cfg(feature = "aes67")]
+    #[test]
+    fn aes67_audio_from_a_sender_joining_late_reaches_the_bus() {
+        use multiview_input::st2110::transport::{ChannelPacketSource, St2110Packet};
+        use multiview_input::st2110::v30::{Aes3Format, SampleDepth};
+        let store = store_read_for(30);
+        let format = Aes3Format {
+            channels: 2,
+            depth: SampleDepth::L24,
+        };
+        let (sink, source) = ChannelPacketSource::bounded(1_024);
+        let mut producer =
+            multiview_input::st2110::Aes67AudioProducer::new(Box::new(source), format, 98);
+        // 300 ms of a loud square wave in 1 ms L24 packets, RTP clock from an
+        // arbitrary epoch (as a real PTP-locked sender's is).
+        for n in 0u32..300 {
+            let mut payload = Vec::with_capacity(48 * 6);
+            for f in 0..48u32 {
+                let v: [u8; 3] = if (n * 48 + f) / 24 % 2 == 0 {
+                    [0x40, 0, 0]
+                } else {
+                    [0xC0, 0, 0]
+                };
+                payload.extend_from_slice(&v);
+                payload.extend_from_slice(&v);
+            }
+            sink.push(St2110Packet {
+                marker: false,
+                timestamp: 1_234_567_u32.wrapping_add(n * 48),
+                sequence: u16::try_from(n).unwrap(),
+                ssrc: 7,
+                payload_type: 98,
+                payload,
+            });
+        }
+        let plan = Aes67RxPlan {
+            id: "aes-in".to_owned(),
+            session: aes67_test_session(),
+            group: "[ff3e::1]:5004".parse().unwrap(),
+            store: Arc::clone(&store),
+        };
+        let mut rebaser = multiview_input::rtp_audio::RtpAudioRebaser::new(48_000, 48_000);
+        assert!(drain_aes67_producer(&plan, &mut producer, &mut rebaser));
+        let energy = next_second_energy(&store);
+        assert!(
+            energy > 0.01,
+            "an AES67 sender joining 30 s after boot is heard: energy {energy}"
+        );
+    }
+
+    #[cfg(feature = "aes67")]
+    fn aes67_test_session() -> multiview_input::st2110::sdp::AudioSdpSession {
+        multiview_input::st2110::sdp::AudioSdpSession::parse(
+            "v=0\r\no=- 1 1 IN IP6 2001:db8::1\r\ns=t\r\nc=IN IP6 ff3e::1\r\nt=0 0\r\n\
+m=audio 5004 RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\na=ptime:1\r\n\
+a=ts-refclk:ptp=IEEE1588-2008:AA-BB-CC-DD-EE-FF-00-11:0\r\na=mediaclk:direct=0\r\n",
+        )
+        .expect("test SDP")
+    }
+
+    #[cfg(feature = "webrtc-native")]
+    #[test]
+    fn whip_audio_from_a_publisher_joining_late_reaches_the_bus() {
+        let store = store_read_for(30);
+        let mut encoder =
+            multiview_ffmpeg::OpusEncoder::new(multiview_ffmpeg::PROGRAM_OPUS_BIT_RATE)
+                .expect("opus encoder");
+        let tone: Vec<f32> = (0..48_000usize)
+            .flat_map(|i| {
+                let v = if i / 24 % 2 == 0 { 0.5 } else { -0.5 };
+                [v, v]
+            })
+            .collect();
+        let mut packets = Vec::new();
+        for chunk in tone.chunks(960 * 2) {
+            encoder.push_interleaved_f32(chunk).unwrap();
+            while let Some(packet) = encoder.receive_packet().unwrap() {
+                packets.push(packet.payload().unwrap_or_default().to_vec());
+            }
+        }
+        let mut decoder = multiview_ffmpeg::OpusDecoder::new(Rational::new(1, 48_000)).unwrap();
+        let mut rebaser = multiview_input::rtp_audio::RtpAudioRebaser::new(48_000, 48_000);
+        let mut ts: u32 = 3_000_000_000;
+        let mut first = true;
+        for data in packets {
+            let unit = multiview_input::webrtc::route::MediaUnit {
+                codec: multiview_input::webrtc::Codec::OPUS,
+                data,
+                raw_pts: Some(i64::from(ts)),
+                keyframe: true,
+                discontinuity: first,
+            };
+            first = false;
+            publish_webrtc_audio("whip-in", &unit, &mut decoder, &mut rebaser, &store);
+            ts = ts.wrapping_add(960);
+        }
+        let energy = next_second_energy(&store);
+        assert!(
+            energy > 0.01,
+            "a WHIP publisher joining 30 s after boot is heard: energy {energy}"
+        );
+    }
+}
