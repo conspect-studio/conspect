@@ -1546,14 +1546,17 @@ impl IngestHub {
             .remove(&key)
             .ok_or(IngestClaimReject::Unauthorized)?;
         if entry.source != source_id {
-            // The ticket was burnt; its lease ends.
+            // The ticket was burnt; only its own unclaimed lease ends, as a
+            // plain close: no account revoke, and the source's live session
+            // and reservation are untouched (a stale app config is not an
+            // attack on the holder).
             if let Some(state) = inner.sources.get_mut(&entry.source)
                 && let Some(lease) = state
                     .leases
                     .iter_mut()
                     .find(|l| l.lease_id == entry.lease_id)
             {
-                lease.fence.fire(EndReason::Revoked);
+                lease.fence.fire(EndReason::Closed);
                 lease.ended_at = Some(now);
             }
             return Err(IngestClaimReject::Forbidden);
