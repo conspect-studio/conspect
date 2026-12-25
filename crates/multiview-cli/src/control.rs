@@ -234,7 +234,7 @@ where
         .filter(|s| !s.is_empty());
     // Browser sign-in for MCP clients (#1072): its pepper must be loaded before
     // the first key is registered, because only registration has the secret.
-    let sign_in = load_sign_in(front_door.is_some(), boot_model.as_deref()).await;
+    let sign_in = load_sign_in(serves_https(front_door, config), boot_model.as_deref()).await;
     let (mut api_keys, bootstrap_token) = multiview_control::auth::provision_admin_keys_with(
         admin_secret,
         sign_in.as_ref().map(|(_, table)| table.pepper().clone()),
@@ -1012,8 +1012,22 @@ type SignIn = (
     Vec<multiview_control::oauth::table::Grant>,
 );
 
+/// Whether the front door has a TCP listener and a certificate for its site.
+/// Without both, nobody can reach sign-in.
+fn serves_https(
+    front_door: Option<&crate::frontdoor::FrontDoorRun>,
+    config: &MultiviewConfig,
+) -> bool {
+    let network = config.network.as_ref();
+    let acme = cfg!(feature = "acme") && network.is_some_and(|n| n.tls.is_some());
+    let fixed = cfg!(feature = "tls")
+        && (network.is_some_and(|n| n.static_site_tls().is_some())
+            || config.control.as_ref().is_some_and(|c| c.tls.is_some()));
+    front_door.is_some_and(crate::frontdoor::FrontDoorRun::has_tcp_door) && (acme || fixed)
+}
+
 /// Load the connected apps from `<config-dir>/.multiview/oauth`. `None` keeps
-/// browser sign-in off: no front door, no config file to store beside, a build
+/// browser sign-in off: no front door with HTTPS, no config file to store beside, a build
 /// without the guarded fetcher, or an unusable store. Keys and the engine are
 /// unaffected.
 async fn load_sign_in(
@@ -4637,6 +4651,31 @@ id = "salvo_one"
 cell = "cell_a"
 input_id = "in_b"
 "##;
+
+    /// A disk that hangs, an unusable store and a panic all turn off sign-in;
+    /// none of them holds up the engine start.
+    #[tokio::test]
+    async fn a_failed_or_hanging_sign_in_step_does_not_hold_up_the_start() {
+        use multiview_control::oauth::OAuthError;
+        let limit = std::time::Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let hangs = sign_in_step(limit, || {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            Ok::<_, OAuthError>(())
+        });
+        assert!(hangs.await.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(sign_in_step(limit, || Err::<(), _>(OAuthError::Storage))
+            .await
+            .is_none());
+        let long = std::time::Duration::from_secs(5);
+        assert_eq!(sign_in_step(long, || Ok::<_, OAuthError>(7)).await, Some(7));
+        assert!(
+            sign_in_step(long, || -> Result<(), OAuthError> { panic!("x") })
+                .await
+                .is_none()
+        );
+    }
 
     fn test_config() -> MultiviewConfig {
         MultiviewConfig::load_from_toml(TWO_CELL_DOC).expect("parse two-cell config")
