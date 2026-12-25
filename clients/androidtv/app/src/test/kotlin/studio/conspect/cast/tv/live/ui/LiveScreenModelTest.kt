@@ -95,10 +95,10 @@ class LiveScreenModelTest {
     @Test fun readinessLineQualityAndRec() {
         assertEquals("Ready: camera + mic", LiveScreenModel.screen(idle).info!!.right)
         val sending = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, rttMs = 38, iso = true, sinceMs = 0, nowMs = 252_000))
-        assertEquals("Good · 38 ms", sending.info!!.right)
+        assertEquals("Round trip 38 ms", sending.info!!.right) // a number, no quality word from rtt alone
         assertEquals("REC 00:04:12", sending.rec)
         assertNull(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING)).rec)
-        assertTrue(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, rttMs = 400)).info!!.rightWarn)
+        assertFalse(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, rttMs = 400)).info!!.rightWarn)
     }
 
     /** "1 to check" says what it is; more than one is a count; both open the list. */

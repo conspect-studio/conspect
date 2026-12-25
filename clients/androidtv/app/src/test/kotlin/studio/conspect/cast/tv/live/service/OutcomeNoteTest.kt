@@ -21,11 +21,19 @@ class OutcomeNoteTest {
         assertEquals("You stopped live after under a minute", OutcomeNote.text(r.copy(endedAtMs = t0 + 30_000), t0 + 40_000))
     }
 
-    @Test fun aLeftoverFromAnEarlierSessionIsNotShown() {
+    @Test fun theOwnStopFadesAfterTenMinutes() {
         val r = OutcomeRecord(Outcome.STOPPED_BY_YOU, t0, t0 + 60_000, everSent = true)
         assertNull(OutcomeNote.text(r, t0 + 60_000 + OutcomeNote.FRESH_MS + 1))
         assertNull("a clock that went back cannot date it", OutcomeNote.text(r, t0))
         assertNull(OutcomeNote.text(null, t0))
+    }
+
+    /** Lead: an ending the person did not choose stays until dismissed or the next Go live, even an hour later. */
+    @Test fun anEndingTheyDidNotChooseStaysUntilDismissed() {
+        val failed = OutcomeRecord(Outcome.STOPPED_BY_YOU, t0, t0 + 20_000, everSent = false, failure = "Camera permission off")
+        assertEquals("Didn't go live · Camera permission off", OutcomeNote.text(failed, t0 + 3 * 3_600_000))
+        val battery = OutcomeRecord(Outcome.ENDED_BATTERY, t0, t0 + 30 * 60_000, everSent = true)
+        assertNotNull(OutcomeNote.text(battery, t0 + 5 * 3_600_000))
     }
 
     @Test fun theStoreTiesTheOutcomeToItsBroadcastAndDropsTheOldFormat() {
@@ -33,10 +41,12 @@ class OutcomeNoteTest {
         val s = OutcomeStore(f)
         val r = OutcomeRecord(Outcome.ENDED_BATTERY, t0, t0 + 5, everSent = true)
         s.record(r)
-        assertEquals(r, s.take())
-        assertNull("read once", s.take())
+        assertEquals(r, s.peek())
+        assertEquals("kept until dismissed", r, s.peek())
+        s.clear()
+        assertNull(s.peek())
         f.writeText("STOPPED_BY_YOU") // written by the previous version: no broadcast to tie it to
-        assertNull(s.take())
+        assertNull(s.peek())
         assertFalse(f.exists())
     }
 

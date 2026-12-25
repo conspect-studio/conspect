@@ -67,19 +67,25 @@ internal class OutcomeStore(private val file: File) {
         file.writeText(JSONObject().put("v", 2).put("outcome", r.outcome.name).put("started", r.broadcastStartedAtMs)
             .put("ended", r.endedAtMs).put("sent", r.everSent).also { o -> r.failure?.let { o.put("failure", it) } }.toString())
     }
-    /** Read once and removed. An old-format or unreadable file is dropped: it cannot be tied to a broadcast. */
-    @Synchronized fun take(): OutcomeRecord? = if (!file.exists()) null else runCatching {
+    /**
+     * Read, kept until [clear] (dismissed, or the next Go live): an ending the person did not choose may only be seen
+     * an hour later. An old-format or unreadable file is dropped: it cannot be tied to a broadcast.
+     */
+    @Synchronized fun peek(): OutcomeRecord? = if (!file.exists()) null else runCatching {
         val o = JSONObject(file.readText())
         require(o.getInt("v") == 2)
         OutcomeRecord(Outcome.valueOf(o.getString("outcome")), o.getLong("started"), o.getLong("ended"),
             o.getBoolean("sent"), o.optString("failure").takeIf { it.isNotEmpty() })
-    }.getOrNull().also { file.delete() }
+    }.getOrNull().also { if (it == null) file.delete() }
+
+    @Synchronized fun clear() { file.delete() }
 }
 
 /**
  * What the live screen says about the last broadcast (lead, design gate 2: "Stopped by you" appeared when the user had
  * stopped nothing; the start had never sent). Pure.
- * - Older than [FRESH_MS]: nothing (a leftover from an earlier session is not news).
+ * - The person's own stop: shown for [FRESH_MS] only (they know; a leftover is not news).
+ * - Anything they did not choose (a start that never sent, battery): shown until dismissed or the next Go live.
  * - Never sent: "Didn't go live", with what failed when known; never "Stopped by you".
  * - Otherwise the outcome, with how long it ran.
  */
@@ -87,7 +93,9 @@ internal object OutcomeNote {
     const val FRESH_MS = 10 * 60_000L
 
     fun text(r: OutcomeRecord?, nowMs: Long): String? {
-        if (r == null || nowMs - r.endedAtMs !in 0..FRESH_MS) return null
+        if (r == null) return null
+        val ownStop = r.outcome == Outcome.STOPPED_BY_YOU && r.everSent
+        if (ownStop && nowMs - r.endedAtMs !in 0..FRESH_MS) return null
         if (!r.everSent) return "Didn't go live" + (r.failure?.let { " · $it" } ?: " · nothing was sent")
         val mins = ((r.endedAtMs - r.broadcastStartedAtMs) / 60_000).coerceAtLeast(0)
         val ran = if (mins < 1) "under a minute" else "$mins min"

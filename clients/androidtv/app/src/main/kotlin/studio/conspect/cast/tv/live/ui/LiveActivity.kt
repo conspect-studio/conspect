@@ -128,7 +128,7 @@ class LiveActivity : Activity() {
             startActivity(Intent(this, AccountActivity::class.java).putExtra(AccountActivity.EXTRA_RESUME, true))
         // The last broadcast's outcome, once, only if recent, and true to it: a start that never sent says what
         // failed, never "Stopped by you" (OutcomeNote). Dismissible.
-        val last = OutcomeStore(LiveService.outcomeFile(this)).take()
+        val last = OutcomeStore(LiveService.outcomeFile(this)).peek()
         if (last?.outcome == Outcome.ENDED_BATTERY && last.everSent) ended = EndReason.BATTERY
         else awayNote = OutcomeNote.text(last, System.currentTimeMillis())
     }
@@ -397,7 +397,9 @@ class LiveActivity : Activity() {
         val dismissible = s.banner == null && awayNote != null
         banner.text = note
         banner.setCompoundDrawablesRelative(null, null, if (dismissible) icon(R.drawable.ic_close, 20) else null, null)
-        banner.setOnClickListener(if (dismissible) View.OnClickListener { awayNote = null; render() } else null)
+        banner.setOnClickListener(if (dismissible) View.OnClickListener {
+            awayNote = null; ended = null; OutcomeStore(LiveService.outcomeFile(this)).clear(); render()
+        } else null)
         banner.isClickable = dismissible
         banner.contentDescription = if (dismissible) "$note. Dismiss" else null
         // Info row.
@@ -532,6 +534,7 @@ class LiveActivity : Activity() {
             return
         }
         ended = null; awayNote = null
+        OutcomeStore(LiveService.outcomeFile(this)).clear()
         val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return
         val obj = intent.getStringExtra(EXTRA_OBJECT) ?: return
         // The real rig from the connected flow's open session. Without one (signed out, process restarted) nothing

@@ -132,7 +132,7 @@ internal object LiveScreenModel {
             idle && !canSend -> Triple("Camera and mic off · turn one on to go live", Icon.WARNING, true)
             idle && f.cameraProblem != null -> Triple("Mic only: ${f.cameraProblem.replaceFirstChar { it.lowercase() }}", Icon.WARNING, true)
             idle -> Triple("Ready: " + if (f.micWanted) "camera + mic" else "camera", Icon.CHECK, false)
-            f.phase == LivePhase.SENDING && f.rttMs != null -> Triple(Quality.label(f.rttMs), Icon.SIGNAL, f.rttMs >= Quality.POOR_MS)
+            f.phase == LivePhase.SENDING && f.rttMs != null -> Triple(Quality.label(f.rttMs), Icon.SIGNAL, false)
             else -> Triple(null, null, false)
         }
         val micLabel = if (f.micWanted && f.muted && f.iso && live) "ISO only" else "Phone mic"
@@ -158,14 +158,12 @@ internal object LiveScreenModel {
     }
 }
 
-/** Link quality words from the round trip (board r4-05: "Good · 38 ms"). */
+/**
+ * The link figure (lead: a word like "Good" from the round trip alone says nothing about loss or throughput). Only
+ * the measured number until the word can come from round trip, send backlog and encoder step-downs together.
+ */
 internal object Quality {
-    const val POOR_MS = 250L
-    fun label(rttMs: Long) = when {
-        rttMs < 120 -> "Good · $rttMs ms"
-        rttMs < POOR_MS -> "Fair · $rttMs ms"
-        else -> "Poor · $rttMs ms"
-    }
+    fun label(rttMs: Long) = "Round trip $rttMs ms"
 }
 
 /** h:mm:ss with two-digit hours (board: "REC 00:04:12"). */
