@@ -109,6 +109,12 @@ fn not_found(source_id: &str) -> Response {
 }
 
 /// Authorize the request for `source_id`, or the refusal response.
+///
+/// The credential is checked BEFORE the source is looked up: a caller that
+/// does not authenticate gets the same answer (401 without a bearer, 403
+/// with one) for an unknown source as for a known one. Only an
+/// authenticated caller (engine session, Write key) learns that a source
+/// does not exist (404).
 fn admit(
     state: &AppState,
     headers: &HeaderMap,
@@ -118,18 +124,34 @@ fn admit(
         return Err(unavailable(source_id));
     };
     let bearer = moq_publish::bearer(headers);
-    // An unknown source is 404 only for a caller that authenticates; an
-    // anonymous probe learns nothing about which sources exist.
-    if ingest.hub.policy(source_id).is_none() {
-        return Err(if bearer.is_none() && !state.auth_disabled {
-            credential_problem(source_id, CredentialReject::Unauthorized)
-        } else {
-            not_found(source_id)
-        });
-    }
     let credential = moq_publish::resolve(state, bearer.as_deref(), source_id)
         .map_err(|e| credential_problem(source_id, e))?;
+    match &credential {
+        moq_publish::Credential::SourceToken(token) => {
+            ingest
+                .hub
+                .check_token(source_id, token)
+                .map_err(|reject| credential_problem(source_id, token_reject(reject)))?;
+        }
+        moq_publish::Credential::Request(_) => {
+            if ingest.hub.policy(source_id).is_none() {
+                return Err(not_found(source_id));
+            }
+        }
+    }
     Ok((ingest, credential))
+}
+
+/// A refused static token, as a credential refusal. An unknown source, a
+/// source without a token and a wrong token all answer the same 403.
+const fn token_reject(reject: TokenIssueReject) -> CredentialReject {
+    match reject {
+        TokenIssueReject::Changed => CredentialReject::TokenChanged,
+        TokenIssueReject::NotFound
+        | TokenIssueReject::NoToken
+        | TokenIssueReject::Mismatch
+        | TokenIssueReject::Lease(_) => CredentialReject::Forbidden,
+    }
 }
 
 fn rfc3339(at: std::time::SystemTime) -> String {
@@ -166,14 +188,9 @@ pub(crate) async fn open(
             {
                 Ok(lease) => Ok(lease),
                 Err(TokenIssueReject::Lease(reject)) => Err(reject),
-                Err(TokenIssueReject::NotFound) => Err(LeaseReject::NotFound),
-                Err(TokenIssueReject::Changed) => {
-                    return credential_problem(&source_id, CredentialReject::TokenChanged);
-                }
-                // Not a credential we know: as before, 403.
-                Err(TokenIssueReject::Mismatch | TokenIssueReject::NoToken) => {
-                    return credential_problem(&source_id, CredentialReject::Forbidden);
-                }
+                // Checked in `admit`; a config change since gives the same
+                // answers as there (never a 404 to a token holder).
+                Err(reject) => return credential_problem(&source_id, token_reject(reject)),
             }
         }
     };

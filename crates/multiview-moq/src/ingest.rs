@@ -1590,6 +1590,28 @@ impl IngestHub {
         }
     }
 
+    /// Check a bearer presented as `source_id`'s static token without
+    /// minting anything (lease status and close).
+    ///
+    /// # Errors
+    /// As [`Self::issue_with_token`], never `Lease`.
+    pub fn check_token(&self, source_id: &str, token: &str) -> Result<(), TokenIssueReject> {
+        let policies = self
+            .policies
+            .read()
+            .map_err(|_| TokenIssueReject::NotFound)?;
+        let def = policies.get(source_id).ok_or(TokenIssueReject::NotFound)?;
+        let presented = digest(token);
+        match def.token {
+            Some(current) if same_digest(&current, &presented) => Ok(()),
+            _ if def.retired.iter().any(|old| same_digest(old, &presented)) => {
+                Err(TokenIssueReject::Changed)
+            }
+            Some(_) => Err(TokenIssueReject::Mismatch),
+            None => Err(TokenIssueReject::NoToken),
+        }
+    }
+
     /// Remove a `moq` source (a live config edit): its sessions end with
     /// [`EndReason::SourceRemoved`], its tickets burn, its reservation goes.
     /// Routing or unrouting the source never calls this.
