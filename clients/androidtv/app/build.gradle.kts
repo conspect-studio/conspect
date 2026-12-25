@@ -60,6 +60,7 @@ android {
         // Print every finding in the CI log, not only the first (the HTML report is not uploaded).
         textReport = true
         textOutput = file("stdout")
+        lintConfig = file("lint.xml")
     }
 
     testOptions {
