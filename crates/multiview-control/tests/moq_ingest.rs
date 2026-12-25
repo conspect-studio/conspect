@@ -1183,3 +1183,184 @@ async fn the_ticket_is_never_logged() {
     assert!(!logs.contains(&ticket), "ticket leaked into logs");
     assert!(!logs.contains(TOKEN), "source token leaked into logs");
 }
+
+/// Everything the hub hands on, with when it arrived (a background drain, so
+/// the bounded ring never overflows while a test counts).
+fn collect(
+    publisher: &multiview_moq::ingest::IngestPublisher,
+) -> Arc<Mutex<Vec<(std::time::Instant, multiview_moq::ingest::IngestUnit)>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ring = Arc::clone(&publisher.ring);
+    let out = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            while let Some(unit) = ring.pop() {
+                out.lock().unwrap().push((std::time::Instant::now(), unit));
+            }
+            if ring.is_ended() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    seen
+}
+
+fn counts(
+    seen: &Mutex<Vec<(std::time::Instant, multiview_moq::ingest::IngestUnit)>>,
+) -> (usize, usize) {
+    let seen = seen.lock().unwrap();
+    let video = seen
+        .iter()
+        .filter(|(_, u)| u.kind == UnitKind::Video)
+        .count();
+    (video, seen.len() - video)
+}
+
+/// One audio group of `count` 20 ms frames at an explicit group sequence.
+fn write_audio_at(audio: &mut moq_net::track::Producer, sequence: u64, start_us: u64, count: u64) {
+    let mut group = audio
+        .create_group(moq_net::group::Info::from(sequence))
+        .unwrap();
+    for n in 0..count {
+        let pts = start_us + n * 20_000;
+        let mut wire = bytes::BytesMut::new();
+        hang::container::Frame {
+            timestamp: hang::container::Timestamp::from_micros(pts).unwrap(),
+            payload: bytes::Bytes::from_static(&[0xfc, 0xff, 0xfe]),
+        }
+        .encode(&mut wire)
+        .unwrap();
+        group
+            .write_frame(moq_net::Timestamp::from_micros(pts).unwrap(), wire.freeze())
+            .unwrap();
+    }
+    group.finish().unwrap();
+}
+
+/// A live publisher with a warmed-up subscription on both tracks, and the
+/// unit counts the warm-up left.
+async fn warmed(
+    door: &Door,
+) -> (
+    Publisher,
+    multiview_moq::ingest::IngestPublisher,
+    Arc<Mutex<Vec<(std::time::Instant, multiview_moq::ingest::IngestUnit)>>>,
+    (usize, usize),
+) {
+    let body = lease(door).await;
+    let mut p = publish(
+        door,
+        body["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, AUDIO_OPUS),
+    )
+    .await
+    .unwrap();
+    let taken = take_publisher(&door.hub).await;
+    let seen = collect(&taken);
+    write_group(&mut p.video, 0, 14, 200);
+    write_audio(&mut p.audio, 0, 5);
+    wait_until("the warm-up reached the hub", || {
+        let (v, a) = counts(&seen);
+        v >= 15 && a >= 5
+    })
+    .await;
+    let base = counts(&seen);
+    (p, taken, seen, base)
+}
+
+/// The emulator run that lost 4-6 % of audio: a phone descheduled for half a
+/// second then writes its backlog at once. Over real QUIC every audio and
+/// video unit of the burst must reach the hub, in order, within the lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_publishers_burst_is_delivered_whole() {
+    let door = door(DEFAULT_LIMITS).await;
+    let (mut p, _taken, seen, base) = warmed(&door).await;
+    let (mut sent_v, mut sent_a) = (0usize, 0usize);
+    // 3 s of media: 100 ms audio groups (5 x 20 ms), 500 ms video groups
+    // (IDR + 14 at 30 fps). From 1.0 s to 1.5 s the phone is descheduled:
+    // those groups are written in one burst at 1.5 s.
+    let start = tokio::time::Instant::now();
+    let mut burst_end = None;
+    for step in 0..30u64 {
+        let media_us = 500_000 + step * 100_000;
+        if !(10..15).contains(&step) {
+            tokio::time::sleep_until(start + Duration::from_millis(step * 100)).await;
+        }
+        if step % 5 == 0 {
+            write_group(&mut p.video, media_us, 14, 200);
+            sent_v += 15;
+        }
+        write_audio(&mut p.audio, media_us, 5);
+        sent_a += 5;
+        if step == 14 {
+            burst_end = Some(std::time::Instant::now());
+        }
+    }
+    let _ = burst_end;
+    let want = (base.0 + sent_v, base.1 + sent_a);
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while counts(&seen) != want {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let got = counts(&seen);
+    assert_eq!(
+        (got.0 - base.0, got.1 - base.1),
+        (sent_v, sent_a),
+        "units delivered (video, audio) after a 500 ms stall and burst"
+    );
+    let seen = seen.lock().unwrap();
+    for kind in [UnitKind::Video, UnitKind::Audio] {
+        let pts: Vec<u64> = seen
+            .iter()
+            .filter(|(_, u)| u.kind == kind)
+            .map(|(_, u)| u.pts_us)
+            .collect();
+        assert!(
+            pts.windows(2).all(|w| w[0] < w[1]),
+            "{kind:?} delivered in timestamp order"
+        );
+    }
+}
+
+/// Groups arriving out of order (a lost or delayed QUIC stream): each later
+/// group is written 40 ms before the one it follows. Every unit is
+/// delivered, in sequence order, and the late one is not skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reordered_groups_are_delivered_in_sequence() {
+    let door = door(DEFAULT_LIMITS).await;
+    let (mut p, _taken, seen, base) = warmed(&door).await;
+    let mut sent = 0usize;
+    // Audio group 0 was the warm-up; pairs (2,1), (4,3), ... follow.
+    for pair in 0..10u64 {
+        let first = 1 + pair * 2;
+        let media = |seq: u64| seq * 100_000;
+        write_audio_at(&mut p.audio, first + 1, media(first + 1), 5);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        write_audio_at(&mut p.audio, first, media(first), 5);
+        sent += 10;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+    }
+    let want = base.1 + sent;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while counts(&seen).1 != want {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(counts(&seen).1 - base.1, sent, "audio units delivered");
+    let pts: Vec<u64> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, u)| u.kind == UnitKind::Audio)
+        .map(|(_, u)| u.pts_us)
+        .collect();
+    assert!(
+        pts.windows(2).all(|w| w[0] < w[1]),
+        "audio in sequence order: {pts:?}"
+    );
+}
