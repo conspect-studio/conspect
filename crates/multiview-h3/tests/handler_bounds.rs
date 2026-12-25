@@ -355,3 +355,53 @@ async fn handshake_cap_refuses_without_touching_connections() {
         0
     );
 }
+
+/// A session closed with a code while it still has open streams: the peer
+/// must be able to read the code before any of those streams is reset.
+/// QUIC does not order frames across streams, so a reset sent first ends
+/// the peer's session on its own and it never reads the code (a refused
+/// publisher saw a bare close and redialled for ever). The resets linger
+/// until the peer has acted on the close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_code_is_readable_before_its_streams_are_reset() {
+    let (server, mut sessions, _dropped) = wt_server(H3Limits::default(), false).await;
+    let mut client = h3_client(&server).await;
+    let mut stream = connect(&mut client).await;
+    let session = tokio::time::timeout(TIMEOUT, sessions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut uni = session.open_uni().await.unwrap();
+    web_transport_trait::SendStream::write(&mut uni, b"payload")
+        .await
+        .unwrap();
+    let (_, mut recv, _) = tokio::time::timeout(TIMEOUT, client.uni.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // Close with a code, then drop the unfinished stream (as moq does).
+    session.close(422, "refused");
+    drop(uni);
+    drop(session);
+    // Read the uni stream to its end: a reset must not come before the
+    // capsule is readable.
+    let mut buf = [0u8; 64];
+    let reset = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match recv.read(&mut buf).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return false,
+                Err(_) => return true,
+            }
+        }
+    })
+    .await;
+    assert!(
+        !matches!(reset, Ok(true)),
+        "a stream reset reached the peer before it acted on the close"
+    );
+    assert_eq!(
+        recv_close(&mut stream).await,
+        Some((422, "refused".to_owned()))
+    );
+}
