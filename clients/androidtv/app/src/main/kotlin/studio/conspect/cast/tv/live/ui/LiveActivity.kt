@@ -288,7 +288,8 @@ class LiveActivity : Activity() {
         // handed to the return player when it starts (ReturnPreview).
         pip = android.view.TextureView(this).apply {
             contentDescription = "Return picture"
-            background = outline(0, WHITE, 8)
+            // No background here: TextureView throws on any non-null background (targetSdk >= 24), which crashed
+            // this screen on open (run 51856589238). pipBox draws the outline.
             surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) {
                     pipSurface = android.view.Surface(t); studio.conspect.cast.tv.live.service.ReturnPreview.surface = pipSurface
