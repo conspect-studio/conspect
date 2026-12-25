@@ -921,3 +921,79 @@ fn a_revoke_beyond_the_memory_bound_is_not_reported_applied_but_still_ends_sessi
         .unwrap();
     assert_eq!(applied.stored, vec!["grt_never_seen".to_owned()]);
 }
+
+/// Review finding 1: a play admitted before this installation published (no
+/// self-hearing then) is ended `return-would-echo` the moment the mic publish
+/// is admitted, before its leg exists; the publish itself is untouched.
+#[test]
+fn a_mic_publish_after_the_play_ends_only_the_echoing_play() {
+    let s = store();
+    s.set_return_excludes(Arc::new(|_: &str| Some(vec!["other".to_owned()])));
+    let p = s.redeem(&play(None, "p_echo"), now()).unwrap();
+    let closed = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&closed);
+    assert!(s.bind_session(
+        &p.session_id,
+        SessionTransport::WebRtc,
+        Box::new(move |r| seen.lock().unwrap().push(r)),
+    ));
+    let m = s.redeem(&sign(&claims()), now()).unwrap();
+    assert_eq!(*closed.lock().unwrap(), vec![EndReason::ReturnWouldEcho]);
+    assert_eq!(
+        s.authorize_play(&p.session_token, "return-1", now()).err(),
+        Some(AccountReject::Ended(EndReason::ReturnWouldEcho))
+    );
+    assert!(s
+        .authorize_publish(&m.session_token, "phone-cam", now())
+        .is_ok());
+    assert_eq!(EndReason::ReturnWouldEcho.slug(), "return-would-echo");
+}
+
+/// Review finding 1: the check is re-run on every play admission and when the
+/// excludes lookup is replaced (each config the engine starts with, restored
+/// sessions included), not only at redeem.
+#[test]
+fn a_changed_return_exclude_ends_the_play_on_reload_and_play_admission() {
+    let s = store();
+    s.set_return_excludes(Arc::new(|_: &str| Some(vec!["phone-cam".to_owned()])));
+    let m = s.redeem(&sign(&claims()), now()).unwrap();
+    let p = s.redeem(&play(Some("phone-cam"), "p_ok"), now()).unwrap();
+    assert!(s
+        .authorize_play(&p.session_token, "return-1", now())
+        .is_ok());
+    let q = s.redeem(&play(Some("programme"), "p_prog"), now()).unwrap();
+    // The return no longer leaves the phone out.
+    s.set_return_excludes(Arc::new(|_: &str| Some(vec!["other".to_owned()])));
+    assert_eq!(
+        s.authorize_play(&p.session_token, "return-1", now()).err(),
+        Some(AccountReject::Ended(EndReason::ReturnWouldEcho))
+    );
+    assert!(
+        s.authorize_play(&q.session_token, "return-1", now())
+            .is_ok(),
+        "programme audio chosen explicitly stays"
+    );
+    assert!(s
+        .authorize_publish(&m.session_token, "phone-cam", now())
+        .is_ok());
+}
+
+/// Review finding 1: restored sessions are re-checked against the lookup of the
+/// config the engine starts with.
+#[test]
+fn a_restored_echoing_play_is_ended_when_the_lookup_is_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account-sessions.json");
+    let s = AccountGrants::persistent(trust(), path.clone()).unwrap();
+    s.revoke_sync_complete(now());
+    s.set_return_excludes(Arc::new(|_: &str| Some(vec!["phone-cam".to_owned()])));
+    s.redeem(&sign(&claims()), now()).unwrap();
+    let p = s.redeem(&play(Some("phone-cam"), "p_rest"), now()).unwrap();
+    drop(s);
+    let r = AccountGrants::persistent(trust(), path).unwrap();
+    r.set_return_excludes(Arc::new(|_: &str| Some(vec!["other".to_owned()])));
+    assert_eq!(
+        r.authorize_play(&p.session_token, "return-1", now()).err(),
+        Some(AccountReject::Ended(EndReason::ReturnWouldEcho))
+    );
+}

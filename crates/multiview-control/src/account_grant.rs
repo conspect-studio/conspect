@@ -352,6 +352,11 @@ pub enum EndReason {
     AccountEnded,
     /// A newer grant for the same object took the publish over.
     TakenOver,
+    /// A play of the return was ended (never the publish) because the return
+    /// no longer leaves this installation's published audio out: the mic
+    /// publish started after it, or the return's mix-minus changed. The app
+    /// chooses another return.
+    ReturnWouldEcho,
     /// The transport stayed away longer than the redial grace.
     GraceElapsed,
     /// A leg was replaced by a newer leg of the same session (closers only;
@@ -374,6 +379,7 @@ impl EndReason {
             Self::OrganisationEnded => "organisation-ended",
             Self::AccountEnded => "account-ended",
             Self::TakenOver => "taken-over",
+            Self::ReturnWouldEcho => "return-would-echo",
             Self::GraceElapsed | Self::LegReplaced | Self::Ended => "session-ended",
         }
     }
@@ -562,12 +568,56 @@ impl AccountGrants {
         *self.trust.write().unwrap_or_else(PoisonError::into_inner) = Some(trust);
     }
 
-    /// Install the mix-minus lookup used by the play-return self-hearing check.
+    /// Install (or replace) the mix-minus lookup used by the play-return
+    /// self-hearing check, then re-check every live play against it (restored
+    /// sessions included): a play whose return no longer leaves its
+    /// installation's publish out ends [`EndReason::ReturnWouldEcho`].
     pub fn set_return_excludes(&self, lookup: ReturnExcludes) {
         *self
             .excludes
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Some(lookup);
+        self.end_echoing_plays(SystemTime::now());
+    }
+
+    /// End every live play the self-hearing rule no longer admits, with
+    /// [`EndReason::ReturnWouldEcho`]. Only play sessions: a publish is never
+    /// ended for this. Returns how many ended.
+    fn end_echoing_plays(&self, now: SystemTime) -> usize {
+        let closers = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys: Vec<[u8; 32]> = state
+                .sessions
+                .iter()
+                .filter(|(_, s)| {
+                    s.claims.operations.contains(&GrantOperation::PlayReturn)
+                        && self.play_allowed(&state, &s.claims).is_err()
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            let mut closers = Vec::new();
+            for k in &keys {
+                closers.push(Self::take_session(
+                    &mut state,
+                    k,
+                    EndReason::ReturnWouldEcho,
+                    now,
+                ));
+            }
+            closers
+        };
+        let n = closers.len();
+        if n > 0 {
+            tracing::info!(
+                ended = n,
+                "account play sessions ended: the return would carry the phone's own audio"
+            );
+            for c in closers {
+                Self::fire(c, EndReason::ReturnWouldEcho);
+            }
+            let _ = self.persist();
+        }
+        n
     }
 
     /// Whether grants are configured at all.
@@ -825,6 +875,11 @@ impl AccountGrants {
             (opened, fired)
         };
         Self::fire(taken, EndReason::TakenOver);
+        // A new mic publish closes any play of this installation whose return
+        // would now carry it, before the publish leg can exist (review finding 1).
+        if opened.operations.contains(&GrantOperation::PublishMic) {
+            self.end_echoing_plays(now);
+        }
         // A session that cannot survive a restart is not opened (redial after a
         // restart is part of the contract).
         if self.persist().is_err() {
@@ -878,7 +933,7 @@ impl AccountGrants {
         &self,
         token: &str,
         object_id: &str,
-        _now: SystemTime,
+        now: SystemTime,
     ) -> Result<PublishAdmission, AccountReject> {
         let (session_id, claims) = match self.check(token, object_id, GrantOperation::PublishCamera)
         {
@@ -887,11 +942,16 @@ impl AccountGrants {
             }
             other => other?,
         };
+        let mic = claims.operations.contains(&GrantOperation::PublishMic);
+        if mic {
+            // Close an echoing play before the mic leg is admitted.
+            self.end_echoing_plays(now);
+        }
         Ok(PublishAdmission {
             grant_id: session_id,
             installation: claims.installation.clone(),
             camera: claims.operations.contains(&GrantOperation::PublishCamera),
-            mic: claims.operations.contains(&GrantOperation::PublishMic),
+            mic,
             expires_at: claims.session_ends_at,
         })
     }
@@ -904,8 +964,12 @@ impl AccountGrants {
         &self,
         token: &str,
         output_id: &str,
-        _now: SystemTime,
+        now: SystemTime,
     ) -> Result<PlayAdmission, AccountReject> {
+        self.check(token, output_id, GrantOperation::PlayReturn)?;
+        // Re-run the self-hearing rule on every play admission (review
+        // finding 1); an echoing play ends here and answers its reason.
+        self.end_echoing_plays(now);
         let (session_id, claims) = self.check(token, output_id, GrantOperation::PlayReturn)?;
         Ok(PlayAdmission {
             session_id,
