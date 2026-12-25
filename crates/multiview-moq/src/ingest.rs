@@ -1399,6 +1399,10 @@ struct HubInner {
     persist_seq: u64,
 }
 
+/// A test seam: the step it runs at, and what runs there.
+#[cfg(test)]
+type PauseHook = (&'static str, Box<dyn FnOnce() + Send>);
+
 /// The ingest registry: configured `moq` sources, their leases, tickets and
 /// live sessions, plus the rendezvous the decode loops take publishers from.
 pub struct IngestHub {
@@ -1412,7 +1416,7 @@ pub struct IngestHub {
     store: Arc<ReservationStore>,
     /// Test seam: run once at a named step, to force an interleaving.
     #[cfg(test)]
-    pause: Mutex<Option<(&'static str, Box<dyn FnOnce() + Send>)>>,
+    pause: Mutex<Option<PauseHook>>,
     live_sessions: Arc<AtomicUsize>,
     limits: IngestLimits,
     shutdown: watch::Sender<bool>,
@@ -3172,9 +3176,7 @@ async fn pump_track(
             }
             true
         });
-        let Some((groups, units)) = released else {
-            return None;
-        };
+        let (groups, units) = released?;
         if groups > 0 {
             loss.skip(groups, units);
         }
