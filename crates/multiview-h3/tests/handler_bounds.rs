@@ -360,8 +360,11 @@ async fn handshake_cap_refuses_without_touching_connections() {
 /// must be able to read the code before any of those streams is reset.
 /// QUIC does not order frames across streams, so a reset sent first ends
 /// the peer's session on its own and it never reads the code (a refused
-/// publisher saw a bare close and redialled for ever). The resets linger
-/// until the peer has acted on the close.
+/// publisher saw a bare close and redialled for ever).
+///
+/// The peer holds the capsule unread: as long as it has not acted on the
+/// close (the connection stays open), no reset or stop may reach it, for
+/// the whole linger. Only then does it read the code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_code_is_readable_before_its_streams_are_reset() {
     let (server, mut sessions, _dropped) = wt_server(H3Limits::default(), false).await;
@@ -379,29 +382,243 @@ async fn a_close_code_is_readable_before_its_streams_are_reset() {
         .await
         .unwrap()
         .unwrap();
+    // A peer stream the server is reading: its stop must wait too.
+    let mut peer_uni = client.conn.open_uni().await.unwrap();
+    peer_uni.write_all(&wt_uni(b'x')).await.unwrap();
     // Close with a code, then drop the unfinished stream (as moq does).
     session.close(422, "refused");
     drop(uni);
     drop(session);
-    // Read the uni stream to its end: a reset must not come before the
-    // capsule is readable.
+    // Capsule held unread: nothing on any stream may end before the peer
+    // acted on the close (it never does here, so the whole first linger).
     let mut buf = [0u8; 64];
-    let reset = tokio::time::timeout(Duration::from_millis(300), async {
+    let held = Instant::now();
+    let reset = tokio::time::timeout(Duration::from_millis(900), async {
         loop {
             match recv.read(&mut buf).await {
                 Ok(Some(_)) => {}
-                Ok(None) => return false,
-                Err(_) => return true,
+                Ok(None) => return "fin",
+                Err(_) => return "reset",
             }
         }
     })
     .await;
     assert!(
-        !matches!(reset, Ok(true)),
-        "a stream reset reached the peer before it acted on the close"
+        reset.is_err(),
+        "the stream ended ({reset:?}) after {:?}, before the peer read the close",
+        held.elapsed()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), peer_uni.stopped())
+            .await
+            .is_err(),
+        "the peer's stream was stopped before it read the close"
     );
     assert_eq!(
         recv_close(&mut stream).await,
         Some((422, "refused".to_owned()))
     );
+}
+
+/// A WebTransport uni stream header for the first session (the CONNECT on
+/// client bidi stream 0): type 0x54 as a 2-byte varint, then the session
+/// id, then one payload byte.
+fn wt_uni(byte: u8) -> [u8; 4] {
+    [0x40, 0x54, 0x00, byte]
+}
+
+/// The handler side of a session the tests drive by hand.
+async fn session_pair() -> (Server, Client, ClientStream, WtSession) {
+    let (server, mut sessions, _dropped) = wt_server(H3Limits::default(), false).await;
+    let mut client = h3_client(&server).await;
+    let stream = connect(&mut client).await;
+    let session = tokio::time::timeout(TIMEOUT, sessions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    (server, client, stream, session)
+}
+
+/// Once `close()` returns, nothing more is sent or read on the session,
+/// on any handle or stream, at once (a revoke or fence acts immediately),
+/// even though the capsule may not be on the wire yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_close_returns_nothing_more_is_sent_or_read() {
+    use web_transport_trait::{RecvStream as _, SendStream as _};
+    let (server, client, _stream, session) = session_pair().await;
+    let other = session.clone();
+    let mut uni = session.open_uni().await.unwrap();
+    uni.write(b"before").await.unwrap();
+    let (mut bi_send, mut bi_recv) = session.open_bi().await.unwrap();
+    bi_send.write(b"before").await.unwrap();
+    // The peer opens a stream and keeps sending on it.
+    let mut peer = client.conn.open_uni().await.unwrap();
+    peer.write_all(&wt_uni(b'a')).await.unwrap();
+    let mut accepted = tokio::time::timeout(TIMEOUT, session.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut first = [0u8; 1];
+    assert_eq!(accepted.read(&mut first).await.unwrap(), Some(1));
+
+    session.close(9, "revoked");
+    let now = Duration::from_millis(50);
+    for (what, res) in [
+        (
+            "write",
+            tokio::time::timeout(now, uni.write(b"after"))
+                .await
+                .map(|r| r.map(|_| ())),
+        ),
+        (
+            "bi write",
+            tokio::time::timeout(now, bi_send.write(b"after"))
+                .await
+                .map(|r| r.map(|_| ())),
+        ),
+        (
+            "open_uni",
+            tokio::time::timeout(now, other.open_uni())
+                .await
+                .map(|r| r.map(|_| ())),
+        ),
+        (
+            "open_bi",
+            tokio::time::timeout(now, other.open_bi())
+                .await
+                .map(|r| r.map(|_| ())),
+        ),
+        (
+            "accept_uni",
+            tokio::time::timeout(now, other.accept_uni())
+                .await
+                .map(|r| r.map(|_| ())),
+        ),
+        (
+            "accept_bi",
+            tokio::time::timeout(now, other.accept_bi())
+                .await
+                .map(|r| r.map(|_| ())),
+        ),
+        (
+            "bi read",
+            tokio::time::timeout(now, bi_recv.read(&mut first))
+                .await
+                .map(|r| r.map(|_| ())),
+        ),
+        (
+            "read",
+            tokio::time::timeout(now, accepted.read(&mut first))
+                .await
+                .map(|r| r.map(|_| ())),
+        ),
+        (
+            "datagram",
+            Ok(other.send_datagram(Bytes::from_static(b"d"))),
+        ),
+    ] {
+        let err = res.unwrap_or_else(|_| panic!("{what} did not fail at once"));
+        assert!(
+            matches!(
+                &err,
+                Err(multiview_h3::WtError::SessionClosed { code: 9, .. })
+            ),
+            "{what} after close: {err:?}"
+        );
+    }
+    // The peer keeps opening streams and sending: none of it is read.
+    let rejected = Counters::get(&server.endpoint.counters().wt_streams_rejected);
+    for _ in 0..4 {
+        let mut late = client.conn.open_uni().await.unwrap();
+        late.write_all(&wt_uni(b'z')).await.unwrap();
+        let _ = peer.write_all(b"more").await;
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    while Counters::get(&server.endpoint.counters().wt_streams_rejected) < rejected + 4 {
+        assert!(Instant::now() < deadline, "late streams were not rejected");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        tokio::time::timeout(now, other.accept_uni())
+            .await
+            .unwrap()
+            .is_err(),
+        "a late stream was handed to the handler"
+    );
+}
+
+/// The first close wins: a second close neither changes the code the
+/// handler sees nor the one the peer reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_closes_the_first_code_wins() {
+    let (_server, _client, mut stream, session) = session_pair().await;
+    session.close(7, "first");
+    session.close(8, "second");
+    assert!(matches!(
+        session.closed().await,
+        multiview_h3::WtError::SessionClosed { code: 7, ref reason } if reason == "first"
+    ));
+    assert_eq!(recv_close(&mut stream).await, Some((7, "first".to_owned())));
+}
+
+/// The peer's close racing a local one: the session ends with exactly one
+/// of the two codes, `closed()` resolves, and nothing hangs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_close_racing_a_local_close_ends_once() {
+    for _ in 0..20 {
+        let (_server, _client, mut stream, session) = session_pair().await;
+        let peer = async {
+            let _ = stream
+                .send_data(Bytes::from(multiview_h3::capsule::encode_close(5, "peer")))
+                .await;
+        };
+        let local = async { session.close(6, "local") };
+        tokio::join!(peer, local);
+        let closed = tokio::time::timeout(TIMEOUT, session.closed())
+            .await
+            .expect("closed() never resolved");
+        assert!(
+            matches!(
+                &closed,
+                multiview_h3::WtError::SessionClosed { code: 5 | 6, .. }
+            ),
+            "{closed:?}"
+        );
+        assert!(matches!(
+            session.closed().await,
+            multiview_h3::WtError::SessionClosed { code, .. }
+                if matches!(&closed, multiview_h3::WtError::SessionClosed { code: c, .. } if *c == code)
+        ));
+    }
+}
+
+/// `closed()` resolves even when the runtime serving the connection shuts
+/// down right after the close (its tasks are dropped, not run): the close
+/// is marked synchronously, not by a spawned task.
+#[test]
+fn closed_resolves_when_the_runtime_shuts_down() {
+    let serving = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (server, client, stream, session) = serving.block_on(session_pair());
+    serving.block_on(async { session.close(11, "shutdown") });
+    serving.shutdown_background();
+    let other = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let closed = other
+        .block_on(async { tokio::time::timeout(Duration::from_secs(1), session.closed()).await });
+    assert!(
+        matches!(
+            &closed,
+            Ok(multiview_h3::WtError::SessionClosed { code: 11, .. })
+        ),
+        "{closed:?}"
+    );
+    // Their runtime is gone: do not run their destructors without one.
+    #[allow(clippy::mem_forget, reason = "their runtime is gone")]
+    std::mem::forget((server, client, stream, session));
 }
