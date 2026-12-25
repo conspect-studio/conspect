@@ -84,6 +84,8 @@ internal class VideoDecoder(
         fun onFirstDecoded() {}
         fun onFirstFrame()
         fun onRendered(ptsUs: Long)
+        /** The system displayed [ptsUs] at [systemNs] by its own clock (never an echo of our request). */
+        fun onDisplayed(ptsUs: Long, systemNs: Long) {}
         /** Input fell behind or a frame could not be fed: resync at the next keyframe. */
         fun onBacklog()
         /** A codec error; the decoder is already rebuilding. The owner resyncs at the next keyframe. */
@@ -110,6 +112,15 @@ internal class VideoDecoder(
     @Volatile var displayedPtsUs = 0L
         private set
     @Volatile var displayedAtNs = 0L
+        private set
+    /** Requested release time per pts, until the system reports that frame (bounded). */
+    private val requested = object : LinkedHashMap<Long, Long>() {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<Long, Long>?) = size > 64
+    }
+    /** Display reports that only echoed our requested time, and ones that did not (an independent clock). */
+    @Volatile var echoed = 0L
+        private set
+    @Volatile var independent = 0L
         private set
     /** When the last rendered frame is due on screen (monotonic ns). */
     @Volatile var lastRenderAtNs = 0L
@@ -142,7 +153,14 @@ internal class VideoDecoder(
             // The system's own render timestamp (API 23+): when the frame really reached the display, independent of
             // our PlaybackClock. Used only for the A/V offset diagnostic. Not every surface reports it.
             if (Build.VERSION.SDK_INT >= 23) runCatching {
-                c.setOnFrameRenderedListener({ _, ptsUs, systemNs -> displayedPtsUs = ptsUs; displayedAtNs = systemNs }, handler)
+                c.setOnFrameRenderedListener({ _, ptsUs, systemNs ->
+                    // An echo: the reported time is the release time we asked for (within 0.5 ms), i.e. our own
+                    // audio-following schedule, not a display clock. Run c217e77b: every frame on the emulator.
+                    val asked = requested.remove(ptsUs)
+                    if (asked != null && kotlin.math.abs(systemNs - asked) < 500_000L) { echoed++; return@setOnFrameRenderedListener }
+                    displayedPtsUs = ptsUs; displayedAtNs = systemNs; independent++
+                    listener.onDisplayed(ptsUs, systemNs)
+                }, handler)
             }
             c.start()
             codec = c
@@ -245,6 +263,7 @@ internal class VideoDecoder(
                     if (!everFirst) { everFirst = true; listener.onFirstFrame() }
                 }
                 lastRenderAtNs = at
+                requested[info.presentationTimeUs] = at
                 listener.onRendered(info.presentationTimeUs)
             } catch (e: Exception) { fault(e) }
         }
@@ -390,33 +409,35 @@ internal class AudioDecoder(
      * Audio only: video follows the audio clock, so a late picture can never hold the sound back.
      */
     private fun trimToLiveEdge(newestUs: Long) {
-        val played = lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
-        val audibleNowUs = played + (System.nanoTime() - lastPlayedAtNs) / 1_000
-        if (newestUs - audibleNowUs <= EDGE_BOUND_MS * 1_000L) return
-        val unitsBefore = edgeDroppedUnits; val pcmBefore = edgeDroppedPcmMs
-        val inTrackMs = maxOf(0L, trackMs)
-        // Keep the newest EDGE_TARGET_MS in total: what is in the track counts first, then pending PCM, then input.
-        var keepUs = (EDGE_TARGET_MS - inTrackMs) * 1_000L
-        val pcmKeepMs = minOf(pendingMs, maxOf(0L, keepUs / 1_000))
-        // Whole decoded buffers only, never one the track has started (no torn AAC frame).
-        while (pendingMs > pcmKeepMs && pending.size > 1 && !pending.first().started) {
-            val old = pending.removeFirst(); pendingBytes -= old.buf.remaining()
-            edgeDroppedPcmMs += old.buf.remaining() * 1000L / (sampleRate * channels * 2)
+        val ahead = aheadMs(newestUs) ?: return
+        val inputs = input.toList()
+        val plan = LiveEdge.plan(ahead, pending.map { Pair(it.buf.remaining() * 1000L / (sampleRate * channels * 2), it.started) },
+            inputs.map { it.ptsUs }, newestUs)
+        if (plan.isEmpty) return
+        // Pending: whole unstarted buffers in order, the started head (if any) kept.
+        var skip = plan.pendingFrom; var n = plan.pendingCount
+        val it = pending.iterator()
+        while (it.hasNext() && n > 0) {
+            val p = it.next()
+            if (skip > 0) { skip--; continue }
+            it.remove(); pendingBytes -= p.buf.remaining(); n--
+            edgeDroppedPcmMs += p.buf.remaining() * 1000L / (sampleRate * channels * 2)
         }
-        keepUs -= pcmKeepMs * 1_000L
-        val keepFromUs = newestUs - maxOf(0L, keepUs)
-        while (input.size > 1) {
-            val head = input.peek() ?: break
-            if (head.ptsUs >= keepFromUs) break
-            input.poll(); edgeDroppedUnits++
-        }
-        if (edgeDroppedUnits != unitsBefore || edgeDroppedPcmMs != pcmBefore) {
-            // Whole coded frames and whole decoded buffers only; the PCM after the splice fades in over a few ms, so
-            // the jump between the last sample played and the next one cannot click.
-            fadeInNext = true
-            synchronized(trimTimes) { trimTimes.addLast(SystemClock.elapsedRealtime()) }
-            trimEvents++
-        }
+        repeat(plan.inputCount) { if (input.size > 1 && input.poll() != null) edgeDroppedUnits++ }
+        // Whole coded frames and whole decoded buffers only; the PCM after the splice fades in over a few ms, so
+        // the jump between the last sample played and the next one cannot click.
+        fadeInNext = true
+        synchronized(trimTimes) { trimTimes.addLast(SystemClock.elapsedRealtime()) }
+        trimEvents++
+    }
+
+    /**
+     * The one end-to-end live-edge figure (ms): the newest audio received minus the media time audible now (DAC
+     * timestamp advanced to now). The trim bound, the 60 s steady window and audio_buffered_ms all use it.
+     */
+    fun aheadMs(newestUs: Long): Long? {
+        val played = lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return null
+        return (newestUs - (played + (System.nanoTime() - lastPlayedAtNs) / 1_000)) / 1_000
     }
 
     /** Set by a trim: the next PCM written to the track fades in ([SpliceFade]). Thread: handler. */
@@ -552,8 +573,48 @@ internal class AudioDecoder(
     companion object {
         const val INPUT_CAPACITY = 24; const val MAX_PENDING_MS = 300
         /** Live edge for return audio: trim when more than BOUND is queued ahead of the ear, down to TARGET. */
-        const val EDGE_BOUND_MS = 250L; const val EDGE_TARGET_MS = 150L
+        const val EDGE_BOUND_MS = LiveEdge.BOUND_MS; const val EDGE_TARGET_MS = LiveEdge.TARGET_MS
         const val TRACK_MS = 80
+    }
+}
+
+/**
+ * Live-edge policy for return audio (talkback), pure. When the end-to-end figure ([AudioDecoder.aheadMs]) exceeds
+ * [BOUND_MS], drop the oldest whole units until it is at most [TARGET_MS]: decoded buffers not yet started (a started
+ * head stays; the old loop stopped at it, which is why run c217e77b held 145-161 ms of pending PCM and trimmed 1-3
+ * times while 380 ms ahead), then coded frames, always keeping the newest coded frame.
+ */
+internal object LiveEdge {
+    const val BOUND_MS = 250L
+    const val TARGET_MS = 150L
+    /** AAC-LC frame at 48 kHz, for coded frames whose span is not known from a neighbour. */
+    const val CODED_MS = 21L
+
+    data class Plan(val pendingFrom: Int, val pendingCount: Int, val inputCount: Int, val droppedMs: Long) {
+        val isEmpty get() = pendingCount == 0 && inputCount == 0
+    }
+
+    /** [pending]: (ms, started) oldest first. [inputPtsUs]: coded frames waiting, oldest first. */
+    fun plan(aheadMs: Long, pending: List<Pair<Long, Boolean>>, inputPtsUs: List<Long>, newestUs: Long): Plan {
+        if (aheadMs <= BOUND_MS) return Plan(0, 0, 0, 0)
+        var excess = aheadMs - TARGET_MS
+        val from = if (pending.firstOrNull()?.second == true) 1 else 0
+        var pc = 0
+        for (k in from until pending.size) {
+            if (pending[k].second) break
+            val ms = pending[k].first
+            if (ms > excess) break
+            excess -= ms; pc++
+        }
+        var ic = 0
+        if (pc == pending.size - from) {
+            for (k in 0 until inputPtsUs.size - 1) {
+                val ms = ((inputPtsUs[k + 1] - inputPtsUs[k]) / 1_000).takeIf { it in 1..200 } ?: CODED_MS
+                if (ms > excess) break
+                excess -= ms; ic++
+            }
+        }
+        return Plan(from, pc, ic, aheadMs - TARGET_MS - excess)
     }
 }
 

@@ -153,17 +153,14 @@ internal class MoqReturnPlayer(
     val audioUnderruns: Int get() = audio?.underruns ?: 0
 
     fun audioBufferedMs(): Long? {
-        val a = audio ?: return null
-        val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return null
-        val playingNow = played + (System.nanoTime() - a.lastPlayedAtNs) / 1_000
-        return (lastAudioPtsUs - playingNow) / 1_000
+        // The same end-to-end figure the live-edge bound acts on.
+        return audio?.aheadMs(lastAudioPtsUs)
     }
     /** A/V offset: the video frame rendered last minus the audio audible at that moment, ms (positive = video ahead). */
     @Volatile var avOffsetMs: Long? = null
         private set
-    /** Frames whose "rendered" time equalled the requested release time (no independent display clock). */
-    @Volatile var echoed = 0L
-        private set
+    /** Display reports that only echoed the requested release time (no independent display clock). */
+    val echoed: Long get() = video?.echoed ?: 0
     @Volatile private var lastAudioPtsUs = 0L
     /** Audio access units: received from the relay, admitted by the gate, refused by a full decoder input. */
     @Volatile var audioUnitsIn = 0L
@@ -283,22 +280,15 @@ internal class MoqReturnPlayer(
                 override fun onConfigured() = reached("decoder-configured")
                 override fun onFirstDecoded() = reached("first-decoded")
                 override fun onFirstFrame() { reached("first-rendered"); mediaFlowing() }
-                override fun onRendered(ptsUs: Long) {
-                    // A/V offset from two independent clocks: the system's display timestamp of a video frame
-                    // (OnFrameRenderedListener) against the AudioTrack's DAC timestamp. Our own schedule (renderAtNs)
-                    // is NOT used: it follows the audio clock, so it would read 0 by construction. No display
-                    // timestamp from this surface: stays null ("unmeasured").
+                override fun onRendered(ptsUs: Long) {}
+                // A/V offset from two independent clocks only: the system's display time of a frame (not an echo of
+                // the release time we asked for, filtered in VideoDecoder) against the AudioTrack's DAC timestamp.
+                // No independent report: stays null and prints "unmeasured".
+                override fun onDisplayed(ptsUs: Long, systemNs: Long) {
                     val a = audio ?: return
-                    val v = video ?: return
                     val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
-                    if (v.displayedAtNs == 0L) return
-                    // The emulator's surface echoes the requested release time as the "rendered" time, which is our own
-                    // schedule (it follows the audio clock): then the offset is 0 by construction, not measured.
-                    if (kotlin.math.abs(v.displayedAtNs - v.lastRenderAtNs) < 200_000L && v.displayedPtsUs == ptsUs) {
-                        echoed++; return
-                    }
-                    val audibleThen = played + (v.displayedAtNs - a.lastPlayedAtNs) / 1_000
-                    avOffsetMs = (v.displayedPtsUs - audibleThen) / 1_000
+                    val audibleThen = played + (systemNs - a.lastPlayedAtNs) / 1_000
+                    avOffsetMs = (ptsUs - audibleThen) / 1_000
                 }
                 // Video fell behind: resync the picture only; audio keeps playing.
                 override fun onBacklog() { resyncGateOnly(); video?.flush() }
