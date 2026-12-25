@@ -1074,6 +1074,43 @@ async fn same_feed_take(feedless: bool) {
     assert_eq!(rig.routing.bus("cast-1"), "src:a");
 }
 
+/// Someone else takes the output to the feed a start waits for: the start
+/// uses it as it is, and the picture stays theirs when the cast ends.
+#[tokio::test]
+async fn a_foreign_take_of_the_awaited_feed_is_shared_not_owned() {
+    let rig = rig();
+    slow_feed(&rig, Duration::from_millis(100), None);
+    let mut events = rig.state.engine.subscribe();
+    let other = async {
+        // Our first take is refused: theirs lands before our next one.
+        let refused = async {
+            loop {
+                if let Event::RouteOutput(o) = events.recv().await.unwrap().event.as_ref() {
+                    if o.outcome == "refused:feed-not-fresh" {
+                        return;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), refused)
+            .await
+            .expect("the first take is refused");
+        *rig.routing.slow.lock().unwrap() = None;
+        take_settled(&rig, "awaited", serde_json::json!({"source": "a"})).await;
+    };
+    let ((status, doc), ()) = tokio::join!(create(&rig, OPERATOR_TOKEN, source_a()), other);
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    let takes = rig.routing.takes();
+    let ours = takes.iter().filter(|t| t.operation_id.starts_with("cast:"));
+    assert_eq!(ours.count(), 1, "no second take of ours");
+    let path = format!("/api/v1/cast/streams/{}", doc["id"].as_str().unwrap());
+    let r = send(&rig.router, delete(&path, OPERATOR_TOKEN)).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    end_linger(&rig);
+    assert_eq!(taken_back(&rig), 0);
+    assert_eq!(rig.routing.bus("cast-1"), "src:a");
+}
+
 /// A foreign take still in progress when the linger ends wins too; when the
 /// engine refuses it, our feed is still taken back later.
 #[tokio::test]

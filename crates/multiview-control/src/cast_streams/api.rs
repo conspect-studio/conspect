@@ -202,7 +202,7 @@ impl CastStreams {
     ) -> Result<Claim, ClaimError> {
         let now = self.now_ms();
         let mut inner = self.lock();
-        inner.sweep(now, None, None);
+        inner.expire(now);
         if inner.entries.len() >= MAX_STREAMS {
             return Err(ClaimError::Capacity);
         }

@@ -895,14 +895,37 @@ fn take_refused(feed: &RoutedFeed, outcome: &str) -> Response {
     cast_problem(409, &outcome.replace(':', "-"), detail)
 }
 
+/// The answer to a take that did not get the feed on the output.
+fn take_problem(
+    feed: &RoutedFeed,
+    result: crate::cast_streams::lifecycle::TakeResult,
+) -> Option<Response> {
+    use crate::cast_streams::lifecycle::TakeResult;
+    match result {
+        TakeResult::Applied | TakeResult::AlreadyShown => None,
+        TakeResult::Refused(outcome) => Some(take_refused(feed, &outcome)),
+        TakeResult::Forbidden => Some(
+            ControlError::Forbidden(
+                "not authorized for this feed or cast output any more".to_owned(),
+            )
+            .into_response(),
+        ),
+        TakeResult::TimedOut => Some(ControlError::EngineBusy.into_response()),
+        TakeResult::NotEnqueued(crate::output_routing::TakeSubmitError::Busy) => {
+            Some(ControlError::EngineBusy.into_response())
+        }
+        TakeResult::NotEnqueued(crate::output_routing::TakeSubmitError::Unroutable) => {
+            Some(crate::routes::output_routing::unroutable_kind())
+        }
+    }
+}
+
 /// A claim whose take is in flight. Dropped before it is settled (the request
 /// was cancelled or its client went away), it ends the claim like a refused
 /// take does.
 struct TakingClaim<'a> {
     state: &'a AppState,
     id: &'a str,
-    config_id: &'a str,
-    feed: &'a RoutedFeed,
     settled: bool,
 }
 
@@ -910,9 +933,6 @@ impl TakingClaim<'_> {
     /// A take that may still land: let the output linger and be taken back
     /// to Program like any ended cast.
     fn end(&self) {
-        self.state
-            .cast_streams
-            .mark_moved(self.config_id, self.feed, false);
         self.state.cast_streams.remove(self.id);
         crate::cast_streams::lifecycle::sweep_now(self.state);
     }
@@ -972,8 +992,6 @@ async fn open_stream(
         let mut taking = TakingClaim {
             state,
             id: &claim.id,
-            config_id: &status.id,
-            feed: &feed,
             settled: false,
         };
         let key = &principal.key_id;
@@ -982,23 +1000,8 @@ async fn open_stream(
         taking.settled = true;
         // Anything enqueued may have moved (or still move) the output.
         let enqueued = !matches!(result, TakeResult::NotEnqueued(_));
-        let refused = match result {
-            TakeResult::Applied => None,
-            TakeResult::Refused(outcome) => Some(take_refused(&feed, &outcome)),
-            TakeResult::Forbidden => Some(
-                ControlError::Forbidden(
-                    "not authorized for this feed or cast output any more".to_owned(),
-                )
-                .into_response(),
-            ),
-            TakeResult::TimedOut => Some(ControlError::EngineBusy.into_response()),
-            TakeResult::NotEnqueued(crate::output_routing::TakeSubmitError::Busy) => {
-                Some(ControlError::EngineBusy.into_response())
-            }
-            TakeResult::NotEnqueued(crate::output_routing::TakeSubmitError::Unroutable) => {
-                Some(crate::routes::output_routing::unroutable_kind())
-            }
-        };
+        let landed = result == TakeResult::Applied;
+        let refused = take_problem(&feed, result);
         if let Some(response) = refused {
             if enqueued {
                 taking.end();
@@ -1008,7 +1011,9 @@ async fn open_stream(
             }
             return Ok(Err(response));
         }
-        state.cast_streams.mark_moved(&status.id, &feed, true);
+        if landed {
+            state.cast_streams.mark_moved(&status.id, &feed, true);
+        }
     }
     // Pre-roll only when no take was needed: the buffered packets are the
     // picture the receiver asked for.

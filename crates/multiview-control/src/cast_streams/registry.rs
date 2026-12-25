@@ -667,17 +667,9 @@ impl Registry {
             .count()
     }
 
-    /// Remove expired entries, start lingers and end the lingers that are
-    /// over. O(streams + slots).
-    /// `sinks`: the engine status of every cast output by config id
-    /// (`None`: unavailable; an output missing from it is unavailable too).
-    /// `routing`: see [`super::CastStreams::sweep_with`].
-    pub(super) fn sweep(
-        &mut self,
-        now: u64,
-        sinks: Option<&HashMap<String, SinkMark>>,
-        routing: Option<&crate::output_routing::RoutingLive>,
-    ) -> Vec<Ended> {
+    /// Remove expired entries. The lingers of their outputs are left to
+    /// [`Self::sweep`], whose caller finishes what ended.
+    pub(super) fn expire(&mut self, now: u64) {
         let before = self.entries.len();
         for entry in self.entries.iter_mut().filter(|e| e.expired(now)) {
             entry.fence_attachments();
@@ -693,6 +685,20 @@ impl Registry {
             self.last_report_ms
                 .retain(|id, _| ids.contains(id.as_str()));
         }
+    }
+
+    /// [`Self::expire`], then start lingers and end the lingers that are
+    /// over. O(streams + slots).
+    /// `sinks`: the engine status of every cast output by config id
+    /// (`None`: unavailable; an output missing from it is unavailable too).
+    /// `routing`: see [`super::CastStreams::sweep_with`].
+    pub(super) fn sweep(
+        &mut self,
+        now: u64,
+        sinks: Option<&HashMap<String, SinkMark>>,
+        routing: Option<&crate::output_routing::RoutingLive>,
+    ) -> Vec<Ended> {
+        self.expire(now);
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for entry in &self.entries {
             *counts.entry(entry.config_id.as_str()).or_insert(0) += 1;

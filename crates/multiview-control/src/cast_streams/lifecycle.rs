@@ -49,6 +49,8 @@ pub const FEED_NOT_FRESH: &str = "refused:feed-not-fresh";
 pub enum TakeResult {
     /// The output shows the feed.
     Applied,
+    /// The output shows the feed, but someone else's take put it there.
+    AlreadyShown,
     /// The engine refused or superseded it: its outcome text.
     Refused(String),
     /// No outcome in time.
@@ -107,8 +109,10 @@ pub fn submit_take(
 /// take). The engine keeps its refusal rule for every take and never waits
 /// for this: only the caller's request does. It gives up when someone else
 /// took the output between two of its takes, and when the owner of `stream`
-/// lost a grant the feed needs (checked before each re-issued take). Answers within `feed_wait` +
-/// [`LAST_TAKE_GRACE`] (at least [`TAKE_WAIT`]).
+/// lost a grant the feed needs (checked before each re-issued take). When
+/// someone else's take put the awaited feed on the output, that is a success
+/// without another take. Answers within `feed_wait` + [`LAST_TAKE_GRACE`] (at
+/// least [`TAKE_WAIT`]).
 pub async fn take_when_fresh(
     state: &AppState,
     stream: &str,
@@ -122,6 +126,15 @@ pub async fn take_when_fresh(
     let until = started + (feed_wait + LAST_TAKE_GRACE).max(TAKE_WAIT);
     let before = shown(state, config_id).map(|(bus, _)| bus);
     let mut refused = false;
+    let wanted = feed.bus_name();
+    // Our refused take did not put it there.
+    let already_shown = || {
+        let theirs = shown(state, config_id).is_some_and(|now| now == (wanted.clone(), None));
+        if theirs {
+            state.cast_streams.release_moved(config_id, feed);
+        }
+        theirs
+    };
     loop {
         let taken = tokio::time::Instant::now();
         let result = take_and_wait(state, config_id, feed, layout.clone(), principal, until).await;
@@ -130,6 +143,9 @@ pub async fn take_when_fresh(
             return TakeResult::Refused(FEED_NOT_FRESH.to_owned());
         }
         let slow = matches!(&result, TakeResult::Refused(outcome) if outcome == FEED_NOT_FRESH);
+        if slow && already_shown() {
+            return TakeResult::AlreadyShown;
+        }
         if !slow || started.elapsed() >= feed_wait {
             return result;
         }
@@ -139,8 +155,12 @@ pub async fn take_when_fresh(
         if !super::reauth::may_take(state, stream, config_id, feed, body) {
             return TakeResult::Forbidden;
         }
-        // The readback can still show our own refused take as pending.
-        let wanted = feed.bus_name();
+        if already_shown() {
+            return TakeResult::AlreadyShown;
+        }
+        // The readback can still show our own refused take as pending. It
+        // names no operation, so a pending take to the same feed by someone
+        // else looks the same.
         if let Some((bus, pending)) = shown(state, config_id) {
             let moved = before.as_ref().is_some_and(|before| *before != bus) && bus != wanted;
             if moved || pending.is_some_and(|pending| pending != wanted) {
@@ -176,6 +196,9 @@ async fn take_and_wait(
     if let Err(error) = submit_take(state, &op, config_id, feed, layout, principal) {
         return TakeResult::NotEnqueued(error);
     }
+    // It may land from now on, also after this request ended. An applied take
+    // of someone else to the same feed releases it again.
+    state.cast_streams.mark_moved(config_id, feed, false);
     let deadline = tokio::time::Instant::now() + TAKE_WAIT;
     loop {
         while let Ok(event) = events.try_recv() {
