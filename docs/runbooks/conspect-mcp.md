@@ -39,7 +39,7 @@ To disconnect every app that used one key, change that key's secret or remove th
 ### Requirements
 
 - The network front door with `[network] public_host` and HTTPS. The `[control]` listener does not serve sign-in.
-- Authentication enabled, and a run from a configuration file. Connections are stored in `.multiview/oauth` beside it.
+- Authentication enabled, and a run from a configuration file. Connections are stored in `.multiview/oauth` beside it. The path of the configuration directory must not contain a symlink, or sign-in stays off. On macOS, `/tmp` and `/var` are symlinks: use `/private/tmp` or `/private/var`, or keep the configuration somewhere else.
 - Outbound HTTPS from the server. For each sign-in it reads the app's public description from the app's own web address.
 
 ### If it does not work
