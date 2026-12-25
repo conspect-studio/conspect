@@ -2769,6 +2769,116 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn reservation_dir() -> std::path::PathBuf {
+        // Under the crate's target dir, never /tmp (AGENTS.md).
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/moq-ingest-test")
+            .join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Security review 4a: the file holds no identity in the clear, is
+    /// private (0600), and a restored reservation grants nothing by itself:
+    /// no ticket, no session, only a hold against other identities.
+    #[test]
+    fn the_reservation_file_is_private_and_grants_nothing() {
+        let dir = reservation_dir();
+        let file = dir.join("reservations.json");
+        let first = hub();
+        first.set_reservation_file(file.clone());
+        let (_, live) = claim_with(&first, "phone-installation-7");
+        std::mem::forget(live);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("phone-installation-7"),
+            "no identity in the clear: {text}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "private file");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left");
+
+        let second = hub();
+        second.set_reservation_file(file.clone());
+        for query in [None, Some("ticket="), Some("ticket=phone-installation-7")] {
+            assert_eq!(
+                second.claim("cam", query).unwrap_err(),
+                IngestClaimReject::Unauthorized,
+                "a restored reservation is not a credential"
+            );
+        }
+        assert!(second.live("cam").is_none());
+        assert_eq!(
+            second.issue("cam", request("other")).unwrap_err(),
+            LeaseReject::Conflict
+        );
+        claim_with(&second, "phone-installation-7");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Security review 4b: a restored deadline is clamped to the grace (a
+    /// wall clock stepped back, or a hand-edited file, cannot hold a source
+    /// for days).
+    #[test]
+    fn a_restored_reservation_is_clamped_to_the_grace() {
+        let dir = reservation_dir();
+        let file = dir.join("reservations.json");
+        let first = hub();
+        first.set_reservation_file(file.clone());
+        let (_, live) = claim_with(&first, "phone");
+        drop(live); // lost: reserved for RESERVATION_GRACE
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let far = SystemTime::now() + Duration::from_secs(10 * 24 * 3600);
+        let far_ms = far
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        json["cam"]["until_unix_ms"] = serde_json::json!(far_ms);
+        std::fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+        let second = hub();
+        second.set_reservation_file(file);
+        let wait = second.retry_after("cam", LeaseReject::Conflict);
+        assert!(
+            wait <= RESERVATION_GRACE.as_secs(),
+            "clamped to the grace: {wait} s"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Security review 4a: revoking the grant of a session that already
+    /// ended (its source in redial grace) drops the reservation.
+    #[test]
+    fn revoking_an_ended_sessions_grant_drops_its_reservation() {
+        let hub = hub();
+        let mut req = request("phone");
+        req.grant_id = Some("grant-1".into());
+        let lease = hub.issue("cam", req).unwrap();
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
+        let closer = claim.reasoned_closer();
+        drop(claim); // lost: reserved
+        assert_eq!(
+            hub.issue("cam", request("other")).unwrap_err(),
+            LeaseReject::Conflict
+        );
+        closer(EndReason::MemberRemoved);
+        assert!(
+            hub.issue("cam", request("other")).is_ok(),
+            "the revoked grant's reservation is gone"
+        );
+    }
+
     #[test]
     fn a_degradation_is_reported_while_live_and_the_ring_flags_a_gap() {
         let hub = hub();
