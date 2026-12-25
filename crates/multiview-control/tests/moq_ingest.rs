@@ -44,9 +44,6 @@ struct Door {
     hub: Arc<IngestHub>,
     router: axum::Router,
     protocol: &'static str,
-    /// The version the publisher offers (the configured one, or the
-    /// in-band-setup `moq-transport-14` the door also accepts).
-    client: &'static str,
 }
 
 async fn door(limits: IngestLimits) -> Door {
@@ -113,7 +110,6 @@ async fn door_on(limits: IngestLimits, protocol: &'static str) -> Door {
         hub,
         router,
         protocol,
-        client: protocol,
     }
 }
 
@@ -208,7 +204,7 @@ async fn publish(
     let mut config = moq_tokio::connect::Config::default();
     config.tls.insecure = Some(true);
     config.bind = Some("[::1]:0".parse().unwrap());
-    config.version = vec![door.client.parse().unwrap()];
+    config.version = vec![door.protocol.parse().unwrap()];
     let client = config
         .init(moq_tokio::quic::Config::default())
         .unwrap()
@@ -1288,16 +1284,15 @@ async fn warmed(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stalled_publishers_burst_is_delivered_whole() {
     for protocol in PROTOCOLS {
-        burst_on(protocol, protocol).await;
+        burst_on(protocol).await;
     }
-    // A publisher on in-band setup (moq-transport-14) at a -16 door.
-    burst_on("moq-transport-16", "moq-transport-14").await;
+    // moq-transport-14 (in-band setup) cannot reach this path: the HTTP/3
+    // door answers its CONNECT 400 (wt-protocol must name the configured
+    // version), so a phone is always on the configured version here.
 }
 
-async fn burst_on(protocol: &'static str, client: &'static str) {
-    let mut door = door_on(DEFAULT_LIMITS, protocol).await;
-    door.client = client;
-    let protocol = format!("{client} at a {protocol} door");
+async fn burst_on(protocol: &'static str) {
+    let door = door_on(DEFAULT_LIMITS, protocol).await;
     let (mut p, _taken, seen, base) = warmed(&door).await;
     let (mut sent_v, mut sent_a) = (0usize, 0usize);
     // 3 s of media: 100 ms audio groups (5 x 20 ms), 500 ms video groups
@@ -1478,4 +1473,55 @@ async fn an_early_refusal_always_reaches_the_publisher_as_422() {
         door.hub.live_sessions() == 0
     })
     .await;
+}
+
+/// A hostile publisher opens many audio groups and never finishes them.
+/// The hub reads at most a bounded number at once, abandons the stalled
+/// ones within the budget, and later audio still flows; the session lives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfinished_groups_stay_bounded_and_later_audio_flows() {
+    let door = door(DEFAULT_LIMITS).await;
+    let (mut p, taken, seen, base) = warmed(&door).await;
+    let mut open = Vec::new();
+    // 100: under the door's 128 concurrent QUIC streams, which already cap
+    // how many unfinished groups (16 MiB connection window) a sender holds.
+    for seq in 1..=100u64 {
+        let mut group = p
+            .audio
+            .create_group(moq_net::group::Info::from(seq))
+            .unwrap();
+        let mut wire = bytes::BytesMut::new();
+        hang::container::Frame {
+            timestamp: hang::container::Timestamp::from_micros(seq * 100_000).unwrap(),
+            payload: bytes::Bytes::from(vec![0xfc; 8 * 1024]),
+        }
+        .encode(&mut wire)
+        .unwrap();
+        group
+            .write_frame(
+                moq_net::Timestamp::from_micros(seq * 100_000).unwrap(),
+                wire.freeze(),
+            )
+            .unwrap();
+        open.push(group);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for seq in 101..=105u64 {
+        write_audio_at(&mut p.audio, seq, seq * 100_000, 5);
+    }
+    wait_until("audio after the open groups", || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(_, u)| u.kind == UnitKind::Audio && u.pts_us >= 105 * 100_000)
+    })
+    .await;
+    let loss = taken.status.loss(UnitKind::Audio).get();
+    assert!(
+        loss.groups_skipped > 0,
+        "stalled groups are counted: {loss:?}"
+    );
+    assert!(counts(&seen).1 > base.1);
+    assert_eq!(door.hub.live_sessions(), 1, "the session lives");
+    drop(open);
 }

@@ -2796,11 +2796,24 @@ pub const REORDER_MARGIN: Duration = Duration::from_millis(100);
 /// `LIVE_LEAD`; see `multiview_audio::live_place`).
 pub const DEFAULT_LEAD: Duration = Duration::from_millis(100);
 
-/// The per-track `max_age` and reorder budget for a source played `lead`
-/// behind real time.
+/// The per-track reorder budget for a source played `lead` behind real
+/// time: how long later groups wait for a missing or stalled one.
 #[must_use]
 pub fn track_budget(lead: Duration) -> Duration {
     lead.saturating_add(REORDER_MARGIN)
+}
+
+/// The longest sender stall whose backlog is still delivered (the media
+/// tracks' subscription `max_age`). moq measures `max_age` in presentation
+/// time against the newest frame, so after a stall the whole backlog
+/// arrives "old": a budget shorter than the stall drops it before our
+/// reorder wait is ever consulted. Delivered audio too late for its slot
+/// is the cushion's call (and is counted there), not the transport's.
+pub const MAX_STALL_DELIVERED: Duration = Duration::from_secs(2);
+
+/// The media tracks' subscription `max_age` for a reorder `budget`.
+fn subscription_age(budget: Duration) -> Duration {
+    budget.max(MAX_STALL_DELIVERED)
 }
 
 /// Audio groups read at once (a burst after a stall is a few; a hostile
@@ -2893,23 +2906,38 @@ async fn read_group(
 }
 
 /// A group the sequencer has seen.
-#[derive(Default)]
 struct Pending {
     units: VecDeque<(u64, Bytes)>,
     ended: bool,
     oversize: bool,
+    /// When the group was first seen.
+    arrived: Instant,
+    /// Its reader, aborted if the group is abandoned.
+    reader: Option<tokio::task::AbortHandle>,
+}
+
+impl Pending {
+    fn new() -> Self {
+        Self {
+            units: VecDeque::new(),
+            ended: false,
+            oversize: false,
+            arrived: Instant::now(),
+            reader: None,
+        }
+    }
 }
 
 /// Puts a track's groups back in sequence order. Groups are read in
 /// parallel (a burst after a stall, or streams reordered on the link);
 /// units go to the ring in sequence order. A group missing or stalled while
-/// later groups wait is abandoned once the newest waiting group arrived
+/// later groups wait is abandoned once the first group after it arrived
 /// `budget` ago: inside the lead it is still on time, past it it is not.
+/// Each abandoned group's reader is aborted, so stalled groups never hold
+/// reader slots.
 struct Sequencer {
     next: Option<u64>,
     groups: std::collections::BTreeMap<u64, Pending>,
-    /// When a group above `next` first arrived while `next` was not done.
-    blocked_since: Option<Instant>,
     held: usize,
     held_bytes: usize,
 }
@@ -2919,7 +2947,6 @@ impl Sequencer {
         Self {
             next: None,
             groups: std::collections::BTreeMap::new(),
-            blocked_since: None,
             held: 0,
             held_bytes: 0,
         }
@@ -2937,7 +2964,19 @@ impl Sequencer {
         if self.next.is_none() {
             self.next = Some(seq);
         }
-        Some(self.groups.entry(seq).or_default())
+        Some(self.groups.entry(seq).or_insert_with(Pending::new))
+    }
+
+    /// When later groups started waiting on the head, if they are.
+    fn waiting_since(&self) -> Option<Instant> {
+        let next = self.next?;
+        if self.groups.get(&next).is_some_and(|head| head.ended) {
+            return None;
+        }
+        self.groups
+            .range(next.saturating_add(1)..)
+            .map(|(_, g)| g.arrived)
+            .min()
     }
 
     /// Hand on everything releasable in order; abandon the head once the
@@ -2967,18 +3006,14 @@ impl Sequencer {
             } else {
                 head_done = false;
             }
-            let later = self.groups.range(next.saturating_add(1)..).next().is_some();
             if head_done {
                 self.groups.remove(&next);
                 self.next = Some(next.saturating_add(1));
-                self.blocked_since = later.then(Instant::now);
                 continue;
             }
-            if !later {
-                self.blocked_since = None;
+            let Some(since) = self.waiting_since() else {
                 return Some((lost_groups, lost_units));
-            }
-            let since = *self.blocked_since.get_or_insert_with(Instant::now);
+            };
             let over = self.held > MAX_HELD_UNITS
                 || self.held_bytes > MAX_HELD_BYTES
                 || self.groups.len() > MAX_OPEN_AUDIO_GROUPS;
@@ -2988,6 +3023,9 @@ impl Sequencer {
             // Abandon the head (missing, or stalled mid-group): resume at the
             // next group that is here.
             if let Some(head) = self.groups.remove(&next) {
+                if let Some(reader) = &head.reader {
+                    reader.abort();
+                }
                 self.held = self.held.saturating_sub(head.units.len());
                 self.held_bytes = self
                     .held_bytes
@@ -2998,14 +3036,13 @@ impl Sequencer {
             let resume = self.groups.keys().next().copied().unwrap_or(next + 1);
             lost_groups += resume.saturating_sub(next).saturating_sub(1);
             self.next = Some(resume);
-            self.blocked_since = Some(Instant::now());
             out(0, Bytes::new(), true);
         }
     }
 
     /// When the head should be given up on, if it is blocking.
     fn deadline(&self, budget: Duration) -> Option<Instant> {
-        self.blocked_since.map(|since| since + budget)
+        self.waiting_since().map(|since| since + budget)
     }
 }
 
@@ -3034,7 +3071,7 @@ async fn pump_track(
 ) -> Option<Refusal> {
     let track = broadcast.track(&name).ok()?;
     let mut age = *budget.borrow_and_update();
-    let subscription = moq_net::track::Subscription::default().with_max_age(age);
+    let subscription = moq_net::track::Subscription::default().with_max_age(subscription_age(age));
     let mut sub = track.subscribe(subscription).await.ok()?;
     let loss = status.loss(kind);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<GroupEvent>(GROUP_EVENTS);
@@ -3062,8 +3099,11 @@ async fn pump_track(
                             loss.skip(1, 0);
                             continue;
                         }
-                        let _ = seq.entry(group.sequence);
-                        readers.spawn(read_group(group, max_frame, tx.clone()));
+                        let sequence = group.sequence;
+                        let reader = readers.spawn(read_group(group, max_frame, tx.clone()));
+                        if let Some(pending) = seq.entry(sequence) {
+                            pending.reader = Some(reader);
+                        }
                     } else {
                         // Behind what was already released: too late.
                         loss.skip(1, 0);
@@ -3101,7 +3141,9 @@ async fn pump_track(
             () = tokio::time::sleep_until(wake) => {}
             Ok(()) = budget.changed() => {
                 age = *budget.borrow_and_update();
-                let _ = sub.update(moq_net::track::Subscription::default().with_max_age(age));
+                let _ = sub.update(
+                    moq_net::track::Subscription::default().with_max_age(subscription_age(age)),
+                );
             }
         }
         let released = seq.release(age, |pts_us, data, gap| {
