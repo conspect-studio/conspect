@@ -2,6 +2,7 @@
 // and what is announced when a disconnect outlives its dialog.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
+import { focusManager } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
@@ -101,7 +102,7 @@ function holdDelete(): { answer: (status: number) => void; calls: () => number }
       return status === 204
         ? new HttpResponse(null, { status })
         : HttpResponse.json(
-            { type: status === 503 ? STORAGE : "/problems/x", title: "x", status },
+            { type: status === 503 ? STORAGE : status === 404 ? "/problems/not-found" : "/problems/x", title: "x", status },
             { status },
           );
     }),
@@ -529,4 +530,85 @@ describe("connected apps: disconnect", () => {
     expect(within(dialog()).getByRole("button", { name: "Try again" })).toBe(button);
     expect(button).toHaveFocus();
   });
+
+  // Only a 204, or the server's own "not found", says the app has no access.
+  const page = (status: number): Response =>
+    new HttpResponse("<!doctype html><title>App</title>", { status, headers: { "content-type": "text/html" } });
+  const notGone: readonly (readonly [string, () => Response])[] = [
+    ["a 404 with no body", () => new HttpResponse(null, { status: 404 })],
+    ["a 404 with a page", () => page(404)],
+    [
+      "a 404 of another problem type",
+      () => HttpResponse.json({ type: "/problems/x", title: "x", status: 404 }, { status: 404 }),
+    ],
+    ["a 200 with a page", () => page(200)],
+    ["a 200 with JSON", () => HttpResponse.json({})],
+    ["a 200 with no body", () => new HttpResponse(null, { status: 200, headers: { "content-length": "0" } })],
+    ["a 202", () => new HttpResponse(null, { status: 202 })],
+    ["a redirect that ends in a page", () => new HttpResponse(null, { status: 303, headers: { location: "/sign-in-page" } })],
+  ];
+
+  it.each(notGone)("does not say disconnected after %s", async (_case, respond) => {
+    server.use(
+      http.delete("*/api/v1/connected-apps/:id", respond),
+      http.get("*/sign-in-page", () => page(200)),
+    );
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("table");
+    await openFor(user, "Older");
+    await confirm(user);
+    expect(await within(dialog()).findByText(/Could not disconnect/)).toHaveTextContent(failedDialog("Older"));
+    expect(screen.queryByText(/was disconnected/)).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(rowButton("Older")).toHaveAccessibleDescription("Not disconnected");
+    });
+  });
 });
+
+describe("connected apps: a list request older than the disconnect", () => {
+  it("does not bring the row back when it answers afterwards", async () => {
+    const releases: (() => void)[] = [];
+    let lists = 0;
+    server.use(
+      http.get("*/api/v1/connected-apps", async () => {
+        lists += 1;
+        // What the server knew when this request arrived.
+        const body = { sign_in_url: SIGN_IN, apps: [...apps] };
+        if (lists > 1) {
+          await new Promise<void>((resolve) => releases.push(resolve));
+        }
+        return HttpResponse.json(body);
+      }),
+      http.delete("*/api/v1/connected-apps/:id", ({ params }) => {
+        apps = apps.filter((row) => row.id !== params.id);
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("table");
+    await openFor(user, "Older");
+    // A refetch on window focus is under way when the operator confirms.
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+    await waitFor(() => {
+      expect(releases).toHaveLength(1);
+    });
+    await confirm(user);
+    await screen.findByText(/was disconnected\./);
+    // The refetch after the disconnect is held too.
+    await waitFor(() => {
+      expect(releases).toHaveLength(2);
+    });
+    releases[0]?.();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(screen.queryByRole("button", { name: /Older from/ })).toBeNull();
+    releases[1]?.();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(screen.queryByRole("button", { name: /Older from/ })).toBeNull();
+    focusManager.setFocused(undefined);
+  });
+});
+

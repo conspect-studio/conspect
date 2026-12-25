@@ -157,7 +157,8 @@ export function ConnectedAppsSection(): JSX.Element {
       } else if (buttons.current.get(app.id) === document.activeElement) {
         focusRow(next);
       }
-      // A list request already in flight must not bring the row back.
+      // Cancelling a list request already in flight aborts it and discards its
+      // answer, so an older list cannot bring the row back.
       await queryClient.cancelQueries({ queryKey: connectedAppsKey });
       queryClient.setQueryData<ConnectedApps>(connectedAppsKey, (data) =>
         data && { ...data, apps: data.apps.filter((row) => row.id !== app.id) },

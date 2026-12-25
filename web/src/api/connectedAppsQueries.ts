@@ -13,13 +13,16 @@ export type ConnectedApps = components['schemas']['ConnectedApps'];
 
 export const connectedAppsKey = ['connected-apps'] as const;
 
-async function listConnectedApps(): Promise<ConnectedApps> {
-  const { data, response } = await createApiClient().GET('/api/v1/connected-apps');
+async function listConnectedApps(signal: AbortSignal): Promise<ConnectedApps> {
+  const { data, response } = await createApiClient().GET('/api/v1/connected-apps', { signal });
   if (!response.ok || !Array.isArray(data?.apps)) {
     throw new OperationApiError('Could not load connected apps.', response.status);
   }
   return data;
 }
+
+/** The problem `type` of the server's own "no such app". */
+const NOT_FOUND_PROBLEM = '/problems/not-found';
 
 /** The problem `type` of a disconnect the server applied but could not save. */
 export const STORAGE_PROBLEM = '/problems/connected-app-storage';
@@ -31,15 +34,18 @@ function problemType(body: unknown): string | undefined {
 }
 
 /**
- * `DELETE /api/v1/connected-apps/{id}`. A 404 means the app is already gone, so
- * it resolves. Anything else rejects: the app may keep access. The problem type
- * is kept, because one status (503) has several causes.
+ * `DELETE /api/v1/connected-apps/{id}`. Resolving tells the operator the app has
+ * no access, so only two answers do: 204, and a 404 of problem type
+ * `not-found`, which is the server saying the app is already gone. Everything
+ * else rejects, including another 404 (a proxy, a wrong route) and any other
+ * 2xx. The problem type is kept, because one status (503) has several causes.
  */
 export async function disconnectApp(id: string): Promise<void> {
   const { error, response } = await createApiClient().DELETE('/api/v1/connected-apps/{id}', {
     params: { path: { id } },
   });
-  if (!response.ok && response.status !== 404) {
+  const gone = response.status === 404 && problemType(error) === NOT_FOUND_PROBLEM;
+  if (response.status !== 204 && !gone) {
     throw new OperationApiError(
       'Could not disconnect the app.',
       response.status,
@@ -52,7 +58,9 @@ export async function disconnectApp(id: string): Promise<void> {
 export function useConnectedApps(): UseQueryResult<ConnectedApps, OperationApiError> {
   return useQuery<ConnectedApps, OperationApiError>({
     queryKey: connectedAppsKey,
-    queryFn: listConnectedApps,
+    // The signal lets `cancelQueries` abort the request itself; its late answer
+    // would be dropped in any case.
+    queryFn: ({ signal }) => listConnectedApps(signal),
     retry: false,
   });
 }
