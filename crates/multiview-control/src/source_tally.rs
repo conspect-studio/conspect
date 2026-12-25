@@ -1,46 +1,61 @@
 //! Per-source tally for contributors (#1070): is MY source on programme, on
 //! preview, or not used, and is it heard?
 //!
-//! The state is **derived from what the engine composites and mixes**, never
-//! from operator labels or external tally buses: the M/E's engine tally
-//! (`SwitcherSnapshot::tally`: PGM, the incoming picture while it is drawn,
-//! keyer fill/key on air), the sources the programme canvas composited this
-//! tick (`EngineTick::sources`, the layout's cell-bound sources), each routed
-//! output's on-air feed (`RoutingLive`), and the audio routing document.
+//! The state is **derived from what the engine actually drew and mixes**,
+//! never from bindings, operator labels or external tally buses. Each
+//! composite records the source pictures it placed (`CompositedFrame::drawn`:
+//! a cell's own frame at non-zero opacity, the incoming picture of an AUTO
+//! from its first contributing frame, the stinger clip while drawn, keyers at
+//! a non-zero weight) and the ones selected with a weight but missing (a
+//! slate). The clock keeps the last [`crate::state::DRAWN_HISTORY`] changes;
+//! the sampler unions every set since its last read, so a one-frame
+//! appearance is not missed.
 //!
 //! Rules (design note `docs/architecture/source-tally.md`):
 //!
-//! * **On programme** — the source's picture is part of what some output
-//!   delivers right now: programme `main` (M/E program tally, or a cell of the
-//!   programme canvas when no M/E is declared), or any routed output whose
-//!   on-air feed is that source, a cell bound to it, or a stored layout with a
-//!   cell bound to it. `programmes` names each: `main`, `output:<id>`.
-//! * **On preview** — not on programme, and on the M/E's PVW tally (the PVW
-//!   source, or a keyer going on with the next take), or the pending target of
-//!   a routed output's take.
-//! * **Not used** — otherwise.
-//! * **Unknown** — the engine readback is missing or older than
-//!   [`STALE_AFTER`], or the source is not on this run, or its signal is lost
-//!   (`NoSignal` / `Reconnecting`: the picture shown is a slate, not the
-//!   contributor). Never a stale "on programme".
-//! * **Audible** (a flag, meaningful unless unknown) — the source's sound is in
-//!   programme `main`'s mix: with an M/E, it is the PGM (or incoming) source and
-//!   its route contributes to the programme bus; without, its route contributes
-//!   (`include_in_program_bus && !mute`). A routed output carrying `src:<id>`
-//!   audio also counts. Heard but not seen is `not_used` + `audible`.
+//! * **On programme** — the source's own picture was drawn on programme
+//!   `main` since the last sample, or a routed output's on-air feed is that
+//!   source directly (or a cell input bound to it). Monitor feeds (stored
+//!   layouts, the preview bus) are not programme. Held for at least
+//!   [`HOLD`] so a person can see a short appearance. A fully covered cell
+//!   still counts (we do not prove occlusion).
+//! * **On preview** — on the M/E's PVW tally (the PVW source, or a keyer going
+//!   on with the next take), or the pending target of a routed output's take.
+//! * **Not used** — neither, and nothing was missed.
+//! * **Unknown** — whenever we cannot be sure: the engine (composites or the
+//!   switcher's applied tick) has not advanced for [`STALE_AFTER`]; the
+//!   source is not on this run; its signal is lost (`NoSignal` /
+//!   `Reconnecting`); it is selected but its picture is not there (a slate);
+//!   or the sampler fell behind the drawn history (a gap) and cannot say it
+//!   was not used. Never a stale "on programme".
+//! * **Audible** — its sound is in programme `main`'s mix (with an M/E: the
+//!   PGM source, or the incoming source during a fade, with a route into the
+//!   programme bus), or a routed output carries it directly (`src:<id>`,
+//!   `track:<name>` through the route's input, `preview` through the PVW
+//!   source). Held for [`HOLD`], which also covers a crossfade's tail.
+//!   A return output (mix-minus) carries the programme minus its exclusions,
+//!   so it adds no one who is not already audible in programme.
 //!
-//! Everything here is pure and runs on the control plane: the sampler reads
-//! wait-free latest-state slots and never touches the output clock.
+//! Media-player aliases resolve both ways: a source of kind `media_player`
+//! and its player id name the same picture and sound.
+//!
+//! Everything here runs on the control plane: the sampler reads wait-free
+//! latest-state slots and never touches the output clock.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use multiview_core::traits::SourceState;
 use serde::{Deserialize, Serialize};
 
-/// A readback older than this is not trusted: the tally reads `unknown`.
-pub const STALE_AFTER: Duration = Duration::from_secs(2);
+/// An engine that has not composed a new frame (or, with an M/E, applied a
+/// switcher tick) for this long is not trusted: the tally reads `unknown`.
+pub const STALE_AFTER: Duration = Duration::from_millis(500);
+
+/// The minimum time `on_programme` (and `audible`) is shown after the
+/// source was last drawn (heard), so a short appearance is seen.
+pub const HOLD: Duration = Duration::from_secs(1);
 
 /// The programme name of the one engine programme.
 pub const MAIN: &str = "main";
@@ -50,13 +65,15 @@ pub const MAIN: &str = "main";
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SourceTallyState {
-    /// Its picture is on a programme or routed output now.
+    /// Its picture is on a programme or routed output now (or was within
+    /// the hold time).
     OnProgramme,
     /// On a preview bus or the pending target of a take.
     OnPreview,
-    /// Neither.
+    /// Neither, and nothing was missed.
     NotUsed,
-    /// The engine readback is missing or stale, or the source is lost.
+    /// Not certain: stale readback, lost signal, a slate in its place, a
+    /// sampling gap, or the session authority is unavailable.
     Unknown,
 }
 
@@ -69,7 +86,7 @@ pub struct SourceTally {
     /// The state.
     pub state: SourceTallyState,
     /// Heard in programme `main`'s mix (or a routed output's own audio);
-    /// meaningless when `state` is `unknown` (always `false` then).
+    /// always `false` when `state` is `unknown`.
     pub audible: bool,
     /// The programmes / outputs carrying its picture (`main`, `output:<id>`),
     /// names only; empty unless `on_programme`.
@@ -89,14 +106,13 @@ impl SourceTally {
     }
 }
 
-/// The M/E's engine tally, resolved to source ids (no redaction: the
-/// contributor read path is per source).
+/// The M/E's state the tally needs, resolved to source ids.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MeTally {
-    /// Sources contributing to the PGM picture (PGM, drawn incoming, keyers).
-    pub program: BTreeSet<String>,
     /// Sources on PVW and keyers going on next.
     pub preview: BTreeSet<String>,
+    /// The PVW source (an output carrying `preview` audio carries it).
+    pub preview_source: String,
     /// The PGM source (background), whose audio the programme carries.
     pub program_source: String,
     /// The incoming source while an AUTO is in flight (its audio ramps in).
@@ -106,35 +122,61 @@ pub struct MeTally {
 /// One routed output's on-air picture and audio, resolved to source ids.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutedOutput {
-    /// Sources whose pictures the output's on-air feed shows (empty: the
-    /// feed is programme `main`, clean or preview — derived elsewhere).
+    /// The source its on-air feed shows directly (a source or a cell input);
+    /// programme, clean, preview and stored-layout feeds show none.
     pub showing: BTreeSet<String>,
-    /// Sources the pending take would show.
+    /// Sources the pending take would show directly.
     pub pending: BTreeSet<String>,
-    /// The source whose audio the output carries directly (`src:<id>`).
-    pub audio_source: Option<String>,
-    /// The output carries programme `main`.
-    pub on_program: bool,
+    /// Sources whose audio the output carries directly (and, during an
+    /// audio change, the outgoing one).
+    pub audio: BTreeSet<String>,
 }
 
 /// Everything the derivation reads, sampled off the clock.
 #[derive(Debug, Clone, Default)]
 pub struct TallyInputs {
-    /// When the engine readback was last observed advancing (`None`: never).
+    /// When the engine was last seen advancing (`None`: never).
     pub engine_seen: Option<Instant>,
-    /// The programme canvas's sources and their lifecycle this tick.
+    /// The programme canvas's cell sources and their lifecycle.
     pub canvas: HashMap<String, SourceState>,
-    /// The M/E tally, when an M/E runs.
+    /// Pictures drawn on programme `main` since the last sample (keyers
+    /// resolved to their fill and key ids).
+    pub drawn: BTreeSet<String>,
+    /// Selected with a weight on `main` since the last sample, but their
+    /// picture was not there.
+    pub missing: BTreeSet<String>,
+    /// The sampler missed some drawn sets.
+    pub gap: bool,
+    /// The M/E, when one runs.
     pub me: Option<MeTally>,
     /// Routed outputs by config id.
     pub outputs: BTreeMap<String, RoutedOutput>,
     /// Source ids whose route contributes to the programme bus.
     pub program_audio: BTreeSet<String>,
+    /// Media-player aliases: source id -> player id.
+    pub aliases: BTreeMap<String, String>,
     /// Every source id of this run.
     pub known: BTreeSet<String>,
 }
 
-/// Derive `source_id`'s tally at `now`.
+impl TallyInputs {
+    /// The one name of a picture: a media-player source's player id.
+    fn canon<'a>(&'a self, id: &'a str) -> &'a str {
+        self.aliases.get(id).map_or(id, String::as_str)
+    }
+
+    /// Whether `set` names `id`'s picture under any alias.
+    fn has(&self, set: &BTreeSet<String>, id: &str) -> bool {
+        let want = self.canon(id);
+        set.iter().any(|s| self.canon(s) == want)
+    }
+
+    fn is(&self, a: &str, b: &str) -> bool {
+        self.canon(a) == self.canon(b)
+    }
+}
+
+/// Derive `source_id`'s tally at `now` (no hold: see [`SourceTallyBoard`]).
 #[must_use]
 pub fn derive(inputs: &TallyInputs, source_id: &str, now: Instant) -> SourceTally {
     let fresh = inputs
@@ -143,51 +185,56 @@ pub fn derive(inputs: &TallyInputs, source_id: &str, now: Instant) -> SourceTall
     if !fresh || !inputs.known.contains(source_id) {
         return SourceTally::unknown(source_id);
     }
-    if matches!(
-        inputs.canvas.get(source_id),
-        Some(SourceState::NoSignal | SourceState::Reconnecting)
-    ) {
+    let lost = inputs.canvas.iter().any(|(id, s)| {
+        inputs.is(id, source_id) && matches!(s, SourceState::NoSignal | SourceState::Reconnecting)
+    });
+    let on_main = inputs.has(&inputs.drawn, source_id);
+    if lost || (!on_main && inputs.has(&inputs.missing, source_id)) {
         return SourceTally::unknown(source_id);
     }
     let mut programmes = Vec::new();
-    let on_main = match &inputs.me {
-        Some(me) => me.program.contains(source_id),
-        None => inputs.canvas.contains_key(source_id),
-    };
     if on_main {
         programmes.push(MAIN.to_owned());
     }
     for (id, output) in &inputs.outputs {
-        if output.showing.contains(source_id) {
+        if inputs.has(&output.showing, source_id) {
             programmes.push(format!("output:{id}"));
         }
     }
     let on_preview = inputs
         .me
         .as_ref()
-        .is_some_and(|me| me.preview.contains(source_id))
+        .is_some_and(|me| inputs.has(&me.preview, source_id))
         || inputs
             .outputs
             .values()
-            .any(|o| o.pending.contains(source_id));
+            .any(|o| inputs.has(&o.pending, source_id));
     let state = if !programmes.is_empty() {
         SourceTallyState::OnProgramme
+    } else if inputs.gap {
+        // It may have been drawn in a set we never read.
+        return SourceTally::unknown(source_id);
     } else if on_preview {
         SourceTallyState::OnPreview
     } else {
         SourceTallyState::NotUsed
     };
-    let routed = inputs.program_audio.contains(source_id);
+    let routed = inputs.has(&inputs.program_audio, source_id);
     let in_mix = match &inputs.me {
         Some(me) => {
-            routed && (me.program_source == source_id || me.incoming.as_deref() == Some(source_id))
+            routed
+                && (inputs.is(&me.program_source, source_id)
+                    || me
+                        .incoming
+                        .as_deref()
+                        .is_some_and(|i| inputs.is(i, source_id)))
         }
         None => routed,
     };
     let direct = inputs
         .outputs
         .values()
-        .any(|o| o.audio_source.as_deref() == Some(source_id));
+        .any(|o| inputs.has(&o.audio, source_id));
     SourceTally {
         source_id: source_id.to_owned(),
         state,
@@ -196,11 +243,33 @@ pub fn derive(inputs: &TallyInputs, source_id: &str, now: Instant) -> SourceTall
     }
 }
 
+/// What the board remembers of a source to hold it.
+#[derive(Debug, Clone, Default)]
+struct Held {
+    programme: Option<(Instant, Vec<String>)>,
+    audible: Option<Instant>,
+}
+
+/// Open tally streams, per holder and in total.
+#[derive(Debug, Default)]
+struct Streams {
+    total: usize,
+    by_holder: HashMap<String, usize>,
+}
+
+/// At most this many open tally streams per holder (a contributor session
+/// token or a control-plane key)...
+pub const STREAMS_PER_HOLDER: usize = 4;
+/// ...and in total on this node; more are refused with 429.
+pub const STREAMS_TOTAL: usize = 512;
+
 /// The latest tally of every known source, published by the sampler and read
 /// by streams: wait-free for readers, replaced only on change.
 #[derive(Debug)]
 pub struct SourceTallyBoard {
     tx: tokio::sync::watch::Sender<Arc<BTreeMap<String, SourceTally>>>,
+    held: Mutex<HashMap<String, Held>>,
+    streams: Arc<Mutex<Streams>>,
 }
 
 impl Default for SourceTallyBoard {
@@ -209,23 +278,83 @@ impl Default for SourceTallyBoard {
     }
 }
 
+/// One open stream's slot; released on drop.
+#[derive(Debug)]
+pub struct StreamSlot {
+    streams: Arc<Mutex<Streams>>,
+    holder: String,
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut streams = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        streams.total = streams.total.saturating_sub(1);
+        if let Some(n) = streams.by_holder.get_mut(&self.holder) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                streams.by_holder.remove(&self.holder);
+            }
+        }
+    }
+}
+
 impl SourceTallyBoard {
     /// An empty board (every source reads `unknown`).
     #[must_use]
     pub fn new() -> Self {
         let (tx, _) = tokio::sync::watch::channel(Arc::new(BTreeMap::new()));
-        Self { tx }
+        Self {
+            tx,
+            held: Mutex::new(HashMap::new()),
+            streams: Arc::new(Mutex::new(Streams::default())),
+        }
     }
 
-    /// Publish `inputs` at `now`; notifies subscribers only when a tally
-    /// changed. Returns the sources whose tally changed.
+    /// Open a stream slot for `holder`, or `None` when it or the node is at
+    /// its limit.
+    #[must_use]
+    pub fn open_stream(&self, holder: &str) -> Option<StreamSlot> {
+        let mut streams = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mine = streams.by_holder.get(holder).copied().unwrap_or(0);
+        if mine >= STREAMS_PER_HOLDER || streams.total >= STREAMS_TOTAL {
+            return None;
+        }
+        streams.total = streams.total.saturating_add(1);
+        streams
+            .by_holder
+            .insert(holder.to_owned(), mine.saturating_add(1));
+        Some(StreamSlot {
+            streams: Arc::clone(&self.streams),
+            holder: holder.to_owned(),
+        })
+    }
+
+    /// Publish `inputs` at `now`, applying [`HOLD`]; notifies subscribers
+    /// only when a tally changed. Returns the sources whose tally changed.
     #[must_use = "the changed tallies; ignore with `let _` when only publishing"]
     pub fn publish(&self, inputs: &TallyInputs, now: Instant) -> Vec<SourceTally> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.retain(|id, _| inputs.known.contains(id));
         let next: BTreeMap<String, SourceTally> = inputs
             .known
             .iter()
-            .map(|id| (id.clone(), derive(inputs, id, now)))
+            .map(|id| {
+                let mut tally = derive(inputs, id, now);
+                let memory = held.entry(id.clone()).or_default();
+                hold(&mut tally, memory, now);
+                (id.clone(), tally)
+            })
             .collect();
+        drop(held);
         let mut changed = Vec::new();
         self.tx.send_if_modified(|current| {
             for (id, tally) in &next {
@@ -265,8 +394,36 @@ impl SourceTallyBoard {
     }
 }
 
-/// Resolve the M/E's engine tally roles to source ids (keyer roles through
-/// the published keyer definitions).
+/// Keep `on_programme` and `audible` up for [`HOLD`] after they were last
+/// true. `unknown` is never held over: uncertainty wins at once.
+fn hold(tally: &mut SourceTally, memory: &mut Held, now: Instant) {
+    if tally.state == SourceTallyState::Unknown {
+        *memory = Held::default();
+        return;
+    }
+    if tally.state == SourceTallyState::OnProgramme {
+        memory.programme = Some((now, tally.programmes.clone()));
+    } else if let Some((at, programmes)) = &memory.programme {
+        if now.saturating_duration_since(*at) < HOLD {
+            tally.state = SourceTallyState::OnProgramme;
+            tally.programmes.clone_from(programmes);
+        } else {
+            memory.programme = None;
+        }
+    }
+    if tally.audible {
+        memory.audible = Some(now);
+    } else if let Some(at) = memory.audible {
+        if now.saturating_duration_since(at) < HOLD {
+            tally.audible = true;
+        } else {
+            memory.audible = None;
+        }
+    }
+}
+
+/// Resolve the M/E's preview tally and buses to source ids (keyer roles
+/// through the published keyer definitions).
 #[must_use]
 pub fn me_tally(
     snapshot: &multiview_engine::switcher_control::SwitcherSnapshot,
@@ -288,153 +445,219 @@ pub fn me_tally(
             })
             .collect()
     };
-    let program = resolve(&snapshot.tally.program);
-    // The incoming source is on the programme tally only while drawn; its
-    // audio ramps in over the same flight (ADR-0104 §4).
-    let incoming = (snapshot.in_flight && program.contains(snapshot.preview.as_str()))
+    // Its audio ramps in over the whole flight (ADR-0104 §4).
+    let incoming = snapshot
+        .in_flight
         .then(|| snapshot.preview.as_str().to_owned());
     MeTally {
-        program,
         preview: resolve(&snapshot.tally.preview),
+        preview_source: snapshot.preview.as_str().to_owned(),
         program_source: snapshot.program.as_str().to_owned(),
         incoming,
     }
 }
 
-/// The sources a routed feed shows. `Program`, `Clean` and `Preview` show
-/// what programme `main` / the M/E show, so they add nothing per source;
-/// `Preview` marks the M/E preview as on air for that output.
-fn feed_sources(
-    feed: &crate::output_routing::RoutedFeed,
-    layout: Option<&crate::output_routing::LayoutBody>,
-    me: Option<&MeTally>,
-) -> (BTreeSet<String>, bool) {
+/// The source a routed feed shows directly. Programme and clean show what
+/// `main` shows; the preview bus and stored layouts are monitors.
+fn feed_source(feed: &crate::output_routing::RoutedFeed) -> Option<String> {
     use crate::output_routing::RoutedFeed;
     match feed {
-        RoutedFeed::Program | RoutedFeed::Clean => (BTreeSet::new(), true),
-        RoutedFeed::Preview => (me.map(|m| m.preview.clone()).unwrap_or_default(), false),
-        RoutedFeed::Source(id) => ([id.clone()].into(), false),
-        RoutedFeed::Cell(binding) => ([binding.input.clone()].into(), false),
-        RoutedFeed::Layout(_) => (
-            layout
-                .map(|l| {
-                    l.0.layout
-                        .cells
-                        .iter()
-                        .filter_map(|c| c.source.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            false,
-        ),
+        RoutedFeed::Source(id) => Some(id.clone()),
+        RoutedFeed::Cell(binding) => Some(binding.input.clone()),
+        RoutedFeed::Program | RoutedFeed::Clean | RoutedFeed::Preview | RoutedFeed::Layout(_) => {
+            None
+        }
     }
 }
 
+/// The source an output audio label carries directly (`None`: the programme
+/// mix, silence, or an unresolvable label).
+fn audio_source(
+    label: &str,
+    me: Option<&MeTally>,
+    tracks: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(id) = label.strip_prefix("src:") {
+        return Some(id.to_owned());
+    }
+    if let Some(name) = label.strip_prefix("track:") {
+        return tracks.get(name).cloned();
+    }
+    if label == "preview" {
+        return me.map(|m| m.preview_source.clone());
+    }
+    None
+}
+
 /// Resolve each routed output's live and pending feeds and its audio.
+/// `tracks` maps a discrete track name to its route's input id.
 #[must_use]
 pub fn routed_outputs(
     live: &crate::output_routing::RoutingLive,
     me: Option<&MeTally>,
+    tracks: &BTreeMap<String, String>,
 ) -> BTreeMap<String, RoutedOutput> {
     live.outputs
         .iter()
         .map(|(id, o)| {
-            let (showing, on_program) = o
+            let showing = o
                 .current_feed()
-                .map(|f| feed_sources(&f, o.cells.layout.as_ref(), me))
-                .unwrap_or_default();
+                .as_ref()
+                .and_then(feed_source)
+                .into_iter()
+                .collect();
             let pending = o
                 .pending_feed()
-                .map(|f| feed_sources(&f, o.cells.pending_layout.as_ref(), me).0)
-                .unwrap_or_default();
-            let audio_source = o
-                .audio
-                .as_deref()
-                .and_then(|a| a.strip_prefix("src:"))
-                .map(str::to_owned);
+                .as_ref()
+                .and_then(feed_source)
+                .into_iter()
+                .collect();
+            // Both ends of an audio change are heard while it lands.
+            let audio = [o.audio.as_deref(), o.pending_audio.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter_map(|label| audio_source(label, me, tracks))
+                .collect();
             (
                 id.clone(),
                 RoutedOutput {
                     showing,
                     pending,
-                    audio_source,
-                    on_program,
+                    audio,
                 },
             )
         })
         .collect()
 }
 
-/// The sampler's period: well inside [`STALE_AFTER`], cheap (a few map
-/// reads), and off the output clock.
-pub const SAMPLE_EVERY: Duration = Duration::from_millis(200);
+/// The sampler's period. With [`HOLD`], the worst-case delay from a picture
+/// first drawn to the stream is one period plus one clock tick.
+pub const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+
+/// What the sampler remembers between reads.
+#[derive(Debug, Clone, Default)]
+pub struct SamplerCursor {
+    composed: Option<u64>,
+    composed_seen: Option<Instant>,
+    applied: Option<u64>,
+    applied_seen: Option<Instant>,
+    drawn: u64,
+}
 
 /// Sample the engine's published state into `board` every [`SAMPLE_EVERY`],
 /// for ever. Reads only wait-free latest-state slots and stores; never awaits
-/// the engine (invariant #10). The engine is "seen" while its tick advances.
+/// the engine (invariant #10).
 pub async fn run_sampler(state: crate::state::AppState, board: Arc<SourceTallyBoard>) {
     let mut interval = tokio::time::interval(SAMPLE_EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_tick: Option<u64> = None;
-    let mut seen: Option<Instant> = None;
+    let mut cursor = SamplerCursor::default();
     loop {
         interval.tick().await;
         let now = Instant::now();
-        let inputs = sample(&state, &mut last_tick, &mut seen, now);
+        let inputs = sample(&state, &mut cursor, now);
         let _changed = board.publish(&inputs, now);
     }
 }
 
-/// One sample of `state` (see [`run_sampler`]).
+/// One sample of `state` (see [`run_sampler`]). The engine is "seen" while
+/// it composes new frames (a last-good repeat does not count) and, with an
+/// M/E, while the switcher applies ticks.
 #[must_use]
 pub fn sample(
     state: &crate::state::AppState,
-    last_tick: &mut Option<u64>,
-    seen: &mut Option<Instant>,
+    cursor: &mut SamplerCursor,
     now: Instant,
 ) -> TallyInputs {
     let latest = state.engine.state.latest();
     let tick = latest.as_ref().and_then(|s| s.tick());
     if let Some(t) = tick {
-        if *last_tick != Some(t.tick) {
-            *last_tick = Some(t.tick);
-            *seen = Some(now);
+        if cursor.composed != Some(t.composed_tick) {
+            cursor.composed = Some(t.composed_tick);
+            cursor.composed_seen = Some(now);
         }
     }
-    let canvas = tick.map(|t| t.sources.as_ref().clone()).unwrap_or_default();
+    let mut engine_seen = cursor.composed_seen;
+    if let Some(control) = state.switcher.as_ref() {
+        let applied = control.applied_tick();
+        if cursor.applied != Some(applied) {
+            cursor.applied = Some(applied);
+            cursor.applied_seen = Some(now);
+        }
+        engine_seen = engine_seen.min(cursor.applied_seen);
+    }
+    let defs = state
+        .switcher
+        .as_ref()
+        .and_then(multiview_engine::switcher_control::SwitcherControl::keyer_definitions);
     let me = state.switcher.as_ref().and_then(|control| {
         let snapshot = control.snapshot()?;
-        Some(me_tally(&snapshot, control.keyer_definitions().as_deref()))
+        Some(me_tally(&snapshot, defs.as_deref()))
     });
+    let (mut drawn, mut missing, mut gap) = (BTreeSet::new(), BTreeSet::new(), false);
+    if let Some(t) = tick {
+        let (sets, lost) = t.drawn.since(cursor.drawn);
+        gap = lost;
+        // The current set is on air now even when it did not change.
+        let current = t.drawn.current().into_iter();
+        for set in sets.into_iter().chain(current) {
+            drawn.extend(set.sources.iter().cloned());
+            missing.extend(set.missing.iter().cloned());
+            for (k, def) in defs.iter().flat_map(|d| d.defs.iter().enumerate()) {
+                let (Some(def), Ok(k)) = (def, u8::try_from(k)) else {
+                    continue;
+                };
+                if set.keyer(k) {
+                    drawn.insert(def.fill_id.to_string());
+                    if let Some(key) = &def.key_id {
+                        drawn.insert(key.to_string());
+                    }
+                }
+            }
+        }
+        cursor.drawn = t.drawn.changes;
+    }
+    let canvas = tick.map(|t| t.sources.as_ref().clone()).unwrap_or_default();
+    let routing = state.audio_routing.snapshot().0;
+    let routes = routing
+        .as_ref()
+        .map(|r| r.routes.as_slice())
+        .unwrap_or_default();
+    let program_audio = routes
+        .iter()
+        .filter(|r| r.contributes_to_program())
+        .map(|r| r.input_id.clone())
+        .collect();
+    let tracks = routes
+        .iter()
+        .filter_map(|r| Some((r.target_track.clone()?, r.input_id.clone())))
+        .collect();
     let outputs = state
         .output_routing
         .as_ref()
         .and_then(|control| control.routing.snapshot())
-        .map(|live| routed_outputs(&live, me.as_ref()))
+        .map(|live| routed_outputs(&live, me.as_ref(), &tracks))
         .unwrap_or_default();
-    let program_audio = state
-        .audio_routing
-        .snapshot()
-        .0
-        .map(|routing| {
-            routing
-                .routes
-                .iter()
-                .filter(|r| r.contributes_to_program())
-                .map(|r| r.input_id.clone())
-                .collect()
+    let sources = crate::routes::sources::accepted_sources_system(state);
+    let aliases = sources
+        .iter()
+        .filter_map(|source| match &source.kind {
+            multiview_config::SourceKind::MediaPlayer { player } => {
+                Some((source.id.clone(), player.clone()))
+            }
+            _ => None,
         })
-        .unwrap_or_default();
-    let known = crate::routes::sources::accepted_sources_system(state)
-        .into_iter()
-        .map(|source| source.id)
         .collect();
+    let known = sources.into_iter().map(|source| source.id).collect();
     TallyInputs {
-        engine_seen: *seen,
+        engine_seen,
         canvas,
+        drawn,
+        missing,
+        gap,
         me,
         outputs,
         program_audio,
+        aliases,
         known,
     }
 }
@@ -446,16 +669,22 @@ pub enum ContributorReject {
     Unauthorized,
     /// A session for another object (or a play session): 403.
     Forbidden,
-    /// The session ended: the stream sends `ended` and closes (410 at open).
-    Ended,
-    /// The authority cannot decide now: 503.
+    /// The session ended, with its reason slug (`user-stopped`,
+    /// `operator-ended`, `member-removed`, `engine-unlinked`,
+    /// `organisation-ended`, `account-ended`, `taken-over`,
+    /// `session-ended`): the stream sends `ended {reason}` and closes (410
+    /// at open).
+    Ended(&'static str),
+    /// The authority cannot decide now: 503 at open; on an open stream the
+    /// tally reads `unknown` after [`UNAVAILABLE_LIMIT`] answers in a row.
     Unavailable,
 }
 
 /// The contributor-session check (#1070): may the holder of `token` read the
 /// tally of `source_id`, i.e. is its session's object exactly that source?
-/// Implemented by the account-grant store (`AccountGrants::authorize_publish`);
-/// absent, only control-plane principals may read.
+/// Implemented by the account-grant store; absent, only control-plane
+/// principals may read. A check is a read: it must not hold, extend or ping
+/// the session's redial grace.
 pub trait ContributorAuthority: Send + Sync {
     /// `Ok` only when `token` is a live session for exactly `source_id`.
     ///
@@ -464,10 +693,14 @@ pub trait ContributorAuthority: Send + Sync {
     fn authorize(&self, token: &str, source_id: &str) -> Result<(), ContributorReject>;
 }
 
-/// How often the stream re-checks its credential and sends a heartbeat.
+/// How often the stream sends a heartbeat.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(1);
-/// How often a contributor session is re-authorized on an open stream.
-pub const REAUTH_EVERY: Duration = Duration::from_secs(5);
+/// How often an open stream re-checks its credential (contributor sessions
+/// and control-plane keys alike), on its own timer.
+pub const REAUTH_EVERY: Duration = Duration::from_secs(2);
+/// Consecutive `Unavailable` answers after which the stream reads `unknown`
+/// (it stays open, and recovers on the next `Ok`).
+pub const UNAVAILABLE_LIMIT: u32 = 3;
 /// The reconnect delay the stream advertises (`retry:`), in milliseconds.
 pub const RETRY_MS: u64 = 2_000;
 
@@ -475,20 +708,44 @@ pub const RETRY_MS: u64 = 2_000;
 #[derive(Clone)]
 enum Holder {
     Contributor(Arc<dyn ContributorAuthority>, String),
-    Principal,
+    Principal(axum::http::HeaderMap),
+}
+
+impl Holder {
+    /// The key the stream limits count against (never the raw token).
+    fn key(&self, principal: Option<&str>) -> String {
+        use sha2::Digest;
+        match self {
+            Self::Contributor(_, token) => {
+                let digest: [u8; 32] = sha2::Sha256::digest(token.as_bytes()).into();
+                let mut short = [0_u8; 8];
+                short.copy_from_slice(digest.get(..8).unwrap_or(&[0; 8]));
+                let short = u64::from_be_bytes(short);
+                format!("ces:{short:016x}")
+            }
+            Self::Principal(_) => format!("key:{}", principal.unwrap_or_default()),
+        }
+    }
 }
 
 fn reject_response(reject: ContributorReject) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let (status, slug, title) = match reject {
-        ContributorReject::Unauthorized => (401, "unauthorized", "Missing or invalid credentials"),
-        ContributorReject::Forbidden => (403, "forbidden", "Not this session's source"),
-        ContributorReject::Ended => (410, "session-ended", "The contributor session ended"),
+    let problem = match reject {
+        ContributorReject::Unauthorized => {
+            crate::problem::Problem::new(401, "unauthorized", "Missing or invalid credentials")
+        }
+        ContributorReject::Forbidden => {
+            crate::problem::Problem::new(403, "forbidden", "Not this session's source")
+        }
+        ContributorReject::Ended(reason) => {
+            crate::problem::Problem::new(410, "session-ended", "The contributor session ended")
+                .with_detail(reason)
+        }
         ContributorReject::Unavailable => {
-            (503, "unavailable", "The session authority is unavailable")
+            crate::problem::Problem::new(503, "unavailable", "The session authority is unavailable")
         }
     };
-    crate::problem::Problem::new(status, slug, title).into_response()
+    problem.into_response()
 }
 
 /// The raw `Authorization: Bearer` token, if any.
@@ -501,36 +758,56 @@ fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
+/// A control-plane principal with Read on `source_id`, from `headers`.
+fn principal_reads(
+    state: &crate::state::AppState,
+    headers: &axum::http::HeaderMap,
+    source_id: &str,
+) -> Result<crate::auth::Principal, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+    parts.headers = headers.clone();
+    let principal = crate::routes::authenticate_principal(&parts, state)
+        .map_err(IntoResponse::into_response)?;
+    principal
+        .role
+        .require(crate::auth::Action::Read)
+        .map_err(IntoResponse::into_response)?;
+    crate::auth::authorize_object(&principal, source_id).map_err(IntoResponse::into_response)?;
+    Ok(principal)
+}
+
 /// Authorize a tally read of `source_id`: a contributor session for exactly
 /// that source, or a control-plane principal with Read on its object.
 fn authorize_read(
     state: &crate::state::AppState,
     parts: &axum::http::request::Parts,
     source_id: &str,
-) -> Result<Holder, axum::response::Response> {
-    use axum::response::IntoResponse;
+) -> Result<(Holder, Option<String>), axum::response::Response> {
     if let (Some(authority), Some(token)) =
         (state.contributor_authority.as_ref(), bearer(&parts.headers))
     {
         match authority.authorize(token, source_id) {
-            Ok(()) => return Ok(Holder::Contributor(Arc::clone(authority), token.to_owned())),
+            Ok(()) => {
+                return Ok((
+                    Holder::Contributor(Arc::clone(authority), token.to_owned()),
+                    None,
+                ))
+            }
             // Not a live contributor credential: try the control-plane path,
             // and answer 401 if that fails too.
             Err(ContributorReject::Unauthorized) => {}
             Err(other) => return Err(reject_response(other)),
         }
     }
-    let principal =
-        crate::routes::authenticate_principal(parts, state).map_err(IntoResponse::into_response)?;
-    principal
-        .role
-        .require(crate::auth::Action::Read)
-        .map_err(IntoResponse::into_response)?;
-    crate::auth::authorize_object(&principal, source_id).map_err(IntoResponse::into_response)?;
-    Ok(Holder::Principal)
+    let principal = principal_reads(state, &parts.headers, source_id)?;
+    Ok((
+        Holder::Principal(parts.headers.clone()),
+        Some(principal.key_id),
+    ))
 }
 
-/// One SSE frame of `tally`, with `id:` = the board sequence.
+/// One SSE frame of `tally`, with `id:` = the stream sequence.
 fn tally_frame(tally: &SourceTally, seq: u64) -> axum::response::sse::Event {
     axum::response::sse::Event::default()
         .event("tally")
@@ -538,13 +815,38 @@ fn tally_frame(tally: &SourceTally, seq: u64) -> axum::response::sse::Event {
         .data(serde_json::to_string(tally).unwrap_or_default())
 }
 
+/// The outcome of one re-check of an open stream.
+enum Recheck {
+    Live,
+    Unavailable,
+    End(&'static str),
+}
+
+fn recheck(state: &crate::state::AppState, holder: &Holder, source_id: &str) -> Recheck {
+    match holder {
+        Holder::Contributor(authority, token) => match authority.authorize(token, source_id) {
+            Ok(()) => Recheck::Live,
+            Err(ContributorReject::Unavailable) => Recheck::Unavailable,
+            Err(ContributorReject::Ended(reason)) => Recheck::End(reason),
+            Err(ContributorReject::Forbidden | ContributorReject::Unauthorized) => {
+                Recheck::End("revoked")
+            }
+        },
+        Holder::Principal(headers) => match principal_reads(state, headers, source_id) {
+            Ok(_) => Recheck::Live,
+            Err(_) => Recheck::End("revoked"),
+        },
+    }
+}
+
 /// `GET /api/v1/sources/{id}/tally`: a server-sent-event stream of the
 /// source's tally. On connect (with or without `Last-Event-ID`) a `tally`
 /// snapshot; then a `tally` event on every change, a `: hb` comment every
-/// second, and `unknown` whenever the readback goes stale. A contributor
-/// session is re-checked every [`REAUTH_EVERY`]: when it ends the stream sends
-/// `ended {reason}` and closes; when it is revoked it closes (the next
-/// connect gets 401).
+/// second. The credential is re-checked every [`REAUTH_EVERY`]: an ended
+/// contributor session sends `ended {reason}` and closes; a revoked
+/// credential sends `ended {"reason":"revoked"}` and closes; an unavailable
+/// authority ([`UNAVAILABLE_LIMIT`] times in a row) reads `unknown` and keeps
+/// the stream.
 #[cfg_attr(
     feature = "openapi",
     utoipa::path(
@@ -553,10 +855,11 @@ fn tally_frame(tally: &SourceTally, seq: u64) -> axum::response::sse::Event {
         tag = "sources",
         params(("id" = String, Path, description = "Source id.")),
         responses(
-            (status = 200, description = "Server-sent events: `tally` (a SourceTally; snapshot on connect, then on change), `: hb` every second, `ended {reason}` when the contributor session ends.", body = SourceTally, content_type = "text/event-stream"),
+            (status = 200, description = "Server-sent events: `tally` (a SourceTally; snapshot on connect, then on change), `: hb` every second, `ended {reason}` when the contributor session ends (reason slug: user-stopped, operator-ended, member-removed, engine-unlinked, organisation-ended, account-ended, taken-over, session-ended) or the credential is revoked (`revoked`). `on_programme` and `audible` are held for at least 1 s; `unknown` means not certain.", body = SourceTally, content_type = "text/event-stream"),
             (status = 401, description = "Missing, invalid or revoked credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not this session's source, or not authorized to read it.", body = crate::problem::Problem),
-            (status = 410, description = "The contributor session ended.", body = crate::problem::Problem),
+            (status = 410, description = "The contributor session ended; `detail` is the reason slug.", body = crate::problem::Problem),
+            (status = 429, description = "Too many open tally streams for this credential or this node.", body = crate::problem::Problem),
             (status = 503, description = "The session authority is unavailable.", body = crate::problem::Problem),
         ),
     )
@@ -569,12 +872,21 @@ pub(crate) async fn stream_tally(
     use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
     use axum::response::IntoResponse;
     let (parts, _) = request.into_parts();
-    let holder = match authorize_read(&state, &parts, &source_id) {
-        Ok(holder) => holder,
+    let (holder, principal) = match authorize_read(&state, &parts, &source_id) {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let board = Arc::clone(&state.source_tally);
+    let Some(slot) = board.open_stream(&holder.key(principal.as_deref())) else {
+        return crate::problem::Problem::new(
+            429,
+            "too-many-streams",
+            "Too many open tally streams",
+        )
+        .into_response();
+    };
     let stream = async_stream::stream! {
+        let _slot = slot;
         let mut rx = board.subscribe();
         let mut seq: u64 = 1;
         let mut last = board.get(&source_id);
@@ -584,28 +896,19 @@ pub(crate) async fn stream_tally(
         let mut beat = tokio::time::interval(HEARTBEAT_EVERY);
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         beat.tick().await;
-        let mut last_auth = Instant::now();
+        let mut reauth = tokio::time::interval(REAUTH_EVERY);
+        reauth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        reauth.tick().await;
+        let mut unavailable: u32 = 0;
         loop {
-            let changed = tokio::select! {
-                _ = beat.tick() => false,
-                res = rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                    true
-                }
-            };
-            if let Holder::Contributor(authority, token) = &holder {
-                if last_auth.elapsed() >= REAUTH_EVERY {
-                    last_auth = Instant::now();
-                    match authority.authorize(token, &source_id) {
-                        Ok(()) | Err(ContributorReject::Unavailable) => {}
-                        Err(reason) => {
-                            let reason = match reason {
-                                ContributorReject::Ended => "session_ended",
-                                ContributorReject::Forbidden => "forbidden",
-                                _ => "revoked",
-                            };
+            let mut heartbeat = false;
+            tokio::select! {
+                _ = beat.tick() => heartbeat = true,
+                _ = reauth.tick() => {
+                    match recheck(&state, &holder, &source_id) {
+                        Recheck::Live => unavailable = 0,
+                        Recheck::Unavailable => unavailable = unavailable.saturating_add(1),
+                        Recheck::End(reason) => {
                             yield Ok(SseEvent::default()
                                 .event("ended")
                                 .data(serde_json::json!({ "reason": reason }).to_string()));
@@ -613,13 +916,22 @@ pub(crate) async fn stream_tally(
                         }
                     }
                 }
+                res = rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
             }
-            let now = board.get(&source_id);
-            if changed && now != last {
+            let now = if unavailable >= UNAVAILABLE_LIMIT {
+                SourceTally::unknown(&source_id)
+            } else {
+                board.get(&source_id)
+            };
+            if now != last {
                 seq += 1;
                 yield Ok(tally_frame(&now, seq));
                 last = now;
-            } else if !changed {
+            } else if heartbeat {
                 yield Ok(SseEvent::default().comment("hb"));
             }
         }
@@ -638,21 +950,22 @@ mod tests {
         ids.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    /// A live run with an M/E: cam1 on PGM, cam2 on PVW, phone routed to the
-    /// programme bus, every source live.
+    /// A live run with an M/E: cam1 drawn on PGM, cam2 on PVW, phone and the
+    /// cameras routed to the programme bus, every source live.
     fn me_run(now: Instant) -> TallyInputs {
         TallyInputs {
             engine_seen: Some(now),
             canvas: [("cam1".to_owned(), SourceState::Live)].into(),
+            drawn: set(&["cam1"]),
             me: Some(MeTally {
-                program: set(&["cam1"]),
                 preview: set(&["cam2"]),
+                preview_source: "cam2".into(),
                 program_source: "cam1".into(),
                 incoming: None,
             }),
-            outputs: BTreeMap::new(),
             program_audio: set(&["cam1", "cam2", "phone"]),
-            known: set(&["cam1", "cam2", "phone", "gfx"]),
+            known: set(&["cam1", "cam2", "phone", "gfx", "clip"]),
+            ..TallyInputs::default()
         }
     }
 
@@ -662,9 +975,9 @@ mod tests {
     }
 
     #[test]
-    fn a_take_moves_programme_and_preview_and_the_audio_follows() {
+    fn programme_is_what_was_drawn_and_preview_is_the_pvw_tally() {
         let now = Instant::now();
-        let mut run = me_run(now);
+        let run = me_run(now);
         assert_eq!(
             state(&run, "cam1", now),
             (SourceTallyState::OnProgramme, true)
@@ -674,64 +987,31 @@ mod tests {
             (SourceTallyState::OnPreview, false)
         );
         assert_eq!(derive(&run, "cam1", now).programmes, vec!["main"]);
-        // CUT: PVW and PGM swap.
-        let me = run.me.as_mut().unwrap();
-        me.program = set(&["cam2"]);
-        me.preview = set(&["cam1"]);
-        me.program_source = "cam2".into();
+        // With an M/E only the programme source is heard.
         assert_eq!(
-            state(&run, "cam2", now),
-            (SourceTallyState::OnProgramme, true)
-        );
-        assert_eq!(
-            state(&run, "cam1", now),
-            (SourceTallyState::OnPreview, false)
+            state(&run, "phone", now),
+            (SourceTallyState::NotUsed, false)
         );
     }
 
     #[test]
-    fn during_a_transition_both_pictures_and_both_sounds_are_on_programme() {
+    fn during_a_fade_both_ends_are_heard() {
         let now = Instant::now();
         let mut run = me_run(now);
-        let me = run.me.as_mut().unwrap();
-        // The engine adds the incoming source to the programme tally only once
-        // it is drawn (MIX p > 0, a DIP past its switch point).
-        me.program = set(&["cam1", "cam2"]);
-        me.preview = set(&["cam2"]);
-        me.incoming = Some("cam2".into());
-        assert_eq!(
-            state(&run, "cam1", now),
-            (SourceTallyState::OnProgramme, true)
-        );
+        run.me.as_mut().unwrap().incoming = Some("cam2".into());
+        assert!(state(&run, "cam1", now).1);
         assert_eq!(
             state(&run, "cam2", now),
-            (SourceTallyState::OnProgramme, true)
+            (SourceTallyState::OnPreview, true)
         );
     }
 
     #[test]
-    fn a_keyer_fill_on_air_is_on_programme_but_not_heard() {
-        let now = Instant::now();
-        let mut run = me_run(now);
-        run.me.as_mut().unwrap().program.insert("gfx".into());
-        assert_eq!(
-            state(&run, "gfx", now),
-            (SourceTallyState::OnProgramme, false)
-        );
-    }
-
-    #[test]
-    fn heard_but_not_seen_is_not_used_and_audible_without_an_m_e() {
+    fn heard_but_not_seen_without_an_m_e() {
         let now = Instant::now();
         let mut run = me_run(now);
         run.me = None;
-        // No M/E: the programme is the canvas; phone mixes but has no cell.
         assert_eq!(state(&run, "phone", now), (SourceTallyState::NotUsed, true));
-        assert_eq!(
-            state(&run, "cam1", now),
-            (SourceTallyState::OnProgramme, true)
-        );
-        // A muted route is silent.
         run.program_audio.remove("phone");
         assert_eq!(
             state(&run, "phone", now),
@@ -740,39 +1020,126 @@ mod tests {
     }
 
     #[test]
-    fn with_an_m_e_only_the_programme_source_is_heard() {
+    fn a_selected_source_with_no_picture_is_unknown() {
         let now = Instant::now();
-        let run = me_run(now);
-        // phone is routed, but the M/E's programme audio follows PGM.
+        let mut run = me_run(now);
+        run.missing = set(&["cam2"]);
+        assert_eq!(derive(&run, "cam2", now), SourceTally::unknown("cam2"));
+        // Drawn in one set and missing in another: it was on air.
+        run.missing = set(&["cam1"]);
         assert_eq!(
-            state(&run, "phone", now),
-            (SourceTallyState::NotUsed, false)
+            derive(&run, "cam1", now).state,
+            SourceTallyState::OnProgramme
         );
     }
 
     #[test]
-    fn a_routed_output_carrying_the_source_puts_it_on_programme() {
+    fn a_gap_is_unknown_unless_the_source_was_seen_drawn() {
         let now = Instant::now();
         let mut run = me_run(now);
-        run.outputs.insert(
-            "return_phone".into(),
-            RoutedOutput {
-                showing: set(&["phone"]),
-                audio_source: Some("phone".into()),
-                ..RoutedOutput::default()
-            },
-        );
-        let t = derive(&run, "phone", now);
-        assert_eq!(t.state, SourceTallyState::OnProgramme);
-        assert!(t.audible);
-        assert_eq!(t.programmes, vec!["output:return_phone"]);
-        // A pending take to it is a preview.
-        run.outputs.get_mut("return_phone").unwrap().showing.clear();
-        run.outputs.get_mut("return_phone").unwrap().pending = set(&["phone"]);
+        run.gap = true;
         assert_eq!(
-            derive(&run, "phone", now).state,
-            SourceTallyState::OnPreview
+            derive(&run, "cam1", now).state,
+            SourceTallyState::OnProgramme
         );
+        assert_eq!(derive(&run, "cam2", now).state, SourceTallyState::Unknown);
+        assert_eq!(derive(&run, "phone", now).state, SourceTallyState::Unknown);
+    }
+
+    #[test]
+    fn a_media_player_alias_resolves_both_ways() {
+        let now = Instant::now();
+        let mut run = me_run(now);
+        run.aliases.insert("clip".into(), "player1".into());
+        // The compositor draws the player's store (a stinger clip).
+        run.drawn.insert("player1".into());
+        assert_eq!(
+            derive(&run, "clip", now).state,
+            SourceTallyState::OnProgramme
+        );
+        // And an M/E program source named by the source id is heard under it.
+        run.drawn = set(&["clip"]);
+        run.program_audio.insert("player1".into());
+        run.me.as_mut().unwrap().program_source = "player1".into();
+        assert_eq!(
+            state(&run, "clip", now),
+            (SourceTallyState::OnProgramme, true)
+        );
+    }
+
+    fn live(
+        bus: &str,
+        audio: &str,
+        pending_audio: Option<&str>,
+    ) -> crate::output_routing::OutputLive {
+        crate::output_routing::OutputLive {
+            cells: crate::output_routing::CellOwners::default(),
+            bus: bus.into(),
+            since_tick: 0,
+            pending: None,
+            degraded: false,
+            audio: Some(audio.into()),
+            pending_audio: pending_audio.map(str::to_owned),
+            private_audio: false,
+        }
+    }
+
+    #[test]
+    fn routed_outputs_count_only_direct_feeds_and_resolve_every_audio_label() {
+        use crate::output_routing::RoutingLive;
+        let now = Instant::now();
+        let me = me_run(now).me;
+        let tracks: BTreeMap<String, String> = [("eng".to_owned(), "phone".to_owned())].into();
+        let output = |bus: &str, audio: &str| live(bus, audio, None);
+        let live = RoutingLive {
+            outputs: [
+                ("direct".to_owned(), output("src:cam2", "src:cam2")),
+                ("wall".to_owned(), output("aux:grid", "track:eng")),
+                ("pvw".to_owned(), output("preview", "preview")),
+                ("pgm".to_owned(), output("program", "program")),
+            ]
+            .into(),
+            ..RoutingLive::default()
+        };
+        let outputs = routed_outputs(&live, me.as_ref(), &tracks);
+        assert_eq!(outputs["direct"].showing, set(&["cam2"]));
+        // A stored layout and the preview bus are monitors, not programme.
+        assert!(outputs["wall"].showing.is_empty());
+        assert!(outputs["pvw"].showing.is_empty());
+        assert!(outputs["pgm"].showing.is_empty());
+        assert_eq!(
+            outputs["wall"].audio,
+            set(&["phone"]),
+            "track: via its route"
+        );
+        assert_eq!(
+            outputs["pvw"].audio,
+            set(&["cam2"]),
+            "preview: the PVW source"
+        );
+        assert!(outputs["pgm"].audio.is_empty());
+        let mut run = me_run(now);
+        run.outputs = outputs;
+        let t = derive(&run, "cam2", now);
+        assert_eq!(t.state, SourceTallyState::OnProgramme);
+        assert_eq!(t.programmes, vec!["output:direct"]);
+        assert!(t.audible);
+        assert_eq!(state(&run, "phone", now), (SourceTallyState::NotUsed, true));
+    }
+
+    #[test]
+    fn an_audio_change_keeps_the_outgoing_source_heard_while_it_lands() {
+        use crate::output_routing::RoutingLive;
+        let readback = RoutingLive {
+            outputs: [(
+                "out".to_owned(),
+                live("program", "src:cam1", Some("src:phone")),
+            )]
+            .into(),
+            ..RoutingLive::default()
+        };
+        let outputs = routed_outputs(&readback, None, &BTreeMap::new());
+        assert_eq!(outputs["out"].audio, set(&["cam1", "phone"]));
     }
 
     #[test]
@@ -800,7 +1167,6 @@ mod tests {
             assert_eq!(t.state, SourceTallyState::Unknown, "{lost:?}");
             assert!(!t.audible && t.programmes.is_empty());
         }
-        // Stale: the compositor holds the contributor's last-good frame on air.
         run.canvas.insert("cam1".into(), SourceState::Stale);
         assert_eq!(
             derive(&run, "cam1", now).state,
@@ -817,88 +1183,40 @@ mod tests {
         );
     }
 
-    /// The sampler reads the real control-plane state: the published engine
-    /// tick (sources composited this tick), the accepted sources and the audio
-    /// routing document. Without an M/E a composited cell is on programme;
-    /// a tick that stops advancing goes unknown after [`STALE_AFTER`].
     #[test]
-    fn the_sampler_derives_from_the_published_engine_tick_and_goes_stale() {
-        use crate::resource_store::ResourceInput;
-        let (tx, _rx) = crate::command_bus(4);
-        let (keys, _) = crate::auth::provision_admin_keys(Some("fixture".into()));
-        let state = crate::state::AppState::new(
-            Arc::new(multiview_engine::EnginePublisher::new(64)),
-            tx,
-            Arc::new(crate::InMemoryRepository::new()),
-            Arc::new(keys),
-        );
-        for id in ["cam1", "phone"] {
-            state
-                .sources
-                .create(
-                    id,
-                    ResourceInput {
-                        name: id.into(),
-                        body: serde_json::json!({ "id": id, "kind": "test" }),
-                    },
-                )
-                .unwrap();
-        }
-        let routing: multiview_config::AudioRouting = toml::from_str(
-            "sample_rate_hz = 48000\n[[routes]]\ninput_id = \"phone\"\n\
-             channels = { kind = \"stereo\" }\ninclude_in_program_bus = true\n",
-        )
-        .unwrap();
-        let version = state.audio_routing.version();
-        state.audio_routing.replace_if(version, routing).unwrap();
-        let publish = |tick: u64| {
-            let projection: crate::state::EngineProjection =
-                Arc::new(|_: &crate::state::EngineTick| serde_json::Value::Null);
-            state
-                .engine
-                .publish_state(crate::state::EngineStateSnapshot::new(
-                    crate::state::EngineTick {
-                        tick,
-                        pts_ns: 0,
-                        width: 64,
-                        height: 64,
-                        sources: Arc::new([("cam1".to_owned(), SourceState::Live)].into()),
-                    },
-                    &projection,
-                ));
-        };
-        let (mut last, mut seen) = (None, None);
+    fn the_board_holds_programme_and_audio_but_never_holds_over_unknown() {
         let t0 = Instant::now();
-        let none = sample(&state, &mut last, &mut seen, t0);
-        assert_eq!(derive(&none, "cam1", t0).state, SourceTallyState::Unknown);
-        publish(1);
-        let run = sample(&state, &mut last, &mut seen, t0);
-        assert_eq!(run.known, set(&["cam1", "phone"]));
+        let board = SourceTallyBoard::new();
+        let mut run = me_run(t0);
+        let _ = board.publish(&run, t0);
+        assert_eq!(board.get("cam1").state, SourceTallyState::OnProgramme);
+        // A cut: cam1 is no longer drawn nor heard, but stays up for HOLD.
+        run.drawn = set(&["cam2"]);
+        run.me.as_mut().unwrap().program_source = "cam2".into();
+        run.me.as_mut().unwrap().preview = set(&["cam1"]);
+        let t1 = t0 + HOLD.checked_sub(Duration::from_millis(1)).unwrap();
+        run.engine_seen = Some(t1);
+        let _ = board.publish(&run, t1);
+        let held = board.get("cam1");
         assert_eq!(
-            state_of(&run, "cam1", t0),
-            (SourceTallyState::OnProgramme, false)
+            (held.state, held.audible),
+            (SourceTallyState::OnProgramme, true)
         );
+        assert_eq!(held.programmes, vec!["main"]);
+        let t2 = t0 + HOLD;
+        run.engine_seen = Some(t2);
+        let _ = board.publish(&run, t2);
+        let released = board.get("cam1");
         assert_eq!(
-            state_of(&run, "phone", t0),
-            (SourceTallyState::NotUsed, true)
+            (released.state, released.audible),
+            (SourceTallyState::OnPreview, false)
         );
-        // The same tick sampled later: the engine has not been seen since t0.
-        let later = t0 + STALE_AFTER + Duration::from_millis(1);
-        let stuck = sample(&state, &mut last, &mut seen, later);
-        assert_eq!(
-            derive(&stuck, "cam1", later).state,
-            SourceTallyState::Unknown
-        );
-        publish(2);
-        let moved = sample(&state, &mut last, &mut seen, later);
-        assert_eq!(
-            derive(&moved, "cam1", later).state,
-            SourceTallyState::OnProgramme
-        );
-    }
-
-    fn state_of(inputs: &TallyInputs, id: &str, now: Instant) -> (SourceTallyState, bool) {
-        state(inputs, id, now)
+        // Unknown wins at once, and clears the hold.
+        run.drawn = set(&["cam1"]);
+        let _ = board.publish(&run, t2);
+        run.canvas.insert("cam1".into(), SourceState::NoSignal);
+        let _ = board.publish(&run, t2);
+        assert_eq!(board.get("cam1"), SourceTally::unknown("cam1"));
     }
 
     #[test]
@@ -908,7 +1226,7 @@ mod tests {
         assert_eq!(board.get("cam1").state, SourceTallyState::Unknown);
         let mut rx = board.subscribe();
         let run = me_run(now);
-        assert_eq!(board.publish(&run, now).len(), 4);
+        assert_eq!(board.publish(&run, now).len(), 5);
         assert!(rx.has_changed().unwrap());
         rx.borrow_and_update();
         assert!(
@@ -916,11 +1234,26 @@ mod tests {
             "same inputs: no change"
         );
         assert!(!rx.has_changed().unwrap());
-        assert_eq!(board.get("cam1").state, SourceTallyState::OnProgramme);
         let mut gone = run.clone();
         gone.known.remove("cam1");
         let changed = board.publish(&gone, now);
         assert_eq!(changed, vec![SourceTally::unknown("cam1")]);
-        assert_eq!(board.get("cam1").state, SourceTallyState::Unknown);
+    }
+
+    #[test]
+    fn streams_are_limited_per_holder_and_in_total() {
+        let board = SourceTallyBoard::new();
+        let mine: Vec<_> = (0..STREAMS_PER_HOLDER)
+            .map(|_| board.open_stream("ces:a").unwrap())
+            .collect();
+        assert!(board.open_stream("ces:a").is_none());
+        assert!(board.open_stream("ces:b").is_some());
+        drop(mine);
+        assert!(board.open_stream("ces:a").is_some(), "released on drop");
+        let many: Vec<_> = (0..STREAMS_TOTAL)
+            .filter_map(|i| board.open_stream(&format!("k{i}")))
+            .collect();
+        assert_eq!(many.len(), STREAMS_TOTAL);
+        assert!(board.open_stream("another").is_none());
     }
 }

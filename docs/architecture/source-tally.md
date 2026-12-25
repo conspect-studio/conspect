@@ -6,69 +6,167 @@ or not used, and whether it is heard. Before this note the only tally targets
 were `TallyTarget::Tile{index}` and `Element{name}`, and the tally mirror was
 fed by operator overrides and external buses, not by what the engine shows.
 
+The principle: **say only what we know.** When the readback cannot prove a
+state, the answer is `unknown`, never `not_used`.
+
 ## What the state is derived from
 
-Only engine readbacks that are already published wait-free, sampled off the
-output clock every 200 ms (`source_tally::run_sampler`):
+### What the engine drew
+
+Each composite records what it actually placed
+(`CompositedFrame::drawn`, `multiview-engine` `Drawn`):
+
+- `sources`: ids whose **own picture** was placed with a non-zero weight:
+  - a layout cell with a real frame (not a slate) at opacity > 0;
+  - the incoming picture of an AUTO with a fresh frame, from its first
+    contributing frame (MIX p > 0, a DIP past its switch point, a WIPE whose
+    edge has moved) to its last, on both the grouped (key-changing) path and
+    the plain path, including a no-M/E overlay dissolve;
+  - the stinger clip's player while it has a fresh frame.
+- `keyers`: a bitmask of the keyers drawn at weight > 0 (resolved to fill and
+  key ids through the keyer definitions).
+- `missing`: ids selected with a weight whose picture is not there (a cell's
+  slate, an incoming or stinger source without a fresh frame).
+
+An adopted late off-clock result carries the record of the job it came from.
+
+### How it reaches the control plane
+
+The clock's `TickRecorder` turns each frame into the `EngineTick` it
+publishes:
+
+- a `DrawnHistory` of the last 16 distinct drawn sets, copied only when the
+  set changes, so a steady tick allocates nothing;
+- `composed_tick`, which a last-good repeat does not advance.
+
+The sampler runs every 100 ms (`run_sampler`). It unions every set since its
+last read, so a one-frame appearance between two samples is not lost. If it
+fell more than 16 changes behind, it records a **gap**.
+
+### Other readbacks
 
 | Readback | Gives |
 |---|---|
-| `SwitcherSnapshot::tally` + keyer definitions | M/E programme picture: PGM, the incoming source once drawn (MIX p > 0, a DIP past its switch point), keyer fill/key on air; preview: PVW and keys going on next |
-| `EngineTick::sources` | the sources the programme canvas composited this tick (cell-bound), and their lifecycle |
-| `RoutingLive` (output routing readback) | each routed output's on-air feed (`src:`, a cell, a stored layout, PVW) and pending take, and its audio label |
-| the audio routing document | which sources contribute to the programme bus (`include_in_program_bus && !mute`) |
+| `SwitcherSnapshot` + keyer definitions | PVW tally (PVW source, keys going on next), PGM source, incoming source while in flight |
+| `SwitcherControl::applied_tick` | the switcher is still applying ticks |
+| `EngineTick::sources` | lifecycle of the programme canvas's sources |
+| `RoutingLive` | each routed output's on-air and pending feed, and its current and pending audio label |
+| audio routing document | which inputs contribute to the programme bus; `target_track` → input id |
+| accepted sources | the run's source ids; `media_player` sources' player ids (aliases) |
 
 Operator labels and external tally buses are not inputs.
 
 ## Rules
 
-- **on_programme**: the picture is part of what an output delivers now.
-  `programmes` names each: `main` (with an M/E, the M/E programme tally; with
-  none, a cell of the programme canvas) and `output:<id>` for a routed output
-  showing it directly, in a cell, or in a stored layout. With several outputs,
-  any one is enough; the list says which.
-- **on_preview**: not on programme, and on the M/E PVW tally or the pending
-  target of a routed take.
-- **not_used**: otherwise.
-- **unknown**: no engine readback, the tick has not advanced for 2 s, the
-  source is not on this run, or its signal is lost (`NoSignal`,
-  `Reconnecting`: the picture shown is a slate). A `Stale` source keeps its
-  state: its last-good frame is what is on air. Never a stale on_programme.
-- **audible** (a flag): with an M/E, the source is PGM (or the incoming source
-  of an AUTO) and contributes to the programme bus (ADR-0104 §4: programme
-  audio follows programme); without, it contributes to the programme bus. A
-  routed output carrying `src:<id>` audio also counts. Heard but not seen is
-  `not_used` + `audible: true`. False when unknown.
+- **on_programme**: the source's own picture was drawn on programme `main`
+  since the last sample, or a routed output's on-air feed shows it directly:
+  `src:<id>`, or a cell input bound to it. `programmes` names each one: `main`
+  and `output:<id>`.
+  - **Monitors are not programme.** Stored-layout walls (`aux:`) and the
+    preview bus are not programme. A routed `program`/`clean` output shows
+    what `main` shows.
+  - **Covered cells.** A cell fully covered by another cell or a keyer still
+    counts as `on_programme`; occlusion is not proven. Over-reporting to the
+    person on camera is the safe side.
+- **on_preview**: not on programme, and either on the M/E PVW tally or the
+  pending target of a routed take.
+- **not_used**: neither, and nothing was missed.
+- **unknown**: any of:
+  - the engine has not composed a new frame **and**, with an M/E, the switcher
+    has not applied a tick, for 500 ms (`STALE_AFTER`) — a repeated last-good
+    frame does not count as fresh;
+  - the source is not on this run;
+  - its signal is lost (`NoSignal`, `Reconnecting`);
+  - it was selected with a weight but its picture was missing (a slate);
+  - the sampler hit a gap, unless the source was seen drawn;
+  - the session authority has been unavailable 3 times in a row (see
+    Delivery).
+
+  A `Stale` source keeps its state: its last-good frame is what is on air.
+- **audible** (a flag, false when unknown). The source is audible when either
+  of these holds:
+  - **Programme mix.** It is in programme `main`'s mix:
+    - with an M/E: it is the PGM source, or the incoming source over the whole
+      fade (both ends of a crossfade are heard), and its route contributes to
+      the programme bus;
+    - without an M/E: its route contributes to the programme bus.
+  - **Routed output.** A routed output carries it directly:
+    - `src:<id>`;
+    - `track:<name>`, via that route's `input_id`;
+    - `preview`, via the PVW source;
+    - while an output's audio change lands, both the outgoing and the incoming
+      source.
+
+  Heard but not seen is `not_used` + `audible: true`.
+- **Returns (mix-minus).** A return output carries the programme minus its
+  exclusions, so anyone heard in a return is already audible in programme; a
+  return adds nobody. A return output taken to `src:<id>` counts like any
+  direct output. A return never lights `on_programme`.
+- **Aliases.** A `media_player` source and its player id name the same picture
+  and sound, matched both ways.
+
+## Hold time and delay
+
+- `on_programme` and `audible` are held for **1 s** (`HOLD`) after they were
+  last true, so a person sees a short appearance. The hold also covers a
+  crossfade's audio tail. `unknown` is never held over: it shows at once and
+  clears the hold.
+- Worst-case delay from a source's first drawn frame to its `tally` event:
+  - one output tick (the frame publishes);
+  - plus one sample period (100 ms);
+  - plus the stream's wake-up on the board's `watch` change (immediate).
+
+  That is ≈ 140 ms at 25 fps. Measured in `source_tally_engine.rs` by the
+  real-engine tests:
+  - a one-frame DSK appearance between two samples is reported;
+  - the hold releases at exactly `HOLD`.
 
 ## Delivery
 
 `GET /api/v1/sources/{id}/tally`, `text/event-stream`:
 
-- On connect (and on reconnect, `Last-Event-ID` or not): one `tally` event,
-  `retry: 2000`, `id: 1`.
-- A `tally` event on every change, `id` increasing.
-- `: hb` every second while nothing changes; a client treats 2 s of silence as
-  unknown.
-- Payload `{source_id, state, audible, programmes}`; names only.
-- Authorization: a contributor session (`ContributorAuthority`, implemented by
-  the account-grant store) for exactly that source, else a control-plane
-  principal with Read on that object. Another source: 403; unknown or revoked
-  token: 401; ended session: 410.
-- The contributor session is re-checked every 5 s: ended gives
-  `event: ended {"reason":"session_ended"}` and the stream closes; revoked
-  closes it (the next connect gets 401).
+- **Connect.** On connect (and on reconnect, with `Last-Event-ID` or not): one
+  `tally` event, `retry: 2000`, `id: 1`.
+- **Changes.** A `tally` event on every change, `id` increasing.
+- **Heartbeat.** `: hb` every second while nothing changes; a client treats 2 s
+  of silence as unknown.
+- **Payload.** `{source_id, state, audible, programmes}`; names only.
+- **Authorization.**
+  - A contributor session (`ContributorAuthority`, implemented by the
+    account-grant store) for exactly that source, else a control-plane
+    principal with Read on that object.
+  - Another source: 403. Unknown or revoked token: 401. Ended session: 410,
+    with `detail` set to the reason slug.
+- **Re-checks.** The credential is re-checked on its own 2 s timer
+  (`REAUTH_EVERY`), for contributor sessions **and** control-plane keys:
+  - **Ended session:** `event: ended {"reason":"<slug>"}`, then the stream
+    closes. Slugs: `user-stopped`, `operator-ended`, `member-removed`,
+    `engine-unlinked`, `organisation-ended`, `account-ended`, `taken-over`,
+    `session-ended`.
+  - **Revoked or forbidden credential:** `event: ended {"reason":"revoked"}`,
+    then the stream closes. A revoked stream is never left open.
+  - **Authority unavailable** 3 times in a row (`UNAVAILABLE_LIMIT`): the
+    stream reads `unknown` and stays open. The next successful check restores
+    the tally.
+  - A check is a read: it must not hold, extend or ping the session's redial
+    grace.
+- **Limits.** At most 4 open streams per holder (a contributor token, keyed
+  by a hash; a control key by its id) and 512 per node; more get 429
+  `too-many-streams`.
 
 ## Isolation
 
-The sampler reads latest-state slots and stores only; it never awaits the
-engine, and the board is a `watch` channel replaced only on change. A slow SSE
-client holds a receiver, never a lock the sampler needs.
+- The sampler reads latest-state slots, an atomic and stores only; it never
+  awaits the engine.
+- The board is a `watch` channel replaced only on change. A slow SSE client
+  holds a receiver, never a lock the sampler needs.
+- On the clock, the recorder compares the drawn set with the last one and
+  allocates only when it changed.
 
 ## Not covered
 
 - Multiple programmes: there is one, `main`; `programmes` already carries
-  names so a second needs no wire change.
-- Audio-follow-video breakaways beyond the M/E rule and per-output private
-  audio buses other than `src:<id>`.
+  names, so a second needs no wire change.
+- Occlusion: a fully covered cell counts as on programme.
 - The account-grant implementation of `ContributorAuthority` lands with the
   contributor-session store (`engine-uplink`).

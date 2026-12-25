@@ -1757,7 +1757,7 @@ pub fn cast_delivery(
 /// JSON. The document is built by `projection` on the reader's thread.
 pub(crate) struct TickPublisher {
     projection: multiview_control::EngineProjection,
-    sources: std::sync::Arc<std::collections::HashMap<String, multiview_core::traits::SourceState>>,
+    recorder: multiview_control::TickRecorder,
 }
 
 impl TickPublisher {
@@ -1770,25 +1770,14 @@ impl TickPublisher {
                 extend(&mut document);
                 document
             }),
-            sources: std::sync::Arc::default(),
+            recorder: multiview_control::TickRecorder::new(),
         }
     }
 
-    /// The state of `frame`. Copies the source states only when they changed.
+    /// The state of `frame`. Copies the source states and the drawn history
+    /// only when they changed.
     pub(crate) fn of(&mut self, frame: &multiview_engine::CompositedFrame) -> EngineStateSnapshot {
-        if *self.sources != frame.source_states {
-            self.sources = std::sync::Arc::new(frame.source_states.clone());
-        }
-        EngineStateSnapshot::new(
-            multiview_control::EngineTick {
-                tick: frame.tick.index,
-                pts_ns: frame.pts().as_nanos(),
-                width: frame.canvas.width(),
-                height: frame.canvas.height(),
-                sources: std::sync::Arc::clone(&self.sources),
-            },
-            &self.projection,
-        )
+        EngineStateSnapshot::new(self.recorder.record(frame), &self.projection)
     }
 }
 
@@ -5907,6 +5896,11 @@ input_id = "in_b"
             source_pictures: multiview_engine::SourcePictures::default(),
             repeat: false,
             mix: None,
+            drawn: multiview_engine::Drawn {
+                sources: vec![id.to_owned()],
+                missing: Vec::new(),
+                keyers: 0,
+            },
         }
     }
 

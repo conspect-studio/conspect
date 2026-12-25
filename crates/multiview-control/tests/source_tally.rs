@@ -6,7 +6,7 @@
 
 mod support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use support::{get, harness_with, send, SCOPED_TOKEN, VIEWER_TOKEN};
 /// A session store holding one contributor session `ces1-phone` for source
 /// `phone`; its state can be flipped to ended or revoked mid-stream.
 struct Sessions {
-    /// 0 live, 1 ended, 2 revoked.
+    /// 0 live, 1 ended, 2 revoked, 3 unavailable.
     state: AtomicU8,
 }
 
@@ -32,8 +32,9 @@ impl ContributorAuthority for Sessions {
             return Err(ContributorReject::Unauthorized);
         }
         match self.state.load(Ordering::Acquire) {
-            1 => return Err(ContributorReject::Ended),
+            1 => return Err(ContributorReject::Ended("operator-ended")),
             2 => return Err(ContributorReject::Unauthorized),
+            3 => return Err(ContributorReject::Unavailable),
             _ => {}
         }
         if source_id == "phone" {
@@ -52,16 +53,16 @@ fn set(ids: &[&str]) -> BTreeSet<String> {
 fn inputs(program: &str, preview: &str) -> TallyInputs {
     TallyInputs {
         engine_seen: Some(Instant::now()),
-        canvas: std::collections::HashMap::default(),
+        drawn: set(&[program]),
         me: Some(MeTally {
-            program: set(&[program]),
             preview: set(&[preview]),
+            preview_source: preview.to_owned(),
             program_source: program.to_owned(),
             incoming: None,
         }),
-        outputs: BTreeMap::new(),
         program_audio: set(&["phone", "cam1"]),
         known: set(&["phone", "cam1"]),
+        ..TallyInputs::default()
     }
 }
 
@@ -169,7 +170,7 @@ async fn a_contributor_gets_a_snapshot_then_every_take_then_ended() {
     // The session ends: `ended`, then the stream closes.
     sessions.state.store(1, Ordering::Release);
     assert!(read_until(&mut body, &mut text, |t| t.contains("event: ended")).await);
-    assert!(text.contains(r#"{"reason":"session_ended"}"#), "{text}");
+    assert!(text.contains(r#"{"reason":"operator-ended"}"#), "{text}");
     let deadline = Duration::from_secs(3);
     let mut closed = false;
     for _ in 0..10 {
@@ -263,4 +264,101 @@ async fn control_plane_principals_are_authorized_per_object() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_unavailable_authority_reads_unknown_and_keeps_the_stream() {
+    let sessions = Arc::new(Sessions {
+        state: AtomicU8::new(0),
+    });
+    let (h, board) = harness(&sessions);
+    let _ = board.publish(&inputs("phone", "cam1"), Instant::now());
+    let resp = send(
+        &h.router,
+        bearer("/api/v1/sources/phone/tally", "ces1-phone"),
+    )
+    .await;
+    let mut body = resp.into_body();
+    let mut text = String::new();
+    assert!(read_until(&mut body, &mut text, |t| !tallies(t).is_empty()).await);
+    assert_eq!(tallies(&text)[0]["state"], "on_programme");
+    sessions.state.store(3, Ordering::Release);
+    // Three re-checks (every 2 s) unanswered: unknown, still open.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tallies(&text).len() < 2 && tokio::time::Instant::now() < deadline {
+        let _ = read_until(&mut body, &mut text, |t| tallies(t).len() >= 2).await;
+    }
+    assert_eq!(tallies(&text)[1]["state"], "unknown", "{text}");
+    assert!(!text.contains("event: ended"));
+    // The authority answers again: the tally comes back.
+    sessions.state.store(0, Ordering::Release);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tallies(&text).len() < 3 && tokio::time::Instant::now() < deadline {
+        let _ = read_until(&mut body, &mut text, |t| tallies(t).len() >= 3).await;
+    }
+    assert_eq!(tallies(&text)[2]["state"], "on_programme", "{text}");
+}
+
+#[tokio::test]
+async fn a_revoked_control_key_ends_its_open_stream() {
+    let sessions = Arc::new(Sessions {
+        state: AtomicU8::new(0),
+    });
+    let keys = Arc::new(std::sync::Mutex::new(None));
+    let captured = Arc::clone(&keys);
+    let authority: Arc<dyn ContributorAuthority> = sessions.clone();
+    let h = harness_with(move |state| {
+        *captured.lock().unwrap() = Some(Arc::clone(&state.api_keys));
+        state.with_contributor_authority(authority)
+    });
+    let resp = send(
+        &h.router,
+        bearer("/api/v1/sources/phone/tally", VIEWER_TOKEN),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut text = String::new();
+    assert!(read_until(&mut body, &mut text, |t| t.contains("event: tally")).await);
+    assert!(keys.lock().unwrap().as_ref().unwrap().revoke("viewer-key"));
+    assert!(read_until(&mut body, &mut text, |t| t.contains("event: ended")).await);
+    assert!(text.contains(r#"{"reason":"revoked"}"#), "{text}");
+}
+
+#[tokio::test]
+async fn too_many_streams_for_one_holder_is_429() {
+    let sessions = Arc::new(Sessions {
+        state: AtomicU8::new(0),
+    });
+    let (h, _board) = harness(&sessions);
+    let mut open = Vec::new();
+    for _ in 0..multiview_control::source_tally::STREAMS_PER_HOLDER {
+        let resp = send(
+            &h.router,
+            bearer("/api/v1/sources/phone/tally", "ces1-phone"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        open.push(resp);
+    }
+    let resp = send(
+        &h.router,
+        bearer("/api/v1/sources/phone/tally", "ces1-phone"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    // Another holder is not affected; a closed stream frees its slot.
+    let resp = send(
+        &h.router,
+        bearer("/api/v1/sources/phone/tally", VIEWER_TOKEN),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(open.pop());
+    let resp = send(
+        &h.router,
+        bearer("/api/v1/sources/phone/tally", "ces1-phone"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }

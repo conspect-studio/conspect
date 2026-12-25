@@ -153,6 +153,99 @@ pub struct EngineTick {
     pub height: u32,
     /// The state of every source on the canvas at this tick.
     pub sources: Arc<std::collections::HashMap<String, multiview_core::traits::SourceState>>,
+    /// The source pictures recently drawn (#1070 tally): every distinct
+    /// drawn set, so a reader that samples less often than the clock still
+    /// sees a one-frame appearance.
+    pub drawn: Arc<DrawnHistory>,
+    /// The last tick the compositor actually composed (a last-good repeat
+    /// re-emits an older picture under a new `tick` and does not advance it).
+    pub composed_tick: u64,
+}
+
+/// How many drawn-set changes an [`EngineTick`] remembers. A reader that
+/// falls further behind sees a gap and must not trust what it missed.
+pub const DRAWN_HISTORY: usize = 16;
+
+/// The recent drawn sets of the programme canvas: `changes` counts every
+/// change since the run started; `recent` holds the last
+/// [`DRAWN_HISTORY`] sets with their change numbers, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawnHistory {
+    /// Number of drawn-set changes so far (the newest entry's number).
+    pub changes: u64,
+    /// `(change number, set)`, oldest first; the last is the current set.
+    pub recent: std::collections::VecDeque<(u64, Arc<multiview_engine::Drawn>)>,
+}
+
+impl DrawnHistory {
+    /// The current drawn set (empty before the first frame).
+    #[must_use]
+    pub fn current(&self) -> Option<&multiview_engine::Drawn> {
+        self.recent.back().map(|(_, d)| d.as_ref())
+    }
+
+    /// Every set current at some point after change `seen` (exclusive),
+    /// and whether some of them were lost (the reader fell more than
+    /// [`DRAWN_HISTORY`] changes behind).
+    #[must_use]
+    pub fn since(&self, seen: u64) -> (Vec<&multiview_engine::Drawn>, bool) {
+        let oldest = self.recent.front().map_or(self.changes, |(n, _)| *n);
+        let gap = seen.saturating_add(1) < oldest;
+        let sets = self
+            .recent
+            .iter()
+            .filter(|(n, _)| *n > seen)
+            .map(|(_, d)| d.as_ref())
+            .collect();
+        (sets, gap)
+    }
+}
+
+/// Turns each composited frame into the [`EngineTick`] the clock publishes.
+/// Copies the source states and the drawn history only when they changed,
+/// so a steady tick allocates nothing (#769, invariant #1).
+#[derive(Debug, Default)]
+pub struct TickRecorder {
+    sources: Arc<std::collections::HashMap<String, multiview_core::traits::SourceState>>,
+    drawn: Arc<DrawnHistory>,
+    composed_tick: u64,
+}
+
+impl TickRecorder {
+    /// A recorder that has seen no frame.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The tick of `frame`.
+    pub fn record(&mut self, frame: &multiview_engine::CompositedFrame) -> EngineTick {
+        if *self.sources != frame.source_states {
+            self.sources = Arc::new(frame.source_states.clone());
+        }
+        if self.drawn.current() != Some(&frame.drawn) {
+            let mut next = (*self.drawn).clone();
+            next.changes = next.changes.saturating_add(1);
+            next.recent
+                .push_back((next.changes, Arc::new(frame.drawn.clone())));
+            while next.recent.len() > DRAWN_HISTORY {
+                next.recent.pop_front();
+            }
+            self.drawn = Arc::new(next);
+        }
+        if !frame.repeat {
+            self.composed_tick = frame.tick.index;
+        }
+        EngineTick {
+            tick: frame.tick.index,
+            pts_ns: frame.pts().as_nanos(),
+            width: frame.canvas.width(),
+            height: frame.canvas.height(),
+            sources: Arc::clone(&self.sources),
+            drawn: Arc::clone(&self.drawn),
+            composed_tick: self.composed_tick,
+        }
+    }
 }
 
 /// Builds the state document of a tick, on the thread of whoever reads it.
