@@ -516,19 +516,17 @@ impl UnifiedBuilder {
     }
 
     /// Register one `whip_push` **output** on the shared socket: the program egress
-    /// `feed` it publishes, whether it carries audio, and the HTTP `signaller` that
+    /// `feed` it publishes (its producer says whether it carries audio), and the HTTP `signaller` that
     /// `POST`s the offer to the remote WHIP origin.
     #[must_use]
     pub fn with_push(
         mut self,
         feed: EgressFeed,
-        audio: bool,
         signaller: Box<dyn crate::transport::whip_push::WhipSignaller>,
     ) -> Self {
         self.endpoint.push.push(PushLane::new(
             WhipPushSpec {
                 feed,
-                audio,
                 host_candidates: self.host_candidates.clone(),
                 tcp_candidates: self.tcp_candidates.clone(),
             },

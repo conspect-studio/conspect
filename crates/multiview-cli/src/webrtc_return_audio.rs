@@ -92,9 +92,13 @@ pub fn spawn_return_egress(
 ) -> std::io::Result<(ReturnEgress, JoinHandle<()>)> {
     let (tx, rx) = sync_channel(HANDOFF_DEPTH);
     let id = output_id.to_owned();
+    let flag = sink.clone();
     let handle = std::thread::Builder::new()
         .name(format!("webrtc-return-{output_id}"))
         .spawn(move || pump(&id, &rx, &sink))?;
+    // The one source of truth for "this output sends audio": its pump runs
+    // (#1070 review finding A). Negotiation reads it from the feed.
+    flag.set_produces_audio(true);
     Ok((
         ReturnEgress {
             return_index,
@@ -124,6 +128,7 @@ fn pump(id: &str, rx: &Receiver<Positioned>, sink: &EgressSink) {
         if run.is_none() {
             match multiview_ffmpeg::OpusEncoder::new(RETURN_OPUS_BIT_RATE) {
                 Ok(encoder) => {
+                    sink.set_produces_audio(true);
                     run = Some(Run {
                         encoder,
                         base: start,
@@ -135,6 +140,8 @@ fn pump(id: &str, rx: &Receiver<Positioned>, sink: &EgressSink) {
                         tracing::warn!(output = id, error = %err, "return Opus encoder unavailable; output video-only");
                         failed = true;
                     }
+                    // New sessions no longer advertise audio it cannot send.
+                    sink.set_produces_audio(false);
                     continue;
                 }
             }
@@ -152,6 +159,7 @@ fn pump(id: &str, rx: &Receiver<Positioned>, sink: &EgressSink) {
         drain(current, sink);
     }
     // The output's video runner closes the sink at end of programme.
+    sink.set_produces_audio(false);
 }
 
 fn drain(run: &mut Run, sink: &EgressSink) {
@@ -229,8 +237,10 @@ mod tests {
         for n in 0..frames {
             let t = start + i64::try_from(n).unwrap();
             let v = if t >= onset {
-                let phase = 2.0 * std::f64::consts::PI * 1_000.0 * (t - onset) as f64 / 48_000.0;
-                (0.5 * phase.sin()) as f32
+                // 1 kHz at 48 kHz: a 48-sample period.
+                let k = i32::try_from((t - onset) % 48).unwrap();
+                let phase = 2.0 * std::f32::consts::PI * f32::from(u8::try_from(k).unwrap()) / 48.0;
+                0.5 * phase.sin()
             } else {
                 0.0
             };

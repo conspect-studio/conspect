@@ -831,6 +831,19 @@ fn takes_on_a_return_output_never_deliver_its_excluded_source_in_any_frame() {
 #[cfg(feature = "webrtc-native")]
 type Drained = (Vec<(u32, Vec<u8>)>, usize);
 
+/// A browser-like recvonly WHEP offer for video + audio.
+#[cfg(feature = "webrtc-native")]
+fn viewer_offer() -> String {
+    use multiview_webrtc::transport::{Direction, MediaKind, Session, SessionConfig};
+    let mut viewer = Session::new(&SessionConfig::default(), std::time::Instant::now());
+    viewer
+        .add_host_candidate("[::1]:50000".parse().unwrap())
+        .unwrap();
+    viewer
+        .create_offer_with_direction(&[MediaKind::Video, MediaKind::Audio], Direction::RecvOnly)
+        .unwrap()
+}
+
 #[cfg(feature = "webrtc-native")]
 #[test]
 fn a_webrtc_return_output_carries_its_return_as_opus_on_its_egress_feed() {
@@ -839,7 +852,9 @@ fn a_webrtc_return_output_carries_its_return_as_opus_on_its_egress_feed() {
     text.push_str(
         "[[outputs]]\nid = \"rtc_a\"\nkind = \"webrtc\"\nlabel = \"rtc a\"\ncodec = \"h264\"\n\
          [outputs.audio]\nmode = \"program\"\nexclude = [\"phone_a\"]\n\
-         [[outputs]]\nid = \"rtc_plain\"\nkind = \"webrtc\"\nlabel = \"rtc plain\"\ncodec = \"h264\"\n",
+         [[outputs]]\nid = \"rtc_plain\"\nkind = \"webrtc\"\nlabel = \"rtc plain\"\ncodec = \"h264\"\n\
+         [[outputs]]\nid = \"rtc_prog\"\nkind = \"webrtc\"\nlabel = \"rtc prog\"\ncodec = \"h264\"\n\
+         [outputs.audio]\nmode = \"program\"\n",
     );
     let config = MultiviewConfig::load_from_toml(&text).unwrap();
     let mut pipeline = Pipeline::build(&config).unwrap();
@@ -853,15 +868,40 @@ fn a_webrtc_return_output_carries_its_return_as_opus_on_its_egress_feed() {
         .into_iter()
         .map(|(id, entry)| (id, entry.feed))
         .collect();
-    assert_eq!(feeds.len(), 2);
+    assert_eq!(feeds.len(), 3);
+    // Review finding A: a WHEP answer advertises audio only for an output
+    // that really sends it. Negotiated on a real endpoint while the run is
+    // live, against a viewer offer with video + audio.
+    let (endpoint, whep) = multiview_webrtc::transport::WhepServeEndpoint::bind(
+        multiview_webrtc::config::EndpointConfig {
+            udp_port: 0,
+            advertised_addresses: vec!["2001:db8::1".parse().unwrap()],
+            ..multiview_webrtc::config::EndpointConfig::default()
+        },
+    )
+    .unwrap();
+    for (id, feed) in &feeds {
+        whep.register_output(id, 8, feed.clone());
+    }
     // Drain like the WHEP driver: the feed is bounded drop-oldest.
     let stop = Arc::new(AtomicBool::new(false));
     let drainer = {
-        let (feeds, stop) = (feeds.clone(), Arc::clone(&stop));
+        let (feeds, stop, whep) = (feeds.clone(), Arc::clone(&stop), whep.clone());
         std::thread::spawn(move || {
             let mut got: BTreeMap<String, Drained> = BTreeMap::new();
+            let mut answers: BTreeMap<String, String> = BTreeMap::new();
             loop {
                 let done = stop.load(Ordering::Acquire);
+                // Once the return output carries audio, answer every output.
+                if answers.is_empty() && got.get("rtc_a").is_some_and(|g| g.0.len() > 10) {
+                    for id in feeds.keys() {
+                        let answer = whep
+                            .negotiate(id, &viewer_offer(), whep.produces_audio(id))
+                            .unwrap()
+                            .answer_sdp;
+                        answers.insert(id.clone(), answer);
+                    }
+                }
                 for (id, feed) in &feeds {
                     let entry = got.entry(id.clone()).or_default();
                     while let Some(sample) = feed.pop() {
@@ -874,7 +914,7 @@ fn a_webrtc_return_output_carries_its_return_as_opus_on_its_egress_feed() {
                     }
                 }
                 if done {
-                    return got;
+                    return (got, answers);
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -925,7 +965,36 @@ fn a_webrtc_return_output_carries_its_return_as_opus_on_its_egress_feed() {
     std::thread::sleep(Duration::from_millis(200));
     stop.store(true, Ordering::Release);
     ticker.join().unwrap();
-    let got = drainer.join().unwrap();
+    let (got, answers) = drainer.join().unwrap();
+    drop(endpoint);
+    let audio_direction = |id: &str| {
+        let answer = &answers[id];
+        let section = &answer[answer.find("m=audio").expect(answer)..];
+        let section = section[2..]
+            .find("\nm=")
+            .map_or(section, |end| &section[..end + 2]);
+        ["sendonly", "inactive", "recvonly", "sendrecv"]
+            .into_iter()
+            .find(|d| section.contains(&format!("a={d}")))
+            .unwrap()
+    };
+    assert_eq!(
+        audio_direction("rtc_a"),
+        "sendonly",
+        "the return output sends audio"
+    );
+    assert_eq!(
+        audio_direction("rtc_plain"),
+        "inactive",
+        "a plain output sends none"
+    );
+    assert_eq!(
+        audio_direction("rtc_prog"),
+        "inactive",
+        "mode = program without exclude has no pump: no audio"
+    );
+    let (prog_audio, _) = &got["rtc_prog"];
+    assert!(prog_audio.is_empty(), "and indeed carries none");
     assert_eq!(result.report.frames, RTC_TICKS);
     let (plain_audio, plain_video) = &got["rtc_plain"];
     assert!(
