@@ -952,11 +952,16 @@ fn take_ticket(
 /// Isolation: this is a *viewer's* session. Its transport counters must never
 /// drive the shared ladder's uplink controller, or one viewer's downlink would
 /// decide what every other viewer receives.
+/// The transport's own session close (`code`, `reason`), called before moq
+/// aborts (see [`run_viewer`]).
+type TransportClose = dyn Fn(u32, &str) + Send + Sync;
+
 async fn run_viewer(
     session: moq_net::Session,
     fence: &Fence,
     cancel: &mut watch::Receiver<bool>,
     shutdown: Option<&mut watch::Receiver<bool>>,
+    close_first: Option<&TransportClose>,
 ) {
     // The listener path ends its sessions by aborting its `JoinSet` on
     // shutdown (no arm here); the external path has no owner to abort it, so
@@ -969,12 +974,24 @@ async fn run_viewer(
             None => std::future::pending::<()>().await,
         }
     };
-    tokio::select! {
-        _ = session.closed() => fence.record_terminal(TerminalEvent::ViewerClosed),
-        _ = cancel.wait_for(|value| *value) => fence.record_terminal(TerminalEvent::AuthorizationCancelled),
-        () = shutdown => fence.record_terminal(TerminalEvent::AuthorizationCancelled),
+    let ended_here = tokio::select! {
+        _ = session.closed() => { fence.record_terminal(TerminalEvent::ViewerClosed); false }
+        _ = cancel.wait_for(|value| *value) => { fence.record_terminal(TerminalEvent::AuthorizationCancelled); true }
+        () = shutdown => { fence.record_terminal(TerminalEvent::AuthorizationCancelled); true }
+    };
+    let err = moq_net::Error::Cancel;
+    // An end decided here (revoke, expiry, shutdown) closes the transport
+    // session with its code BEFORE moq aborts: moq resets its streams first
+    // and closes the session after, and a viewer acting on a reset closes
+    // its side first and never reads the code. The transport holds the
+    // later resets until the viewer could read the close.
+    if let (true, Some(close)) = (ended_here, close_first) {
+        close(
+            moq_net::SessionError::from(&err).to_code(),
+            &err.to_string(),
+        );
     }
-    session.abort(moq_net::Error::Cancel);
+    session.abort(err);
     let _ = tokio::time::timeout(Duration::from_secs(1), session.closed()).await;
     drop(session);
 }
@@ -1331,7 +1348,7 @@ impl Runtime {
                                 _ = cancel.wait_for(|value| *value) => None,
                             };
                             if let Some(session) = accepted {
-                                run_viewer(session, &fence, &mut cancel, None).await;
+                                run_viewer(session, &fence, &mut cancel, None, None).await;
                             }
                             fence.revoke();
                         });
@@ -1456,18 +1473,21 @@ impl Runtime {
         peer: std::net::SocketAddr,
         peers: Option<PeerHook>,
     ) where
-        S: moq_net::web_transport_trait::Session,
+        S: moq_net::web_transport_trait::Session + Clone,
         moq_tokio::transport::Session<S>: moq_net::transport::poll::Boxable,
         <moq_tokio::transport::Session<S> as moq_net::web_transport_trait::poll::Session>::SendStream:
             moq_net::web_transport_trait::MaybeSync,
         <moq_tokio::transport::Session<S> as moq_net::web_transport_trait::poll::Session>::RecvStream:
             moq_net::web_transport_trait::MaybeSync,
 {
-        self.serve_external(
+        let closer = session.clone();
+        let close_first = move |code: u32, reason: &str| closer.close(code, reason);
+        self.serve_external_with(
             claim,
             moq_tokio::transport::Session::new(session),
             peer,
             peers,
+            Some(&close_first),
         )
         .await;
     }
@@ -1486,6 +1506,25 @@ impl Runtime {
         session: S,
         peer: std::net::SocketAddr,
         peers: Option<PeerHook>,
+    ) where
+        S: moq_net::transport::poll::Boxable,
+        S::SendStream: moq_net::web_transport_trait::MaybeSync,
+        S::RecvStream: moq_net::web_transport_trait::MaybeSync,
+    {
+        self.serve_external_with(claim, session, peer, peers, None)
+            .await;
+    }
+
+    /// [`serve_external`](Self::serve_external), with the transport's own
+    /// close: an end decided here closes the transport session with its
+    /// code before moq aborts (see [`run_viewer`]).
+    async fn serve_external_with<S>(
+        &self,
+        claim: Claim,
+        session: S,
+        peer: std::net::SocketAddr,
+        peers: Option<PeerHook>,
+        close_first: Option<&TransportClose>,
     ) where
         S: moq_net::transport::poll::Boxable,
         S::SendStream: moq_net::web_transport_trait::MaybeSync,
@@ -1525,7 +1564,14 @@ impl Runtime {
             // The driver runs on the caller's runtime (the front door's) and
             // ends when the session does.
             let driver = tokio::spawn(moq_net::time::run(driver));
-            run_viewer(session, &fence, &mut cancel, Some(&mut shutdown)).await;
+            run_viewer(
+                session,
+                &fence,
+                &mut cancel,
+                Some(&mut shutdown),
+                close_first,
+            )
+            .await;
             driver.abort();
         }
         drop(claim);
