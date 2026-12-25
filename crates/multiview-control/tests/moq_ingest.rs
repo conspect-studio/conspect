@@ -741,6 +741,42 @@ async fn policy_violations_close_the_session_with_422() {
     assert!(json["end_reason"].is_null());
 }
 
+/// Security review 4c: a flood of oversized frames (past the old hostile
+/// line of 120 in 10 s) never closes the session: each oversize is skipped
+/// unread (bounded cost), reported, and the next in-cap keyframe resumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversize_flood_degrades_and_never_closes_the_session() {
+    let limits = IngestLimits {
+        max_video_frame: 1024,
+        ..DEFAULT_LIMITS
+    };
+    let door = door(limits).await;
+    let body = lease(&door).await;
+    let mut p = publish(
+        &door,
+        body["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, ""),
+    )
+    .await
+    .unwrap();
+    let taken = take_publisher(&door.hub).await;
+    // Paced so every group is read (a subscriber behind skips to the latest).
+    for n in 0..140u64 {
+        write_group(&mut p.video, n * 100_000, 1, 4 * 1024);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    write_group(&mut p.video, 15_000_000, 2, 100);
+    let after = drain(&taken, 3).await;
+    assert_eq!(after.len(), 3, "in-cap video flows after the flood");
+    assert!(after[0].keyframe, "resumes at a keyframe");
+    let lease_id = body["lease_id"].as_str().unwrap();
+    let status = state_of(&door.hub, lease_id);
+    assert_eq!(status.end_reason, None, "a flood never ends the session");
+    assert_eq!(status.degraded, Some(Degradation::FrameTooLarge));
+}
+
 const AUDIO_OPUS: &str = r#""audio":{"codec":"opus","sampleRate":48000,"numberOfChannels":2}"#;
 
 /// Owner rule (4): video leaves (heat, battery, camera taken) while audio

@@ -532,6 +532,12 @@ impl IngestStatus {
         self.degraded_at_ms.store(self.now_ms(), Ordering::Release);
     }
 
+    /// The degradation reported right now (within [`DEGRADED_WINDOW`]).
+    #[must_use]
+    pub fn degraded_now(&self) -> Option<Degradation> {
+        self.degraded()
+    }
+
     fn degraded(&self) -> Option<Degradation> {
         let at = self.degraded_at_ms.load(Ordering::Acquire);
         if at == 0 || u128::from(self.now_ms().saturating_sub(at)) > DEGRADED_WINDOW.as_millis() {
