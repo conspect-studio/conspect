@@ -26,17 +26,20 @@ use std::process::Command;
 use multiview_cli::pipeline::Pipeline;
 use multiview_config::MultiviewConfig;
 
+/// Only one pipeline at a time, so that they do not slow each other down.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A single-cell config over the DVB-sub fixture with `captions = auto` and an
-/// HLS output (so `program.ts` is written). The canvas matches the fixture so
-/// the tile is a 1:1 placement and the caption band maps predictably.
+/// HLS output (so `program.ts` is written). The canvas is half the size of the
+/// fixture, which is quicker to encode.
 fn config_text(id: &str, clip: &Path, playlist: &Path, captions: &str) -> String {
     format!(
         r##"
 schema_version = 1
 
 [canvas]
-width = 640
-height = 480
+width = 320
+height = 240
 fps = "25/1"
 pixel_format = "nv12"
 background = "#101014"
@@ -73,48 +76,12 @@ segment_ms = 1000
     )
 }
 
-/// The average luma (`YAVG`, 0..=255) of the caption-band crop of frame index
-/// `frame` of `path`, via ffmpeg's `signalstats`. The crop is the horizontal
-/// centre band over the lower part of the frame, where the DVB-sub cue burns in
-/// (bottom-anchored, centred). Frames are selected by **index** (not `-ss`),
-/// because `-ss` seeking on MPEG-TS is keyframe-imprecise.
-fn caption_band_yavg(path: &Path, frame: u32) -> f64 {
-    let out = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "info",
-            "-i",
-            &path.display().to_string(),
-            "-vf",
-            // Select exactly frame `frame`, crop the caption band (w:h:x:y), then
-            // measure YAVG; `metadata=print` writes it to stderr.
-            &format!("select=eq(n\\,{frame}),crop=360:80:140:330,signalstats,metadata=print"),
-            "-vsync",
-            "0",
-            "-frames:v",
-            "1",
-            "-an",
-            "-f",
-            "null",
-            "-",
-        ])
-        .output()
-        .expect("spawn ffmpeg signalstats");
-    let text = String::from_utf8_lossy(&out.stderr);
-    // metadata=print writes lines like `lavfi.signalstats.YAVG=123.456`.
-    let yavg = text
-        .lines()
-        .filter_map(|l| l.split("YAVG=").nth(1))
-        .filter_map(|v| v.split_whitespace().next())
-        .find_map(|v| v.parse::<f64>().ok());
-    yavg.unwrap_or_else(|| panic!("no YAVG in ffmpeg output for frame {frame}:\n{text}"))
-}
-
 #[tokio::test]
 async fn dvbsub_cue_burns_into_the_tile_during_its_window() {
-    const TICKS: u64 = 125; // 5 s @ 25 fps — spans before (≈t0.4s) and inside (≈t2s).
+    // The caption starts after 1 s; the rest is for a slow machine.
+    const TICKS: u64 = 250;
 
+    let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let clip = dir.path().join("dvbsub.ts");
     multiview_ffmpeg::test_fixtures::generate_dvbsub_ts(&clip).expect("generate dvbsub fixture");
@@ -141,23 +108,7 @@ async fn dvbsub_cue_burns_into_the_tile_during_its_window() {
     let program = out_dir.join("program.ts");
     assert!(program.exists(), "no program.ts written");
 
-    // BEFORE the cue (frame 10 ≈ t0.4 s; the cue starts at ≈1.04 s): the caption
-    // band is the program background — comparatively low luma.
-    let before = caption_band_yavg(&program, 10);
-    // INSIDE the cue window (frame 50 ≈ t2.0 s): the white DVB-sub band is burned
-    // in — the band luma rises markedly.
-    let inside = caption_band_yavg(&program, 50);
-
-    assert!(
-        before < 120.0,
-        "before the cue, the caption band should be background, not the white \
-         caption (YAVG {before})"
-    );
-    assert!(
-        inside > before + 80.0,
-        "inside the cue window the caption band must brighten markedly from the \
-         burned-in DVB-sub bitmap (before {before}, inside {inside})"
-    );
+    assert_caption_follows_its_picture(&program);
 }
 
 /// #1025: captions the source is set to show but cannot decode are reported, and
@@ -165,6 +116,7 @@ async fn dvbsub_cue_burns_into_the_tile_during_its_window() {
 /// same way on every `FFmpeg` build, so this needs no missing decoder.
 #[tokio::test]
 async fn captions_that_cannot_be_shown_are_reported_and_do_not_stop_the_picture() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let clip = dir.path().join("dvbsub.ts");
     multiview_ffmpeg::test_fixtures::generate_dvbsub_ts(&clip).expect("generate dvbsub fixture");
@@ -194,6 +146,53 @@ async fn captions_that_cannot_be_shown_are_reported_and_do_not_stop_the_picture(
     }
 }
 
+/// The part of the picture the caption is drawn in, as an `FFmpeg` crop filter.
+const CAPTION_BAND: &str = "crop=180:40:70:165";
+
+/// The average luma of the `crop` of every frame of `path`.
+fn band_yavgs(path: &Path, crop: &str) -> Vec<f64> {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "info", "-i"])
+        .arg(path)
+        .args(["-vf", &format!("{crop},signalstats,metadata=print")])
+        .args(["-an", "-f", "null", "-"])
+        .output()
+        .expect("spawn ffmpeg signalstats");
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter_map(|l| l.split("YAVG=").nth(1)?.trim().parse().ok())
+        .collect()
+}
+
+/// The caption is on the pictures it belongs to and not on those before it.
+fn assert_caption_follows_its_picture(program: &Path) {
+    // The output clock does not wait for a source, so which picture is on screen at
+    // a given output frame depends on the load (#1101). Each picture tells its second.
+    let seconds = band_yavgs(program, "crop=120:16:160:8");
+    let captions = band_yavgs(program, CAPTION_BAND);
+    assert_eq!(seconds.len(), captions.len());
+    let shows = |second: i64| {
+        let luma = f64::from(multiview_ffmpeg::test_fixtures::second_luma(second));
+        let shown: Vec<f64> = seconds
+            .iter()
+            .zip(&captions)
+            .filter(|(marker, _)| (*marker - luma).abs() < 12.0)
+            .map(|(_, caption)| *caption)
+            .collect();
+        assert!(
+            !shown.is_empty(),
+            "second {second} not shown; the last picture has {:?}",
+            seconds.last()
+        );
+        shown
+    };
+    // The caption starts just after second 1.
+    let (before, inside) = (shows(0), shows(2));
+    assert!(before.iter().all(|y| *y < 60.0), "too early: {before:?}");
+    // At least 80 brighter than any picture before the caption.
+    assert!(inside.iter().all(|y| *y > 140.0), "missing: {inside:?}");
+}
+
 /// Copy `clip` with every timestamp moved `seconds` later, as in a recording
 /// that starts part-way through a broadcast.
 fn shift_timestamps(clip: &Path, shifted: &Path, seconds: u32) {
@@ -213,6 +212,7 @@ fn shift_timestamps(clip: &Path, shifted: &Path, seconds: u32) {
 /// recording. The caption must still appear with its picture.
 #[tokio::test]
 async fn dvbsub_cue_appears_when_the_recording_does_not_start_at_zero() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let clip = dir.path().join("dvbsub.ts");
     multiview_ffmpeg::test_fixtures::generate_dvbsub_ts(&clip).expect("generate dvbsub fixture");
@@ -229,14 +229,10 @@ async fn dvbsub_cue_appears_when_the_recording_does_not_start_at_zero() {
     ))
     .expect("parse config");
     let mut pipeline = Pipeline::build(&config).expect("build real pipeline");
-    let report = pipeline.run_for(125).await.expect("bounded real run");
-    assert_eq!(report.frames, 125);
+    // Twice what it takes to reach the caption, for a slow machine.
+    let report = pipeline.run_for(250).await.expect("bounded real run");
+    assert_eq!(report.frames, 250);
 
     let program = out_dir.join("program.ts");
-    let before = caption_band_yavg(&program, 10);
-    let inside = caption_band_yavg(&program, 50);
-    assert!(
-        inside > before + 80.0,
-        "the caption must be drawn (before {before}, inside {inside})"
-    );
+    assert_caption_follows_its_picture(&program);
 }
