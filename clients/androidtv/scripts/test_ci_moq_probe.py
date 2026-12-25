@@ -361,7 +361,8 @@ class LiveScreensTest(unittest.TestCase):
         self.assertTrue(r['live'])
         self.assertEqual({'live-preview', 'live-camera-off', 'live-connecting', 'live-after-failed-start', 'live-sending',
                           'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-tablet', 'live-font-2',
-                          'live-interrupted', 'live-recording-sending', 'live', 'source'}, set(r))
+                          'live-interrupted', 'live-recording-sending', 'live', 'source', 'fatal'}, set(r))
+        self.assertEqual([], r['fatal'])
         self.assertIn('skipped', r['live-recording-sending'])
         # Every changed setting is put back.
         flat = [' '.join(map(str, a)) for a in calls]
@@ -482,7 +483,7 @@ class ScreensFirstTest(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as d:
                 r = mp.screens_first(Dev(), Rec(), Path(d))
-                self.assertEqual({'error': 'RuntimeError'}, r)
+                self.assertEqual({'error': 'RuntimeError', 'failed': ['screens leg raised RuntimeError']}, r)
                 self.assertTrue((Path(d) / 'screens.json').exists())
         finally:
             mp.live_screens = orig
@@ -588,3 +589,91 @@ class CombinedTest(unittest.TestCase):
         args = mp.instrument_args('combined', 'ab' * 32, [], recv)
         self.assertIn(mp.BG_CLASS + '#sendsPlaysAndRecordsThroughACut', args)
         self.assertEqual(args[args.index('moqSeconds') + 1], str(mp.COMBINED_S))
+
+
+class ScreenStateTest(unittest.TestCase):
+    """Lead, after run 51856589238: a crash dialog was reported as a fine screenshot. Each capture is judged."""
+    LIVE = mp.LIVE_ACTIVITY
+
+    def sh(self, focus, resumed, pid):
+        def run(*a, t=30):
+            if a[:3] == ('dumpsys', 'window', 'windows'):
+                return f'  mCurrentFocus=Window{{1 u0 {focus}}}\n'
+            if a[:3] == ('dumpsys', 'activity', 'activities'):
+                return f'  topResumedActivity=ActivityRecord{{2 u0 {resumed} t9}}\n' if resumed else ''
+            if a[0] == 'pidof':
+                return pid
+            return ''
+        return run
+
+    def test_the_live_screen_with_its_pid_is_ok(self):
+        r = mp.screen_state(self.sh(self.LIVE, self.LIVE, '4242\n'), self.LIVE, '4242')
+        self.assertEqual(('OK', []), (r['state'], r['why']))
+
+    def test_a_crash_dialog_fails(self):
+        r = mp.screen_state(self.sh('Application Error: studio.conspect.cast.tv', 'com.google.android.apps.nexuslauncher/.NexusLauncherActivity', ''),
+                            self.LIVE, '4242')
+        self.assertEqual('FAILED', r['state'])
+        self.assertTrue(any('crash' in w for w in r['why']))
+        self.assertTrue(any('not ' + self.LIVE in w for w in r['why']))
+        self.assertTrue(any('pid changed' in w for w in r['why']))
+
+    def test_the_home_screen_fails(self):
+        r = mp.screen_state(self.sh('com.google.android.apps.nexuslauncher/.NexusLauncherActivity',
+                                    'com.google.android.apps.nexuslauncher/.NexusLauncherActivity', '4242'), self.LIVE, '4242')
+        self.assertEqual('FAILED', r['state'])
+
+    def test_a_restarted_process_fails(self):
+        r = mp.screen_state(self.sh(self.LIVE, self.LIVE, '5000'), self.LIVE, '4242')
+        self.assertEqual(['app pid changed (4242 -> 5000)'], r['why'])
+
+    def test_screens_failed_collects_states_and_fatal(self):
+        bad = mp.screens_failed({'live-preview': dict(state='FAILED', why=['crash or ANR dialog has focus']),
+                                 'live-sending': dict(state='OK', why=[]), 'live': True,
+                                 'fatal': ['E AndroidRuntime: FATAL EXCEPTION: main']})
+        self.assertEqual(['live-preview: crash or ANR dialog has focus', 'FATAL EXCEPTION: E AndroidRuntime: FATAL EXCEPTION: main'], bad)
+
+    def test_fatal_lines_pick_the_exception_block(self):
+        log = ('1.0 I ActivityManager: Start proc\n1.1 E AndroidRuntime: FATAL EXCEPTION: main\n'
+               '1.1 E AndroidRuntime: java.lang.UnsupportedOperationException: TextureView doesn\'t support displaying a background drawable\n')
+        lines = mp.fatal_lines(log)
+        self.assertIn('FATAL EXCEPTION', lines[0])
+        self.assertIn('UnsupportedOperationException', lines[1])
+
+
+class OpenEveryScreenTest(unittest.TestCase):
+    def dev(self, crash_on=None):
+        state = {'screen': None, 'pid': '100'}
+
+        class Dev:
+            def raw(self, *a, timeout=30):
+                out = ''
+                if a[:2] == ('shell', 'am') and 'start' in a:
+                    name = a[a.index('screen') + 1] if 'open' in a else 'live'
+                    state['screen'] = name
+                    state['pid'] = str(int(state['pid']) + 1)
+                elif a[:2] == ('shell', 'pidof'):
+                    out = '' if state['screen'] == crash_on else state['pid']
+                elif a[:4] == ('shell', 'dumpsys', 'activity', 'activities'):
+                    act = dict(mp.SCREENS).get(state['screen'], '')
+                    out = '' if state['screen'] == crash_on else f'topResumedActivity=ActivityRecord{{1 u0 {act} t1}}\n'
+                elif a[:4] == ('shell', 'dumpsys', 'window', 'windows'):
+                    out = 'mCurrentFocus=Window{1 u0 Application Error: x}\n' if state['screen'] == crash_on else 'mCurrentFocus=Window{1 u0 app}\n'
+                elif 'logcat' in a and '-d' in a and crash_on:
+                    out = 'E AndroidRuntime: FATAL EXCEPTION: main\n'
+                return subprocess.CompletedProcess(a, 0, out.encode(), b'')
+        return Dev()
+
+    def test_all_screens_open(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            rows = mp.open_every_screen(self.dev(), Path(d), sleep=lambda s: None)
+        self.assertEqual({n for n, _ in mp.SCREENS}, set(rows))
+        self.assertTrue(all(r['state'] == 'OK' for r in rows.values()), rows)
+
+    def test_a_crash_on_open_fails_the_run(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(mp.es.Fail) as cm:
+            mp.open_every_screen(self.dev(crash_on='live'), Path(d), sleep=lambda s: None)
+        self.assertIn('live:', str(cm.exception))
+        self.assertIn('FATAL EXCEPTION', str(cm.exception))
