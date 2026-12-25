@@ -304,6 +304,9 @@ pub(crate) struct SessionState {
     /// A local close was requested (first wins); its capsule may still be
     /// in flight.
     closing: std::sync::atomic::AtomicBool,
+    /// Set once a local close's capsule is queued on the CONNECT stream (or
+    /// could not be): deferred resets start their linger from here.
+    capsule_queued: watch::Sender<bool>,
     connect_send: tokio::sync::Mutex<Option<ConnectSend>>,
     /// The runtime the connection is served on (the front door's). Every
     /// task this session spawns runs there, whichever runtime or thread
@@ -328,19 +331,33 @@ impl SessionState {
         self.closed_tx.borrow().clone()
     }
 
+    /// A local close was requested.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Runs `abandon` (a stream reset or stop) now, or, after a local
-    /// close, once the peer has acted on it (closed the connection) or
-    /// [`CLOSE_LINGER`] passed. QUIC does not order frames across streams:
-    /// a reset seen before the close capsule ends the peer's session on its
-    /// own, and the peer (first close wins) never reads our code. A
-    /// refused publisher then sees a bare close and redials for ever.
-    fn abandon(self: &Arc<Self>, abandon: impl FnOnce() + Send + 'static) {
-        if !self.closing.load(std::sync::atomic::Ordering::Acquire) {
+    /// close, once the close capsule is queued (at most [`CLOSE_LINGER`])
+    /// and then the peer has acted on it (closed the connection) or another
+    /// [`CLOSE_LINGER`] passed. QUIC does not order frames across streams,
+    /// and noq sends control frames such as `RESET_STREAM` ahead of stream
+    /// data: a reset sent with or before the capsule ends the peer's session
+    /// on its own, and the peer (first close wins) never reads our code. A
+    /// refused publisher then saw a bare close and redialled for ever.
+    ///
+    /// One task per abandoned stream, at most 2 × [`CLOSE_LINGER`]; the
+    /// streams stay open meanwhile, so the peer's stream limits bound them.
+    /// If the runtime is shutting down the task never runs and the stream
+    /// is released with the connection.
+    pub(crate) fn abandon(self: &Arc<Self>, abandon: impl FnOnce() + Send + 'static) {
+        if !self.is_closing() {
             abandon();
             return;
         }
         let conn = self.conn.clone();
+        let mut queued = self.capsule_queued.subscribe();
         self.runtime.spawn(async move {
+            let _ = tokio::time::timeout(CLOSE_LINGER, queued.wait_for(|q| *q)).await;
             let _ = tokio::time::timeout(CLOSE_LINGER, conn.closed()).await;
             abandon();
         });
@@ -357,42 +374,41 @@ impl SessionState {
         res
     }
 
-    /// Closes the session locally with `code`: sends
-    /// `CLOSE_WEBTRANSPORT_SESSION` on the CONNECT stream (best effort,
-    /// bounded), on the connection's runtime, callable from any runtime or
-    /// from a plain thread. First close wins; a no-op once the session is
-    /// closed.
+    /// Closes the session locally with `code`: marks it closed at once
+    /// (every later write, open, accept, read and datagram fails), then
+    /// sends `CLOSE_WEBTRANSPORT_SESSION` on the CONNECT stream (best
+    /// effort, bounded) on the connection's runtime, callable from any
+    /// runtime or from a plain thread. First close wins; a no-op once the
+    /// session is closed (by either side).
     ///
-    /// The capsule is queued BEFORE the session is marked closed: marking
-    /// resets the session's streams, and a peer that sees those resets first
-    /// ends its session on them and closes locally, never reading our code
-    /// (a refused publisher then saw a bare close and redialled). Once the
-    /// capsule is written (or could not be), the session is marked closed.
+    /// `closing` is set before the mark, so every stream reset or stop that
+    /// the mark triggers goes through [`abandon`](Self::abandon) and waits
+    /// for the capsule.
     fn begin_close(self: &Arc<Self>, code: u32, reason: &str) {
         if self.closed_now().is_some()
             || self.closing.swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             return;
         }
-        let err = WtError::SessionClosed {
+        if !self.mark_closed(WtError::SessionClosed {
             code,
             reason: reason.to_owned(),
-        };
+        }) {
+            // The peer's close won the race: nothing to send.
+            self.capsule_queued.send_replace(true);
+            return;
+        }
         let capsule = Bytes::from(capsule::encode_close(code, reason));
         let state = Arc::clone(self);
         self.runtime.spawn(async move {
             let mut guard = state.connect_send.lock().await;
             let Some(mut send) = guard.take() else {
-                drop(guard);
-                state.mark_closed(err);
+                state.capsule_queued.send_replace(true);
                 return;
             };
             drop(guard);
-            let queued =
-                tokio::time::timeout(std::time::Duration::from_secs(1), send.send_data(capsule))
-                    .await;
-            // The capsule is in the send queue ahead of every reset.
-            state.mark_closed(err);
+            let queued = tokio::time::timeout(CLOSE_LINGER, send.send_data(capsule)).await;
+            state.capsule_queued.send_replace(true);
             if !matches!(queued, Ok(Ok(()))) {
                 send.stop_stream(h3::error::Code::H3_NO_ERROR);
                 return;
@@ -424,6 +440,20 @@ struct Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.state.begin_close(0, "");
+        // Streams the peer opened that the handler never accepted: never
+        // read, stopped only once the peer could read the close.
+        if let Ok(mut bi) = self.queues.bi.try_lock() {
+            bi.close();
+            while let Ok(item) = bi.try_recv() {
+                self.state.abandon(move || drop(item));
+            }
+        }
+        if let Ok(mut uni) = self.queues.uni.try_lock() {
+            uni.close();
+            while let Ok(item) = uni.try_recv() {
+                self.state.abandon(move || drop(item));
+            }
+        }
     }
 }
 
@@ -472,6 +502,7 @@ impl WtSession {
             protocol,
             closed_tx: watch::channel(None).0,
             closing: std::sync::atomic::AtomicBool::new(false),
+            capsule_queued: watch::channel(false).0,
             connect_send: tokio::sync::Mutex::new(Some(connect_send)),
             runtime,
         });
@@ -1011,7 +1042,13 @@ pub(crate) async fn drive_connect_stream(mut recv: ConnectRecv, state: Arc<Sessi
             Err(err) => break Some(WtError::SessionGone(err.to_string())),
         }
     };
-    if let Some(err) = outcome {
+    let Some(err) = outcome else {
+        // Closed locally: dropping the CONNECT receive half sends
+        // STOP_SENDING, which must not overtake the close capsule either.
+        state.abandon(move || drop(recv));
+        return;
+    };
+    {
         state.mark_closed(err);
         // The peer ended the session: finish our side of the CONNECT stream.
         let mut guard = state.connect_send.lock().await;
