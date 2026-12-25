@@ -1397,6 +1397,9 @@ pub struct IngestHub {
     secret: Arc<Mutex<[u8; 32]>>,
     inner: Arc<Mutex<HubInner>>,
     store: Arc<ReservationStore>,
+    /// Test seam: run once at a named step, to force an interleaving.
+    #[cfg(test)]
+    pause: Mutex<Option<(&'static str, Box<dyn FnOnce() + Send>)>>,
     live_sessions: Arc<AtomicUsize>,
     limits: IngestLimits,
     shutdown: watch::Sender<bool>,
@@ -1475,6 +1478,8 @@ impl IngestHub {
             ),
             secret: Arc::new(Mutex::new(fresh_secret())),
             inner: Arc::new(Mutex::new(HubInner::default())),
+            #[cfg(test)]
+            pause: Mutex::new(None),
             store: Arc::new(ReservationStore::default()),
             live_sessions: Arc::new(AtomicUsize::new(0)),
             limits,
@@ -1487,6 +1492,24 @@ impl IngestHub {
     pub fn policy(&self, source_id: &str) -> Option<SourcePolicy> {
         self.def(source_id).map(|def| def.policy)
     }
+
+    #[cfg(test)]
+    fn at(&self, step: &'static str) {
+        let hook = self.pause.lock().ok().and_then(|mut slot| {
+            if slot.as_ref().is_some_and(|(name, _)| *name == step) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, run)) = hook {
+            run();
+        }
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)]
+    const fn at(&self, _step: &'static str) {}
 
     fn def(&self, source_id: &str) -> Option<SourceDef> {
         self.policies.read().ok()?.get(source_id).cloned()
@@ -1551,6 +1574,7 @@ impl IngestHub {
         request: LeaseRequest,
     ) -> Result<IssuedLease, TokenIssueReject> {
         let def = self.def(source_id).ok_or(TokenIssueReject::NotFound)?;
+        self.at("issue:defined");
         let presented = digest(token);
         match def.token {
             Some(current) if same_digest(&current, &presented) => self
@@ -1573,6 +1597,7 @@ impl IngestHub {
             .write()
             .is_ok_and(|mut p| p.remove(source_id).is_some());
         if known {
+            self.at("remove:undefined");
             self.end_all(source_id, EndReason::SourceRemoved);
         }
     }
@@ -3398,6 +3423,86 @@ mod tests {
             .issue("cam", request("other"))
             .expect("not reserved");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn token_hub() -> Arc<IngestHub> {
+        let hub = Arc::new(hub());
+        hub.set_source("cam", SourcePolicy { audio: true }, Some(TOKEN_A))
+            .unwrap();
+        hub
+    }
+
+    /// Security delta 2a: a re-add plus a new lease that lands while a
+    /// removal is in flight belongs to the NEW definition: it is never ended
+    /// as `source_removed`.
+    #[test]
+    fn a_re_added_source_is_not_ended_by_the_removal_before_it() {
+        let hub = token_hub();
+        let racer = Arc::clone(&hub);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        *hub.pause.lock().unwrap() = Some((
+            "remove:undefined",
+            Box::new(move || {
+                std::thread::spawn(move || {
+                    racer
+                        .set_source("cam", SourcePolicy { audio: true }, Some(TOKEN_B))
+                        .unwrap();
+                    let lease = racer
+                        .issue_with_token("cam", TOKEN_B, request("phone"))
+                        .unwrap();
+                    let claim = racer
+                        .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+                        .ok();
+                    done_tx.send(claim).unwrap();
+                });
+                std::thread::sleep(Duration::from_millis(100));
+            }),
+        ));
+        hub.remove_source("cam");
+        let claim = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("the new definition's lease claims");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            claim.fence().reason(),
+            None,
+            "the re-added source's session was ended by the old removal"
+        );
+        assert!(hub.policy("cam").is_some());
+    }
+
+    /// Security delta 2b: a removal that lands between the definition check
+    /// and the lease mint leaves no lease or ticket behind; a later source
+    /// with the same id starts clean.
+    #[test]
+    fn a_removal_during_issue_leaves_no_ticket_behind() {
+        let hub = token_hub();
+        let remover = Arc::clone(&hub);
+        let (gone_tx, gone_rx) = std::sync::mpsc::channel();
+        *hub.pause.lock().unwrap() = Some((
+            "issue:defined",
+            Box::new(move || {
+                std::thread::spawn(move || {
+                    remover.remove_source("cam");
+                    gone_tx.send(()).unwrap();
+                });
+                std::thread::sleep(Duration::from_millis(100));
+            }),
+        ));
+        let issued = hub.issue_with_token("cam", TOKEN_A, request("phone"));
+        gone_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The same id comes back with another definition.
+        hub.set_source("cam", SourcePolicy { audio: true }, Some(TOKEN_B))
+            .unwrap();
+        if let Ok(lease) = issued {
+            assert!(
+                hub.claim("cam", Some(&format!("ticket={}", lease.ticket)))
+                    .is_err(),
+                "a ticket minted for the removed definition claims the re-added source"
+            );
+        }
+        claim_with(&hub, "other");
     }
 
     fn reservation_dir() -> std::path::PathBuf {
