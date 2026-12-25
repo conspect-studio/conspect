@@ -30,8 +30,11 @@ const RATE: i64 = 48_000;
 const TICK: i64 = 1_920;
 /// Opus frame: 20 ms.
 const FRAME: i64 = 960;
-/// Frame numbers are encoded as sample values `n * STEP` (exact in f32).
-const STEP: f32 = 1.0 / 65_536.0;
+/// Frame `n` is the sample value `BASE + n * STEP` (exact in f32). Any
+/// fade (gain < 1) brings a sample below `BASE`, so faded samples can never
+/// pass for another frame's: only unfaded samples are decoded.
+const BASE: f32 = 0.75;
+const STEP: f32 = 1.0 / 1_048_576.0;
 
 /// What the bus heard.
 #[derive(Debug, Default, Clone)]
@@ -78,7 +81,7 @@ fn run(lead_ms: i64, stall_ms: i64) -> Heard {
     while now < end {
         // Deliver everything that arrived by now (a burst arrives at once).
         while next_frame < total_frames && arrival(next_frame) <= now {
-            let base = next_frame as f32 * STEP + STEP;
+            let base = BASE + next_frame as f32 * STEP;
             let samples = vec![base; FRAME as usize];
             let block = AudioBlock::from_interleaved(format, samples).unwrap();
             let pts_us = next_frame * 20_000;
@@ -95,8 +98,8 @@ fn run(lead_ms: i64, stall_ms: i64) -> Heard {
         now += TICK;
     }
     let anchor = anchor.unwrap();
-    // Decode what was heard. A sample of frame n is exactly (n+1)*STEP
-    // (faded samples are fractions of it and are skipped).
+    // Decode what was heard. A sample of frame n is exactly BASE + n*STEP;
+    // faded (below BASE) and interpolated samples are skipped.
     let mut out = Heard::default();
     let first = heard.iter().position(|(_, v)| *v != 0.0).unwrap();
     let last = heard.iter().rposition(|(_, v)| *v != 0.0).unwrap();
@@ -110,8 +113,11 @@ fn run(lead_ms: i64, stall_ms: i64) -> Heard {
     let mut first_heard = std::collections::BTreeMap::<i64, i64>::new();
     let mut prev = -1i64;
     for (t, v) in &heard {
-        let n = (v / STEP).round() as i64 - 1;
-        if *v == 0.0 || (v - (n + 1) as f32 * STEP).abs() > STEP / 4.0 {
+        if *v < BASE {
+            continue;
+        }
+        let n = ((v - BASE) / STEP).round() as i64;
+        if (v - (BASE + n as f32 * STEP)).abs() > STEP / 4.0 {
             continue;
         }
         if n < prev {
@@ -121,7 +127,9 @@ fn run(lead_ms: i64, stall_ms: i64) -> Heard {
         *samples.entry(n).or_default() += 1;
         first_heard.entry(n).or_insert(*t);
     }
-    out.repeats = samples.values().filter(|c| **c > FRAME).count();
+    // The clock correction stretches a 960-frame block by a frame or two;
+    // a repeat is a frame heard twice.
+    out.repeats = samples.values().filter(|c| **c > FRAME + FRAME / 2).count();
     out.lost_ms = (total_frames - samples.len() as i64) * 20;
     for (n, t) in &first_heard {
         if n * FRAME > stall_at {

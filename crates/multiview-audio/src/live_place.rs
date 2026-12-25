@@ -31,58 +31,133 @@ pub const LIVE_LEAD: i64 = 4_800;
 /// [`LIVE_LEAD`] as a duration (at 48 kHz): how long a live sender's
 /// pictures wait so they meet their sound.
 pub const LIVE_LEAD_DURATION: std::time::Duration = std::time::Duration::from_millis(100);
-/// Below this lead the next read would hit unwritten frames: re-anchor.
+/// A healthy session's lead stays above this (20 ms): one bus read away
+/// from an underrun. A lead held below it at real-time arrival for
+/// [`STEADY_LOW`] means the path's delay grew past the lead: re-anchor.
 pub const LEAD_MIN: i64 = 960;
 /// Above this lead the sender has run far ahead (a burst after a stall that
 /// the bus cannot absorb, or a store nobody reads): re-anchor.
 pub const LEAD_MAX: i64 = 4 * LIVE_LEAD;
-/// A sender-timeline jump larger than this (µs) is a gap: audio returns
-/// re-anchored to the cursor instead of resuming in the past or future.
+/// A backward sender-timeline jump larger than this (µs) re-anchors.
 pub const GAP_US: i64 = 100_000;
+/// A forward sender-timeline jump up to this (µs; groups the ingest gave
+/// up on, a muted mic) keeps the session's timeline: the audio after it
+/// lands where it belongs, so it stays with its pictures. Larger jumps
+/// (audio returning after video-only) re-anchor.
+pub const FOLLOW_US: i64 = 2_000_000;
+/// The shortest and longest lead a source may ask for (frames at 48 kHz):
+/// 40 ms to 1 s.
+pub const LEAD_RANGE: std::ops::RangeInclusive<i64> = 1_920..=48_000;
 /// The largest clock correction applied (ppm). Real crystals differ by tens
 /// of ppm; 500 is inaudible as pitch and recovers a 100 ms error in ~3 min.
 pub const MAX_CORRECTION_PPM: f64 = 500.0;
+/// Fade length at every splice (2.5 ms at 48 kHz): a fade-in on the first
+/// block after a hole or jump, and a fade-out tail after every block.
+pub const FADE_FRAMES: usize = 120;
+/// How long (bus frames) a low lead must persist, with sender audio
+/// arriving at no more than 1.25 × real time, before it counts as a
+/// lasting delay increase rather than a burst catching up (200 ms).
+pub const STEADY_LOW: i64 = 9_600;
 /// Correction per frame of smoothed lead error (ppm / frame): 50 ppm of
 /// drift settles 500 frames (10 ms) off target.
 const GAIN_PPM_PER_FRAME: f64 = 0.1;
 /// Smoothing time of the lead error (seconds of audio): averages out the
 /// bus's tick-sized steps and arrival jitter.
 const SMOOTHING_S: f64 = 4.0;
+/// [`FADE_FRAMES`] as a store distance.
+const FADE: i64 = 120;
 
 /// Where one block goes and how it is stretched.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement {
-    /// Absolute store frame of the block's first sample.
+    /// Absolute store frame of the block's first written sample.
     pub at: i64,
     /// The time stretch for this block.
     pub ratio: RatioPpm,
     /// This block re-anchored to the cursor.
     pub reanchored: bool,
+    /// Leading (stretched) frames not written: already behind the cursor.
+    pub skip: usize,
+    /// The block is not written at all (late, or a runaway lead draining).
+    pub discard: bool,
+    /// The written part starts a new run: fade it in.
+    pub fade_in: bool,
+}
+
+/// A pending or applied re-anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// Contiguous on the sender's timeline.
+    Steady,
+    /// The lead ran away: discard until the buffered audio drained to the
+    /// target, then anchor (never overwriting what is buffered).
+    Draining,
 }
 
 /// The placement arithmetic, without samples.
+///
+/// Rules (a cushion of `lead` frames between the bus cursor and the write):
+/// * Real audio is never written over real audio (an overlap's head is
+///   dropped, never replayed). Each block's fade-out tail ([`FADE_FRAMES`]
+///   after it) is provisional: the next block may replace it; after a hole
+///   it is what the bus hears.
+/// * A block wholly behind the cursor is **discarded** and the sender
+///   timeline kept: after a stall the late backlog is dropped (one dropout,
+///   no repeats) and the audio resumes on the session's anchor, so it stays
+///   with its pictures. A block partly behind is trimmed at the cursor.
+/// * Re-anchor (at the cursor plus the lead, after anything buffered):
+///   first block, new leg, a sender gap over [`GAP_US`]; a lead above
+///   [`LEAD_MAX`] (after draining, without overwriting); a lead held under
+///   [`LEAD_MIN`] while arriving at real-time rate for [`STEADY_LOW`].
 #[derive(Debug, Clone)]
 pub struct LiveAudioClock {
     rate: u32,
-    /// The next store frame to write; `None` before the first block.
+    /// The target lead (frames).
+    lead: i64,
+    /// The next sender frame's store position; `None` before the first block.
     next: Option<i64>,
+    /// End of the real audio written so far (its fade tail follows).
+    written: i64,
     /// The sender timestamp the next block is expected at (µs).
     expected_us: Option<i64>,
-    /// Smoothed `lead − LIVE_LEAD`, in frames.
+    /// Smoothed `lead − target`, in frames.
     error: f64,
+    anchor: Anchor,
+    /// A low-lead run: (cursor at its start, sender frames in it).
+    low: Option<(i64, i64)>,
     reanchors: u64,
+    late_frames: u64,
 }
 
 impl LiveAudioClock {
-    /// A clock for a store at `rate` Hz.
+    /// A clock for a store at `rate` Hz with the default lead.
     #[must_use]
     pub const fn new(rate: u32) -> Self {
+        Self::with_lead(rate, LIVE_LEAD)
+    }
+
+    /// A clock with a target lead of `lead` frames (clamped to
+    /// [`LEAD_RANGE`]).
+    #[must_use]
+    pub const fn with_lead(rate: u32, lead: i64) -> Self {
+        let lead = if lead < *LEAD_RANGE.start() {
+            *LEAD_RANGE.start()
+        } else if lead > *LEAD_RANGE.end() {
+            *LEAD_RANGE.end()
+        } else {
+            lead
+        };
         Self {
             rate,
+            lead,
             next: None,
+            written: i64::MIN,
             expected_us: None,
             error: 0.0,
+            anchor: Anchor::Steady,
+            low: None,
             reanchors: 0,
+            late_frames: 0,
         }
     }
 
@@ -90,6 +165,18 @@ impl LiveAudioClock {
     #[must_use]
     pub const fn reanchors(&self) -> u64 {
         self.reanchors
+    }
+
+    /// Sender audio discarded as late (frames at the store rate).
+    #[must_use]
+    pub const fn late_frames(&self) -> u64 {
+        self.late_frames
+    }
+
+    /// The target lead (frames).
+    #[must_use]
+    pub const fn lead(&self) -> i64 {
+        self.lead
     }
 
     /// The smoothed lead error (frames; positive: too much buffered).
@@ -106,9 +193,24 @@ impl LiveAudioClock {
         )
     }
 
+    fn lead_max(&self) -> i64 {
+        self.lead.saturating_mul(4)
+    }
+
+    /// Anchor the next write at the cursor plus the lead, after anything
+    /// already buffered (and its fade tail).
+    fn anchor_at(&mut self, cursor: i64) -> i64 {
+        self.error = 0.0;
+        self.low = None;
+        self.anchor = Anchor::Steady;
+        self.reanchors += 1;
+        cursor.saturating_add(self.lead).max(self.written)
+    }
+
     /// Place a block of `frames` sender frames stamped `pts_us`, against the
     /// bus `cursor`. `discontinuity` forces a re-anchor (a new session leg or
-    /// a decoder reset).
+    /// a decoder reset). Unless the placement is a discard, the caller writes
+    /// the block (minus `skip`) and then calls [`wrote`](Self::wrote).
     pub fn place(
         &mut self,
         cursor: i64,
@@ -120,48 +222,135 @@ impl LiveAudioClock {
         let gap = self
             .expected_us
             .map_or(i64::MAX, |expected| pts_us.saturating_sub(expected));
-        let span_us = i64::try_from(frames)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000)
-            / rate.max(1);
+        let span = i64::try_from(frames).unwrap_or(i64::MAX);
+        let span_us = span.saturating_mul(1_000_000) / rate.max(1);
         self.expected_us = Some(pts_us.saturating_add(span_us));
-        let mut at = match self.next {
-            // A short sender gap (a lost packet) stays a hole of its length.
-            Some(next) if !discontinuity && gap.abs() <= GAP_US => {
-                next.saturating_add(gap.max(0).saturating_mul(rate) / 1_000_000)
-            }
-            _ => i64::MIN,
+        let write = |at: i64, reanchored: bool, fade_in: bool, ratio: RatioPpm| Placement {
+            at,
+            ratio,
+            reanchored,
+            skip: 0,
+            discard: false,
+            fade_in,
         };
-        let lead = at.saturating_sub(cursor);
-        let reanchored = at == i64::MIN || !(LEAD_MIN..=LEAD_MAX).contains(&lead);
-        if reanchored {
-            at = cursor.saturating_add(LIVE_LEAD);
-            self.error = 0.0;
-            self.reanchors += 1;
+        let continuing = !discontinuity && (-GAP_US..=FOLLOW_US).contains(&gap);
+        let pos = match self.next {
+            // A sender gap (a lost packet, a muted second) stays a hole of
+            // its length; a small step back is an overlap (trimmed below).
+            Some(next) if continuing => next.saturating_add(gap.saturating_mul(rate) / 1_000_000),
+            _ => {
+                let at = self.anchor_at(cursor);
+                self.next = Some(at);
+                return write(at, true, true, RatioPpm::ZERO);
+            }
+        };
+        let lead = pos.saturating_sub(cursor);
+        // Draining a runaway lead: discard (the timeline jumps forward)
+        // until what is buffered is down to the target.
+        if self.anchor == Anchor::Draining || lead > self.lead_max() {
+            if self.anchor == Anchor::Steady {
+                self.anchor = Anchor::Draining;
+            }
+            if self.written.saturating_sub(cursor) > self.lead {
+                return Placement {
+                    at: pos,
+                    ratio: RatioPpm::ZERO,
+                    reanchored: false,
+                    skip: 0,
+                    discard: true,
+                    fade_in: false,
+                };
+            }
+            let at = self.anchor_at(cursor);
+            self.next = Some(at);
+            return write(at, true, true, RatioPpm::ZERO);
+        }
+        // A lasting low lead (the path's delay grew past the cushion):
+        // re-anchor once it has held at real-time arrival, not during a
+        // burst that is catching up.
+        if lead < LEAD_MIN {
+            let (since, sent) = self.low.get_or_insert((cursor, 0));
+            *sent = sent.saturating_add(span);
+            let waited = cursor.saturating_sub(*since);
+            if waited >= STEADY_LOW {
+                if sent.saturating_mul(4) < waited.saturating_mul(5) {
+                    if pos.saturating_add(span) <= cursor {
+                        self.late_frames = self.late_frames.saturating_add(span.unsigned_abs());
+                    }
+                    let at = self.anchor_at(cursor);
+                    self.next = Some(at);
+                    return write(at, true, true, RatioPpm::ZERO);
+                }
+                self.low = Some((cursor, 0));
+            }
         } else {
+            self.low = None;
+        }
+        self.place_at(cursor, pos, lead, frames)
+    }
+
+    /// Place a continuing block whose timeline position is `pos`.
+    fn place_at(&mut self, cursor: i64, pos: i64, lead: i64, frames: usize) -> Placement {
+        let span = i64::try_from(frames).unwrap_or(i64::MAX);
+        // A hole or overlap shorter than a fade (timestamp rounding) is
+        // closed: contiguous, no fade.
+        let pos = if pos.abs_diff(self.written) < FADE.unsigned_abs() {
+            self.written
+        } else {
+            pos
+        };
+        // The first frame this block may write: not before the cursor (the
+        // bus played that already) and never over real audio (an overlap's
+        // head is dropped, not replayed). A fade tail may be overwritten.
+        let end = pos.saturating_add(span);
+        let first = pos.max(cursor).max(self.written.min(end));
+        if end <= first {
+            if end <= cursor {
+                // Wholly late: never heard. Keep the timeline.
+                self.late_frames = self.late_frames.saturating_add(span.unsigned_abs());
+            }
+            self.next = Some(end.max(self.written));
+            return Placement {
+                at: pos,
+                ratio: RatioPpm::ZERO,
+                reanchored: false,
+                skip: 0,
+                discard: true,
+                fade_in: false,
+            };
+        }
+        let skip = first.saturating_sub(pos);
+        let late = cursor.min(end).saturating_sub(pos).max(0);
+        self.late_frames = self.late_frames.saturating_add(late.unsigned_abs());
+        if skip == 0 {
             // Both fit i32 losslessly: a block is far below 2^31 frames and
             // the lead is inside the hard band here.
-            let frames = f64::from(i32::try_from(frames).unwrap_or(i32::MAX));
-            let offset = f64::from(i32::try_from(lead - LIVE_LEAD).unwrap_or(0));
-            let weight = (frames / (f64::from(self.rate) * SMOOTHING_S)).min(1.0);
+            let block = f64::from(i32::try_from(frames).unwrap_or(i32::MAX));
+            let offset = f64::from(i32::try_from(lead - self.lead).unwrap_or(0));
+            let weight = (block / (f64::from(self.rate) * SMOOTHING_S)).min(1.0);
             self.error += (offset - self.error) * weight;
         }
-        self.next = Some(at);
+        self.next = Some(first);
         Placement {
-            at,
-            ratio: if reanchored {
-                RatioPpm::ZERO
-            } else {
+            at: first,
+            ratio: if skip == 0 {
                 self.ratio()
+            } else {
+                RatioPpm::ZERO
             },
-            reanchored,
+            reanchored: false,
+            skip: usize::try_from(skip).unwrap_or(usize::MAX),
+            discard: false,
+            fade_in: first != self.written,
         }
     }
 
-    /// Record that `frames` store frames were written at the last placement.
+    /// Record that `frames` store frames were written at the last placement
+    /// (after its `skip`).
     pub fn wrote(&mut self, frames: usize) {
         if let Some(next) = self.next.as_mut() {
             *next = next.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));
+            self.written = *next;
         }
     }
 }
@@ -177,18 +366,17 @@ impl LiveAudioPlacer {
     /// A placer for blocks in the store's `format`.
     #[must_use]
     pub fn new(format: AudioFormat) -> Self {
-        Self {
-            clock: LiveAudioClock::new(format.sample_rate()),
-            stretch: AdaptiveResampler::new(format),
-        }
+        Self::with_lead(format, LIVE_LEAD)
     }
 
-    /// A placer targeting `lead` frames. Not honoured yet: the lead is
-    /// [`LIVE_LEAD`] (the cushion work makes it per source).
+    /// A placer with a target lead of `lead` frames (see
+    /// [`LiveAudioClock::with_lead`]).
     #[must_use]
     pub fn with_lead(format: AudioFormat, lead: i64) -> Self {
-        let _ = lead;
-        Self::new(format)
+        Self {
+            clock: LiveAudioClock::with_lead(format.sample_rate(), lead),
+            stretch: AdaptiveResampler::new(format),
+        }
     }
 
     /// The placement arithmetic (re-anchor count, current correction).
@@ -218,11 +406,56 @@ impl LiveAudioPlacer {
         if placement.reanchored {
             self.stretch = AdaptiveResampler::new(block.format());
         }
+        if placement.discard {
+            return Ok(placement);
+        }
         self.stretch.set_ratio(placement.ratio);
         let stretched = self.stretch.process(block);
-        store.publish_at(placement.at, &stretched)?;
-        self.clock.wrote(stretched.frame_count());
+        let channels = block.format().channel_count();
+        let mut samples = stretched
+            .interleaved()
+            .get(placement.skip.saturating_mul(channels)..)
+            .unwrap_or_default()
+            .to_vec();
+        let frames = samples.len() / channels.max(1);
+        if placement.fade_in {
+            fade_in(&mut samples, channels);
+        }
+        // The provisional fade-out tail, replaced by the next block.
+        let mut tail = Vec::with_capacity(FADE_FRAMES * channels);
+        if let Some(last) = samples.get(samples.len().saturating_sub(channels)..) {
+            for n in 0..FADE_FRAMES {
+                let gain = gain(FADE_FRAMES - 1 - n);
+                tail.extend(last.iter().map(|s| s * gain));
+            }
+        }
+        samples.extend_from_slice(&tail);
+        let out = AudioBlock::from_interleaved(block.format(), samples)?;
+        store.publish_at(placement.at, &out)?;
+        self.clock.wrote(frames);
         Ok(placement)
+    }
+}
+
+/// Linear gain at step `n` of a [`FADE_FRAMES`] ramp (`0` is silent).
+fn gain(n: usize) -> f32 {
+    // Both are below 2^24: exact in f32.
+    let n = u16::try_from(n.min(FADE_FRAMES)).unwrap_or(0);
+    let len = u16::try_from(FADE_FRAMES).unwrap_or(1);
+    f32::from(n) / f32::from(len)
+}
+
+/// Fade the first [`FADE_FRAMES`] of `samples` in.
+fn fade_in(samples: &mut [f32], channels: usize) {
+    for (n, frame) in samples
+        .chunks_mut(channels.max(1))
+        .take(FADE_FRAMES)
+        .enumerate()
+    {
+        let g = gain(n + 1);
+        for s in frame {
+            *s *= g;
+        }
     }
 }
 
@@ -379,6 +612,63 @@ mod tests {
         let (reanchors, _, last) = simulate(800.0, 2.0, 0);
         assert!(reanchors > 1, "800 ppm exceeds the stretch band: slips");
         assert!((LEAD_MIN..=LEAD_MAX).contains(&last));
+    }
+
+    #[test]
+    fn an_overlap_never_overwrites_real_audio() {
+        let mut clock = LiveAudioClock::new(48_000);
+        let a = clock.place(0, 0, BLOCK, false);
+        clock.wrote(BLOCK);
+        // A block stamped 10 ms back (overlaps the last 480 frames): its
+        // head is dropped, the rest continues at the end of the real audio.
+        let b = clock.place(0, 21_333 - 10_000, BLOCK, false);
+        assert!(!b.reanchored && !b.discard);
+        assert_eq!(b.at, a.at + BLOCK as i64);
+        assert_eq!(b.skip, 480);
+        assert!(!b.fade_in, "contiguous with what was written");
+    }
+
+    #[test]
+    fn a_runaway_lead_drains_before_it_reanchors() {
+        let mut clock = LiveAudioClock::new(48_000);
+        clock.place(0, 0, BLOCK, false);
+        clock.wrote(BLOCK);
+        let mut pts = 21_333;
+        // A sender far ahead (the bus not reading): what is buffered past
+        // the target plays out first; nothing is written over it.
+        let mut written = 0;
+        while written < 5 * LIVE_LEAD {
+            let p = clock.place(0, pts, BLOCK, false);
+            if p.discard {
+                break;
+            }
+            clock.wrote(BLOCK);
+            written += BLOCK as i64;
+            pts += 21_333;
+        }
+        let draining = clock.place(0, pts, BLOCK, false);
+        assert!(draining.discard, "lead over LEAD_MAX: discard");
+        // The bus reads down to the target: anchor after what is buffered.
+        let end = LIVE_LEAD + BLOCK as i64 + written;
+        let cursor = end - LIVE_LEAD;
+        let back = clock.place(cursor, pts + 21_333, BLOCK, false);
+        assert!(back.reanchored && !back.discard);
+        assert_eq!(back.at, end);
+    }
+
+    #[test]
+    fn a_lead_is_clamped_and_a_muted_second_keeps_the_timeline() {
+        assert_eq!(LiveAudioClock::with_lead(48_000, 10).lead(), 1_920);
+        assert_eq!(LiveAudioClock::with_lead(48_000, 1 << 40).lead(), 48_000);
+        let mut clock = LiveAudioClock::with_lead(48_000, 12_000);
+        let a = clock.place(0, 0, BLOCK, false);
+        clock.wrote(BLOCK);
+        // One second without audio packets (a muted mic): the next block
+        // lands one second on, with its pictures, not re-anchored.
+        let b = clock.place(RATE, 1_021_333, BLOCK, false);
+        assert!(!b.reanchored);
+        assert_eq!(b.at, a.at + RATE + BLOCK as i64);
+        assert!(b.fade_in);
     }
 
     #[test]
