@@ -10,10 +10,11 @@ import type { StartCastSessionRequest, CastSession as EngineSession } from '../a
 //
 // Gesture: the Cast picker (`requestSession`) needs the click's transient user
 // activation (Chrome: about 5 s). The SDK is preloaded when the page learns the
-// receiver app id, the stream POST is bounded by the engine's 3 s take wait, and
-// the picker opens as soon as the POST answers — BEFORE the ready poll — so a
-// refused stream never opens the picker and a slow warm-up never eats the
-// gesture. A cancelled picker deletes the stream.
+// receiver app id, and the picker opens as soon as the stream POST answers —
+// BEFORE the ready poll — so a refused stream does not open the picker and a
+// slow warm-up never eats the gesture. The POST waits up to 12 s for a feed that
+// is slow to start: after PICKER_BY_MS the picker opens without its answer, or
+// the activation would be gone. A cancelled picker deletes the stream.
 //
 // A closed tab does NOT end a cast (the receiver keeps the token alive);
 // `dispose()` only detaches. Stop = `endSession(true)` + DELETE; a DELETE still
@@ -41,6 +42,28 @@ class CastEditTracksError extends Error {
   constructor(readonly castError: unknown) {
     super('editTracksInfo failed.');
     this.name = 'CastEditTracksError';
+  }
+}
+
+/** The picker ended without a session: `reason` is what CAF rejected with. */
+class PickerClosedError extends Error {
+  constructor(readonly reason: unknown) {
+    super('The Cast picker closed without a session.');
+    this.name = 'PickerClosedError';
+  }
+}
+
+/** Whether `promise` settles within `ms`. */
+async function settledWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => { resolve(false); }, Math.max(0, ms));
+  });
+  const settled = promise.then(() => true, () => true);
+  try {
+    return await Promise.race([settled, late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -177,6 +200,8 @@ const DEFAULT_API: CastStreamApi = {
 /** How long after LOAD a TV that fetched nothing is reported as unable to reach us. */
 export const TV_UNREACHABLE_MS = 10_000;
 export const POLL_MS = 2_000;
+/** Open the picker this long after the click even without the stream answer: Chrome's activation lasts about 5 s. */
+export const PICKER_BY_MS = 3_000;
 const STORAGE_KEY = 'conspect.cast.active';
 /** Remembered audio/text language+name choice (bounded field length, like `StoredCast`). */
 const PREFS_STORAGE_KEY = 'conspect.cast.trackPrefs';
@@ -387,20 +412,48 @@ export class CastController {
       receiver: 'conspect',
       tvUnreachable: false,
     });
-    let stream: CastStream | null = null;
+    let stream: CastStream;
     let openedSession: CastSession | null = null;
+    let creating: Promise<CastStream> | null = null;
+    // Also when the POST is still unanswered: its stream is deleted when it comes.
     const abandon = (): void => {
-      if (stream !== null) void this.api.remove(stream.id).catch(() => undefined);
+      void creating?.then((made) => this.api.remove(made.id)).catch(() => undefined);
     };
+    let picker: Promise<{ readonly error: unknown } | null> | null = null;
+    // End the session of a picker that was opened early for nothing (also when the operator still chooses),
+    // unless a newer start took that session over.
+    const closePicker = (context: CastContext): void => {
+      void picker?.then((closed) => {
+        const replaced = !current() && (this.busy || this.watch !== null);
+        if (closed === null && !replaced) context.getCurrentSession()?.endSession(true);
+      });
+    };
+    const clickedAt = this.now();
     try {
       const context = await loadCastSdk(receiver.appId, receiver.androidTv === true);
       if (!current()) return;
+      const pick = (): Promise<{ readonly error: unknown } | null> => {
+        this.emit({ status: 'connecting' });
+        return context.requestSession().then(() => null, (error: unknown) => ({ error }));
+      };
       try {
-        stream = await this.api.create({
+        creating = this.api.create({
           ...(target.feed !== undefined ? { feed: target.feed } : {}),
           ...(target.output !== undefined ? { output: target.output } : {}),
         });
+        if (previous === null && context.getCurrentSession() === null && !(await settledWithin(creating, clickedAt + PICKER_BY_MS - this.now()))) {
+          if (!current()) {
+            abandon();
+            return;
+          }
+          picker = pick();
+          const closed = await Promise.race([picker, creating.then(() => null, () => null)]);
+          if (closed !== null) throw new PickerClosedError(closed.error);
+        }
+        stream = await creating;
       } catch (error) {
+        if (error instanceof PickerClosedError) throw error;
+        closePicker(context);
         if (current() && previous !== null) {
           // The running cast is untouched: keep showing it, with the refusal.
           this.emit({ ...before, errorText: castRefusalSentence(error), errorDetail: null });
@@ -414,6 +467,7 @@ export class CastController {
         return;
       }
       if (!current()) {
+        closePicker(context);
         abandon();
         return;
       }
@@ -424,20 +478,8 @@ export class CastController {
       ready.catch(() => undefined);
       let session = previous?.session ?? context.getCurrentSession();
       if (session === null) {
-        this.emit({ status: 'connecting' });
-        try {
-          await context.requestSession();
-        } catch (error) {
-          if (isUserCancellation(error)) {
-            abandon();
-            if (current()) {
-              this.generation += 1;
-              this.emit(IDLE_SNAPSHOT);
-            }
-            return;
-          }
-          throw error;
-        }
+        const closed = await (picker ?? pick());
+        if (closed !== null) throw new PickerClosedError(closed.error);
         session = context.getCurrentSession();
         if (session === null) throw new Error('No Cast session is available after requestSession.');
         openedSession = session;
@@ -476,13 +518,18 @@ export class CastController {
         void this.api.remove(previous.streamId).catch(() => undefined);
       }
       if (this.snapshot.status === 'loading') this.emit({ status: 'buffering' });
-    } catch (error) {
+    } catch (caught) {
+      const error = caught instanceof PickerClosedError ? caught.reason : caught;
       if (!current()) {
         abandon();
         return;
       }
       this.generation += 1;
       abandon();
+      if (caught instanceof PickerClosedError && isUserCancellation(error)) {
+        this.emit(IDLE_SNAPSHOT);
+        return;
+      }
       if (previous !== null && !swapped) {
         // The new stream never reached the TV: the old cast still plays.
         this.emit({ ...before, errorText: describeCastError(error), errorDetail: null });

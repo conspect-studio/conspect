@@ -107,6 +107,12 @@ Token rules, limits, expiry and the redaction guarantees are in ADR-0111 decisio
 API has an operation id that starts with `cast:` and is not written to `[[routing.output]]`; when the last
 stream of an output ends, the output goes back to Program after a 10 s linger.
 
+**Slow feeds.** The router refuses each take whose feed has no fresh picture after 50 ticks. A stream creation
+then issues a new take, for 10 s in total, and answers within 12 s (`lifecycle::take_when_fresh`). Only the HTTP
+request waits; the router and the output clock do not. The creation stops when another take moves the output. It
+releases its claim on each exit, also when the client disconnects. The reconnect loop of maintained sessions does
+not wait: it has its own retries.
+
 **Takes re-authorize tokens.** Every path that changes what a cast output carries (routing and patch takes, the
 cast API's own take and take-back, a layout edit or delete, the audio-routing PUT) checks each live token on that
 output against its owner's current grants for the new feed's whole closure (source, layout cells and audio,

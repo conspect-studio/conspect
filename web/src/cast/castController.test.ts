@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { i18n } from '@lingui/core';
 
 import { messages } from '../locales/en/messages';
-import { CastController, POLL_MS, TV_UNREACHABLE_MS } from './castController';
+import { CastController, PICKER_BY_MS, POLL_MS, TV_UNREACHABLE_MS } from './castController';
 import type { CastTarget } from './castController';
 import { CAST_NAMESPACE } from './castReport';
 import { resetCastSdkLoaderForTests } from './sdkLoader';
@@ -175,6 +175,72 @@ describe('CastController', () => {
     expect(snap.status).toBe('error');
     expect(snap.errorText).toContain(sentence);
     expect(snap.errorDetail).toBe('server detail');
+  });
+
+  describe('a stream that is slow to be created (the feed starts slowly)', () => {
+    let answer: (stream: ReturnType<typeof streamDoc>) => void;
+    let refuse: (error: Error) => void;
+    beforeEach(() => {
+      api.create.mockImplementationOnce(() => new Promise((resolve, reject) => {
+        answer = resolve;
+        refuse = reject;
+      }));
+      make();
+    });
+
+    it('opens the picker while the click still counts, and LOADs when the stream comes', async () => {
+      const started = controller.start(PROGRAM);
+      await vi.advanceTimersByTimeAsync(PICKER_BY_MS - 100);
+      expect(sdk.requestSession).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sdk.requestSession).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(7_000);
+      expect(sdk.loadMedia).not.toHaveBeenCalled();
+      answer(streamDoc());
+      await started;
+      expect(sdk.requestSession).toHaveBeenCalledTimes(1);
+      expect(sdk.loadMedia).toHaveBeenCalledTimes(1);
+      expect(controller.getSnapshot()).toMatchObject({ status: 'buffering', streamId: 'cs-1' });
+    });
+
+    it('a refusal after the picker opened ends the session and shows the reason', async () => {
+      const started = controller.start(PROGRAM);
+      await vi.advanceTimersByTimeAsync(PICKER_BY_MS + 100);
+      refuse(refusal(409, 'refused-feed-not-fresh'));
+      await started;
+      await flush();
+      expect(sdk.endSession).toHaveBeenCalledWith(true);
+      expect(sdk.loadMedia).not.toHaveBeenCalled();
+      expect(controller.getSnapshot().status).toBe('error');
+      expect(controller.getSnapshot().errorText).toContain('no picture yet');
+    });
+
+    it('a stop, then a new start, keeps the new session when the old stream comes', async () => {
+      const first = controller.start(PROGRAM);
+      await vi.advanceTimersByTimeAsync(PICKER_BY_MS + 100);
+      await controller.stop();
+      await controller.start(PROGRAM);
+      expect(sdk.loadMedia).toHaveBeenCalledTimes(1);
+      answer(streamDoc({ id: 'cs-old' }));
+      await first;
+      await flush();
+      expect(sdk.endSession).not.toHaveBeenCalled();
+      expect(api.remove).toHaveBeenCalledWith('cs-old');
+      expect(controller.getSnapshot().streamId).toBe('cs-1');
+    });
+
+    it('a cancelled picker returns to idle and deletes the stream when it comes', async () => {
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- CAF rejects with the bare code string
+      sdk.requestSession.mockImplementationOnce(() => Promise.reject('cancel'));
+      const started = controller.start(PROGRAM);
+      await vi.advanceTimersByTimeAsync(PICKER_BY_MS + 100);
+      await started;
+      expect(controller.getSnapshot()).toMatchObject({ status: 'idle', errorText: null });
+      expect(api.remove).not.toHaveBeenCalled();
+      answer(streamDoc());
+      await flush();
+      expect(api.remove).toHaveBeenCalledWith('cs-1');
+    });
   });
 
   it('gives up after 15 s when the stream never becomes ready', async () => {
