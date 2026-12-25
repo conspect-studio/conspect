@@ -123,13 +123,15 @@ pub fn drive_moq(drive: &MoqDrive<'_>, stop: &AtomicBool) {
 const RATE_WINDOW: Duration = Duration::from_secs(2);
 /// Over the cap by 25% in a window: pictures are thinned to the cap.
 const RATE_SOFT_NUM: u32 = 5;
-/// Hostile line: 4× the cap sustained for [`RATE_HOSTILE_WINDOWS`] windows.
+/// Flood line: 4× the cap sustained for [`RATE_HOSTILE_WINDOWS`] windows.
+/// Past it the session sheds to keyframes only (never refused at runtime:
+/// security review 4c), until a window is back under the line.
 const RATE_HOSTILE_FACTOR: u32 = 4;
 /// Pictures held back to meet their sound (the live audio lead) at most: at
 /// 60 fps 100 ms is 6; a full line drops its oldest picture (invariant #10).
 const PICTURE_DELAY_CAP: usize = 8;
 
-/// Consecutive hostile windows before the session is refused.
+/// Consecutive flood windows before the session sheds to keyframes only.
 const RATE_HOSTILE_WINDOWS: u32 = 3;
 
 struct Session<'a> {
@@ -157,6 +159,12 @@ struct VideoPath {
     /// Pictures shown in the current window (thinned to the cap).
     rate_shown: u32,
     hostile_windows: u32,
+    /// Access units arrived in the current flood window (the flood line
+    /// counts arrivals: while shedding, decoded pictures are few).
+    arrivals: u32,
+    arrivals_start: Instant,
+    /// Flooding: only keyframes reach the decoder (bounded decode cost).
+    keyframes_only: bool,
     /// Decoded pictures waiting out the audio lead: (due, picture, pts).
     delayed: std::collections::VecDeque<(Instant, Arc<Nv12Image>, MediaTime)>,
     /// How long a picture waits: the audio lead while the session has sound
@@ -291,8 +299,20 @@ impl<'a> Session<'a> {
             path.normalizer.mark_discontinuity();
             path.gated = true;
         }
-        if path.gated && !unit.keyframe {
+        path.count_arrival(self.drive, self.publisher.limits.max_fps);
+        if (path.gated || path.keyframes_only) && !unit.keyframe {
+            if path.keyframes_only {
+                self.publisher
+                    .status
+                    .mark_degraded(Degradation::FrameRateTooHigh);
+                // Deltas skipped: the next decodable picture is a keyframe.
+                path.normalizer.mark_discontinuity();
+            }
             return;
+        }
+        if path.keyframes_only {
+            // Each keyframe stands alone: no stale reference state.
+            path.decoder = None;
         }
         path.gated = false;
         let decoder = match path.decoder.as_mut() {
@@ -408,8 +428,37 @@ impl VideoPath {
             rate_frames: 0,
             rate_shown: 0,
             hostile_windows: 0,
+            keyframes_only: false,
+            arrivals: 0,
+            arrivals_start: Instant::now(),
             delayed: std::collections::VecDeque::with_capacity(PICTURE_DELAY_CAP),
             delay: Duration::ZERO,
+        }
+    }
+
+    /// Count one arriving access unit; per [`RATE_WINDOW`], enter or leave
+    /// keyframes-only shedding at the flood line.
+    fn count_arrival(&mut self, drive: &MoqDrive<'_>, max_fps: u32) {
+        self.arrivals = self.arrivals.saturating_add(1);
+        if self.arrivals_start.elapsed() < RATE_WINDOW {
+            return;
+        }
+        let window = 2 * max_fps;
+        let flooding = self.arrivals > window * RATE_HOSTILE_FACTOR;
+        self.hostile_windows = if flooding {
+            self.hostile_windows + 1
+        } else {
+            0
+        };
+        self.arrivals = 0;
+        self.arrivals_start = Instant::now();
+        if self.hostile_windows >= RATE_HOSTILE_WINDOWS && !self.keyframes_only {
+            tracing::warn!(source = %drive.id, "moq video rate flood; shedding to keyframes only");
+            self.keyframes_only = true;
+        } else if self.hostile_windows == 0 && self.keyframes_only {
+            tracing::info!(source = %drive.id, "moq video rate back under the flood line");
+            self.keyframes_only = false;
+            self.resync();
         }
     }
 
@@ -421,8 +470,8 @@ impl VideoPath {
         self.normalizer.mark_discontinuity();
     }
 
-    /// Decode what is ready and publish it. Runtime limits degrade (drop and
-    /// resync); only a hostile rate returns a refusal.
+    /// Decode what is ready and publish it. Runtime limits only ever degrade
+    /// (drop, thin, resync, shed to keyframes); nothing here refuses.
     fn drain(&mut self, drive: &MoqDrive<'_>, publisher: &IngestPublisher) -> Option<Refusal> {
         let tag = CanvasColor::default().output_tag();
         loop {
@@ -449,14 +498,9 @@ impl VideoPath {
             }
             let window = 2 * publisher.limits.max_fps;
             if self.rate_start.elapsed() >= RATE_WINDOW {
-                let hostile = self.rate_frames > window * RATE_HOSTILE_FACTOR;
-                self.hostile_windows = if hostile { self.hostile_windows + 1 } else { 0 };
                 self.rate_start = Instant::now();
                 self.rate_frames = 0;
                 self.rate_shown = 0;
-                if self.hostile_windows >= RATE_HOSTILE_WINDOWS {
-                    return Some(Refusal::FrameRateTooHigh);
-                }
             }
             self.rate_frames += 1;
             if self.rate_frames > window * RATE_SOFT_NUM / 4 {
@@ -864,6 +908,75 @@ mod tests {
                 discontinuity: false,
             }));
         }
+    }
+
+    /// Security review 4c: a runtime frame-rate flood (8x the cap, for
+    /// longer than the old hostile line of 3 windows) never closes the
+    /// session: the decoder sheds to keyframes only (bounded cost), the
+    /// status reports `frame_rate_too_high`, and pictures keep showing.
+    #[test]
+    fn a_frame_rate_flood_degrades_to_keyframes_and_never_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(aus) = encode(&dir.path().join("flood.h264"), "320x240", 90) else {
+            eprintln!("ffmpeg CLI with libx264 unavailable; skipping");
+            return;
+        };
+        let limits = multiview_moq::ingest::IngestLimits {
+            max_fps: 2,
+            ..multiview_moq::ingest::DEFAULT_LIMITS
+        };
+        let hub = IngestHub::with_limits(
+            HashMap::from([("cam".to_owned(), SourcePolicy { audio: false })]),
+            limits,
+        );
+        let claim = claim_on(&hub, "cam", false);
+        claim.publish_tracks(
+            &hub,
+            Tracks {
+                video: Some(video_track()),
+                audio: None,
+            },
+        );
+        let store = crate::source_rails::empty_store("cam");
+        let stop = AtomicBool::new(false);
+        let publisher = hub.take_publisher("cam").unwrap();
+        std::thread::scope(|scope| {
+            let feeder = scope.spawn(|| {
+                // 32 fps for ~8.4 s against a cap of 2: 16x, past 3 windows.
+                for round in 0..3 {
+                    for (n, au) in aus.iter().enumerate() {
+                        let _ = claim.ring().try_push(IngestUnit {
+                            kind: UnitKind::Video,
+                            keyframe: multiview_moq::ingest::au_is_idr(au, true),
+                            data: bytes::Bytes::from(au.clone()),
+                            pts_us: (round * aus.len() + n) as u64 * 31_250,
+                            discontinuity: false,
+                        });
+                        std::thread::sleep(Duration::from_micros(31_250));
+                    }
+                }
+                claim.ring().close();
+            });
+            let drive = MoqDrive {
+                id: "cam",
+                hub: Some(&hub),
+                audio: None,
+                store: &store,
+                tile_w: 640,
+                tile_h: 360,
+                cadence: Rational::new(30, 1),
+                lifecycle: 1,
+            };
+            Session::new(&drive, &publisher, 1).run(&stop);
+            feeder.join().unwrap();
+        });
+        assert_eq!(publisher.fence.reason(), None, "a flood is never refused");
+        assert!(store.slot().load().is_some(), "pictures keep showing");
+        assert_eq!(
+            publisher.status.degraded_now(),
+            Some(Degradation::FrameRateTooHigh),
+            "the app is told to lower its rate"
+        );
     }
 
     /// Owner rule (3): a decoded picture over the size cap (1280x720 against

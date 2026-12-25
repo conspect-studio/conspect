@@ -86,8 +86,9 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// change, engine restart). The same publisher may redial at any time in it;
 /// another publisher gets `409` until it passes or an operator ends it.
 pub const RESERVATION_GRACE: Duration = Duration::from_secs(15 * 60);
-/// Hostile line: oversize frames within [`FLOOD_WINDOW`] beyond which the
-/// session is refused. A real encoder overshoots once per keyframe at worst.
+/// Flood line: oversize frames within [`FLOOD_WINDOW`] beyond which the
+/// peer is logged as flooding (never refused at runtime). A real encoder
+/// overshoots once per keyframe at worst.
 pub const FLOOD_OVERSIZE_FRAMES: u32 = 120;
 /// The window [`FLOOD_OVERSIZE_FRAMES`] is counted over.
 pub const FLOOD_WINDOW: Duration = Duration::from_secs(10);
@@ -2169,7 +2170,7 @@ impl Pumps {
 }
 
 /// Counts oversized frames over a sliding [`FLOOD_WINDOW`]; past
-/// [`FLOOD_OVERSIZE_FRAMES`] the peer is treated as hostile.
+/// [`FLOOD_OVERSIZE_FRAMES`] the peer is logged as flooding.
 struct FloodGuard {
     start: Instant,
     count: u32,
@@ -2183,21 +2184,22 @@ impl FloodGuard {
         }
     }
 
-    /// Record one oversized frame; `true` once the flood line is crossed.
+    /// Record one oversized frame; `true` exactly when the flood line is
+    /// crossed in this window (log once).
     fn hit(&mut self) -> bool {
         if self.start.elapsed() > FLOOD_WINDOW {
             self.start = Instant::now();
             self.count = 0;
         }
         self.count += 1;
-        self.count > FLOOD_OVERSIZE_FRAMES
+        self.count == FLOOD_OVERSIZE_FRAMES + 1
     }
 }
 
 /// Read one track into the ring. Runtime limits degrade: an oversized frame
 /// is skipped unread (the ring flags a gap so video resyncs at the next
 /// keyframe), timestamp jumps re-anchor, ring overflow drops the oldest.
-/// Only an oversized-frame flood (hostile) refuses.
+/// Nothing here refuses: runtime media never ends a session.
 async fn pump_track(
     broadcast: moq_net::broadcast::Consumer,
     name: String,
@@ -2220,8 +2222,12 @@ async fn pump_track(
             };
             // The legacy container adds a varint (≤ 8 bytes) to the payload.
             if usize::try_from(frame.size).unwrap_or(usize::MAX) > max_frame.saturating_add(8) {
+                // Never refused at runtime (security review 4c): the body is
+                // not read into memory (the transport's own flow control
+                // bounds it), the app is told to lower its bitrate, and the
+                // next in-cap keyframe resumes.
                 if flood.hit() {
-                    return Some(Refusal::FrameTooLarge);
+                    tracing::warn!(track = %name, "moq oversize flood; frames skipped unread");
                 }
                 status.mark_degraded(Degradation::FrameTooLarge);
                 ring.mark_gap(kind);

@@ -50,8 +50,9 @@ drive_moq (ingest thread, std, per source)
 | Decode error | decoder reset, keyframe gate | `decode_error` |
 | Decoded picture over the size cap | not shown, decoder reset, keyframe gate (an encoder restart within the cap recovers) | `resolution_too_high` |
 | Rate over the cap | pictures thinned to the cap (decoded, not shown) | `frame_rate_too_high` |
+| Arrivals over 4× the cap for 3 windows | keyframes only reach the decoder until a window is under the line | `frame_rate_too_high` |
 
-* **Where the hostile line is.** These are refused and close the session with `422`: configuration errors that no retry fixes (wrong namespace, ungranted track, unsupported codec or container, bad or oversized catalog, a catalog that **declares** more than the cap), and floods that only a hostile or broken peer produces: more than 120 oversized frames in 10 s (a real encoder overshoots at most once per keyframe), or a sustained decoded rate over 4× the cap for 3 consecutive 2 s windows. A catalog update is policy-checked like the first catalog, so an update cannot smuggle in an ungranted track.
+* **Where the refusal line is.** Only what cannot become valid is refused, and closes the session with `422`: configuration errors that no retry fixes (wrong namespace, ungranted track, unsupported codec or container, bad or oversized catalog, a catalog that **declares** more than the cap). A catalog update is policy-checked like the first catalog, so an update cannot smuggle in an ungranted track. **Runtime media never closes a session**, floods included: oversized frames are skipped unread however many arrive (the warning is logged once per 10 s window past 120), and an arrival rate over 4× the cap for 3 consecutive 2 s windows sheds the decoder to keyframes only (each decoded alone, bounded cost) until a window is back under the line. Both report their `degraded` code so the app lowers its settings.
 * **Renditions follow catalog updates.** The reader keeps `catalog.json` subscribed. An update may drop video (heat, battery, the camera taken by another app) while audio continues, bring video back later in the same session, or change the coded size after an encoder restart. The decoder reopens the changed path and gates video on a keyframe with in-band SPS/PPS.
 
 ## Bounds (invariants #1 and #10)
@@ -87,7 +88,7 @@ The picture is shown upright with contain fit: black bars, never stretched or cr
 
 ## Status and close codes
 
-`GET …/moq-publish/{lease_id}` returns `state` (`waiting`/`connected`/`receiving`/`ended`), `receiving.{video,audio}` (decoded media in the last 2 s), `last_media_ms_ago`, `decoded_keyframe`, `dropped_units`, `degraded` (above, while live), `end_reason`, `reserved_ms` (after a loss) and, for `refused`, `refusal` (`wrong_namespace`, `ungranted_track`, `unsupported_codec`, `bad_catalog`, `frame_too_large` (flood), `resolution_too_high` (declared), `frame_rate_too_high` (declared or flood)). Ended leases are kept for 60 s.
+`GET …/moq-publish/{lease_id}` returns `state` (`waiting`/`connected`/`receiving`/`ended`), `receiving.{video,audio}` (decoded media in the last 2 s), `last_media_ms_ago`, `decoded_keyframe`, `dropped_units`, `degraded` (above, while live), `end_reason`, `reserved_ms` (after a loss) and, for `refused`, `refusal` (`wrong_namespace`, `ungranted_track`, `unsupported_codec`, `bad_catalog`, `resolution_too_high` (declared), `frame_rate_too_high` (declared); `frame_too_large` is no longer sent and stays reserved). Ended leases are kept for 60 s.
 
 | `end_reason` | Close code | Waits for a person | Frees the source |
 |---|---|---|---|
