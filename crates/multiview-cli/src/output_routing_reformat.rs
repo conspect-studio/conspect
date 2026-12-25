@@ -60,16 +60,12 @@ impl OutputRouter {
             }
             // At most one reformat per output: a newer one supersedes it.
             self.abandon_reformat(index, tick, ReformatRefusal::Superseded, dispatcher);
-            // Admission (review X1): the global cap AND the principal's own
-            // budget, exactly as a take's (`has_capacity`), after closing
-            // 0-subscriber lingers. A landed reformat key stays charged to
-            // its principal (its `principal` is never re-attributed).
-            while !self.has_capacity(&req.principal) {
-                if !self.close_oldest_linger(dispatcher, None) {
-                    break;
-                }
-            }
-            if !self.has_capacity(&req.principal) {
+            // Admission (ADR-0122): the open queue, the same bound as a
+            // take. A reformat still needs its own encoder, so a full GPU
+            // refuses it on the open thread. A landed reformat key stays
+            // charged to its principal (its `principal` is never
+            // re-attributed). The caller's other encoders do not refuse it.
+            if !self.has_capacity() {
                 self.emit(
                     req.operation_id,
                     index,
@@ -146,7 +142,7 @@ impl OutputRouter {
         &mut self,
         id: u64,
         open: &PendingOpen,
-        encoder: Result<Box<dyn super::LiveEncoder>, String>,
+        encoder: Result<Box<dyn super::LiveEncoder>, super::OpenError>,
         tick: u64,
         dispatcher: &mut RenditionDispatcher,
     ) -> bool {
@@ -168,10 +164,33 @@ impl OutputRouter {
             }
             return true;
         };
-        let Ok(mut encoder) = encoder else {
-            self.refuse_reformat(index, tick, ReformatRefusal::EncoderNotReady);
-            return true;
+        let encoder = match encoder {
+            Ok(encoder) => encoder,
+            // A full GPU encoder is capacity. A missing codec or a lost
+            // device stays encoder-not-ready (ADR-0122).
+            Err(super::OpenError::GpuFull) => {
+                self.refuse_reformat(index, tick, ReformatRefusal::Capacity);
+                return true;
+            }
+            Err(super::OpenError::Failed(_)) => {
+                self.refuse_reformat(index, tick, ReformatRefusal::EncoderNotReady);
+                return true;
+            }
         };
+        self.install_opened_reformat(index, open, encoder, tick, dispatcher)
+    }
+
+    /// The encoder opened in time. Register its own key, start its worker,
+    /// and wait for its first window. A failure refuses the reformat and
+    /// never leaves the encoder running.
+    fn install_opened_reformat(
+        &mut self,
+        index: usize,
+        open: &PendingOpen,
+        mut encoder: Box<dyn super::LiveEncoder>,
+        tick: u64,
+        dispatcher: &mut RenditionDispatcher,
+    ) -> bool {
         let tb = encoder.time_base();
         // The baked Program picture is published AFTER the router's tick
         // (`publish_program`, once baked), so a key on Program is first fed

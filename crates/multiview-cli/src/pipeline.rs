@@ -5014,8 +5014,6 @@ impl Pipeline {
                 gop: self.encode_cfg.gop.max(1),
                 base_keys,
                 base_force: base_force.clone(),
-                max_encoders: crate::output_routing::DEFAULT_MAX_ENCODERS,
-                max_per_principal: crate::output_routing::DEFAULT_MAX_PER_PRINCIPAL,
                 has_preview,
                 max_aux_canvases: self.max_aux_canvases,
                 formats,
@@ -9674,7 +9672,8 @@ fn reformat_opener(
         cfg.bit_rate = settings.bit_rate;
         cfg.audio = None;
         let slot = gate.reserve(&cfg)?;
-        let encoder = VideoRenditionEncoder::new(&cfg).map_err(|e| e.to_string())?;
+        let encoder = VideoRenditionEncoder::new(&cfg)
+            .map_err(|e| crate::output_routing::OpenError::classify(&e.to_string()))?;
         let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(PipelineVideoWorker {
             encoder,
             pictures: None,
@@ -9825,18 +9824,26 @@ fn passthrough_opener(
     use multiview_ffmpeg::idr::CodecKind;
     let mut slates = crate::passthrough_live::SlateCache::default();
     Box::new(move |req| {
-        let cfg = configs
-            .get(req.settings)
-            .ok_or_else(|| "unknown rendition settings".to_owned())?;
-        let tap = crate::passthrough_tap::lookup(&req.source)
-            .ok_or_else(|| "source has no compressed tap".to_owned())?;
+        let cfg = configs.get(req.settings).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("unknown rendition settings".to_owned())
+        })?;
+        let tap = crate::passthrough_tap::lookup(&req.source).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("source has no compressed tap".to_owned())
+        })?;
         let codec = match req.slot.codec {
             multiview_output::passthrough::match_rules::PassCodec::H264 => CodecKind::H264,
             multiview_output::passthrough::match_rules::PassCodec::Hevc => CodecKind::Hevc,
-            _ => return Err("slot codec has no passthrough".to_owned()),
+            _ => {
+                return Err(crate::output_routing::OpenError::Failed(
+                    "slot codec has no passthrough".to_owned(),
+                ))
+            }
         };
-        let slate = slates.get_or_bake(req.settings, codec, || {
-            // Only a cold bake needs a slot. Release after the encoder closes.
+        // A cached slate opens nothing. A cold bake reserves first, so a
+        // full GPU is capacity before the cache stores the slate.
+        let slate = if let Some(slate) = slates.recall(req.settings, codec) {
+            slate
+        } else {
             let _slot = gate.reserve(cfg)?;
             let black = Nv12Image::solid(
                 cfg.width,
@@ -9846,13 +9853,16 @@ fn passthrough_opener(
                 128,
                 multiview_core::color::ColorInfo::default(),
             )
-            .map_err(|e| e.to_string())?;
-            crate::passthrough_live::bake_slate(cfg, &black, codec)
+            .map_err(|e| crate::output_routing::OpenError::Failed(e.to_string()))?;
+            let baked = crate::passthrough_live::bake_slate(cfg, &black, codec)
+                .map_err(|reason| crate::output_routing::OpenError::classify(&reason))?;
+            slates.store(req.settings, codec, baked)
+        };
+        let reader = tap.tap().subscribe().ok_or_else(|| {
+            crate::output_routing::OpenError::Failed(
+                "the source's tap has no free consumer".to_owned(),
+            )
         })?;
-        let reader = tap
-            .tap()
-            .subscribe()
-            .ok_or_else(|| "the source's tap has no free consumer".to_owned())?;
         let origin = Arc::clone(&origin);
         let now: crate::passthrough_live::NowNs = Box::new(move || {
             origin
@@ -9871,7 +9881,7 @@ fn passthrough_opener(
             &slate,
             now,
         )
-        .ok_or_else(|| "empty slate".to_owned())?
+        .ok_or_else(|| crate::output_routing::OpenError::Failed("empty slate".to_owned()))?
         .with_matcher(
             req.slot.clone(),
             Box::new(move || traits_tap.stream().map(|s| s.traits.clone())),
@@ -9977,7 +9987,11 @@ fn cuda_resident_lease_matches_one_picture_and_evicts_without_pinning_host() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn retiring_encoders_hold_physical_slots_across_openers() {
-    use crate::output_routing::{ReformatSettings, DEFAULT_MAX_ENCODERS};
+    use crate::output_routing::ReformatSettings;
+    // This test proves a retiring codec still occupies its physical slot
+    // across a replacement open. The count is the test's own overlap, not
+    // an admit cap (ADR-0122 removed the compiled encoder count).
+    const OVERLAP: usize = 6;
     use crate::routing_aux::PictureBus;
     let cfg = EncodeConfig::mpeg2(160, 120);
     let gate = LiveEncoderGate::default();
@@ -9987,7 +10001,7 @@ fn retiring_encoders_hold_physical_slots_across_openers() {
         Arc::new(|_| None),
         gate.clone(),
     );
-    let mut reset = reformat_opener(cfg.clone(), vec![cfg.clone()], gate);
+    let mut reset = reformat_opener(cfg.clone(), vec![cfg.clone()], gate.clone());
     let settings = ReformatSettings {
         codec_name: cfg.codec_name,
         width: cfg.width,
@@ -9998,20 +10012,24 @@ fn retiring_encoders_hold_physical_slots_across_openers() {
     let bus = PictureBus::Program;
     // The router may have forgotten every key while a reaper or a driver is
     // still holding these workers. A format replacement overlaps them too.
-    let mut retiring: Vec<_> = (0..DEFAULT_MAX_ENCODERS)
-        .map(|_| open(0, &bus).unwrap())
-        .collect();
-    assert!(reset(&settings, &bus).is_err());
-    drop(retiring.pop());
+    let mut retiring: Vec<_> = (0..OVERLAP).map(|_| open(0, &bus).unwrap()).collect();
+    assert_eq!(gate.occupied(), OVERLAP);
+    // A retiring codec stays charged, and it does not refuse the next open.
+    // The GPU encoder check is the capacity decision, not this count.
+    let replacement = reset(&settings, &bus).unwrap();
+    assert_eq!(gate.occupied(), OVERLAP + 1);
     let invalid = ReformatSettings {
         codec_name: "no_such_encoder".into(),
         ..settings.clone()
     };
     assert!(reset(&invalid, &bus).is_err());
-    let replacement = reset(&settings, &bus).unwrap();
-    assert!(open(0, &bus).is_err());
+    assert_eq!(gate.occupied(), OVERLAP + 1, "a failed open drops its slot");
+    drop(retiring.pop());
+    assert_eq!(gate.occupied(), OVERLAP);
     drop(replacement);
+    assert_eq!(gate.occupied(), OVERLAP - 1);
     let _next = open(0, &bus).unwrap();
+    assert_eq!(gate.occupied(), OVERLAP);
 }
 
 /// Shared only by the serial routing-open thread. Neither the output clock
@@ -10036,19 +10054,29 @@ impl Drop for EncoderSlot {
 }
 
 impl LiveEncoderGate {
-    fn reserve(&self, config: &EncodeConfig) -> Result<EncoderSlot, String> {
+    #[cfg(test)]
+    fn occupied(&self) -> usize {
+        self.occupied.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    // The `Result` is a full GPU. A build without `gpu` cannot return that
+    // error, but both builds share this signature.
+    #[cfg_attr(not(feature = "gpu"), allow(clippy::unnecessary_wraps))]
+    fn reserve(
+        &self,
+        config: &EncodeConfig,
+    ) -> Result<EncoderSlot, crate::output_routing::OpenError> {
         use std::sync::atomic::Ordering;
         let previous = self.occupied.fetch_add(1, Ordering::AcqRel);
         let slot = EncoderSlot(Arc::clone(&self.occupied));
-        if previous >= crate::output_routing::DEFAULT_MAX_ENCODERS {
-            return Err("dynamic encoder capacity still occupied".to_owned());
-        }
+        let _ = previous;
         #[cfg(feature = "gpu")]
         if config.codec_name.ends_with("_nvenc") {
-            let island = self
-                .island
-                .as_ref()
-                .ok_or_else(|| "NVENC: no admitted island for a live open".to_owned())?;
+            let island = self.island.as_ref().ok_or_else(|| {
+                crate::output_routing::OpenError::Failed(
+                    "NVENC: no admitted island for a live open".to_owned(),
+                )
+            })?;
             let source = self
                 .source
                 .get_or_init(crate::system_metrics::default_load_source);
@@ -10065,7 +10093,7 @@ fn check_live_encoder(
     cfg: &EncodeConfig,
     island: &LiveIsland,
     source: &dyn multiview_hal::LoadSource,
-) -> Result<(), String> {
+) -> Result<(), crate::output_routing::OpenError> {
     if !cfg.codec_name.ends_with("_nvenc") {
         return Ok(());
     }
@@ -10073,19 +10101,27 @@ fn check_live_encoder(
         .poll()
         .into_iter()
         .find(|load| load.device_id == island.device)
-        .ok_or_else(|| "NVENC: admitted device unavailable".to_owned())?;
+        .ok_or_else(|| {
+            crate::output_routing::OpenError::Failed(
+                "NVENC: admitted device unavailable".to_owned(),
+            )
+        })?;
     let ordinal = source
         .device_target(&load.device_id)
         .and_then(|info| info.cuda_ordinal);
     if ordinal.is_none() || ordinal != island.cuda_ordinal || ordinal != cfg.cuda_ordinal {
-        return Err("NVENC: admitted device identity changed".into());
+        return Err(crate::output_routing::OpenError::Failed(
+            "NVENC: admitted device identity changed".into(),
+        ));
     }
     if !crate::placement::live_encode_fits(
         &load,
         multiview_hal::Resolution::new(cfg.width, cfg.height),
         cfg.cadence,
     ) {
-        return Err("NVENC: not enough verified GPU headroom for a live encoder".into());
+        // The GPU encoder check is the capacity decision (ADR-0122). A
+        // missing device or a changed identity above stays a failed open.
+        return Err(crate::output_routing::OpenError::GpuFull);
     }
     Ok(())
 }
@@ -10101,9 +10137,9 @@ fn live_opener(
     gate: LiveEncoderGate,
 ) -> crate::output_routing::BusOpenFn {
     Box::new(move |settings, bus| {
-        let cfg = configs
-            .get(settings)
-            .ok_or_else(|| "unknown rendition settings".to_owned())?;
+        let cfg = configs.get(settings).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("unknown rendition settings".to_owned())
+        })?;
         let slot = gate.reserve(cfg)?;
         let resident = match bus {
             crate::routing_aux::PictureBus::Source(id)
@@ -10137,7 +10173,8 @@ fn live_opener(
         let (encoder, pictures) = match resident {
             Some((encoder, pictures)) => (encoder, Some(Arc::downgrade(&pictures))),
             None => (
-                VideoRenditionEncoder::new(cfg).map_err(|e| e.to_string())?,
+                VideoRenditionEncoder::new(cfg)
+                    .map_err(|e| crate::output_routing::OpenError::classify(&e.to_string()))?,
                 None,
             ),
         };
