@@ -546,6 +546,96 @@ SHELL = es.APP_ID + '/.link.ShellActivity'
 RESUME_ACTION = 'studio.conspect.cast.tv.live.RESUME'
 
 
+LIVE_ACTIVITY = es.APP_ID + '/.live.ui.LiveActivity'
+CRASH = re.compile(r'(keeps stopping|isn.t responding|has stopped|Application Not Responding|mCurrentFocus=Window\{[^}]*Application Error)', re.I)
+
+
+def resumed_activity(sh) -> str:
+    """`pkg/.Activity` of the resumed activity, or ''. API 29+ prints topResumedActivity; older mResumedActivity."""
+    text = sh('dumpsys', 'activity', 'activities')
+    m = re.search(r'(?:topResumedActivity|mResumedActivity|ResumedActivity)[:=][^\n]*?\s([\w.]+/[\w.$]+)', text)
+    return m.group(1) if m else ''
+
+
+def screen_state(sh, expect: str | None, pid_at_launch: str | None) -> dict:
+    """Pure over the shell: what is on screen, judged. FAILED when a crash/ANR dialog has focus, the resumed activity
+    is not [expect] (when given), or the app's pid changed since launch (a crash restarted it)."""
+    focus = sh('dumpsys', 'window', 'windows')
+    focused = next((l.strip() for l in focus.splitlines() if 'mCurrentFocus' in l), '')
+    resumed = resumed_activity(sh)
+    pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+    why = []
+    if CRASH.search(focused) or 'Application Error' in focused or 'Not Responding' in focused:
+        why.append('crash or ANR dialog has focus')
+    if expect and resumed != expect:
+        why.append(f'resumed activity is {resumed or "none"}, not {expect}')
+    if pid_at_launch and pid != pid_at_launch:
+        why.append(f'app pid changed ({pid_at_launch} -> {pid or "none"})')
+    return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:])
+
+
+def fatal_lines(log: str) -> list[str]:
+    """FATAL EXCEPTION blocks (first lines) and ANRs from a logcat dump, redacted and bounded."""
+    out = []
+    lines = log.splitlines()
+    for i, l in enumerate(lines):
+        if 'FATAL EXCEPTION' in l or 'ANR in ' + es.APP_ID in l:
+            out += [redact(x)[-240:] for x in lines[i:i + 6]]
+    return out[:60]
+
+
+def leg_logcat(device, name: str, logs: Path) -> list[str]:
+    """This leg's logcat since its own `logcat -c`: crashes, activity manager and our tags. Returns FATAL lines."""
+    text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', 'AndroidRuntime:E', 'ActivityManager:I', 'ActivityTaskManager:I',
+                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'TestRunner:I', '*:S',
+                      timeout=60).stdout.decode('utf-8', 'replace')
+    (logs / f'logcat-{name}.log').write_text(redact(text))
+    fatal = fatal_lines(text)
+    for line in fatal:
+        print(f'FATAL [{name}]: {line}', file=sys.stderr)
+    return fatal
+
+
+SCREENS = (('shell', es.APP_ID + '/.link.ShellActivity'), ('account', es.APP_ID + '/.live.ui.AccountActivity'),
+           ('live', LIVE_ACTIVITY), ('iso', es.APP_ID + '/.iso.ui.IsoActivity'),
+           ('library', es.APP_ID + '/.iso.library.IsoLibraryActivity'))
+
+
+def open_every_screen(device, logs: Path, sleep=time.sleep) -> dict:
+    """First and fast (lead, after run 51856589238): every screen opened and held 3 s. A crash, an ANR, another
+    activity on top or a changed pid fails the run before any long leg. The account screen may hand off to a browser
+    tab; then the check is no crash and the same pid."""
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    for perm in ('CAMERA', 'RECORD_AUDIO', 'POST_NOTIFICATIONS'):
+        device.raw('shell', 'pm', 'grant', es.APP_ID, 'android.permission.' + perm, timeout=30)
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    sh('logcat', '-c')
+    rows = {}
+    for name, activity in SCREENS:
+        sh('am', 'force-stop', es.APP_ID)
+        if name == 'live':
+            sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
+        else:
+            sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'open', '--es', 'screen', name, t=60)
+        sleep(1)
+        pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+        sleep(3)
+        row = screen_state(sh, None if name == 'account' else activity, pid or None)
+        if not pid:
+            row['why'].append('app not running after open'); row['state'] = 'FAILED'
+        rows[name] = row
+        print(f"screen open {name}: {row['state']} {' '.join(row['why'])}", file=sys.stderr)
+    sh('am', 'force-stop', es.APP_ID)
+    fatal = leg_logcat(device, 'screens-open', logs)
+    bad = [f"{n}: {'; '.join(r['why'])}" for n, r in rows.items() if r['state'] != 'OK']
+    if fatal:
+        bad.append('FATAL EXCEPTION in logcat: ' + fatal[0])
+    (logs / 'screens-open.json').write_text(json.dumps(dict(rows=rows, fatal=fatal), indent=1))
+    if bad:
+        raise cc.fail('screen open check: ' + ' | '.join(bad))
+    return rows
+
+
 def lab_logs(device) -> str:
     return device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveAlert:I', 'LiveLab:I', 'ActivityManager:I',
                       timeout=30).stdout.decode('utf-8', 'replace')
@@ -585,15 +675,22 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
     out.mkdir(parents=True, exist_ok=True)
     sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
     shots = {}
+    launched = {'pid': None}
 
-    def shot(name):
+    def shot(name, expect=LIVE_ACTIVITY):
+        # Judged before the picture is kept (lead: a crash dialog was reported as a fine screenshot): the live screen
+        # must be the resumed activity, with no crash or ANR dialog and the pid it was opened with.
+        try:
+            state = screen_state(sh, expect, launched['pid'])
+        except Exception as exc:
+            state = dict(state='FAILED', why=[f'state check {type(exc).__name__}'])
         try:
             data = cc.screencap(device)
             (out / f'{name}.png').write_bytes(data)
             w, h, _ = cc.png_stats(data)
-            shots[name] = dict(file=f'screens/{name}.png', width=w, height=h)
-        except Exception as exc:  # evidence only: record why
-            shots[name] = dict(error=type(exc).__name__)
+            shots[name] = dict(file=f'screens/{name}.png', width=w, height=h, **state)
+        except Exception as exc:  # the capture itself failed: record why, and the state
+            shots[name] = dict(error=type(exc).__name__, **state)
 
     def clear_outcome():
         # Each state shot starts without an earlier round's outcome note; the note itself has its own shot.
@@ -604,6 +701,7 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             clear_outcome()
         sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
         sleep(wait)
+        launched['pid'] = (sh('pidof', es.APP_ID).strip().split() or [None])[0]
 
     def start(base, real):
         sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', base,
@@ -621,6 +719,7 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             shots[name] = dict(error=type(exc).__name__)
 
     sh('am', 'force-stop', es.APP_ID)
+    sh('logcat', '-c')
     sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
     # Preview ready: the emulated camera's moving scene before Go live.
     screen(6)
@@ -712,13 +811,15 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         sleep(6)
         sh('cmd', 'statusbar', 'expand-notifications')
         sleep(2)
-        shot('live-interrupted')
+        shot('live-interrupted', expect=None)  # the shade over the launcher; the app was killed on purpose
+        launched['pid'] = None
         sh('cmd', 'statusbar', 'collapse')
     step('live-interrupted', interrupted)
     # Recording and sending: NOT captured. The live rig does not record an ISO yet (#1070 priority 3); a REC chip
     # here would claim a recording that does not exist.
     shots['live-recording-sending'] = dict(skipped='the live rig records no ISO yet')
     stop()
+    shots['fatal'] = leg_logcat(device, 'screens', out.parent)
     return shots
 
 
@@ -922,6 +1023,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000), started_ms=started_ms))
         print(f'background event t={at}s {label} exit={codes}', file=sys.stderr)
     worker.join(timeout=bg_seconds(events) + 240)
+    leg_log(device, 'background', logs)
     out = result.get('out', '')
     (logs / 'background-instrumentation.log').write_text(redact(out))
     verdict = bg_verdict(out, events, NET_LOSS_S)
@@ -976,6 +1078,17 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     return verdict
 
 
+def leg_log(device, name: str, logs: Path) -> list[str]:
+    """Per-leg logcat (then cleared for the next leg); never raises: a fake device in tests has no logcat."""
+    try:
+        fatal = leg_logcat(device, name, logs)
+        device.raw('shell', 'logcat', '-c', timeout=30)
+        return fatal
+    except Exception as exc:
+        print(f'logcat [{name}]: {type(exc).__name__}', file=sys.stderr)
+        return []
+
+
 def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settle: float = 2.0, background=None,
              renew_refill: Path | None = None) -> tuple:
     """Play then publish on one booted device. Publish runs whatever play did, and both results are reported;
@@ -984,6 +1097,7 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
     failures, play, publish, summary = [], None, None, None
     fingerprint, tickets = start()
     play_out = run_instrument(device, 'play', fingerprint, tickets[:6])
+    leg_log(device, 'play', logs)
     (logs / 'play-instrumentation.log').write_text(redact(play_out))
     print('play stages:', stages(play_out, 'moq_play_stage'), file=sys.stderr)
     for line in diagnostics(play_out):
@@ -997,6 +1111,7 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
     if renew_refill is not None:
         with RefillForwarder(device, renew_refill):
             renew_out = run_instrument(device, 'renew', fingerprint, [])
+        leg_log(device, 'renew', logs)
         (logs / 'renew-instrumentation.log').write_text(redact(renew_out))
         for line in re.findall(r'moq_renew[a-z_]*=[^\r\n]*', renew_out):
             print('renew: ' + line, file=sys.stderr)
@@ -1007,6 +1122,7 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
             failures.append(f'renew: {exc}')
     # Publish needs no ticket (`probe-publish=1`), so the same probe serves it even after a long play leg.
     publish_out = run_instrument(device, 'publish', fingerprint, [])
+    leg_log(device, 'publish', logs)
     (logs / 'publish-instrumentation.log').write_text(redact(publish_out))
     print('publish stages:', stages(publish_out, 'moq_publish_stage'), file=sys.stderr)
     try:
@@ -1061,6 +1177,8 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
         cs.install(device, cs.DEBUG_APK, app['debug_sha256'])
         if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
             raise cc.fail('instrumentation install failed')
+        device.shell('logcat', '-c')
+        open_every_screen(device, logs)
         device.shell('logcat', '-c')
         play, publish, summary = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs,
                                           background=lambda fp: run_background_with(device, fp, logs, probe, receiver, work),
@@ -1177,6 +1295,7 @@ def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Pa
             codes = [device.raw('shell', *c, timeout=30).returncode for c in cmds]
             done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000)))
         worker.join(timeout=COMBINED_S + 240)
+    leg_log(device, 'combined', logs)
     out = result.get('out', '')
     (logs / 'combined-instrumentation.log').write_text(redact(out))
     iso_result = None
@@ -1209,9 +1328,11 @@ def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dic
     if receiver is None:
         return run_background(device, fingerprint, logs, receiver_text=probe.text)
     receiver.start(work)
-    screens_first(device, receiver, logs)
+    shots = screens_first(device, receiver, logs)
     # The combined round runs whatever the background leg does, and both are reported.
     failures, bg = [], None
+    if shots.get('failed'):
+        failures.append('live screens: ' + ' | '.join(shots['failed']))
     try:
         bg = run_background(device, fingerprint, logs, receiver=receiver)
     except es.Fail as exc:
@@ -1235,7 +1356,22 @@ def screens_first(device, receiver, logs: Path) -> dict:
         shots = dict(error=type(exc).__name__)
     print('live screens: ' + json.dumps(shots), file=sys.stderr)
     (logs / 'screens.json').write_text(json.dumps(shots, indent=1))
+    failed = screens_failed(shots)
+    for f in failed:
+        print('live screens FAILED: ' + f, file=sys.stderr)
+    shots['failed'] = failed
     return shots
+
+
+def screens_failed(shots: dict) -> list[str]:
+    """Pure: the screenshot states that fail the run (a crash, an ANR, another app on top, a restarted process)."""
+    bad = [f"{n}: {'; '.join(v.get('why') or [])}" for n, v in shots.items()
+           if isinstance(v, dict) and v.get('state') == 'FAILED']
+    if shots.get('error'):
+        bad.append(f"screens leg raised {shots['error']}")
+    if shots.get('fatal'):
+        bad.append('FATAL EXCEPTION: ' + shots['fatal'][0])
+    return bad
 
 
 def run(binary: Path, out: Path, receiver_binary: Path | None = None) -> None:

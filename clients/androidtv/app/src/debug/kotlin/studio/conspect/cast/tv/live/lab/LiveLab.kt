@@ -70,6 +70,19 @@ class LiveLabActivity : Activity() {
                     .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, "Lab studio"))
                 Log.i(TAG, "op=screen")
             }
+            // The activity-open check (lead, after run 51856589238): each screen opened once from a debug entry, so a
+            // crash on open fails the run in under a minute. Only the app's own screens, by fixed name.
+            "open" -> {
+                val target = when (i.getStringExtra("screen")) {
+                    "iso" -> studio.conspect.cast.tv.iso.ui.IsoActivity::class.java
+                    "library" -> studio.conspect.cast.tv.iso.library.IsoLibraryActivity::class.java
+                    "account" -> studio.conspect.cast.tv.live.ui.AccountActivity::class.java
+                    "shell" -> studio.conspect.cast.tv.link.ShellActivity::class.java
+                    else -> null
+                }
+                target?.let { startActivity(Intent(this, it)) }
+                Log.i(TAG, "op=open screen=${i.getStringExtra("screen")} started=${target != null}")
+            }
             "mute" -> { startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_TOGGLE_MUTE)); Log.i(TAG, "op=mute") }
             "start" -> {
                 val cfg = JSONObject().put("receiver", i.getStringExtra("receiver")).put("source", i.getStringExtra("source"))
