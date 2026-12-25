@@ -17,7 +17,8 @@ internal data class DeviceFacts(
 internal class DeviceGovernor(private val upHoldMs: Long = 60_000) {
     var step = DeviceStep.FULL
         private set
-    private var betterSinceMs: Long? = null
+    /** For each step: since when the target has stayed at or below it (null while the target is above it). */
+    private val atOrBelowSince = arrayOfNulls<Long>(DeviceStep.entries.size)
 
     fun target(f: DeviceFacts): DeviceStep {
         val heat = when (f.thermal ?: 0) {
@@ -37,16 +38,17 @@ internal class DeviceGovernor(private val upHoldMs: Long = 60_000) {
         return maxOf(heat, battery)
     }
 
-    /** Returns the step to apply now. */
+    /**
+     * Returns the step to apply now. Down: at once. Up: straight to the lowest step whose condition has held for
+     * [upHoldMs]. The clock for each level starts when its own cause cleared, so a ladder of causes recovers
+     * [upHoldMs] after the last one clears, not one rung per [upHoldMs].
+     */
     fun update(f: DeviceFacts, nowMs: Long): DeviceStep {
         val t = target(f)
-        when {
-            t > step -> { step = t; betterSinceMs = null }
-            t < step -> {
-                val since = betterSinceMs ?: nowMs.also { betterSinceMs = it }
-                if (nowMs - since >= upHoldMs) { step = DeviceStep.entries[step.ordinal - 1]; betterSinceMs = if (t < step) nowMs else null }
-            }
-            else -> betterSinceMs = null
+        for (l in DeviceStep.entries) atOrBelowSince[l.ordinal] = if (t <= l) atOrBelowSince[l.ordinal] ?: nowMs else null
+        step = when {
+            t >= step -> t
+            else -> DeviceStep.entries.first { l -> l >= t && (l == step || nowMs - atOrBelowSince[l.ordinal]!! >= upHoldMs) }
         }
         return step
     }
