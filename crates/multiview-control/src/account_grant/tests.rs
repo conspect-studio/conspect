@@ -816,12 +816,23 @@ fn sessions_and_revokes_survive_a_restart_with_hashes_only() {
     assert_eq!(r.sweep_at(now(), Instant::now() + REDIAL_GRACE), 1);
 }
 
+/// Was `a_corrupt_store_refuses_to_start`: decision D1 replaced "refuse to
+/// start" (grants OFF for every phone until an operator deletes the file)
+/// with keep-aside plus a strict, untrusting start. What stays: a damaged
+/// store never silently restores sessions and never redeems on trust.
 #[test]
-fn a_corrupt_store_refuses_to_start() {
+fn a_corrupt_store_starts_untrusting_and_keeps_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("account-sessions.json");
     std::fs::write(&path, "{not json").unwrap();
-    assert!(AccountGrants::persistent(trust(), path).is_err());
+    let r = AccountGrants::persistent(trust(), path.clone()).unwrap();
+    assert!(r.sessions().is_empty());
+    assert_eq!(r.store_status().restored_from, StoreSource::Empty);
+    assert!(!path.exists(), "moved aside, not overwritten");
+    assert_eq!(
+        r.redeem(&sign(&claims()), now()).err(),
+        Some(AccountReject::Unavailable)
+    );
 }
 
 #[test]
