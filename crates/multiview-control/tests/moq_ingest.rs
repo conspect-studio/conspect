@@ -483,6 +483,10 @@ async fn tickets_are_single_use_and_token_query_is_refused() {
         call(&door.router, "POST", &path, Some("wrong")).await.0,
         StatusCode::FORBIDDEN
     );
+    // Another source's static token is no credential for `nope`: 403, the
+    // same as a wrong token on a known source (security delta 3). The 404
+    // for an authenticated caller is pinned in
+    // `an_unauthenticated_caller_cannot_tell_which_sources_exist`.
     assert_eq!(
         call(
             &door.router,
@@ -492,7 +496,7 @@ async fn tickets_are_single_use_and_token_query_is_refused() {
         )
         .await
         .0,
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
 }
 
