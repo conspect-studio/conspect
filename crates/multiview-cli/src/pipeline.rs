@@ -2913,6 +2913,11 @@ pub struct Pipeline {
     /// `webrtc-native`.
     #[cfg(feature = "webrtc-native")]
     egress_registry: crate::webrtc_outputs::EgressRegistry,
+    /// Each `webrtc` / `whip_push` output's egress sink, by output id: an
+    /// output declaring `exclude` gets its mix-minus return as Opus pushed
+    /// here (#1070 follow-up 2), next to the video its runner pushes.
+    #[cfg(feature = "webrtc-native")]
+    egress_sinks: std::collections::HashMap<String, multiview_webrtc::egress::EgressSink>,
     /// Per-source last-good **audio** stores (AUD-2), keyed by source id. Shared
     /// (`Arc`) between each source's audio decode thread (writer) and the
     /// [`ProgramBus`](multiview_audio::program::ProgramBus) the bake consumer
@@ -4449,6 +4454,8 @@ impl Pipeline {
             webrtc_registry,
             #[cfg(feature = "webrtc-native")]
             egress_registry,
+            #[cfg(feature = "webrtc-native")]
+            egress_sinks,
             audio_stores,
             player_aliases,
             audio_routing: config.audio.clone(),
@@ -5102,6 +5109,8 @@ impl Pipeline {
                 convert_hook: self.convert_hook.clone(),
                 lane_taps: output_lanes::ProgramTaps::default(),
                 return_previews: Vec::new(),
+                #[cfg(feature = "webrtc-native")]
+                webrtc_returns: Vec::new(),
                 subtitles: Box::new(
                     self.subtitle_run(subtitle_stores)
                         .with_tick_cell(subtitle_tick),
@@ -7124,6 +7133,29 @@ impl Pipeline {
             *std::mem::take(&mut self.lane_hooks),
         );
         consumer_routing.return_previews = return_previews;
+        // #1070 follow-up 2: a WebRTC output naming a set hears that return
+        // as Opus on its own egress feed (it carries no AAC stage).
+        #[cfg(feature = "webrtc-native")]
+        {
+            let mut pumps = Vec::new();
+            for (id, set) in &self.output_return_ids {
+                let set = bus_exclusion_set(set.as_deref(), &self.player_aliases);
+                let (Some(set), Some(sink)) = (set, self.egress_sinks.get(id)) else {
+                    continue;
+                };
+                let Some(index) = return_sets.iter().position(|s| *s == set) else {
+                    continue;
+                };
+                let (pump, _thread) =
+                    crate::webrtc_return_audio::spawn_return_egress(id, index, sink.clone())
+                        .map_err(|e| PipelineError::Output {
+                            kind: "encode-audio",
+                            reason: format!("webrtc return pump for {id}: {e}"),
+                        })?;
+                pumps.push(pump);
+            }
+            consumer_routing.webrtc_returns = pumps;
+        }
         let prepared_lanes = lanes.map(|(prepared, taps)| {
             consumer_routing.lane_taps = taps;
             let links = prepared.push_links();
@@ -9639,6 +9671,10 @@ struct ConsumerRouting {
     /// The WHEP fallback's mix-minus return taps (#1070), in return order.
     /// Empty = no return or no WHEP egress: nothing is pushed.
     return_previews: Vec<crate::preview::ProgramAudioSlot>,
+    /// The `webrtc` / `whip_push` outputs' mix-minus return pumps (#1070
+    /// follow-up 2). Empty = none declared: no work.
+    #[cfg(feature = "webrtc-native")]
+    webrtc_returns: Vec<crate::webrtc_return_audio::ReturnEgress>,
     /// The subtitle-slot cue sampler (slice F #345), ticked once per item.
     /// Boxed for `clippy::large_futures`, like the router.
     subtitles: Box<crate::subtitle_slots::SubtitleRun>,
@@ -10866,6 +10902,8 @@ fn consumer_main<D: WindowDelivery>(
         convert_hook,
         lane_taps,
         return_previews,
+        #[cfg(feature = "webrtc-native")]
+        mut webrtc_returns,
         mut subtitles,
         subtitle_exit,
     } = routing;
@@ -11523,6 +11561,12 @@ fn consumer_main<D: WindowDelivery>(
                     .ok_or_else(|| PipelineError::Engine("audio return bus missing".to_owned()))?;
                 #[cfg(not(feature = "overlay"))]
                 let return_bus = &mut *bus;
+                // The returns' first frame on the output timeline: the bus
+                // has advanced through this tick, catch-up included.
+                #[cfg(feature = "webrtc-native")]
+                let return_start = return_bus
+                    .position_at(item.tick_index.saturating_add(1))
+                    .saturating_sub(i64::try_from(block.frame_count()).unwrap_or(i64::MAX));
                 return_bus
                     .take_returns(block.frame_count())
                     .into_iter()
@@ -11534,6 +11578,17 @@ fn consumer_main<D: WindowDelivery>(
                             None => mixed,
                         };
                         let interleaved = block.interleaved().to_vec();
+                        // A WebRTC return output hears it as Opus (bounded
+                        // try_send; a behind pump drops, inv #10).
+                        #[cfg(feature = "webrtc-native")]
+                        if block.frame_count() > 0 {
+                            for pump in webrtc_returns
+                                .iter_mut()
+                                .filter(|p| p.return_index() == index)
+                            {
+                                pump.offer(return_start, block.clone());
+                            }
+                        }
                         // The WHEP fallback hears this exact return block
                         // (bounded drop-oldest; inv #10).
                         if let Some(slot) = return_previews.get(index) {

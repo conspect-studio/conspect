@@ -278,20 +278,15 @@ fn slots_audio_cannot_reach_an_excluded_track() {
     );
 }
 
-/// Review F5 (#1070): only outputs whose programme audio is the encoded
-/// programme slot can carry a return. `webrtc` / `whip_push` carry no audio
-/// stream yet, and NDI, AES67 and a display head take the programme PCM
+/// Review F5 (#1070): NDI, AES67 and a display head take the programme PCM
 /// directly, so `exclude` there would deliver the excluded source: refused.
 #[test]
 fn rejects_exclude_on_an_output_that_cannot_carry_a_return() {
     let audio = "[outputs.audio]\nmode = \"program\"\nexclude = [\"phone_a\"]";
     for (kind, fields) in [
-        ("webrtc", "label = \"w\"\ncodec = \"h264\""),
-        (
-            "whip_push",
-            "url = \"https://example.invalid/whip\"\ncodec = \"h264\"",
-        ),
         ("aes67", "label = \"a\"\nmulticast = \"[ff3e::1]:5004\""),
+        ("ndi", "name = \"Return\""),
+        ("display", "connector = \"HDMI-A-1\""),
     ] {
         let mut text = doc(&[]);
         write!(
@@ -304,4 +299,27 @@ fn rejects_exclude_on_an_output_that_cannot_carry_a_return() {
     // The muxed kinds still accept it.
     let config = MultiviewConfig::load_from_toml(&doc(&[output("r", audio)])).unwrap();
     config.validate().unwrap();
+}
+
+/// Follow-up 2: a WebRTC output carries its return as Opus on its WHEP / WHIP
+/// session, so `exclude` is accepted there.
+#[test]
+fn a_webrtc_or_whip_push_output_carries_a_return() {
+    let audio = "[outputs.audio]\nmode = \"program\"\nexclude = [\"phone_a\"]";
+    for (kind, fields) in [
+        ("webrtc", "label = \"w\"\ncodec = \"h264\""),
+        (
+            "whip_push",
+            "url = \"https://example.invalid/whip\"\ncodec = \"h264\"",
+        ),
+    ] {
+        let mut text = doc(&[]);
+        write!(
+            text,
+            "[[outputs]]\nid = \"r\"\nkind = \"{kind}\"\n{fields}\n{audio}\n"
+        )
+        .unwrap();
+        let config = MultiviewConfig::load_from_toml(&text).unwrap();
+        config.validate().unwrap();
+    }
 }

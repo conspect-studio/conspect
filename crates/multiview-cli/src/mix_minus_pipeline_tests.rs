@@ -820,3 +820,141 @@ fn takes_on_a_return_output_never_deliver_its_excluded_source_in_any_frame() {
         }
     });
 }
+
+/// #1070 follow-up 2: a `webrtc` output declaring `exclude` carries its
+/// return as Opus on its own egress feed (what `POST /api/v1/whep/{id}`
+/// serves), next to its video. Through the real pipeline: the feed's audio
+/// samples are Opus-decoded in RTP-timestamp order and measured per tone; the
+/// stamps sit on the output's 48 kHz timeline (one 20 ms step apart), and a
+/// plain `webrtc` output beside it stays video-only as before.
+/// Per output: its audio samples (RTP stamp, Opus frame) and video count.
+#[cfg(feature = "webrtc-native")]
+type Drained = (Vec<(u32, Vec<u8>)>, usize);
+
+#[cfg(feature = "webrtc-native")]
+#[test]
+fn a_webrtc_return_output_carries_its_return_as_opus_on_its_egress_feed() {
+    const RTC_TICKS: u64 = 125;
+    let mut text = config();
+    text.push_str(
+        "[[outputs]]\nid = \"rtc_a\"\nkind = \"webrtc\"\nlabel = \"rtc a\"\ncodec = \"h264\"\n\
+         [outputs.audio]\nmode = \"program\"\nexclude = [\"phone_a\"]\n\
+         [[outputs]]\nid = \"rtc_plain\"\nkind = \"webrtc\"\nlabel = \"rtc plain\"\ncodec = \"h264\"\n",
+    );
+    let config = MultiviewConfig::load_from_toml(&text).unwrap();
+    let mut pipeline = Pipeline::build(&config).unwrap();
+    pipeline.enable_program_audio();
+    pipeline.set_test_audio_store("phone_a", tone_store(A_HZ));
+    pipeline.set_test_audio_store("phone_b", tone_store(B_HZ));
+    pipeline.set_test_audio_store("studio", tone_store(C_HZ));
+    let feeds: BTreeMap<String, multiview_webrtc::egress::EgressFeed> = pipeline
+        .egress_registry()
+        .entries()
+        .into_iter()
+        .map(|(id, entry)| (id, entry.feed))
+        .collect();
+    assert_eq!(feeds.len(), 2);
+    // Drain like the WHEP driver: the feed is bounded drop-oldest.
+    let stop = Arc::new(AtomicBool::new(false));
+    let drainer = {
+        let (feeds, stop) = (feeds.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut got: BTreeMap<String, Drained> = BTreeMap::new();
+            loop {
+                let done = stop.load(Ordering::Acquire);
+                for (id, feed) in &feeds {
+                    let entry = got.entry(id.clone()).or_default();
+                    while let Some(sample) = feed.pop() {
+                        match sample.media {
+                            multiview_webrtc::egress::EgressMedia::Audio => {
+                                entry.0.push((sample.rtp_timestamp, sample.data));
+                            }
+                            _ => entry.1 += 1,
+                        }
+                    }
+                }
+                if done {
+                    return got;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    // The four HLS outputs run as fakes; the two webrtc outputs run their
+    // real egress runners (the cast seam keeps real runners past the fakes).
+    let runners: Vec<TestSinkRunner> = (0..4)
+        .map(|_| -> TestSinkRunner {
+            Box::new(|rx: Receiver<EncodedPacket>| {
+                let mut frames = 0;
+                while rx.recv().is_ok() {
+                    frames += 1;
+                }
+                TestSinkOutcome { frames }
+            })
+        })
+        .collect();
+    let clock = Arc::new(ManualTimeSource::new());
+    let driver_clock = Arc::clone(&clock);
+    let stop_clock = Arc::clone(&stop);
+    let ticker = std::thread::spawn(move || {
+        while !stop_clock.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(40));
+            driver_clock.advance(Duration::from_millis(40));
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let time: Arc<dyn TimeSource> = clock;
+    let result = runtime
+        .block_on(pipeline.drive_streaming_with_cast_for_test(
+            StreamTestParams {
+                time,
+                pacer: CooperativePacer,
+                max_ticks: Some(RTC_TICKS),
+                policy: SendPolicy::BlockForExact,
+                runners,
+                hot_tick_observer: None,
+                consumer_fault_after_ticks: None,
+                shed_at_tick: None,
+            },
+            &StopSignal::new(),
+        ))
+        .expect("drive streaming");
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::Release);
+    ticker.join().unwrap();
+    let got = drainer.join().unwrap();
+    assert_eq!(result.report.frames, RTC_TICKS);
+    let (plain_audio, plain_video) = &got["rtc_plain"];
+    assert!(
+        plain_audio.is_empty(),
+        "a plain webrtc output stays video-only"
+    );
+    assert!(*plain_video > 0);
+    let (audio, video) = &got["rtc_a"];
+    assert!(*video > 0, "the return output still carries its video");
+    // 5 s of 20 ms frames, less the encoder lookahead.
+    assert!(audio.len() > 200, "{} audio samples", audio.len());
+    for pair in audio.windows(2) {
+        assert_eq!(
+            pair[1].0.wrapping_sub(pair[0].0),
+            960,
+            "contiguous 20 ms Opus frames on the 48 kHz timeline"
+        );
+    }
+    let mut decoder =
+        multiview_ffmpeg::OpusDecoder::new(multiview_core::time::Rational::new(1, 48_000)).unwrap();
+    let mut left = Vec::new();
+    for (stamp, data) in audio {
+        decoder.push(data, Some(i64::from(*stamp))).unwrap();
+        while let Some(block) = decoder.receive_block().unwrap() {
+            left.extend(block.interleaved.chunks(2).map(|c| f64::from(c[0])));
+        }
+    }
+    let span = &left[RATE as usize..3 * RATE as usize];
+    let l = [A_HZ, B_HZ, C_HZ, D_HZ].map(|hz| goertzel(span, hz));
+    let (a, b, c, d) = (0, 1, 2, 3);
+    check("webrtc rtc_a", 1, l, &[b, c], &[a, d]);
+}

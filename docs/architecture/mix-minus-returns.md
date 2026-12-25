@@ -107,6 +107,23 @@ and opens one Opus encoder per return only while a session hears it. An
 `Output(id)` session whose output declares `exclude` hears that return.
 Programme sessions are unchanged.
 
+**WebRTC programme outputs (`webrtc`, `whip_push`).** These outputs carry no
+AAC stage, so a return reaches them as Opus. For each such output that names a
+set, the run spawns one pump thread (`webrtc_return_audio`). The bake consumer
+hands it the same post-loudnorm return block, together with the block's
+first output-timeline frame, through a bounded `try_send` of 16 blocks. A full
+queue drops the block. The pump Opus-encodes the block and pushes
+`EgressMedia::Audio` samples onto that output's own egress sink, next to the
+video its runner pushes. As a result, `POST /api/v1/whep/{id}` and the WHIP
+push both carry the return.
+
+The RTP timestamp is the bus sample position, a pure function of the tick
+counter, plus the Opus PTS within a contiguous run. It therefore shares its
+origin with the video's 90 kHz stamps. After a dropped block, the encoder
+restarts at the next block's position instead of sliding. A `webrtc` output
+without `exclude` is unchanged: it carries video only. NDI, AES67 and display
+outputs still refuse `exclude`, because they read the programme PCM directly.
+
 ## Invariants
 
 - #1: no new work on the output clock; the mix stays on the bake consumer,
@@ -126,7 +143,7 @@ Programme sessions are unchanged.
 A live config edit that adds or removes an `exclude` is a restart, like a new
 bit-rate stage. A `media_player` alias in `exclude` is resolved to its player
 channel at run start only. `webrtc`/`whip_push` programme outputs still carry
-no audio stream (unchanged; separate gap). A `WhepScope::Program` session
+no programme audio stream unless they declare `exclude` (separate gap). A `WhepScope::Program` session
 always hears the programme, never a return. The WHEP preview's picture is the
 programme canvas for every output scope (unchanged); only its audio is the
 return. The WHEP tests prove the tap and Opus boundary plus the provider's
