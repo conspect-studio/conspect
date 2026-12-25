@@ -2875,6 +2875,9 @@ const MAX_OPEN_AUDIO_GROUPS: usize = 32;
 const MAX_OPEN_VIDEO_GROUPS: usize = 8;
 /// Units per track waiting for an earlier group.
 const MAX_HELD_UNITS: usize = 512;
+/// The longest a session's first release waits for an earlier group than
+/// the first one seen (streams of one burst arrive within milliseconds).
+const START_HOLD: Duration = Duration::from_millis(30);
 /// Bytes a session's video track may hold between the transport and the
 /// ring: frames being read, queued to the sequencer, or waiting for an
 /// earlier group. A reader takes a frame's bytes before reading it and the
@@ -3019,6 +3022,16 @@ struct Sequencer {
     next: Option<u64>,
     groups: std::collections::BTreeMap<u64, Pending>,
     held: usize,
+    /// When the first group arrived, until the start is committed. The
+    /// first groups of a session arrive in any order (a burst written at
+    /// once is as many parallel streams), so the start is the lowest group
+    /// seen, not the first: group 0 starts at once (nothing precedes it), a
+    /// later first group (a subscription joining mid-track) waits at most
+    /// [`START_HOLD`] for earlier ones. Never the whole budget: the live
+    /// placer anchors the first audio at the bus cursor plus its lead when
+    /// it is decoded, so a longer hold would become a lasting A/V offset.
+    starting: Option<Instant>,
+    started: bool,
 }
 
 impl Sequencer {
@@ -3027,22 +3040,41 @@ impl Sequencer {
             next: None,
             groups: std::collections::BTreeMap::new(),
             held: 0,
+            starting: None,
+            started: false,
         }
     }
 
     /// Whether `seq` is still wanted (not behind the release point).
     fn wants(&self, seq: u64) -> bool {
-        self.next.is_none_or(|next| seq >= next)
+        !self.started || self.next.is_none_or(|next| seq >= next)
     }
 
     fn entry(&mut self, seq: u64) -> Option<&mut Pending> {
         if !self.wants(seq) {
             return None;
         }
-        if self.next.is_none() {
+        if self.next.is_none_or(|next| !self.started && seq < next) {
             self.next = Some(seq);
         }
+        self.starting.get_or_insert_with(Instant::now);
         Some(self.groups.entry(seq).or_insert_with(Pending::new))
+    }
+
+    /// Commit the start once nothing earlier can still be expected (or the
+    /// bounds are reached). Returns whether releasing may begin.
+    fn start(&mut self, budget: Duration) -> bool {
+        if self.started {
+            return true;
+        }
+        let Some(next) = self.next else {
+            return false;
+        };
+        let over = self.held > MAX_HELD_UNITS || self.groups.len() > MAX_OPEN_AUDIO_GROUPS;
+        let hold = budget.min(START_HOLD);
+        let waited = self.starting.is_some_and(|t| t.elapsed() >= hold);
+        self.started = next == 0 || waited || over;
+        self.started
     }
 
     /// When later groups started waiting on the head, if they are.
@@ -3065,6 +3097,9 @@ impl Sequencer {
         mut out: impl FnMut(u64, Bytes, bool) -> bool,
     ) -> Option<(u64, u64)> {
         let (mut lost_groups, mut lost_units) = (0u64, 0u64);
+        if !self.start(budget) {
+            return self.next.map(|_| (0, 0));
+        }
         loop {
             let next = self.next?;
             let head_done;
@@ -3116,6 +3151,9 @@ impl Sequencer {
 
     /// When the head should be given up on, if it is blocking.
     fn deadline(&self, budget: Duration) -> Option<Instant> {
+        if !self.started {
+            return self.starting.map(|since| since + budget.min(START_HOLD));
+        }
         self.waiting_since().map(|since| since + budget)
     }
 }
@@ -3286,6 +3324,90 @@ mod tests {
         assert_eq!(lost, Some((0, 0)));
         // Once something was released, an earlier group is too late.
         assert!(!seq.wants(1));
+    }
+
+    /// A publisher that never sends group 0 (hostile or odd) cannot hold
+    /// the start for ever: the open-groups bound commits it even with an
+    /// endless budget. After the start, an abandoned gap never re-arms the
+    /// start wait: later groups flow at once and an earlier one stays late.
+    #[test]
+    fn the_bounds_commit_a_start_without_group_zero_and_it_never_rewaits() {
+        let held = Arc::new(tokio::sync::Semaphore::new(4096));
+        let mut seq = Sequencer::new();
+        let forever = Duration::from_secs(3600);
+        let mut out = Vec::new();
+        for s in 1..=u64::try_from(MAX_OPEN_AUDIO_GROUPS).unwrap() + 1 {
+            let pending = seq.entry(s).unwrap();
+            pending
+                .units
+                .push_back((s, Bytes::new(), held.clone().try_acquire_owned().unwrap()));
+            pending.ended = true;
+            seq.release(forever, |p, _, _| {
+                out.push(p);
+                true
+            });
+        }
+        assert_eq!(out.first(), Some(&1), "the bound committed the start");
+        assert_eq!(out.len(), MAX_OPEN_AUDIO_GROUPS + 1);
+        // A gap (group 40 missing), then 41 is abandoned past the budget.
+        let next = u64::try_from(MAX_OPEN_AUDIO_GROUPS).unwrap() + 2;
+        let pending = seq.entry(next + 1).unwrap();
+        pending.units.push_back((
+            next + 1,
+            Bytes::new(),
+            held.clone().try_acquire_owned().unwrap(),
+        ));
+        pending.ended = true;
+        let lost = seq.release(Duration::ZERO, |p, _, _| {
+            out.push(p);
+            true
+        });
+        assert_eq!(lost, Some((1, 0)), "the missing group is abandoned at once");
+        assert_eq!(out.last(), Some(&(next + 1)));
+        assert!(!seq.wants(next), "the abandoned group stays late");
+        assert!(seq.deadline(forever).is_none(), "no start wait again");
+    }
+
+    /// A subscription joining mid-track (first group > 0) holds its first
+    /// release briefly for an earlier group (never past [`START_HOLD`], so
+    /// the hold cannot become an A/V offset), then starts at the lowest one
+    /// seen.
+    #[test]
+    fn a_mid_track_start_waits_the_budget_for_earlier_groups() {
+        let held = Arc::new(tokio::sync::Semaphore::new(16));
+        let mut seq = Sequencer::new();
+        let mut add = |seq: &mut Sequencer, s: u64| {
+            let pending = seq.entry(s).unwrap();
+            pending
+                .units
+                .push_back((s, Bytes::new(), held.clone().try_acquire_owned().unwrap()));
+            pending.ended = true;
+        };
+        add(&mut seq, 7);
+        let mut out = Vec::new();
+        let long = Duration::from_secs(60);
+        assert_eq!(
+            seq.release(long, |p, _, _| {
+                out.push(p);
+                true
+            }),
+            Some((0, 0))
+        );
+        assert!(out.is_empty(), "held for an earlier group");
+        let hold = seq.deadline(long).expect("the hold has a deadline");
+        assert!(
+            hold <= Instant::now() + START_HOLD,
+            "the start hold is capped, not the budget"
+        );
+        add(&mut seq, 6);
+        assert_eq!(
+            seq.release(Duration::ZERO, |p, _, _| {
+                out.push(p);
+                true
+            }),
+            Some((0, 0))
+        );
+        assert_eq!(out, vec![6, 7]);
     }
 
     fn hub() -> IngestHub {
