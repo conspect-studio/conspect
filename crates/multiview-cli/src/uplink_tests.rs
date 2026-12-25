@@ -622,3 +622,65 @@ fn a_second_owner_of_the_licence_directory_is_detected() {
     drop(first);
     assert!(DirLock::acquire(dir.path()).is_ok(), "released on drop");
 }
+
+/// Decision D2: the uplink does not need the licensing loop. Its own
+/// variables win; each falls back to the licensing one, so every existing
+/// configuration is read exactly as before. The licensing root key and API
+/// token (which the uplink never uses) are not required.
+#[test]
+fn uplink_settings_are_independent_of_the_licensing_loop() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    };
+    // Today's configuration: licensing variables only.
+    let licensing = env(&[
+        ("MULTIVIEW_LICENCE_ORG", "org_1"),
+        ("MULTIVIEW_LICENCE_API", "https://api.example/v0/"),
+        ("MULTIVIEW_LICENCE_MACHINE_ID", "mch_1"),
+        ("MULTIVIEW_LICENCE_BINDING_ID", "bnd_1"),
+        ("MULTIVIEW_LICENCE_ROOT", "root"),
+        ("MULTIVIEW_LICENCE_TOKEN", "secret"),
+    ]);
+    let s = uplink_settings_from(&licensing).unwrap();
+    assert_eq!(
+        (
+            s.api_base.as_str(),
+            s.org_id.as_str(),
+            s.device_id.as_str(),
+            s.binding_id.as_str()
+        ),
+        ("https://api.example/v0", "org_1", "mch_1", "bnd_1")
+    );
+    // Uplink-only: no root key, no token, no licensing loop.
+    let own = env(&[
+        ("MULTIVIEW_UPLINK_ORG", "org_2"),
+        ("MULTIVIEW_UPLINK_API", "https://api.example/v1"),
+        ("MULTIVIEW_UPLINK_BINDING_ID", "bnd_2"),
+        ("MULTIVIEW_LICENCE_MACHINE_ID", "mch_2"),
+        ("MULTIVIEW_LICENCE_ORG", "org_1"),
+    ]);
+    let s = uplink_settings_from(&own).unwrap();
+    assert_eq!(
+        (
+            s.api_base.as_str(),
+            s.org_id.as_str(),
+            s.device_id.as_str(),
+            s.binding_id.as_str()
+        ),
+        ("https://api.example/v1", "org_2", "mch_2", "bnd_2")
+    );
+    assert_eq!(engine_id_from(&own).as_deref(), Some("mch_2"));
+    // Missing a binding: no uplink.
+    let partial = env(&[
+        ("MULTIVIEW_UPLINK_ORG", "org_2"),
+        ("MULTIVIEW_UPLINK_API", "https://api.example/v1"),
+        ("MULTIVIEW_LICENCE_MACHINE_ID", "mch_2"),
+    ]);
+    assert!(uplink_settings_from(&partial).is_none());
+    assert_eq!(engine_id_from(&env(&[])), None);
+}

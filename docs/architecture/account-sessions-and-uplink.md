@@ -12,10 +12,11 @@ of revokes over its uplink.
 | --- | --- |
 | `MULTIVIEW_ACCOUNT_GRANT_KEYS` | Trusted grant keys, `kid:<base64url raw Ed25519 public key>[,…]`. Unset: grants are disabled (a redeem answers 503) and no uplink runs. |
 | `MULTIVIEW_ACCOUNT_GRANT_ISSUER` | Expected `iss` (default `https://api.conspect.studio`). |
-| `MULTIVIEW_UPLINK` | `1` runs the uplink. Needs the licensing settings below. |
+| `MULTIVIEW_UPLINK` | `1` runs the uplink. Needs the settings below. |
+| `MULTIVIEW_UPLINK_ORG`, `MULTIVIEW_UPLINK_API`, `MULTIVIEW_UPLINK_BINDING_ID` | The uplink's own organisation, API base and binding id. Each falls back to its licensing twin below, so the uplink runs with or without the licensing loop. |
 | `MULTIVIEW_PUBLIC_BASE_URL` | The origin apps reach this engine at; reported to the backend. |
-| `MULTIVIEW_LICENCE_ORG`, `MULTIVIEW_LICENCE_API`, `MULTIVIEW_LICENCE_MACHINE_ID`, `MULTIVIEW_LICENCE_BINDING_ID` | The licensing settings the uplink reuses: organisation, API base, this engine's machine id (the grant `aud`), the binding id (the proof `instance_id`). Licensing settings are read as a whole, so `MULTIVIEW_LICENCE_ROOT` and `MULTIVIEW_LICENCE_TOKEN` must be set too. |
-| `MULTIVIEW_LICENCE_DIR` | The lease directory. The device key and `account-sessions.json` (hex digests only, 0600) live here. |
+| `MULTIVIEW_LICENCE_ORG`, `MULTIVIEW_LICENCE_API`, `MULTIVIEW_LICENCE_MACHINE_ID`, `MULTIVIEW_LICENCE_BINDING_ID` | The licensing settings the uplink falls back to: organisation, API base, this engine's machine id (the grant `aud`, always read from here), the binding id (the proof `instance_id`). `MULTIVIEW_LICENCE_ROOT` and `MULTIVIEW_LICENCE_TOKEN` are not needed by the uplink. |
+| `MULTIVIEW_LICENCE_DIR` | The lease directory. The device key, `account-sessions.json` (hex digests only, 0600), its last good generation `account-sessions.json.prev` and the lock `account-sessions.lock` live here. |
 
 The uplink is built only with the `heartbeat` feature (the device key lives
 there). A misconfiguration is logged and leaves grants disabled; the engine
@@ -45,6 +46,10 @@ always starts.
   `Retry-After: 5`. 120 s is longer than a grant's 60 s redeem window plus skew,
   so a grant revoked while the uplink was down has expired by then. Running
   sessions and their redials are never held.
+- A play of a return ends with `return-would-echo` (the publish never does)
+  when the return stops leaving this installation's published audio out: a mic
+  publish redeemed or admitted after it, or a changed mix-minus at start. It is
+  re-checked at every play admission.
 - Only a human decision ends a running session: a revoke (member removed, engine
   unlinked, organisation or account ended, the user's own revoke), an operator,
   the user's own stop, or a takeover by a newer grant for the same object.
@@ -53,6 +58,23 @@ always starts.
   (`REDIAL_GRACE`) ends.
 - Isolation (invariant #10): the uplink and the grace sweep are control-plane
   tasks. Every network wait has a timeout. They never touch the data plane.
+
+## Operator status
+
+`GET /api/v1/account/status` (Admin) shows:
+
+- `store.restoredFrom`: `fresh`, `current`, `previous` or `empty`. A damaged
+  store is kept as `account-sessions.json.corrupt-<unix s>` and never stops the
+  engine. `previous`: the last good generation was restored; a phone whose
+  session was opened after it gets 401 and needs a new grant. `empty`: nothing
+  could be read; every older session gets 401, and no grant is redeemed until a
+  full revoke sync completes (no `SYNC_WAIT` timeout).
+- `clockSkew`: the engine clock minus the backend's HTTP `Date`, measured at
+  every challenge; `warning` beyond 30 s (also logged).
+- `authorisationRefreshed`.
+
+A second engine process on the same licence directory finds the lock taken,
+logs a warning and leaves account grants off.
 
 ## Accepted risks
 

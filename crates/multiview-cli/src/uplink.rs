@@ -652,6 +652,40 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// Uplink-only organisation id (decision D2); falls back to the licensing one.
+pub const UPLINK_ORG_ENV: &str = "MULTIVIEW_UPLINK_ORG";
+/// Uplink-only API base; falls back to the licensing one.
+pub const UPLINK_API_ENV: &str = "MULTIVIEW_UPLINK_API";
+/// Uplink-only binding id; falls back to the licensing one.
+pub const UPLINK_BINDING_ENV: &str = "MULTIVIEW_UPLINK_BINDING_ID";
+
+fn first_of(get: &dyn Fn(&str) -> Option<String>, keys: &[&str]) -> Option<String> {
+    keys.iter().filter_map(|k| get(k)).find(|v| !v.is_empty())
+}
+
+/// The engine id grants are issued to: the licensing machine id (the device
+/// key's identity), read on its own (decision D2: not through the licensing
+/// loop's settings, which need its root key and token).
+pub fn engine_id_from(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    first_of(get, &[crate::licence::HeartbeatSettings::MACHINE_ENV])
+}
+
+/// The uplink's settings (decision D2): each uplink variable wins and falls
+/// back to its licensing twin, so every existing configuration reads as
+/// before, and an engine can run the uplink without the licensing loop (no
+/// root key or API token needed). `None` when any is missing.
+pub fn uplink_settings_from(get: &dyn Fn(&str) -> Option<String>) -> Option<UplinkSettings> {
+    use crate::licence::HeartbeatSettings as L;
+    Some(UplinkSettings {
+        api_base: first_of(get, &[UPLINK_API_ENV, L::API_ENV])?
+            .trim_end_matches('/')
+            .to_owned(),
+        org_id: first_of(get, &[UPLINK_ORG_ENV, L::ORG_ENV])?,
+        device_id: engine_id_from(get)?,
+        binding_id: first_of(get, &[UPLINK_BINDING_ENV, L::BINDING_ENV])?,
+    })
+}
+
 /// An advisory, non-blocking exclusive lock on the licence directory's
 /// account-session state (decision D4): two engine processes sharing one
 /// directory would overwrite each other's session store and both answer for
@@ -717,12 +751,8 @@ pub fn install(
     let Some(spec) = env(GRANT_KEYS_ENV) else {
         return (state, None);
     };
-    let settings = crate::licence::HeartbeatSettings::from_env();
-    let Some(engine_id) = settings
-        .as_ref()
-        .map(|s| s.identity.machine_id.clone())
-        .filter(|m| !m.is_empty())
-    else {
+    let get = |k: &str| std::env::var(k).ok();
+    let Some(engine_id) = engine_id_from(&get) else {
         tracing::warn!(
             "account grants OFF: {GRANT_KEYS_ENV} is set but the machine id is not configured"
         );
@@ -777,14 +807,7 @@ pub fn install(
         }
     }));
     let uplink_on = env(UPLINK_ENV).as_deref() == Some("1");
-    let complete = settings.as_ref().and_then(|s| {
-        Some(UplinkSettings {
-            api_base: s.api_base.trim_end_matches('/').to_owned(),
-            org_id: s.org_id.clone(),
-            device_id: engine_id.clone(),
-            binding_id: s.identity.binding_id.clone()?,
-        })
-    });
+    let complete = uplink_settings_from(&get);
     match (uplink_on, complete) {
         (false, _) => {
             tracing::warn!(
@@ -796,7 +819,7 @@ pub fn install(
         }
         (true, None) => {
             tracing::warn!(
-                "engine uplink OFF: licensing org, API, machine or binding id is not configured"
+                "engine uplink OFF: org, API, machine or binding id is not configured (MULTIVIEW_UPLINK_* or the licensing variables)"
             );
         }
         (true, Some(us)) => match (
