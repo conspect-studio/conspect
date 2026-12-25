@@ -448,6 +448,8 @@ pub struct EngineRuntime<P> {
     /// Set on a successor: the predecessor's handoff cell this runtime waits
     /// on before its first tick.
     handoff_in: Option<Arc<Handoff>>,
+    /// Never skip a tick, however late (see [`Self::keep_every_tick`]).
+    every_tick: bool,
 }
 
 impl<P: Pacer> EngineRuntime<P> {
@@ -490,7 +492,19 @@ impl<P: Pacer> EngineRuntime<P> {
             phases: crate::lateness::TickPhases::shared(),
             handoff_out: Handoff::shared(),
             handoff_in: None,
+            every_tick: false,
         }
+    }
+
+    /// Emit every tick, however far behind the wall clock (ADR-T018, #1118).
+    ///
+    /// For a bounded run that waits for its encoder: nobody watches it live, so
+    /// being late costs nothing and a missing tick is a fault. Such a run never
+    /// jumps to the present, and composes a new picture after at most
+    /// [`MAX_REPEATS_BETWEEN_CONTROL`] repeats, so its picture does not freeze.
+    /// Never for a live output, which has to be on time.
+    pub fn keep_every_tick(&mut self) {
+        self.every_tick = true;
     }
 
     /// The fixed output cadence of the underlying clock.
@@ -1023,6 +1037,9 @@ impl<P: Pacer> EngineRuntime<P> {
                             .clock
                             .deadline_nanos(next.saturating_add(1), self.seed_nanos)
                     {
+                        break;
+                    }
+                    if self.every_tick && repeats >= MAX_REPEATS_BETWEEN_CONTROL {
                         break;
                     }
                     if repeats >= MAX_REPEATS_PER_TICK {

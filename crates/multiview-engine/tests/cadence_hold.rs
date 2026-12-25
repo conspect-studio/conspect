@@ -41,7 +41,7 @@ use multiview_core::time::Rational;
 use multiview_engine::clock::ManualTimeSource;
 use multiview_engine::{
     CompositedFrame, CompositorDrive, CooperativePacer, EnginePublisher, EngineRuntime,
-    OutputClock, StopSignal, TimeSource, MAX_REPEATS_PER_TICK,
+    OutputClock, StopSignal, TimeSource, MAX_REPEATS_BETWEEN_CONTROL, MAX_REPEATS_PER_TICK,
 };
 use multiview_framestore::TileStore;
 
@@ -720,4 +720,58 @@ async fn max_accepted_cadence_1ghz_resyncs_one_step_with_postcondition_holding()
         max_pts.load(Ordering::Acquire) >= oracle_pts_ns((K - 16) as i64, cadence),
         "the resync reached the wall-clock floor near tick K (one step, no grind)"
     );
+}
+
+/// #1118: a bounded run that must have every tick does not jump, and its picture
+/// does not freeze while it catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_keeps_every_tick_never_jumps_and_keeps_composing() {
+    const TICKS: u64 = 400;
+    let cadence = Rational::new(25, 1);
+    let period = oracle_pts_ns(1, cadence);
+    let time_source = Arc::new(ManualTimeSource::new());
+    let ts: Arc<dyn TimeSource> = time_source.clone();
+    let publisher: Arc<EnginePublisher<u64, u64>> = Arc::new(EnginePublisher::new(8));
+    let mut runtime = EngineRuntime::new(
+        OutputClock::new(cadence).unwrap(),
+        build_drive(16, 16),
+        ts,
+        CooperativePacer,
+    );
+    runtime.keep_every_tick();
+
+    let log = Arc::new(Mutex::new(Vec::<(u64, bool)>::new()));
+    let log_s = Arc::clone(&log);
+    let state_of = move |f: &CompositedFrame| -> u64 {
+        log_s.lock().unwrap().push((f.tick.index, f.repeat));
+        f.tick.index
+    };
+    // The third compose takes 10,000 ticks.
+    let calls = AtomicU64::new(0);
+    let control = move |_d: &mut CompositorDrive<Nv12Image>| {
+        let jump = calls.fetch_add(1, Ordering::AcqRel) == 2;
+        let ticks = if jump { 10_000 } else { 1 };
+        time_source.advance(Duration::from_nanos((ticks * period) as u64));
+    };
+    let outcome = runtime
+        .run_for_with_control(
+            publisher.as_ref(),
+            &StopSignal::new(),
+            TICKS,
+            state_of,
+            |_f| None::<u64>,
+            control,
+        )
+        .await
+        .expect("run completes");
+    assert_eq!(outcome.ticks, TICKS);
+
+    let log = log.lock().unwrap();
+    assert!(log.iter().map(|(index, _)| *index).eq(0..TICKS), "{log:?}");
+    let (mut run, mut longest) = (0_u32, 0_u32);
+    for (_, repeat) in log.iter() {
+        run = if *repeat { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    assert_eq!(longest, MAX_REPEATS_BETWEEN_CONTROL);
 }
