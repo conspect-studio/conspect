@@ -1766,6 +1766,24 @@ mod tests {
         (runtime, fences)
     }
 
+    /// Security review 4e: a viewer CONNECT carrying a `token=` (a long-lived
+    /// credential in a URL that proxies and logs keep) is refused even with a
+    /// valid ticket, and the ticket is not spent.
+    #[tokio::test]
+    async fn a_viewer_connect_with_a_token_query_is_refused() {
+        let (runtime, _fences) = external_with_tickets(&["v1"]);
+        assert_eq!(
+            runtime
+                .claim_ticket(Some("ticket=v1&token=s3cret"))
+                .unwrap_err(),
+            ClaimReject::Unauthorized
+        );
+        assert!(
+            runtime.claim_ticket(Some("ticket=v1")).is_ok(),
+            "the refused CONNECT did not spend the ticket"
+        );
+    }
+
     #[tokio::test]
     async fn external_claim_is_single_use_capped_and_releases_on_drop() {
         let names: Vec<String> = (0..=MAX_SESSIONS).map(|i| format!("t{i}")).collect();
