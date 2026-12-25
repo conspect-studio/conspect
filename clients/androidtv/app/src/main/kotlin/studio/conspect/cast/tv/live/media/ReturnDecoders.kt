@@ -415,12 +415,18 @@ internal class AudioDecoder(
             // the jump between the last sample played and the next one cannot click.
             fadeInNext = true
             synchronized(trimTimes) { trimTimes.addLast(SystemClock.elapsedRealtime()) }
+            trimEvents++
         }
     }
 
     /** Set by a trim: the next PCM written to the track fades in ([SpliceFade]). Thread: handler. */
     private var fadeInNext = false
     private val trimTimes = ArrayDeque<Long>()
+    /** Live-edge trims since start (each trim is one event, however many units it dropped). */
+    @Volatile var trimEvents = 0L
+        private set
+    /** AudioTrack underruns since start (API 24+): a too-small track buffer shows here, not in the delay. */
+    val underruns: Int get() = runCatching { track?.underrunCount ?: 0 }.getOrDefault(0)
     /**
      * Live-edge trims in the last minute. A steady rate (rather than a few after network bursts) means the sender and
      * receiver clocks drift apart; that needs a rate fix, not trimming.

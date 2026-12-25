@@ -244,6 +244,32 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(len(mp.require_kill({'late-tap': dict(late, intent_after_tap='present')})), 1)
         self.assertEqual(len(mp.require_kill({'sigkill': dict(good, killed=False)})), 1)
 
+    def test_a_lab_that_never_goes_live_fails_fast_with_its_state(self):
+        calls = []
+
+        class Dev:
+            def raw(self, *a, timeout=30):
+                calls.append(a)
+                out = b'1798210000.100  1  2 I LiveLab : rig installed\n' if 'logcat' in a and '-d' in a else b''
+                if 'dumpsys' in a:
+                    out = b'ServiceRecord{x studio.conspect.cast.tv/.live.service.LiveService}'
+                return type('R', (), {'stdout': out, 'returncode': 0})()
+
+        class Rx:
+            token = 'T'
+            def base(self): return 'https://[::1]:1'
+
+        slept = []
+        rounds = mp.kill_and_check_resume_offer(Dev(), 'fp', sleep=slept.append, receiver=Rx())
+        self.assertEqual(list(rounds), ['sigkill'])           # later rounds skipped
+        r = rounds['sigkill']
+        self.assertFalse(r['live_before_kill']); self.assertIn('aborted', r)
+        self.assertTrue(r['live_service_running']); self.assertEqual(r['lab_lines'], ['I LiveLab : rig installed'])
+        self.assertLessEqual(sum(slept), mp.LIVE_WAIT_S)       # no kill, no 15 s alert wait
+        self.assertFalse(any('kill' in a for a in calls if 'run-as' in a))
+        bad = mp.require_kill(rounds)
+        self.assertEqual(len(bad), 1); self.assertIn('never went live', bad[0]); self.assertIn('rig installed', bad[0])
+
     def test_exit_reason_takes_the_newest(self):
         dump = ('ApplicationExitInfo #0:\n  timestamp=2026-12-25 pid=123 realUid=10150 packageUid=10150 definingUid=10150 user=0\n'
                 '  process=studio.conspect.cast.tv reason=2 (SIGNALED) subreason=0 (UNKNOWN) status=9\n'

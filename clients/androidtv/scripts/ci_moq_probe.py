@@ -60,7 +60,7 @@ def stages(output: str, key: str) -> list[str]:
 
 def diagnostics(output: str) -> list[str]:
     """Surface variants and codec faults from the play leg, redacted, for the job log."""
-    lines = re.findall(r'^INSTRUMENTATION_STATUS: (moq_play_variant|moq_codec_fault)=([^\r\n]*)', output, re.M)
+    lines = re.findall(r'^INSTRUMENTATION_STATUS: (moq_play_variant|moq_play_steady|moq_codec_fault)=([^\r\n]*)', output, re.M)
     return [redact(f'{k}: {v}') for k, v in lines]
 
 
@@ -325,7 +325,8 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: '
 def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: list[str], receiver=None) -> str:
     # Each query is a single-use ticket; no ticket is ever logged by this script.
     # The background leg runs for its whole event script; the others finish within minutes.
-    timeout = bg_seconds(bg_events()) + 240 if mode == 'background' else 180
+    # play: three variants, the 3 s check and the 60 s steady window.
+    timeout = bg_seconds(bg_events()) + 240 if mode == 'background' else 300
     return device.shell(*instrument_args(mode, fingerprint, tickets, receiver), timeout=timeout)
 
 
@@ -366,6 +367,10 @@ def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, rece
     rounds = {}
     for mode, kill in (('sigkill', 'sigkill'), ('lmk', 'lmk'), ('late-tap', 'sigkill')):
         rounds[mode] = lab_round(device, fingerprint, receiver, mode, kill, sleep, clock)
+        if not rounds[mode]['live_before_kill']:
+            # Never went live: every later round would fail the same way and prove nothing. Stop here with the state.
+            rounds[mode]['aborted'] = 'never went live; later rounds skipped'
+            break
     return rounds
 
 
@@ -402,9 +407,16 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
     sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
     sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', receiver.base(),
        '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', fingerprint, t=60)
-    sleep(12)
-    before = lab_logs(device)
-    live = sent_video(before) > 0
+    live, before = False, ''
+    for _ in range(LIVE_WAIT_S // 2):  # fail fast: live within LIVE_WAIT_S, else report why
+        sleep(2)
+        before = lab_logs(device)
+        if sent_video(before) > 0:
+            live = True
+            break
+    if not live:
+        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+        return not_live_state(sh, before, kill)
     sh('input', 'keyevent', 'KEYCODE_HOME')  # off screen, as a real kill finds it
     sleep(2)
     pid = sh('pidof', es.APP_ID).strip().split()
@@ -454,6 +466,22 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
     return result
 
 
+LIVE_WAIT_S = 20
+
+
+def not_live_state(sh, log: str, kill: str) -> dict:
+    """Why the lab never sent: its own lines, the system's, and whether the process and service exist."""
+    own = [re.sub(r'^\s*\d+\.\d+\s+\d+\s+\d+\s+', '', l)[:200] for l in log.splitlines()
+           if re.search(r'LiveLab|LiveAlert', l)][-12:]
+    am = [re.sub(r'^\s*\d+\.\d+\s+', '', l)[:200] for l in log.splitlines()
+          if 'ActivityManager' in l and es.APP_ID in l][:12]
+    services = sh('dumpsys', 'activity', 'services', es.APP_ID)
+    return dict(live_before_kill=False, kill=kill, killed=False, app_pid=sh('pidof', es.APP_ID).strip() or None,
+                lab_lines=[redact(l) for l in own], am_lines=am,
+                live_service_running='LiveService' in services,
+                foreground='isForeground=true' in services)
+
+
 def require_kill(rounds: dict) -> list[str]:
     """The watchdog alone must alert within ALERT_MAX_S of a SIGKILL; a tap inside the window resumes, after it
     does not. The lmk round is reported, not required (a foreground service is usually not killable that way)."""
@@ -463,8 +491,12 @@ def require_kill(rounds: dict) -> list[str]:
     for mode, r in rounds.items():
         if mode == 'lmk':
             continue
-        if not (r['live_before_kill'] and r['killed']):
-            bad.append(f'{mode}: not killed while live (live={r["live_before_kill"]}, killed={r["killed"]})')
+        if not r['live_before_kill']:
+            bad.append(f'{mode}: the lab never went live (pid={r.get("app_pid")}, '
+                       f'service={r.get("live_service_running")}, lab={r.get("lab_lines")}, am={r.get("am_lines")})')
+            continue
+        if not r['killed']:
+            bad.append(f'{mode}: not killed while live (killed=False)')
             continue
         if r['watchdog_posted_s'] is None or r['watchdog_posted_s'] > ALERT_MAX_S:
             bad.append(f'{mode}: watchdog did not alert within {ALERT_MAX_S}s (after={r["watchdog_posted_s"]}, '

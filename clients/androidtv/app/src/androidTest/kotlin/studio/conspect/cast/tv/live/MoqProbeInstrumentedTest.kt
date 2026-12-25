@@ -33,6 +33,11 @@ import kotlin.math.sin
  * Arguments come from ci_moq_probe.py: `moqProbe=ci-avd`, `moqPort`, `moqFingerprint`, `moqTickets` (comma list of
  * subscribe query strings), `moqMode=play|publish`.
  */
+/** At most 2 live-edge trims per steady minute (network bursts happen; a trim every few seconds is a skipping stream). */
+private const val STEADY_TRIMS_MAX = 2L
+/** A smaller track must not starve: at most one underrun per steady minute on the emulator. */
+private const val STEADY_UNDERRUNS_MAX = 1
+
 @RunWith(AndroidJUnit4::class)
 class MoqProbeInstrumentedTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -202,6 +207,16 @@ class MoqProbeInstrumentedTest {
             check(leases.acquired >= 2 && states.any { it.startsWith("Reconnecting") }) {
                 "the refused first ticket was not redialled with a fresh lease: ${states.distinct()}"
             }
+            // Steady state, join excluded: 60 s of listening. Steady trimming is audible skipping (worse than delay)
+            // and a clock-drift sign; underruns are what a too-small track buffer costs. Both reported with the delay.
+            val trims0 = player.audioTrimEvents; val under0 = player.audioUnderruns
+            val steadyBuf = ArrayList<Long>()
+            repeat(120) { Thread.sleep(500); player.audioBufferedMs()?.let { steadyBuf += it } }
+            val trims = player.audioTrimEvents - trims0; val under = player.audioUnderruns - under0
+            report("moq_play_steady", "secs=60,trims=$trims,underruns=$under,audio_buffered_ms(min/med/max)=${spread(steadyBuf)}," +
+                "stages=(${player.audioStages().replace(",", ";")})")
+            check(trims <= STEADY_TRIMS_MAX) { "steady trimming: $trims live-edge trims in 60 s (limit $STEADY_TRIMS_MAX)" }
+            check(under <= STEADY_UNDERRUNS_MAX) { "track underruns: $under in 60 s (limit $STEADY_UNDERRUNS_MAX)" }
         } finally {
             player.stop()
             Thread.sleep(500)

@@ -144,6 +144,9 @@ internal class MoqReturnPlayer(
     @Volatile private var firstAudioAtNs = 0L
     @Volatile private var firstAudioPtsUs = 0L
 
+    val audioTrimEvents: Long get() = audio?.trimEvents ?: 0
+    val audioUnderruns: Int get() = audio?.underruns ?: 0
+
     fun audioBufferedMs(): Long? {
         val a = audio ?: return null
         val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return null
