@@ -72,8 +72,22 @@ const rowButton = (name: string): HTMLElement =>
 
 const dialog = (): HTMLElement => screen.getByRole("alertdialog", { name: "Disconnect this app?" });
 
+const STORAGE = "/problems/connected-app-storage";
+const ASK = "If it still fails, ask the person who manages the server.";
+const unsavedDialog = (name: string): string =>
+  `${name} is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page. ${ASK}`;
+const unsavedPage = (name: string, time: string): string =>
+  `${name} (claude.ai), connected ${time}, is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page. ${ASK}`;
+const failedDialog = (name: string): string =>
+  `Could not disconnect. ${name} may still have access. Try again. ${ASK}`;
+const failedPage = (name: string, time: string): string =>
+  `Could not disconnect ${name} (claude.ai), connected ${time}. It may still have access. Try again. ${ASK}`;
+const connected = (row: ConnectedApp): string =>
+  formatDateTime("en", new Date(row.connected_at * 1000));
+
 /** A DELETE whose answer the test releases. */
 function holdDelete(): { answer: (status: number) => void; calls: () => number } {
+  // A 503 here is the storage one, as routes/connected_apps.rs sends it.
   let release: ((status: number) => void) | undefined;
   let calls = 0;
   server.use(
@@ -86,7 +100,10 @@ function holdDelete(): { answer: (status: number) => void; calls: () => number }
       apps = apps.filter((row) => row.id !== params.id);
       return status === 204
         ? new HttpResponse(null, { status })
-        : HttpResponse.json({ type: "/problems/x", title: "x", status }, { status });
+        : HttpResponse.json(
+            { type: status === 503 ? STORAGE : "/problems/x", title: "x", status },
+            { status },
+          );
     }),
   );
   return {
@@ -103,7 +120,7 @@ async function openFor(user: ReturnType<typeof userEvent.setup>, name: string): 
 }
 
 async function confirm(user: ReturnType<typeof userEvent.setup>): Promise<void> {
-  await user.click(within(dialog()).getByRole("button", { name: "Disconnect" }));
+  await user.click(within(dialog()).getByRole("button", { name: /^(Disconnect|Try again)$/ }));
 }
 
 describe("connected apps: load states", () => {
@@ -161,10 +178,10 @@ describe("connected apps: load states", () => {
     signInUrl = null;
     renderSection();
     expect(
-      await screen.findByText(
-        "App sign-in is not available on this server. Ask the person who manages the server.",
-      ),
+      await screen.findByRole("heading", { name: "App sign-in is not available" }),
     ).toBeInTheDocument();
+    expect(screen.getByText("Ask the person who manages the server.")).toBeInTheDocument();
+    expect(screen.queryByText("No apps have signed in")).toBeNull();
     expect(screen.queryByText(/add this address/)).toBeNull();
     expect(document.body).not.toHaveTextContent("/mcp");
   });
@@ -299,28 +316,24 @@ describe("connected apps: disconnect", () => {
       expect(held.calls()).toBe(1);
     });
     held.answer(503);
-    const unsaved =
-      "Older is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page.";
-    const first = await within(dialog()).findByText(unsaved, { exact: false });
+    const unsaved = unsavedDialog("Older");
+    const first = await within(dialog()).findByText((_text, node) => node?.matches("p.ca-error") === true && node.textContent === `⚠ ${unsaved}`);
     expect(first.closest('[role="alert"]')).not.toBeNull();
-    expect(within(dialog()).getByRole("button", { name: "Disconnect" })).toHaveFocus();
+    expect(within(dialog()).getByRole("button", { name: "Try again" })).toHaveFocus();
     await confirm(user);
     await waitFor(() => {
       expect(held.calls()).toBe(2);
     });
     held.answer(503);
     await waitFor(() => {
-      const again = within(dialog()).getByText(unsaved, { exact: false });
+      const again = within(dialog()).getByText((_text, node) => node?.matches("p.ca-error") === true && node.textContent === `⚠ ${unsaved}`);
       expect(again).not.toBe(first);
     });
     await user.click(within(dialog()).getByRole("button", { name: "Cancel" }));
     await waitFor(() => {
       expect(rowButton("Older")).toHaveFocus();
     });
-    const time = formatDateTime("en", new Date(OLDER.connected_at * 1000));
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      `Older (claude.ai), connected ${time}, is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page.`,
-    );
+    expect(screen.getByRole("alert").textContent).toBe(`⚠ ${unsavedPage("Older", connected(OLDER))}`);
     expect(screen.getByRole("rowheader", { name: /Older/ })).toHaveTextContent("Not saved");
     expect(screen.queryByText("Not disconnected")).toBeNull();
   });
@@ -381,7 +394,7 @@ describe("connected apps: disconnect", () => {
       });
       scrolled.length = 0;
       held.answer(503);
-      await within(dialog()).findByRole("button", { name: "Disconnect" });
+      await within(dialog()).findByRole("button", { name: "Try again" });
       expect(scrolled).toContainEqual({
         element: document.activeElement,
         options: { block: "nearest" },
@@ -442,5 +455,78 @@ describe("connected apps: disconnect", () => {
     const second = await failOnce(2);
     expect(second).not.toBe(first);
     expect(region).toContainElement(second);
+  });
+
+  const otherFailures: readonly (readonly [string, () => Response])[] = [
+    [
+      "the overload limiter's 503",
+      () => HttpResponse.json({ type: "/problems/overloaded", title: "x", status: 503 }, { status: 503 }),
+    ],
+    ["a proxy's 503 with a page for a body", () => new HttpResponse("<html>busy</html>", { status: 503 })],
+    ["a 503 with no body", () => new HttpResponse(null, { status: 503 })],
+    [
+      "the storage type under another status",
+      () => HttpResponse.json({ type: STORAGE, title: "x", status: 500 }, { status: 500 }),
+    ],
+    ["a gateway timeout", () => new HttpResponse(null, { status: 504 })],
+    ["a network error", () => HttpResponse.error()],
+  ];
+
+  it.each(otherFailures)("says the app may still have access after %s", async (_case, respond) => {
+    server.use(http.delete("*/api/v1/connected-apps/:id", respond));
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("table");
+    await openFor(user, "Older");
+    await confirm(user);
+    const retry = await within(dialog()).findByRole("button", { name: "Try again" });
+    expect(retry).toHaveFocus();
+    expect(within(dialog()).getByRole("alert").textContent).toBe(`⚠ ${failedDialog("Older")}`);
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toBe(`⚠ ${failedPage("Older", connected(OLDER))}`);
+    });
+    expect(screen.getByRole("rowheader", { name: /Older/ })).toHaveTextContent("Not disconnected");
+    expect(screen.queryByText("Not saved")).toBeNull();
+  });
+
+  it.each([
+    ["Not saved", STORAGE],
+    ["Not disconnected", "/problems/overloaded"],
+  ])("describes the failed row's button with its mark: %s", async (mark, type) => {
+    server.use(
+      http.delete("*/api/v1/connected-apps/:id", () =>
+        HttpResponse.json({ type, title: "x", status: 503 }, { status: 503 }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("table");
+    expect(rowButton("Older")).not.toHaveAttribute("aria-describedby");
+    await openFor(user, "Older");
+    await confirm(user);
+    await within(dialog()).findByRole("button", { name: "Try again" });
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(rowButton("Older")).toHaveAccessibleDescription(mark);
+    });
+    expect(rowButton("Recent")).not.toHaveAttribute("aria-describedby");
+  });
+
+  it("announces each repeat of another failure inside the dialog, keeping focus", async () => {
+    server.use(http.delete("*/api/v1/connected-apps/:id", () => new HttpResponse(null, { status: 503 })));
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("table");
+    await openFor(user, "Older");
+    await confirm(user);
+    const button = await within(dialog()).findByRole("button", { name: "Try again" });
+    const first = within(dialog()).getByText(/Could not disconnect/);
+    await user.click(button);
+    await waitFor(() => {
+      expect(within(dialog()).getByText(/Could not disconnect/)).not.toBe(first);
+    });
+    expect(within(dialog()).getByRole("button", { name: "Try again" })).toBe(button);
+    expect(button).toHaveFocus();
   });
 });

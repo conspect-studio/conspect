@@ -5,7 +5,7 @@
 // is held here even when a refetch no longer lists it: on a 503 the server has
 // already dropped the app from the list although the change was not saved, and
 // the operator still has to be able to repeat the request.
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import type { JSX, ReactNode } from "react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -15,6 +15,7 @@ import { X } from "lucide-react";
 import {
   connectedAppsKey,
   disconnectApp,
+  STORAGE_PROBLEM,
   useConnectedApps,
 } from "../api/connectedAppsQueries";
 import type {
@@ -38,8 +39,8 @@ interface Attempt {
   readonly state: "busy" | "failed";
   readonly attempt: number;
   /**
-   * The server answered 503: the app is refused now, but that was not saved, so
-   * it may get access back after a restart.
+   * The server said it could not save the disconnect: the app is refused now but
+   * may get access back after a restart. No other failure says that much.
    */
   readonly unsaved?: boolean;
 }
@@ -85,6 +86,7 @@ function AccessLabel({ access }: { readonly access: ConnectedApp["access"] }): J
 export function ConnectedAppsSection(): JSX.Element {
   const { t } = useLingui();
   const locale = useActiveLocale();
+  const markId = useId();
   const queryClient = useQueryClient();
   const query = useConnectedApps();
   const [attempts, setAttempts] = useState<ReadonlyMap<string, Attempt>>(new Map());
@@ -176,7 +178,10 @@ export function ConnectedAppsSection(): JSX.Element {
         app,
         state: "failed",
         attempt: attemptCount.current,
-        unsaved: error instanceof OperationApiError && error.status === 503,
+        unsaved:
+          error instanceof OperationApiError &&
+          error.status === 503 &&
+          error.problemType === STORAGE_PROBLEM,
       };
       setAttempts((current) => new Map(current).set(app.id, entry));
       // The caller lost the right to manage apps: let the list say so.
@@ -280,18 +285,20 @@ export function ConnectedAppsSection(): JSX.Element {
     const signInUrl = query.data.sign_in_url;
     body = (
       <div className="ca-state ca-empty">
-        <h3>
-          <Trans>No apps have signed in</Trans>
-        </h3>
         {signInUrl === null ? (
-          <p className="ca-muted">
-            <Trans>
-              App sign-in is not available on this server. Ask the person who
-              manages the server.
-            </Trans>
-          </p>
+          <>
+            <h3>
+              <Trans>App sign-in is not available</Trans>
+            </h3>
+            <p className="ca-muted">
+              <Trans>Ask the person who manages the server.</Trans>
+            </p>
+          </>
         ) : (
           <>
+            <h3>
+              <Trans>No apps have signed in</Trans>
+            </h3>
             <p className="ca-muted">
               <Trans>To connect one, add this address in the app:</Trans>
             </p>
@@ -326,6 +333,8 @@ export function ConnectedAppsSection(): JSX.Element {
               const attempt = attempts.get(app.id);
               const busy = attempt?.state === "busy";
               const name = app.claimed_name;
+              const mark =
+                attempt?.state === "failed" ? `${markId}-${app.id}` : undefined;
               return (
                 <tr role="row" key={app.id}>
                   <th scope="row" role="rowheader">
@@ -333,10 +342,10 @@ export function ConnectedAppsSection(): JSX.Element {
                     <span>
                       <Trans>Calls itself “<bdi>{name}</bdi>”</Trans>
                     </span>
-                    {attempt?.state === "failed" && (
-                      <strong className="ca-mark">
+                    {mark !== undefined && (
+                      <strong className="ca-mark" id={mark}>
                         <span aria-hidden="true">⚠ </span>
-                        {attempt.unsaved === true ? (
+                        {attempt?.unsaved === true ? (
                           <Trans>Not saved</Trans>
                         ) : (
                           <Trans>Not disconnected</Trans>
@@ -361,6 +370,7 @@ export function ConnectedAppsSection(): JSX.Element {
                       type="button"
                       className={busy ? "ca-btn ca-busy" : "ca-btn"}
                       aria-label={buttonName(index)}
+                      aria-describedby={mark}
                       ref={(node): void => {
                         if (node === null) {
                           buttons.current.delete(app.id);
@@ -449,13 +459,15 @@ export function ConnectedAppsSection(): JSX.Element {
                   {app.claimed_name} ({app.client_host}), connected{" "}
                   {connectedAt(app)}, is blocked for now, but this could not be
                   saved. It may get access back if the server restarts. Try
-                  again before you leave this page.
+                  again before you leave this page. If it still fails, ask the
+                  person who manages the server.
                 </Trans>
               ) : (
                 <Trans>
                   Could not disconnect {app.claimed_name} ({app.client_host}),
                   connected {connectedAt(app)}. It may still have access. Try
-                  again.
+                  again. If it still fails, ask the person who manages the
+                  server.
                 </Trans>
               )}
             </p>
@@ -554,12 +566,14 @@ export function ConnectedAppsSection(): JSX.Element {
                             {dialog.app.claimed_name} is blocked for now, but
                             this could not be saved. It may get access back if
                             the server restarts. Try again before you leave
-                            this page.
+                            this page. If it still fails, ask the person who
+                            manages the server.
                           </Trans>
                         ) : (
                           <Trans>
                             Could not disconnect. {dialog.app.claimed_name} may
-                            still have access. Try again.
+                            still have access. Try again. If it still fails, ask
+                            the person who manages the server.
                           </Trans>
                         )}
                       </p>
@@ -578,7 +592,13 @@ export function ConnectedAppsSection(): JSX.Element {
                       }}
                     >
                       <span className="ca-label" data-reserve={t`Disconnecting…`}>
-                        {busy ? <Trans>Disconnecting…</Trans> : <Trans>Disconnect</Trans>}
+                        {busy ? (
+                          <Trans>Disconnecting…</Trans>
+                        ) : failed ? (
+                          <Trans>Try again</Trans>
+                        ) : (
+                          <Trans>Disconnect</Trans>
+                        )}
                       </span>
                     </button>
                   </div>

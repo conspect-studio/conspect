@@ -21,16 +21,31 @@ async function listConnectedApps(): Promise<ConnectedApps> {
   return data;
 }
 
+/** The problem `type` of a disconnect the server applied but could not save. */
+export const STORAGE_PROBLEM = '/problems/connected-app-storage';
+
+function problemType(body: unknown): string | undefined {
+  return typeof body === 'object' && body !== null && 'type' in body && typeof body.type === 'string'
+    ? body.type
+    : undefined;
+}
+
 /**
  * `DELETE /api/v1/connected-apps/{id}`. A 404 means the app is already gone, so
- * it resolves. Anything else, including 503, rejects: the app may keep access.
+ * it resolves. Anything else rejects: the app may keep access. The problem type
+ * is kept, because one status (503) has several causes.
  */
 export async function disconnectApp(id: string): Promise<void> {
-  const { response } = await createApiClient().DELETE('/api/v1/connected-apps/{id}', {
+  const { error, response } = await createApiClient().DELETE('/api/v1/connected-apps/{id}', {
     params: { path: { id } },
   });
   if (!response.ok && response.status !== 404) {
-    throw new OperationApiError('Could not disconnect the app.', response.status);
+    throw new OperationApiError(
+      'Could not disconnect the app.',
+      response.status,
+      undefined,
+      problemType(error),
+    );
   }
 }
 

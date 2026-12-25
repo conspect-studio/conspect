@@ -109,7 +109,7 @@ msgstr ""
 #. placeholder {1}: app.client_host
 #. placeholder {2}: connectedAt(app)
 #: src/pages/ConnectedAppsSection.tsx
-msgid "{0} ({1}), connected {2}, is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page."
+msgid "{0} ({1}), connected {2}, is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page. If it still fails, ask the person who manages the server."
 msgstr ""
 
 #. placeholder {0}: done.app.claimed_name
@@ -214,7 +214,7 @@ msgstr ""
 
 #. placeholder {0}: dialog.app.claimed_name
 #: src/pages/ConnectedAppsSection.tsx
-msgid "{0} is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page."
+msgid "{0} is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page. If it still fails, ask the person who manages the server."
 msgstr ""
 
 #. placeholder {0}: row.id
@@ -1721,7 +1721,7 @@ msgid "App"
 msgstr ""
 
 #: src/pages/ConnectedAppsSection.tsx
-msgid "App sign-in is not available on this server. Ask the person who manages the server."
+msgid "App sign-in is not available"
 msgstr ""
 
 #: src/pages/ConnectedAppsSection.tsx
@@ -1875,6 +1875,10 @@ msgstr ""
 
 #: src/pages/SupportPage.tsx
 msgid "Ask in the community discussions"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Ask the person who manages the server."
 msgstr ""
 
 #: src/pages/DataPage.tsx
@@ -4189,12 +4193,12 @@ msgstr ""
 #. placeholder {1}: app.client_host
 #. placeholder {2}: connectedAt(app)
 #: src/pages/ConnectedAppsSection.tsx
-msgid "Could not disconnect {0} ({1}), connected {2}. It may still have access. Try again."
+msgid "Could not disconnect {0} ({1}), connected {2}. It may still have access. Try again. If it still fails, ask the person who manages the server."
 msgstr ""
 
 #. placeholder {0}: dialog.app.claimed_name
 #: src/pages/ConnectedAppsSection.tsx
-msgid "Could not disconnect. {0} may still have access. Try again."
+msgid "Could not disconnect. {0} may still have access. Try again. If it still fails, ask the person who manages the server."
 msgstr ""
 
 #: src/resources/FormControls.tsx
