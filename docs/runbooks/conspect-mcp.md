@@ -53,6 +53,7 @@ To disconnect every app that used one key, change that key's secret or remove th
 | "This request has expired" | Pages last 5 minutes and work once. Start again from the app. |
 | "Too many attempts" | Wait for the time shown, then start again from the app. |
 | The app asks you to sign in again | It was disconnected, its key changed, or a sign-in answer was lost. |
+| Apps are disconnected after a change of the server clock | If the server clock is set more than 30 days ahead, connected apps are disconnected at their next renewal or at the next server start, and must sign in again. A step of more than 90 days ends them even if they were just used. The server cannot tell this from time that really passed. |
 | The app or the client reports 503 | Connected-app changes cannot be saved. The log has `MCP sign-in: token request failed` or `connected app could not be removed from storage`. Check the disk that holds the configuration directory. |
 | The log says `browser sign-in for MCP clients is off: check .multiview/oauth beside the configuration file (directory 0700, file 0600, no symlink)` | With `error=storage did not answer within 5 s`, check the disk, then restart. Otherwise: the directory must be 0700 and the file 0600, both owned by the service user. If the file is corrupt, move it away and restart. All apps must then sign in again. |
 
