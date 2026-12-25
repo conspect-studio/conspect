@@ -70,6 +70,11 @@ internal class LiveVideoEncoder(
         private set
     @Volatile var dropped = 0L
         private set
+    /** Of [dropped]: frames refused because the encoder had no free input (it is slower than the camera). */
+    @Volatile var droppedBusy = 0L
+        private set
+    /** The encoder chosen (for diagnostics: a software encoder on an emulator is much slower than a phone's). */
+    val encoderName: String get() = runCatching { codec.name }.getOrDefault("?")
 
     init {
         val name = pickAvcEncoder(cfg)
@@ -119,7 +124,7 @@ internal class LiveVideoEncoder(
     fun offerFilled(timestampNs: Long, active: () -> Boolean, fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (released) return false
         val pts = stamp(timestampNs) ?: run { dropped++; return false }
-        val index = freeInputs.poll() ?: run { dropped++; return false }
+        val index = freeInputs.poll() ?: run { dropped++; droppedBusy++; return false }
         try {
             val target = codec.getInputImage(index) ?: run { freeInputs.add(index); dropped++; return false }
             fill(target.planes)

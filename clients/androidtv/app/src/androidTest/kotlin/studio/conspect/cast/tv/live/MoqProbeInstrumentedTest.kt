@@ -174,6 +174,7 @@ class MoqProbeInstrumentedTest {
                 "audio_frames3s=$da,peak=${player.audioPeak},leases=${leases.acquired},images=${sink.consumed()}," +
                 "distinct_pictures=${sink.distinct()},rebuilds=${player.videoRebuilds}," +
                 "audio_decoded=${player.audioDecodedFrames},audio_dropped=${player.audioDroppedFrames}," +
+                "audio_au_in=${player.audioUnitsIn},audio_au_admitted=${player.audioUnitsAdmitted},audio_au_refused=${player.audioUnitsRefused}," +
                 "states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(dv >= 45) { "video not advancing: $dv frames in 3 s" }
             check(da >= 48_000 * 2) { "audio not advancing: $da frames in 3 s" }
@@ -239,6 +240,7 @@ class MoqProbeInstrumentedTest {
                 "encoded=${video.frames},enc_dropped=${video.dropped},dropped_before_live=$offlineAtLive," +
                 "dropped_while_live=$lostLive,enc_dropped_while_live=$encLostLive," +
                 "held_before_key=${publisher.droppedBeforeKey},legs_on_key=${publisher.legsStartingOnKey}," +
+                "enc_busy=${video.droppedBusy},encoder=${video.encoderName}," +
                 "views=${views.map { it.substringBefore('(') }.distinct().joinToString("/")}")
             check(publisher.sentVideo >= 150) { "too few video frames ${publisher.sentVideo}" }
             check(publisher.sentAudio >= 300) { "too few audio frames ${publisher.sentAudio}" }

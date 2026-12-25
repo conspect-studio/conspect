@@ -184,7 +184,8 @@ def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[st
     add(10, 'unlock', ['input', 'keyevent', 'KEYCODE_WAKEUP'], ['wm', 'dismiss-keyguard'])
     add(20, 'home', ['input', 'keyevent', 'KEYCODE_HOME'])
     # Recents swipe: remove the app's tasks the way the recents screen does (ActivityTaskManager.removeTask).
-    add(20, 'recents-swipe', ['__tasks__', 'remove'])
+    # Open the app so it has a task in recents, then remove that task as the recents swipe does.
+    add(20, 'recents-swipe', ['am', 'start', '-W', '-n', es.APP_ID + '/.link.ShellActivity'], ['__tasks__', 'remove'])
     # Activity recreation: open the shell, rotate it (config change), close it; the service owns the broadcast.
     add(20, 'activity-recreate', ['am', 'start', '-n', es.APP_ID + '/.link.ShellActivity'],
         ['settings', 'put', 'system', 'user_rotation', '1'], ['settings', 'put', 'system', 'user_rotation', '0'],
@@ -211,6 +212,11 @@ def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[st
     return out
 
 
+def app_task_ids(listing: str) -> list[str]:
+    """Task ids of the app in `am stack list` output (API 30+: `taskId=N: pkg/.Activity bounds=...`)."""
+    return re.findall(rf'taskId=(\d+):\s+{re.escape(es.APP_ID)}/', listing)
+
+
 def bg_seconds(events) -> int:
     return events[-1][0] + 60
 
@@ -218,7 +224,7 @@ def bg_seconds(events) -> int:
 def bg_verdict(output: str, events, net_loss_s: int) -> dict:
     """Per-second sender ticks: media must flow in every second outside the network loss and 30 s after it."""
     ticks = {}
-    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=t=(-?\d+),video=(\d+),audio=(\d+),leases=(\d+)', output, re.M):
+    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=t=(-?\d+),video=(\d+),audio=(\d+),leases=(-?\d+)', output, re.M):
         ticks[int(m.group(1))] = (int(m.group(2)), int(m.group(3)))
     if not ticks:
         raise cc.fail('background leg reported no ticks')
@@ -391,10 +397,13 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
                 r = device.raw('emu', *cmd[1:], timeout=30)
             elif cmd[0] == '__tasks__':
                 listing = device.raw('shell', 'am', 'stack', 'list', timeout=30).stdout.decode('utf-8', 'replace')
-                ids = re.findall(rf'taskId=(\d+): {re.escape(es.APP_ID)}/', listing)
+                ids = app_task_ids(listing)
                 r = subprocess.CompletedProcess([], 0 if ids else 1)
                 for task in ids:
-                    r = device.raw('shell', 'am', 'stack', 'remove', task, timeout=30)
+                    # `am stack remove` takes a root task id on API 30+; `am task remove` is the per-task form.
+                    r = device.raw('shell', 'am', 'task', 'remove', task, timeout=30)
+                    if r.returncode != 0:
+                        r = device.raw('shell', 'am', 'stack', 'remove', task, timeout=30)
             else:
                 r = device.raw('shell', *cmd, timeout=30)
             codes.append(r.returncode)

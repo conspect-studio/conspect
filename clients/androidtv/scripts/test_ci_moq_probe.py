@@ -187,6 +187,20 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(rows[1]['longest_gap_s'], 0)
         self.assertTrue(rows[2]['still_silent_at_end'])
 
+    def test_app_task_ids_from_stack_list(self):
+        listing = ('RootTask id=1 bounds=[0,0][1080,2400] displayId=0 userId=0\n'
+                   '  taskId=12: studio.conspect.cast.tv/.link.ShellActivity bounds=[0,0][1080,2400] userId=0 visible=true\n'
+                   '  taskId=3: com.android.launcher3/.Launcher bounds=[0,0][1080,2400]\n')
+        self.assertEqual(mp.app_task_ids(listing), ['12'])
+
+    def test_ticks_with_the_real_lease_client_parse(self):
+        # The real lease client has no probe counter and reports leases=-1 (run 51786510274 failed "no ticks").
+        events = [(5, 'network-off', [])]
+        out = '\n'.join(f'INSTRUMENTATION_STATUS: moq_bg_tick=t={t},video=30,audio=47,leases=-1' for t in range(1, 40))
+        v = mp.bg_verdict(out, events, 10)
+        self.assertEqual(v['seconds'], 39)
+        self.assertTrue(v['recovered'])
+
     def test_real_ingest_line_with_source(self):
         line = ('RECV-SECOND unix_ms=7000 source=phone session=3 video=29 audio=47 idr=1 bytes=99 last_media_ms=12 '
                 'longest_gap_ms=40 state=live degraded=-')

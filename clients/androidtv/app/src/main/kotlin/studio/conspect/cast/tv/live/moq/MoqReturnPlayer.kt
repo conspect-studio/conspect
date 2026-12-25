@@ -109,6 +109,13 @@ internal class MoqReturnPlayer(
     val audioPeak: Int get() = audio?.lastPeak ?: 0
     val audioDecodedFrames: Long get() = audio?.decodedFrames ?: 0
     val audioDroppedFrames: Long get() = audio?.droppedFrames ?: 0
+    /** Audio access units: received from the relay, admitted by the gate, refused by a full decoder input. */
+    @Volatile var audioUnitsIn = 0L
+        private set
+    @Volatile var audioUnitsAdmitted = 0L
+        private set
+    @Volatile var audioUnitsRefused = 0L
+        private set
     val renewalCount: Int get() = renewals
 
     /** The explicit local action that starts playback. */
@@ -255,6 +262,7 @@ internal class MoqReturnPlayer(
                 val f = consumer.next() ?: break
                 if (f.payload.isEmpty()) continue // moq-mux closes each group with an empty frame
                 val pts = f.timestampUs.toLong()
+                if (!isVideo) audioUnitsIn++
                 val admitted: Boolean
                 val retired: Int?
                 synchronized(lock) {
@@ -268,7 +276,10 @@ internal class MoqReturnPlayer(
                 if (isVideo) {
                     val annexB = try { Nal.avccToAnnexB(f.payload, prefix) } catch (_: IllegalArgumentException) { continue }
                     video?.push(Coded(annexB, pts, f.keyframe))
-                } else audio?.push(Coded(f.payload, pts, false))
+                } else {
+                    audioUnitsAdmitted++
+                    if (audio?.push(Coded(f.payload, pts, false)) == false) audioUnitsRefused++
+                }
             }
             // Track ended. For the active leg this is a drop; a retired leg ends quietly.
             if (synchronized(lock) { current?.id == leg.id }) lost(LegFailure.Network("track ended"))
