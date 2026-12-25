@@ -126,7 +126,7 @@ internal class LiveRig(
     private val thread = HandlerThread("live-rig").apply { start() }
     private val h = Handler(thread.looper)
     private var publisher: MoqPublisher? = null
-    private var venc: LiveVideoEncoder? = null
+    @Volatile private var venc: LiveVideoEncoder? = null
     private var aenc: LiveAudioEncoder? = null
     private val vRestart = PartRestarter()
     private val aRestart = PartRestarter()
@@ -165,9 +165,9 @@ internal class LiveRig(
         val wantAudio = intent.mic && audio != null
         lastIntent = intent
         startPublisher(wantVideo, wantAudio)
-        if (intent.iso && video != null && isoFor != null) startIso(intent.mic && audio != null) {
-            if (wantVideo) startVideo()
-        } else if (wantVideo) startVideo()
+        // With the ISO on, the camera starts once the take is open, whether or not live sends video.
+        if (intent.iso && video != null && isoFor != null) startIso(intent.mic && audio != null) { startVideo() }
+        else if (wantVideo) startVideo()
         if (wantAudio) startAudio()
         if (intent.returnOn) startReturn()
     }.let {}
