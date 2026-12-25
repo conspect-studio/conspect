@@ -8174,6 +8174,15 @@ export interface components {
             /** @description The configured audio feed (`"follow"` unless set). */
             audio: Record<string, never>;
             /**
+             * @description Why a mix-minus return output is silent although its audio names a
+             *     feed (`effective_audio` is then `"none"`): `{"reason": "excluded",
+             *     "source": id}` (the routed source is one its return leaves out;
+             *     `{"reason": "excluded", "redacted": true}` when the caller may not
+             *     read that source) or `{"reason": "no_return"}` (its return bus is
+             *     missing). Absent otherwise (#1070).
+             */
+            audio_silenced?: Record<string, never> | null;
+            /**
              * @description The configured (persisted) video feed, redacted by the same rule. It
              *     differs from `video` after a refused start-up take or a fallback: the
              *     operator's intent is kept, Program is on air.
@@ -10059,7 +10068,7 @@ export interface components {
             new_encoders: number;
             /** @description Live-opened encoder sessions in use (whole-system principals only). */
             sessions_in_use?: number | null;
-            /** @description The session limit (whole-system principals only). */
+            /** @description Sampled GPU encoder ceiling, if the driver reported one. Not a cap. */
             sessions_max?: number | null;
         };
         /**

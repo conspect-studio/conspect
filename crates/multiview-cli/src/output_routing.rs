@@ -690,6 +690,9 @@ pub struct OutputRouteView {
     /// Whether the output runs a private encoded audio bus now (a take that
     /// changes its audio then costs no new audio encode).
     pub private_audio: bool,
+    /// Why a mix-minus return output carries silence (`excluded:<id>`,
+    /// `no_return`), when it does.
+    pub audio_silenced: Option<String>,
     /// The §12.4 path the engine knows by itself: `Some("P0")` while the
     /// output is on a passthrough key (#344 D2b); `None` = an encoded path
     /// (the control plane tells P1/P2/P3).
@@ -2507,7 +2510,8 @@ impl OutputRouter {
             }
             let before = (audio.private_buses(), audio.counters());
             audio.feed(tick, program, inputs, returns, dispatcher);
-            if (audio.private_buses(), audio.counters()) != before {
+            if audio.take_silenced_changed() || (audio.private_buses(), audio.counters()) != before
+            {
                 self.dirty = true;
             }
         }
@@ -5277,6 +5281,11 @@ impl OutputRouter {
                         .as_ref()
                         .map_or_else(|| "follow".to_owned(), |a| a.choice(i).label()),
                     private_audio: self.audio.as_ref().is_some_and(|a| a.has_private_bus(i)),
+                    audio_silenced: self
+                        .audio
+                        .as_ref()
+                        .and_then(|a| a.silenced(i))
+                        .map(crate::routing_audio::Silenced::label),
                     path: self.pass.on_key(i, o.key).then(|| "P0".to_owned()),
                     passthrough: self.pass.view(i),
                     reset: o.reset.clone(),

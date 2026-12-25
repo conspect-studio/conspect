@@ -252,6 +252,7 @@ fn routing() -> Arc<FakeRouting> {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_silenced: None,
         },
     );
     Arc::new(FakeRouting {

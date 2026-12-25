@@ -962,6 +962,7 @@ impl OutputRoutingAdapter {
                         }),
                         pending_audio: view.pending.as_ref().and_then(|p| p.audio.clone()),
                         private_audio: view.private_audio,
+                        audio_silenced: view.audio_silenced.clone(),
                     },
                 );
             }
@@ -1164,6 +1165,7 @@ mod tests {
             audio: audio.to_owned(),
             audio_choice: choice.to_owned(),
             private_audio: private,
+            audio_silenced: None,
             path: None,
             passthrough: None,
             reset: None,

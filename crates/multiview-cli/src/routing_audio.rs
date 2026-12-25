@@ -471,12 +471,93 @@ struct OutputAudio {
     /// `excluded` (bus strip ids, aliases resolved) is silence on every
     /// route. Such an output never shares a steady encoder.
     mix_minus: Option<MixMinus>,
+    /// Why this return output's carried audio is silence, when it is
+    /// (updated each fed tick; logged on change).
+    silenced: Option<Silenced>,
 }
 
 /// A mix-minus return output's audio identity (#1070 review F1).
 struct MixMinus {
     index: usize,
     excluded: Vec<String>,
+}
+
+/// Why a mix-minus return output carries silence instead of what its
+/// audio label names (operator visibility, #1070 follow-up).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Silenced {
+    /// The carried route resolves to a strip the return excludes (the id
+    /// as routed: a source, the PVW source, or a track's input).
+    Excluded(String),
+    /// The return's own PCM is missing or not one tick long: it fails
+    /// closed to silence, never to the program.
+    NoReturn,
+}
+
+impl Silenced {
+    /// The wire form: `excluded:<id>` or `no_return`.
+    #[must_use]
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Excluded(id) => format!("excluded:{id}"),
+            Self::NoReturn => "no_return".to_owned(),
+        }
+    }
+
+    fn is(&self, other: Option<SilencedBy<'_>>) -> bool {
+        match (self, other) {
+            (Self::Excluded(a), Some(SilencedBy::Excluded(b))) => a == b,
+            (Self::NoReturn, Some(SilencedBy::NoReturn)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// [`Silenced`] borrowed for the per-tick comparison (no allocation on a
+/// steady tick).
+#[derive(Clone, Copy)]
+enum SilencedBy<'a> {
+    Excluded(&'a str),
+    NoReturn,
+}
+
+impl SilencedBy<'_> {
+    fn owned(self) -> Silenced {
+        match self {
+            Self::Excluded(id) => Silenced::Excluded(id.to_owned()),
+            Self::NoReturn => Silenced::NoReturn,
+        }
+    }
+}
+
+/// Why return `m` carrying `src` is silent this tick, if it is: the routed
+/// id (alias resolved to its strip) is excluded, or the Program it reads
+/// (its own return) is missing or short.
+fn silenced_by<'a>(
+    m: &MixMinus,
+    src: &'a AudioSource,
+    preview: Option<&'a str>,
+    aliases: &HashMap<String, String>,
+    returns: &[&[f32]],
+    program_len: usize,
+) -> Option<SilencedBy<'a>> {
+    let id = match src {
+        AudioSource::Program => {
+            let ok = returns
+                .get(m.index)
+                .is_some_and(|pcm| pcm.len() == program_len);
+            return (!ok).then_some(SilencedBy::NoReturn);
+        }
+        AudioSource::Silence => return None,
+        AudioSource::Source(id) => id.as_str(),
+        AudioSource::Preview => preview?,
+        AudioSource::Track { input, .. } => input.as_str(),
+    };
+    let strip = aliases.get(id).map_or(id, String::as_str);
+    m.excluded
+        .iter()
+        .any(|x| x == strip || x == id)
+        .then_some(SilencedBy::Excluded(id))
 }
 
 struct Retry {
@@ -735,6 +816,9 @@ pub(crate) struct RoutedAudio {
     outputs: Vec<OutputAudio>,
     steady: HashMap<usize, SteadyBus>,
     feed_tick: u64,
+    /// A return output's [`Silenced`] changed since the router last asked
+    /// ([`Self::take_silenced_changed`]).
+    silenced_changed: bool,
     live_workers: Arc<AtomicUsize>,
     events_tx: SyncSender<AudioEvent>,
     events: Receiver<AudioEvent>,
@@ -845,11 +929,13 @@ impl RoutedAudio {
                     delay: SourceDelay::default(),
                     inert: false,
                     mix_minus: None,
+                    silenced: None,
                 })
                 .collect(),
             config,
             steady: HashMap::new(),
             feed_tick: 0,
+            silenced_changed: false,
             live_workers: Arc::new(AtomicUsize::new(0)),
             events_tx,
             events,
@@ -938,6 +1024,63 @@ impl RoutedAudio {
         self.outputs
             .get(output)
             .map_or(AudioChoice::Follow, |o| o.choice.clone())
+    }
+
+    /// Why return output `output` carries silence, when it does (see
+    /// [`Silenced::label`]).
+    pub(crate) fn silenced(&self, output: usize) -> Option<&Silenced> {
+        self.outputs.get(output).and_then(|o| o.silenced.as_ref())
+    }
+
+    /// Refresh each return output's [`Silenced`] reason from what it carries
+    /// this tick; a change is logged (once, not per tick). Steady ticks
+    /// allocate nothing.
+    fn update_silenced(&mut self, program_len: usize, returns: &[&[f32]]) {
+        if self.outputs.iter().all(|o| o.mix_minus.is_none()) {
+            return;
+        }
+        let preview: Option<Arc<str>> = self.preview.as_ref().and_then(|p| p.load());
+        let aliases = self.aliases.as_ref().map(|load| load()).unwrap_or_default();
+        for output in 0..self.outputs.len() {
+            let Some(o) = self.outputs.get(output) else {
+                continue;
+            };
+            let Some(m) = o.mix_minus.as_ref() else {
+                continue;
+            };
+            let src = self.carried_source(output).unwrap_or(&AudioSource::Program);
+            let now = silenced_by(m, src, preview.as_deref(), &aliases, returns, program_len);
+            let same = match &o.silenced {
+                Some(w) => w.is(now),
+                None => now.is_none(),
+            };
+            if same {
+                continue;
+            }
+            let now = now.map(SilencedBy::owned);
+            match &now {
+                Some(Silenced::Excluded(id)) => tracing::warn!(
+                    output,
+                    source = %id,
+                    "routing: return output is silent: it carries a source its mix-minus excludes"
+                ),
+                Some(Silenced::NoReturn) => tracing::warn!(
+                    output,
+                    "routing: return output is silent: its mix-minus return bus is missing"
+                ),
+                None => tracing::info!(output, "routing: return output carries audio again"),
+            }
+            if let Some(o) = self.outputs.get_mut(output) {
+                o.silenced = now;
+            }
+            self.silenced_changed = true;
+        }
+    }
+
+    /// Whether a return output's [`Silenced`] reason changed since the last
+    /// call (the router republishes its readback then).
+    pub(crate) fn take_silenced_changed(&mut self) -> bool {
+        std::mem::take(&mut self.silenced_changed)
     }
 
     /// The label of the audio the output carries once every scheduled change
@@ -2103,6 +2246,7 @@ impl RoutedAudio {
         self.feed_tick = tick;
         self.finish_retries(dispatcher);
         self.retry_audio(tick, dispatcher);
+        self.update_silenced(program.interleaved().len(), returns);
         let frames = program.frame_count();
         if frames == 0
             || (self.steady.is_empty()
