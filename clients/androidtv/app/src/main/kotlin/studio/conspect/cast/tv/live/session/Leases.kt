@@ -79,10 +79,16 @@ internal class EnginePlayLeases(private val http: EngineHttp, private val baseUr
     }
 }
 
-internal class EnginePublishLeases(private val http: EngineHttp, private val baseUrl: String, private val sourceId: String,
+internal class EnginePublishLeases(private val http: EngineHttp, private val base: () -> String, private val sourceId: String,
     private val sessionToken: () -> String, private val nowMs: () -> Long) : LeaseSource {
-    init { require(baseUrl.startsWith("https://")) }
-    private fun path() = "$baseUrl/api/v1/sources/${enc(sourceId)}/moq-publish"
+    /** A fixed engine address (tests, lab). The connected flow passes a supplier: a session renewal may move it. */
+    constructor(http: EngineHttp, baseUrl: String, sourceId: String, sessionToken: () -> String, nowMs: () -> Long) :
+        this(http, { baseUrl }, sourceId, sessionToken, nowMs) { require(baseUrl.startsWith("https://")) }
+    private fun path(): String {
+        val baseUrl = base()
+        require(baseUrl.startsWith("https://")) { "engine base must be https" }
+        return "$baseUrl/api/v1/sources/${enc(sourceId)}/moq-publish"
+    }
     @Volatile var lastGrant: PublishGrant? = null
         private set
 

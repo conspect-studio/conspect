@@ -297,6 +297,12 @@ class LiveActivity : Activity() {
         ended = null; awayNote = null
         val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return
         val obj = intent.getStringExtra(EXTRA_OBJECT) ?: return
+        // The real rig from the connected flow's open session. Without one (signed out, process restarted) nothing
+        // can send: say so instead of starting a broadcast that cannot reach the studio.
+        if (LiveService.rigFactory == null && !studio.conspect.cast.tv.live.service.LiveConnection.installFor(engine, obj)) {
+            AlertDialog.Builder(this).setMessage("Connect to the studio again to go live.").setPositiveButton("OK", null).show()
+            return
+        }
         val i = LiveIntent(engine, obj, camera = true, mic = wantMic, iso = wantIso, returnOn = returnOn,
             startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION))
         val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START).putExtra(LiveService.EXTRA_INTENT, i.toJson())
