@@ -41,4 +41,12 @@ A refresh token carries its connection id and a server tag. A retired token is t
 - The server fetches one public HTTPS document for each sign-in page. The fetch refuses private addresses, redirects and proxies, and is bounded in size, time and number. A site without outbound HTTPS cannot use sign-in.
 - A generated bootstrap admin key changes on every start, so connections approved with it end at restart.
 - The guarded fetcher needs the `catalogue` feature. Every release preset has it. Other builds have no sign-in.
-- Everything runs on the control plane. File writes run off the async workers. Nothing reaches the output clock (invariants 1 and 10).
+- Everything runs on the control plane. Nothing reaches the output clock (invariants 1 and 10).
+- Sign-in shares the front-door runtime with HLS, the API, HTTP/3 and WebRTC. These limits keep it from taking that runtime down:
+  - Each save runs on a thread of its own, one at a time. It does not use the runtime's blocking pool, which serves HLS files and is waited for at shutdown.
+  - At most 32 changes wait for a save. More get 503 with `Retry-After` at once. An administrator's disconnect has 4 further places.
+  - Codes and tokens that this server does not know are refused without a place in that queue. The exception is while a change is not saved: a repeat must then reach the disk.
+  - Requests are limited per address, and all requests together by the management-plane limits (ADR-W028).
+  - At start, loading the store and pruning it have 5 s each. After that sign-in stays off and the engine starts.
+- With a disk that hangs, sign-in, renewal and disconnecting stop. A disconnected app is refused at once in memory, but only a saved change survives a restart.
+- `tests/oauth_isolation.rs` in `multiview-cli` proves this with a blocked save and 600 callers.

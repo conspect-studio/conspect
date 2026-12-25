@@ -30,7 +30,9 @@ curl -fsS "$CONSPECT_ORIGIN/api/v1/connected-apps" -H "Authorization: Bearer $CO
 curl -fsS -X DELETE "$CONSPECT_ORIGIN/api/v1/connected-apps/<id>" -H "Authorization: Bearer $CONSPECT_TOKEN"
 ```
 
-`204` means disconnected. `404` means it was already gone. `503` means that the change was not saved: repeat the request.
+The list is in `apps`. `sign_in_url` is the address to add in a client; it is `null` when the front door does not serve sign-in.
+
+`204` means disconnected. `404` means it was already gone. `503` means that the change was not saved: the app is refused now but may be able to connect again after a restart. Try again.
 
 To disconnect every app that used one key, change that key's secret or remove the key, then restart Conspect. With no `MULTIVIEW_CONTROL_TOKEN`, the admin key changes on every start, so apps connected with it are disconnected by a restart.
 
@@ -44,13 +46,15 @@ To disconnect every app that used one key, change that key's secret or remove th
 
 | You see | Do this |
 |---|---|
-| The client says the server does not support sign-in | Check that `/.well-known/oauth-protected-resource/mcp` answers on the public host. If it is 404, check the requirements above and the log for "browser sign-in". |
-| "Conspect could not verify this app" | The server could not read the app's description, or the return address is not registered in it. Check outbound HTTPS. The log gives the reason. |
+| The client says the server does not support sign-in | Check that `/.well-known/oauth-protected-resource/mcp` answers on the public host. If it is 404, check the requirements above. The log has `browser sign-in for MCP clients is ready` when it is on, and `browser sign-in for MCP clients is off` with an `error` when its storage cannot be used. |
+| "Conspect could not verify this app" | The server could not read the app's description, or the return address is not registered in it. Check outbound HTTPS. The log line `MCP sign-in refused: app not verified` has the `reason`. |
 | "This app sent a request Conspect cannot use" | The client asked for something that Conspect does not accept. Check that the URL in the client is exactly `https://<your Conspect host>/mcp`. |
+| "Conspect cannot connect apps right now" | Too many apps are connected (256 at most, counting sign-ins that are not finished). Disconnect unused apps in Settings, then try again. The log line `MCP sign-in refused` has `error="temporarily_unavailable"`. With `error="server_error"`, the server could not make a sign-in request: check the host. A disk that cannot save does not show this page; see the 503 row below. |
 | "This request has expired" | Pages last 5 minutes and work once. Start again from the app. |
 | "Too many attempts" | Wait for the time shown, then start again from the app. |
 | The app asks you to sign in again | It was disconnected, its key changed, or a sign-in answer was lost. |
-| The log says that `.multiview/oauth` cannot be used | The directory must be 0700 and the file 0600, both owned by the service user. If the file is corrupt, move it away and restart. All apps must then sign in again. |
+| The app or the client reports 503 | Connected-app changes cannot be saved. The log has `MCP sign-in: token request failed` or `connected app could not be removed from storage`. Check the disk that holds the configuration directory. |
+| The log says `browser sign-in for MCP clients is off: check .multiview/oauth beside the configuration file (directory 0700, file 0600, no symlink)` | With `error=storage did not answer within 5 s`, check the disk, then restart. Otherwise: the directory must be 0700 and the file 0600, both owned by the service user. If the file is corrupt, move it away and restart. All apps must then sign in again. |
 
 Some clients cannot use this: they need Dynamic Client Registration, or they do not support client metadata documents. Gemini CLI was reported to be one of them in October 2026. Give these clients a bearer key as described next.
 
