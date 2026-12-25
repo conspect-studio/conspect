@@ -264,6 +264,9 @@ internal class LiveRig(
 
     override fun networkChanged() { publisher?.networkChanged(); returnLeg?.networkChanged() }
 
+    /** Android reports no default network: the live leg is down at once (the ISO, if any, continues). */
+    override fun networkLost() { publisher?.networkLost() }
+
     override fun trimMemory() {}
 
     /** Heat and battery: rebuild the video encoder for the new step; AUDIO_ONLY stops video, live continues. */

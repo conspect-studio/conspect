@@ -431,7 +431,9 @@ class LiveService : Service() {
                 }
             }
             override fun onLost(network: Network) {
-                main.post { if (network == lastNetwork) networkWasLost = true }
+                // The leg is marked down at once (lead: no "Sending" while nothing can arrive); a switch to another
+                // network that is already up arrives as onAvailable and redials.
+                main.post { if (network == lastNetwork) { networkWasLost = true; rig?.networkLost() } }
             }
         }
         cm.registerDefaultNetworkCallback(cb)
@@ -459,6 +461,8 @@ internal interface MediaRig {
     fun micLive(on: Boolean)
     fun cue(cue: LiveCue)
     fun networkChanged()
+    /** The default network is gone (onLost). */
+    fun networkLost() {}
     fun trimMemory()
     fun release()
 }

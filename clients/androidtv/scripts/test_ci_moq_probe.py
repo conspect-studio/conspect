@@ -486,3 +486,44 @@ class ScreensFirstTest(unittest.TestCase):
                 self.assertTrue((Path(d) / 'screens.json').exists())
         finally:
             mp.live_screens = orig
+
+
+class DeadLinkTest(unittest.TestCase):
+    def view(self, ms, leg, sending):
+        return f'INSTRUMENTATION_STATUS: moq_bg_view=unix_ms={ms},leg={leg},sending={str(sending).lower()}'
+
+    def test_state_change_is_timed_from_the_event_start(self):
+        out = '\n'.join([self.view(1000, 'Live', True), self.view(11_800, 'Reconnecting', False),
+                         self.view(30_000, 'Live', True), self.view(43_500, 'Reconnecting', False)])
+        rows = mp.state_changes(out, [dict(event='path-dead', started_ms=10_000, unix_ms=10_050),
+                                      dict(event='network-off', started_ms=40_000, unix_ms=40_100)])
+        self.assertEqual([1800, 3500], [r['ms'] for r in rows])
+        self.assertEqual([True, False], [r['ok'] for r in rows])
+        self.assertEqual('Reconnecting', rows[0]['to'])
+
+    def test_no_state_change_or_not_sending_before_fails(self):
+        rows = mp.state_changes(self.view(1000, 'Connecting', False), [dict(event='network-off', started_ms=5000, unix_ms=5000)])
+        self.assertFalse(rows[0]['ok'])
+        self.assertFalse(rows[0]['was_sending'])
+
+    def test_path_dead_drops_and_restores_receiver_quic_on_the_host_and_is_an_allowed_gap(self):
+        ev = {label: (t, cmds) for t, label, cmds in mp.bg_events()}
+        t, cmds = ev['path-dead']
+        self.assertEqual(['__host__:iptables', '__host__:ip6tables'], [c[0] for c in cmds])
+        self.assertIn(str(mp.PORT + 10), cmds[0])
+        self.assertEqual('-I', cmds[0][1])
+        self.assertEqual('-D', ev['path-restored'][1][0][1])
+        self.assertEqual([], mp.require_receiver([dict(event='path-dead', longest_gap_s=25, still_silent_at_end=False)]))
+        self.assertTrue(mp.require_receiver([dict(event='path-restored', longest_gap_s=99, still_silent_at_end=False)]))
+
+    def test_unconfirmed_units_count_as_sent_and_are_reported(self):
+        tick = 'INSTRUMENTATION_STATUS: moq_bg_tick=t={t},unix_ms={ms},video=30,audio={a},leases=-1,audio_lag_ms=1,enc_busy=0,unconfirmed_video=0,unconfirmed_audio={u}'
+        out = '\n'.join(tick.format(t=i, ms=1_000_000 + i * 1000, a=47 - (10 if i == 5 else 0), u=10 if i == 5 else 0)
+                        for i in range(1, 20))
+        recv = '\n'.join(f'RECV-SECOND unix_ms={1_000_000 + i * 1000} session=1 video=30 audio={37 if i == 5 else 47}'
+                         for i in range(1, 20))
+        d = mp.delivery(out, recv, [], 120)
+        self.assertEqual(19 * 47, d['audio_sent'])
+        self.assertEqual(19 * 47 - 10, d['audio_received'])
+        self.assertEqual(10, d['unconfirmed_audio'])
+        self.assertEqual(10, d['unconfirmed_audio_outside_cut'])

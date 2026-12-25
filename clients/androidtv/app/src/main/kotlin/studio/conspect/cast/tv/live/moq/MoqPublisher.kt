@@ -102,10 +102,23 @@ internal class MoqPublisher(
     /** Legs whose video began, each on a keyframe by construction. */
     @Volatile var legsStartingOnKey = 0L
         private set
+    /**
+     * Units handed to a live connection whose peer was acknowledging (any QUIC acknowledgement within
+     * [AckWatch.SILENT_MS]). Units written while the peer was silent are counted in [unconfirmedVideo] /
+     * [unconfirmedAudio] instead and moved here only if acknowledgements resume on the same connection.
+     */
     @Volatile var sentVideo = 0L
         private set
     @Volatile var sentAudio = 0L
         private set
+    /** Written into a connection that was not acknowledging at the time (lead: "sent, not confirmed"). */
+    @Volatile var unconfirmedVideo = 0L
+        private set
+    @Volatile var unconfirmedAudio = 0L
+        private set
+    @Volatile private var peerSilent = false
+    private var pendingV = 0L
+    private var pendingA = 0L
     /** Units with no open leg (dialling, redialling, ended): by design, never buffered stale. */
     @Volatile var droppedOffline = 0L
         private set
@@ -132,6 +145,16 @@ internal class MoqPublisher(
     /** The default network changed: a leg waiting to redial goes at once. */
     fun networkChanged() { mark("network"); post(LegEvent.NetworkChanged(nowMs())) }
 
+    /**
+     * Android reports no default network (lead, #1070): the live leg is down NOW, so the screen says Reconnecting
+     * instead of "Sending" while units go into a dead connection. The redial waits for [networkChanged].
+     */
+    fun networkLost() {
+        if (synchronized(lock) { leg == null }) return
+        mark("network-lost")
+        lost(LegFailure.Network("network lost"))
+    }
+
     /** Final. Called on user Stop, lock, background, permission loss. Never resumes. */
     fun stop() = post(LegEvent.Stop)
 
@@ -146,7 +169,7 @@ internal class MoqPublisher(
         }
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
-            sentVideo++
+            if (peerSilent) pendingV++ else sentVideo++
             reached("first-video")
         } catch (e: Throwable) { droppedWrite++; fail(e) }
     }
@@ -155,7 +178,7 @@ internal class MoqPublisher(
         val p = audioOut ?: run { droppedOffline++; return }
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
-            sentAudio++
+            if (peerSilent) pendingA++ else sentAudio++
             reached("first-audio")
             // One group per ~100 ms (moq-interop.md publish rule 6): bounded latency, low per-group overhead.
             if (++audioSinceCut >= AUDIO_FRAMES_PER_GROUP) { audioSinceCut = 0; p.cut() }
@@ -194,6 +217,7 @@ internal class MoqPublisher(
     }
 
     private fun teardown() {
+        settlePending(confirmed = false)
         val old = synchronized(lock) { leg.also { leg = null } }
         videoOut = null; audioOut = null
         status = null
@@ -242,11 +266,38 @@ internal class MoqPublisher(
             requestKeyframe() // every new session starts at an IDR with SPS/PPS
             post(LegEvent.Flowing(nowMs())) // transport up; "Sending" still waits for the engine's own status
             l.jobs += scope.launch { watchClosed(l) }
+            l.jobs += scope.launch { watchAcks(l) }
             l.jobs += scope.launch { pollStatus(l) }
             if (quality != null) l.jobs += scope.launch { adapt(l) }
         } catch (e: Throwable) {
             runCatching { moq.close() }; runCatching { leases.release(lease) }
             lost(classifyMoq(e))
+        }
+    }
+
+    /** Units written while the peer was silent: confirmed if it acknowledges again, else unconfirmed for good. */
+    @Synchronized private fun settlePending(confirmed: Boolean) {
+        if (confirmed) { sentVideo += pendingV; sentAudio += pendingA }
+        else { unconfirmedVideo += pendingV; unconfirmedAudio += pendingA }
+        pendingV = 0; pendingA = 0
+        peerSilent = false
+    }
+
+    /**
+     * A dead path with the network still reported up (lead, #1070): QUIC keeps "sending" into it. Every 250 ms the
+     * connection's received-packet count is read; while we send and nothing at all comes back (no ACK, nothing) for
+     * [AckWatch.SILENT_MS], the leg is lost and redialled, so "Sending" ends within 2 s.
+     */
+    private suspend fun watchAcks(l: Leg) {
+        val w = AckWatch()
+        while (synchronized(lock) { leg === l }) {
+            delay(250)
+            val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
+            when (w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), nowMs())) {
+                AckWatch.Verdict.OK -> if (peerSilent) settlePending(confirmed = true)
+                AckWatch.Verdict.SILENT -> peerSilent = true
+                AckWatch.Verdict.DEAD -> { mark("ack-silent"); lost(LegFailure.Network("no acknowledgements")); return }
+            }
         }
     }
 
@@ -299,4 +350,35 @@ internal class MoqPublisher(
     }
 
     companion object { const val AUDIO_FRAMES_PER_GROUP = 5 } // 5 x 1024 / 48 kHz = 107 ms
+}
+
+/**
+ * Peer liveness from QUIC counters, pure. OK: the peer sent something (an ACK at least) since the last sample, or we
+ * sent nothing. SILENT: we sent and nothing came back since [silentSinceMs] (over 300 ms: a normal ACK delay is
+ * 25 ms plus the round trip). DEAD: silent for [SILENT_MS] while sending.
+ */
+internal class AckWatch {
+    enum class Verdict { OK, SILENT, DEAD }
+    private var sent = -1L
+    private var received = -1L
+    private var silentSinceMs = -1L
+
+    fun sample(packetsSent: Long?, packetsReceived: Long?, nowMs: Long): Verdict {
+        if (packetsSent == null || packetsReceived == null) return Verdict.OK
+        val sentMore = sent >= 0 && packetsSent > sent
+        val heard = received >= 0 && packetsReceived > received
+        sent = packetsSent; received = packetsReceived
+        if (heard || !sentMore) { if (heard) silentSinceMs = -1; return Verdict.OK }
+        if (silentSinceMs < 0) silentSinceMs = nowMs
+        val silent = nowMs - silentSinceMs
+        return when {
+            silent >= SILENT_MS -> Verdict.DEAD
+            silent >= 300 -> Verdict.SILENT
+            else -> Verdict.OK
+        }
+    }
+
+    /** 1.5 s of total silence while sending (an ACK is due every couple of packets), plus at most one 250 ms
+     * sampling step and the ~200 ms since the last ACK: the leg is down within the 2 s lead asked for. */
+    companion object { const val SILENT_MS = 1_500L }
 }

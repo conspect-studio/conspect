@@ -112,10 +112,17 @@ class LiveServiceBackgroundTest {
         } else ProbeLeases("https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/?probe-publish=1")
         var publisher: MoqPublisher? = null
         var rig: LiveRig? = null
+        var lastShown = ""
         LiveService.rigFactory = { _, _, changed ->
             LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
                 MoqPublisher(leases, tls, wantVideo = v, wantAudio = a, videoHint = 640 to 360, audioConfig = asc,
-                    quality = null, requestKeyframe = key, applyQuality = {}, onView = onView,
+                    quality = null, requestKeyframe = key, applyQuality = {}, onView = { pv ->
+                        onView(pv)
+                        // What the live screen would say, with the device wall clock: the host times each event to
+                        // the state change (lead: "Sending" must end within 2 s of a dead link).
+                        val shown = "${pv.leg.javaClass.simpleName},sending=${pv.sending}"
+                        if (shown != lastShown) { lastShown = shown; report("moq_bg_view", "unix_ms=${System.currentTimeMillis()},leg=$shown") }
+                    },
                     stage = { report("moq_bg_stage", it) }, timeline = { report("moq_bg_leg", it) }).also { publisher = it }
             }, changed).also { rig = it }
         }
@@ -135,7 +142,7 @@ class LiveServiceBackgroundTest {
         // The activity goes away (as on Home or its death); the service must not care.
         shell.finish()
         val end = SystemClock.elapsedRealtime() + seconds * 1_000L
-        var lastV = 0L; var lastA = 0L
+        var lastV = 0L; var lastA = 0L; var lastUv = 0L; var lastUa = 0L
         while (SystemClock.elapsedRealtime() < end) {
             Thread.sleep(1_000)
             val p = publisher
@@ -143,10 +150,12 @@ class LiveServiceBackgroundTest {
             // unix_ms: the device wall clock, matched per second against the receiver's RECV-SECOND unix_ms.
             report("moq_bg_tick", "t=${(SystemClock.elapsedRealtime() - end) / 1000 + seconds},unix_ms=${System.currentTimeMillis()},video=${v - lastV}," +
                 "audio=${a - lastA},leases=${(leases as? ProbeLeases)?.acquired ?: -1},audio_lag_ms=${rig?.takeAudioLagMs() ?: -1}," +
-                "enc_busy=${rig?.videoBusyDrops() ?: -1}")
-            lastV = v; lastA = a
+                "enc_busy=${rig?.videoBusyDrops() ?: -1},unconfirmed_video=${(p?.unconfirmedVideo ?: 0) - lastUv}," +
+                "unconfirmed_audio=${(p?.unconfirmedAudio ?: 0) - lastUa}")
+            lastV = v; lastA = a; lastUv = p?.unconfirmedVideo ?: 0; lastUa = p?.unconfirmedAudio ?: 0
         }
-        report("moq_bg_done", "leases=${(leases as? ProbeLeases)?.acquired ?: -1},video=${publisher?.sentVideo},audio=${publisher?.sentAudio}")
+        report("moq_bg_done", "leases=${(leases as? ProbeLeases)?.acquired ?: -1},video=${publisher?.sentVideo},audio=${publisher?.sentAudio}," +
+            "unconfirmed_video=${publisher?.unconfirmedVideo},unconfirmed_audio=${publisher?.unconfirmedAudio}")
         if (mode == "start-only") {
             if ((publisher?.sentVideo ?: 0) > 0) report("moq_bg", "start-only-live")
             // Stay live while the script SIGKILLs this process. Ending the instrumentation would let the system
