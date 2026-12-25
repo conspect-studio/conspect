@@ -445,9 +445,10 @@ def sent_video(log: str) -> int:
 
 
 def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> dict:
-    """Screenshots of the live screen (`adb screencap`, nothing rendered): `live-preview` before the broadcast (dark
-    frame, Go live), `live-sending` while the lab broadcast sends (camera picture, chips, mic meter), and
-    `live-sending-muted`. Returns per shot the file and size, or why it was not taken. Evidence only."""
+    """Screenshots of the live screen (`adb screencap`, nothing rendered) in the states of boards r4-04/r4-05, with the
+    emulated camera's moving scene: preview, camera off, connecting, after a failed start, sending, muted,
+    reconnecting, landscape, tablet, font scale 2.0, interrupted (the shade alert). Recording + sending is reported
+    as skipped (no ISO in the live rig yet). Per shot the file and size, or why it was not taken. Evidence only."""
     if receiver is None:
         return {'skipped': 'needs the real receiver (the lab publishes through engine leases)'}
     out.mkdir(parents=True, exist_ok=True)
@@ -463,19 +464,60 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         except Exception as exc:  # evidence only: record why
             shots[name] = dict(error=type(exc).__name__)
 
+    def clear_outcome():
+        # Each state shot starts without an earlier round's outcome note; the note itself has its own shot.
+        device.raw('shell', 'run-as', es.APP_ID, 'rm', '-f', 'no_backup/live-outcome.txt', timeout=30)
+
+    def screen(wait=4, keep_outcome=False):
+        if not keep_outcome:
+            clear_outcome()
+        sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
+        sleep(wait)
+
+    def start(base, real):
+        sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', base,
+           '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', fingerprint,
+           '--es', 'real', real, t=60)
+
+    def stop():
+        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+        sleep(2)
+
+    def step(name, fn):
+        try:
+            fn()
+        except Exception as exc:  # evidence only: one failed state never hides the others
+            shots[name] = dict(error=type(exc).__name__)
+
     sh('am', 'force-stop', es.APP_ID)
     sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
-    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
-    sleep(4)
+    # Preview ready: the emulated camera's moving scene before Go live.
+    screen(6)
     shot('live-preview')
+    # Camera off: the permission revoked (Android kills the app for that); the panel must say why.
+    def camera_off():
+        sh('pm', 'revoke', es.APP_ID, 'android.permission.CAMERA')
+        screen()
+        shot('live-camera-off')
+        sh('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
+    step('live-camera-off', camera_off)
+    # Connecting: a receiver address nothing answers, so the engine never confirms.
+    def connecting():
+        start('https://[::1]:9', '1')
+        screen(3)
+        shot('live-connecting')
+        stop()
+        # The start never sent: the next screen must say so, never "Stopped by you" (lead, gate 2 item 1).
+        sh('am', 'force-stop', es.APP_ID)
+        screen(4, keep_outcome=True)
+        shot('live-after-failed-start')
+    step('live-connecting', connecting)
     live, source = False, None
     # The emulator's own camera and mic first (what a phone shows); if that never sends, the lab pattern, so the
     # sending state is still shown and the reason is recorded.
     for real in ('1', '0'):
         sh('logcat', '-c')
-        sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', receiver.base(),
-           '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', fingerprint,
-           '--es', 'real', real, t=60)
+        start(receiver.base(), real)
         log = ''
         for _ in range(LIVE_WAIT_S // 2):
             sleep(2)
@@ -489,18 +531,63 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         shots['not_live_' + ('camera' if real == '1' else 'pattern')] = [
             redact(l)[-200:] for l in wide.splitlines()
             if re.search(r'LiveLab|studio\.conspect|Camera|AudioRecord|FATAL|Exception', l)][-12:]
-        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
-        sleep(2)
+        stop()
     shots['live'] = live
     shots['source'] = source
-    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
-    sleep(5)
+    screen(5)
     shot('live-sending')
     sh('am', 'start', '-n', LAB, '--es', 'op', 'mute')
     sleep(3)
     shot('live-sending-muted')
-    sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+    sh('am', 'start', '-n', LAB, '--es', 'op', 'mute')
     sleep(2)
+    # Reconnecting: the network cut while sending ("Not sending · still trying").
+    def reconnecting():
+        sh('svc', 'wifi', 'disable'); sh('svc', 'data', 'disable')
+        sleep(8)
+        shot('live-reconnecting')
+        sh('svc', 'wifi', 'enable'); sh('svc', 'data', 'enable')
+        sleep(10)
+    step('live-reconnecting', reconnecting)
+    def landscape():
+        sh('settings', 'put', 'system', 'accelerometer_rotation', '0')
+        sh('settings', 'put', 'system', 'user_rotation', '1')
+        sleep(4)
+        shot('live-landscape')
+        sh('settings', 'put', 'system', 'user_rotation', '0')
+        sleep(3)
+    step('live-landscape', landscape)
+    def tablet():
+        sh('wm', 'size', '1600x2560'); sh('wm', 'density', '320')
+        sleep(5)
+        shot('live-tablet')
+        sh('wm', 'size', 'reset'); sh('wm', 'density', 'reset')
+        sleep(4)
+    step('live-tablet', tablet)
+    def font2():
+        sh('settings', 'put', 'system', 'font_scale', '2.0')
+        sleep(5)
+        shot('live-font-2')
+        sh('settings', 'put', 'system', 'font_scale', '1.0')
+        sleep(3)
+    step('live-font-2', font2)
+    # Interrupted: the app process killed while live; the alert in the shade is the screen the person sees.
+    def interrupted():
+        sh('input', 'keyevent', 'KEYCODE_HOME')
+        sleep(2)
+        pid = sh('pidof', es.APP_ID).strip().split()
+        if pid:
+            device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30)
+        sleep(6)
+        sh('cmd', 'statusbar', 'expand-notifications')
+        sleep(2)
+        shot('live-interrupted')
+        sh('cmd', 'statusbar', 'collapse')
+    step('live-interrupted', interrupted)
+    # Recording and sending: NOT captured. The live rig does not record an ISO yet (#1070 priority 3); a REC chip
+    # here would claim a recording that does not exist.
+    shots['live-recording-sending'] = dict(skipped='the live rig records no ISO yet')
+    stop()
     return shots
 
 

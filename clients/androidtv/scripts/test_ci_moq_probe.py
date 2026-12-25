@@ -359,7 +359,14 @@ class LiveScreensTest(unittest.TestCase):
         finally:
             mp.cc.screencap = orig
         self.assertTrue(r['live'])
-        self.assertEqual({'live-preview', 'live-sending', 'live-sending-muted', 'live', 'source'}, set(r))
+        self.assertEqual({'live-preview', 'live-camera-off', 'live-connecting', 'live-after-failed-start', 'live-sending',
+                          'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-tablet', 'live-font-2',
+                          'live-interrupted', 'live-recording-sending', 'live', 'source'}, set(r))
+        self.assertIn('skipped', r['live-recording-sending'])
+        # Every changed setting is put back.
+        flat = [' '.join(map(str, a)) for a in calls]
+        for undo in ('svc wifi enable', 'wm size reset', 'font_scale 1.0', 'user_rotation 0', 'pm grant'):
+            self.assertTrue(any(undo in c for c in flat), undo)
         self.assertEqual('camera+mic', r['source'])
         self.assertEqual('RuntimeError', r['live-sending']['error'])
         self.assertTrue(any('op' in a and 'stop' in a for a in calls))
