@@ -1422,6 +1422,22 @@ pub fn load_device_public_key(
     Ok(store.public_key_raw())
 }
 
+/// Load the durable device signer (the same key licensing binds) for another
+/// device-PoP client, such as the engine uplink. Fails closed exactly like
+/// [`load_device_public_key`]: a corrupt key is never regenerated.
+///
+/// # Errors
+/// As [`load_device_public_key`].
+#[cfg(feature = "heartbeat")]
+pub fn load_device_signer(
+    dir: &str,
+) -> Result<
+    std::sync::Arc<dyn multiview_licence::heartbeat::DeviceSigner>,
+    multiview_licence::heartbeat::HeartbeatError,
+> {
+    Ok(std::sync::Arc::new(DeviceKeyStore::load_or_generate(dir)?))
+}
+
 /// The live Conspect HTTP transport (the cli-boundary implementation of
 /// [`multiview_licence::heartbeat::LicenceServer`]). Owns the `reqwest` (rustls)
 /// client so the leaf crate stays socket-free; carries the account JWT bearer +

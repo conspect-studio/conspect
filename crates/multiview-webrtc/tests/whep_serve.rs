@@ -68,6 +68,12 @@ fn negotiate_admits_a_viewer_and_answers_sendonly() {
         "a session id is minted"
     );
     assert_eq!(handle.live_viewer_count("pgm"), 1);
+    // The account-session sweep's liveness probe (conspect#1070 finding 2).
+    let id = negotiated.session_id.as_str();
+    assert!(handle.is_live("pgm", id));
+    assert!(!handle.is_live("other", id));
+    assert!(handle.release("pgm", id));
+    assert!(!handle.is_live("pgm", id));
     // Keep the endpoint alive until here (it owns the socket).
     drop(endpoint);
 }

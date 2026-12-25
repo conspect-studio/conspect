@@ -381,6 +381,17 @@ impl MoqRegistry {
             }
         });
     }
+    /// Whether lease `id` is still admitted (not expired, revoked or fenced).
+    /// The account-session sweep uses it to notice a lease that ended without
+    /// the client's DELETE.
+    #[must_use]
+    pub fn is_live(&self, id: &str) -> bool {
+        self.entries.lock().is_ok_and(|entries| {
+            entries.get(id).is_some_and(|e| {
+                e.fence.is_some() && !e.fenced.load(std::sync::atomic::Ordering::Acquire)
+            })
+        })
+    }
     /// Fence only the owner, scope and exact binding generation.
     /// # Errors
     /// Returns unknown lease, wrong owner/scope, or stale generation.

@@ -16,6 +16,7 @@ An earlier version of this note asked for an epoch identity shared by both rails
 - **Delay.** A picture anchor's `output time - raw time`, minus that, is how long after reaching the live edge the picture shows. For the right epoch it is about the same from one picture to the next (prebuffer plus jitter hold). For another ad on the same clock it is off by the time between the two ads.
 - **Choice.** An anchor goes with the epoch whose delay is within 9 s of the previous picture's. Of epochs that fit alike, the one that holds the raw time wins, or else the one nearest to it: the programme's clock runs on through a break, so both sides of it fit, and the audio just after the break can be missing.
 - **Stalls.** When none fits but the picture is further on the same clock than the one before it, the feed stalled and carries on: it stays with that epoch. An ad that starts the clock again is not further on.
+- **Later.** When none fits because the picture shows much later than the one before it, as after a slow reconnect, it goes with the newest epoch if that one holds its raw time and no earlier picture went with it, and audio is still arriving. Otherwise it may be the picture of the next ad, whose audio is still to come.
 - **Waiting.** Otherwise, when none fits, the audio is still to come and the anchor maps nothing for now. After 10 s it falls back to raw time, as before, but only to an epoch within two minutes: audio that opens again inside a break knows only the programme's picture, which is on another clock.
 - **Keeping.** An anchor keeps its epoch as soon as that epoch holds its raw time, and in any case once its picture has been on for 10 s. So the next ad does not take it over, and an old picture never maps the audio of a later ad.
 - **Splices.** A backwards jump of more than 8 s starts an epoch (it was 10 s), so 10 s ads are told apart.
@@ -24,6 +25,7 @@ Limits:
 
 - Two ads on the same clock that start less than about 9 s apart cannot be told apart. An ad that restarts its clock less than 8 s after the last one is not seen as a splice at all.
 - A delay under 2 s was measured on audio that arrived late, as after an audio reconnect. It is not used for the next picture.
+- A picture that skipped a whole ad, with the audio of the next one still to come, can be taken for a late picture of the skipped ad.
 - The first picture of a connection has nothing to compare with, and goes by raw time and the shortest believable delay.
 
 This runs on the audio placement thread, on at most 128 anchors and 16 epochs. The output clock is not involved.
@@ -50,7 +52,7 @@ Limits:
 
 - A second video stream in the source's **own** program does count. If the stream we show stops for four seconds while such a stream carries on, the source reconnects. That is what an ad break in the same program looks like, and the two cannot be told apart.
 - The reconnect opens the stream FFmpeg ranks best among those it finds, not the one known to be sending. If a feed still declares the stopped stream, or the live window still starts with it, the source can reconnect again after another four seconds, with the usual backoff. The picture would have been frozen in that case before this change too.
-- FFmpeg opens a live HLS playlist three segments back. When a break has only just begun, that is before it, so the reconnected source would play up to the break and reconnect again. A connection that ended this way within 30 s is therefore followed by one that opens at the newest segment. A test with an encrypted live playlist sees two reconnects per break, one at each end; before this rule a short playlist gave three.
+- FFmpeg opens a live HLS playlist three segments back. The move is noticed near the live edge, so that is often before it, and the reconnected source would play up to the move and reconnect again. The connection after a moved picture therefore opens at the newest segment. Any other reconnect still opens three segments back. A test with an encrypted live playlist sees two reconnects per break, one at each end. The newest segment leaves less in reserve: if the next one is late, the picture stands still.
 - Overnight on 22 to 23 December the production feed logged 82 audio moves in about 7.5 hours, so this many reconnects can be expected there.
 - The production log shows the audio move, the late audio and no new picture anchor in the same two minutes. It has no packet trace, so it does not prove which stream the picture was on.
 

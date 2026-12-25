@@ -13,8 +13,19 @@ use crate::cast_engine::CastEngine;
 use crate::output_routing::{OutputTakeRequest, RoutedFeed, TakeSubmitError, CAST_TAKE_PREFIX};
 use crate::state::AppState;
 
-/// The longest a stream creation waits for its take's outcome.
+/// The longest a stream creation waits for the outcome of one take that the
+/// engine does not show as pending.
 pub const TAKE_WAIT: Duration = Duration::from_secs(3);
+/// The longest a stream creation re-issues its take for a feed that has no
+/// picture yet (#745): the engine refuses a take after 50 ticks, but opening
+/// an idle source can take longer.
+pub const FEED_WAIT: Duration = Duration::from_secs(10);
+/// What the last re-issued take may use on top of [`FEED_WAIT`]: a stream
+/// creation answers within the sum (12 s).
+pub const LAST_TAKE_GRACE: Duration = Duration::from_secs(2);
+/// The least time between two takes of one stream creation, so an engine that
+/// refuses at once is not flooded (50 ticks take longer at any usual cadence).
+const RETAKE_INTERVAL: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(25);
 
 /// The output's current picture feed from the engine readback (`None` when
@@ -30,15 +41,22 @@ pub fn live_feed(state: &AppState, config_id: &str) -> Option<RoutedFeed> {
     live.current_feed()
 }
 
+/// The engine outcome of a take whose feed had no current picture.
+pub const FEED_NOT_FRESH: &str = "refused:feed-not-fresh";
+
 /// How a cast take ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TakeResult {
     /// The output shows the feed.
     Applied,
+    /// The output shows the feed, but someone else's take put it there.
+    AlreadyShown,
     /// The engine refused or superseded it: its outcome text.
     Refused(String),
-    /// No outcome within [`TAKE_WAIT`].
+    /// No outcome in time.
     TimedOut,
+    /// The stream's owner may not read the feed or the output any more.
+    Forbidden,
     /// The take could not be enqueued.
     NotEnqueued(TakeSubmitError),
 }
@@ -86,15 +104,91 @@ pub fn submit_take(
     })
 }
 
-/// Take `config_id` to `feed` and wait (bounded by [`TAKE_WAIT`]) for the
-/// outcome: the `route.output` event of this operation, or the readback
-/// showing the feed with no take pending.
-pub async fn take_and_wait(
+/// Take `config_id` to `feed`, re-issuing a take refused only because the
+/// feed has no picture yet for up to `feed_wait` ([`FEED_WAIT`]; zero: one
+/// take). The engine keeps its refusal rule for every take and never waits
+/// for this: only the caller's request does. It gives up when someone else
+/// took the output between two of its takes, and when the owner of `stream`
+/// lost a grant the feed needs (checked before each re-issued take). When
+/// someone else's take put the awaited feed on the output, that is a success
+/// without another take. Answers within `feed_wait` + [`LAST_TAKE_GRACE`] (at
+/// least [`TAKE_WAIT`]).
+pub async fn take_when_fresh(
+    state: &AppState,
+    stream: &str,
+    config_id: &str,
+    feed: &RoutedFeed,
+    layout: Option<crate::output_routing::LayoutBody>,
+    principal: &str,
+    feed_wait: Duration,
+) -> TakeResult {
+    let started = tokio::time::Instant::now();
+    let until = started + (feed_wait + LAST_TAKE_GRACE).max(TAKE_WAIT);
+    let before = shown(state, config_id).map(|(bus, _)| bus);
+    let mut refused = false;
+    let wanted = feed.bus_name();
+    // Our refused take did not put it there.
+    let already_shown = || {
+        let theirs = shown(state, config_id).is_some_and(|now| now == (wanted.clone(), None));
+        if theirs {
+            state.cast_streams.release_moved(config_id, feed);
+        }
+        theirs
+    };
+    loop {
+        let taken = tokio::time::Instant::now();
+        let result = take_and_wait(state, config_id, feed, layout.clone(), principal, until).await;
+        if refused && result == TakeResult::TimedOut {
+            // Out of time on a later take: the feed is what was slow.
+            return TakeResult::Refused(FEED_NOT_FRESH.to_owned());
+        }
+        let slow = matches!(&result, TakeResult::Refused(outcome) if outcome == FEED_NOT_FRESH);
+        if slow && already_shown() {
+            return TakeResult::AlreadyShown;
+        }
+        if !slow || started.elapsed() >= feed_wait {
+            return result;
+        }
+        refused = true;
+        tokio::time::sleep_until(taken + RETAKE_INTERVAL).await;
+        let body = layout.as_ref().map(|body| body.0.as_ref());
+        if !super::reauth::may_take(state, stream, config_id, feed, body) {
+            return TakeResult::Forbidden;
+        }
+        if already_shown() {
+            return TakeResult::AlreadyShown;
+        }
+        // The readback can still show our own refused take as pending. It
+        // names no operation, so a pending take to the same feed by someone
+        // else looks the same.
+        if let Some((bus, pending)) = shown(state, config_id) {
+            let moved = before.as_ref().is_some_and(|before| *before != bus) && bus != wanted;
+            if moved || pending.is_some_and(|pending| pending != wanted) {
+                return TakeResult::Refused("superseded".to_owned());
+            }
+        }
+    }
+}
+
+/// The bus output `config_id` shows and the one a pending take moves it to.
+fn shown(state: &AppState, config_id: &str) -> Option<(String, Option<String>)> {
+    let snapshot = state.output_routing.as_ref()?.routing.snapshot()?;
+    let live = snapshot.outputs.get(config_id)?;
+    let pending = live.pending.as_ref().map(|(bus, _)| bus.clone());
+    Some((live.bus.clone(), pending))
+}
+
+/// Take `config_id` to `feed` and wait for the outcome: the `route.output`
+/// event of this operation, or the readback showing the feed with no take
+/// pending. Bounded by [`TAKE_WAIT`], or by `until` while the engine still
+/// works on the take (a feed that came late still needs its encoder).
+async fn take_and_wait(
     state: &AppState,
     config_id: &str,
     feed: &RoutedFeed,
     layout: Option<crate::output_routing::LayoutBody>,
     principal: &str,
+    until: tokio::time::Instant,
 ) -> TakeResult {
     let op = cast_operation_id();
     // Subscribe before the enqueue, so the outcome cannot be missed.
@@ -102,6 +196,9 @@ pub async fn take_and_wait(
     if let Err(error) = submit_take(state, &op, config_id, feed, layout, principal) {
         return TakeResult::NotEnqueued(error);
     }
+    // It may land from now on, also after this request ended. An applied take
+    // of someone else to the same feed releases it again.
+    state.cast_streams.mark_moved(config_id, feed, false);
     let deadline = tokio::time::Instant::now() + TAKE_WAIT;
     loop {
         while let Ok(event) = events.try_recv() {
@@ -118,7 +215,13 @@ pub async fn take_and_wait(
         if live_feed(state, config_id).as_ref() == Some(feed) {
             return TakeResult::Applied;
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        let working = || {
+            shown(state, config_id)
+                .and_then(|(_, pending)| pending)
+                .is_some_and(|pending| pending == feed.bus_name())
+        };
+        if now >= until || (now >= deadline && !working()) {
             return TakeResult::TimedOut;
         }
         tokio::time::sleep(POLL).await;
@@ -127,6 +230,12 @@ pub async fn take_and_wait(
 
 /// Finish the outputs whose last stream ended: deactivate each and, when the
 /// cast API moved its feed, take it back to Program (no wait).
+///
+/// Only a feed the cast API put there is taken back: an output that shows, or
+/// is being taken to, someone else's feed is left alone. An output already on
+/// Program, or without a readback, is taken to Program as well: that cuts
+/// nobody's picture, and it registers the move with the labeller. The sink is
+/// deactivated in every case.
 pub fn finish(state: &AppState, ended: &[super::Ended]) {
     for end in ended {
         if let Some(engine) = state.cast_engine.as_ref() {
@@ -134,7 +243,13 @@ pub fn finish(state: &AppState, ended: &[super::Ended]) {
                 tracing::debug!(%error, output = %end.output, "cast: deactivate failed");
             }
         }
-        if end.moved {
+        if !end.moved.is_empty() {
+            let theirs = shown(state, &end.config_id).is_some_and(|(bus, pending)| {
+                super::registry::foreign(&end.moved, &pending.unwrap_or(bus))
+            });
+            if theirs {
+                continue;
+            }
             let op = cast_operation_id();
             if let Err(error) = submit_take(
                 state,
@@ -154,7 +269,13 @@ pub fn finish(state: &AppState, ended: &[super::Ended]) {
 /// call and the 5 s timer).
 pub fn sweep_now(state: &AppState) {
     let sinks = super::reauth::sinks(state);
-    let ended = state.cast_streams.sweep_with(sinks.as_ref());
+    let routing = state
+        .output_routing
+        .as_ref()
+        .and_then(|control| control.routing.snapshot());
+    let ended = state
+        .cast_streams
+        .sweep_with(sinks.as_ref(), routing.as_ref());
     finish(state, &ended);
 }
 
