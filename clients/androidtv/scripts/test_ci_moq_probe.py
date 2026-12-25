@@ -1,6 +1,8 @@
 import contextlib
 import io
+import subprocess
 import unittest
+from pathlib import Path
 
 import ci_moq_probe as mp
 
@@ -329,3 +331,34 @@ class RedactTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LiveScreensTest(unittest.TestCase):
+    def test_skipped_without_receiver(self):
+        self.assertIn('skipped', mp.live_screens(None, 'fp', None, Path('/nonexistent')))
+
+    def test_shots_taken_and_never_raise(self):
+        import tempfile
+        calls = []
+
+        class Dev:
+            def raw(self, *a, timeout=30):
+                calls.append(a)
+                out = b'LiveLab : sent video=5\n' if 'logcat' in a else b''
+                return subprocess.CompletedProcess(a, 0, out, b'')
+
+        class Rec:
+            token = 't'
+            def base(self): return 'https://[::1]:1'
+
+        orig = mp.cc.screencap
+        mp.cc.screencap = lambda d: (_ for _ in ()).throw(RuntimeError('no screen'))
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                r = mp.live_screens(Dev(), 'fp', Rec(), Path(d), sleep=lambda s: None)
+        finally:
+            mp.cc.screencap = orig
+        self.assertTrue(r['live'])
+        self.assertEqual({'live-preview', 'live-sending', 'live-sending-muted', 'live'}, set(r))
+        self.assertEqual('RuntimeError', r['live-sending']['error'])
+        self.assertTrue(any('op' in a and 'stop' in a for a in calls))

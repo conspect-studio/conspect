@@ -399,6 +399,52 @@ def sent_video(log: str) -> int:
     return max(counts) if counts else 0
 
 
+def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> dict:
+    """Screenshots of the live screen (`adb screencap`, nothing rendered): `live-preview` before the broadcast (dark
+    frame, Go live), `live-sending` while the lab broadcast sends (camera picture, chips, mic meter), and
+    `live-sending-muted`. Returns per shot the file and size, or why it was not taken. Evidence only."""
+    if receiver is None:
+        return {'skipped': 'needs the real receiver (the lab publishes through engine leases)'}
+    out.mkdir(parents=True, exist_ok=True)
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    shots = {}
+
+    def shot(name):
+        try:
+            data = cc.screencap(device)
+            (out / f'{name}.png').write_bytes(data)
+            w, h, _ = cc.png_stats(data)
+            shots[name] = dict(file=f'screens/{name}.png', width=w, height=h)
+        except Exception as exc:  # evidence only: record why
+            shots[name] = dict(error=type(exc).__name__)
+
+    sh('am', 'force-stop', es.APP_ID)
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
+    sleep(4)
+    shot('live-preview')
+    sh('logcat', '-c')
+    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', receiver.base(),
+       '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', fingerprint,
+       '--es', 'real', '1', t=60)
+    live = False
+    for _ in range(LIVE_WAIT_S // 2):
+        sleep(2)
+        if sent_video(lab_logs(device)) > 0:
+            live = True
+            break
+    shots['live'] = live
+    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
+    sleep(5)
+    shot('live-sending')
+    sh('am', 'start', '-n', LAB, '--es', 'op', 'mute')
+    sleep(3)
+    shot('live-sending-muted')
+    sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+    sleep(2)
+    return shots
+
+
 def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
     sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
     sh('am', 'force-stop', es.APP_ID)
@@ -609,6 +655,9 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
                                           if isinstance(r, dict) else str(r)), file=sys.stderr)
         for line in (r.get('am_lines', []) if isinstance(r, dict) else []):
             print(f'process kill {mode} am: {line}', file=sys.stderr)
+    # Design gate 2 evidence, never a pass criterion: the real live screen, before and while sending.
+    verdict['live_screens'] = live_screens(device, fingerprint, receiver, logs / 'screens')
+    print('live screens: ' + json.dumps(verdict['live_screens']), file=sys.stderr)
     kill_bad = require_kill(verdict['process_kill'])
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
                                                                        if receiver is not None else [])

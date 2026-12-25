@@ -34,6 +34,8 @@ internal interface VideoSource {
 internal interface AudioSource {
     fun start(sink: (ShortArray, Long) -> Unit, failed: (Exception) -> Unit)
     fun stop()
+    /** The last block's meter level 0..[MicLevel.STEPS]. */
+    val level: Int get() = 0
 }
 
 /**
@@ -70,7 +72,7 @@ internal class LiveRig(
     @Volatile var notices: Set<Notice> = emptySet()
         private set
     /** The mic meter 0..8 (from the mic source when it measures; 0 otherwise). */
-    val micLevel: Int get() = (audio as? MicAudioSource)?.level ?: 0
+    val micLevel: Int get() = audio?.level ?: 0
         /** The publish leg is held for a new session (the engine ended or forgot ours): nothing reaches the studio. */
     val sessionLost: Boolean get() = (view?.leg as? LegState.Held)?.kind == studio.conspect.cast.tv.live.session.HoldKind.SESSION
     private val thread = HandlerThread("live-rig").apply { start() }

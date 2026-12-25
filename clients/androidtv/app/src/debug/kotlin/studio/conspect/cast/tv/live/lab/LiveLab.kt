@@ -62,9 +62,19 @@ class LiveLabActivity : Activity() {
         done = true
         val i = intent
         when (i.getStringExtra("op")) {
+            // Design gate 2: the real live screen for the lab broadcast (LiveActivity is not exported).
+            "screen" -> {
+                startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+                    .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, "lab")
+                    .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, "android-lab")
+                    .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, "Lab studio"))
+                Log.i(TAG, "op=screen")
+            }
+            "mute" -> { startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_TOGGLE_MUTE)); Log.i(TAG, "op=mute") }
             "start" -> {
                 val cfg = JSONObject().put("receiver", i.getStringExtra("receiver")).put("source", i.getStringExtra("source"))
                     .put("token", i.getStringExtra("token")).put("pin", i.getStringExtra("pin"))
+                    .put("real", i.getStringExtra("real") == "1")
                 labFile(this).writeText(cfg.toString())
                 LiveLabInstaller.install(this)
                 val live = LiveIntent("lab", "android-lab", camera = true, mic = true, iso = false, returnOn = false,
@@ -111,7 +121,12 @@ class LiveLabInstaller : ContentProvider() {
                 val leases = EnginePublishLeases(HttpsEngineHttp(pinned(pin)), cfg.getString("receiver"), cfg.getString("source"),
                     { cfg.getString("token") }, System::currentTimeMillis)
                 var publisher: MoqPublisher? = null
-                val rig = LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
+                // real=1 (screenshots): the emulator's camera and mic, so the live screen shows what a phone shows.
+                val real = cfg.optBoolean("real")
+                val camId = if (real) runCatching { context.getSystemService(android.hardware.camera2.CameraManager::class.java).cameraIdList.firstOrNull() }.getOrNull() else null
+                val video: VideoSource = camId?.let { studio.conspect.cast.tv.live.service.CameraVideoSource(context, it) } ?: Pattern()
+                val audio: AudioSource = if (real) studio.conspect.cast.tv.live.service.MicAudioSource(context) else Tone()
+                val rig = LiveRig(video, audio, LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
                     MoqPublisher(leases, MoqTls(listOf(pin)), wantVideo = v, wantAudio = a, videoHint = 640 to 360,
                         audioConfig = asc, quality = null, requestKeyframe = key, applyQuality = {}, onView = onView)
                         .also { publisher = it }
@@ -171,6 +186,7 @@ class LiveLabInstaller : ContentProvider() {
     }
 
     private class Tone : AudioSource {
+        @Volatile override var level = 0
         private val stop = AtomicBoolean()
         private var t: Thread? = null
         override fun start(sink: (ShortArray, Long) -> Unit, failed: (Exception) -> Unit) {
@@ -180,8 +196,9 @@ class LiveLabInstaller : ContentProvider() {
                 var sample = 0L
                 val start = System.nanoTime()
                 while (!stop.get()) {
-                    sink(ShortArray(1024) { i -> (8000 * sin(2 * PI * 440 * (sample + i) / 48_000)).toInt().toShort() },
-                        start + sample * 1_000_000_000L / 48_000)
+                    val block = ShortArray(1024) { i -> (8000 * sin(2 * PI * 440 * (sample + i) / 48_000)).toInt().toShort() }
+                    level = studio.conspect.cast.tv.live.service.MicLevel.of(block)
+                    sink(block, start + sample * 1_000_000_000L / 48_000)
                     sample += 1024
                     val wait = (start + sample * 1_000_000_000L / 48_000 - System.nanoTime()) / 1_000_000
                     if (wait > 0) Thread.sleep(wait)

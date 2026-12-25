@@ -146,7 +146,7 @@ internal class CameraVideoSource(private val context: Context, private val camer
  */
 internal class MicAudioSource(private val context: Context) : AudioSource {
     /** The last block's level, 0..[MicLevel.STEPS] (the meter on the live screen; shown even when muted for live). */
-    @Volatile var level = 0
+    @Volatile override var level = 0
         private set
     private val stop = AtomicBoolean()
     private var t: Thread? = null
