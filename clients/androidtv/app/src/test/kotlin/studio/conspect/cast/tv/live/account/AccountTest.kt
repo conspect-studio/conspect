@@ -32,7 +32,7 @@ class AccountTest {
         assertEquals(mapOf("response_type" to listOf("code"), "client_id" to listOf("studio.conspect.cast.tv"),
             "redirect_uri" to listOf("studio.conspect.cast.tv:/oauth2/callback"),
             "scope" to listOf("openid offline_access account:fleet:read"), "state" to listOf("ST"),
-            "code_challenge" to listOf("CH"), "code_challenge_method" to listOf("S256")), q)
+            "code_challenge" to listOf("CH"), "code_challenge_method" to listOf("S256"), "prompt" to listOf("login")), q)
         assertFalse(url.contains(' '))
     }
 
