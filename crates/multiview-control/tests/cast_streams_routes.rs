@@ -1307,8 +1307,9 @@ async fn a_feed_that_never_becomes_fresh_fails_within_the_limit() {
 #[tokio::test]
 async fn the_limit_during_a_later_take_still_says_no_picture() {
     let rig = rig();
-    slow_feed(&rig, Duration::from_millis(900), None);
-    // One take is refused at 0.9 s; the next is held past the 3 s limit.
+    slow_feed(&rig, Duration::from_millis(100), None);
+    // One take is refused at 0.1 s, long before the 1 s wait ends also on a
+    // loaded machine; the next is held past the 3 s limit.
     let hold = async {
         while rig.routing.takes().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
