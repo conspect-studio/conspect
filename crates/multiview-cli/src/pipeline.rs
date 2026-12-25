@@ -21401,7 +21401,7 @@ fn ingest_loop(plan: &IngestPlan, stop: &Arc<AtomicBool>) {
         // How long THIS connection streamed (before any backoff) — feeds the
         // healthy-reset decision below.
         let ran_for = started.elapsed();
-        timeline.ended(ended.as_ref().err().map(String::as_str), ran_for);
+        timeline.ended(ended.as_ref().err().map(String::as_str));
         if !plan.live || stop.load(Ordering::Acquire) {
             // A finite source has played out (its tile now holds its last-good
             // frame forever); a stop was requested. Either way, this thread ends.
@@ -22357,13 +22357,13 @@ impl SourceTimeline {
     /// Longer than a caption can lie ahead of the picture it arrived beside.
     const GAP: MediaTime = MediaTime::from_nanos(60_000_000_000);
 
-    /// A connection ended for `reason` after `ran_for`. libav opens a live HLS
-    /// playlist three segments back, which can be before the point where the
-    /// picture moved (#734): the source would play up to it and reconnect again.
-    /// So when a connection made shortly before ends that way, the next one opens
-    /// at the newest segment, which is past that point.
-    fn ended(&mut self, reason: Option<&str>, ran_for: Duration) {
-        self.at_edge = reason == Some(MovedPicture::REASON) && ran_for < INGEST_RECONNECT_HEALTHY;
+    /// A connection ended for `reason`. libav opens a live HLS playlist three
+    /// segments back. After a picture that moved, that is before the point where it
+    /// moved, which the reader notices near the live edge (#734): the source would
+    /// play up to it and reconnect again, without a picture and so without sound
+    /// all the while. So the next connection opens at the newest segment.
+    fn ended(&mut self, reason: Option<&str>) {
+        self.at_edge = reason == Some(MovedPicture::REASON);
     }
 
     /// A new connection is opening.
@@ -28472,20 +28472,16 @@ mod eng2_timeline_tests {
     }
 
     #[test]
-    fn only_a_picture_that_moved_again_soon_reopens_at_the_live_edge() {
-        use std::time::Duration;
-        let moved = Some(super::MovedPicture::REASON);
-        let (soon, long) = (Duration::from_secs(5), Duration::from_secs(300));
+    fn only_a_picture_that_moved_reopens_at_the_live_edge() {
         let mut timeline = super::SourceTimeline::default();
-        for (reason, ran_for, at_edge) in [
-            (moved, long, false),
-            (moved, soon, true),
-            (moved, long, false),
-            (Some("connection refused"), soon, false),
-            (None, soon, false),
+        for (reason, at_edge) in [
+            (Some(super::MovedPicture::REASON), true),
+            (Some("connection refused"), false),
+            (Some(super::MovedPicture::REASON), true),
+            (None, false),
         ] {
-            timeline.ended(reason, ran_for);
-            assert_eq!(timeline.at_edge, at_edge, "{reason:?} after {ran_for:?}");
+            timeline.ended(reason);
+            assert_eq!(timeline.at_edge, at_edge, "{reason:?}");
         }
     }
 

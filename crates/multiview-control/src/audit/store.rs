@@ -70,6 +70,7 @@ fn fits(entry: &AuditEntry) -> bool {
         + entry.object_kind.len()
         + entry.object_id.len()
         + entry.request_id.as_ref().map_or(0, String::len)
+        + entry.parent_key_id.as_ref().map_or(0, String::len)
         <= MAX_FIELDS
 }
 
@@ -84,6 +85,7 @@ impl Writer {
                 object_id: entry.object_id.clone(),
                 at_nanos: entry.at_nanos,
                 request_id: entry.request_id.clone(),
+                parent_key_id: entry.parent_key_id.clone(),
                 detail: None,
             };
             if self.tx.try_send(Message::Entry(row)).is_ok() {

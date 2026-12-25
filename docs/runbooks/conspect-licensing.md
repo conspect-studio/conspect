@@ -185,6 +185,18 @@ no-op), and issues **no** new lease (revocation by non-reissue).
 
 ## Rule-26 — live-server PoP validation (REQUIRED operator action)
 
+> **Answered 2026-12-25 (conspect#1104):** checked against a local backend (`wrangler
+> dev`), not production, the licensing loop's proof does **not** match what the backend
+> verifies (all four items below differ, plus the bound `instance_id`). The correct wire
+> is `multiview_licence::device_pop` (golden-vector tested); it accepts only the engine
+> uplink's targets and is used by the uplink (#1070).
+> The licensing loop **deliberately keeps** its old encoding (now the crate-private
+> `unverified_licensing_pop_*`) until the engine can also install the lease the backend
+> returns; switching only the proof would make the server advance while the engine
+> installs nothing (permanent `lease-stale`). Today's effect stays a harmless
+> `pop-invalid` 401 about hourly on a configured engine; output is never affected. See
+> ADR-I007 (amendment). The function names below are the pre-rename ones.
+
 The device-PoP implementation is **spec-correct + self-verifying-unit-tested**, but it
 has **NOT** been validated against the live Conspect server (no live account in the dev
 environment). **Before relying on renewal in production, validate against the live

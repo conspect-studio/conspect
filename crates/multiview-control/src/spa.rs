@@ -152,7 +152,7 @@ const INDEX_HTML: &str = "index.html";
 /// First path segments that belong to machine clients, never to the client-side
 /// router. RFC 9728/8414 discovery probes `/.well-known/oauth-*`: a `200` there
 /// makes an MCP client believe that an authorization server exists.
-const MACHINE_NAMESPACES: [&str; 4] = [".well-known", "api", "mcp", "x-nmos"];
+const MACHINE_NAMESPACES: [&str; 5] = [".well-known", "api", "mcp", "oauth", "x-nmos"];
 
 /// Whether an asset key lies in one of the [`MACHINE_NAMESPACES`].
 fn is_machine_path(key: &str) -> bool {

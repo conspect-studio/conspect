@@ -247,6 +247,10 @@ impl WhipProvider for CliWhipProvider {
     fn active_sessions(&self) -> usize {
         self.handle.live_publisher_count()
     }
+
+    fn is_live(&self, source_id: &str, session_id: &str) -> bool {
+        self.handle.is_live(source_id, session_id)
+    }
 }
 
 /// Build the per-source WHIP publish policies from the config's `webrtc` sources

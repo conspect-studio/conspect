@@ -219,6 +219,7 @@ The **production-switcher layer** — M/E (mix/effects) stages with program/prev
 - [ADR-W033](ADR-W033.md) — Operator-armed visual routing from fresh input stills (#804).
 - [ADR-W034](ADR-W034.md) — Local visual metadata, embedding search and ISO time mapping (#816).
 - [ADR-W035](ADR-W035.md) — Explicit disposable Windy preview retention (#817).
+- [ADR-W036](ADR-W036.md) — Browser sign-in for MCP clients: Conspect as its own OAuth 2.1 server for `/mcp`, with authority from an existing key (#1072).
 
 ## Dev Container
 

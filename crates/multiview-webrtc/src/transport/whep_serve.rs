@@ -434,6 +434,17 @@ impl WhepServeHandle {
         }
     }
 
+    /// Whether viewer `session_id` is still live on `output_id`: `false` once
+    /// it was released or reaped (ICE/DTLS death, idle, its feed gone).
+    #[must_use]
+    pub fn is_live(&self, output_id: &str, session_id: &str) -> bool {
+        let id = SessionId::from_str(session_id);
+        self.inner
+            .viewers_by_output
+            .lock()
+            .is_ok_and(|v| v.get(output_id).is_some_and(|ids| ids.contains(&id)))
+    }
+
     /// The number of live viewers on `output_id` (telemetry / tests).
     #[must_use]
     pub fn live_viewer_count(&self, output_id: &str) -> usize {

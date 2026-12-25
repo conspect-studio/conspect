@@ -348,7 +348,7 @@ async fn screen_cast_dial_target(address: &str, policy: &DialPolicy) -> ControlR
             (status = 409, description = "No live cast driver in this build; with a cast output: `cast-no-public-base` (control.cast_media_base is not an absolute https:// origin) or any refusal of `POST /cast/streams` (`cast-unavailable`, `cast-capacity`, `cast-no-encoder`, routing refusals); without one: no castable rendition (control.cast_media_base unset / no HLS output) or `cast-unavailable` for a `feed`.", body = crate::problem::Problem),
             (status = 422, description = "The address is not a valid host[:port], the named output is not a served HLS rendition, or `unknown-feed`.", body = crate::problem::Problem),
             (status = 429, description = "The `POST /cast/streams` creation limit (burst 4, then 1/s per principal).", body = crate::problem::Problem),
-            (status = 503, description = "`engine-busy`: the take onto the cast output did not settle within 3 s.", body = crate::problem::Problem),
+            (status = 503, description = "`engine-busy`: the take onto the cast output did not settle in time (at most 12 s).", body = crate::problem::Problem),
         ),
     )
 )]
@@ -548,6 +548,7 @@ async fn start_stream_session(
         &create,
         limit_to_720p,
         Some((request.receiver_id.as_deref(), &request.address)),
+        state.cast_streams.feed_wait(),
     )
     .await?
     {

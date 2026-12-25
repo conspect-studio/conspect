@@ -176,7 +176,8 @@ export function installMockCastSdk(options: { deviceName?: string } = {}): MockC
     sessionId: 'mock-session-1',
     getCastDevice: () => device,
     loadMedia,
-    getMediaSession: () => mediaSession,
+    // Real CAF: null on a session our picker just opened, until a LOAD.
+    getMediaSession: () => (pickedEmpty && loadMedia.mock.calls.length === 0 ? null : mediaSession),
     endSession,
     getVolume: () => volume,
     isMute: () => muted,
@@ -204,10 +205,12 @@ export function installMockCastSdk(options: { deviceName?: string } = {}): MockC
 
   const requestSession = vi.fn(() => {
     hasSession = true;
+    pickedEmpty = true;
     return Promise.resolve();
   });
 
   let hasSession = false;
+  let pickedEmpty = false;
 
   const context: CastContext = {
     setOptions: vi.fn(),

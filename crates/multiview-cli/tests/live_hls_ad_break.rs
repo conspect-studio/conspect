@@ -1,6 +1,6 @@
 //! A live, encrypted HLS source with an ad break on other PIDs and an earlier
 //! clock, as the production feed of #734 has: the picture follows into the break
-//! and back, with at most two reconnects at each end, and the sound plays
+//! and back, with one reconnect at each end, and the sound plays
 //! through. The break holds two ads that start the same clock again. Feature
 //! `ffmpeg`.
 //!
@@ -235,10 +235,7 @@ segment_ms = 1000
             matches!(shown.as_slice(), [(false, _), (true, 400..), (false, _)]),
             "into the break once and back once; {summary}"
         );
-        assert!(
-            (2..=4).contains(&moves.len()),
-            "one or two reconnects at each end; {summary}"
-        );
+        assert!(moves.len() == 2, "one reconnect at each end; {summary}");
         check_sound(source, &lines("multiview_audio::store"));
         assert_eq!(
             lines("live audio: opening").len(),
@@ -250,8 +247,7 @@ segment_ms = 1000
 
 /// Most of the sound of `source` went on air, by its placement log `lines`.
 ///
-/// The sound of a break from before its picture has reconnected is late. The
-/// picture of the fetched source can take two reconnects.
+/// The sound of a break from before its picture has reconnected is late.
 fn check_sound(source: &str, lines: &[&str]) {
     // Seconds of one field over the log's 5 s windows.
     let sound = |field: &str| -> u64 {

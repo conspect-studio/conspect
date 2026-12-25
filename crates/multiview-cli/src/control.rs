@@ -17,9 +17,8 @@ use std::sync::Arc;
 use multiview_compositor::pipeline::Nv12Image;
 use multiview_config::MultiviewConfig;
 use multiview_control::{
-    provision_admin_keys, run_warning_ingest, AppState, Command, CommandReceiver, CommandSender,
-    EngineStateSnapshot, InMemoryRepository, InMemoryWarningStore, ResolvedLayout, SharedPreview,
-    WarningRepository,
+    run_warning_ingest, AppState, Command, CommandReceiver, CommandSender, EngineStateSnapshot,
+    InMemoryRepository, InMemoryWarningStore, ResolvedLayout, SharedPreview, WarningRepository,
 };
 use multiview_engine::{
     CompositorDrive, EnginePublisher, RouteApplier, RouteIntent, RouteResolution,
@@ -40,7 +39,7 @@ use tokio::task::JoinHandle;
 /// neither of which can stall the engine (invariant #10).
 ///
 /// Access is provisioned with a bootstrap **admin** key
-/// ([`provision_admin_keys`]): the unauthenticated surface (`/docs`,
+/// ([`multiview_control::provision_admin_keys`]): the unauthenticated surface (`/docs`,
 /// `/api/v1/openapi.json`, and — with `embed-web` — the web UI shell) is always
 /// reachable, while every API route requires the admin token. The admin secret
 /// comes from the `MULTIVIEW_CONTROL_TOKEN` environment variable (stable across
@@ -233,7 +232,13 @@ where
     let admin_secret = std::env::var("MULTIVIEW_CONTROL_TOKEN")
         .ok()
         .filter(|s| !s.is_empty());
-    let (mut api_keys, bootstrap_token) = provision_admin_keys(admin_secret);
+    // Browser sign-in for MCP clients (#1072): its pepper must be loaded before
+    // the first key is registered, because only registration has the secret.
+    let sign_in = load_sign_in(serves_https(front_door, config), boot_model.as_deref()).await;
+    let (mut api_keys, bootstrap_token) = multiview_control::auth::provision_admin_keys_with(
+        admin_secret,
+        sign_in.as_ref().map(|(_, table)| table.pepper().clone()),
+    );
     if let Some(token) = bootstrap_token {
         tracing::warn!(
             token = %token,
@@ -349,6 +354,9 @@ where
     let youtube_probe: Option<String> = None;
 
     let api_keys = Arc::new(api_keys);
+    // Every key is registered: end the grants whose key is gone or changed,
+    // before any listener serves them.
+    let sign_in = start_sign_in(sign_in, &api_keys).await;
     #[cfg(feature = "moq-output")]
     let outgoing = match moq_slot {
         Some(slot) => crate::moq_outputs::factory::DynamicRegistryFactory(slot)
@@ -512,6 +520,10 @@ where
     } else {
         None
     };
+    if let Some((oauth, dropped)) = sign_in {
+        state = state.with_oauth(oauth);
+        multiview_control::oauth::audit_dropped(&state, &dropped);
+    }
     // Stored layouts persist across restarts (#176): seeding installs a fresh
     // in-memory store holding the config's working layout; move that layout into
     // the persistent store (if any) and serve from it.
@@ -643,6 +655,15 @@ where
     // answers `503` (routes stay present + authz-enforced).
     if let Some(whep_output) = whep_output {
         state = state.with_whep_output(whep_output);
+    }
+    // Account grants and the engine uplink (Android connect, conspect#1070): off
+    // unless MULTIVIEW_ACCOUNT_GRANT_KEYS is set. A control-plane task only; its
+    // guard lives with the server (dropped on shutdown).
+    #[cfg(feature = "heartbeat")]
+    let (next, uplink) = crate::uplink::install(state, config);
+    #[cfg(feature = "heartbeat")]
+    {
+        state = next;
     }
 
     // IPTV-ORG source browser (ADR-M015): catalogue sync, link tracker and the
@@ -786,6 +807,8 @@ where
     let shutdown = async move {
         let _reconciler = reconciler;
         let _fill_refresh = fill_refresh;
+        #[cfg(feature = "heartbeat")]
+        let _uplink = uplink;
         #[cfg(feature = "moq-output")]
         let outgoing = outgoing;
         shutdown.await;
@@ -845,7 +868,7 @@ where
     // resolves (or dropped with the server task). With `[network.tls]` (slice
     // 5) the door serves the gated front-door router instead: in `setup` only
     // the certificate setup surface answers. This listener stays ungated.
-    let site_app = door_site_app(&state, config, &app, source_routes);
+    let site_app = door_site_app(&state, config, source_routes);
     let site_options = serve_options.clone();
     // One static certificate source for both listeners, reloaded when certbot
     // renews the files in place (slice 6, #292): no restart for a renewal.
@@ -975,12 +998,15 @@ fn mount_hls(
 /// The router the front door's TCP door serves. With a TLS context
 /// (`[network.tls]`, slice 5) it is
 /// [`multiview_control::tls_setup::front_door_router_with`]: the control
-/// router plus the HLS mounts behind the setup gate. Otherwise it is the
-/// plain listener's `app` (slice 4, unchanged).
+/// router plus the HLS mounts behind the setup gate. Otherwise it is the same
+/// routes without that gate (there is no setup with a static certificate).
+///
+/// Both are built for [`multiview_control::Surface::FrontDoor`], so browser
+/// sign-in for MCP clients (#1072) is served here and never on the
+/// `[control]` listener.
 fn door_site_app(
     state: &multiview_control::AppState,
     config: &MultiviewConfig,
-    app: &multiview_control::ControlRouter,
     source_routes: Option<multiview_control::ControlRouter>,
 ) -> multiview_control::ControlRouter {
     #[cfg(all(feature = "acme", unix))]
@@ -989,8 +1015,102 @@ fn door_site_app(
             mount_hls(router, config, source_routes)
         });
     }
-    let _ = (state, config, source_routes);
-    app.clone()
+    let router =
+        multiview_control::router_with(state.clone(), multiview_control::Surface::FrontDoor);
+    mount_hls(router, config, source_routes)
+}
+
+/// The connected-app store: its directory and loaded table.
+type SignInStore = (std::path::PathBuf, multiview_control::oauth::table::Table);
+/// The running sign-in service and the grants its start ended.
+type SignIn = (
+    Arc<multiview_control::oauth::OAuth>,
+    Vec<multiview_control::oauth::table::Grant>,
+);
+
+/// Whether the front door has a TCP listener and a certificate for its site.
+/// Without both, nobody can reach sign-in.
+fn serves_https(
+    front_door: Option<&crate::frontdoor::FrontDoorRun>,
+    config: &MultiviewConfig,
+) -> bool {
+    let network = config.network.as_ref();
+    let acme = cfg!(feature = "acme") && network.is_some_and(|n| n.tls.is_some());
+    let fixed = cfg!(feature = "tls")
+        && (network.is_some_and(|n| n.static_site_tls().is_some())
+            || config.control.as_ref().is_some_and(|c| c.tls.is_some()));
+    front_door.is_some_and(crate::frontdoor::FrontDoorRun::has_tcp_door) && (acme || fixed)
+}
+
+/// Load the connected apps from `<config-dir>/.multiview/oauth`. `None` keeps
+/// browser sign-in off: no front door with HTTPS, no config file to store beside, a build
+/// without the guarded fetcher, or an unusable store. Keys and the engine are
+/// unaffected.
+async fn load_sign_in(
+    front_door: bool,
+    boot_model: Option<&multiview_control::boot_model::BootModel>,
+) -> Option<SignInStore> {
+    if !front_door || !cfg!(feature = "catalogue") {
+        return None;
+    }
+    let dir = std::path::absolute(boot_model?.state_dir().join("oauth")).ok()?;
+    let load = move || multiview_control::oauth::load(&dir).map(|table| (dir, table));
+    sign_in_step(SIGN_IN_START_LIMIT, load).await
+}
+
+/// How long each step of starting browser sign-in may hold up the engine.
+const SIGN_IN_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run one blocking step. A failure, or a disk that does not answer within
+/// `limit`, turns off sign-in with a warning; the engine starts without it.
+async fn sign_in_step<T: Send + 'static>(
+    limit: std::time::Duration,
+    step: impl FnOnce() -> Result<T, multiview_control::oauth::OAuthError> + Send + 'static,
+) -> Option<T> {
+    let error = match tokio::time::timeout(limit, multiview_control::oauth::detached(step)).await {
+        Ok(Some(Ok(value))) => return Some(value),
+        Ok(Some(Err(error))) => error.to_string(),
+        Ok(None) => "the storage step failed".to_owned(),
+        Err(_) => format!("storage did not answer within {} s", limit.as_secs()),
+    };
+    tracing::warn!(
+        %error,
+        "browser sign-in for MCP clients is off: check .multiview/oauth beside the configuration \
+         file (directory 0700, file 0600, no symlink)"
+    );
+    None
+}
+
+/// Start browser sign-in over the registered keys.
+#[cfg(feature = "catalogue")]
+async fn start_sign_in(
+    store: Option<SignInStore>,
+    api_keys: &Arc<multiview_control::ApiKeyStore>,
+) -> Option<SignIn> {
+    let (dir, table) = store?;
+    let fetcher = Arc::new(multiview_control::oauth::fetch::GuardedFetcher::new()?);
+    let keys = Arc::clone(api_keys);
+    let clock = Arc::new(multiview_control::oauth::service::SystemClock::default());
+    let start = move || multiview_control::oauth::OAuth::start(dir, table, keys, fetcher, clock);
+    let (oauth, dropped) = sign_in_step(SIGN_IN_START_LIMIT, start).await?;
+    tracing::info!(
+        connected = oauth.grants().len(),
+        ended = dropped.len(),
+        "browser sign-in for MCP clients is ready"
+    );
+    Some((oauth, dropped))
+}
+
+/// Without the guarded fetcher no client can be verified, so sign-in is off.
+// reason: the `catalogue` half of this pair awaits blocking file I/O, and both
+// have the same call site.
+#[cfg(not(feature = "catalogue"))]
+#[allow(clippy::unused_async)]
+async fn start_sign_in(
+    _store: Option<SignInStore>,
+    _api_keys: &Arc<multiview_control::ApiKeyStore>,
+) -> Option<SignIn> {
+    None
 }
 
 /// The door's TLS configurations: the site, and the TLS-ALPN-01 responder.
@@ -4547,6 +4667,31 @@ id = "salvo_one"
 cell = "cell_a"
 input_id = "in_b"
 "##;
+
+    /// A disk that hangs, an unusable store and a panic all turn off sign-in;
+    /// none of them holds up the engine start.
+    #[tokio::test]
+    async fn a_failed_or_hanging_sign_in_step_does_not_hold_up_the_start() {
+        use multiview_control::oauth::OAuthError;
+        let limit = std::time::Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let hangs = sign_in_step(limit, || {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            Ok::<_, OAuthError>(())
+        });
+        assert!(hangs.await.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(sign_in_step(limit, || Err::<(), _>(OAuthError::Storage))
+            .await
+            .is_none());
+        let long = std::time::Duration::from_secs(5);
+        assert_eq!(sign_in_step(long, || Ok::<_, OAuthError>(7)).await, Some(7));
+        assert!(
+            sign_in_step(long, || -> Result<(), OAuthError> { panic!("x") })
+                .await
+                .is_none()
+        );
+    }
 
     fn test_config() -> MultiviewConfig {
         MultiviewConfig::load_from_toml(TWO_CELL_DOC).expect("parse two-cell config")

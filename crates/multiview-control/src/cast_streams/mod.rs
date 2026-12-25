@@ -132,6 +132,9 @@ pub enum AuthOrigin {
     /// A validated JWT (its subject is not in the key store): the recorded
     /// principal, while JWT validation stays configured.
     Jwt,
+    /// A connected app (#1072). It cannot own anything that outlives its
+    /// request, so it never re-resolves: fails closed.
+    ConnectedApp,
     /// The local admin of an auth-disabled run, while auth stays disabled.
     LocalAdmin,
 }
@@ -204,6 +207,9 @@ pub struct CastStreams {
     ladder: Mutex<Vec<String>>,
     /// `[cast] android_tv`: web senders declare the Android TV receiver.
     android_tv: std::sync::atomic::AtomicBool,
+    /// [`lifecycle::FEED_WAIT`] in milliseconds, shortened by tests.
+    #[cfg(any(test, feature = "_test-seams"))]
+    feed_wait_ms: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "_test-seams"))]
     before_arm: Mutex<Option<ArmHook>>,
     #[cfg(any(test, feature = "_test-seams"))]
@@ -242,6 +248,10 @@ impl CastStreams {
             app_id: Mutex::new(None),
             ladder: Mutex::new(vec!["hls".to_owned()]),
             android_tv: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "_test-seams"))]
+            feed_wait_ms: std::sync::atomic::AtomicU64::new(
+                lifecycle::FEED_WAIT.as_secs().saturating_mul(1_000),
+            ),
             #[cfg(any(test, feature = "_test-seams"))]
             before_arm: Mutex::new(None),
             #[cfg(any(test, feature = "_test-seams"))]
@@ -292,6 +302,27 @@ impl CastStreams {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// How long a stream creation waits for a feed without a picture.
+    #[cfg(any(test, feature = "_test-seams"))]
+    pub(crate) fn feed_wait(&self) -> Duration {
+        Duration::from_millis(self.feed_wait_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// How long a stream creation waits for a feed without a picture.
+    #[cfg(not(any(test, feature = "_test-seams")))]
+    #[allow(clippy::unused_self)] // Same signature as the test-seam build.
+    pub(crate) const fn feed_wait(&self) -> Duration {
+        lifecycle::FEED_WAIT
+    }
+
+    /// TEST SEAM: shorten (or restore) the wait for a feed's picture.
+    #[cfg(any(test, feature = "_test-seams"))]
+    pub fn set_feed_wait(&self, wait: Duration) {
+        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        self.feed_wait_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// TEST SEAM: run `hook` once, inside a stream creation, after its

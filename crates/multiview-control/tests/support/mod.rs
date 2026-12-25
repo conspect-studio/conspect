@@ -96,7 +96,12 @@ pub struct Harness {
 
 /// Build an API-key store seeded with the four known test keys.
 pub fn seeded_keys() -> ApiKeyStore {
-    let mut keys = ApiKeyStore::new(PEPPER.to_vec());
+    seeded_keys_with(None)
+}
+
+/// [`seeded_keys`] whose keys can also approve connected apps (#1072).
+pub fn seeded_keys_with(oauth_pepper: Option<multiview_control::oauth::MacKey>) -> ApiKeyStore {
+    let mut keys = ApiKeyStore::new(PEPPER.to_vec()).with_oauth_pepper(oauth_pepper);
     keys.register(
         "admin-key",
         "admin-secret-abc",

@@ -67,6 +67,8 @@
 
 pub mod challenge;
 pub mod constants;
+#[cfg(feature = "heartbeat")]
+pub mod device_pop;
 pub mod entitlement;
 pub mod error;
 pub mod fingerprint;

@@ -842,6 +842,9 @@ pub struct AppState {
     /// API name the claim's grant is read against when mapping to a role. Unused
     /// when [`AppState::jwt`] is `None`.
     pub jwt_api_name: String,
+    /// Browser sign-in for MCP clients (#1072). `None` keeps it off: every
+    /// OAuth path is then 404. Control plane only (invariant #10).
+    pub oauth: Option<Arc<crate::oauth::OAuth>>,
     /// The change audit log: every successful mutation is recorded here
     /// (who/what/when) and queryable read-only over HTTP.
     pub audit: Arc<dyn AuditRepository>,
@@ -969,6 +972,9 @@ pub struct AppState {
     /// Isolation-safe (invariant #10): a WHIP publisher is an ingest source that
     /// can never back-pressure the engine.
     pub whip: crate::whip::SharedWhip,
+    /// Backend account grants and engine sessions (Android connect). Disabled by
+    /// default: every `cgr1`/`ces1` bearer is refused `503` until trust is set.
+    pub account_grants: Arc<crate::account_grant::AccountGrants>,
     /// The WHEP **output-viewer** transport seam (ADR-0049 §5.1): a browser
     /// `POST`s an SDP offer to `/api/v1/whep/{output_id}` to play the real encoded
     /// program rendition. The default ([`NoWhepOutput`](crate::whep_output::NoWhepOutput))
@@ -1252,6 +1258,7 @@ impl AppState {
             limiters: Arc::new(Limiters::disabled()),
             jwt: None,
             jwt_api_name: "multiview".to_owned(),
+            oauth: None,
             audit: Arc::new(InMemoryAuditLog::new()),
             account_audit: Arc::new(InMemoryAccountAudit::new()),
             pending_actions: Arc::new(InMemoryPendingActions::new()),
@@ -1298,6 +1305,7 @@ impl AppState {
             #[cfg(all(feature = "acme", unix))]
             tls: None,
             whip: crate::whip::no_whip(),
+            account_grants: Arc::new(crate::account_grant::AccountGrants::disabled()),
             whep_output: crate::whep_output::no_whep_output(),
             cast_webrtc: std::sync::Arc::new(crate::cast_webrtc::NoCastWebRtc),
             cast_srt: std::sync::Arc::new(crate::cast_srt::NoCastSrt),
@@ -1897,6 +1905,13 @@ impl AppState {
         self
     }
 
+    /// Install the account-grant store (Android connect).
+    #[must_use]
+    pub fn with_account_grants(mut self, grants: Arc<crate::account_grant::AccountGrants>) -> Self {
+        self.account_grants = grants;
+        self
+    }
+
     /// Replace the WHIP ingest transport provider (the binary wires a
     /// `multiview-webrtc`-backed one; the default refuses every publish `503`).
     #[must_use]
@@ -2001,6 +2016,15 @@ impl AppState {
         !self.auth_disabled
     }
 
+    /// Turn on browser sign-in for MCP clients (#1072). It is served on the
+    /// front door only, and only with a trusted HTTPS origin and
+    /// authentication enabled.
+    #[must_use]
+    pub fn with_oauth(mut self, oauth: Arc<crate::oauth::OAuth>) -> Self {
+        self.oauth = Some(oauth);
+        self
+    }
+
     /// Replace the audit log (e.g. to share one store with a test or a
     /// persistent backend).
     #[must_use]
@@ -2027,14 +2051,16 @@ impl AppState {
         object_id: &str,
         detail: Option<serde_json::Value>,
     ) {
-        self.audit.record(
-            actor,
-            action,
-            object_kind,
-            object_id,
-            self.ack_now(),
-            detail,
-        );
+        let at = self.ack_now();
+        let record = || {
+            self.audit
+                .record(actor, action, object_kind, object_id, at, detail);
+        };
+        // Here, not at the MCP endpoint: some handlers audit from another task.
+        match self.oauth.as_ref().and_then(|o| o.parent_key_of(actor)) {
+            Some(parent) => crate::audit::for_connected_app(&parent, record),
+            None => record(),
+        }
         // ADR-W024 §3: this is the ONE choke point every successful control-
         // plane mutation passes through, so fire the coalescing Running-changed
         // signal here — the debounced `active.toml` persister waits on it. One
@@ -2498,6 +2524,10 @@ impl AppState {
         let claims = validator
             .validate(token, now_secs)
             .map_err(|_| crate::error::ControlError::Unauthenticated)?;
+        // The grant namespace is not a JWT subject's to claim (#1072).
+        if claims.sub.starts_with(crate::auth::GRANT_KEY_PREFIX) {
+            return Err(crate::error::ControlError::Unauthenticated);
+        }
         // The subject is the audit/authz identity; the NMOS grant for the
         // configured API maps to a role. A token granting no usable access is
         // forbidden (authenticated but unauthorized).

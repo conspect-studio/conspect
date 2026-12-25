@@ -2025,6 +2025,9 @@ async fn relay_one(
                 .clone()
                 .or_else(|| settled.as_ref().and_then(|p| p.feed.clone()))
         };
+        if let Some(feed) = &feed {
+            state.cast_streams.release_moved(&outcome.output, feed);
+        }
         let audio = outcome
             .audio
             .clone()

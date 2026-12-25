@@ -175,8 +175,31 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 # stable across power cycles. Pure Rust (MIT/Apache-2.0), the same hash the
 # licence plane's device-PoP uses; already in the workspace graph.
 sha2 = { version = "0.11", default-features = false }
+# The engine uplink client (Android connect, conspect#1070): a rustls WebSocket
+# to the backend's per-engine hub. Optional, pulled in only by `heartbeat` (the
+# device key it signs with lives there). tokio-tungstenite 0.29 is already in the
+# lock (via axum's `ws`); webpki roots are already allowlisted in deny.toml.
+tokio-tungstenite = { version = "0.29", default-features = false, features = [
+    "connect",
+    "rustls-tls-webpki-roots",
+], optional = true }
+# The uplink passes its OWN rustls config with an explicit aws-lc-rs provider
+# (never the process default, which panics when ring and aws-lc-rs are both
+# linked), trusting the webpki roots.
+rustls = { version = "0.23", default-features = false, features = [
+    "std",
+    "aws_lc_rs",
+    "tls12",
+], optional = true }
+webpki-roots = { version = "1", optional = true }
+futures-util = { version = "0.3", default-features = false, features = [
+    "std",
+    "sink",
+], optional = true }
 
 [dev-dependencies]
+# The reference device-proof verifier for the uplink test's fake backend.
+multiview-licence = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = [
     "test-util",
     "rt-multi-thread",
@@ -240,6 +263,11 @@ multiview-h3 = { path = "../multiview-h3", features = ["test-client"] }
 http = "1"
 web-transport-trait = "0.4.0"
 noq = { package = "moq-noq", version = "=1.3.5", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# `tests/oauth_isolation.rs` (#1072) blocks a save through the test-only hook.
+# Dev-dependencies never reach a shipped build (`xtask check-release-features`).
+multiview-control = { path = "../multiview-control", features = ["_test-seams"] }
+# `tests/oauth_door.rs` (#1072): an HTTPS client that keeps redirects.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # The pipeline-ingest integration test needs the `ffmpeg` feature (a libav*
 # build + the `ffmpeg`/`ffprobe` CLIs at runtime).
@@ -276,6 +304,18 @@ required-features = ["tls"]
 [[test]]
 name = "frontdoor_h3"
 required-features = ["tls"]
+
+# Browser sign-in for MCP clients (#1072) on the front door with a static
+# certificate, and what each listener serves.
+[[test]]
+name = "oauth_door"
+required-features = ["tls", "catalogue"]
+
+# A hanging disk under browser sign-in leaves HLS and the API on the front door
+# working (#1072, invariant 10).
+[[test]]
+name = "oauth_isolation"
+required-features = ["tls", "catalogue"]
 
 # Invariants #1/#10 with the site (HLS, redirect) served by the front door
 # itself (ADR-0107 slice 6, #292): the real tick loop under stalled readers.
@@ -550,11 +590,16 @@ mesh-mdns = ["multiview-mesh/mdns"]
 # scanned default graph. LGPL-clean.
 heartbeat = [
     "multiview-licence/heartbeat",
+    "dep:tokio-tungstenite",
+    "dep:futures-util",
+    "dep:rustls",
+    "dep:webpki-roots",
     "dep:reqwest",
     "reqwest?/json",
     "dep:rustix",
     "dep:ed25519-dalek",
     "dep:getrandom",
+    "dep:url",
 ]
 
 # Sample a PTP Hardware Clock (`[timing] ptp_phc`, e.g. /dev/ptp0) to discipline

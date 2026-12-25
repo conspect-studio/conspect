@@ -1959,6 +1959,107 @@ fn a_flapping_source_never_gets_a_take_while_not_fresh() {
     );
 }
 
+/// A source whose open blocks until `open`; counts its video starts and stops.
+#[derive(Default)]
+struct SlowRail {
+    open: AtomicBool,
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+}
+
+impl multiview_engine::RailDriver<Nv12Image> for SlowRail {
+    fn store(&self, _: &str) -> Option<Arc<TileStore<Nv12Image>>> {
+        None
+    }
+    fn transition(
+        &self,
+        _: &str,
+        from: multiview_engine::Rails,
+        to: multiview_engine::Rails,
+        _: Option<multiview_engine::RequestedSize>,
+    ) -> Result<multiview_engine::Rails, multiview_engine::RailFailure> {
+        if to.video && !from.video {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            let end = Instant::now() + std::time::Duration::from_secs(10);
+            while !self.open.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        } else if from.video && !to.video {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(to)
+    }
+    fn resolve(&self, _: &str, asked: multiview_engine::Rails) -> multiview_engine::Rails {
+        asked
+    }
+    fn progress(&self, _: &str, _: multiview_engine::Rails) -> u64 {
+        0
+    }
+}
+
+/// #745: a refused take releases the routed feed and its demand on the source,
+/// but the source keeps opening for its close-after time. So a source that
+/// needs 120 ticks (4 s at 29.97 fps) for its first picture, more than two
+/// prime deadlines, starts once and a re-issued take of it applies.
+#[test]
+fn a_slow_source_keeps_opening_across_refused_takes() {
+    let rail = Arc::new(SlowRail::default());
+    let driver: Arc<dyn multiview_engine::RailDriver<Nv12Image>> = Arc::<SlowRail>::clone(&rail);
+    let manager = multiview_engine::DemandManager::new(
+        multiview_engine::SourceRegistry::new(),
+        driver,
+        multiview_engine::DemandConfig::default(),
+    );
+    manager.start();
+    let wanted = |want: bool| {
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        while manager.status("cam").wanted.video != want {
+            assert!(Instant::now() < end, "demand never became {want}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let mut x = harness(2, 6, None);
+    x.r.attach_route_demand(&manager);
+    x.live = false;
+    x.h.try_take(take("cast:0", 1, src())).unwrap();
+    let mut refused = 0;
+    let mut applied = None;
+    let mut taken = true;
+    for t in 0..400_u64 {
+        // The open returns between the first and the second take's refusal,
+        // the first picture comes later still.
+        if t == 70 {
+            rail.open.store(true, Ordering::SeqCst);
+        }
+        x.live = t >= 120;
+        x.tick(t);
+        if std::mem::take(&mut taken) {
+            wanted(true);
+        }
+        for o in x.outcomes.try_iter().collect::<Vec<_>>() {
+            if o.outcome == TakeResult::Applied {
+                applied = Some(t);
+            } else {
+                assert_eq!(o.outcome, TakeResult::Refused(RefuseReason::FeedNotFresh));
+                refused += 1;
+                assert!(x.r.slot(&src()).is_none(), "the feed is released");
+                wanted(false);
+                x.h.try_take(take(&format!("cast:{refused}"), 1, src()))
+                    .unwrap();
+                taken = true;
+            }
+        }
+        if applied.is_some() {
+            break;
+        }
+    }
+    assert_eq!(refused, 2, "two takes ended before the first picture");
+    assert!(applied.is_some_and(|t| t >= 120), "applied at {applied:?}");
+    assert_eq!(rail.starts.load(Ordering::SeqCst), 1, "opened once");
+    assert_eq!(rail.stops.load(Ordering::SeqCst), 0, "never closed");
+    manager.shutdown();
+}
+
 /// A live encoder whose `finish()` blocks until the test releases it (test
 /// 6). `entered` / `exited` record where the close is, so the test proves
 /// causally that the router kept ticking while `finish()` was still running

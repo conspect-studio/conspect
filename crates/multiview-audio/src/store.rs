@@ -1172,6 +1172,8 @@ impl Epoch {
 pub struct EpochLog {
     epochs: VecDeque<Epoch>,
     next_end_ns: Option<i64>,
+    /// The output time when audio last arrived.
+    arrived_ns: Option<i128>,
 }
 
 use std::collections::VecDeque;
@@ -1244,6 +1246,7 @@ impl EpochLog {
             if e.max_ns <= e.edge_at_ns {
                 continue;
             }
+            self.arrived_ns = Some(cursor_ns);
             e.edge_at_ns = e.max_ns;
             let edge = cursor_ns - i128::from(e.max_ns);
             let kept = e
@@ -1312,6 +1315,32 @@ impl EpochLog {
             .min_by_key(|owner| owner.delay_ns)
     }
 
+    /// The newest span, when `anchor` is a picture of it that shows later than the
+    /// ones before it, as when a reconnect took long. With the audio of this ad
+    /// still to come, the ad before it looks the same. So the span must not have
+    /// had a picture yet (`shown` are those that have), and audio must still be
+    /// arriving.
+    fn later(
+        &self,
+        anchor: &PtsAnchor,
+        usual_ns: Option<i128>,
+        now_ns: i128,
+        shown: &[u64],
+    ) -> Option<Owner> {
+        let usual = usual_ns?;
+        if now_ns - self.arrived_ns? > i128::from(ARRIVING_NS) {
+            return None;
+        }
+        let e = self.epochs.back().filter(|e| !shown.contains(&e.id))?;
+        let owner = Owner {
+            epoch: e.id,
+            delay_ns: e.delay_ns(anchor)?,
+        };
+        let believable = usual..=i128::from(MAX_DELAY_NS);
+        (e.holds(anchor.raw_pts0_ns) && owner.typical() && believable.contains(&owner.delay_ns))
+            .then_some(owner)
+    }
+
     /// The span [`epoch_of`](Self::epoch_of) gives this anchor, unless the
     /// anchor is on another clock altogether.
     fn by_raw_time(&self, anchor: &PtsAnchor) -> Option<Owner> {
@@ -1341,6 +1370,10 @@ const MAX_DELAY_NS: i64 = 45_000_000_000;
 
 /// How far the delay of one picture may be from the one before it.
 const STEADY_NS: i64 = 9_000_000_000;
+
+/// Audio that has not arrived for this long has stopped: longer than the usual
+/// segment of a live playlist.
+const ARRIVING_NS: i64 = 8_000_000_000;
 
 /// How long after its picture showed an anchor may still move to audio that
 /// arrived later.
@@ -1433,6 +1466,8 @@ impl AnchorMap {
         }
         let mut usual = None;
         let mut before: Option<(PtsAnchor, Option<u64>)> = None;
+        // The spans the anchors so far go with.
+        let mut shown = Vec::new();
         for (anchor, placing) in &mut self.anchors {
             // A picture well before the previous one on the output is not in
             // playing order, so there only the raw time is left to go by.
@@ -1470,6 +1505,7 @@ impl AnchorMap {
                     .owner(anchor, usual)
                     .or_else(carries_on)
                     .or_else(|| epochs.nearer(anchor, usual))
+                    .or_else(|| epochs.later(anchor, usual, cursor_ns, &shown))
                     .or_else(|| {
                         // Nothing fits, and it is not that the audio is still to
                         // come: go by raw time alone.
@@ -1494,6 +1530,7 @@ impl AnchorMap {
                 Placing::Of(owner) => Some(owner.epoch),
                 Placing::New | Placing::Waiting => None,
             };
+            shown.extend(epoch);
             before = Some((*anchor, epoch));
         }
     }
@@ -1719,6 +1756,8 @@ pub struct Placer {
     held_since: Option<std::time::Instant>,
     /// Distance (frames) the held head was ahead of the cursor last step.
     last_ahead: Option<i64>,
+    /// The span and delay last logged by [`Self::log_match`].
+    matched: Option<Owner>,
 }
 
 /// How often the placer logs its per-source summary.
@@ -1755,6 +1794,7 @@ impl Placer {
             late_dropped: 0,
             held_since: None,
             last_ahead: None,
+            matched: None,
             stats: PlacerStats {
                 since: None,
                 placed: 0,
@@ -1806,6 +1846,7 @@ impl Placer {
     ) {
         let changed = self.map.observe(latest);
         self.map.settle(&mut queue.epochs, cursor);
+        self.log_match(cursor);
         if changed {
             self.stats.generations = self.stats.generations.saturating_add(1);
         }
@@ -1976,6 +2017,34 @@ impl Placer {
                 ))
             .then_some(unit.epoch)
         })
+    }
+
+    /// Log which audio span the newest picture goes with, when that is another
+    /// span or its delay moved by over a second. `waited_ms` counts from when the
+    /// picture was due: negative when it was matched before that.
+    fn log_match(&mut self, cursor: i64) {
+        let Some((anchor, Placing::Of(owner))) = self.map.anchors.back() else {
+            return;
+        };
+        let same = self.matched.is_some_and(|last| {
+            last.epoch == owner.epoch
+                && (last.delay_ns - owner.delay_ns).unsigned_abs() <= 1_000_000_000
+        });
+        if same {
+            return;
+        }
+        self.matched = Some(*owner);
+        let due = output_ns_to_frame(anchor.out0_ns, self.map.rate);
+        let waited_ms =
+            cursor.saturating_sub(due).saturating_mul(1_000) / i64::from(self.map.rate.max(1));
+        tracing::info!(
+            source = %self.source,
+            generation = anchor.generation,
+            span = owner.epoch,
+            delay_ms = i64::try_from(owner.delay_ns / 1_000_000).unwrap_or(i64::MAX),
+            waited_ms,
+            "live audio: picture matched to its audio"
+        );
     }
 
     /// Log the window's frame counts every [`STATS_PERIOD`] and start a new one.
@@ -2660,6 +2729,79 @@ mod resync_tests {
         assert_eq!(
             anchors.map(16 * S, second, &epochs, 51 * 48_000),
             super::Mapped::Video(58 * 48_000)
+        );
+    }
+
+    /// Programme shown 11 s after its audio arrived, then the audio of an ad on
+    /// the clock from 10 s, whose start arrives 23 s in and more until 32 s.
+    fn ad_after_a_programme() -> (super::EpochLog, super::AnchorMap, u64) {
+        const S: i64 = 1_000_000_000;
+        let mut epochs = super::EpochLog::default();
+        let mut anchors = super::AnchorMap::new(48_000, 30 * 48_000);
+        let _ = epochs.push(7_000 * S, 7_020 * S);
+        anchors.observe(Some(super::PtsAnchor {
+            generation: 1,
+            out0_ns: 11 * S,
+            raw_pts0_ns: 7_000 * S,
+        }));
+        anchors.settle(&mut epochs, 20 * 48_000);
+        let ad = epochs.push(10 * S, 20 * S);
+        anchors.settle(&mut epochs, 23 * 48_000);
+        for (start, at) in [(20, 28), (25, 32)] {
+            assert_eq!(epochs.push(start * S, (start + 5) * S), ad);
+            anchors.settle(&mut epochs, at * 48_000);
+        }
+        (epochs, anchors, ad)
+    }
+
+    /// A picture that shows 22 s after its audio arrived, where the one before it
+    /// took 11 s: more than `STEADY_NS` apart. Made-up times, not a recording. In
+    /// production (#734) six holds ended 12 s after the picture's decoder opened,
+    /// which is its 2 s hold and `SETTLE_NS`: nothing had matched until then. The
+    /// logs do not show the delays, so not whether this is why.
+    #[test]
+    fn a_picture_much_later_than_usual_gets_the_audio_that_waits_for_it() {
+        const S: i64 = 1_000_000_000;
+        let (mut epochs, mut anchors, ad) = ad_after_a_programme();
+        anchors.observe(Some(super::PtsAnchor {
+            generation: 2,
+            out0_ns: 34 * S,
+            raw_pts0_ns: 10 * S,
+        }));
+        let cursor = 32 * 48_000;
+        anchors.settle(&mut epochs, cursor);
+        assert_eq!(
+            anchors.map(10 * S, ad, &epochs, cursor),
+            super::Mapped::Video(34 * 48_000)
+        );
+    }
+
+    /// The same delay is not believed while the audio has stopped arriving: the
+    /// picture can be that of the next ad, with its audio still to come.
+    #[test]
+    fn a_picture_much_later_than_usual_waits_while_no_audio_arrives() {
+        const S: i64 = 1_000_000_000;
+        let (mut epochs, mut anchors, ad) = ad_after_a_programme();
+        anchors.observe(Some(super::PtsAnchor {
+            generation: 2,
+            out0_ns: 44 * S,
+            raw_pts0_ns: 10 * S,
+        }));
+        let cursor = 42 * 48_000;
+        anchors.settle(&mut epochs, cursor);
+        assert_eq!(
+            anchors.map(10 * S, ad, &epochs, cursor),
+            super::Mapped::None
+        );
+        let next = epochs.push(10 * S, 15 * S);
+        anchors.settle(&mut epochs, cursor);
+        assert_eq!(
+            anchors.map(10 * S, next, &epochs, cursor),
+            super::Mapped::Video(44 * 48_000)
+        );
+        assert_eq!(
+            anchors.map(10 * S, ad, &epochs, cursor),
+            super::Mapped::None
         );
     }
 

@@ -808,6 +808,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/connected-apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/connected-apps` — apps connected by browser sign-in (role: admin). */
+        get: operations["list_connected_apps"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connected-apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** `DELETE /api/v1/connected-apps/{id}` — disconnect an app (role: admin). */
+        delete: operations["disconnect_app"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/devices": {
         parameters: {
             query?: never;
@@ -4299,6 +4333,11 @@ export interface components {
             operation_id: string;
         };
         /**
+         * @description What the operator allowed the app to do. Admin is never issued.
+         * @enum {string}
+         */
+        Access: "view" | "operate";
+        /**
          * @description One immutable account-audit entry: who did what, and when.
          *
          *     The four spec fields (brief §11: `{at, actor, kind, detail}`) plus a
@@ -4598,6 +4637,11 @@ export interface components {
             object_id: string;
             /** @description The resource collection the object belongs to (e.g. `layout`). */
             object_kind: string;
+            /**
+             * @description The key whose holder connected the app that acted, when `actor` (or the
+             *     object) is a connected app, `oauth:<id>`.
+             */
+            parent_key_id?: string | null;
             /**
              * @description Server-issued X-Request-Id for the originating API write, when known.
              *     Absent for background work without an HTTP request context.
@@ -5414,6 +5458,46 @@ export interface components {
             revision: components["schemas"]["RevisionId"];
             /** @description The stable target key this revision belongs to (e.g. `layout:wall`). */
             target: string;
+        };
+        /** @description One connected app. */
+        ConnectedApp: {
+            /** @description What the operator allowed. The app never exceeds its key's current role. */
+            access: components["schemas"]["Access"];
+            /** @description The name the app claims. Any app can claim any name. */
+            claimed_name: string;
+            /** @description The host of that address. This is the verified identity. */
+            client_host: string;
+            /** @description The app's client id: the web address of its description. */
+            client_id: string;
+            /**
+             * Format: int64
+             * @description When it connected, Unix seconds.
+             */
+            connected_at: number;
+            /**
+             * Format: int64
+             * @description When it is disconnected at the latest, Unix seconds.
+             */
+            expires_at: number;
+            /** @description Its id. Audit entries name the app as `oauth:<id>`. */
+            id: string;
+            /**
+             * Format: int64
+             * @description When it last called or renewed its access, Unix seconds.
+             */
+            last_used_at?: number | null;
+            /** @description The Conspect key the operator signed in with. */
+            parent_key_id: string;
+        };
+        /** @description The connected apps, and where to connect another. */
+        ConnectedApps: {
+            /** @description Every connected app, oldest first. */
+            apps: components["schemas"]["ConnectedApp"][];
+            /**
+             * @description The address to add in an MCP client, from the configured public origin.
+             *     `null` when the front door does not serve browser sign-in.
+             */
+            sign_in_url: string | null;
         };
         /** @description An IS-05 connection request `PATCH`ed to a `/staged` endpoint. */
         ConnectionRequest: {
@@ -10059,7 +10143,7 @@ export interface components {
             new_encoders: number;
             /** @description Live-opened encoder sessions in use (whole-system principals only). */
             sessions_in_use?: number | null;
-            /** @description The session limit (whole-system principals only). */
+            /** @description Sampled GPU encoder ceiling, if the driver reported one. Not a cap. */
             sessions_max?: number | null;
         };
         /**
@@ -12731,7 +12815,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `engine-busy`: the take onto the cast output did not settle within 3 s. */
+            /** @description `engine-busy`: the take onto the cast output did not settle in time (at most 12 s). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -13062,7 +13146,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused:*`). */
+            /** @description `cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused-*`; `refused-feed-not-fresh`: the feed had no picture for about 10 s). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13089,7 +13173,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `engine-busy`: the take could not be enqueued or did not settle within 3 s. */
+            /** @description `engine-busy`: the take could not be enqueued or did not settle in time (at most 12 s). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -14079,6 +14163,101 @@ export interface operations {
             };
             /** @description Authenticated but not authorized to read. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_connected_apps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every connected app, and the address to connect another. The answer is the same on every listener. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectedApps"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disconnect_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connected-app id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Disconnected. Its tokens are refused from now on, also after a restart. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app is connected: it was already disconnected, or it expired. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `connected-app-storage`: the change could not be saved. The app is refused now but may be able to connect again after a restart. Try again. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

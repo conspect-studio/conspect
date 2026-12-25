@@ -23,6 +23,7 @@ use crate::repository::{Layout, LayoutInput, VersionedLayout, LAYOUT_KIND};
 use crate::state::AppState;
 
 pub mod account;
+pub mod account_sessions;
 pub mod alarms;
 pub mod audio;
 pub mod audit;
@@ -32,6 +33,7 @@ pub mod cast_streams;
 pub(crate) mod catalogue;
 pub mod cloudflare;
 pub mod config;
+pub mod connected_apps;
 pub mod devices;
 pub mod discovery;
 pub mod fabric;
@@ -1341,6 +1343,12 @@ pub(crate) fn authenticate(
     state: &AppState,
 ) -> Result<(Principal, crate::cast_streams::AuthOrigin), ControlError> {
     use crate::cast_streams::AuthOrigin;
+    // A connected app calling through `/mcp` (#1072). The type is private to
+    // this crate and request extensions cannot come from the network, so only
+    // the MCP endpoint can have set it.
+    if let Some(app) = parts.extensions.get::<crate::mcp::ConnectedApp>() {
+        return Ok((app.principal().clone(), AuthOrigin::ConnectedApp));
+    }
     // Auth disabled (explicit trusted-network mode): every request is a local
     // admin, no credential required.
     if state.auth_disabled {
@@ -1899,6 +1907,11 @@ pub fn api_router() -> Router<AppState> {
         .route("/preview/inputs/{id}", get(preview::input_jpeg))
         // Read-only change audit log.
         .route("/audit", get(audit::list_audit))
+        .route("/connected-apps", get(connected_apps::list))
+        .route(
+            "/connected-apps/{id}",
+            axum::routing::delete(connected_apps::disconnect),
+        )
         // (The Conspect account / licensing / telemetry / support routes are
         // merged from `conspect_router()` above.)
         // Config-as-code export: the live stores rendered as multiview.toml.
@@ -1947,6 +1960,16 @@ pub fn signalling_router() -> Router<AppState> {
         .route("/preview/inputs/{id}/moq", post(moq::input_open))
         .route("/preview/inputs/{id}/moq/{lease_id}", axum::routing::delete(moq::input_close))
         .route("/preview/outputs/{id}/moq", post(moq::output_open))
+        // Android connect engine sessions (conspect#1070 step 4).
+        .route(
+            "/account/sessions",
+            post(account_sessions::open).get(account_sessions::list),
+        )
+        .route("/account/status", get(account_sessions::status))
+        .route(
+            "/account/sessions/{session_id}",
+            axum::routing::delete(account_sessions::close),
+        )
         .route("/preview/outputs/{id}/moq/{lease_id}", axum::routing::delete(moq::output_close))
         // WHEP focus sessions (sub-second WebRTC preview) per scope: SDP offer
         // in -> 201 + answer SDP + Location; DELETE the resource to release.

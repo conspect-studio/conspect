@@ -1,0 +1,128 @@
+/* Settings → Connected apps (#1072). The colours that fail contrast with the
+   app tokens (control borders, focus, danger) are set here only, so the rest of
+   the app is unchanged. The dialog carries the same class: it is portalled out
+   of the section. */
+.connected-apps {
+  --ca-control: oklch(0.6 0 0);
+  --ca-focus: oklch(0.45 0 0);
+  --ca-danger: oklch(0.54 0.22 27.3);
+  --ca-on-danger: oklch(0.985 0 0);
+  --ca-muted: oklch(0.5 0 0);
+  --ca-warn: oklch(0.62 0.13 75);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.dark .connected-apps {
+  --ca-focus: oklch(0.8 0 0);
+  --ca-danger: oklch(0.704 0.191 22.2);
+  --ca-on-danger: oklch(0.145 0 0);
+  --ca-muted: var(--muted-foreground);
+  --ca-warn: oklch(0.82 0.15 85);
+}
+section.connected-apps { container-type: inline-size; min-width: 0; padding: 24px; }
+.connected-apps h2, .connected-apps h3, .connected-apps p, .connected-apps dl, .connected-apps dd { margin: 0; }
+.connected-apps h2:not(.ca-title) { font-size: 1rem; font-weight: 700; line-height: 1.3; }
+.connected-apps h3 { font-size: 0.875rem; font-weight: 700; }
+.connected-apps :focus-visible { outline: 3px solid var(--ca-focus); outline-offset: 2px; }
+.connected-apps .ca-muted { color: var(--ca-muted); }
+.connected-apps p.ca-intro { margin-top: 6px; }
+.connected-apps .ca-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 44px; min-width: 44px; padding: 8px 20px; border-radius: 8px;
+  border: 1px solid var(--ca-control); background: var(--background); color: var(--foreground);
+  font-size: 0.875rem; font-weight: 500; line-height: 1.2; text-align: center;
+  overflow-wrap: normal; cursor: pointer;
+}
+.connected-apps .ca-btn.ca-danger { background: var(--ca-danger); border-color: var(--ca-danger); color: var(--ca-on-danger); }
+.connected-apps .ca-btn.ca-busy { border-style: dashed; }
+.connected-apps .ca-btn[aria-disabled="true"] { border-style: dashed; cursor: default; }
+/* Both labels are measured, so the button keeps its width while busy. */
+.connected-apps .ca-label { display: inline-flex; flex-direction: column; align-items: center; }
+.connected-apps .ca-label::after { content: attr(data-reserve); height: 0; overflow: hidden; visibility: hidden; }
+.connected-apps .ca-badge {
+  display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px;
+  border: 1px solid var(--ca-control); border-radius: 6px; font-weight: 600; white-space: nowrap;
+}
+.connected-apps .ca-state, .connected-apps .ca-done { margin-top: 16px; }
+.connected-apps .ca-empty { border: 1px dashed var(--ca-control); border-radius: 10px; padding: 20px; }
+.connected-apps .ca-bad { border: 1px solid var(--ca-danger); border-radius: 10px; padding: 20px; }
+.connected-apps .ca-bad .ca-btn { margin-top: 12px; }
+.connected-apps .ca-done { border: 1px solid var(--ca-control); border-radius: 8px; padding: 10px 12px; }
+.connected-apps .ca-error { color: var(--ca-danger); font-weight: 600; }
+.connected-apps .ca-page-error { margin-top: 16px; border: 1px solid var(--ca-danger); border-radius: 8px; padding: 10px 12px; }
+.connected-apps .ca-vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+/* The padding keeps the focus ring of the last column inside the scroll box. */
+.connected-apps .ca-table-wrap { position: relative; overflow-x: auto; margin-top: 16px; margin-inline: -6px; padding-inline: 6px; }
+.connected-apps .ca-table-wrap .ca-vh { inset-inline-end: 0; }
+.connected-apps table { width: 100%; border-collapse: collapse; }
+.connected-apps th { text-align: start; font-weight: 500; font-size: 0.8125rem; color: var(--ca-muted); }
+.connected-apps th, .connected-apps td { padding-block: 12px; padding-inline: 0 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.connected-apps td:last-child, .connected-apps th:last-child { padding-inline-end: 0; text-align: end; width: 1%; }
+.connected-apps tbody th { font-size: 0.875rem; color: var(--foreground); }
+.connected-apps tbody th b { display: block; min-width: 17rem; font-weight: 600; }
+.connected-apps tbody th span { font-weight: 400; color: var(--ca-muted); }
+.connected-apps tbody th .ca-mark { display: block; font-weight: 600; color: var(--ca-danger); }
+.connected-apps tbody th .ca-mark span { color: inherit; }
+.connected-apps td .ca-btn { padding-inline: 12px; }
+.connected-apps td[data-label] { white-space: nowrap; }
+.connected-apps td.ca-when + td.ca-when, .connected-apps thead th:nth-child(5) { padding-inline-start: 6px; }
+
+@container (max-width: 59rem) {
+  .connected-apps tbody th b { min-width: 0; }
+  .connected-apps table { display: block; }
+  .connected-apps tbody { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 12px; }
+  .connected-apps thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .connected-apps tbody tr { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .connected-apps tbody th, .connected-apps td { display: block; border: 0; padding: 0; text-align: start; }
+  .connected-apps td[data-label] { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; column-gap: 12px; margin-top: 6px; white-space: normal; }
+  .connected-apps td.ca-when + td.ca-when { padding-inline-start: 0; }
+  .connected-apps td::before { content: attr(data-label); color: var(--ca-muted); }
+  .connected-apps td:last-child { width: auto; margin-top: auto; padding-top: 12px; text-align: start; }
+  .connected-apps td:last-child::before { content: none; }
+  .connected-apps td:last-child .ca-btn { width: 100%; }
+}
+
+.ca-place { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 0.5rem; }
+.connected-apps.ca-dialog {
+  position: relative; display: flex; flex-direction: column; overflow: hidden;
+  width: 100%; max-width: 32rem; max-height: calc(100dvh - 1rem);
+  border: 1px solid var(--ca-control); border-radius: 10px;
+  background: var(--background); color: var(--foreground);
+}
+.connected-apps .ca-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 24px 24px; scroll-padding-top: 4rem; }
+/* The title stays put as the header row the close button sits on. */
+.connected-apps .ca-title {
+  position: sticky; top: 0; z-index: 1; display: flex; align-items: center;
+  min-height: 44px; margin: 0; padding-block: 16px 4px; padding-inline-end: 40px;
+  background: var(--background); font-size: min(1.125rem, 8.5vw); line-height: 1.3;
+}
+.connected-apps .ca-scroll p { margin-top: 12px; }
+.connected-apps dl { margin-top: 8px; }
+.connected-apps dl div { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; column-gap: 12px; padding: 3px 0; }
+.connected-apps dt { color: var(--ca-muted); }
+.connected-apps .ca-x {
+  position: absolute; z-index: 2; top: 6px; inset-inline-end: 10px; flex: none;
+  display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; min-height: 44px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--foreground); cursor: pointer;
+}
+/* Room for the focus ring when a button is scrolled into view. */
+.connected-apps .ca-foot .ca-btn { scroll-margin-block: 6px; }
+.connected-apps .ca-foot { display: flex; flex-direction: column; gap: 8px; margin-top: 20px; }
+@media (min-width: 640px) {
+  .connected-apps .ca-foot { flex-direction: row; justify-content: flex-end; }
+}
+/* Too short to keep a title in view: it scrolls, and the close button takes
+   its own row above the scroll area. */
+@media (max-height: 30rem) {
+  .connected-apps .ca-title { position: static; padding-inline-end: 0; padding-block-start: 0; }
+  .connected-apps .ca-x { position: static; order: -1; align-self: flex-end; margin: 4px 4px 0; }
+  .connected-apps .ca-scroll { scroll-padding-top: 0; padding-top: 4px; }
+}
+@media (max-width: 359px) {
+  section.connected-apps { padding: 16px 10px; }
+  .connected-apps tbody tr { padding: 8px; }
+  .connected-apps .ca-scroll { padding-inline: 16px; padding-bottom: 16px; }
+  .connected-apps .ca-empty, .connected-apps .ca-bad { padding: 12px; }
+}

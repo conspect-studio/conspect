@@ -1,7 +1,7 @@
 //! Stateless Streamable HTTP transport; only the reviewed operations in
 //! `operations` can reach the control router. No client-selected URL or service identity.
 
-mod discovery;
+pub(crate) mod discovery;
 mod operations;
 
 use std::time::Duration;
@@ -15,7 +15,8 @@ use axum::{Extension, Json, Router};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::{auth::Principal, limits, routes, AppState};
+use crate::oauth::http::{Site, RESOURCE_METADATA};
+use crate::{auth::Principal, limits, routes, AppState, Surface};
 
 const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";
@@ -32,7 +33,32 @@ const VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
 const CLIENT_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 
-pub(super) fn router(state: &AppState, api: Router<AppState>) -> Router<AppState> {
+/// The resolved principal of a connected app (#1072), handed to the in-process
+/// REST call in place of its token. Only this module can make one, and only
+/// [`routes::authenticate`] honours it.
+#[derive(Clone)]
+pub(crate) struct ConnectedApp(Principal);
+
+impl ConnectedApp {
+    pub(crate) fn principal(&self) -> &Principal {
+        &self.0
+    }
+}
+
+/// How the caller's authority reaches the REST router.
+enum Caller<'a> {
+    /// The caller's own `Authorization` header.
+    Bearer(&'a str),
+    /// A connected app. Its token goes no further than this module.
+    App(ConnectedApp),
+}
+
+pub(super) fn router(
+    state: &AppState,
+    api: Router<AppState>,
+    surface: Surface,
+) -> Router<AppState> {
+    let site = Site::of(state, surface);
     let control: Router = Router::new()
         .nest(
             "/api/v1",
@@ -41,7 +67,8 @@ pub(super) fn router(state: &AppState, api: Router<AppState>) -> Router<AppState
         .with_state(state.clone());
     let endpoint = Router::new()
         .route("/mcp", any(endpoint))
-        .layer(Extension(control));
+        .layer(Extension(control))
+        .layer(Extension(site.clone()));
     let endpoint = if state.limiters.is_enabled() {
         endpoint.layer(axum::middleware::from_fn_with_state(
             limits::PerKeyLimitState {
@@ -53,15 +80,16 @@ pub(super) fn router(state: &AppState, api: Router<AppState>) -> Router<AppState
     } else {
         endpoint
     };
-    endpoint.merge(discovery::router(state))
+    endpoint.merge(discovery::router(state, site.is_some()))
 }
 
 async fn endpoint(
     State(state): State<AppState>,
     Extension(control): Extension<Router>,
+    Extension(site): Extension<Option<Site>>,
     request: Request,
 ) -> Response {
-    let mut response = handle(state, control, request).await;
+    let mut response = handle(state, control, site.as_ref(), request).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -69,7 +97,49 @@ async fn endpoint(
     response
 }
 
-async fn handle(state: AppState, control: Router, request: Request) -> Response {
+/// The caller's principal, or the refusal to answer with.
+async fn identify<'a>(
+    state: &AppState,
+    site: Option<&Site>,
+    parts: &'a axum::http::request::Parts,
+) -> Result<(Principal, Caller<'a>), Response> {
+    let Some(auth) = unique_header(&parts.headers, header::AUTHORIZATION.as_str()) else {
+        return Err(unauthorized(site, false));
+    };
+    if let Ok((principal, _)) = routes::authenticate(parts, state) {
+        return Ok((principal, Caller::Bearer(auth)));
+    }
+    let token = auth
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim());
+    let (Some(site), Some(token)) = (site, token) else {
+        return Err(unauthorized(site, true));
+    };
+    let accepted = match site.oauth.accept(token).await {
+        Ok(accepted) => accepted.ok_or_else(|| unauthorized(Some(site), true))?,
+        Err(error) => {
+            tracing::warn!(%error, "MCP: connected-app token could not be checked");
+            let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+            crate::oauth::http::retry_after(&mut response, crate::oauth::http::STORAGE_RETRY);
+            return Err(response);
+        }
+    };
+    let principal = accepted.principal;
+    // The per-key middleware knows only the key store; the grant has its own
+    // bucket, under its own id.
+    if let Some(limited) = state.limiters.per_key_refusal(&principal.key_id) {
+        return Err(limited);
+    }
+    Ok((principal.clone(), Caller::App(ConnectedApp(principal))))
+}
+
+async fn handle(
+    state: AppState,
+    control: Router,
+    site: Option<&Site>,
+    request: Request,
+) -> Response {
     let (parts, body) = request.into_parts();
     let headers = &parts.headers;
     if headers.contains_key(header::ORIGIN)
@@ -91,11 +161,9 @@ async fn handle(state: AppState, control: Router, request: Request) -> Response 
         )
             .into_response();
     }
-    let Some(auth) = unique_header(headers, header::AUTHORIZATION.as_str()) else {
-        return unauthorized();
-    };
-    let Ok((principal, _)) = routes::authenticate(&parts, &state) else {
-        return unauthorized();
+    let (principal, caller) = match identify(&state, site, &parts).await {
+        Ok(identified) => identified,
+        Err(refusal) => return refusal,
     };
     if !unique_header(headers, header::CONTENT_TYPE.as_str())
         .and_then(|s| s.split(';').next())
@@ -108,13 +176,28 @@ async fn handle(state: AppState, control: Router, request: Request) -> Response 
         Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
-    dispatch(&control, headers, auth, &principal, bytes).await
+    dispatch(&control, headers, &caller, &principal, bytes).await
 }
 
-fn unauthorized() -> Response {
+/// 401. Where sign-in is served the challenge names its metadata (RFC 9728).
+fn unauthorized(site: Option<&Site>, presented: bool) -> Response {
+    let challenge = site.map_or_else(
+        || "Bearer".to_owned(),
+        |site| {
+            let error = if presented {
+                "error=\"invalid_token\", "
+            } else {
+                ""
+            };
+            format!(
+                "Bearer {error}resource_metadata=\"{}{RESOURCE_METADATA}\"",
+                site.issuer
+            )
+        },
+    );
     (
         StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
+        [(header::WWW_AUTHENTICATE, challenge)],
     )
         .into_response()
 }
@@ -259,7 +342,7 @@ fn client_info_valid(value: &Value) -> bool {
 async fn dispatch(
     control: &Router,
     headers: &HeaderMap,
-    auth: &str,
+    caller: &Caller<'_>,
     principal: &Principal,
     body: Bytes,
 ) -> Response {
@@ -364,7 +447,7 @@ async fn dispatch(
         }
         "ping" => json!({}),
         "tools/list" => operations::list(),
-        "tools/call" => match operations::call(control, auth, principal, params).await {
+        "tools/call" => match operations::call(control, caller, principal, params).await {
             Some(result) => result,
             None => {
                 return error(

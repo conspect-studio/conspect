@@ -10,6 +10,9 @@
     clippy::too_many_lines
 )]
 
+#[allow(dead_code, unreachable_pub)] // reason: shared with `tests/oauth`, which uses all of it.
+#[path = "oauth/fixture.rs"]
+mod signin;
 mod support;
 
 use std::net::SocketAddr;
@@ -45,7 +48,9 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let state_dir = dir.path().join("state");
+    // The state directory refuses a symlink anywhere in its path, and on macOS
+    // the temporary directory is behind one.
+    let state_dir = std::fs::canonicalize(dir.path()).unwrap().join("state");
     std::fs::create_dir(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let boot = bootstrap_certificate("fd.example.org").unwrap();
@@ -725,4 +730,50 @@ async fn setup_to_serving_swap_reaches_new_handshakes_without_restart() {
     assert_ne!(served, bootstrap_leaf);
     // The bootstrap key file is gone once an ACME certificate is installed.
     assert!(!f.state_dir.join("bootstrap.key").exists());
+}
+
+/// The setup gate applies to browser sign-in (#1072), and the certificate
+/// routes refuse a connected app's token.
+#[tokio::test]
+async fn sign_in_waits_for_setup_and_its_token_opens_no_tls_route() {
+    let f = fixture();
+    let mut signin = signin::fixture_with(|s| s.with_tls(f.tls.clone()));
+    let token = signin.sign_in(ADMIN_TOKEN, "operate").await.access;
+    signin.front = front_door_router(signin.state.clone());
+    for path in [
+        "/oauth/authorize",
+        "/oauth/token",
+        "/oauth/revoke",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+    ] {
+        for request in [signin::get(path), signin::post(path, &[])] {
+            assert_setup_required(support::send(&signin.front, request).await).await;
+        }
+    }
+    // The admin listener names the address only once the door serves it.
+    let listener = multiview_control::router(signin.state.clone());
+    let address = || async {
+        let ask = support::get("/api/v1/connected-apps", ADMIN_TOKEN);
+        body_json(support::send(&listener, ask).await).await["sign_in_url"].clone()
+    };
+    assert!(address().await.is_null());
+    install(&f);
+    assert_eq!(address().await, signin::RESOURCE);
+    let page = signin.send(signin::authorize(&[])).await;
+    assert_eq!(page.status, StatusCode::OK);
+    for (method, path) in [("GET", "/api/v1/tls/status"), ("POST", "/api/v1/tls/issue")] {
+        let ask = |token: &str| {
+            request(method, path, REMOTE)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let refused = send(&signin.front, ask(&token)).await.status();
+        assert_eq!(refused, StatusCode::UNAUTHORIZED, "{path}");
+        assert!(send(&signin.front, ask(ADMIN_TOKEN))
+            .await
+            .status()
+            .is_success());
+    }
 }

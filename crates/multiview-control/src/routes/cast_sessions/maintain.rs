@@ -92,7 +92,7 @@ pub(super) async fn create(
                 "Cannot save display. Check existing assignments and storage.".into(),
             )
         })?;
-        let result = activate(&state, &intent, target).await;
+        let result = activate(&state, &intent, target, state.cast_streams.feed_wait()).await;
         if !matches!(&result,Ok(response) if response.status().is_success()) {
             store.remove(&intent.id).await.map_err(|_| {
                 ControlError::Conflict(
@@ -121,11 +121,14 @@ fn owner(state: &AppState, intent: &Intent) -> ControlResult<(Principal, AuthOri
 }
 
 /// Start the assignment. `target` is where its receiver is now; an assignment
-/// with a receiver id has no other address to use.
+/// with a receiver id has no other address to use. `feed_wait`: how long to
+/// wait for a feed without a picture. The reconcile loop passes zero: it
+/// retries by itself and holds the transition lock that a Stop needs.
 async fn activate(
     state: &AppState,
     intent: &Intent,
     target: Option<receiver::Target>,
+    feed_wait: std::time::Duration,
 ) -> ControlResult<Response> {
     if intent.receiver_id.is_some() && target.is_none() {
         return Err(unavailable());
@@ -157,6 +160,7 @@ async fn activate(
                     |t| t.limit_to_720p,
                 ),
             Some((intent.receiver_id.as_deref(), address)),
+            feed_wait,
         ),
     )
     .await
@@ -271,7 +275,7 @@ pub(crate) async fn reconcile(state: &AppState) {
         }
         let reason = match located {
             Ok(target) => {
-                if matches!(activate(state, &intent, target).await, Ok(response) if response.status().is_success())
+                if matches!(activate(state, &intent, target, std::time::Duration::ZERO).await, Ok(response) if response.status().is_success())
                 {
                     continue;
                 }

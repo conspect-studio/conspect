@@ -913,6 +913,9 @@ async fn unavailable_or_busy_hd_never_falls_through_to_full_resolution() {
     let (status, doc) = start(&rig, OPERATOR_TOKEN, start_body(None)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{doc}");
     assert_eq!(doc["type"], "/problems/cast-capacity");
+    // The full-size output is free: say which size is missing.
+    let detail = doc["detail"].as_str().unwrap();
+    assert!(detail.contains("1280x720"), "{detail}");
     assert_eq!(token_of_only_stream(&rig.state), before);
     assert_eq!(rig.state.cast_sessions.list().len(), 0);
 }

@@ -491,6 +491,23 @@ pub(crate) fn admit(state: &AppState, token: &str) -> Option<super::Admitted> {
     state.cast_streams.serve(token)
 }
 
+/// Whether the owner of stream `id` may, under their CURRENT grants, take
+/// `config_id` to `feed`: the check every armed token gets for that change.
+/// `false` also when the stream is gone.
+pub(crate) fn may_take(
+    state: &AppState,
+    id: &str,
+    config_id: &str,
+    feed: &RoutedFeed,
+    layout: Option<&RoutedLayout>,
+) -> bool {
+    let needs = closure(state, config_id, Some(feed), layout, None, None);
+    state
+        .cast_streams
+        .owned(id)
+        .is_some_and(|stream| check(state)(&stream, needs.as_deref()).is_ok())
+}
+
 /// Arm stream `id` on `config_id` for `principal` (a creation): the owner
 /// must be authorized for every feed the gate clears and for what the
 /// output carries now, at the generation it read. A generation that moves
@@ -598,6 +615,7 @@ pub(crate) fn owner_of(state: &AppState, id: &str) -> Option<Principal> {
 fn resolve_owner(state: &AppState, stream: &OwnedStream) -> Option<Principal> {
     match stream.origin? {
         AuthOrigin::ApiKey => state.api_keys.principal_for_key(&stream.owner),
+        AuthOrigin::ConnectedApp => None,
         AuthOrigin::Jwt => {
             let recorded = stream.principal.clone()?;
             (state.jwt.is_some() && recorded.key_id == stream.owner).then_some(recorded)

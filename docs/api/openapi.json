@@ -1028,7 +1028,7 @@
             }
           },
           "503": {
-            "description": "`engine-busy`: the take onto the cast output did not settle within 3 s.",
+            "description": "`engine-busy`: the take onto the cast output did not settle in time (at most 12 s).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1433,7 +1433,7 @@
             }
           },
           "409": {
-            "description": "`cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused:*`).",
+            "description": "`cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused-*`; `refused-feed-not-fresh`: the feed had no picture for about 10 s).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1463,7 +1463,7 @@
             }
           },
           "503": {
-            "description": "`engine-busy`: the take could not be enqueued or did not settle within 3 s.",
+            "description": "`engine-busy`: the take could not be enqueued or did not settle in time (at most 12 s).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2568,6 +2568,122 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/connected-apps": {
+      "get": {
+        "tags": [
+          "connected-apps"
+        ],
+        "summary": "`GET /api/v1/connected-apps` — apps connected by browser sign-in (role: admin).",
+        "operationId": "list_connected_apps",
+        "responses": {
+          "200": {
+            "description": "Every connected app, and the address to connect another. The answer is the same on every listener.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectedApps"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an unscoped administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/connected-apps/{id}": {
+      "delete": {
+        "tags": [
+          "connected-apps"
+        ],
+        "summary": "`DELETE /api/v1/connected-apps/{id}` — disconnect an app (role: admin).",
+        "operationId": "disconnect_app",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connected-app id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Disconnected. Its tokens are refused from now on, also after a restart."
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an unscoped administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app is connected: it was already disconnected, or it expired.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`connected-app-storage`: the change could not be saved. The app is refused now but may be able to connect again after a restart. Try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/devices": {
@@ -16585,6 +16701,14 @@
           }
         }
       },
+      "Access": {
+        "type": "string",
+        "description": "What the operator allowed the app to do. Admin is never issued.",
+        "enum": [
+          "view",
+          "operate"
+        ]
+      },
       "AccountAuditEntry": {
         "type": "object",
         "description": "One immutable account-audit entry: who did what, and when.\n\nThe four spec fields (brief §11: `{at, actor, kind, detail}`) plus a\nmonotonic `seq` cursor the store assigns on append so pagination is stable\nand resumable even when two entries share an `at` timestamp.",
@@ -17185,6 +17309,13 @@
           "object_kind": {
             "type": "string",
             "description": "The resource collection the object belongs to (e.g. `layout`)."
+          },
+          "parent_key_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key whose holder connected the app that acted, when `actor` (or the\nobject) is a connected app, `oauth:<id>`."
           },
           "request_id": {
             "type": [
@@ -19102,6 +19233,91 @@
           "target": {
             "type": "string",
             "description": "The stable target key this revision belongs to (e.g. `layout:wall`)."
+          }
+        }
+      },
+      "ConnectedApp": {
+        "type": "object",
+        "description": "One connected app.",
+        "required": [
+          "id",
+          "client_id",
+          "client_host",
+          "claimed_name",
+          "access",
+          "parent_key_id",
+          "connected_at",
+          "expires_at"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/Access",
+            "description": "What the operator allowed. The app never exceeds its key's current role."
+          },
+          "claimed_name": {
+            "type": "string",
+            "description": "The name the app claims. Any app can claim any name."
+          },
+          "client_host": {
+            "type": "string",
+            "description": "The host of that address. This is the verified identity."
+          },
+          "client_id": {
+            "type": "string",
+            "description": "The app's client id: the web address of its description."
+          },
+          "connected_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it connected, Unix seconds.",
+            "minimum": 0
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it is disconnected at the latest, Unix seconds.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "Its id. Audit entries name the app as `oauth:<id>`."
+          },
+          "last_used_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it last called or renewed its access, Unix seconds.",
+            "minimum": 0
+          },
+          "parent_key_id": {
+            "type": "string",
+            "description": "The Conspect key the operator signed in with."
+          }
+        }
+      },
+      "ConnectedApps": {
+        "type": "object",
+        "description": "The connected apps, and where to connect another.",
+        "required": [
+          "sign_in_url",
+          "apps"
+        ],
+        "properties": {
+          "apps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectedApp"
+            },
+            "description": "Every connected app, oldest first."
+          },
+          "sign_in_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The address to add in an MCP client, from the configured public origin.\n`null` when the front door does not serve browser sign-in."
           }
         }
       },
@@ -33122,6 +33338,10 @@
     {
       "name": "catalogue",
       "description": "IPTV-ORG source browser (ADR-M015): synced catalogue index + place gazetteer, offline import, deep stream probe, and per-source link tracking. Control plane only; probes are bounded (4 concurrent, queue 64, 20 s, 16 MiB, 60/min/principal) and every dial is SSRF-screened."
+    },
+    {
+      "name": "connected-apps",
+      "description": "Apps that signed in to `/mcp` in a browser: list and disconnect (admin only; no secret is ever returned)"
     },
     {
       "name": "salvos",

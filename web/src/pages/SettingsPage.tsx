@@ -2,7 +2,7 @@
 // config-file watch status (ADR-W020), and a demonstration of the accessible
 // toast notifications.
 import { useMemo, useState } from "react";
-import type { JSX } from "react";
+import type { JSX, ReactNode } from "react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -11,6 +11,7 @@ import { getStoredToken, setStoredToken } from "../api/token";
 import { ExportConfigButton } from "../resources/FormControls";
 import { LocaleSwitcher } from "../components/LocaleSwitcher";
 import { PageHeader } from "../components/PageHeader";
+import { ConnectedAppsSection } from "./ConnectedAppsSection";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -19,7 +20,6 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -35,6 +35,11 @@ import {
 import type { WindyAccountView, WindyVerdict } from "../api/windy-account";
 import { OperationApiError } from "../api/operations";
 import { captureCapabilitiesKey } from "../api/web-captureQueries";
+
+/** A card title, at the level of every Settings section: under the page h1. */
+function SettingsCardTitle({ children }: { readonly children: ReactNode }): JSX.Element {
+  return <h2 className="font-semibold leading-none tracking-tight">{children}</h2>;
+}
 
 /**
  * The "Configuration file" card (ADR-W020): whether the boot config file is
@@ -65,9 +70,9 @@ function ConfigWatchCard(): JSX.Element {
   return (
     <Card className="lg:col-span-2">
       <CardHeader>
-        <CardTitle>
+        <SettingsCardTitle>
           <Trans>Configuration file</Trans>
-        </CardTitle>
+        </SettingsCardTitle>
         <CardDescription>
           <Trans>
             External edits to the boot configuration file hot-reload the parts
@@ -206,9 +211,9 @@ function WindyIntegrationCard(): JSX.Element {
   return (
     <Card className="lg:col-span-2">
       <CardHeader>
-        <CardTitle>
+        <SettingsCardTitle>
           <Trans>Integrations — Windy</Trans>
-        </CardTitle>
+        </SettingsCardTitle>
         <CardDescription>
           <Trans>
             The Windy account used for Premium captures. Stored encrypted on the
@@ -294,7 +299,7 @@ function WindyIntegrationCard(): JSX.Element {
                   }}
                 />
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <Button type="submit" disabled={busy || email === "" || password === ""}>
                   <Trans>Save Windy account</Trans>
                 </Button>
@@ -349,15 +354,15 @@ export function SettingsPage(): JSX.Element {
     <>
       <PageHeader
         title={<Trans>Settings</Trans>}
-        description={<Trans>Appearance and language preferences.</Trans>}
+        description={<Trans>Preferences and connected apps.</Trans>}
       />
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>
+            <SettingsCardTitle>
               <Trans>Appearance</Trans>
-            </CardTitle>
+            </SettingsCardTitle>
             <CardDescription>
               <Trans>Choose light, dark, or follow the system.</Trans>
             </CardDescription>
@@ -372,9 +377,9 @@ export function SettingsPage(): JSX.Element {
 
         <Card>
           <CardHeader>
-            <CardTitle>
+            <SettingsCardTitle>
               <Trans>Language</Trans>
-            </CardTitle>
+            </SettingsCardTitle>
             <CardDescription>
               <Trans>Switch the interface language and text direction.</Trans>
             </CardDescription>
@@ -389,9 +394,9 @@ export function SettingsPage(): JSX.Element {
 
         <Card className="lg:col-span-2">
           <CardHeader>
-            <CardTitle>
+            <SettingsCardTitle>
               <Trans>API access</Trans>
-            </CardTitle>
+            </SettingsCardTitle>
             <CardDescription>
               <Trans>
                 Paste the control-plane bearer token. Set it from the
@@ -436,15 +441,17 @@ export function SettingsPage(): JSX.Element {
           </CardContent>
         </Card>
 
+        <ConnectedAppsSection />
+
         <ConfigWatchCard />
 
         <WindyIntegrationCard />
 
         <Card className="lg:col-span-2">
           <CardHeader>
-            <CardTitle>
+            <SettingsCardTitle>
               <Trans>Configuration export</Trans>
-            </CardTitle>
+            </SettingsCardTitle>
             <CardDescription>
               <Trans>
                 Download the current stores (sources, outputs, overlays,
@@ -462,9 +469,9 @@ export function SettingsPage(): JSX.Element {
 
         <Card>
           <CardHeader>
-            <CardTitle>
+            <SettingsCardTitle>
               <Trans>Notifications</Trans>
-            </CardTitle>
+            </SettingsCardTitle>
             <CardDescription>
               <Trans>Accessible toasts announce via a live region.</Trans>
             </CardDescription>

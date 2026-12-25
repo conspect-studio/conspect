@@ -539,6 +539,9 @@ fn whip_endpoint_negotiates_answers_one_publisher_and_releases() {
     );
     assert_eq!(handle.live_publisher_count(), 2);
 
+    // The account-session sweep's liveness probe (conspect#1070 finding 2).
+    assert!(handle.is_live("cam-1", first.session_id.as_str()));
+    assert!(!handle.is_live("cam-2", first.session_id.as_str()));
     // Release frees the slot; the source can be re-POSTed.
     assert!(
         handle.release("cam-1", first.session_id.as_str()),
@@ -548,6 +551,7 @@ fn whip_endpoint_negotiates_answers_one_publisher_and_releases() {
         !handle.release("cam-1", first.session_id.as_str()),
         "releasing again is idempotent-false (already freed)"
     );
+    assert!(!handle.is_live("cam-1", first.session_id.as_str()));
     let reposted = handle.negotiate("cam-1", &offer, true);
     assert!(reposted.is_ok(), "the freed source accepts a new publisher");
 }

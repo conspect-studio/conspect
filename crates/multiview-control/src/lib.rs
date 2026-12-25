@@ -39,6 +39,8 @@
 #![warn(missing_docs)]
 
 pub mod account_audit;
+/// Backend account grants and engine sessions (conspect#1070 step 4).
+pub mod account_grant;
 #[cfg(all(feature = "acme", unix))]
 pub mod acme;
 pub mod alarm_ingest;
@@ -95,12 +97,15 @@ pub mod moq_publish_api;
 pub mod moq_startup;
 pub mod nmos;
 pub mod notify;
+pub mod oauth;
 pub mod output_routing;
 pub mod patch;
 pub mod patch_set;
 pub mod pending_actions;
 pub mod player_load;
 pub mod preview;
+#[cfg(unix)]
+pub mod private_files;
 pub mod problem;
 pub mod program_metrics;
 pub mod realtime;
@@ -385,7 +390,7 @@ pub fn router_with(state: AppState, surface: Surface) -> Router {
         api
     };
 
-    let mcp = mcp::router(&state, api.clone());
+    let mcp = mcp::router(&state, api.clone(), surface);
 
     // SEC-14 post-auth per-API-key rate limit on the authenticated `/api/v1`
     // surface: resolves the presented `Bearer` credential and limits a *validated*
@@ -406,6 +411,8 @@ pub fn router_with(state: AppState, surface: Surface) -> Router {
     let app = Router::new()
         .nest("/api/v1", api.layer(axum::middleware::from_fn(audit::correlate)))
         .merge(mcp)
+        // Browser sign-in for MCP clients: front door only (#1072).
+        .merge(oauth::http::router(&state, surface))
         // The NMOS Node API lives under its own standardised `/x-nmos` base, not
         // under `/api/v1` — it is a separate, AMWA-specified surface.
         .merge(nmos::nmos_router())
