@@ -263,13 +263,13 @@ internal class MoqPublisher(
         val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }
-        install(lease, moq, video, audio, asc, hedged = false)
+        install(lease, moq, video, audio, asc, switching = false)
     }
 
     /** Broadcast, tracks and announce on a dialled connection, then make it the live leg. */
-    private fun install(lease: Lease, moq: Moq, video: Boolean, audio: Boolean, asc: ByteArray?, hedged: Boolean) {
+    private fun install(lease: Lease, moq: Moq, video: Boolean, audio: Boolean, asc: ByteArray?, switching: Boolean) {
         try {
-            reached("dialled"); mark(if (hedged) "hedge-announce" else "dialled")
+            reached("dialled"); mark(if (switching) "switch-announce" else "dialled")
             val broadcast = moq.createBroadcast(lease.broadcast)
             reached("broadcast")
             val v = if (video) broadcast.publishVideo(MoqVideoInit(MoqVideoFormat.AVC3, ByteArray(0),
@@ -286,26 +286,26 @@ internal class MoqPublisher(
             l.video = video; l.audio = audio; l.asc = asc
             var old: Leg? = null
             val accepted = synchronized(lock) {
-                if (hedged) {
-                    // Only over the stalled live leg it was dialled for.
+                if (switching) {
+                    // Only over the stalled live leg it replaces (whose ingest session the claim just superseded).
                     if (machine.state !is LegState.Live || leg == null) false else { old = leg; leg = l; true }
                 } else if (machine.state !is LegState.Connecting || leg != null) false else { leg = l; true }
             }
             if (!accepted) { l.close(); return }
-            if (hedged) {
+            if (switching) {
                 // The old leg's units written during the stall were never acknowledged.
                 settlePending(confirmed = false)
                 peerStalled = false
                 status = null
-                hedgeSwitches++
+                stallSwitches++
                 old?.close()
-                mark("hedge-won")
+                mark("switched")
             }
             audioSinceCut = 0
             awaitingKey = true
             videoOut = v; audioOut = a
             requestKeyframe() // every new session starts at an IDR with SPS/PPS
-            if (!hedged) post(LegEvent.Flowing(nowMs())) // transport up; "Sending" still waits for the engine's own status
+            if (!switching) post(LegEvent.Flowing(nowMs())) // transport up; "Sending" still waits for the engine's own status
             else view()
             l.jobs += scope.launch { watchClosed(l) }
             l.jobs += scope.launch { watchAcks(l) }
@@ -313,7 +313,7 @@ internal class MoqPublisher(
             if (quality != null) l.jobs += scope.launch { adapt(l) }
         } catch (e: Throwable) {
             runCatching { moq.close() }; runCatching { leases.release(lease) }
-            if (!hedged) lost(classifyMoq(e))
+            lost(classifyMoq(e))
         }
     }
 
@@ -328,12 +328,12 @@ internal class MoqPublisher(
     /** The screen's truth: the live leg is kept, but nothing came back for [AckWatch.SILENT_MS]. */
     @Volatile private var peerStalled = false
     @Volatile private var hedge: Job? = null
-    /** Stalls seen, stalls that recovered on the same connection, and hedges that took over. */
+    /** Stalls seen, stalls that recovered on the same connection, and switches to a new leg after a long stall. */
     @Volatile var stalls = 0L
         private set
     @Volatile var stallsRecovered = 0L
         private set
-    @Volatile var hedgeSwitches = 0L
+    @Volatile var stallSwitches = 0L
         private set
     /** Live legs lost (each one a redial): the 2 s dead-path cut must add none. */
     @Volatile var redials = 0L
@@ -343,55 +343,74 @@ internal class MoqPublisher(
      * A silent path (lead, #1070): showing the truth and dropping the connection are separate decisions. Every 250 ms
      * the connection's received-packet count is read.
      * - Sending with nothing back for 300 ms: units are counted unconfirmed until acks return.
-     * - [AckWatch.SILENT_MS]: the screen leaves "Sending" (stalled), the leg is KEPT (a cell handover often resumes on
-     *   the same QUIC connection, with a backlog the engine still takes up to 2 s late), and a hedge dials in parallel:
-     *   lease and QUIC connection only, nothing announced, so it cannot supersede the healthy leg.
-     * - Acks return first: back to Sending, the hedge is closed unannounced. The hedge connects first: it announces
-     *   and becomes the leg, the old one is closed. The old connection dying (idle timeout) is an ordinary loss.
+     * - [AckWatch.SILENT_MS]: the screen leaves "Sending" (stalled) and the leg is KEPT: a cell handover often resumes
+     *   on the same QUIC connection, with a backlog the engine still takes up to 2 s late. A fresh lease is fetched
+     *   now (an HTTP request, not a claim), so a switch later costs only the QUIC dial.
+     * - Acks return: back to Sending, no redial; the warm lease is released unused.
+     * - Still silent at [StallPolicy.SWITCH_MS]: switch. moq-ingest supersedes the old leg the moment the new
+     *   CONNECT claims its ticket (ingest.rs IngestHub::claim, same identity, no close code), so no parallel dial can
+     *   race the old one without killing it; the switch is make-then-break at the claim. The new leg inherits the
+     *   session slot; the reservation never refuses the same identity.
      */
     private suspend fun watchAcks(l: Leg) {
         val w = AckWatch()
+        var stalledAt = -1L
         while (synchronized(lock) { leg === l }) {
             delay(250)
             val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
-            when (StallPolicy.on(w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), nowMs()), peerSilent, peerStalled)) {
+            val now = nowMs()
+            when (StallPolicy.on(w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), now), peerSilent, peerStalled)) {
                 StallPolicy.Action.NONE -> {}
                 StallPolicy.Action.CONFIRM -> settlePending(confirmed = true)
                 StallPolicy.Action.RECOVER -> {
                     settlePending(confirmed = true)
-                    peerStalled = false; stallsRecovered++; mark("stall-recovered"); cancelHedge("acks-back"); view()
+                    peerStalled = false; stalledAt = -1; stallsRecovered++; mark("stall-recovered"); dropWarmLease(); view()
                 }
                 StallPolicy.Action.HOLD_UNCONFIRMED -> peerSilent = true
-                StallPolicy.Action.STALL -> { peerStalled = true; stalls++; mark("stalled"); view(); startHedge(l) }
+                StallPolicy.Action.STALL -> { peerStalled = true; stalledAt = now; stalls++; mark("stalled"); view(); warmLease() }
+            }
+            if (peerStalled && stalledAt >= 0 && StallPolicy.switchNow(now - stalledAt + AckWatch.SILENT_MS, offline)) {
+                mark("stall-switch")
+                return switchLeg(l)
             }
         }
     }
 
-    private fun startHedge(l: Leg) {
-        if (hedge?.isActive == true || offline) return
+    @Volatile private var warm: Lease? = null
+
+    private fun warmLease() {
+        if (hedge?.isActive == true || warm != null || offline) return
         hedge = scope.launch {
-            var attempt = 0
-            while (synchronized(lock) { leg === l } && peerStalled) {
-                mark("hedge-dial")
-                val lease = try { leases.acquire() } catch (e: Throwable) { null }
-                val moq = lease?.let { runCatching { dialMoq(it.url, tls) }.getOrNull() }
-                if (lease != null && moq == null) runCatching { leases.release(lease) }
-                if (moq != null) {
-                    if (synchronized(lock) { leg === l } && peerStalled) {
-                        install(checkNotNull(lease), moq, l.video, l.audio, l.asc, hedged = true)
-                    } else { runCatching { moq.close() }; runCatching { leases.release(lease) }; mark("hedge-unused") }
-                    return@launch
-                }
-                delay(Backoff.ms(attempt++))
-            }
+            mark("warm-lease")
+            warm = runCatching { leases.acquire() }.getOrNull()
         }
+    }
+
+    private fun dropWarmLease() {
+        hedge?.cancel(); hedge = null
+        warm?.let { w -> warm = null; scope.launch { runCatching { leases.release(w) } } }
     }
 
     private fun cancelHedge(why: String) {
-        val j = hedge ?: return
-        hedge = null
-        if (j.isActive) { mark("hedge-cancel:$why"); j.cancel() }
+        if (hedge?.isActive == true) mark("warm-cancel:$why")
+        dropWarmLease()
     }
+
+    /** The old leg has been silent past the switch point: dial on the warm lease (or a fresh one) and install. */
+    private suspend fun switchLeg(l: Leg) {
+        val ready = warm.also { warm = null }
+        hedge?.cancel(); hedge = null
+        // Leg loss is the ordinary path from here: the machine redials (and uses no warm lease) if this fails.
+        val lease = ready?.takeIf { leaseFresh(it) } ?: run { ready?.let { runCatching { leases.release(it) } }; null }
+        if (lease == null) { lost(LegFailure.Network("no acknowledgements")); return }
+        val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
+            runCatching { leases.release(lease) }; lost(LegFailure.Network("no acknowledgements")); return
+        }
+        if (synchronized(lock) { leg !== l }) { runCatching { moq.close() }; runCatching { leases.release(lease) }; return }
+        install(lease, moq, l.video, l.audio, l.asc, switching = true)
+    }
+
+    private fun leaseFresh(l: Lease) = nowMs() < l.requestStartedMs + l.expiresInMs - 2_000
 
     private object Backoff { fun ms(attempt: Int) = minOf(4_000L, 500L shl minOf(attempt, 3)) }
 
@@ -452,6 +471,12 @@ internal class MoqPublisher(
  */
 internal object StallPolicy {
     enum class Action { NONE, CONFIRM, RECOVER, HOLD_UNCONFIRMED, STALL }
+    /**
+     * Silence after which the old leg is given up and a new one dialled (its claim supersedes the old one at once).
+     * Above a cell handover's 1-3 s, below QUIC's idle timeout; a 2 s cut never switches.
+     */
+    const val SWITCH_MS = 5_000L
+    fun switchNow(silentMs: Long, offline: Boolean) = !offline && silentMs >= SWITCH_MS
     fun on(v: AckWatch.Verdict, silent: Boolean, stalled: Boolean): Action = when (v) {
         AckWatch.Verdict.OK -> when { stalled -> Action.RECOVER; silent -> Action.CONFIRM; else -> Action.NONE }
         AckWatch.Verdict.SILENT -> if (silent) Action.NONE else Action.HOLD_UNCONFIRMED

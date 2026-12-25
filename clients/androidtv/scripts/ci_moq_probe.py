@@ -261,7 +261,7 @@ def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[st
     out.append((t, 'call-end', [['__emu__', 'gsm', 'cancel', '5551234']]))
     t += 20
     # A dead path while Android still reports the network up (lead): the runner drops the receiver's QUIC packets.
-    # 2 s (a cell handover: the same connection must carry on, no hedge wins), 5 s and 20 s. The live screen must
+    # 2 s (a cell handover: the same connection must carry on, no switch), 5 s and 20 s. The live screen must
     # leave "Sending" within 2 s of each, and the receiver's outage is reported per cut.
     for secs in PATH_DEAD_S:
         add(secs, f'path-dead-{secs}', *([c, '-I', 'INPUT', '-p', 'udp', '--dport', str(PORT + 10), '-j', 'DROP'] for c in HOST_FW))
@@ -289,12 +289,12 @@ VIEW = re.compile(r'^INSTRUMENTATION_STATUS: moq_bg_view=unix_ms=(\d+),leg=(\w+)
 
 def path_cuts(output: str, events: list[dict]) -> list[dict]:
     """Per dead-path cut (lead): the publisher's cumulative stall counters on the ticks (stalls, stalls_recovered,
-    hedges = a parallel leg took over), from the cut's start to 15 s after the path came back. The 2 s cut must be
-    ridden out on the same connection: no hedge switch and no redial (leg loss)."""
+    switches = a new leg after 5 s of silence), from the cut's start to 15 s after the path came back. The 2 s cut must be
+    ridden out on the same connection: no switch to a new leg and no redial (leg loss)."""
     ticks = []
     for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=.*?unix_ms=(\d+),([^\r\n]*)', output, re.M):
         kv = dict(x.split('=', 1) for x in m.group(2).split(',') if '=' in x)
-        ticks.append((int(m.group(1)), {k: int(kv[k]) for k in ('stalls', 'stalls_recovered', 'hedges', 'redials')
+        ticks.append((int(m.group(1)), {k: int(kv[k]) for k in ('stalls', 'stalls_recovered', 'switches', 'redials')
                                         if k in kv and kv[k].lstrip('-').isdigit()}))
     rows = []
     for e in events:
@@ -305,10 +305,10 @@ def path_cuts(output: str, events: list[dict]) -> list[dict]:
         lo = e.get('started_ms', e['unix_ms']); hi = (back['unix_ms'] if back else lo + secs * 1000) + 15_000
         before = next((c for t, c in reversed(ticks) if t < lo), {})
         after = next((c for t, c in reversed(ticks) if t <= hi), {})
-        d = {k: after.get(k, 0) - before.get(k, 0) for k in ('stalls', 'stalls_recovered', 'hedges', 'redials')}
+        d = {k: after.get(k, 0) - before.get(k, 0) for k in ('stalls', 'stalls_recovered', 'switches', 'redials')}
         row = dict(cut_s=secs, **d)
         if secs <= 2:
-            row['same_connection'] = d['hedges'] == 0 and d['redials'] == 0
+            row['same_connection'] = d['switches'] == 0 and d['redials'] == 0
         rows.append(row)
     return rows
 

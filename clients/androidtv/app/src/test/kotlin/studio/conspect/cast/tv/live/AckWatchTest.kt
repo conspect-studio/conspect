@@ -77,4 +77,11 @@ class AckWatchTest {
         val a = walk(20_000).filter { it != Action.NONE }
         assertEquals(listOf(Action.HOLD_UNCONFIRMED, Action.STALL, Action.RECOVER), a)
     }
+
+    @Test fun theSwitchWaitsOutAHandoverAndNeverRunsOffline() {
+        assertEquals(false, StallPolicy.switchNow(2_000, offline = false))
+        assertEquals(false, StallPolicy.switchNow(4_999, offline = false))
+        assertEquals(true, StallPolicy.switchNow(5_000, offline = false))
+        assertEquals(false, StallPolicy.switchNow(60_000, offline = true))
+    }
 }

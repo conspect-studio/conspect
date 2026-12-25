@@ -519,18 +519,18 @@ class DeadLinkTest(unittest.TestCase):
         self.assertTrue(mp.require_receiver([dict(event='path-restored-5', longest_gap_s=99, still_silent_at_end=False)]))
 
     def test_the_2_s_cut_must_stay_on_the_same_connection(self):
-        def tick(ms, stalls, rec, hedges, redials):
+        def tick(ms, stalls, rec, switches, redials):
             return (f'INSTRUMENTATION_STATUS: moq_bg_tick=t=1,unix_ms={ms},video=30,audio=47,leases=-1,audio_lag_ms=1,'
                     f'enc_busy=0,unconfirmed_video=0,unconfirmed_audio=0,stalls={stalls},stalls_recovered={rec},'
-                    f'hedges={hedges},redials={redials}')
+                    f'switches={switches},redials={redials}')
         events = [dict(event='path-dead-2', started_ms=10_000, unix_ms=10_000),
                   dict(event='path-restored-2', unix_ms=12_000),
                   dict(event='path-dead-5', started_ms=60_000, unix_ms=60_000),
                   dict(event='path-restored-5', unix_ms=65_000)]
         ok = '\n'.join([tick(9_000, 0, 0, 0, 0), tick(13_000, 1, 1, 0, 0), tick(59_000, 1, 1, 0, 0), tick(70_000, 2, 1, 1, 0)])
         rows = mp.path_cuts(ok, events)
-        self.assertEqual(dict(cut_s=2, stalls=1, stalls_recovered=1, hedges=0, redials=0, same_connection=True), rows[0])
-        self.assertEqual(1, rows[1]['hedges'])
+        self.assertEqual(dict(cut_s=2, stalls=1, stalls_recovered=1, switches=0, redials=0, same_connection=True), rows[0])
+        self.assertEqual(1, rows[1]['switches'])
         self.assertNotIn('same_connection', rows[1])
         bad = '\n'.join([tick(9_000, 0, 0, 0, 0), tick(13_000, 1, 0, 1, 0)])
         self.assertFalse(mp.path_cuts(bad, events)[0]['same_connection'])
