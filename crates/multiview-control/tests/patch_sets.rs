@@ -164,8 +164,11 @@ struct FakeState {
     offered: Vec<OutputTakeSet>,
     /// The set mailbox is full.
     busy: bool,
-    /// Encoder sessions held per principal (cap 2).
+    /// Encoder sessions held per principal. Attribution only: it does not
+    /// refuse a set (ADR-0122).
     held: HashMap<String, usize>,
+    /// The latest GPU sample says the encoder is full.
+    encoder_full: bool,
     /// The fake engine's bounded set mailbox (never drained).
     mailbox_cap: usize,
 }
@@ -196,10 +199,12 @@ impl Fake {
 
 impl OutputRouting for Fake {
     fn plan(&self, _output: &str, feed: &RoutedFeed) -> Result<PlanCost, PlanRefusal> {
+        let full = self.state.lock().unwrap().encoder_full;
         Ok(PlanCost {
             needs_encoder: *feed != RoutedFeed::Program,
             sessions_in_use: 1,
-            sessions_max: 6,
+            sessions_max: None,
+            encoder_full: full,
             needs_aux_canvas: false,
         })
     }
@@ -233,7 +238,7 @@ impl OutputRouting for Fake {
             .get(principal)
             .copied()
             .unwrap_or(0);
-        Some(PrincipalSessions { held, max: 2 })
+        Some(PrincipalSessions { held, max: None })
     }
     /// The engine's encoder-sharing identity: the feed and the output's
     /// encoder settings. Every output has the same format; output-2 alone
@@ -1043,19 +1048,14 @@ async fn alternating_single_takes_and_sets_share_the_per_output_and_per_principa
     // unmodified: this test only adds the cross-path regression.
 }
 
-/// A principal holding its cap is refused `capacity` for a set that opens
-/// new encoders, before anything is enqueued; another principal's set is
-/// admitted (the fake records the principal each set is charged to).
+/// A full GPU encoder refuses `capacity` for a set that opens new encoders,
+/// before anything is enqueued. A set that opens none is admitted, and so is
+/// the same set once the GPU has room (ADR-0122: no per-principal cap).
 #[tokio::test]
-async fn a_set_over_the_principal_cap_is_409_capacity() {
+async fn a_set_on_a_full_encoder_is_409_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));
-    rig.fake
-        .state
-        .lock()
-        .unwrap()
-        .held
-        .insert("operator-key".to_owned(), 2);
+    rig.fake.state.lock().unwrap().encoder_full = true;
     let body = set(vec![video(0, bars()), video(1, json!({"source": "vt1"}))]);
     let (status, problem) = take(&rig, OPERATOR_TOKEN, "cap", &body).await;
     assert_eq!(status, StatusCode::CONFLICT, "{problem}");
@@ -1086,7 +1086,8 @@ async fn a_set_over_the_principal_cap_is_409_capacity() {
     assert_eq!(plan["set"]["new_encoders"], 2, "{plan}");
     assert_eq!(plan["set"]["fits"], false, "{plan}");
     assert_eq!(plan["can_take"], false, "{plan}");
-    // Another principal with room is admitted.
+    // The GPU has room again: the same set is admitted.
+    rig.fake.state.lock().unwrap().encoder_full = false;
     let (status, body) = take(&rig, ADMIN_TOKEN, "cap", &body).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let principals: Vec<String> = rig
@@ -1789,20 +1790,15 @@ async fn a_set_flood_is_429_and_never_starves_another_principal() {
 
 /// The set's encoder delta dedupes by the engine's COMPLETE sharing
 /// identity, not (feed, format) alone: two outputs on the same feed and
-/// format but different encoder settings need two encoders. A principal
-/// with one session left is told `fits: false` and the take is 409
-/// `capacity` with nothing enqueued and no key burned; the same feed on two
-/// outputs with equal settings shares one encoder and is admitted.
+/// format but different encoder settings need two encoders. A full GPU is
+/// told `fits: false` and the take is 409 `capacity` with nothing enqueued
+/// and no key burned. The same feed on two outputs with equal settings
+/// shares one encoder, and is admitted once the GPU has room (ADR-0122).
 #[tokio::test]
 async fn different_encoder_settings_never_share_one_new_encoder() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));
-    rig.fake
-        .state
-        .lock()
-        .unwrap()
-        .held
-        .insert("operator-key".to_owned(), 1);
+    rig.fake.state.lock().unwrap().encoder_full = true;
     let body = set(vec![video(1, bars()), video(2, bars())]);
     let resp = send(
         &rig.router,
@@ -1826,7 +1822,9 @@ async fn different_encoder_settings_never_share_one_new_encoder() {
     );
     assert_eq!(rig.state.patch_sets.records_len(), 0, "no key burned");
     assert_eq!(rig.state.patch_sets.pending_len(), 0);
-    // Equal settings (output-0 and output-1): one shared encoder, fits.
+    // Equal settings (output-0 and output-1): one shared encoder. It fits
+    // once the GPU has room; the count of new encoders does not refuse it.
+    rig.fake.state.lock().unwrap().encoder_full = false;
     let shared = set(vec![video(0, bars()), video(1, bars())]);
     let resp = send(
         &rig.router,
@@ -1854,15 +1852,10 @@ async fn refused_and_replayed_sets_refund_their_limiter_charge() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));
 
-    // The principal already holds its encoder cap (2 of 2): a set needing
-    // ANY new encoder is refused 409 `capacity` AFTER `admit_across` has
-    // already charged output-0 and output-1 (and the principal window).
-    rig.fake
-        .state
-        .lock()
-        .unwrap()
-        .held
-        .insert("operator-key".to_owned(), 2);
+    // The GPU encoder is full: a set needing any new encoder is refused
+    // 409 `capacity` AFTER `admit_across` has already charged output-0
+    // and output-1 (and the principal window).
+    rig.fake.state.lock().unwrap().encoder_full = true;
     let capacity_body = set(vec![video(0, bars()), video(1, json!({"source": "vt1"}))]);
     for i in 0..2 {
         let (status, problem) = take(
@@ -1883,11 +1876,11 @@ async fn refused_and_replayed_sets_refund_their_limiter_charge() {
         "a 409 capacity set never reaches the engine"
     );
 
-    // Clear the cap, then make the router's OWN mailbox refuse: a set that
+    // The GPU has room, then the router's OWN mailbox refuses: a set that
     // passes every control-plane gate (including the encoder delta) but
     // whose `try_take_set` the router refuses (503 `engine-busy`) must ALSO
     // refund — it reached the engine's door but never landed.
-    rig.fake.state.lock().unwrap().held.remove("operator-key");
+    rig.fake.state.lock().unwrap().encoder_full = false;
     rig.fake.state.lock().unwrap().busy = true;
     let busy_body = set(vec![video(0, bars()), video(5, bars())]);
     let (status, problem) = take(&rig, OPERATOR_TOKEN, "refund-busy", &busy_body).await;

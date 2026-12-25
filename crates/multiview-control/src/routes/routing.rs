@@ -623,9 +623,9 @@ pub(crate) async fn get_routing(
     let buses = live.as_ref().map(|live| RoutingBuses {
         encoders: live.encoders,
         dropped_ticks: live.dropped_ticks,
-        encoder_sessions: principal
-            .is_global()
-            .then(|| format!("{} of {} in use", live.sessions_in_use, live.sessions_max)),
+        encoder_sessions: principal.is_global().then(|| {
+            super::output_routing::encoder_sessions_text(live.sessions_in_use, live.sessions_max)
+        }),
         passthrough: principal.is_global().then_some(live.passthrough),
     });
     Ok((StatusCode::OK, Json(RoutingState { outputs, buses })).into_response())
