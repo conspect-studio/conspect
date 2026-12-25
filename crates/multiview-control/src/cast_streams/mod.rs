@@ -132,6 +132,9 @@ pub enum AuthOrigin {
     /// A validated JWT (its subject is not in the key store): the recorded
     /// principal, while JWT validation stays configured.
     Jwt,
+    /// A connected app (#1072). It cannot own anything that outlives its
+    /// request, so it never re-resolves: fails closed.
+    ConnectedApp,
     /// The local admin of an auth-disabled run, while auth stays disabled.
     LocalAdmin,
 }

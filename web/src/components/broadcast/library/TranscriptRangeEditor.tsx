@@ -138,8 +138,7 @@ export function TranscriptRangeEditor({
     words.forEach((word, index) => {
       const lastGroup = groups.at(-1) ?? null;
       const sameGroup =
-        lastGroup !== null &&
-        lastGroup.segmentId === word.segmentId &&
+        lastGroup?.segmentId === word.segmentId &&
         (word.segmentId !== null || lastGroup.speakerLabel === word.speakerLabel);
       if (sameGroup) {
         lastGroup.words.push({ word, index });
