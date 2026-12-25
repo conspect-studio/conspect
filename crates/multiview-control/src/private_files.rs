@@ -154,3 +154,32 @@ pub fn read_owner_file(path: &Path) -> Result<Option<Vec<u8>>, Insecure> {
     }
     Ok(Some(data))
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// The base is canonical, so the link made here is the only one in the
+    /// path; the same directory without it is accepted.
+    #[test]
+    fn a_symlink_in_any_ancestor_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let real = base.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        for below in ["state", "deeper/state"] {
+            let (direct, linked) = (real.join(below), base.join("link").join(below));
+            // Refused before anything is created behind the link.
+            assert_eq!(private_dir(&linked), Err(Insecure));
+            assert_eq!(write_private(&linked, "f", b"new"), Err(Insecure));
+            assert!(!direct.exists());
+
+            write_private(&direct, "f", b"old").unwrap();
+            assert_eq!(read_private(&linked, "f"), Err(Insecure));
+            assert_eq!(write_private(&linked, "f", b"new"), Err(Insecure));
+            assert_eq!(read_private(&direct, "f").unwrap().unwrap(), b"old");
+        }
+    }
+}

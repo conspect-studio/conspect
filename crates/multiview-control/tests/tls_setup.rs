@@ -48,7 +48,9 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let state_dir = dir.path().join("state");
+    // The state directory refuses a symlink anywhere in its path, and on macOS
+    // the temporary directory is behind one.
+    let state_dir = std::fs::canonicalize(dir.path()).unwrap().join("state");
     std::fs::create_dir(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let boot = bootstrap_certificate("fd.example.org").unwrap();

@@ -558,10 +558,11 @@ fn running(state: AppState, dir: &std::path::Path, routing: Arc<Routing>) -> App
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_allowlisted_operation_works_through_a_grant() {
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
     let routing = Arc::new(Routing::default());
     let (handle, _driver) = switcher();
-    let f = fixture_with(|state| running(state, dir.path(), routing.clone()).with_switcher(handle));
+    let f = fixture_with(|state| running(state, &dir, routing.clone()).with_switcher(handle));
     let token = f.sign_in(OPERATOR_TOKEN, "operate").await.access;
     let grant = f.oauth.grants()[0].id.key_id();
     let tool = |name: &str, arguments: Value| {
@@ -677,11 +678,12 @@ impl multiview_control::program_metrics::ProgramMetricsSource for Counters {
 /// its background tasks again.
 #[tokio::test(start_paused = true)]
 async fn the_front_door_router_starts_no_second_relay_or_sampler() {
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
     let routing = Arc::new(Routing::default());
     let counters = Arc::new(Counters(AtomicUsize::new(0)));
     let f = fixture_with(|state| {
-        running(state, dir.path(), routing.clone()).with_program_metrics(counters.clone())
+        running(state, &dir, routing.clone()).with_program_metrics(counters.clone())
     });
     // The fixture built the front door only: nothing runs yet.
     tokio::time::sleep(Duration::from_secs(5)).await;

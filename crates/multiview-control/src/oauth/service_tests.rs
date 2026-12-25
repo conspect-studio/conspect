@@ -31,7 +31,9 @@ fn start(dir: &Path, keys: &Arc<Keys>, clock: &Arc<TestClock>) -> (Arc<OAuth>, u
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("oauth");
+        // The store refuses a symlink anywhere in its path, and on macOS the
+        // temporary directory is behind one.
+        let dir = std::fs::canonicalize(temp.path()).unwrap().join("oauth");
         let keys = Arc::new(Keys::default());
         let clock = Arc::new(TestClock::new());
         let (oauth, _) = start(&dir, &keys, &clock);
@@ -358,7 +360,8 @@ impl Drop for Stall {
 }
 
 async fn until(done: impl Fn() -> bool) {
-    for _ in 0..1000 {
+    // Up to 30 s: the slowest use waits for 30 saves, each a full disk flush.
+    for _ in 0..6000 {
         if done() {
             return;
         }

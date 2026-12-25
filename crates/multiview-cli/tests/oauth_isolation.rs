@@ -6,7 +6,10 @@
 //!
 //! The real wiring (`bind_and_serve_with_moq`) on a static certificate. The
 //! save is blocked through multiview-control's `_test-seams` hook.
-#![cfg(all(feature = "tls", feature = "catalogue", unix))]
+//!
+//! Linux only: each caller has its own loopback address in 127.1.0.0/16, and
+//! macOS has only 127.0.0.1.
+#![cfg(all(feature = "tls", feature = "catalogue", target_os = "linux"))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -190,9 +193,10 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hanging_disk_under_sign_in_leaves_the_door_working() {
     std::env::set_var("MULTIVIEW_CONTROL_TOKEN", SECRET);
-    let dir = tempfile::tempdir().unwrap();
-    let refresh = connect_app(dir.path()).await;
-    let run = Run::start(dir.path(), false).await;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let refresh = connect_app(&dir).await;
+    let run = Run::start(&dir, false).await;
     let service = Arc::clone(run.state.oauth.as_ref().expect("sign-in is on"));
     assert_eq!(service.grants().len(), 1, "the app survived into the run");
     let playlist = run.write_playlist();
@@ -270,7 +274,7 @@ async fn a_hanging_disk_under_sign_in_leaves_the_door_working() {
     assert_eq!(served, MAX_QUEUED);
     until("the queue empties", || service.queued() == 0).await;
 
-    let stored = || oauth::load(&dir.path().join(".multiview/oauth")).unwrap();
+    let stored = || oauth::load(&dir.join(".multiview/oauth")).unwrap();
     let (memory, file) = (service.grants(), stored());
     let ids = |grants: &[oauth::table::Grant]| {
         let seen = |g: &oauth::table::Grant| (g.id, g.created_at, g.last_used_at);

@@ -82,8 +82,9 @@ const SHARED: [&str; 14] = [
 async fn only_the_front_door_serves_sign_in() {
     std::env::set_var("MULTIVIEW_CONTROL_TOKEN", SECRET);
     for control_tls in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let run = Run::start(dir.path(), control_tls).await;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let run = Run::start(&dir, control_tls).await;
         let (door, admin) = (run.door_url(), run.admin_url(control_tls));
         for (path, expected) in SIGN_IN {
             assert_eq!(status(&door, path).await, expected, "door {path}");
@@ -109,16 +110,17 @@ async fn only_the_front_door_serves_sign_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_store_sits_beside_the_configuration_and_fails_closed_alone() {
     std::env::set_var("MULTIVIEW_CONTROL_TOKEN", SECRET);
-    let dir = tempfile::tempdir().unwrap();
-    let run = Run::start(dir.path(), false).await;
-    let store = dir.path().join(".multiview/oauth");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(temp.path()).unwrap();
+    let run = Run::start(&dir, false).await;
+    let store = dir.join(".multiview/oauth");
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&store), 0o700);
     assert_eq!(mode(&store.join("grants.json")), 0o600);
     run.stop().await;
 
     std::fs::write(store.join("grants.json"), "corrupt").unwrap();
-    let run = Run::start(dir.path(), false).await;
+    let run = Run::start(&dir, false).await;
     let door = run.door_url();
     for (path, _) in SIGN_IN {
         assert_eq!(status(&door, path).await, 404, "{path}");

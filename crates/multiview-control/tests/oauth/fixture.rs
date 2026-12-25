@@ -80,7 +80,9 @@ pub(crate) fn fixture() -> Fixture {
 
 pub(crate) fn fixture_with(customize: impl FnOnce(AppState) -> AppState) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().join("oauth");
+    // The store refuses a symlink anywhere in its path, and on macOS the
+    // temporary directory is behind one.
+    let dir = std::fs::canonicalize(temp.path()).unwrap().join("oauth");
     let clock = Arc::new(TestClock(AtomicU64::new(1_800_000_000)));
     let documents = Arc::new(Documents(Mutex::new(HashMap::from([(
         CLIENT.to_owned(),
