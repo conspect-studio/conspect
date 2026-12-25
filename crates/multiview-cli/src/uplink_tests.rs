@@ -468,3 +468,35 @@ async fn the_http_challenger_works_inside_the_runtime() {
         .unwrap();
     assert_eq!(nonce, "abc123");
 }
+
+/// The default configuration: without `MULTIVIEW_ACCOUNT_GRANT_KEYS` nothing is
+/// installed: no uplink or sweep task (so no network call), no session file is
+/// read or written, grants stay disabled (redeem answers 503) and nothing is
+/// logged (the function returns before any other env read or log line).
+#[test]
+fn the_default_configuration_installs_nothing() {
+    assert!(
+        std::env::var_os(GRANT_KEYS_ENV).is_none(),
+        "test precondition: {GRANT_KEYS_ENV} is unset in the test environment"
+    );
+    let publisher = Arc::new(multiview_engine::EnginePublisher::<
+        multiview_control::EngineStateSnapshot,
+        multiview_events::Event,
+    >::new(8));
+    let (commands, _rx) = multiview_control::command_bus(8);
+    let state = multiview_control::AppState::new(
+        publisher,
+        commands,
+        Arc::new(multiview_control::InMemoryRepository::new()),
+        Arc::new(multiview_control::auth::ApiKeyStore::new(b"p".to_vec())),
+    );
+    let (state, running) = install(
+        state,
+        &multiview_config::MultiviewConfig::load_from_toml(include_str!(
+            "../../../examples/2x2.toml"
+        ))
+        .unwrap(),
+    );
+    assert!(running.is_none(), "no task is spawned");
+    assert!(!state.account_grants.enabled(), "grants stay disabled");
+}
