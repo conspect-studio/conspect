@@ -464,3 +464,25 @@ class TickFormatTest(unittest.TestCase):
         v = mp.bg_verdict(out, mp.bg_events(), 120)
         self.assertEqual(39, v['seconds'])
         self.assertEqual([], v['silent_seconds'])
+
+
+class ScreensFirstTest(unittest.TestCase):
+    def test_a_failing_screenshot_leg_is_recorded_and_never_raised(self):
+        import tempfile
+
+        class Dev:
+            def raw(self, *a, timeout=30):
+                return subprocess.CompletedProcess(a, 0, b'', b'')
+
+        class Rec:
+            fingerprint = 'f' * 64
+
+        orig = mp.live_screens
+        mp.live_screens = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('boom'))
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                r = mp.screens_first(Dev(), Rec(), Path(d))
+                self.assertEqual({'error': 'RuntimeError'}, r)
+                self.assertTrue((Path(d) / 'screens.json').exists())
+        finally:
+            mp.live_screens = orig

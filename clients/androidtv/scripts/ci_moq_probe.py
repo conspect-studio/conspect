@@ -855,9 +855,6 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
                                           if isinstance(r, dict) else str(r)), file=sys.stderr)
         for line in (r.get('am_lines', []) if isinstance(r, dict) else []):
             print(f'process kill {mode} am: {line}', file=sys.stderr)
-    # Design gate 2 evidence, never a pass criterion: the real live screen, before and while sending.
-    verdict['live_screens'] = live_screens(device, fingerprint, receiver, logs / 'screens')
-    print('live screens: ' + json.dumps(verdict['live_screens']), file=sys.stderr)
     if receiver is not None:
         verdict['delivery'] = delivery(out, receiver_text(), done, NET_LOSS_S)
         d = verdict['delivery']
@@ -1007,11 +1004,26 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
 
 
 def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dict:
-    """The background leg against the real receiver when one is built, else against the probe."""
+    """The background leg against the real receiver when one is built, else against the probe. The live-screen
+    screenshots run first and on their own (lead: one failing leg must never hide them); evidence only."""
     if receiver is None:
         return run_background(device, fingerprint, logs, receiver_text=probe.text)
     receiver.start(work)
+    screens_first(device, receiver, logs)
     return run_background(device, fingerprint, logs, receiver=receiver)
+
+
+def screens_first(device, receiver, logs: Path) -> dict:
+    """The design-gate screenshots, independent of every verdict: any error is recorded, never raised."""
+    for perm in ('CAMERA', 'RECORD_AUDIO', 'POST_NOTIFICATIONS'):
+        device.raw('shell', 'pm', 'grant', es.APP_ID, 'android.permission.' + perm, timeout=30)
+    try:
+        shots = live_screens(device, receiver.fingerprint, receiver, logs / 'screens')
+    except Exception as exc:
+        shots = dict(error=type(exc).__name__)
+    print('live screens: ' + json.dumps(shots), file=sys.stderr)
+    (logs / 'screens.json').write_text(json.dumps(shots, indent=1))
+    return shots
 
 
 def run(binary: Path, out: Path, receiver_binary: Path | None = None) -> None:
