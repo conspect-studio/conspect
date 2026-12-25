@@ -98,6 +98,9 @@ class LiveService : Service() {
     /** Activities showing the broadcast (bound and resumed); zero means the user is away from the app. */
     private var visibleScreens = 0
     private var lastOngoing: Pair<String, String>? = null
+    /** The engine confirmed media at least once since this broadcast started: later silence is "not sending". */
+    @Volatile internal var everSent = false
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -214,6 +217,7 @@ class LiveService : Service() {
             is LiveEffect.Persist -> store.save(fx.intent)
             LiveEffect.ClearIntent -> store.clear()
             is LiveEffect.StartMedia -> {
+                everSent = false
                 if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { notifyLive(); publish() } }
                 rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor()
             }
@@ -259,6 +263,7 @@ class LiveService : Service() {
             val step = governor.update(facts, SystemClock.elapsedRealtime())
             if (step != lastStep) { lastStep = step; (rig as? LiveRig)?.deviceStep(step); notifyLive() }
             val r = controller.mode as? LiveMode.Running
+            if (r?.live == true && rig?.sending == true) everSent = true
             val events = offScreen.tick(SystemClock.elapsedRealtime(), sending = r?.live == true && rig?.sending == true,
                 inCall = controller.inCall, lowered = lastStep != DeviceStep.FULL)
             if (events.isNotEmpty()) post(events)

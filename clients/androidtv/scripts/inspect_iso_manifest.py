@@ -87,6 +87,7 @@ def check_manifest(data):
         require(name and name not in activities, 'ambiguous activity')
         activities[name] = activity
     for suffix, category in (('.iso.ui.IsoActivity', None), ('.iso.library.IsoLibraryActivity', None),
+                             ('.live.ui.LiveActivity', None),
                              ('.link.ShellActivity', 'LAUNCHER'), ('.MainActivity', 'LEANBACK_LAUNCHER')):
         activity = activities.get(APP+suffix)
         require(activity is not None and activity.get(A+'enabled', 'true') == 'true', 'missing or disabled route')

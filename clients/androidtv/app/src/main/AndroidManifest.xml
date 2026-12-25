@@ -46,6 +46,12 @@
             android:exported="false"
             android:hardwareAccelerated="true"
             android:theme="@android:style/Theme.Material.NoActionBar" />
+        <!-- The live screen (#1070): attaches to LiveService; rotation recreates it, nothing live restarts. -->
+        <activity
+            android:name=".live.ui.LiveActivity"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
         <activity
             android:name=".iso.library.IsoLibraryActivity"
             android:exported="false"
