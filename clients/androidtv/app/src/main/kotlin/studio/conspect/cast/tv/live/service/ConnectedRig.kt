@@ -55,7 +55,7 @@ internal object ConnectedRig {
         }, changed, renewSession = destination.renew?.let { renew -> { done ->
             // Network calls: on their own thread, never the rig's.
             Thread({ val (o, p) = renew(); done(o, p) }, "live-renew").start()
-        } })
+        } }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
 
     private fun backCamera(context: Context): String? = runCatching {
@@ -72,6 +72,11 @@ internal object ConnectedRig {
  */
 internal object LiveConnection {
     @Volatile var current: ConnectedPublish? = null
+    /** Hooks of the running rig, so a sign-in completed on any screen reaches its supervisor. */
+    @Volatile internal var onSignedIn: (() -> Unit)? = null
+
+    /** The person signed in again (interactive sign-in finished): renew and resume what was held, no tap. */
+    fun signedIn() { onSignedIn?.invoke() }
 
     /** Install the real rig for [engineId]/[objectId] if the connected flow opened that session. */
     fun installFor(engineId: String, objectId: String): Boolean {

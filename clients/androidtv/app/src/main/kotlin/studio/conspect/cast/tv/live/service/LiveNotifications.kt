@@ -28,6 +28,7 @@ internal object LiveNotifications {
     const val CHANNEL_HAPTIC = "live-haptic"
     const val ID_LIVE = 1070
     const val ID_ALERT = 1071
+    const val ID_SIGNIN = 1073
     const val ID_EVENT = 1072
 
     fun channels(context: Context) {
@@ -166,8 +167,15 @@ internal object LiveNotifications {
         context.getString(R.string.live_interrupted_title), context.getString(R.string.live_interrupted_text),
         open(context, resume = true), by)
 
-    fun signInNeeded(context: Context): Notification = alert(context, context.getString(R.string.live_signin_title),
-        context.getString(R.string.live_signin_text), open(context, resume = false))
+    /** Session lost and the sign-in refused: nothing sends until they sign in. The tap opens sign-in with the same
+     *  destination and returns straight to live ([LiveService.ACTION_SIGN_IN_RESUME]). ISO keeps recording. */
+    fun signInNeeded(context: Context): Notification {
+        val i = Intent(context, studio.conspect.cast.tv.link.ShellActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .setAction(LiveService.ACTION_SIGN_IN_RESUME)
+        val tap = PendingIntent.getActivity(context, 12, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return alert(context, context.getString(R.string.live_signin_lost_title), context.getString(R.string.live_signin_lost_text), tap)
+    }
 
     private fun alert(context: Context, title: String, text: String, tap: PendingIntent, by: String? = null): Notification =
         builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)

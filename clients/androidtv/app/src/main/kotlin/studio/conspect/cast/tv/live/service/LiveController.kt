@@ -34,6 +34,13 @@ internal sealed class LiveEvent {
     data class Restored(val intent: LiveIntent, val exit: ExitKind) : LiveEvent()
     /** The "tap to resume" tap; [wallNowMs] decides whether it resumes or opens the preview. */
     data class ResumeTap(val nowMs: Long, val wallNowMs: Long) : LiveEvent()
+    /**
+     * The live leg's supervisor state changed (held for a person, session lost, sign-in needed). Information for the
+     * person only: it never stops the ISO, never stops live, never clears the intent. [signInWhileLost]: the refresh
+     * token was refused AND the engine session is gone, so nothing can send until they sign in — the audible alert,
+     * tap to sign in and straight back to live with the same destination.
+     */
+    data class SessionNotice(val held: Boolean, val signInWhileLost: Boolean) : LiveEvent()
 }
 
 internal enum class ExitKind { USER_REQUESTED, OTHER }
@@ -44,6 +51,8 @@ internal enum class Outcome { STOPPED_BY_YOU, ENDED_BATTERY }
 internal sealed class LiveEffect {
     data class Persist(val intent: LiveIntent) : LiveEffect()
     data object ClearIntent : LiveEffect()
+    /** Post (true) or cancel (false) the audible "Sign in to keep sending" alert. */
+    data class SignInAlert(val on: Boolean) : LiveEffect()
     data class StartMedia(val intent: LiveIntent) : LiveEffect()
     data object StopLive : LiveEffect()
     data object StopIso : LiveEffect()
@@ -81,6 +90,7 @@ internal class LiveController {
         private set
     var confirmingStop = false
         private set
+    private var signInAlerted = false
 
     private val running get() = mode as? LiveMode.Running
 
@@ -95,6 +105,11 @@ internal class LiveController {
                 listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent, LiveEffect.OpenPreview(it.intent))
             } else listOf(LiveEffect.CancelInterrupted) + start(it.intent, e.nowMs)
         } ?: emptyList()
+        is LiveEvent.SessionNotice -> if (running?.live == true) {
+            val fx = mutableListOf<LiveEffect>(LiveEffect.Notify)
+            if (e.signInWhileLost != signInAlerted) { signInAlerted = e.signInWhileLost; fx += LiveEffect.SignInAlert(e.signInWhileLost) }
+            fx
+        } else emptyList()
         LiveEvent.ToggleMute -> if (running?.let { it.live && it.intent.mic } == true) {
             muted = !muted
             listOf(LiveEffect.MicLive(micSending), LiveEffect.Notify)

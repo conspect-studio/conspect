@@ -242,6 +242,24 @@ class RecoveryTableTest {
         }
     }
 
+    /** The supervisor has no way to touch the local ISO or end the broadcast: its effects are renew, reconfigure the
+     *  publish encoding, resume a leg, schedule a tick. Exhaustive `when` below fails to compile if one is added. */
+    @Test fun noSupervisorEffectCanStopTheIsoOrTheBroadcast() {
+        fun allowed(fx: SupEffect): Boolean = when (fx) {
+            SupEffect.RenewSession, is SupEffect.Reconfigure, is SupEffect.Resume, is SupEffect.ScheduleTick -> true
+        }
+        val sup = LiveSupervisor(LiveSupervisor.ladder(VideoStep(1280, 720, 30)), wantAudio = true)
+        val failures = PersonReason.entries.map { LegFailure.PersonNeeded(it) } + LegFailure.SessionEnded +
+            LegFailure.SessionAuth(401) + LegFailure.Codec("x")
+        var t = 0L
+        for (f in failures) for (leg in LegId.entries) {
+            t += 1_000
+            sup.on(SupEvent.LegHeld(leg, f, checkNotNull(f.hold), t)).forEach { assertTrue(allowed(it)) }
+            sup.on(SupEvent.Renewed(RenewOutcome.REFRESH_REFUSED, t)).forEach { assertTrue(allowed(it)) }
+            sup.on(SupEvent.Tick(t + 3_600_000)).forEach { assertTrue(allowed(it)) }
+        }
+    }
+
     @Test fun aFailingReturnNeverDisturbsPublishing() {
         for (f in transient.values + LegFailure.Codec("decoder")) {
             val w = World(faultUntilMs = Long.MAX_VALUE, fault = { id, _ -> if (id == LegId.RETURN) f else null })

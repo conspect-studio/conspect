@@ -42,6 +42,8 @@ import kotlin.math.roundToInt
 class LiveActivity : Activity() {
     companion object {
         const val EXTRA_ENGINE = "engine"
+        /** Opened from "Sign in to keep sending": start sign-in; on success the running broadcast resumes itself. */
+        const val EXTRA_SIGN_IN = "sign_in"
         private const val REQ_NOTIF = 43
         /** What a refused notification permission costs, said plainly (Go live). */
         const val NOTIFICATIONS_OFF = "If Android stops the broadcast, you will not be told until you open Conspect again, " +

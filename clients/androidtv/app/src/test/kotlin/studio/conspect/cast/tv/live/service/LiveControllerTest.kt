@@ -141,4 +141,32 @@ class LiveControllerTest {
         assertEquals(CheckState.ADVICE, Readiness.rows(f.copy(batteryPercent = 19)).single { it.check == Check.BATTERY }.state)
         assertEquals(CheckState.OK, Readiness.rows(f.copy(makerDone = true)).single { it.check == Check.MAKER_BATTERY }.state)
     }
+
+    /** Lead: every Held state (revoked, operator-ended, taken-over, session loss, sign-in refused) ends only the live
+     *  leg's sending; the ISO and the intent continue, and nothing stops. */
+    @Test fun heldStatesNeverStopTheIsoOrTheBroadcast() {
+        val stops = setOf(LiveEffect.StopLive, LiveEffect.StopIso, LiveEffect.ClearIntent, LiveEffect.ReleaseLocks, LiveEffect.StopService)
+        for ((held, signIn) in listOf(true to false, true to true, false to true, false to false)) {
+            val c = LiveController()
+            c.on(LiveEvent.UserStart(intent, 0))
+            repeat(3) {
+                val fx = c.on(LiveEvent.SessionNotice(held, signIn))
+                assertTrue("$held/$signIn: $fx", fx.none { it in stops || it is LiveEffect.RecordOutcome })
+            }
+            val r = c.mode as LiveMode.Running
+            assertTrue(r.live && r.iso)
+        }
+    }
+
+    @Test fun signInWhileLostAlertsOnceAndClearsWhenResolved() {
+        val c = LiveController()
+        c.on(LiveEvent.UserStart(intent, 0))
+        assertFalse(c.on(LiveEvent.SessionNotice(held = true, signInWhileLost = false)).any { it is LiveEffect.SignInAlert })
+        assertTrue(LiveEffect.SignInAlert(true) in c.on(LiveEvent.SessionNotice(true, true)))
+        assertFalse(c.on(LiveEvent.SessionNotice(true, true)).any { it is LiveEffect.SignInAlert })   // once
+        assertTrue(LiveEffect.SignInAlert(false) in c.on(LiveEvent.SessionNotice(false, false)))
+        // Not live (ISO only, or idle): no alert about sending.
+        val iso = LiveController(); iso.on(LiveEvent.UserStart(intent, 0)); iso.on(LiveEvent.StopLiveConfirmed)
+        assertTrue(iso.on(LiveEvent.SessionNotice(true, true)).isEmpty())
+    }
 }

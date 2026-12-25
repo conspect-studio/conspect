@@ -59,6 +59,20 @@ open class ShellActivity : Activity() {
 
     /** "Broadcast interrupted, tap to resume": the tap is the user's start, made from this visible activity (#1070). */
     private fun resumeIfTapped(i: Intent?) {
+        if (i?.action == studio.conspect.cast.tv.live.service.LiveService.ACTION_SIGN_IN_RESUME) {
+            // Session lost and sign-in refused: open the live screen for the running broadcast with sign-in asked.
+            // After sign-in, LiveConnection.signedIn() renews the session and the held legs resume by themselves
+            // (same destination, no second tap). The ISO never stopped.
+            i.action = null
+            val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
+                studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load() ?: return
+            startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_SIGN_IN, true))
+            return
+        }
         if (i?.action != studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP) return
         i.action = null
         // No rig in this process (the kill took the connected session with it): resuming would show a broadcast that

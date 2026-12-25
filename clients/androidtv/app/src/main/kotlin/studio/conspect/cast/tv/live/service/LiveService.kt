@@ -44,6 +44,8 @@ class LiveService : Service() {
         const val ACTION_STOP_ISO = "studio.conspect.cast.tv.live.STOP_ISO"
         const val ACTION_DISMISSED = "studio.conspect.cast.tv.live.DISMISSED"
         const val ACTION_RESUME_TAP = "studio.conspect.cast.tv.live.RESUME"
+        /** Sign in (session lost, refresh refused), then straight back to live with the same destination. */
+        const val ACTION_SIGN_IN_RESUME = "studio.conspect.cast.tv.live.SIGN_IN_RESUME"
         const val EXTRA_INTENT = "live_intent"
 
         internal fun intentFile(context: Context) = File(context.noBackupFilesDir, "live-intent.json")
@@ -273,7 +275,7 @@ class LiveService : Service() {
             LiveEffect.ClearIntent -> { store.clear(); watch(false) }
             is LiveEffect.StartMedia -> {
                 everSent = false
-                if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { notifyLive(); publish() } }
+                if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
                 rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor()
             }
             LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork() }
@@ -289,6 +291,11 @@ class LiveService : Service() {
             LiveEffect.Locks -> acquireLocks()
             LiveEffect.ReleaseLocks -> releaseLocks()
             LiveEffect.Notify -> notifyLive()
+            // Audible channel: nothing can send until they sign in. Tap: sign in, then straight back to live.
+            is LiveEffect.SignInAlert -> getSystemService(NotificationManager::class.java)?.let { nm ->
+                if (fx.on) nm.notify(LiveNotifications.ID_SIGNIN, LiveNotifications.signInNeeded(this))
+                else nm.cancel(LiveNotifications.ID_SIGNIN)
+            }
             LiveEffect.StopService -> {
                 main.removeCallbacks(beat); main.removeCallbacks(monitorTick)
                 rig?.release(); rig = null
@@ -300,6 +307,17 @@ class LiveService : Service() {
     }
 
     private fun publish() = listeners.toList().forEach { it(controller) }
+
+    /** The rig changed (sending, supervisor notices): the session notice goes through the controller, never a stop. */
+    private fun rigChanged() {
+        (rig as? LiveRig)?.let { r ->
+            val n = r.notices
+            val held = n.any { it is studio.conspect.cast.tv.live.session.Notice.Person } || r.sessionLost
+            val signIn = studio.conspect.cast.tv.live.session.Notice.SignInNeeded in n && r.sessionLost
+            apply(controller.on(LiveEvent.SessionNotice(held, signIn)))
+        }
+        notifyLive(); publish()
+    }
 
     /**
      * Calls, heat and battery, polled once a second while running (cheap; no READ_PHONE_STATE). A call is the audio

@@ -69,6 +69,8 @@ internal class LiveRig(
     /** The supervisor's notices for the live screen and notification (Renewing, SignInNeeded, AudioOnly, ...). */
     @Volatile var notices: Set<Notice> = emptySet()
         private set
+    /** The publish leg is held for a new session (the engine ended or forgot ours): nothing reaches the studio. */
+    val sessionLost: Boolean get() = (view?.leg as? LegState.Held)?.kind == studio.conspect.cast.tv.live.session.HoldKind.SESSION
     private val thread = HandlerThread("live-rig").apply { start() }
     private val h = Handler(thread.looper)
     private var publisher: MoqPublisher? = null
@@ -122,7 +124,10 @@ internal class LiveRig(
     }
 
     /** Rig thread. The publish leg's state into the supervisor; its effects back onto the rig. */
-    private fun legChanged(leg: LegState) {
+    /** Interactive sign-in finished: the supervisor renews the held session and resumes (same destination). */
+    fun signedIn() = h.post { if (running) apply(supervisor.on(SupEvent.SignedIn(nowMs()))) }.let {}
+
+        private fun legChanged(leg: LegState) {
         if (!running) return
         val fx = when (leg) {
             is LegState.Held -> supervisor.on(SupEvent.LegHeld(LegId.PUBLISH, leg.failure, leg.kind, nowMs()))
