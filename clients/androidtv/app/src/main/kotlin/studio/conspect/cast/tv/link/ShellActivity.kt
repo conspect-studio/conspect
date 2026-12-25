@@ -61,6 +61,19 @@ open class ShellActivity : Activity() {
     private fun resumeIfTapped(i: Intent?) {
         if (i?.action != studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP) return
         i.action = null
+        // No rig in this process (the kill took the connected session with it): resuming would show a broadcast that
+        // cannot send. Open the live screen for the same studio instead; it asks to connect again. The persisted
+        // intent stays, so the window still counts from the original time.
+        val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
+            studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load()
+        if (kept != null && studio.conspect.cast.tv.live.service.LiveService.rigFactory == null &&
+            !studio.conspect.cast.tv.live.service.LiveConnection.installFor(kept.engineId, kept.objectId)) {
+            startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination))
+            return
+        }
         val svc = Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
             .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP)
         runCatching { if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc) }
