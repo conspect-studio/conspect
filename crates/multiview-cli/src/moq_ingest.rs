@@ -131,7 +131,8 @@ const RATE_HOSTILE_WINDOWS: u32 = 3;
 struct Session<'a> {
     drive: &'a MoqDrive<'a>,
     publisher: &'a IngestPublisher,
-    ssrc: u32,
+    /// The session number on this source (logs).
+    number: u32,
     tracks_version: u64,
     tracks: Tracks,
     video: Option<VideoPath>,
@@ -164,15 +165,15 @@ enum AudioDecoder {
 
 struct AudioPath {
     decoder: AudioDecoder,
-    rebaser: multiview_input::rtp_audio::RtpAudioRebaser,
+    placer: multiview_audio::live_place::LiveAudioPlacer,
 }
 
 impl<'a> Session<'a> {
-    fn new(drive: &'a MoqDrive<'a>, publisher: &'a IngestPublisher, ssrc: u32) -> Self {
+    fn new(drive: &'a MoqDrive<'a>, publisher: &'a IngestPublisher, session: u32) -> Self {
         let mut session = Self {
             drive,
             publisher,
-            ssrc,
+            number: session,
             tracks_version: 0,
             tracks: Tracks::default(),
             video: None,
@@ -197,7 +198,7 @@ impl<'a> Session<'a> {
                 .video
                 .as_ref()
                 .map(|track| VideoPath::new(self.drive, track));
-            tracing::info!(source = %self.drive.id, video = tracks.video.is_some(), "moq video rendition changed");
+            tracing::info!(source = %self.drive.id, session = self.number, video = tracks.video.is_some(), "moq video rendition changed");
         }
         if tracks.audio != self.tracks.audio {
             self.audio = match (&tracks.audio, self.drive.audio) {
@@ -292,7 +293,6 @@ impl<'a> Session<'a> {
         // wrap (the rebaser unwraps it by design): keep the low 32 bits.
         let ticks = u128::from(unit.pts_us) * 48_000 / 1_000_000;
         let wire = u32::try_from(ticks & u128::from(u32::MAX)).unwrap_or(0);
-        let anchor = path.rebaser.rebase(wire, self.ssrc, unit.discontinuity);
         let pcm = match &mut path.decoder {
             AudioDecoder::Opus(decoder) => {
                 self.publisher.status.add_bytes(unit.data.len());
@@ -329,7 +329,15 @@ impl<'a> Session<'a> {
         else {
             return;
         };
-        if store.publish_at(anchor.store_frame, &block).is_ok() {
+        // Placed ahead of the program bus's cursor (re-anchored per session,
+        // after a gap and on an underrun) and stretched toward its target
+        // lead, so the phone's crystal never drifts the sound away.
+        let pts_us = i64::try_from(unit.pts_us).unwrap_or(i64::MAX);
+        if path
+            .placer
+            .place(store, pts_us, &block, unit.discontinuity)
+            .is_ok()
+        {
             self.publisher.status.mark_audio_decoded();
         }
     }
@@ -471,7 +479,12 @@ impl AudioPath {
         };
         Ok(Self {
             decoder,
-            rebaser: multiview_input::rtp_audio::RtpAudioRebaser::new(48_000, 48_000),
+            placer: multiview_audio::live_place::LiveAudioPlacer::new(
+                multiview_audio::format::AudioFormat::new(
+                    48_000,
+                    multiview_audio::format::ChannelLayout::Stereo,
+                ),
+            ),
         })
     }
 }

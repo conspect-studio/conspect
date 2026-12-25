@@ -70,6 +70,7 @@ pub mod decode;
 pub mod error;
 pub mod filter;
 pub mod format;
+pub mod live_place;
 pub mod loopdeck;
 pub mod loudness;
 pub mod loudnorm;
@@ -92,6 +93,7 @@ pub use correlation::{CorrelationMeter, GonioPoint, SurroundDownmix};
 pub use decode::{meter_file, AudioFileDecoder, DecodedBlock};
 pub use error::{AudioError, Result};
 pub use format::{AudioBlock, AudioFormat, ChannelLayout};
+pub use live_place::{LiveAudioClock, LiveAudioPlacer, Placement, LIVE_LEAD};
 pub use loopdeck::{LoopDeck, LoopDeckError, DEFAULT_CROSSFADE_FRAMES};
 pub use loudness::LoudnessMeter;
 pub use loudnorm::{

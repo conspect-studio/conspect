@@ -22,7 +22,6 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use multiview_cli::pipeline::Pipeline;
@@ -340,6 +339,9 @@ async fn a_late_phone_reaches_programme_pixels_and_tone() {
     assert!(!report.faltered, "the publisher never falters the output");
 
     let ts = dir.path().join("out/program.ts");
+    if let Ok(keep) = std::env::var("MOQ_E2E_KEEP") {
+        std::fs::copy(&ts, keep).unwrap();
+    }
     let luma = program_centre_luma(&ts);
     let pcm = program_audio(&ts);
     let second = |s: f64| {
@@ -348,21 +350,34 @@ async fn a_late_phone_reaches_programme_pixels_and_tone() {
     };
     let frame_at = |s: f64| luma.get((s * FPS as f64) as usize).copied().unwrap_or(0.0);
 
-    // Before the phone connects: no picture, no tone.
+    // The engine's first tick lands some time after the publisher thread
+    // starts (pipeline start-up), so the timeline is measured from the first
+    // programme frame showing the picture.
+    let first_picture = luma
+        .iter()
+        .position(|&y| y > 200.0)
+        .expect("picture appears") as f64
+        / FPS as f64;
+    // Late: the bus had read at least a second before the phone connected
+    // (a session anchored at store frame 0 is never heard).
     assert!(
-        frame_at(1.0) < 100.0,
+        first_picture >= 1.0,
+        "the phone connected late: {first_picture:.2} s"
+    );
+    let before = first_picture - 1.0;
+    assert!(
+        frame_at(before) < 100.0,
         "no picture before connect: {}",
-        frame_at(1.0)
+        frame_at(before)
     );
     assert!(
-        rms(second(1.0)) < 0.01,
+        rms(second(before - 0.5)) < 0.01,
         "silence before connect: {}",
-        rms(second(1.0))
+        rms(second(before - 0.5))
     );
 
-    // While it publishes (connect at 3 s; allow 1.5 s for the first IDR and
-    // the buffer): white picture and a 1 kHz tone.
-    for s in [5.0, 6.5] {
+    // While it publishes: white picture and a 1 kHz tone.
+    for s in [first_picture + 1.0, first_picture + 2.5] {
         assert!(
             frame_at(s) > 200.0,
             "programme picture at {s} s: luma {}",
@@ -385,11 +400,6 @@ async fn a_late_phone_reaches_programme_pixels_and_tone() {
     // audio with the tone. The tone must not trail the picture by more than
     // one frame plus 120 ms (the anchor lead), whatever the bus cursor was at
     // connect.
-    let first_picture = luma
-        .iter()
-        .position(|&y| y > 200.0)
-        .expect("picture appears") as f64
-        / FPS as f64;
     let first_tone = pcm
         .chunks(480)
         .position(|c| rms(c) > 0.05)
