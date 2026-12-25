@@ -671,7 +671,10 @@ fn redial_grace_is_monotonic_and_reserves_the_session() {
     assert_eq!(s.sweep_at(from_unix(NOW + 86_400), t0), 0);
     assert_eq!(s.sweep_at(from_unix(NOW - 86_400), t0), 0);
     assert_eq!(
-        s.sweep_at(now(), t0 + REDIAL_GRACE - Duration::from_secs(1)),
+        s.sweep_at(
+            now(),
+            t0 + REDIAL_GRACE.saturating_sub(Duration::from_secs(1))
+        ),
         0
     );
     // Redial inside the grace with the same token re-attaches.
@@ -829,7 +832,7 @@ fn a_backend_that_never_finishes_the_sync_delays_new_sessions_for_sync_wait_only
         s.redeem_at(
             &grant("grt_w1"),
             now(),
-            t0 + SYNC_WAIT - Duration::from_secs(1)
+            t0 + SYNC_WAIT.saturating_sub(Duration::from_secs(1))
         )
         .err(),
         Some(AccountReject::Unavailable)

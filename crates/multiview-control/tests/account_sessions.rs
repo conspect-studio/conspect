@@ -527,8 +527,10 @@ async fn whep_and_moq_play_only_the_granted_return_and_switching_closes_the_othe
 #[tokio::test]
 async fn session_list_is_admin_and_delete_is_own_token_or_admin() {
     let w = world(true);
+    // Two different objects: a second publish grant for the SAME object takes the
+    // first session over (draft 3), so two concurrent sessions need two objects.
     let (id, token) = open(&w, &grant("phone-cam", &["publish_mic"], "grt_d", None)).await;
-    let (id2, _t2) = open(&w, &grant("phone-cam", &["publish_mic"], "grt_e", None)).await;
+    let (id2, _t2) = open(&w, &grant("phone-cam-2", &["publish_mic"], "grt_e", None)).await;
     let op = send(
         &w.router,
         req(
@@ -609,4 +611,25 @@ async fn session_list_is_admin_and_delete_is_own_token_or_admin() {
     )
     .await;
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_second_publish_grant_for_the_object_takes_the_session_over() {
+    let w = world(true);
+    let (_id, first) = open(&w, &grant("phone-cam", &["publish_mic"], "grt_t1", None)).await;
+    let _second = open(&w, &grant("phone-cam", &["publish_mic"], "grt_t2", None)).await;
+    assert_eq!(w.grants.session_count(), 1);
+    // The first session's token now answers 410 with the reason.
+    let res = send(
+        &w.router,
+        req(
+            "POST",
+            "/api/v1/whip/phone-cam",
+            Some(&first),
+            Some(OFFER_AV),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::GONE);
+    assert!(body_json(res).await.to_string().contains("taken-over"));
 }
