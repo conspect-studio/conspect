@@ -178,7 +178,7 @@ pub struct SlotCost {
     /// Live-opened encoder sessions in use (whole-system principals only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions_in_use: Option<usize>,
-    /// Sampled GPU encoder ceiling when the driver reported one (whole-system principals only). Absent is not a cap and is not 6.
+    /// Sampled GPU encoder ceiling, if the driver reported one. Not a cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions_max: Option<usize>,
     /// Whether the take fits the encoder and frame-store budgets now.

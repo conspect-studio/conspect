@@ -28186,7 +28186,7 @@
               "integer",
               "null"
             ],
-            "description": "Sampled GPU encoder ceiling when the driver reported one (whole-system principals only). Absent is not a cap and is not 6.",
+            "description": "Sampled GPU encoder ceiling, if the driver reported one. Not a cap.",
             "minimum": 0
           }
         }

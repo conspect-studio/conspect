@@ -245,17 +245,11 @@ fn encoder_key(state: &AppState, config_id: &str, feed: &RoutedFeed) -> String {
 }
 
 /// Whether a set's `delta` new encoders fit the latest GPU sample (ADR-0122).
-/// A shared set (`delta == 0`) always fits. No routing control, and a sample
-/// that cannot prove the encoder is full, admits. There is no per-caller cap.
-fn delta_fits(state: &AppState, principal: &Principal, delta: usize) -> bool {
-    let _ = principal;
-    if delta == 0 {
-        return true;
-    }
-    state
-        .output_routing
-        .as_ref()
-        .is_none_or(|c| c.routing.encode_fits(delta))
+/// A shared set (`delta == 0`) always fits. Each member that opens an encoder
+/// already carries the sample's answer, so a full GPU refuses the set. No
+/// routing control admits. There is no per-caller cap.
+fn delta_fits(members_fit: bool, delta: usize) -> bool {
+    delta == 0 || members_fit
 }
 
 /// `POST /patch/plan` for a set (after role, count, layout reads and
@@ -301,6 +295,7 @@ pub(crate) fn plan_set(
         );
     }
     let mut encoders: Vec<String> = Vec::new();
+    let mut members_fit = true;
     let mut writers = std::collections::BTreeMap::new();
     for (sub, patch) in &shaped.outputs {
         let layout = patch.video.as_ref().and_then(|v| layout_for(v, layouts));
@@ -316,7 +311,8 @@ pub(crate) fn plan_set(
             {
                 writers.insert(id.clone(), history.bytes);
             }
-            if let Some(_cost) = member.cost.as_ref().filter(|c| c.new_encoders == 1) {
+            if let Some(cost) = member.cost.as_ref().filter(|c| c.new_encoders == 1) {
+                members_fit &= cost.fits;
                 let feed = slot.feed.as_ref();
                 let output = output_of(state, &patch.output)?;
                 if let (Some(feed), Some(output)) = (feed, output) {
@@ -331,7 +327,7 @@ pub(crate) fn plan_set(
     }
     let delta = encoders.len();
     let history = set_history(state, &writers);
-    let fits = delta_fits(state, principal, delta) && history.is_none_or(|h| h.fits);
+    let fits = delta_fits(members_fit, delta) && history.is_none_or(|h| h.fits);
     can_take &= fits;
     // Request order.
     let mut crosspoints = Vec::with_capacity(req.crosspoints.len());
@@ -400,7 +396,6 @@ struct ReadyOutput {
     feed: Option<RoutedFeed>,
     layout: Option<LayoutBody>,
     audio: Option<RoutedAudio>,
-    new_encoder: Option<String>,
 }
 
 /// Existence and the plan gate of one output member (§12.8): the output,
@@ -455,11 +450,10 @@ fn ready_output(
             feed: None,
             layout: None,
             audio,
-            new_encoder: None,
         }));
     };
-    let cost = match control.routing.plan(&config_id, video) {
-        Ok(cost) if cost.fits() => cost,
+    match control.routing.plan(&config_id, video) {
+        Ok(cost) if cost.fits() => {}
         Ok(_cost) => {
             return Ok(Err(refusal_problem(
                 409,
@@ -496,12 +490,9 @@ fn ready_output(
                 aux_capacity_text(principal, active, max),
             )))
         }
-    };
+    }
     Ok(Ok(ReadyOutput {
         api_id: patch.output.clone(),
-        new_encoder: cost
-            .needs_encoder
-            .then(|| encoder_key(state, &config_id, video)),
         config_id,
         feed,
         layout,
@@ -652,23 +643,9 @@ pub(crate) fn take_set(
             Err(retry) => return Ok(Err(too_many(retry))),
         }
     };
-    // The set's NEW encoder delta (members with one encoder identity share
-    // one) against the latest GPU sample (ADR-0122). No per-caller cap.
-    let mut encoders: Vec<&String> = Vec::new();
-    for key in outputs.iter().filter_map(|o| o.new_encoder.as_ref()) {
-        if !encoders.contains(&key) {
-            encoders.push(key);
-        }
-    }
-    if !delta_fits(state, principal, encoders.len()) {
-        // The charge guard drops here and refunds: this set never reaches
-        // the engine.
-        return Ok(Err(refusal_problem(
-            409,
-            "capacity",
-            capacity_text(principal),
-        )));
-    }
+    // Each member that opens an encoder was already refused by its own plan
+    // (`cost.fits()`, ADR-0122). A shared member is +0 and was admitted
+    // there. There is no second, per-caller cap.
     // The key record and the pending slot in one atomic reservation,
     // registered before the enqueue so an outcome never beats it; every
     // failure below releases both.
