@@ -178,6 +178,20 @@ internal class MoqReturnPlayer(
     @Volatile var audioUnitsRefused = 0L
         private set
     val renewalCount: Int get() = renewals
+    /** Renewal attempts (each lease + dial), renewals that ended without a matching overlap, total overlap ms. */
+    @Volatile var renewalAttempts = 0
+        private set
+    @Volatile var renewalFailures = 0
+        private set
+    @Volatile var overlapMs = 0L
+        private set
+    @Volatile private var pendingSinceMs = 0L
+    /** Sound switches spliced at a matching unit, and media time skipped by forced ones (ms). */
+    val audioSplices: Int get() = synchronized(lock) { gate?.audioSplices ?: 0 } + splicesBefore
+    private var splicesBefore = 0
+    /** One line per renewal attempt and outcome (no URLs): the evidence a gap is explained by. */
+    val renewalLog = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    fun renewalReport(): String = "renewals=$renewals,attempts=$renewalAttempts,failures=$renewalFailures,overlap_ms=$overlapMs,splices=$audioSplices"
 
     /** The explicit local action that starts playback. */
     fun start() = post(LegEvent.Start)
@@ -209,6 +223,7 @@ internal class MoqReturnPlayer(
             watchdog?.cancel(); watchdog = null
             current?.close(); current = null
             pending?.close(); pending = null
+            splicesBefore += gate?.audioSplices ?: 0
             gate = null
             flowing = false
         }
@@ -231,7 +246,8 @@ internal class MoqReturnPlayer(
         val accepted = synchronized(lock) {
             if (machine.state !is LegState.Connecting || current != null) false else {
                 current = leg
-                gate = FeedGate(hasVideo = leg.lease.videoTrack != null && surface != null).also { it.begin(leg.id) }
+                gate = FeedGate(hasVideo = leg.lease.videoTrack != null && surface != null,
+                    hasAudio = leg.lease.audioTrack != null).also { it.begin(leg.id) }
                 true
             }
         }
@@ -338,33 +354,54 @@ internal class MoqReturnPlayer(
                     if (firstAudioAtNs == 0L) { firstAudioAtNs = now; firstAudioPtsUs = pts }
                     else if (now - firstAudioAtNs <= 200_000_000L) joinBurstMs = (pts - firstAudioPtsUs) / 1_000
                 }
-                val admitted: Boolean
+                var admitted = false
+                var sound: List<Any?> = emptyList()
                 val retired: Int?
                 synchronized(lock) {
                     val g = gate ?: return
-                    admitted = if (isVideo) g.admitVideo(leg.id, pts, f.keyframe) else g.admitAudio(leg.id, pts)
+                    // Sound and picture switch feeds separately, each at its own matching point (FeedGate).
+                    if (isVideo) admitted = g.admitVideo(leg.id, pts, f.keyframe)
+                    else sound = g.audio(leg.id, pts, Coded(f.payload, pts, false))
                     retired = g.switched()
+                    // Fed in order under the lock: a held run and the unit that released it never interleave
+                    // with the other leg's thread.
+                    for (u in sound) { audioUnitsAdmitted++; if (audio?.push(u as Coded) == false) audioUnitsRefused++ }
                 }
                 if (retired != null) promotePending(retired)
+                if (sound.isNotEmpty()) { lastMediaMs = nowMs(); continue }
                 if (!admitted) continue
                 lastMediaMs = nowMs()
-                if (isVideo) {
-                    val annexB = try { Nal.avccToAnnexB(f.payload, prefix) } catch (_: IllegalArgumentException) { continue }
-                    video?.push(Coded(annexB, pts, f.keyframe))
-                } else {
-                    audioUnitsAdmitted++
-                    if (audio?.push(Coded(f.payload, pts, false)) == false) audioUnitsRefused++
-                }
+                val annexB = try { Nal.avccToAnnexB(f.payload, prefix) } catch (_: IllegalArgumentException) { continue }
+                video?.push(Coded(annexB, pts, f.keyframe))
             }
-            // Track ended. For the active leg this is a drop; a retired leg ends quietly.
+            // Track ended. With a renewal leg ready this is the old lease running out: switch to it now (counted as a
+            // renewal failure if the two never overlapped). Otherwise, for the active leg, a drop.
+            if (oldLegEnded(leg)) return
             if (synchronized(lock) { current?.id == leg.id }) lost(LegFailure.Network("track ended"))
         } catch (e: Throwable) {
             if (e is kotlinx.coroutines.CancellationException) return
+            if (oldLegEnded(leg)) return
             val isCurrent = synchronized(lock) { current?.id == leg.id }
             if (isCurrent) lost(classifyMoq(e)) else synchronized(lock) {
                 if (pending?.id == leg.id) { gate?.dropPending(leg.id); pending?.close(); pending = null }
             }
         }
+    }
+
+    /** The current leg's media ended while a renewal leg is subscribed: hand over at once instead of dropping. */
+    private fun oldLegEnded(leg: Leg): Boolean {
+        val retired: Int?
+        synchronized(lock) {
+            if (current?.id != leg.id || pending == null) return false
+            val g = gate ?: return false
+            val before = g.renewalGapUs
+            for (u in g.forceSwitch()) { audioUnitsAdmitted++; if (audio?.push(u as Coded) == false) audioUnitsRefused++ }
+            renewalFailures++
+            renewalLog += "forced t=${nowMs()} gap_ms=${(g.renewalGapUs - before) / 1000}"
+            retired = g.switched()
+        }
+        if (retired != null) promotePending(retired)
+        return true
     }
 
     private fun promotePending(retiredId: Int) {
@@ -377,34 +414,49 @@ internal class MoqReturnPlayer(
         }
         old?.close()
         renewals++
+        overlapMs += (nowMs() - pendingSinceMs).coerceAtLeast(0)
         current?.let { scheduleRenewal(it) }
     }
 
+    /**
+     * Make-before-break renewal (connect contract, "Playback renewal"): from half the lease's life, open the next
+     * lease, dial, subscribe; FeedGate switches sound and picture at matching points and [promotePending] closes the
+     * old leg. Retries with short backoff until the old lease's stop point. Both legs receive during the overlap only
+     * (the old one is closed as soon as both tracks switched), so a weak uplink carries double for about a GOP.
+     * If nothing replaced it by the stop point, the leg is dropped and redialled normally: one gap, logged as a
+     * renewal failure.
+     */
     private fun scheduleRenewal(leg: Leg) {
         val t = leg.lease.timer
         leg.jobs += scope.launch {
             delay((t.renewAtMs - nowMs()).coerceAtLeast(0))
+            var attempt = 0
             while (synchronized(lock) { current?.id == leg.id && pending == null }) {
+                attempt++; renewalAttempts++
                 val next = try { open() } catch (e: LeaseRefused) {
                     if (e.failure.hold != null) { lost(e.failure); return@launch }
                     null
                 } catch (_: Throwable) { null }
                 if (next != null) {
                     val ok = synchronized(lock) {
-                        if (current?.id != leg.id) false else { pending = next; gate?.offer(next.id); true }
+                        if (current?.id != leg.id) false else { pending = next; pendingSinceMs = nowMs(); gate?.offer(next.id); true }
                     }
                     if (!ok) { next.close(); return@launch }
-                    try { subscribe(next, initial = false); return@launch } catch (_: Throwable) {
+                    try { subscribe(next, initial = false); renewalLog += "attempt=$attempt ok t=${nowMs()}"; return@launch } catch (_: Throwable) {
                         synchronized(lock) { gate?.dropPending(next.id); if (pending?.id == next.id) pending = null }
                         next.close()
                     }
                 }
-                val retry = t.retryRenewAt(nowMs()) ?: break
+                renewalLog += "attempt=$attempt failed t=${nowMs()}"
+                val retry = t.retryRenewAt(nowMs(), t.backoffMs(attempt)) ?: break
                 delay((retry - nowMs()).coerceAtLeast(0))
             }
-            // No replacement in time: stop this lease before its deadline, then redial normally.
+            // No replacement in time: stop this lease at its stop point, then redial normally.
             delay((t.stopAtMs - nowMs()).coerceAtLeast(0))
-            if (synchronized(lock) { current?.id == leg.id }) lost(LegFailure.Network("lease renewal failed"))
+            if (synchronized(lock) { current?.id == leg.id && pending == null }) {
+                renewalFailures++; renewalLog += "failed t=${nowMs()}"
+                lost(LegFailure.Network("lease renewal failed"))
+            }
         }
     }
 

@@ -182,20 +182,26 @@ internal class TransportPolicy(
 }
 
 /**
- * Lease timing, mirroring the web player (web/src/preview/moqPlayback.ts): the next playback lease is acquired
- * [leadMs] before the deadline (capped at 40 % of the lifetime), and a lease is stopped [marginMs] before its
- * deadline (capped at 10 %) if no replacement made it. The deadline counts from when the request STARTED, so clock
- * skew and slow responses never extend authorisation.
+ * Playback lease timing (connect contract, "Playback renewal": a MoQ playback lease lives at most 60 s by design).
+ * - The deadline counts from when the request STARTED, on this phone's monotonic clock: a slow response or skew
+ *   between engine and phone never extends authorisation, and needs no extra allowance.
+ * - Renewal starts at half the lifetime ([renewFraction]), so a lease, a dial on mobile data and a keyframe have
+ *   about 25 s and several retries, with backoff 1, 2, 4 s ([backoffMs]).
+ * - The old leg is stopped [marginMs] before the deadline (capped at 5 % of the lifetime) when nothing replaced it.
+ *   Why a margin at all: the engine ends the subscription itself at the deadline; stopping one second earlier makes
+ *   the drop ours (counted, logged, redialled at once) rather than a track ending at an unknown moment mid-group.
  */
 internal data class LeaseTimer(val requestStartedMs: Long, val expiresInMs: Long,
-    val leadMs: Long = 8_000, val marginMs: Long = 5_000, val minWindowMs: Long = 1_500) {
+    val renewFraction: Double = 0.5, val marginMs: Long = 1_000, val minWindowMs: Long = 1_500) {
     init { require(expiresInMs in 1..2_147_483_647L) { "invalid lease expiry" } }
     val deadlineMs: Long get() = requestStartedMs + expiresInMs
-    val renewAtMs: Long get() = deadlineMs - minOf(leadMs, expiresInMs * 4 / 10)
-    val stopAtMs: Long get() = deadlineMs - minOf(marginMs, expiresInMs / 10)
+    val renewAtMs: Long get() = requestStartedMs + (expiresInMs * renewFraction).toLong()
+    val stopAtMs: Long get() = deadlineMs - minOf(marginMs, expiresInMs / 20)
     /** A renewal attempt may start only with at least [minWindowMs] left. */
     fun canRenew(nowMs: Long): Boolean = stopAtMs - nowMs >= minWindowMs
     fun retryRenewAt(nowMs: Long, retryMs: Long = 1_000): Long? = (nowMs + retryMs).takeIf { canRenew(it) }
+    /** Short backoff between failed attempts: 1, 2, 4, 4 ... s. */
+    fun backoffMs(attempt: Int): Long = 1_000L shl (attempt - 1).coerceIn(0, 2)
 }
 
 /**

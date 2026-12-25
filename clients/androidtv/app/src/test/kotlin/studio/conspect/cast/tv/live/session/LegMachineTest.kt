@@ -146,6 +146,16 @@ class LegMachineTest {
         }
     }
 
+    /** Lead (#1070): renewal from half the life, retries with backoff, the old leg kept until 1 s before the deadline. */
+    @Test fun leaseTimerRenewsFromHalfTheLifeAndKeepsTheOldLegToTheEnd() {
+        val t = LeaseTimer(requestStartedMs = 1_000, expiresInMs = 60_000)
+        assertEquals(31_000L, t.renewAtMs)
+        assertEquals(60_000L, t.stopAtMs)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 4_000L), (1..4).map(t::backoffMs))
+        // ~29 s of renewal window: room for many attempts on a slow network.
+        assertTrue(t.canRenew(58_500)); assertFalse(t.canRenew(58_501))
+    }
+
     @Test fun leaseTimerFollowsTheWebPlayer() {
         val t = LeaseTimer(requestStartedMs = 1_000, expiresInMs = 60_000)
         assertEquals(61_000L, t.deadlineMs)
