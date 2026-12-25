@@ -21783,10 +21783,7 @@ fn drive_webrtc_producer(
     // absolute frame index. Built lazily on the first audio unit; only when the
     // source carries an AudioStore (audio = true).
     let mut opus: Option<multiview_ffmpeg::OpusDecoder> = None;
-    let mut rebaser = multiview_input::rtp_audio::RtpAudioRebaser::new(
-        multiview_ffmpeg::OPUS_SAMPLE_RATE,
-        multiview_ffmpeg::OPUS_SAMPLE_RATE,
-    );
+    let mut live_audio = LiveRtpAudio::new(multiview_ffmpeg::OPUS_SAMPLE_RATE);
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -21851,7 +21848,7 @@ fn drive_webrtc_producer(
                         }
                     }
                 };
-                publish_webrtc_audio(&plan.id, &unit, dec, &mut rebaser, store);
+                publish_webrtc_audio(&plan.id, &unit, dec, &mut live_audio, store);
             }
             // `MediaEvent` is `#[non_exhaustive]`: a future media kind we do not
             // decode is sampled away (never an error, never a stall — inv #1/#2).
@@ -21920,7 +21917,7 @@ fn publish_webrtc_audio(
     id: &str,
     unit: &multiview_input::webrtc::route::MediaUnit,
     decoder: &mut multiview_ffmpeg::OpusDecoder,
-    rebaser: &mut multiview_input::rtp_audio::RtpAudioRebaser,
+    live: &mut LiveRtpAudio,
     store: &multiview_audio::store::AudioStore,
 ) {
     // The rebaser maps the packet's RTP timestamp to the store's absolute frame.
@@ -21928,12 +21925,11 @@ fn publish_webrtc_audio(
     // stream is assumed (a real SSRC change re-anchors via the discontinuity
     // flag the depacketizer raises).
     let raw_ts = u32::try_from(unit.raw_pts.unwrap_or(0) & i64::from(u32::MAX)).unwrap_or(0);
-    let anchor = rebaser.rebase(raw_ts, 0, unit.discontinuity);
+    let (mut frame, mut new_leg) = live.timeline(raw_ts, 0, unit.discontinuity);
     if let Err(err) = decoder.push(&unit.data, unit.raw_pts) {
         tracing::debug!(source = %id, error = %err, "opus push dropped a frame");
         return;
     }
-    let mut frame = anchor.store_frame;
     loop {
         match decoder.receive_block() {
             Ok(Some(samples)) => {
@@ -21941,10 +21937,11 @@ fn publish_webrtc_audio(
                     continue;
                 };
                 let frames = i64::try_from(block.frame_count()).unwrap_or(0);
-                if let Err(err) = store.publish_at(frame, &block) {
+                if let Err(err) = live.place(store, frame, &block, new_leg) {
                     tracing::debug!(source = %id, error = %err, "webrtc audio publish rejected");
                     return;
                 }
+                new_leg = false;
                 frame = frame.saturating_add(frames);
             }
             Ok(None) => return,
@@ -21953,6 +21950,54 @@ fn publish_webrtc_audio(
                 return;
             }
         }
+    }
+}
+
+/// A live RTP sender's audio onto its store: the [`RtpAudioRebaser`] unwraps
+/// the 32-bit RTP clock into a continuous 48 kHz sender timeline (an SSRC
+/// change or a gap flags `reanchored`), and the [`LiveAudioPlacer`] puts that
+/// timeline ahead of the program bus's read cursor and servoes the sender's
+/// clock (a sender joining after boot is heard; no slips).
+///
+/// [`RtpAudioRebaser`]: multiview_input::rtp_audio::RtpAudioRebaser
+/// [`LiveAudioPlacer`]: multiview_audio::live_place::LiveAudioPlacer
+#[cfg(any(feature = "aes67", feature = "webrtc-native"))]
+pub(crate) struct LiveRtpAudio {
+    rebaser: multiview_input::rtp_audio::RtpAudioRebaser,
+    placer: multiview_audio::live_place::LiveAudioPlacer,
+}
+
+#[cfg(any(feature = "aes67", feature = "webrtc-native"))]
+impl LiveRtpAudio {
+    /// RTP clock `wire_rate` onto a 48 kHz stereo store.
+    pub(crate) fn new(wire_rate: u32) -> Self {
+        use multiview_audio::format::{AudioFormat, ChannelLayout};
+        Self {
+            rebaser: multiview_input::rtp_audio::RtpAudioRebaser::new(wire_rate, 48_000),
+            placer: multiview_audio::live_place::LiveAudioPlacer::new(AudioFormat::new(
+                48_000,
+                ChannelLayout::Stereo,
+            )),
+        }
+    }
+
+    /// The sender-timeline position (48 kHz frames) of an RTP timestamp, and
+    /// whether it starts a new leg.
+    pub(crate) fn timeline(&mut self, rtp: u32, ssrc: u32, discontinuity: bool) -> (i64, bool) {
+        let rebased = self.rebaser.rebase(rtp, ssrc, discontinuity);
+        (rebased.store_frame, rebased.reanchored || discontinuity)
+    }
+
+    /// Place `block`, which starts at sender frame `at` (48 kHz).
+    pub(crate) fn place(
+        &mut self,
+        store: &multiview_audio::store::AudioStore,
+        at: i64,
+        block: &multiview_audio::format::AudioBlock,
+        new_leg: bool,
+    ) -> multiview_audio::Result<()> {
+        let pts_us = at.saturating_mul(1_000) / 48;
+        self.placer.place(store, pts_us, block, new_leg).map(|_| ())
     }
 }
 
@@ -22053,10 +22098,7 @@ fn drive_aes67_rx(plan: &Aes67RxPlan, stop: &AtomicBool) {
         // The ADR-T013 rebaser maps each packet's 32-bit RTP media timestamp onto
         // the store's absolute 48 kHz frame index. Wire rate is the SDP clock; the
         // store is canonical 48 kHz.
-        let mut rebaser = multiview_input::rtp_audio::RtpAudioRebaser::new(
-            plan.session.clock_rate,
-            AES67_STORE_RATE_HZ,
-        );
+        let mut live_audio = LiveRtpAudio::new(plan.session.clock_rate);
         loop {
             if stop.load(Ordering::Acquire) {
                 return;
@@ -22073,7 +22115,7 @@ fn drive_aes67_rx(plan: &Aes67RxPlan, stop: &AtomicBool) {
                 // yields to the runtime so `receive_loop` makes progress (never
                 // spins); AES67 Class-A packets are 1 ms, so this keeps pace.
                 () = tokio::time::sleep(Duration::from_millis(2)) => {
-                    if !drain_aes67_producer(plan, &mut producer, &mut rebaser) {
+                    if !drain_aes67_producer(plan, &mut producer, &mut live_audio) {
                         return; // producer fault: end the session.
                     }
                 }
@@ -22090,18 +22132,19 @@ fn drive_aes67_rx(plan: &Aes67RxPlan, stop: &AtomicBool) {
 fn drain_aes67_producer(
     plan: &Aes67RxPlan,
     producer: &mut multiview_input::st2110::Aes67AudioProducer,
-    rebaser: &mut multiview_input::rtp_audio::RtpAudioRebaser,
+    live: &mut LiveRtpAudio,
 ) -> bool {
     loop {
         match producer.next_audio() {
             Ok(Some(frame)) => {
                 // AES67 passes the REAL SSRC (not the WebRTC path's hardcoded 0),
                 // so a mid-stream SSRC change re-anchors the store timeline.
-                let anchor = rebaser.rebase(frame.raw_timestamp, frame.ssrc, frame.discontinuity);
+                let (at, new_leg) =
+                    live.timeline(frame.raw_timestamp, frame.ssrc, frame.discontinuity);
                 let Some(block) = aes67_audio_block(&frame) else {
                     continue; // degenerate shape: skip (bad inputs are the product).
                 };
-                if let Err(e) = plan.store.publish_at(anchor.store_frame, &block) {
+                if let Err(e) = live.place(&plan.store, at, &block, new_leg) {
                     tracing::debug!(source = %plan.id, error = %e, "aes67 audio publish rejected");
                 }
             }
@@ -37783,7 +37826,7 @@ mod late_sender_audio_anchor_tests {
                 n += 1;
             }
         }
-        sum / n.max(1) as f64
+        sum / f64::from(u32::try_from(n.max(1)).unwrap_or(u32::MAX))
     }
 
     #[cfg(feature = "aes67")]
@@ -37827,8 +37870,8 @@ mod late_sender_audio_anchor_tests {
             group: "[ff3e::1]:5004".parse().unwrap(),
             store: Arc::clone(&store),
         };
-        let mut rebaser = multiview_input::rtp_audio::RtpAudioRebaser::new(48_000, 48_000);
-        assert!(drain_aes67_producer(&plan, &mut producer, &mut rebaser));
+        let mut live = LiveRtpAudio::new(48_000);
+        assert!(drain_aes67_producer(&plan, &mut producer, &mut live));
         let energy = next_second_energy(&store);
         assert!(
             energy > 0.01,
@@ -37867,7 +37910,7 @@ a=ts-refclk:ptp=IEEE1588-2008:AA-BB-CC-DD-EE-FF-00-11:0\r\na=mediaclk:direct=0\r
             }
         }
         let mut decoder = multiview_ffmpeg::OpusDecoder::new(Rational::new(1, 48_000)).unwrap();
-        let mut rebaser = multiview_input::rtp_audio::RtpAudioRebaser::new(48_000, 48_000);
+        let mut live = LiveRtpAudio::new(48_000);
         let mut ts: u32 = 3_000_000_000;
         let mut first = true;
         for data in packets {
@@ -37879,7 +37922,7 @@ a=ts-refclk:ptp=IEEE1588-2008:AA-BB-CC-DD-EE-FF-00-11:0\r\na=mediaclk:direct=0\r
                 discontinuity: first,
             };
             first = false;
-            publish_webrtc_audio("whip-in", &unit, &mut decoder, &mut rebaser, &store);
+            publish_webrtc_audio("whip-in", &unit, &mut decoder, &mut live, &store);
             ts = ts.wrapping_add(960);
         }
         let energy = next_second_energy(&store);
