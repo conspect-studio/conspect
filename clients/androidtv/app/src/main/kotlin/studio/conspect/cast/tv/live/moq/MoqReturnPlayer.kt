@@ -151,6 +151,10 @@ internal class MoqReturnPlayer(
 
     val audioTrimEvents: Long get() = audio?.trimEvents ?: 0
     val audioUnderruns: Int get() = audio?.underruns ?: 0
+    /** Raw silence a listener hears (ms, gaps) and the audio thread's stalls; see SilenceMeter / StallCounter. */
+    val audioSilentMs: Long get() = audio?.silence?.silentMs ?: 0
+    val audioSilentGaps: Int get() = audio?.silence?.gaps ?: 0
+    fun audioStalls(): String = audio?.stalls?.toString() ?: "none"
     val audioEdgeTargetMs: Long get() = audio?.edgeTargetMs ?: -1
     val audioImplausibleAhead: Long get() = audio?.implausibleAhead ?: 0
     fun audioRateCounts(): String = audio?.rateCounts() ?: "none"

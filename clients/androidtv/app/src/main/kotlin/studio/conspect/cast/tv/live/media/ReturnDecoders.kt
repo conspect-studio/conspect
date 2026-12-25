@@ -405,7 +405,9 @@ internal class AudioDecoder(
         handler.post {
             // How late this thread ran: large values mean the process was descheduled (an emulator stall), which
             // tells a stall-caused underrun from a policy that oscillates.
-            lateMs = maxOf(lateMs * 7 / 8, SystemClock.uptimeMillis() - postedAt)
+            val late = SystemClock.uptimeMillis() - postedAt
+            lateMs = maxOf(lateMs * 7 / 8, late)
+            stalls.add(late)
             trimToLiveEdge(frame.ptsUs); feed()
         }
         return !refused
@@ -496,6 +498,11 @@ internal class AudioDecoder(
     /** Live-edge trims since start (each trim is one event, however many units it dropped). */
     @Volatile var trimEvents = 0L
         private set
+    /** What a listener hears missing: wall time the DAC did not advance ([SilenceMeter]). */
+    internal val silence = SilenceMeter()
+    /** How late the audio thread ran ([StallCounter]): the emulator's scheduling, stated beside the result. */
+    internal val stalls = StallCounter()
+
     /** AudioTrack underruns since start (API 24+): a too-small track buffer shows here, not in the delay. */
     val underruns: Int get() = runCatching { track?.underrunCount ?: 0 }.getOrDefault(0)
     /**
@@ -608,6 +615,7 @@ internal class AudioDecoder(
         // Frames are media samples whatever the playback rate: the map needs no rate term (see LiveEdge.ahead).
         val mediaUs = LiveEdge.mediaAt(run[0], run[1], ts.framePosition, sampleRate)
         lastPlayedMediaUs = mediaUs; lastPlayedAtNs = ts.nanoTime
+        silence.at(ts.framePosition, ts.nanoTime, sampleRate * rateApplied)
         val atDacNow = ts.framePosition + (System.nanoTime() - ts.nanoTime) * sampleRate / 1_000_000_000L
         trackMs = (written - atDacNow) * 1000L / sampleRate
         synchronized(clockLock) { clock.followAudio(mediaUs, ts.nanoTime) }
@@ -811,4 +819,43 @@ internal class UnderrunGate(private val graceMs: Long, private val burstMs: Long
         lastCounted = nowMs
         return true
     }
+}
+
+/**
+ * Silence a listener hears, from the DAC timestamps: between two readings, wall time minus the frames the DAC played
+ * (at the applied rate) is time the output stood still. Raw: every gap counts, however close to the last one (the
+ * underrun gate only decides the target). Gaps below [floorMs] are timestamp jitter, not audible gaps.
+ */
+internal class SilenceMeter(private val floorMs: Long = 5) {
+    private var lastFrame = -1L
+    private var lastNs = 0L
+    @Volatile var silentMs = 0L
+        private set
+    @Volatile var gaps = 0
+        private set
+    @Synchronized fun at(framePosition: Long, nanoTime: Long, framesPerSecond: Double) {
+        if (lastFrame >= 0 && nanoTime > lastNs && framePosition >= lastFrame) {
+            val wallMs = (nanoTime - lastNs) / 1_000_000.0
+            val playedMs = (framePosition - lastFrame) * 1000.0 / framesPerSecond
+            val gap = (wallMs - playedMs).toLong()
+            if (gap >= floorMs) { silentMs += gap; gaps++ }
+        }
+        lastFrame = framePosition; lastNs = nanoTime
+    }
+}
+
+/** Audio-thread lateness: count over 50 ms, over 100 ms, and the worst, ms. */
+internal class StallCounter {
+    @Volatile var over50 = 0
+        private set
+    @Volatile var over100 = 0
+        private set
+    @Volatile var worstMs = 0L
+        private set
+    fun add(lateMs: Long) {
+        if (lateMs > 50) over50++
+        if (lateMs > 100) over100++
+        if (lateMs > worstMs) worstMs = lateMs
+    }
+    override fun toString() = "over50=$over50;over100=$over100;worst_ms=$worstMs"
 }

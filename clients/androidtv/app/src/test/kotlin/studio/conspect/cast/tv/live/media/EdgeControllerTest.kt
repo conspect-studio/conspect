@@ -106,4 +106,18 @@ class EdgeControllerTest {
         assertEquals(160L, LiveEdge.trackLevelMs(260))
         assertEquals(300L, LiveEdge.trackLevelMs(EdgeController.MAX_MS))
     }
+
+    /** Lead: three gaps in a second are three audible gaps. The meter counts every one, with its length. */
+    @Test fun silenceCountsEveryGapRaw() {
+        val m = SilenceMeter()
+        var f = 0L; var ns = 0L
+        fun step(playedMs: Long, wallMs: Long) { f += playedMs * 48; ns += wallMs * 1_000_000; m.at(f, ns, 48_000.0) }
+        m.at(0, 0, 48_000.0)
+        repeat(50) { step(20, 20) }                  // a second of continuous output, jitter-free
+        assertEquals(0L, m.silentMs)
+        step(0, 30); step(10, 40); step(0, 25)      // three gaps within ~100 ms: 30 + 30 + 25
+        assertEquals(3, m.gaps); assertEquals(85L, m.silentMs)
+        step(20, 23)                                 // 3 ms is timestamp jitter, not a gap
+        assertEquals(3, m.gaps)
+    }
 }

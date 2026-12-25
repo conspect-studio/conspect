@@ -37,6 +37,8 @@ import kotlin.math.sin
 private const val STEADY_TRIMS_MAX = 2L
 /** A smaller track must not starve: at most one underrun per steady minute on the emulator. */
 private const val STEADY_UNDERRUNS_MAX = 1
+/** What a listener hears (lead): at most 50 ms of output silence in the steady minute, raw, every gap counted. */
+private const val STEADY_SILENT_MS_MAX = 50L
 
 @RunWith(AndroidJUnit4::class)
 class MoqProbeInstrumentedTest {
@@ -210,17 +212,23 @@ class MoqProbeInstrumentedTest {
             // Steady state, join excluded: 60 s of listening. Steady trimming is audible skipping (worse than delay)
             // and a clock-drift sign; underruns are what a too-small track buffer costs. Both reported with the delay.
             val trims0 = player.audioTrimEvents; val under0 = player.audioUnderruns
+            val silent0 = player.audioSilentMs; val gaps0 = player.audioSilentGaps; val stalls0 = player.audioStalls()
             val steadyBuf = ArrayList<Long>()
             repeat(120) { Thread.sleep(500); player.audioBufferedMs()?.let { steadyBuf += it } }
             val trims = player.audioTrimEvents - trims0; val under = player.audioUnderruns - under0
-            report("moq_play_steady", "secs=60,trims=$trims,underruns=$under,audio_buffered_ms(min/med/max)=${spread(steadyBuf)}," +
+            val silent = player.audioSilentMs - silent0; val gaps = player.audioSilentGaps - gaps0
+            // underruns: the raw AudioTrack count (never the gate's de-duplicated one). stalls: how late the audio
+            // thread ran, since start (before=at the window start), stated beside the result, never a relaxation.
+            report("moq_play_steady", "secs=60,trims=$trims,underruns_raw=$under,silent_ms=$silent,silent_gaps=$gaps," +
+                "audio_thread_stalls=(before:${stalls0.replace(";", "/")};after:${player.audioStalls().replace(";", "/")}),audio_buffered_ms(min/med/max)=${spread(steadyBuf)}," +
                 "target_ms=${player.audioEdgeTargetMs},rate=(${player.audioRateCounts().replace(",", ";")})," +
                 "implausible_ahead=${player.audioImplausibleAhead}," +
                 "stages=(${player.audioStages().replace(",", ";")})")
             // Each trim / underrun with its time, ahead, target and lateness ("stalled" = the thread ran > 50 ms late).
             player.audioEdgeEvents().forEach { report("moq_play_edge", it.replace(" ", ",")) }
             check(trims <= STEADY_TRIMS_MAX) { "steady trimming: $trims live-edge trims in 60 s (limit $STEADY_TRIMS_MAX)" }
-            check(under <= STEADY_UNDERRUNS_MAX) { "track underruns: $under in 60 s (limit $STEADY_UNDERRUNS_MAX)" }
+            check(under <= STEADY_UNDERRUNS_MAX) { "track underruns: $under raw in 60 s (limit $STEADY_UNDERRUNS_MAX)" }
+            check(silent <= STEADY_SILENT_MS_MAX) { "output silence: $silent ms in $gaps gaps in 60 s (limit $STEADY_SILENT_MS_MAX ms)" }
         } finally {
             player.stop()
             Thread.sleep(500)
