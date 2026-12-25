@@ -402,6 +402,19 @@ impl EndReason {
 /// A transport closer: told why its leg ends. Must not block.
 pub type Closer = Box<dyn FnOnce(EndReason) + Send>;
 
+/// Whether a transport leg is still alive in its provider (the WebRTC
+/// endpoint's live table, the `MoQ` registry). Cheap and non-blocking: called
+/// by the sweep, never under the session lock.
+pub type LegAlive = Arc<dyn Fn() -> bool + Send + Sync>;
+
+struct Leg {
+    transport: SessionTransport,
+    /// The transport's own id (WHIP/WHEP session id, `MoQ` lease id), when known.
+    key: Option<String>,
+    alive: Option<LegAlive>,
+    closer: Closer,
+}
+
 /// What [`AccountGrants::revoke_grants`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeOutcome {
@@ -424,7 +437,7 @@ pub struct Revoke {
 struct Session {
     id: String,
     claims: GrantClaims,
-    closers: Vec<(SessionTransport, Closer)>,
+    closers: Vec<Leg>,
     /// When the last leg went away (monotonic), `None` while a leg is bound.
     detached: Option<Instant>,
 }
@@ -991,26 +1004,62 @@ impl AccountGrants {
         transport: SessionTransport,
         closer: Closer,
     ) -> bool {
+        self.bind(
+            session_id,
+            Leg {
+                transport,
+                key: None,
+                alive: None,
+                closer,
+            },
+        )
+    }
+
+    /// [`Self::bind_session`] for a leg the transport can name (`key`: its
+    /// WHIP/WHEP session id or `MoQ` lease id) and probe (`alive`). A leg whose
+    /// probe reports it gone (ICE death, idle reap, lease expiry, an
+    /// engine-side close) is dropped by the next [`Self::sweep`] exactly once,
+    /// without firing its closer, and the redial grace starts when none is
+    /// left (review finding 2).
+    pub fn bind_leg(
+        &self,
+        session_id: &str,
+        transport: SessionTransport,
+        key: &str,
+        alive: LegAlive,
+        closer: Closer,
+    ) -> bool {
+        self.bind(
+            session_id,
+            Leg {
+                transport,
+                key: Some(key.to_owned()),
+                alive: Some(alive),
+                closer,
+            },
+        )
+    }
+
+    fn bind(&self, session_id: &str, leg: Leg) -> bool {
         let to_fire = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let key = state.by_id.get(session_id).copied();
             match key.and_then(|k| state.sessions.get_mut(&k)) {
-                None => Err(closer),
+                None => Err(leg.closer),
                 Some(session) => {
                     let mut fire = Vec::new();
                     let mut keep = Vec::new();
-                    for (t, c) in session.closers.drain(..) {
-                        if t == transport {
-                            keep.push((t, c));
+                    for l in session.closers.drain(..) {
+                        if l.transport == leg.transport {
+                            keep.push(l);
                         } else {
-                            fire.push(c);
+                            fire.push(l.closer);
                         }
                     }
                     while keep.len() >= MAX_CLOSERS_PER_TRANSPORT {
-                        let (_, c) = keep.remove(0);
-                        fire.push(c);
+                        fire.push(keep.remove(0).closer);
                     }
-                    keep.push((transport, closer));
+                    keep.push(leg);
                     session.closers = keep;
                     session.detached = None;
                     Ok(fire)
@@ -1036,12 +1085,68 @@ impl AccountGrants {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let key = state.by_id.get(session_id).copied();
         if let Some(session) = key.and_then(|k| state.sessions.get_mut(&k)) {
-            if let Some(i) = session.closers.iter().position(|(t, _)| *t == transport) {
+            if let Some(i) = session
+                .closers
+                .iter()
+                .position(|l| l.transport == transport)
+            {
                 drop(session.closers.remove(i));
             }
             if session.closers.is_empty() && session.detached.is_none() {
                 session.detached = Some(Instant::now());
             }
+        }
+    }
+
+    /// The client closed exactly the leg the transport calls `leg_key` (its
+    /// DELETE). Dropped without firing; the redial grace starts when none is
+    /// left. Returns whether such a leg was bound: a second call, or one after
+    /// the sweep already dropped the dead leg, is `false` (never twice).
+    pub fn leg_gone(&self, session_id: &str, leg_key: &str) -> bool {
+        self.drop_legs(session_id, &[leg_key.to_owned()], Instant::now()) > 0
+    }
+
+    fn drop_legs(&self, session_id: &str, leg_keys: &[String], mono: Instant) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = state.by_id.get(session_id).copied();
+        let Some(session) = key.and_then(|k| state.sessions.get_mut(&k)) else {
+            return 0;
+        };
+        let before = session.closers.len();
+        // Dropped, not fired: the transport is already gone.
+        session
+            .closers
+            .retain(|l| !l.key.as_ref().is_some_and(|k| leg_keys.contains(k)));
+        let dropped = before - session.closers.len();
+        if dropped > 0 && session.closers.is_empty() && session.detached.is_none() {
+            session.detached = Some(mono);
+        }
+        dropped
+    }
+
+    /// Drop every bound leg whose probe reports it gone. The probes run
+    /// outside the session lock.
+    fn drop_dead_legs(&self, mono: Instant) {
+        let probes: Vec<(String, String, LegAlive)> = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .sessions
+                .values()
+                .flat_map(|s| {
+                    s.closers.iter().filter_map(|l| {
+                        Some((s.id.clone(), l.key.clone()?, Arc::clone(l.alive.as_ref()?)))
+                    })
+                })
+                .collect()
+        };
+        let mut dead: HashMap<String, Vec<String>> = HashMap::new();
+        for (session_id, leg_key, alive) in probes {
+            if !alive() {
+                dead.entry(session_id).or_default().push(leg_key);
+            }
+        }
+        for (session_id, keys) in dead {
+            self.drop_legs(&session_id, &keys, mono);
         }
     }
 
@@ -1057,7 +1162,7 @@ impl AccountGrants {
                 // Remembered so a late call learns `410` and why, not `401`.
                 state.ended.insert(*key, (now + ENDED_MEMORY, reason));
             }
-            s.closers.into_iter().map(|(_, c)| c).collect()
+            s.closers.into_iter().map(|l| l.closer).collect()
         })
     }
 
@@ -1173,6 +1278,7 @@ impl AccountGrants {
     }
 
     fn sweep_at(&self, now: SystemTime, mono: Instant) -> usize {
+        self.drop_dead_legs(mono);
         let ended = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             Self::forget_old(&mut state, now);

@@ -257,11 +257,17 @@ pub(crate) async fn whip_publish(
                 return whip_created(&state, &source_id, &answer, &auth_key_id(&state, &auth));
             };
             let whip = state.whip.clone();
+            let probe = state.whip.clone();
             let (source, sid) = (source_id.clone(), answer.session_id.clone());
+            let (probe_source, probe_sid) = (source.clone(), sid.clone());
             let closer_auth = auth.clone();
-            let bound = state.account_grants.bind_session(
+            // The leg is named and probed, so ICE death or an idle reap is
+            // noticed by the sweep exactly once (review finding 2).
+            let bound = state.account_grants.bind_leg(
                 &admission.grant_id,
                 crate::account_grant::SessionTransport::WebRtc,
+                &answer.session_id,
+                std::sync::Arc::new(move || probe.is_live(&probe_source, &probe_sid)),
                 Box::new(move |_reason| {
                     let _ = whip.release(&source, &sid, &closer_auth);
                 }),
@@ -363,11 +369,10 @@ pub(crate) async fn whip_delete(
             write_key: true,
         };
         return if state.whip.release(&source_id, &session_id, &auth) {
-            // One leg gone: the engine session lives on (redial grace).
-            state.account_grants.leg_closed(
-                &admission.grant_id,
-                crate::account_grant::SessionTransport::WebRtc,
-            );
+            // Exactly this leg gone: the engine session lives on (redial grace).
+            state
+                .account_grants
+                .leg_gone(&admission.grant_id, &session_id);
             StatusCode::OK.into_response()
         } else {
             Problem::new(404, "not-found", "WHIP session not found")

@@ -97,6 +97,13 @@ impl WhipProvider for FakeWhip {
             sdp: "v=0\r\n".into(),
         })
     }
+    fn is_live(&self, obj: &str, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(a, b)| a == obj && b == id)
+    }
     fn release(&self, source: &str, id: &str, _: &WhipAuth) -> bool {
         let mut s = self.sessions.lock().unwrap();
         let n = s.len();
@@ -132,6 +139,13 @@ impl WhepOutputProvider for FakeWhep {
             session_id: id,
             sdp: "v=0\r\n".into(),
         })
+    }
+    fn is_live(&self, obj: &str, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(a, b)| a == obj && b == id)
     }
     fn release(&self, output: &str, id: &str, _: &WhepOutputAuth) -> bool {
         let mut s = self.sessions.lock().unwrap();
@@ -634,4 +648,98 @@ async fn a_second_publish_grant_for_the_object_takes_the_session_over() {
     .await;
     assert_eq!(res.status(), StatusCode::GONE);
     assert!(body_json(res).await.to_string().contains("taken-over"));
+}
+
+/// Review finding 2: a `ces1.` play session deletes its own WHEP viewer (and
+/// only its own), and a leg that died on its own (here: the transport dropped
+/// it) is noticed by the sweep, exactly once, starting the redial grace.
+#[tokio::test]
+async fn whep_delete_with_the_session_token_and_dead_legs_detach_once() {
+    let w = world(true);
+    let (sid, token) = open(
+        &w,
+        &grant(
+            "return-1",
+            &["play_return"],
+            "grt_d",
+            Some(("pub", "programme")),
+        ),
+    )
+    .await;
+    let whep = send(
+        &w.router,
+        req(
+            "POST",
+            "/api/v1/whep/return-1",
+            Some(&token),
+            Some(OFFER_AV),
+        ),
+    )
+    .await;
+    assert_eq!(whep.status(), StatusCode::CREATED);
+    let location = whep.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(w.grants.sessions()[0].connected);
+    // Another viewer's id (not this session's leg) is a 404, untouched.
+    let foreign = send(
+        &w.router,
+        req(
+            "DELETE",
+            "/api/v1/whep/return-1/sessions/whep-99",
+            Some(&token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    let gone = send(&w.router, req("DELETE", &location, Some(&token), None)).await;
+    assert_eq!(gone.status(), StatusCode::OK);
+    assert_eq!(w.whep.active_sessions(), 0);
+    assert!(!w.grants.sessions()[0].connected, "detached: grace started");
+    let again = send(&w.router, req("DELETE", &location, Some(&token), None)).await;
+    assert_eq!(again.status(), StatusCode::NOT_FOUND, "exactly once");
+
+    // A leg the transport dropped on its own (ICE death / idle reap).
+    let whep = send(
+        &w.router,
+        req(
+            "POST",
+            "/api/v1/whep/return-1",
+            Some(&token),
+            Some(OFFER_AV),
+        ),
+    )
+    .await;
+    assert_eq!(whep.status(), StatusCode::CREATED);
+    assert!(w.grants.sessions()[0].connected);
+    w.whep.sessions.lock().unwrap().clear();
+    assert_eq!(w.grants.sweep(SystemTime::now()), 0);
+    assert!(!w.grants.sessions()[0].connected);
+    assert_eq!(w.grants.sessions()[0].session_id, sid);
+
+    // MoQ: the session token releases its own lease, once.
+    let lease = send(
+        &w.router,
+        req(
+            "POST",
+            "/api/v1/preview/outputs/return-1/moq",
+            Some(&token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(lease.status(), StatusCode::CREATED);
+    let body = body_json(lease).await;
+    let path = format!(
+        "/api/v1/preview/outputs/return-1/moq/{}?generation={}",
+        body["lease_id"].as_str().unwrap(),
+        body["generation"]
+    );
+    assert!(w.grants.sessions()[0].connected);
+    let released = send(&w.router, req("DELETE", &path, Some(&token), None)).await;
+    assert_eq!(released.status(), StatusCode::OK);
+    assert_eq!(w.moq.fenced.load(Ordering::SeqCst), 1);
+    assert!(!w.grants.sessions()[0].connected);
 }

@@ -296,14 +296,18 @@ fn bind_play(
     auth: &WhepOutputAuth,
 ) -> Result<(), Box<Response>> {
     let provider = state.whep_output.clone();
+    let probe = state.whep_output.clone();
     let (out, sid, closer_auth) = (
         output_id.to_owned(),
         answer.session_id.clone(),
         auth.clone(),
     );
-    if state.account_grants.bind_session(
+    let (probe_out, probe_sid) = (out.clone(), sid.clone());
+    if state.account_grants.bind_leg(
         &admission.session_id,
         crate::account_grant::SessionTransport::WebRtc,
+        &answer.session_id,
+        std::sync::Arc::new(move || probe.is_live(&probe_out, &probe_sid)),
         Box::new(move |_reason| {
             let _ = provider.release(&out, &sid, &closer_auth);
         }),
@@ -345,6 +349,42 @@ pub(crate) async fn whep_delete(
     Path((output_id, session_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
+    // Android connect (review finding 2): the session that may play here may
+    // also tear its own viewer down, mirroring the WHIP DELETE.
+    if let Some(token) = crate::routes::account_sessions::session_token(&headers) {
+        let admission = match state.account_grants.authorize_play(
+            token,
+            &output_id,
+            std::time::SystemTime::now(),
+        ) {
+            Ok(admission) => admission,
+            Err(reject) => {
+                return crate::routes::account_sessions::account_reject_response(
+                    reject,
+                    &whep_base_path(&output_id),
+                )
+            }
+        };
+        let auth = WhepOutputAuth {
+            bearer: None,
+            view_key: true,
+        };
+        // Only a leg of THIS session (BOLA): another viewer's id is a 404.
+        return if state
+            .account_grants
+            .leg_gone(&admission.session_id, &session_id)
+        {
+            let _ = state.whep_output.release(&output_id, &session_id, &auth);
+            StatusCode::OK.into_response()
+        } else {
+            Problem::new(404, "not-found", "WHEP session not found")
+                .with_instance(format!(
+                    "{}/sessions/{session_id}",
+                    whep_base_path(&output_id)
+                ))
+                .into_response()
+        };
+    }
     let auth = resolve_auth(&state, &headers);
     // DELETE requires the same credential class as the creating POST.
     if auth.bearer.is_none() {

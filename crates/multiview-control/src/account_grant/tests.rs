@@ -997,3 +997,70 @@ fn a_restored_echoing_play_is_ended_when_the_lookup_is_installed() {
         Some(AccountReject::Ended(EndReason::ReturnWouldEcho))
     );
 }
+
+/// Review finding 2: a leg whose transport died on its own (ICE death, idle
+/// reap, `MoQ` lease expiry) is dropped by the sweep exactly once, without
+/// firing its closer, and starts the redial grace.
+#[test]
+fn a_dead_leg_is_dropped_once_by_the_sweep_and_starts_the_grace() {
+    let s = store();
+    let o = s.redeem(&sign(&claims()), now()).unwrap();
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let probe = Arc::clone(&alive);
+    let (fired, closer) = counter();
+    assert!(s.bind_leg(
+        &o.session_id,
+        SessionTransport::WebRtc,
+        "whip-1",
+        Arc::new(move || probe.load(Ordering::SeqCst)),
+        closer,
+    ));
+    let t0 = Instant::now();
+    assert_eq!(
+        s.sweep_at(now(), t0 + REDIAL_GRACE * 2),
+        0,
+        "alive: attached"
+    );
+    alive.store(false, Ordering::SeqCst);
+    assert_eq!(s.sweep_at(now(), t0), 0, "dropped; the grace starts now");
+    assert!(fired.lock().unwrap().is_empty(), "a dead leg is not fired");
+    assert!(!s.sessions()[0].connected);
+    assert_eq!(s.sweep_at(now(), Instant::now() + REDIAL_GRACE), 1);
+}
+
+/// Review finding 2: the client's DELETE removes exactly its own leg (by the
+/// transport's session id), never a newer make-before-break leg, and the
+/// later sweep does not count it again.
+#[test]
+fn a_deleted_leg_is_closed_by_key_and_only_once() {
+    let s = store();
+    let o = s.redeem(&sign(&claims()), now()).unwrap();
+    let (old_fired, old) = counter();
+    let (new_fired, new) = counter();
+    assert!(s.bind_leg(
+        &o.session_id,
+        SessionTransport::WebRtc,
+        "whip-old",
+        Arc::new(|| false),
+        old
+    ));
+    assert!(s.bind_leg(
+        &o.session_id,
+        SessionTransport::WebRtc,
+        "whip-new",
+        Arc::new(|| true),
+        new
+    ));
+    // The app DELETEs the NEWER leg (the old one is already dead but not yet
+    // swept): the old leg must not stand in for it.
+    assert!(s.leg_gone(&o.session_id, "whip-new"));
+    assert!(!s.leg_gone(&o.session_id, "whip-new"), "exactly once");
+    assert_eq!(s.sweep_at(now(), Instant::now()), 0);
+    assert!(!s.sessions()[0].connected, "both legs gone: detached");
+    assert!(
+        !s.leg_gone(&o.session_id, "whip-old"),
+        "the sweep already dropped it"
+    );
+    assert!(old_fired.lock().unwrap().is_empty());
+    assert!(new_fired.lock().unwrap().is_empty());
+}
