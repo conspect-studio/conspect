@@ -289,6 +289,42 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
+/// How the uplink reaches the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// `https://` (the WebSocket is `wss://`): the only production transport.
+    Tls,
+    /// `http://` to a loopback host only (tests, local development).
+    PlainLoopback,
+}
+
+/// The transport an API base allows (review finding 4): the device proof and
+/// the revoke sync never travel in plaintext over a network. `https://` is
+/// always allowed; `http://` only to `localhost`, `127.0.0.0/8` or `[::1]`.
+///
+/// # Errors
+/// Any other scheme or a plaintext non-loopback host.
+pub fn api_transport(api_base: &str) -> Result<Transport, String> {
+    let url = url::Url::parse(api_base).map_err(|_| "the API base is not a URL".to_owned())?;
+    match url.scheme() {
+        "https" => Ok(Transport::Tls),
+        "http" => {
+            let loopback = match url.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if loopback {
+                Ok(Transport::PlainLoopback)
+            } else {
+                Err("the API base must be https:// (plain http only to a loopback host)".to_owned())
+            }
+        }
+        _ => Err("the API base must be https://".to_owned()),
+    }
+}
+
 fn ws_url(https: &str) -> String {
     if let Some(rest) = https.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -324,12 +360,14 @@ pub struct HttpChallenger {
 }
 
 impl HttpChallenger {
-    /// Build it.
+    /// Build it. A [`Transport::Tls`] client refuses any `http://` URL
+    /// (`https_only`, as the licensing transport does).
     ///
     /// # Errors
     /// The TLS client could not be built.
-    pub fn new() -> Result<Self, String> {
+    pub fn new(transport: Transport) -> Result<Self, String> {
         reqwest::Client::builder()
+            .https_only(transport == Transport::Tls)
             .timeout(DIAL_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -444,6 +482,8 @@ impl Uplink {
         .await
         .map_err(|_| "challenge timed out".to_owned())??;
         let https = self.settings.link_url(&nonce);
+        // Never send the proof in plaintext over a network (finding 4).
+        api_transport(&https)?;
         let pop = self.proof(
             multiview_licence::device_pop::DeviceLinkTarget::Link { url: &https },
             &nonce,
@@ -669,7 +709,7 @@ pub fn install(
         }
         (true, Some(us)) => match (
             crate::licence::load_device_signer(&lease_dir.to_string_lossy()),
-            HttpChallenger::new(),
+            api_transport(&us.api_base).and_then(HttpChallenger::new),
         ) {
             (Ok(signer), Ok(challenger)) => {
                 let public = env(PUBLIC_BASE_URL_ENV);
@@ -689,7 +729,7 @@ pub fn install(
                 tracing::warn!(%err, "engine uplink OFF: the device key cannot be loaded");
             }
             (_, Err(err)) => {
-                tracing::warn!(%err, "engine uplink OFF: the HTTP client cannot be built");
+                tracing::warn!(%err, "engine uplink OFF: the API base is not allowed or the HTTP client cannot be built");
             }
         },
     }

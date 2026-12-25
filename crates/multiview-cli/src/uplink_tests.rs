@@ -459,7 +459,7 @@ async fn the_http_challenger_works_inside_the_runtime() {
         );
         tcp.write_all(res.as_bytes()).await.unwrap();
     });
-    let challenger = HttpChallenger::new().unwrap();
+    let challenger = HttpChallenger::new(Transport::PlainLoopback).unwrap();
     let nonce = challenger
         .challenge(format!(
             "http://[::1]:{port}/v0/devices/mch_1/link/challenge?orgId=org_1"
@@ -499,4 +499,62 @@ fn the_default_configuration_installs_nothing() {
     );
     assert!(running.is_none(), "no task is spawned");
     assert!(!state.account_grants.enabled(), "grants stay disabled");
+}
+
+/// Review finding 4: the proof and the revoke sync travel only over TLS. A
+/// plaintext base is refused unless it names a loopback host (tests, local
+/// development against `wrangler dev`); the WebSocket follows the same rule.
+#[test]
+fn the_api_base_must_be_https_except_on_loopback() {
+    for ok in [
+        "https://api.conspect.studio/v0",
+        "https://[2001:db8::1]:8443/v0",
+    ] {
+        assert_eq!(api_transport(ok), Ok(Transport::Tls), "{ok}");
+    }
+    for loopback in [
+        "http://[::1]:8787/v0",
+        "http://127.0.0.1:8787/v0",
+        "http://localhost:8787/v0",
+    ] {
+        assert_eq!(
+            api_transport(loopback),
+            Ok(Transport::PlainLoopback),
+            "{loopback}"
+        );
+    }
+    for bad in [
+        "http://api.conspect.studio/v0",
+        "http://[2001:db8::1]/v0",
+        "http://10.0.0.1/v0",
+        "ws://api.conspect.studio/v0",
+        "ftp://api.conspect.studio/v0",
+        "api.conspect.studio/v0",
+        "",
+    ] {
+        assert!(api_transport(bad).is_err(), "{bad}");
+    }
+    assert_eq!(
+        ws_url("https://api.example/v0/devices/m/link?x=1"),
+        "wss://api.example/v0/devices/m/link?x=1"
+    );
+}
+
+/// The production challenger refuses plaintext unless built for a loopback base:
+/// reqwest's `https_only` rejects the URL before any connection (a listener
+/// that would accept is never reached).
+#[tokio::test]
+async fn the_challenger_is_https_only_unless_loopback() {
+    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tls = HttpChallenger::new(Transport::Tls).unwrap();
+    let err = tls
+        .challenge(format!(
+            "http://[::1]:{port}/v0/devices/m/link/challenge?orgId=o"
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "builder error", "refused before connecting");
+    let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    assert!(accepted.is_err(), "no connection was attempted");
 }
