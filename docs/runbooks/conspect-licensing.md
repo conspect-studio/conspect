@@ -189,7 +189,7 @@ no-op), and issues **no** new lease (revocation by non-reissue).
 > dev`), not production, the licensing loop's proof does **not** match what the backend
 > verifies (all four items below differ, plus the bound `instance_id`). The correct wire
 > is `multiview_licence::device_pop` (golden-vector tested); it accepts only the engine
-> uplink's targets and will be used by the uplink (#1070).
+> uplink's targets and is used by the uplink (#1070).
 > The licensing loop **deliberately keeps** its old encoding (now the crate-private
 > `unverified_licensing_pop_*`) until the engine can also install the lease the backend
 > returns; switching only the proof would make the server advance while the engine

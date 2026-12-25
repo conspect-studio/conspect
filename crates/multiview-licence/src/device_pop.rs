@@ -3,8 +3,8 @@
 //!
 //! Byte-for-byte the Worker's encoder (conspect-studio/web
 //! `apps/signer/src/device-pop.ts`), pinned by its golden vectors (unit tests in
-//! `device_pop_tests.rs`). Will be used by the engine uplink (#1070): the `/link`
-//! upgrade and in-band re-auth.
+//! `device_pop_tests.rs`). Used by the engine uplink (`multiview-cli` `uplink.rs`,
+//! #1070): the `/link` upgrade and in-band re-auth.
 //!
 //! The only public entry point is [`device_link_pop_header`], whose
 //! [`DeviceLinkTarget`] admits only those two targets. A valid proof sent to a

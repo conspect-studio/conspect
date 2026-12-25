@@ -388,12 +388,14 @@ pub struct Uplink {
 }
 
 impl Uplink {
-    fn proof(&self, htm: &str, htu: &str, nonce: &str) -> Result<String, String> {
-        multiview_licence::device_pop::pop_header_value(
+    fn proof(
+        &self,
+        target: multiview_licence::device_pop::DeviceLinkTarget<'_>,
+        nonce: &str,
+    ) -> Result<String, String> {
+        multiview_licence::device_pop::device_link_pop_header(
             self.signer.as_ref(),
-            htm,
-            htu,
-            b"",
+            target,
             &self.settings.binding_id,
             nonce,
             unix_now(),
@@ -442,7 +444,10 @@ impl Uplink {
         .await
         .map_err(|_| "challenge timed out".to_owned())??;
         let https = self.settings.link_url(&nonce);
-        let pop = self.proof("GET", &https, &nonce)?;
+        let pop = self.proof(
+            multiview_licence::device_pop::DeviceLinkTarget::Link { url: &https },
+            &nonce,
+        )?;
         let mut request = ws_url(&https)
             .into_client_request()
             .map_err(|e| e.to_string())?;
@@ -514,7 +519,12 @@ impl Uplink {
         )
         .await
         .map_err(|_| "reauth challenge timed out".to_owned())??;
-        let pop = self.proof("REAUTH", &self.settings.reauth_htu(), &nonce)?;
+        let pop = self.proof(
+            multiview_licence::device_pop::DeviceLinkTarget::Reauth {
+                device_id: &self.settings.device_id,
+            },
+            &nonce,
+        )?;
         Ok(serde_json::json!({ "type": "reauth", "pop": pop, "nonce": nonce }).to_string())
     }
 }

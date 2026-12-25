@@ -314,10 +314,10 @@ async fn fake_backend() -> Backend {
                     .unwrap_or_default()
                     .to_owned();
                 let pop = header("Conspect-Device-PoP").and_then(|proof| {
-                    multiview_licence::device_pop::verify_pop_header(
+                    multiview_licence::device_pop::testing::verify_pop_header(
                         &TestSigner(SigningKey::from_bytes(&[7; 32])).public_key_raw(),
                         &proof,
-                        &multiview_licence::device_pop::PopRequest {
+                        &multiview_licence::device_pop::testing::PopRequest {
                             htm: req.method().as_str(),
                             htu: &htu,
                             body: b"",

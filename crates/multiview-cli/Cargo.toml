@@ -198,6 +198,8 @@ futures-util = { version = "0.3", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
+# The reference device-proof verifier for the uplink test's fake backend.
+multiview-licence = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = [
     "test-util",
     "rt-multi-thread",
