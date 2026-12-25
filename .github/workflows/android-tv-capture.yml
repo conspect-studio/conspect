@@ -243,6 +243,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
+          # CI-only refill of fresh subscribe tickets for the renewal leg (the runtime clamps each to 60 s).
+          patch -p1 --forward < "$GITHUB_WORKSPACE/clients/androidtv/scripts/patches/moq-interop-refill.patch"
           cargo build --locked --release -p multiview-control --features moq-transport --example moq_interop
           test -x target/release/examples/moq_interop
       - name: log in to GHCR (pinned FFmpeg base for the receiver)

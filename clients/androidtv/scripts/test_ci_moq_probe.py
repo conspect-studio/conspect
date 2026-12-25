@@ -424,3 +424,33 @@ class KillClockTest(unittest.TestCase):
     def test_device_now_falls_back_to_whole_seconds(self):
         self.assertEqual(1700000000.25, mp.device_now(lambda *a: '1700000000.25\n'))
         self.assertEqual(1700000000.0, mp.device_now(lambda *a: '1700000000.%N' if a[1].endswith('%N') else '1700000000'))
+
+
+class RefillTest(unittest.TestCase):
+    def test_forwards_each_new_ticket_once_and_refuses_odd_shapes(self):
+        import tempfile
+        calls = []
+
+        class Dev:
+            def raw(self, *a, timeout=30):
+                calls.append(a)
+                return subprocess.CompletedProcess(a, 0, b'', b'')
+
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / 'tickets.txt.refill'
+            f.write_text('4443 ticket=abc\n')
+            r = mp.RefillForwarder(Dev(), f)
+            self.assertEqual(1, r.forward_new())
+            self.assertEqual(0, r.forward_new())
+            f.write_text('4443 ticket=abc\n4443 ticket=def\n')
+            self.assertEqual(1, r.forward_new())
+            self.assertTrue(all('run-as' in c for c in calls))
+            self.assertIn("'echo ticket=def >> files/moq-refill.txt'", calls[-1])
+            f.write_text('4443 ticket=abc\n4443 ticket=def\n4443 ticket=x;rm\n')
+            with self.assertRaises(Exception):
+                r.forward_new()
+
+    def test_renew_leg_runs_with_its_timeout_and_reports(self):
+        self.assertEqual('renewsPlaybackLeasesWithoutGaps', mp.TEST_METHODS['renew'])
+        args = mp.instrument_args('renew', 'f' * 64, [])
+        self.assertIn(mp.TEST_CLASS + '#renewsPlaybackLeasesWithoutGaps', args)

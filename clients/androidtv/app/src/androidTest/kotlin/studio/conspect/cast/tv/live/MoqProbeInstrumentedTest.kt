@@ -54,6 +54,89 @@ class MoqProbeInstrumentedTest {
     private val tls get() = MoqTls(listOf(checkNotNull(args.getString("moqFingerprint"))))
     private val base get() = "https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/"
 
+    /**
+     * Fresh probe tickets for a long play: the host appends each ticket the probe mints (every 8 s) to [file] on the
+     * device, so every acquire takes one minted seconds ago, with the 60 s lifetime counted from that acquire the way
+     * the engine's lease answer counts it. [fault] shapes the next acquire: "refuse" fails it once, "slow" holds it
+     * 5 s. Tickets are never logged.
+     */
+    private class RefillLeases(private val file: java.io.File, private val base: String) : LeaseSource {
+        private val used = HashSet<String>()
+        val faults = ConcurrentLinkedQueue<String>()
+        @Volatile var acquired = 0
+        override fun acquire(): Lease {
+            when (faults.poll()) {
+                "refuse" -> throw studio.conspect.cast.tv.live.session.LeaseRefused(studio.conspect.cast.tv.live.session.LegFailure.Busy(503))
+                "slow" -> Thread.sleep(5_000)
+            }
+            val started = SystemClock.elapsedRealtime()
+            val q = runCatching { file.readLines() }.getOrDefault(emptyList()).map { it.substringAfter(' ') }
+                .lastOrNull { it.isNotBlank() && it !in used }
+                ?: throw studio.conspect.cast.tv.live.session.LeaseRefused(studio.conspect.cast.tv.live.session.LegFailure.Busy(503))
+            used += q; acquired++
+            // The probe's subscription lives 60 s from MINT; a ticket is at most ~10 s old here, so 48 s is a lifetime
+            // the probe honours (the engine's own lease answer gives the exact figure).
+            return Lease("refill-$acquired", 1, "$base?$q", "media", 48_000, started, "audio", "video")
+        }
+        override fun release(lease: Lease) {}
+    }
+
+    /**
+     * Lead (#1070): playback renewal over >= 3 minutes, so >= 2 renewals, with fault cases in the same run:
+     * the 1st renewal's first attempt is refused (the retry must make it, 0 gaps), the 2nd needs 5 s to get its lease
+     * (0 gaps), and the 3rd window refuses every attempt (one gap, then recovery, counted as a renewal failure).
+     * Silence is measured around each switch from the SilenceMeter (raw output gaps a listener hears).
+     */
+    @Test fun renewsPlaybackLeasesWithoutGaps() {
+        assumeTrue(ready("renew"))
+        // The host forwards each fresh ticket into the app's private files (run-as): never on the command line.
+        val file = java.io.File(instrumentation.targetContext.filesDir, "moq-refill.txt")
+        val leases = RefillLeases(file, base)
+        val sink = imageReaderSink()
+        val states = ConcurrentLinkedQueue<String>(); val stages = ConcurrentLinkedQueue<String>()
+        val player = play("renew", leases, sink, true, { it.videoRendered >= 30 }, 20_000, states, stages, keep = true)
+        try {
+            check(player.videoRendered >= 30) { "no video: stages=${stages.joinToString("/")} states=${states.distinct()}" }
+            val switches = ArrayList<String>()
+            var lastSilent = player.audioSilentMs; var lastGaps = player.audioSilentGaps
+            fun window(renewal: Int, faults: List<String>, expectGap: Boolean) {
+                leases.faults.clear(); leases.faults.addAll(faults)
+                val target = player.renewalCount + 1
+                val failures0 = player.renewalFailures
+                val reconnects0 = states.count { it.startsWith("Reconnecting") }
+                val t0 = SystemClock.elapsedRealtime()
+                // A renewal lands within one lease life; a failed one shows as a failure plus a redial.
+                while (SystemClock.elapsedRealtime() - t0 < 75_000 &&
+                    player.renewalCount < target && player.renewalFailures == failures0) Thread.sleep(250)
+                Thread.sleep(2_000) // the switch's after-window
+                val silent = player.audioSilentMs - lastSilent; val gaps = player.audioSilentGaps - lastGaps
+                lastSilent = player.audioSilentMs; lastGaps = player.audioSilentGaps
+                val line = "n=$renewal,faults=${faults.joinToString("+").ifEmpty { "none" }},renewed=${player.renewalCount >= target}," +
+                    "failed=${player.renewalFailures > failures0},silent_ms=$silent,silent_gaps=$gaps," +
+                    "redials=${states.count { it.startsWith("Reconnecting") } - reconnects0},${player.renewalReport()}"
+                switches += line; report("moq_renew_switch", line)
+                if (expectGap) {
+                    check(player.renewalFailures > failures0) { "renewal failure not counted: $line" }
+                } else {
+                    check(player.renewalCount >= target) { "renewal did not happen: $line" }
+                    check(gaps == 0) { "audible gap at renewal: $line" }
+                }
+            }
+            window(1, listOf("refuse"), expectGap = false)
+            window(2, listOf("slow"), expectGap = false)
+            window(3, List(40) { "refuse" }, expectGap = true)
+            leases.faults.clear()
+            // Recovery after the failed renewal: playing again, and one more clean renewal.
+            awaitTrue(20_000) { player.audioPeak > 500 && states.lastOrNull()?.startsWith("Live") == true }
+            window(4, emptyList(), expectGap = false)
+            player.renewalLog.forEach { report("moq_renew_log", it.replace(" ", ",")) }
+            report("moq_renew", "${player.renewalReport()},leases=${leases.acquired},states=${states.map { it.substringBefore('(') }.distinct().joinToString("/")}")
+            check(player.renewalCount >= 3) { "expected >= 3 renewals: ${player.renewalReport()}" }
+        } finally {
+            player.stop(); Thread.sleep(500); sink.close()
+        }
+    }
+
     /** Fixed probe tickets, each used once: the same single-use rule the engine enforces. */
     private class FixedLeases(urls: List<String>, private val broadcast: String) : LeaseSource {
         private val queue = ConcurrentLinkedQueue(urls)
@@ -222,7 +305,7 @@ class MoqProbeInstrumentedTest {
             report("moq_play_steady", "secs=60,trims=$trims,underruns_raw=$under,silent_ms=$silent,silent_gaps=$gaps," +
                 "audio_thread_stalls=(before:${stalls0.replace(";", "/")};after:${player.audioStalls().replace(";", "/")}),audio_buffered_ms(min/med/max)=${spread(steadyBuf)}," +
                 "target_ms=${player.audioEdgeTargetMs},rate=(${player.audioRateCounts().replace(",", ";")})," +
-                "implausible_ahead=${player.audioImplausibleAhead}," +
+                "implausible_ahead=${player.audioImplausibleAhead},${player.renewalReport()}," +
                 "stages=(${player.audioStages().replace(",", ";")})")
             // Each trim / underrun with its time, ahead, target and lateness ("stalled" = the thread ran > 50 ms late).
             player.audioEdgeEvents().forEach { report("moq_play_edge", it.replace(" ", ",")) }

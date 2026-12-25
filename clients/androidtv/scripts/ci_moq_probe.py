@@ -103,7 +103,7 @@ def ffprobe_frames(path: Path, stream: str) -> int:
 def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subprocess.Popen, str, list[str], Path]:
     tickets, dump, log = work / 'tickets.txt', work / 'dump', work / 'probe.log'
     dump.mkdir()
-    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='1800', MOQ_INTEROP_TICKETS='6',
+    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='1800', MOQ_INTEROP_TICKETS='6', MOQ_INTEROP_REFILL_SECS=str(REFILL_S),
                MOQ_INTEROP_DUMP=str(dump))
     proc = subprocess.Popen([str(binary), str(h264), str(tickets), str(aac)], stdout=log.open('w'),
                             stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -123,7 +123,53 @@ def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subpro
 
 BG_CLASS = 'studio.conspect.cast.tv.live.LiveServiceBackgroundTest'
 BG_MODES = ('background',)
-TEST_METHODS = {'play': 'playsProbeOutput', 'publish': 'publishesToProbe'}
+TEST_METHODS = {'play': 'playsProbeOutput', 'publish': 'publishesToProbe', 'renew': 'renewsPlaybackLeasesWithoutGaps'}
+# The probe mints one fresh ticket this often (scripts/patches/moq-interop-refill.patch), for the renewal leg: a ticket
+# is at most ~10 s old when taken (8 s + forwarding), and about 8 stay admitted at once (the runtime cap is 16).
+REFILL_S = 8
+RENEW_TIMEOUT_S = 600
+
+
+class RefillForwarder:
+    """Forwards each ticket the probe mints into the app's private files on the device (run-as, debug APK), where
+    the renewal test takes the newest unused one at every acquire. Tickets never reach a log or an argument list
+    that is printed."""
+
+    def __init__(self, device, refill: Path, sleep=time.sleep) -> None:
+        self.device, self.refill, self.sleep = device, refill, sleep
+        self.sent = 0
+        self.stop_flag = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def forward_new(self) -> int:
+        lines = self.refill.read_text().splitlines() if self.refill.exists() else []
+        n = 0
+        for line in lines[self.sent:]:
+            query = line.split(' ', 1)[-1]
+            if not re.fullmatch(r'[A-Za-z0-9=&_.~%-]+', query):
+                raise cc.fail('unexpected ticket shape')
+            self.device.raw('shell', 'run-as', es.APP_ID, 'sh', '-c', f"'echo {query} >> files/moq-refill.txt'", timeout=30)
+            n += 1
+        self.sent += n
+        return n
+
+    def run(self) -> None:
+        while not self.stop_flag.is_set():
+            try:
+                self.forward_new()
+            except Exception as exc:  # evidence: a forwarding fault shows as refused acquires in the test
+                print(f'refill forward: {type(exc).__name__}', file=sys.stderr)
+            self.stop_flag.wait(2)
+
+    def __enter__(self):
+        self.device.raw('shell', 'run-as', es.APP_ID, 'sh', '-c', "'rm -f files/moq-refill.txt'", timeout=30)
+        self.forward_new()
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop_flag.set()
+        self.thread.join(10)
 RECEIVER_HTTPS = 4446
 RECEIVER_SOURCE = 'phone'
 
@@ -362,7 +408,7 @@ def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: lis
     # Each query is a single-use ticket; no ticket is ever logged by this script.
     # The background leg runs for its whole event script; the others finish within minutes.
     # play: three variants, the 3 s check and the 60 s steady window.
-    timeout = bg_seconds(bg_events()) + 240 if mode == 'background' else 300
+    timeout = (bg_seconds(bg_events()) + 240 if mode == 'background' else RENEW_TIMEOUT_S if mode == 'renew' else 300)
     return device.shell(*instrument_args(mode, fingerprint, tickets, receiver), timeout=timeout)
 
 
@@ -835,7 +881,8 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     return verdict
 
 
-def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settle: float = 2.0, background=None) -> tuple:
+def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settle: float = 2.0, background=None,
+             renew_refill: Path | None = None) -> tuple:
     """Play then publish on one booted device. Publish runs whatever play did, and both results are reported;
     any failure fails the run. `start()` starts the probe (fresh tickets) and returns (fingerprint, tickets)."""
     run_instrument = run_instrument or instrument
@@ -850,6 +897,19 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
         play = parse_status(play_out, 'moq_play')
     except es.Fail as exc:
         failures.append(f'play: {exc}')
+    # Renewal: >= 3 minutes on tickets minted seconds before each acquire, with the fault windows (lead, #1070).
+    renew_out = ''
+    if renew_refill is not None:
+        with RefillForwarder(device, renew_refill):
+            renew_out = run_instrument(device, 'renew', fingerprint, [])
+        (logs / 'renew-instrumentation.log').write_text(redact(renew_out))
+        for line in re.findall(r'moq_renew[a-z_]*=[^\r\n]*', renew_out):
+            print('renew: ' + line, file=sys.stderr)
+        try:
+            renew = parse_status(renew_out, 'moq_renew')
+        except es.Fail as exc:
+            renew = None
+            failures.append(f'renew: {exc}')
     # Publish needs no ticket (`probe-publish=1`), so the same probe serves it even after a long play leg.
     publish_out = run_instrument(device, 'publish', fingerprint, [])
     (logs / 'publish-instrumentation.log').write_text(redact(publish_out))
@@ -870,7 +930,8 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
             bg = background(fingerprint)
         except es.Fail as exc:
             failures.append(f'background: {exc}')
-    print('results:', json.dumps(dict(play=play, publish=publish, probe_summary=summary, background=bg,
+    print('results:', json.dumps(dict(play=play, publish=publish, renew=renew if renew_refill is not None else None,
+                                      probe_summary=summary, background=bg,
                                       failures=failures)), file=sys.stderr)
     if failures:
         raise cc.fail('; '.join(failures))
@@ -907,7 +968,8 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
             raise cc.fail('instrumentation install failed')
         device.shell('logcat', '-c')
         play, publish, summary = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs,
-                                          background=lambda fp: run_background_with(device, fp, logs, probe, receiver, work))
+                                          background=lambda fp: run_background_with(device, fp, logs, probe, receiver, work),
+                                          renew_refill=work / 'tickets.txt.refill')
         dumps = sorted((work / 'dump').iterdir())
         video = [p for p in dumps if p.suffix == '.h264']
         audio = [p for p in dumps if p.suffix == '.aac']
