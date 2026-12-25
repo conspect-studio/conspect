@@ -136,7 +136,7 @@ internal class MoqReturnPlayer(
         val a = audio ?: return "none"
         val dec = if (a.lastOutPtsUs == Long.MIN_VALUE) -1 else (lastAudioPtsUs - a.lastOutPtsUs) / 1_000
         return "recv_to_decoded=$dec,pcm_pending=${a.pendingMs},track=${a.trackMs},join_burst=$joinBurstMs," +
-            "edge_dropped_units=${a.edgeDroppedUnits},edge_dropped_pcm_ms=${a.edgeDroppedPcmMs}"
+            "edge_dropped_units=${a.edgeDroppedUnits},edge_dropped_pcm_ms=${a.edgeDroppedPcmMs},trims_per_min=${a.trimsLastMinute()}"
     }
     /** Media span (ms) delivered within the first 200 ms after the first audio unit: the relay's backlog at join. */
     @Volatile var joinBurstMs = -1L

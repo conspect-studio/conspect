@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.view.Surface
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -390,6 +391,7 @@ internal class AudioDecoder(
         val played = lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
         val audibleNowUs = played + (System.nanoTime() - lastPlayedAtNs) / 1_000
         if (newestUs - audibleNowUs <= EDGE_BOUND_MS * 1_000L) return
+        val unitsBefore = edgeDroppedUnits; val pcmBefore = edgeDroppedPcmMs
         val inTrackMs = maxOf(0L, trackMs)
         // Keep the newest EDGE_TARGET_MS in total: what is in the track counts first, then pending PCM, then input.
         var keepUs = (EDGE_TARGET_MS - inTrackMs) * 1_000L
@@ -406,6 +408,25 @@ internal class AudioDecoder(
             if (head.ptsUs >= keepFromUs) break
             input.poll(); edgeDroppedUnits++
         }
+        if (edgeDroppedUnits != unitsBefore || edgeDroppedPcmMs != pcmBefore) {
+            // Whole coded frames and whole decoded buffers only; the PCM after the splice fades in over a few ms, so
+            // the jump between the last sample played and the next one cannot click.
+            fadeInNext = true
+            synchronized(trimTimes) { trimTimes.addLast(SystemClock.elapsedRealtime()) }
+        }
+    }
+
+    /** Set by a trim: the next PCM written to the track fades in ([SpliceFade]). Thread: handler. */
+    private var fadeInNext = false
+    private val trimTimes = ArrayDeque<Long>()
+    /**
+     * Live-edge trims in the last minute. A steady rate (rather than a few after network bursts) means the sender and
+     * receiver clocks drift apart; that needs a rate fix, not trimming.
+     */
+    fun trimsLastMinute(): Int = synchronized(trimTimes) {
+        val cut = SystemClock.elapsedRealtime() - 60_000
+        while (trimTimes.isNotEmpty() && trimTimes.first() < cut) trimTimes.removeFirst()
+        trimTimes.size
     }
 
     fun flush() = handler.post {
@@ -470,6 +491,10 @@ internal class AudioDecoder(
         while (pending.isNotEmpty()) {
             val p = pending.first()
             val b = p.buf
+            if (!p.started && fadeInNext) {
+                fadeInNext = false
+                SpliceFade.fadeIn(b, channels, sampleRate)
+            }
             if (!p.started) {
                 // A new run when this PCM does not continue the last one (a live-edge trim or a network gap; 20 ms slack).
                 p.started = true
@@ -534,4 +559,18 @@ internal fun awaitTrue(ms: Long, cond: () -> Boolean): Boolean {
     val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ms)
     while (System.nanoTime() < end) { if (cond()) return true; Thread.sleep(20) }
     return cond()
+}
+
+/** A short linear fade-in over the start of 16-bit PCM after a live-edge splice (no click at the join). */
+internal object SpliceFade {
+    const val FADE_MS = 5
+
+    fun fadeIn(pcm: java.nio.ByteBuffer, channels: Int, sampleRate: Int) {
+        val shorts = pcm.duplicate().order(java.nio.ByteOrder.nativeOrder()).asShortBuffer()
+        val frames = minOf(shorts.remaining() / channels, sampleRate * FADE_MS / 1000)
+        for (f in 0 until frames) for (c in 0 until channels) {
+            val i = f * channels + c
+            shorts.put(i, (shorts.get(i) * f / frames).toShort())
+        }
+    }
 }
