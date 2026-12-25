@@ -166,10 +166,25 @@ pub(super) fn decode_into(state: &mut State, text: &str, now: SystemTime) -> Res
     Ok(())
 }
 
-/// Write `text` atomically to `path` (`0600`).
+/// The last good generation beside `path` (decision D1).
+pub(super) fn previous(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".prev");
+    path.with_file_name(name)
+}
+
+/// Write `text` atomically to `path` (`0600`), first keeping the current
+/// generation as [`previous`] (only when it still reads as a store, so a
+/// damaged file never replaces the last good generation).
 ///
 /// # Errors
 /// Any I/O error.
 pub(super) fn write(path: &Path, text: &str) -> Result<(), String> {
+    if let Ok(current) = std::fs::read_to_string(path) {
+        if serde_json::from_str::<FileV1>(&current).is_ok_and(|f| f.version == VERSION) {
+            crate::boot_model::write_atomic(&previous(path), &current)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     crate::boot_model::write_atomic(path, text).map_err(|e| e.to_string())
 }

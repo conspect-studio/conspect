@@ -425,6 +425,38 @@ pub struct RevokeOutcome {
     pub stored: Vec<String>,
 }
 
+/// Where the session store was restored from at start (decision D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum StoreSource {
+    /// Memory only (no store file configured).
+    Memory,
+    /// No file yet: a fresh engine.
+    Fresh,
+    /// The current file.
+    Current,
+    /// The current file was damaged; the last good generation (`.prev`) was
+    /// restored. Sessions opened after it are unknown (`401`, a new grant).
+    Previous,
+    /// No generation could be read: started empty, and no grant is redeemed
+    /// until the backend's full revoke sync completes (no timeout).
+    Empty,
+}
+
+/// The session store's start-up state, for the operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct StoreStatus {
+    /// Where the sessions came from.
+    #[serde(rename = "restoredFrom")]
+    pub restored_from: StoreSource,
+    /// Where a damaged file was kept, if one was found.
+    #[serde(rename = "damagedCopy")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    pub damaged_copy: Option<std::path::PathBuf>,
+}
+
 /// One revoke from the backend's sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revoke {
@@ -461,6 +493,9 @@ struct State {
     /// When the backend last confirmed this engine's revoke set (a `final`
     /// page): drives "authorisation not refreshed".
     refreshed_at: Option<SystemTime>,
+    /// The restored state cannot be trusted (the store was lost): the pending
+    /// sync has no [`SYNC_WAIT`] timeout, only a `final` page clears it.
+    sync_strict: bool,
 }
 
 /// The account-grant verifier and engine session store.
@@ -473,6 +508,7 @@ pub struct AccountGrants {
     store_path: Option<std::path::PathBuf>,
     /// Serialises file writes (a later snapshot never loses to an older one).
     write_lock: Mutex<()>,
+    store_status: StoreStatus,
 }
 
 impl std::fmt::Debug for AccountGrants {
@@ -527,28 +563,93 @@ impl AccountGrants {
             state: Mutex::new(State::default()),
             store_path: None,
             write_lock: Mutex::new(()),
+            store_status: StoreStatus {
+                restored_from: StoreSource::Memory,
+                damaged_copy: None,
+            },
         }
     }
 
     /// A store trusting `trust` whose sessions persist at `path` (restored
     /// from it when it exists). Redeeming waits for the first revoke sync.
     ///
+    /// A damaged file (decision D1) never stops the engine and is never
+    /// overwritten: it is kept as `<path>.corrupt-<unix seconds>`, and the last
+    /// good generation (`<path>.prev`, kept before each replace) is restored.
+    /// When neither reads, the store starts empty and no grant is redeemed
+    /// until the backend's full revoke sync completes (no [`SYNC_WAIT`]
+    /// timeout). Either way [`Self::store_status`] and a `warn` say so.
+    ///
     /// # Errors
-    /// The existing file cannot be read or is malformed: the engine must not
-    /// start with sessions it cannot account for silently dropped.
+    /// The file exists but cannot be read at all (permissions, I/O), or the
+    /// damaged file cannot be kept aside.
     pub fn persistent(trust: GrantTrust, path: std::path::PathBuf) -> Result<Self, String> {
         let mut s = Self::new(trust);
-        {
-            let state = s.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-            state.sync_pending = Some(Instant::now());
-            match std::fs::read_to_string(&path) {
-                Ok(text) => store::decode_into(state, &text, SystemTime::now())?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
+        let now = SystemTime::now();
+        let state = s.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        state.sync_pending = Some(Instant::now());
+        let current = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut status = StoreStatus {
+            restored_from: if current.is_some() {
+                StoreSource::Current
+            } else {
+                StoreSource::Fresh
+            },
+            damaged_copy: None,
+        };
+        if let Some(text) = current {
+            if let Err(err) = store::decode_into(state, &text, now) {
+                *state = State {
+                    sync_pending: state.sync_pending,
+                    ..State::default()
+                };
+                let kept = path.with_file_name(format!(
+                    "{}.corrupt-{}",
+                    path.file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    to_unix(now)
+                ));
+                std::fs::rename(&path, &kept).map_err(|e| e.to_string())?;
+                let prev = std::fs::read_to_string(store::previous(&path))
+                    .ok()
+                    .and_then(|text| {
+                        let mut restored = State {
+                            sync_pending: state.sync_pending,
+                            ..State::default()
+                        };
+                        store::decode_into(&mut restored, &text, now)
+                            .ok()
+                            .map(|()| restored)
+                    });
+                status.restored_from = if let Some(restored) = prev {
+                    *state = restored;
+                    StoreSource::Previous
+                } else {
+                    state.sync_strict = true;
+                    StoreSource::Empty
+                };
+                tracing::warn!(
+                    %err,
+                    kept = %kept.display(),
+                    restored_from = ?status.restored_from,
+                    "account session store was damaged; kept aside"
+                );
+                status.damaged_copy = Some(kept);
             }
         }
+        s.store_status = status;
         s.store_path = Some(path);
         Ok(s)
+    }
+
+    /// The session store's start-up state (decision D1), for the operator.
+    #[must_use]
+    pub fn store_status(&self) -> StoreStatus {
+        self.store_status.clone()
     }
 
     /// Write the persistent state (no-op without a path).
@@ -823,10 +924,9 @@ impl AccountGrants {
         let claims = self.verify(credential, now)?;
         let (opened, taken) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state
-                .sync_pending
-                .is_some_and(|since| mono.saturating_duration_since(since) < SYNC_WAIT)
-            {
+            if state.sync_pending.is_some_and(|since| {
+                state.sync_strict || mono.saturating_duration_since(since) < SYNC_WAIT
+            }) {
                 return Err(AccountReject::Unavailable);
             }
             Self::forget_old(&mut state, now);
@@ -1332,6 +1432,7 @@ impl AccountGrants {
     pub fn revoke_sync_complete(&self, now: SystemTime) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.sync_pending = None;
+        state.sync_strict = false;
         state.refreshed_at = Some(now);
     }
 

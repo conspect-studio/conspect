@@ -1064,3 +1064,58 @@ fn a_deleted_leg_is_closed_by_key_and_only_once() {
     assert!(old_fired.lock().unwrap().is_empty());
     assert!(new_fired.lock().unwrap().is_empty());
 }
+
+/// Decision D1: a damaged store is kept aside (never overwritten), the last
+/// good generation is restored, and the engine says so.
+#[test]
+fn a_damaged_store_is_kept_and_the_previous_generation_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account-sessions.json");
+    let s = AccountGrants::persistent(trust(), path.clone()).unwrap();
+    s.revoke_sync_complete(now());
+    let first = s.redeem(&sign(&claims()), now()).unwrap();
+    // A second write moves the first generation to `.prev`.
+    let second = s.redeem(&play(Some("programme"), "p_gen2"), now()).unwrap();
+    drop(s);
+    std::fs::write(&path, "{not json").unwrap();
+    let r = AccountGrants::persistent(trust(), path.clone()).unwrap();
+    let status = r.store_status();
+    assert_eq!(status.restored_from, StoreSource::Previous);
+    let kept = status.damaged_copy.expect("the damaged file is kept");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{not json");
+    assert!(kept.starts_with(dir.path()));
+    // The previous generation (before the second redeem) is back: the phone
+    // with the first session redials with its token; the second is unknown.
+    assert!(r
+        .authorize_publish(&first.session_token, "phone-cam", now())
+        .is_ok());
+    assert_eq!(
+        r.authorize_play(&second.session_token, "return-1", now())
+            .err(),
+        Some(AccountReject::Unauthorized)
+    );
+}
+
+/// Decision D1: with both generations unreadable the engine starts empty,
+/// says so loudly, and redeems nothing until a full revoke sync (no timeout).
+#[test]
+fn with_no_readable_generation_the_store_starts_empty_and_waits_for_a_full_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account-sessions.json");
+    std::fs::write(&path, "{not json").unwrap();
+    std::fs::write(dir.path().join("account-sessions.json.prev"), "garbage").unwrap();
+    let r = AccountGrants::persistent(trust(), path).unwrap();
+    let status = r.store_status();
+    assert_eq!(status.restored_from, StoreSource::Empty);
+    assert!(status.damaged_copy.is_some());
+    assert!(r.sessions().is_empty());
+    let t0 = Instant::now();
+    assert_eq!(
+        r.redeem_at(&sign(&claims()), now(), t0 + SYNC_WAIT * 10)
+            .err(),
+        Some(AccountReject::Unavailable),
+        "no SYNC_WAIT timeout after a lost store"
+    );
+    r.revoke_sync_complete(now());
+    assert!(r.redeem_at(&sign(&claims()), now(), t0).is_ok());
+}
