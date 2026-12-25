@@ -2091,6 +2091,8 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
             audio_pt: u8,
             video: Vec<u32>,
             audio: Vec<u32>,
+            /// Each received Opus payload with its RTP timestamp.
+            opus: Vec<(u32, Vec<u8>)>,
         }
 
         impl Link {
@@ -2128,6 +2130,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                     audio_pt: pt("opus/48000/2"),
                     video: vec![],
                     audio: vec![],
+                    opus: vec![],
                 }
             }
 
@@ -2157,6 +2160,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                     } else {
                         assert_eq!(pkt.payload_type, self.audio_pt);
                         self.audio.push(pkt.timestamp);
+                        self.opus.push((pkt.timestamp, pkt.payload.clone()));
                     }
                 }
             }
@@ -2287,6 +2291,112 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 now += Duration::from_millis(1);
             }
             link
+        }
+
+        /// 20 ms of stereo 48 kHz: the sum of `tones` (Hz) at amplitude 0.2
+        /// each, from sample `n0`.
+        fn tones_block(tones: &[f64], n0: usize) -> multiview_audio::AudioBlock {
+            let mut v = Vec::with_capacity(960 * 2);
+            for n in n0..n0 + 960 {
+                let t = f64::from(u32::try_from(n).unwrap()) / 48_000.0;
+                let x: f64 = tones
+                    .iter()
+                    .map(|hz| 0.2 * (2.0 * std::f64::consts::PI * hz * t).sin())
+                    .sum();
+                #[allow(clippy::cast_possible_truncation, clippy::as_conversions)]
+                let x = x as f32;
+                v.extend([x, x]);
+            }
+            multiview_audio::AudioBlock::from_interleaved(
+                multiview_audio::AudioFormat::new(48_000, multiview_audio::ChannelLayout::Stereo),
+                v,
+            )
+            .unwrap()
+        }
+
+        fn goertzel(x: &[f64], hz: f64) -> f64 {
+            let w = 2.0 * std::f64::consts::PI * hz / 48_000.0;
+            let (mut s1, mut s2) = (0.0, 0.0);
+            for &v in x {
+                let s0 = v + 2.0 * w.cos() * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let n = f64::from(u32::try_from(x.len()).unwrap());
+            (s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2).sqrt() * 2.0 / n
+        }
+
+        /// Review gap (lead Q4): a real WebRTC peer (str0m: ICE, DTLS, SRTP,
+        /// only the datagram link in memory) views a mix-minus return
+        /// output's WHEP session, receives its Opus over SRTP and decodes it:
+        /// the contributor's tone is absent, the others are present. The
+        /// programme (contributor + others) is pushed alongside on the same
+        /// provider, so a mis-route would carry the contributor.
+        #[test]
+        fn a_real_peer_on_a_return_output_never_hears_its_contributor() {
+            const CONTRIBUTOR: f64 = 700.0;
+            const OTHERS: f64 = 1_900.0;
+            use multiview_control::WhepScope;
+            let mut provider = super::focus_provider();
+            let program_tap = provider.program_audio.clone().unwrap();
+            let taps = crate::preview::ReturnAudioTaps::default();
+            provider.returns = taps.clone();
+            let slots = taps.publish(1, [("return-a".to_owned(), 0)]);
+            let media = provider
+                .media_for(
+                    &WhepScope::Output("return-a".into()),
+                    PreviewCodec::H264,
+                    true,
+                )
+                .unwrap();
+            let mut link = Link::new(&media);
+            let mut now = Instant::now();
+            for _ in 0..500 {
+                link.drive(now);
+                now += Duration::from_millis(2);
+            }
+            assert!(link.receiver.is_connected(), "ICE + DTLS completed");
+            let mut program_audio = super::PreviewOpusEncoder::default();
+            let mut return_audio = super::super::ReturnOpusEncoders::default();
+            for block in 0..100 {
+                let n0 = block * 960;
+                let _ = program_tap.push(tones_block(&[CONTRIBUTOR, OTHERS], n0));
+                let _ = slots[0].push(tones_block(&[OTHERS], n0));
+                return_audio.drain(&taps, &[media.as_ref()]);
+                program_audio.drain(&program_tap, [media.as_ref()]);
+                media.pump_once(now);
+                for _ in 0..20 {
+                    link.drive(now);
+                    now += Duration::from_millis(1);
+                }
+            }
+            for _ in 0..200 {
+                link.drive(now);
+                now += Duration::from_millis(1);
+            }
+            assert!(
+                link.opus.len() > 80,
+                "{} Opus packets over SRTP",
+                link.opus.len()
+            );
+            let mut decoder =
+                multiview_ffmpeg::OpusDecoder::new(multiview_core::time::Rational::new(1, 48_000))
+                    .unwrap();
+            let mut left = Vec::new();
+            for (stamp, data) in &link.opus {
+                decoder.push(data, Some(i64::from(*stamp))).unwrap();
+                while let Some(block) = decoder.receive_block().unwrap() {
+                    left.extend(block.interleaved.chunks(2).map(|c| f64::from(c[0])));
+                }
+            }
+            let span = &left[9_600..left.len() - 960];
+            let (contributor, others) = (goertzel(span, CONTRIBUTOR), goertzel(span, OTHERS));
+            eprintln!("real peer: contributor {contributor:.4}, others {others:.4}");
+            assert!(others > 0.1, "the others are heard: {others}");
+            assert!(
+                contributor < 0.01,
+                "the contributor is absent: {contributor}"
+            );
         }
 
         #[test]

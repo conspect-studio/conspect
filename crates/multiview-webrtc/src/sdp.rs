@@ -100,6 +100,46 @@ impl AnswerParams {
     }
 }
 
+/// `offer` with every `m=audio` section's direction set to `a=inactive`
+/// (one is added when the section has none): an answerer that produces no
+/// audio answers those m-lines inactive, keeping their mids and BUNDLE
+/// membership (#1070 review finding A). Other sections are unchanged; line
+/// endings are normalised to CRLF.
+#[must_use]
+pub fn deactivate_audio(offer: &str) -> String {
+    let mut out = String::with_capacity(offer.len() + 16);
+    let mut in_audio = false;
+    let mut marked = true;
+    let close = |out: &mut String, in_audio: bool, marked: &mut bool| {
+        if in_audio && !*marked {
+            out.push_str("a=inactive\r\n");
+        }
+        *marked = true;
+    };
+    for line in offer.lines() {
+        if line.starts_with("m=") {
+            close(&mut out, in_audio, &mut marked);
+            in_audio = line.starts_with("m=audio");
+            marked = !in_audio;
+        } else if in_audio
+            && matches!(
+                line,
+                "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive"
+            )
+        {
+            if !marked {
+                out.push_str("a=inactive\r\n");
+                marked = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    close(&mut out, in_audio, &mut marked);
+    out
+}
+
 /// Rewrite an answer SDP's connection (`c=`) and origin (`o=`) address family to
 /// match the family of the gathered ICE candidates — IPv6-first (ADR-0042).
 ///

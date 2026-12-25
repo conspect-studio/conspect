@@ -107,6 +107,49 @@ and opens one Opus encoder per return only while a session hears it. An
 `Output(id)` session whose output declares `exclude` hears that return.
 Programme sessions are unchanged.
 
+**WebRTC programme outputs (`webrtc`, `whip_push`).** These outputs carry no
+AAC stage, so a return reaches them as Opus. For each such output that names a
+set, the run spawns one pump thread (`webrtc_return_audio`). The bake consumer
+hands it the same post-loudnorm return block, together with the block's
+first output-timeline frame, through a bounded `try_send` of 16 blocks. A full
+queue drops the block. The pump Opus-encodes the block and pushes
+`EgressMedia::Audio` samples onto that output's own egress sink, next to the
+video its runner pushes. As a result, `POST /api/v1/whep/{id}` and the WHIP
+push both carry the return.
+
+The RTP timestamp is the bus sample position, a pure function of the tick
+counter, plus the Opus PTS within a contiguous run. It therefore shares its
+origin with the video's 90 kHz stamps. After a dropped block, the encoder
+restarts at the next block's position instead of sliding.
+
+Measured sound-versus-picture offset (`webrtc_return_audio` test
+`a_sound_lands_on_its_timeline_frame_at_start_and_after_a_restart`): FFmpeg's
+libopus encoder returns packet PTS already shifted by its `initial_padding`
+(the first packet of a run is stamped -312 samples, 6.5 ms before the run's
+first frame). RTP carries no pre-skip, so a receiver plays the decoded
+lookahead from that earlier stamp and every sample lands on its own timeline
+frame. A tone onset is heard 2 samples (0.04 ms) after its frame at the start
+of a run and again after a gap restart: constant, never accumulating.
+
+A `webrtc` or
+`whip_push` output without `exclude` carries video only, and says so: the
+one source of truth for "this output sends audio" is its egress feed's
+`produces_audio` flag. It is declared when the pipeline is built (and again
+when program audio is enabled), before any WHEP or WHIP endpoint is served,
+from the same predicate the engine uses to spawn the pump: an exclusion set,
+program audio on, and an Opus encoder in the build. A viewer or push that
+negotiates before the engine starts therefore already gets live audio; the
+first Opus reaches it on that session when the pump starts. The flag is
+cleared only when that output's pump cannot start or its encoder fails, and
+set again when the encoder opens. A connected push is never torn down by the
+flag: it keeps its video (logged once) and picks the audio up at its next
+reconnect. The WHEP answer
+then answers a viewer's audio m-line `inactive` (mid and BUNDLE kept) and the
+WHIP push offer has no `m=audio`. That includes `mode = "program"` without
+`exclude`: plain WebRTC outputs carry no programme audio today (a tracked
+gap). NDI, AES67 and display
+outputs still refuse `exclude`, because they read the programme PCM directly.
+
 ## Invariants
 
 - #1: no new work on the output clock; the mix stays on the bake consumer,
@@ -126,7 +169,7 @@ Programme sessions are unchanged.
 A live config edit that adds or removes an `exclude` is a restart, like a new
 bit-rate stage. A `media_player` alias in `exclude` is resolved to its player
 channel at run start only. `webrtc`/`whip_push` programme outputs still carry
-no audio stream (unchanged; separate gap). A `WhepScope::Program` session
+no programme audio stream unless they declare `exclude` (separate gap). A `WhepScope::Program` session
 always hears the programme, never a return. The WHEP preview's picture is the
 programme canvas for every output scope (unchanged); only its audio is the
 return. The WHEP tests prove the tap and Opus boundary plus the provider's

@@ -12329,3 +12329,41 @@ fn a_return_output_never_carries_its_excluded_source_through_a_take() {
         "returned to its stage"
     );
 }
+
+/// #1070 follow-up (operator visibility): a return output that carries a
+/// source its mix-minus excludes is silent, and the readback says so
+/// (`audio_silenced: excluded:<id>`) instead of only `src:<id>`. A missing
+/// return bus is `no_return`. Leaving the excluded source clears it.
+#[test]
+fn a_silenced_return_output_reports_why() {
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
+    x.with_return = true;
+    x.r.set_audio_mix_minus(1, 0, vec!["bars".to_owned()]);
+    let mut t = x.run(0, 12);
+    let silenced = |x: &AudioHarness| x.h.snapshot().outputs[1].audio_silenced.clone();
+    assert_eq!(silenced(&x), None, "its return carries audio");
+    assert_eq!(x.h.snapshot().outputs[0].audio_silenced, None);
+
+    x.h.try_take(audio_only("to-bars", 1, bars_src())).unwrap();
+    let (o, next) = x.until(t, "to-bars", 60);
+    assert_eq!(o.outcome, TakeResult::Applied, "{o:?}");
+    t = x.run(next, 5);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "src:bars");
+    assert_eq!(silenced(&x).as_deref(), Some("excluded:bars"));
+
+    x.h.try_take(audio_only("to-program", 1, AudioChoice::Program))
+        .unwrap();
+    let (o, next) = x.until(t, "to-program", 60);
+    assert_eq!(o.outcome, TakeResult::Applied, "{o:?}");
+    t = x.run(next, 5);
+    assert_eq!(silenced(&x), None, "back on its return");
+
+    // The return bus goes missing: the output fails closed and says why.
+    x.with_return = false;
+    x.run(t, 3);
+    assert_eq!(silenced(&x).as_deref(), Some("no_return"));
+}
