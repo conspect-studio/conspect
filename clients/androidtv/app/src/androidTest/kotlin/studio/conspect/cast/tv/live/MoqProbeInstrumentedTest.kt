@@ -255,10 +255,14 @@ class MoqProbeInstrumentedTest {
             // The encoder's own timing, a second at a time: worst input-to-output latency and busy refusals.
             video.takeEncodeMaxMs()
             val perSecond = ArrayList<String>()
+            val busyPerSecond = ArrayList<Long>()
+            val busyAtLive = video.droppedBusy
             var busy0 = video.droppedBusy
             repeat(8) {
                 Thread.sleep(1_000)
-                perSecond += "${video.takeEncodeMaxMs()}ms/${video.droppedBusy - busy0}"
+                val busy = video.droppedBusy - busy0
+                perSecond += "${video.takeEncodeMaxMs()}ms/$busy"
+                busyPerSecond += busy
                 busy0 = video.droppedBusy
             }
             val lostLive = publisher.droppedWrite + (publisher.droppedOffline - offlineAtLive)
@@ -273,7 +277,15 @@ class MoqProbeInstrumentedTest {
             check(publisher.sentAudio >= 300) { "too few audio frames ${publisher.sentAudio}" }
             check(lostLive == 0L) { "units lost on a healthy live link: $lostLive" }
             check(publisher.legsStartingOnKey >= 1) { "no leg started on a keyframe" }
-            check(encLostLive <= 2) { "encoder dropped $encLostLive frames while live" }
+            // Ours vs the machine's. Frames the encoder could not take (no free input) are a shared-CI software
+            // encoder stalling; every other encoder drop (bad timestamp, wrong shape) is our fault and must be 0.
+            // A stall may cost frames in at most one second of the eight and at most a third of a second's frames
+            // in total; an encoder that is really too slow (or a regression that starves it) busies several seconds.
+            val busyLive = video.droppedBusy - busyAtLive
+            check(encLostLive - busyLive == 0L) { "encoder dropped ${encLostLive - busyLive} frames for a reason of ours" }
+            check(busyPerSecond.count { it > 0 } <= 1 && busyLive <= cfg.fps / 3) {
+                "encoder busy while live: $busyLive frames over ${busyPerSecond.count { it > 0 }} s (${perSecond.joinToString(" ")})"
+            }
         } finally {
             stop.set(true); feeder.join(2_000)
             publisher.stop()
