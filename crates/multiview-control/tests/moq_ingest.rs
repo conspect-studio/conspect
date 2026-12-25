@@ -1630,10 +1630,22 @@ async fn a_flooding_session_costs_another_nothing() {
     while counts(&seen) != sent && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let audio_seq: Vec<u64> = {
+        let seen = seen.lock().unwrap();
+        let mut pts: Vec<u64> = seen
+            .iter()
+            .filter(|(_, u)| u.kind == UnitKind::Audio)
+            .map(|(_, u)| u.pts_us / 100_000)
+            .collect();
+        pts.dedup();
+        pts
+    };
     assert_eq!(
         counts(&seen),
         sent,
-        "healthy units (video, audio) delivered"
+        "healthy units (video, audio) delivered; audio groups seen {audio_seq:?}, audio loss {:?}, video loss {:?}",
+        good_taken.status.loss(UnitKind::Audio).get(),
+        good_taken.status.loss(UnitKind::Video).get(),
     );
     let loss = good_taken.status.loss(UnitKind::Audio).get();
     assert_eq!(

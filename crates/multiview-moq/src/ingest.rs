@@ -3261,6 +3261,33 @@ mod tests {
 
     use super::*;
 
+    /// The first groups of a session arrive in any order (a burst of
+    /// groups written at once is as many parallel streams): until anything
+    /// was released, an earlier group is still wanted, not "too late".
+    #[test]
+    fn a_sequencer_starts_at_the_lowest_group_of_a_reordered_start() {
+        let held = Arc::new(tokio::sync::Semaphore::new(16));
+        let mut seq = Sequencer::new();
+        for s in [2u64, 0, 1] {
+            assert!(seq.wants(s), "group {s} at the start is wanted");
+            let pending = seq.entry(s).unwrap();
+            pending
+                .units
+                .push_back((s, Bytes::new(), held.clone().try_acquire_owned().unwrap()));
+            pending.ended = true;
+        }
+        let mut out = Vec::new();
+        let lost = seq.release(Duration::from_secs(1), |pts, _, gap| {
+            assert!(!gap);
+            out.push(pts);
+            true
+        });
+        assert_eq!(out, vec![0, 1, 2]);
+        assert_eq!(lost, Some((0, 0)));
+        // Once something was released, an earlier group is too late.
+        assert!(!seq.wants(1));
+    }
+
     fn hub() -> IngestHub {
         IngestHub::new(HashMap::from([(
             "cam".to_owned(),
