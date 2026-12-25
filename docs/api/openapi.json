@@ -28186,7 +28186,7 @@
               "integer",
               "null"
             ],
-            "description": "The session limit (whole-system principals only).",
+            "description": "Sampled GPU encoder ceiling, if the driver reported one. Not a cap.",
             "minimum": 0
           }
         }

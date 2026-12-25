@@ -552,22 +552,16 @@ impl OutputRouter {
             }
         }
         let needed = opens.len();
-        let adopted = adopts.len();
+        // An adopted linger is +0 encoders (ADR-0122): it does not open, and
+        // it is not charged against a per-caller count. The only clock-side
+        // bound is the open queue, which the unissued reservations share.
+        let _ = adopts;
         let fits = |router: &Self| {
             let (all, _) = router.set_reservations(&set.principal);
-            let total = router.dynamic.len() + router.opens.len() + all;
-            let held = router.principal_held(&set.principal);
-            total + needed <= router.cfg.max_encoders
-                && held + needed + adopted <= router.cfg.max_per_principal
-                && router.opens.len() + all + needed <= OPEN_QUEUE
+            router.opens.len() + all + needed <= OPEN_QUEUE
         };
-        // Closing lingers only makes room for new opens (an adopted key is
-        // itself a linger: closing it would not make room for adopting it).
-        while needed > 0 && !fits(self) {
-            if !self.close_oldest_linger(dispatcher, None) {
-                break;
-            }
-        }
+        // A full open queue is not freed by closing a linger (ADR-0122).
+        // The GPU check on the open thread is the encoder decision.
         if !fits(self) {
             self.refuse_unadmitted(&set, RefuseReason::Capacity, tick);
             return;
@@ -674,16 +668,8 @@ impl OutputRouter {
             // another principal's key moves it onto this principal's cap:
             // re-validated here (review B-1), the admission counted it.
             let unheld = self.subscribers(key) == 0;
-            let transfer = unheld
-                && principal != BOOT_PRINCIPAL
-                && self
-                    .dynamic
-                    .iter()
-                    .any(|d| d.key == key && d.principal != principal && !d.reformat);
-            if transfer && self.principal_held(principal) >= self.cfg.max_per_principal {
-                self.refuse_pending(index, tick, RefuseReason::Capacity, dispatcher);
-                return;
-            }
+            // Adopting an unheld foreign linger is +0 (ADR-0122). It does
+            // not need a free encoder and is not refused for a caller count.
             self.adopt_key(
                 key,
                 (unheld && principal != BOOT_PRINCIPAL).then_some(principal),
@@ -693,13 +679,9 @@ impl OutputRouter {
         }
         let reserved = self.sets.get(group).is_some_and(|s| s.reserved > 0);
         if !reserved {
-            // The admission found this key live; it closed meanwhile.
-            while !self.has_capacity(principal) {
-                if !self.close_oldest_linger(dispatcher, None) {
-                    break;
-                }
-            }
-            if !self.has_capacity(principal) {
+            // The admission found this key live; it closed meanwhile. The
+            // replacement still has to fit the open queue (ADR-0122).
+            if !self.has_capacity() {
                 self.refuse_pending(index, tick, RefuseReason::Capacity, dispatcher);
                 return;
             }

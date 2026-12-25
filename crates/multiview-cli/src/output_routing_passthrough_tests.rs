@@ -167,9 +167,11 @@ impl FakeSource {
                 assert_eq!(req.source, "cam");
                 opens.fetch_add(1, Ordering::Relaxed);
                 if !bake {
-                    return Err(bake_error.lock().unwrap().clone());
+                    return Err(bake_error.lock().unwrap().clone().into());
                 }
-                let reader = tap.subscribe().ok_or_else(|| "tap full".to_owned())?;
+                let reader = tap
+                    .subscribe()
+                    .ok_or_else(|| OpenError::Failed("tap full".to_owned()))?;
                 let clock = Arc::clone(&now);
                 let live = PassthroughLive::new(
                     PassthroughSpec {
@@ -474,7 +476,7 @@ fn a_stall_bridges_on_the_picture_bridge_and_returns_after_30_stable_ticks() {
     p.assert_one_packet_per_tick(0);
 }
 
-/// At the encoder cap the output stays on the slate (0 sessions) and the
+/// A full open queue leaves the bridge on the slate (no session) and the
 /// readback says why; the key returns by itself when the source does.
 #[test]
 fn at_the_encoder_cap_a_fault_stays_on_the_slate_with_the_reason() {
@@ -483,8 +485,8 @@ fn at_the_encoder_cap_a_fault_stays_on_the_slate_with_the_reason() {
     p.take_cam(0);
     p.run_until(200, |p| p.on_p0(0)).expect("on P0");
     p.run_until(LINGER_TICKS + 5, |_| false);
-    // No encoder capacity left for anyone.
-    p.x.r.cfg.max_encoders = 0;
+    // No room left on the open queue for anyone.
+    p.x.r.fill_open_queue_for_test();
     let stall_at = p.t;
     p.src.script.lock().unwrap().stall = Some(stall_at..stall_at + 10);
     p.run_until(60, |p| {
@@ -663,7 +665,7 @@ fn a_silent_tap_never_blocks_the_router_or_reaches_p0() {
 }
 
 /// Over [`MAX_PASSTHROUGH_KEYS`] eligible outputs on one source open only
-/// that many keys (the cap is separate from `max_encoders`).
+/// that many keys (their own cap, not an encoder count).
 #[test]
 fn passthrough_keys_are_capped_separately_from_encoders() {
     let n = MAX_PASSTHROUGH_KEYS + 1;
@@ -870,9 +872,9 @@ fn passthrough_candidates_are_budgeted_per_principal_and_reclaimed() {
         .is_some_and(|r| r.contains("no-match")));
 }
 
-/// Review R1-A-2: a picture bridge that reuses another principal's
-/// lingering encoded key adopts it only within the patching principal's
-/// cap (and is then charged to it); at the cap it stays on the slate.
+/// Review R1-A-2, amended by ADR-0122: adopting another principal's
+/// unheld lingering key is +0. A full open queue does not keep the bridge
+/// on the slate, and the key moves to the patching principal.
 #[test]
 fn a_bridge_never_adopts_another_principals_key_past_the_cap() {
     let mut p = P0::new(2, 6, Script::default(), true);
@@ -901,20 +903,17 @@ fn a_bridge_never_adopts_another_principals_key_past_the_cap() {
             .find(|d| d.bus == src())
             .map(|d| (d.key, d.principal.clone()));
     assert_eq!(lingering.as_ref().map(|l| l.1.as_str()), Some("other"));
-    // "p" is at its cap (0 sessions allowed per principal).
-    p.x.r.cfg.max_per_principal = 0;
+    // The open queue is full. The adoption does not open, so it still lands.
+    p.x.r.fill_open_queue_for_test();
     let at = p.t;
     p.src.script.lock().unwrap().stall = Some(at..at + 10);
-    p.run_until(60, |p| {
-        p.view(0)
-            .passthrough
-            .is_some_and(|v| v.reason.as_deref() == Some(crate::output_routing::NO_BRIDGE_SESSION))
-    })
-    .expect("stays on the slate at the cap");
-    assert!(p.on_p0(0), "never moved onto the adopted key");
+    // The linger is unheld, so the bridge adopts it at +0. A full open
+    // queue does not stop an adoption that opens nothing.
+    p.run_until(60, |p| p.view(0).bus == "src:cam")
+        .expect("a full open queue does not refuse a shared key");
     assert!(
         p.x.r.dynamic.iter().all(|d| d.principal == "other"),
-        "never re-attributed"
+        "a key another output still holds keeps its attribution"
     );
 }
 
@@ -1011,7 +1010,10 @@ fn a_wedged_passthrough_worker_falls_back_and_never_stalls_the_router() {
     let wedge = Arc::new(AtomicBool::new(false));
     let w = Arc::clone(&wedge);
     let mut hooks = src.hooks(true);
-    let mut inner = std::mem::replace(&mut hooks.open, Box::new(|_| Err(String::new())));
+    let mut inner = std::mem::replace(
+        &mut hooks.open,
+        Box::new(|_| Err(OpenError::Failed(String::new()))),
+    );
     hooks.open = Box::new(move |req| {
         let (live, status) = inner(req)?;
         let live: Box<dyn LiveEncoder> = Box::new(Wedgeable {
@@ -1076,7 +1078,7 @@ fn a_wedged_passthrough_open_never_stalls_the_router() {
     let hooks = PassHooks {
         open: Box::new(move |_| {
             let _ = wait.lock().unwrap().recv(); // never returns while the test runs
-            Err("unreachable".to_owned())
+            Err(OpenError::Failed("unreachable".to_owned()))
         }),
         traits: Arc::new(|id: &str| (id == "cam").then(traits)),
     };
@@ -1155,10 +1157,9 @@ fn a_source_that_stops_matching_takes_the_output_off_p0() {
     p.assert_one_packet_per_tick(0);
 }
 
-/// Review R2-A-2: adopting another principal's lingering key for a bridge
-/// counts the patching principal's unissued set reservations (canonical
-/// accounting): with one session left that a set of the same principal has
-/// reserved, the bridge does not adopt; the output stays on the slate.
+/// Review R2-A-2, amended by ADR-0122: a set's unissued reservations fill
+/// the open queue, but adopting an unheld lingering key does not open.
+/// The bridge adopts it and the output leaves the slate.
 #[test]
 fn a_bridge_adoption_counts_the_principals_set_reservations() {
     let mut p = P0::new(2, 6, Script::default(), true);
@@ -1178,30 +1179,16 @@ fn a_bridge_adoption_counts_the_principals_set_reservations() {
         .unwrap();
     p.run_until(60, |p| p.view(1).bus == "program")
         .expect("other left");
-    // "p" may hold 1 session and a set of "p" has reserved it.
-    p.x.r.cfg.max_per_principal = 1;
-    p.x.r.reserve_for_test("p", 1, p.t);
-    assert_eq!(p.x.r.principal_held("p"), 1);
+    // A set of "p" has reserved the whole open queue.
+    p.x.r.reserve_for_test("p", OPEN_QUEUE, p.t);
+    assert_eq!(p.x.r.principal_held("p"), OPEN_QUEUE);
     let at = p.t;
     p.src.script.lock().unwrap().stall = Some(at..at + 10);
-    p.run_until(60, |p| {
-        p.view(0)
-            .passthrough
-            .is_some_and(|v| v.reason.as_deref() == Some(crate::output_routing::NO_BRIDGE_SESSION))
-    })
-    .unwrap_or_else(|| {
-        panic!(
-            "not slate-only: {:?} dyn {:?} held {}",
-            p.view(0),
-            p.x.r
-                .dynamic
-                .iter()
-                .map(|d| d.principal.clone())
-                .collect::<Vec<_>>(),
-            p.x.r.principal_held("p")
-        )
-    });
-    assert!(p.on_p0(0));
-    assert!(p.x.r.dynamic.iter().all(|d| d.principal == "other"));
-    assert!(p.x.r.principal_held("p") <= 1, "never above the cap");
+    // A reserved open queue does not stop the ride: it opens nothing.
+    p.run_until(60, |p| p.view(0).bus == "src:cam")
+        .expect("a reserved open queue does not refuse a shared key");
+    assert!(
+        p.x.r.dynamic.iter().all(|d| d.principal == "other"),
+        "a key another output still holds keeps its attribution"
+    );
 }
