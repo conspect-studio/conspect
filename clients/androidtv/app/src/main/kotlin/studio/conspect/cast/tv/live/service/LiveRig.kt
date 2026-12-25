@@ -26,7 +26,7 @@ internal interface VideoSource {
     /** Clock of the frame timestamps (camera SENSOR_INFO_TIMESTAMP_SOURCE: REALTIME is BOOTTIME). */
     val domain: PublishClock.Domain
     /** Start delivering frames into [encoder]; [failed] restarts this source only. */
-    fun start(encoder: LiveVideoEncoder, cfg: LiveVideoConfig, failed: (Exception) -> Unit)
+    fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit)
     fun stop()
 }
 
@@ -73,7 +73,35 @@ internal class LiveRig(
     private val renewSession: ((done: (RenewOutcome, PersonReason?) -> Unit) -> Unit)? = null,
     /** The return leg for an intent with the return on; null: no return output for this source (none is faked). */
     private val returnFor: ((onChanged: () -> Unit) -> ReturnLeg?)? = null,
+    /** The ISO take for an intent with the ISO on (#1070 (b)); null: this rig records none. */
+    private val isoFor: IsoTakeFactory? = null,
 ) : MediaRig {
+    /** Opens the store reservation and the recorder for one take; [IsoTake.close] publishes it. */
+    internal fun interface IsoTakeFactory {
+        /** Called on the rig thread; [ready] gets the take (or null, with the reason in [failed]) on any thread. */
+        fun open(microphone: Boolean, cfg: LiveVideoConfig, stamp: (Long) -> Long?, ready: (IsoTake?) -> Unit, failed: (String) -> Unit)
+    }
+    internal interface IsoTake {
+        fun frame(image: android.media.Image)
+        fun frameFilled(ns: Long, fill: (Array<android.media.Image.Plane>) -> Unit)
+        fun pcm(block: ShortArray, us: Long)
+        /** Blocking: closes the file and publishes it. Called off the rig thread. */
+        fun close(clean: Boolean)
+        val framesDropped: Long
+        val bytes: Long
+    }
+    @Volatile private var iso: IsoTake? = null
+    /** The ISO is recording now (REC on the screen). */
+    val isoRecording: Boolean get() = iso != null
+    /** Why the ISO could not start or stopped early, in plain words, or null. */
+    @Volatile var isoProblem: String? = null
+        private set
+    /**
+     * ISO capture: the camera runs at this size while the ISO records, and live encodes from the same frames at its
+     * own (step) size. 1280x720 at [IsoCapacity.VIDEO_BITS] (5 Mb/s, twice live's full rate): the size every Camera2
+     * device lists for a YUV stream next to a preview, and what the standalone ISO records. 1080p is a later step.
+     */
+    private val isoCfg = LiveVideoConfig(1280, 720, cfg.fps, studio.conspect.cast.tv.iso.IsoCapacity.VIDEO_BITS)
     private var returnLeg: ReturnLeg? = null
     /** The return is playing: the screen shows the PiP and "Return on" as active only then. */
     val returnPlaying: Boolean get() = returnLeg?.playing == true
@@ -137,7 +165,9 @@ internal class LiveRig(
         val wantAudio = intent.mic && audio != null
         lastIntent = intent
         startPublisher(wantVideo, wantAudio)
-        if (wantVideo) startVideo()
+        if (intent.iso && video != null && isoFor != null) startIso(intent.mic && audio != null) {
+            if (wantVideo) startVideo()
+        } else if (wantVideo) startVideo()
         if (wantAudio) startAudio()
         if (intent.returnOn) startReturn()
     }.let {}
@@ -207,16 +237,41 @@ internal class LiveRig(
         old?.stop()
     }
 
+    /**
+     * The camera. Live and the ISO share it (one Camera2 session, the camera gate held once): with the ISO on, the
+     * camera captures at the ISO size, every frame goes to the ISO encoder, and the live encoder takes the same frame
+     * at its own (step) size. A live step down rebuilds only the live encoder, and the camera keeps running.
+     */
+    private var cameraOn = false
+    private val fanOut = object : studio.conspect.cast.tv.live.media.FrameSink {
+        override fun offer(image: android.media.Image, active: () -> Boolean): Boolean {
+            iso?.frame(image)
+            return venc?.offer(image, active) ?: false
+        }
+        override fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long, fill: (Array<android.media.Image.Plane>) -> Unit): Boolean {
+            iso?.frameFilled(timestampNs, fill)
+            return venc?.offerFilled(timestampNs, active, waitMs, fill) ?: false
+        }
+    }
+
+    private fun liveVideoWanted() = running && video != null && step != DeviceStep.AUDIO_ONLY &&
+        encoding?.let { it.video == null } != true && lastIntent?.camera == true
+
     private fun startVideo() {
-        if (!running || video == null || step == DeviceStep.AUDIO_ONLY || encoding?.let { it.video == null } == true) return
-        val c = configFor(step)
-        val clk = checkNotNull(clock)
-        val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
-        val domain = video.domain
-        val enc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, domain)) }, { u: EncodedUnit -> publisher?.video(u) }) { e -> h.post { videoFailed(e) } }
-        venc = enc
-        video.start(enc, c) { e -> h.post { videoFailed(e) } }
-        vRestart.started(nowMs())
+        if (!running || video == null) return
+        if (liveVideoWanted()) {
+            val c = configFor(step)
+            val clk = checkNotNull(clock)
+            val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
+            val domain = video.domain
+            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, domain)) }, { u: EncodedUnit -> publisher?.video(u) }) { e -> h.post { videoFailed(e) } }
+        }
+        if ((venc != null || iso != null) && !cameraOn) {
+            cameraOn = true
+            // Without an ISO the camera runs at the live encoder's own size (a step down saves the camera's power too).
+            video.start(fanOut, if (iso != null) isoCfg else configFor(step)) { e -> h.post { videoFailed(e) } }
+            vRestart.started(nowMs())
+        }
     }
 
     /** The last camera or mic failure, in plain words ([SourceFailure]). Cleared when media is sent. */
@@ -225,13 +280,20 @@ internal class LiveRig(
 
     private fun videoFailed(e: Exception) {
         failure = SourceFailure.camera(e)
-        stopVideo()
+        stopCamera()
+        venc?.release(); venc = null
         h.postDelayed(::startVideo, vRestart.failed(nowMs()))
     }
 
+    /** Live video only: the camera stays on while the ISO records. */
     private fun stopVideo() {
-        runCatching { video?.stop() }
+        if (iso == null) stopCamera()
         venc?.release(); venc = null
+    }
+
+    private fun stopCamera() {
+        if (cameraOn) runCatching { video?.stop() }
+        cameraOn = false
     }
 
     private fun startAudio() {
@@ -245,7 +307,12 @@ internal class LiveRig(
         aenc = enc
         audio.start({ pcm, ns ->
             val us = clk.toUs(ns, PublishClock.Domain.MONOTONIC)
-            if (us >= 0) enc.push(if (micGate) pcm else ShortArray(pcm.size), us)
+            if (us >= 0) {
+                // The ISO keeps the real mic while live is muted ("Muted for live · still recording to ISO"). During
+                // a phone call it records silence (a call is not the person's to record), never a hole.
+                iso?.pcm(if (inCallForIso) ShortArray(pcm.size) else pcm, us)
+                if (lastIntent?.mic == true) enc.push(if (micGate) pcm else ShortArray(pcm.size), us)
+            }
         }) { e -> h.post { audioFailed(e) } }
         aRestart.started(nowMs())
     }
@@ -259,6 +326,28 @@ internal class LiveRig(
 
     /** Muted or in a call: silence keeps the audio track continuous, so nothing re-negotiates when it comes back. */
     override fun micLive(on: Boolean) { micGate = on }
+
+    /** In a call the ISO records silence too (the person's call is not theirs to record). */
+    @Volatile private var inCallForIso = false
+    override fun callActive(on: Boolean) { inCallForIso = on }
+
+    /** Rig thread. Reserve, open, then [then] (the camera starts at the ISO size once the take is ready). */
+    private fun startIso(microphone: Boolean, then: () -> Unit) {
+        val factory = isoFor ?: return then()
+        val clk = checkNotNull(clock)
+        val track = clk.Track()
+        val domain = checkNotNull(video).domain
+        // One stamp track per encoder: the ISO's frames are stamped on the session clock like live's, so the file and
+        // the live picture share one time base.
+        val stamp: (Long) -> Long? = { ns -> track.stamp(clk.toUs(ns, domain)) }
+        factory.open(microphone, isoCfg, stamp, { take ->
+            h.post {
+                if (take != null && running) { iso = take; isoProblem = null }
+                else take?.let { t -> Thread { t.close(clean = false) }.start() }
+                then(); onChanged()
+            }
+        }) { why -> h.post { isoProblem = why; then(); onChanged() } }
+    }
 
     override fun cue(cue: LiveCue) { onChanged() }
 
@@ -296,20 +385,42 @@ internal class LiveRig(
 
     private fun even(v: Int) = maxOf(160, v - v % 2)
 
+    /**
+     * Live only: the publisher, the live encoders and the return stop. With the ISO recording, the camera and mic
+     * keep feeding it (rule: held states and a live stop end only live sending; the ISO continues).
+     */
     override fun stopLive() = h.post {
-        running = false
-        h.removeCallbacksAndMessages(null)
-        stopVideo()
-        runCatching { audio?.stop() }; aenc?.release(); aenc = null
         publisher?.stop(); publisher = null
         returnLeg?.stop(); returnLeg = null
+        venc?.release(); venc = null
         view = null
+        if (iso == null) stopAll() else { lastIntent = lastIntent?.copy(camera = false, mic = false); aenc?.release(); aenc = null }
     }.let {}
 
-    /** The ISO is recorded by the ISO pipeline, not this rig. */
-    override fun stopIso() {}
+    private fun stopAll() {
+        running = false
+        h.removeCallbacksAndMessages(null)
+        stopCamera()
+        runCatching { audio?.stop() }; aenc?.release(); aenc = null
+    }
 
-    override fun release() { stopLive(); h.post { thread.quitSafely() } }
+    /** Closes the ISO file (moov written) and publishes it; live, if still sending, is untouched. */
+    override fun stopIso() = h.post {
+        val take = iso ?: return@post
+        iso = null
+        // Closing blocks for the encoders to drain: never on the rig or camera thread.
+        Thread({ take.close(clean = true); h.post { onChanged() } }, "rig-iso-close").start()
+        if (publisher == null) stopAll()
+        else if (venc == null) stopCamera()
+        else if (cameraOn) { stopCamera(); startVideo() } // back to the live size
+        onChanged()
+    }.let {}
+
+    override fun release() {
+        stopLive()
+        // A release while recording (the service is going away) closes the file as interrupted, never abandoned open.
+        h.post { iso?.let { t -> iso = null; t.close(clean = false) }; stopAll(); thread.quitSafely() }
+    }
 }
 
 /** A source failure as the person reads it (lead, design gate 2: a start that fails says what failed). Pure. */

@@ -51,7 +51,8 @@ internal object ConnectedRig {
         // The base URL is read at each call: a renewal may land on the engine's new address.
         val leases = EnginePublishLeases(HttpsEngineHttp(null), destination.engineBaseUrl, destination.sourceId,
             destination.sessionToken, System::currentTimeMillis)
-        val camera = if (intent.camera) backCamera(context)?.let { CameraVideoSource(context, it) } else null
+        val cameraId = backCamera(context)
+        val camera = if (intent.camera || intent.iso) cameraId?.let { CameraVideoSource(context, it) } else null
         val mic = if (intent.mic) MicAudioSource(context) else null
         LiveRig(camera, mic, cfg, { v, a, asc, key, onView ->
             MoqPublisher(leases, destination.tls, wantVideo = v, wantAudio = a, videoHint = cfg.width to cfg.height,
@@ -62,7 +63,7 @@ internal object ConnectedRig {
         } }, returnFor = destination.returnOutputId?.let { out -> { changed2 ->
             MoqReturnLeg(context, EnginePlayLeases(HttpsEngineHttp(null), destination.engineBaseUrl(), out, destination.sessionToken,
                 System::currentTimeMillis), destination.tls, changed2)
-        } }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
+        } }, isoFor = cameraId?.let { RigIso(context, it) }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
 
     private fun backCamera(context: Context): String? = runCatching {

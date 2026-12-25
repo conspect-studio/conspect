@@ -336,7 +336,7 @@ class LiveService : Service() {
             val mode = am?.mode ?: android.media.AudioManager.MODE_NORMAL
             val call = mode == android.media.AudioManager.MODE_IN_CALL || mode == android.media.AudioManager.MODE_IN_COMMUNICATION ||
                 mode == android.media.AudioManager.MODE_RINGTONE
-            if (call != controller.inCall) apply(controller.on(if (call) LiveEvent.CallStarted else LiveEvent.CallEnded))
+            if (call != controller.inCall) { rig?.callActive(call); apply(controller.on(if (call) LiveEvent.CallStarted else LiveEvent.CallEnded)) }
             val load = (rig as? LiveRig)?.takeVideoLoad()
             val facts = deviceFacts().copy(encoder = load?.let { (busy, offered) -> encoderLoad.second(busy, offered, lastStep) }
                 ?: encoderLoad.floor)
@@ -459,6 +459,8 @@ internal interface MediaRig {
     /** Why the camera or mic could not start, in plain words, or null (shown when a start never sent). */
     val failure: String? get() = null
     fun micLive(on: Boolean)
+    /** A phone call holds the mic: the ISO records silence meanwhile. */
+    fun callActive(on: Boolean) {}
     fun cue(cue: LiveCue)
     fun networkChanged()
     /** The default network is gone (onLost). */

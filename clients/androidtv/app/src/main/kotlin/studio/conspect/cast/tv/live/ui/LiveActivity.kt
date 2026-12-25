@@ -376,7 +376,8 @@ class LiveActivity : Activity() {
             else -> previewCamera.problem
         }
         return ScreenFacts(phase, camera = r?.intent?.camera ?: true, micWanted = r?.intent?.mic ?: wantMic,
-            muted = c?.muted == true, inCall = c?.inCall == true, iso = r?.iso ?: false,
+            // REC only while the rig's file is really being written (a take that could not start shows no timer).
+            muted = c?.muted == true, inCall = c?.inCall == true, iso = (r?.iso ?: false) && (rig?.isoRecording ?: true),
             returnOn = r?.intent?.returnOn ?: returnOn, readiness = rows, ended = if (r == null) ended else null,
             fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
             sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown")

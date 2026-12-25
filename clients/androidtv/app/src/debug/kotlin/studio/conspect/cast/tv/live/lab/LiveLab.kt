@@ -163,14 +163,14 @@ class LiveLabInstaller : ContentProvider() {
         override val domain = PublishClock.Domain.MONOTONIC
         private val stop = AtomicBoolean()
         private var t: Thread? = null
-        override fun start(encoder: LiveVideoEncoder, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
+        override fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
             stop.set(false)
             t = Thread {
                 var frame = 0
                 val period = 1_000_000_000L / cfg.fps
                 val start = System.nanoTime()
                 while (!stop.get()) {
-                    encoder.offerFilled(start + frame * period, { !stop.get() }) { planes ->
+                    encoder.offerFilled(start + frame * period, { !stop.get() }, 500L / cfg.fps) { planes ->
                         val y = planes[0]; val b = y.buffer
                         for (row in 0 until cfg.height step 8) for (col in 0 until cfg.width step 8) {
                             val i = row * y.rowStride + col * y.pixelStride

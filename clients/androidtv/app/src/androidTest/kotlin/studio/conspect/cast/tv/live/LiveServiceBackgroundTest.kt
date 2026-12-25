@@ -51,14 +51,14 @@ class LiveServiceBackgroundTest {
         override val domain = PublishClock.Domain.MONOTONIC
         private val stop = AtomicBoolean()
         private var t: Thread? = null
-        override fun start(encoder: LiveVideoEncoder, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
+        override fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
             stop.set(false)
             t = Thread {
                 var frame = 0
                 val period = 1_000_000_000L / cfg.fps
                 val start = System.nanoTime()
                 while (!stop.get()) {
-                    encoder.offerFilled(start + frame * period, { !stop.get() }) { planes ->
+                    encoder.offerFilled(start + frame * period, { !stop.get() }, 500L / cfg.fps) { planes ->
                         val y = planes[0]; val b = y.buffer
                         for (row in 0 until cfg.height step 8) for (col in 0 until cfg.width step 8) {
                             val i = row * y.rowStride + col * y.pixelStride
@@ -168,5 +168,85 @@ class LiveServiceBackgroundTest {
         ctx.startService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_STOP_CONFIRMED))
         Thread.sleep(1_500)
         LiveService.rigFactory = null
+    }
+
+    /** Fresh probe tickets the host forwards into the app's files (as MoqProbeInstrumentedTest.RefillLeases). */
+    private class RefillPlayLeases(private val file: java.io.File, private val base: String) : LeaseSource {
+        private val used = HashSet<String>()
+        override fun acquire(): Lease {
+            val q = runCatching { file.readLines() }.getOrDefault(emptyList()).map { it.substringAfter(' ') }
+                .lastOrNull { it.isNotBlank() && it !in used }
+                ?: throw studio.conspect.cast.tv.live.session.LeaseRefused(studio.conspect.cast.tv.live.session.LegFailure.Busy(503))
+            used += q
+            return Lease("refill-${used.size}", 1, "$base?$q", "media", 48_000, SystemClock.elapsedRealtime(), "audio", "video")
+        }
+        override fun release(lease: Lease) {}
+    }
+
+    /**
+     * Probe-based combined round (lead, #1070): the real service sends to the receiver, the return plays the probe's
+     * output, and the rig records the ISO (its own encoders, the app's ISO store) at the same time; the host cuts the
+     * network for 15 s in the middle. Reports per second (sent, return audio, ISO bytes); the host pulls the ISO file
+     * and checks it frame-complete across the cut. Probe-based: the return is the probe's stream, not an engine
+     * mix-minus.
+     */
+    @Test fun sendsPlaysAndRecordsThroughACut() {
+        assumeTrue(args.getString("moqProbe") == "ci-avd" && args.getString("moqMode") == "combined")
+        val seconds = checkNotNull(args.getString("moqSeconds")).toInt()
+        val fp = checkNotNull(args.getString("moqFingerprint"))
+        val tls = MoqTls(listOf(fp))
+        val leases = EnginePublishLeases(HttpsEngineHttp(PinnedTls.factory(fp)), checkNotNull(args.getString("moqReceiver")),
+            checkNotNull(args.getString("moqSource")), { checkNotNull(args.getString("moqToken")) }, System::currentTimeMillis)
+        val ctx = instrumentation.targetContext
+        val playBase = "https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/"
+        val playLeases = RefillPlayLeases(java.io.File(ctx.filesDir, "moq-refill.txt"), playBase)
+        var publisher: MoqPublisher? = null
+        var rig: LiveRig? = null
+        var ret: studio.conspect.cast.tv.live.service.MoqReturnLeg? = null
+        LiveService.rigFactory = { c, _, changed ->
+            LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
+                MoqPublisher(leases, tls, wantVideo = v, wantAudio = a, videoHint = 640 to 360, audioConfig = asc,
+                    quality = null, requestKeyframe = key, applyQuality = {}, onView = onView,
+                    timeline = { report("moq_combined_leg", it) }).also { publisher = it }
+            }, changed, returnFor = { ch -> studio.conspect.cast.tv.live.service.MoqReturnLeg(c, playLeases, tls, ch).also { ret = it } },
+                isoFor = studio.conspect.cast.tv.live.service.RigIso(c, "0")).also { rig = it }
+        }
+        val intent = LiveIntent("probe", "android-combined", camera = true, mic = true, iso = true, returnOn = true,
+            startedAtMs = System.currentTimeMillis())
+        instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_WAKEUP").close()
+        instrumentation.uiAutomation.executeShellCommand("wm dismiss-keyguard").close()
+        val shell = instrumentation.startActivitySync(Intent(ctx, studio.conspect.cast.tv.link.ShellActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        instrumentation.waitForIdleSync()
+        ctx.startForegroundService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_START)
+            .putExtra(LiveService.EXTRA_INTENT, intent.toJson()))
+        report("moq_combined", "started")
+        Thread.sleep(2_000)
+        shell.finish()
+        val end = SystemClock.elapsedRealtime() + seconds * 1_000L
+        var lastV = 0L; var lastA = 0L; var lastFrames = 0L
+        while (SystemClock.elapsedRealtime() < end) {
+            Thread.sleep(1_000)
+            val p = publisher; val pl = ret?.player_
+            val v = p?.sentVideo ?: 0; val a = p?.sentAudio ?: 0
+            val played = pl?.audioPlayedFrames ?: 0
+            report("moq_combined_tick", "unix_ms=${System.currentTimeMillis()},video=${v - lastV},audio=${a - lastA}," +
+                "sending=${rig?.sending},return_playing=${rig?.returnPlaying},return_frames=${played - lastFrames}," +
+                "iso=${rig?.isoRecording},iso_problem=${rig?.isoProblem?.replace(' ', '_')}")
+            lastV = v; lastA = a; lastFrames = played
+        }
+        report("moq_combined_return", ret?.player_?.let { "silent_ms=${it.audioSilentMs},${it.renewalReport()}" } ?: "none")
+        // Stop the ISO first (the file is closed and published), then live.
+        ctx.startService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_STOP_ISO))
+        Thread.sleep(5_000)
+        ctx.startService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_STOP_CONFIRMED))
+        Thread.sleep(1_500)
+        LiveService.rigFactory = null
+        // The take, for the host to pull (no_backup/iso-clips/<id>/<status>): the newest complete one.
+        // Only a published take counts (mic-complete.mp4); an incomplete one reports its name for the evidence.
+        val takes = java.io.File(ctx.noBackupFilesDir, "iso-clips").listFiles().orEmpty().flatMap { d -> d.listFiles().orEmpty().toList() }
+        val clip = takes.filter { it.name.endsWith("-complete.mp4") }.maxByOrNull { it.lastModified() }
+        report("moq_combined_iso", clip?.let { "path=no_backup/iso-clips/${it.parentFile?.name}/${it.name},bytes=${it.length()}" }
+            ?: "none:${takes.joinToString("+") { it.name }}")
     }
 }

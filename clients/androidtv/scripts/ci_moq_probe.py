@@ -24,6 +24,7 @@ import ci_capture as cc
 import ci_capture_shell as cs
 import ci_iso_phone as iso
 import emulator_smoke as es
+import inspect_iso
 
 TEST_CLASS = es.APP_ID + '.live.MoqProbeInstrumentedTest'
 AVD = 'conspect-moq-probe-ci'
@@ -103,7 +104,7 @@ def ffprobe_frames(path: Path, stream: str) -> int:
 def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subprocess.Popen, str, list[str], Path]:
     tickets, dump, log = work / 'tickets.txt', work / 'dump', work / 'probe.log'
     dump.mkdir()
-    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='1800', MOQ_INTEROP_TICKETS='6', MOQ_INTEROP_REFILL_SECS=str(REFILL_S),
+    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='3600', MOQ_INTEROP_TICKETS='6', MOQ_INTEROP_REFILL_SECS=str(REFILL_S),
                MOQ_INTEROP_DUMP=str(dump))
     proc = subprocess.Popen([str(binary), str(h264), str(tickets), str(aac)], stdout=log.open('w'),
                             stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -122,7 +123,7 @@ def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subpro
 
 
 BG_CLASS = 'studio.conspect.cast.tv.live.LiveServiceBackgroundTest'
-BG_MODES = ('background',)
+BG_MODES = ('background', 'combined')
 TEST_METHODS = {'play': 'playsProbeOutput', 'publish': 'publishesToProbe', 'renew': 'renewsPlaybackLeasesWithoutGaps'}
 # The probe mints one fresh ticket this often (scripts/patches/moq-interop-refill.patch), for the renewal leg: a ticket
 # is at most ~10 s old when taken (8 s + forwarding), and about 8 stay admitted at once (the runtime cap is 16).
@@ -468,7 +469,8 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: '
     an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
     # One method per run, so "OK (1 test)" is that leg's own result (run bb9a7505: the play leg passed, but the class
     # run also counted the skipped publish test as "OK (2 tests)").
-    test = BG_CLASS if mode in BG_MODES else TEST_CLASS + '#' + TEST_METHODS[mode]
+    test = (BG_CLASS + '#sendsPlaysAndRecordsThroughACut' if mode == 'combined' else BG_CLASS) if mode in BG_MODES \
+        else TEST_CLASS + '#' + TEST_METHODS[mode]
     args = ['am', 'instrument', '-w', '-r', '-e', 'class', test,
             '-e', 'moqProbe', 'ci-avd',
             '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
@@ -476,6 +478,8 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: '
         args += ['-e', 'moqTickets', ','.join(tickets)]
     if mode == 'background':
         args += ['-e', 'moqSeconds', str(bg_seconds(bg_events()))]
+    if mode == 'combined':
+        args += ['-e', 'moqSeconds', str(COMBINED_S)]
     if receiver is not None:
         args += ['-e', 'moqReceiver', receiver.base(), '-e', 'moqSource', RECEIVER_SOURCE, '-e', 'moqToken', receiver.token]
     args.append(f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner')
@@ -488,7 +492,8 @@ def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: lis
     # Each query is a single-use ticket; no ticket is ever logged by this script.
     # The background leg runs for its whole event script; the others finish within minutes.
     # play: three variants, the 3 s check and the 60 s steady window.
-    timeout = (bg_seconds(bg_events()) + 240 if mode == 'background' else RENEW_TIMEOUT_S if mode == 'renew' else 300)
+    timeout = (bg_seconds(bg_events()) + 240 if mode == 'background' else RENEW_TIMEOUT_S if mode == 'renew'
+               else COMBINED_S + 240 if mode == 'combined' else 300)
     return device.shell(*instrument_args(mode, fingerprint, tickets, receiver), timeout=timeout)
 
 
@@ -1096,6 +1101,108 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
         probe.stop()
 
 
+# Combined round (lead, #1070): sending + return playing + ISO recording at once, with a 15 s network cut.
+COMBINED_S = 150
+COMBINED_CUT_AT_S, COMBINED_CUT_S = 60, 15
+
+
+def combined_events() -> list:
+    return [(COMBINED_CUT_AT_S, 'network-off', [['cmd', 'connectivity', 'airplane-mode', 'enable']]),
+            (COMBINED_CUT_AT_S + COMBINED_CUT_S, 'network-on', [['cmd', 'connectivity', 'airplane-mode', 'disable']])]
+
+
+def combined_ticks(out: str) -> list[dict]:
+    rows = []
+    for m in re.finditer(r'moq_combined_tick=([^\r\n]*)', out):
+        rows.append({k: v for k, v in (f.split('=', 1) for f in m.group(1).split(',') if '=' in f)})
+    return rows
+
+
+def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv_rows) -> dict:
+    """Pure. Return playing and ISO recording through the cut, judged from the per-second ticks around the event
+    wall clock; the ISO file must be frame-complete (no >100 ms picture gap, no regression, strict decode)."""
+    ticks = combined_ticks(out)
+    off = next((e['unix_ms'] for e in events if e['event'] == 'network-off'), None)
+    on = next((e['unix_ms'] for e in events if e['event'] == 'network-on'), None)
+    def window(t):
+        ms = int(t.get('unix_ms', 0))
+        return 'before' if off is None or ms < off else 'cut' if on is None or ms < on else 'after'
+    by = {'before': [], 'cut': [], 'after': []}
+    for t in ticks:
+        by[window(t)].append(t)
+    after = by['after']
+    # Recovery: the first second after network-on with sent video and return audio again.
+    sent_back = next((i for i, t in enumerate(after) if int(t.get('video', 0)) > 0), None)
+    return_back = next((i for i, t in enumerate(after) if int(t.get('return_frames', 0)) > 0), None)
+    iso_on = [t.get('iso') == 'true' for t in ticks if t.get('iso') is not None]
+    bad = []
+    if not ticks:
+        bad.append('no ticks')
+    if any(not x for x in iso_on[3:]):
+        bad.append('ISO not recording for a whole second after start')
+    if not by['before'] or not any(int(t.get('return_frames', 0)) > 0 for t in by['before']):
+        bad.append('return never played before the cut')
+    if sent_back is None:
+        bad.append('sending never resumed after the cut')
+    if return_back is None:
+        bad.append('return never resumed after the cut')
+    if iso_result is None:
+        bad.append('no ISO file')
+    else:
+        for k in ('gaps_over_100ms', 'regressions', 'repeats'):
+            if iso_result.get(k):
+                bad.append(f'ISO {k}={iso_result[k]}')
+        if iso_result.get('video_packet_order_violations'):
+            bad.append(f"ISO packet order violations={iso_result['video_packet_order_violations']}")
+        if iso_result.get('audio_coverage_ok') is False:
+            bad.append('ISO audio coverage')
+    return dict(ticks=len(ticks), cut_ticks=len(by['cut']), send_back_after_s=sent_back, return_back_after_s=return_back,
+                iso=iso_result, receiver=recv_rows, ok=not bad, failures=bad)
+
+
+def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Path, run_instrument=None) -> dict:
+    """Probe-based (the return is the probe's stream, not an engine mix-minus): the real receiver takes the send."""
+    run_instrument = run_instrument or instrument
+    for perm in ('CAMERA', 'RECORD_AUDIO', 'POST_NOTIFICATIONS'):
+        device.raw('shell', 'pm', 'grant', es.APP_ID, 'android.permission.' + perm, timeout=30)
+    result: dict = {}
+    with RefillForwarder(device, probe_port_refill):
+        worker = threading.Thread(target=lambda: result.setdefault(
+            'out', run_instrument(device, 'combined', receiver.fingerprint, [], receiver)), daemon=True)
+        began = time.monotonic()
+        worker.start()
+        done = []
+        for at, label, cmds in combined_events():
+            time.sleep(max(0.0, at - (time.monotonic() - began)))
+            codes = [device.raw('shell', *c, timeout=30).returncode for c in cmds]
+            done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000)))
+        worker.join(timeout=COMBINED_S + 240)
+    out = result.get('out', '')
+    (logs / 'combined-instrumentation.log').write_text(redact(out))
+    iso_result = None
+    m = re.search(r'moq_combined_iso=path=([A-Za-z0-9_./-]+\.mp4),bytes=(\d+)', out)
+    if m and '..' not in m.group(1):
+        data = device.checked('exec-out', 'run-as', es.APP_ID, 'cat', m.group(1), timeout=120)
+        clip = work / 'combined-iso.mp4'
+        clip.write_bytes(data)
+        try:
+            iso_result = inspect_iso.inspect(clip, True, require_ordered_video=True)
+        except ValueError as exc:
+            iso_result = dict(error=str(exc), gaps_over_100ms=None)
+            iso_result['regressions'] = 'strict decode failed'
+        iso_result['bytes'] = len(data)
+    recv = receiver_seconds(receiver.text())
+    rows = event_gaps(recv, [d for d in done if d['event'] == 'network-off'], window_s=60) if recv else None
+    v = combined_verdict(out, done, iso_result, rows)
+    v['return'] = (re.search(r'moq_combined_return=([^\r\n]*)', out) or [None, None])[1]
+    print('combined: ' + json.dumps({k: v[k] for k in v if k != 'iso'}), file=sys.stderr)
+    print('combined iso: ' + json.dumps(iso_result), file=sys.stderr)
+    (logs / 'combined.json').write_text(json.dumps(v, indent=1, default=str))
+    if not v['ok'] or 'OK (1 test)' not in out:
+        raise cc.fail('combined round: ' + '; '.join(v['failures'] or ['instrumentation did not pass']))
+    return v
+
+
 def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dict:
     """The background leg against the real receiver when one is built, else against the probe. The live-screen
     screenshots run first and on their own (lead: one failing leg must never hide them); evidence only."""
@@ -1103,7 +1210,19 @@ def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dic
         return run_background(device, fingerprint, logs, receiver_text=probe.text)
     receiver.start(work)
     screens_first(device, receiver, logs)
-    return run_background(device, fingerprint, logs, receiver=receiver)
+    # The combined round runs whatever the background leg does, and both are reported.
+    failures, bg = [], None
+    try:
+        bg = run_background(device, fingerprint, logs, receiver=receiver)
+    except es.Fail as exc:
+        failures.append(f'background: {exc}')
+    try:
+        bg = dict(bg or {}, combined=run_combined(device, receiver, logs, work / 'tickets.txt.refill', work))
+    except es.Fail as exc:
+        failures.append(f'combined: {exc}')
+    if failures:
+        raise cc.fail('; '.join(failures))
+    return bg
 
 
 def screens_first(device, receiver, logs: Path) -> dict:

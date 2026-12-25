@@ -153,7 +153,7 @@ internal class CameraVideoSource(private val context: Context, private val camer
     private val active = AtomicBoolean()
 
     @SuppressLint("MissingPermission") // checked just below; a revoked grant fails the open, which goes to failed
-    override fun start(encoder: LiveVideoEncoder, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
+    override fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
         if (context.checkSelfPermission(CAMERA) != PERMISSION_GRANTED) { failed(SecurityException("camera")); return }
         if (!cameraGate.acquire(token)) { failed(IllegalStateException("camera busy")); return }
         active.set(true)

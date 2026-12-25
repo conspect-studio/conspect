@@ -12,6 +12,16 @@ import android.os.HandlerThread
 import android.graphics.ImageFormat
 import android.media.Image
 import studio.conspect.cast.tv.iso.camera.copyPlane
+import studio.conspect.cast.tv.iso.camera.scalePlane
+
+/**
+ * Where a picture source delivers frames (#1070 (b)): the live encoder, or the rig's fan-out to the live and ISO
+ * encoders. Same contract as [LiveVideoEncoder.offer] / [LiveVideoEncoder.offerFilled].
+ */
+internal interface FrameSink {
+    fun offer(image: Image, active: () -> Boolean): Boolean
+    fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long = 16, fill: (Array<Image.Plane>) -> Unit): Boolean
+}
 
 /** One encoded unit for the network, stamped on the session clock (µs). */
 internal class EncodedUnit(val payload: ByteArray, val ptsUs: Long, val key: Boolean)
@@ -60,7 +70,7 @@ internal class LiveVideoEncoder(
     private val stamp: (Long) -> Long?,
     private val sink: (EncodedUnit) -> Unit,
     private val onError: (Exception) -> Unit,
-) {
+) : FrameSink {
     private val thread = HandlerThread("live-video-enc").apply { start() }
     private val handler = Handler(thread.looper)
     private val packetizer = AnnexBPacketizer()
@@ -112,11 +122,22 @@ internal class LiveVideoEncoder(
     }
 
     /** Consumer thread. Borrow [image] only until return. False = dropped (no free input, wrong shape, stopped). */
-    fun offer(image: Image, active: () -> Boolean): Boolean {
-        if (image.format != ImageFormat.YUV_420_888 || image.width != cfg.width || image.height != cfg.height) {
+    override fun offer(image: Image, active: () -> Boolean): Boolean {
+        // The camera runs at the session's capture size; a live step down is a smaller encoder fed by subsampling.
+        if (image.format != ImageFormat.YUV_420_888 || image.width < cfg.width || image.height < cfg.height) {
             dropped++; return false
         }
+        if (!rateAllows(image.timestamp)) return false
         val src = image.planes
+        if (image.width != cfg.width || image.height != cfg.height) {
+            return offerFilled(image.timestamp, active, waitMs = 0) { dst ->
+                for (i in 0..2) {
+                    val d = if (i == 0) 1 else 2
+                    scalePlane(src[i].buffer, src[i].rowStride, src[i].pixelStride, image.width / d, image.height / d,
+                        dst[i].buffer, dst[i].rowStride, dst[i].pixelStride, cfg.width / d, cfg.height / d)
+                }
+            }
+        }
         // Never waits: [image] is a camera buffer. Holding it could starve the capture request that also feeds the ISO
         // recorder (Camera2 stalls a request when one of its streams has no free buffer). A busy encoder drops it.
         return offerFilled(image.timestamp, active, waitMs = 0) { dst ->
@@ -138,7 +159,16 @@ internal class LiveVideoEncoder(
      * caller that owns its frame (a copy, a synthetic source) may wait; the default is half a frame period. Audio has
      * its own encoder and threads, so no wait here can delay it.
      */
-    fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long = 500L / cfg.fps,
+    /** A live step at a lower frame rate than the camera's: frames closer than 80 % of the period are skipped. */
+    private var lastTakenNs = Long.MIN_VALUE
+    private fun rateAllows(ns: Long): Boolean {
+        val min = 800_000_000L / cfg.fps
+        if (lastTakenNs != Long.MIN_VALUE && ns - lastTakenNs in 0 until min) return false
+        lastTakenNs = ns
+        return true
+    }
+
+    override fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long,
                     fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (released) return false
         offered++

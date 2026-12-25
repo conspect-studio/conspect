@@ -546,3 +546,45 @@ class DeadLinkTest(unittest.TestCase):
         self.assertEqual(19 * 47 - 10, d['audio_received'])
         self.assertEqual(10, d['unconfirmed_audio'])
         self.assertEqual(10, d['unconfirmed_audio_outside_cut'])
+
+
+class CombinedTest(unittest.TestCase):
+    """Probe-based combined round: sending, return playing and the ISO through a 15 s cut (lead, #1070)."""
+    EVENTS = [dict(event='network-off', unix_ms=60_000), dict(event='network-on', unix_ms=75_000)]
+    CLEAN = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, audio_coverage_ok=True)
+
+    def out(self, back=True):
+        lines = []
+        for s in range(0, 120):
+            cut = 60 <= s < 75 or (not back and s >= 75)
+            lines.append(f'INSTRUMENTATION_STATUS: moq_combined_tick=unix_ms={s * 1000 + 500},video={0 if cut else 30},'
+                         f'audio=47,sending={str(not cut).lower()},return_playing={str(not cut).lower()},'
+                         f'return_frames={0 if cut else 48000},iso=true,iso_problem=null')
+        return '\n'.join(lines)
+
+    def test_passes_when_everything_resumes_and_the_iso_is_frame_complete(self):
+        v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN), None)
+        self.assertTrue(v['ok'], v['failures'])
+        self.assertEqual((v['cut_ticks'], v['send_back_after_s'], v['return_back_after_s']), (15, 0, 0))
+
+    def test_an_iso_picture_gap_fails(self):
+        v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN, gaps_over_100ms=2), None)
+        self.assertEqual(v['failures'], ['ISO gaps_over_100ms=2'])
+
+    def test_no_resume_or_no_file_fails(self):
+        v = mp.combined_verdict(self.out(back=False), self.EVENTS, None, None)
+        self.assertIn('sending never resumed after the cut', v['failures'])
+        self.assertIn('return never resumed after the cut', v['failures'])
+        self.assertIn('no ISO file', v['failures'])
+
+    def test_the_iso_stopping_mid_take_fails(self):
+        out = self.out().replace('unix_ms=30500,video=30,audio=47,sending=true,return_playing=true,return_frames=48000,iso=true',
+                                 'unix_ms=30500,video=30,audio=47,sending=true,return_playing=true,return_frames=48000,iso=false')
+        v = mp.combined_verdict(out, self.EVENTS, dict(self.CLEAN), None)
+        self.assertIn('ISO not recording for a whole second after start', v['failures'])
+
+    def test_instrument_args_select_the_combined_method(self):
+        recv = type('R', (), dict(base=lambda self: 'https://10.0.2.2:4446', token='t0k'))()
+        args = mp.instrument_args('combined', 'ab' * 32, [], recv)
+        self.assertIn(mp.BG_CLASS + '#sendsPlaysAndRecordsThroughACut', args)
+        self.assertEqual(args[args.index('moqSeconds') + 1], str(mp.COMBINED_S))
