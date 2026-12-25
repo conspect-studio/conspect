@@ -345,6 +345,13 @@ impl SessionState {
     /// on its own, and the peer (first close wins) never reads our code. A
     /// refused publisher then saw a bare close and redialled for ever.
     ///
+    /// Best effort, not a guarantee: the reset leaves once the capsule is
+    /// queued AND then either the connection closed or another
+    /// [`CLOSE_LINGER`] passed. If the connection cannot send for longer
+    /// than that after the capsule was queued (congestion, loss, a peer
+    /// withholding flow-control credit on the CONNECT stream), the reset
+    /// can still reach the peer before the capsule does.
+    ///
     /// One task per abandoned stream, at most 2 × [`CLOSE_LINGER`]; the
     /// streams stay open meanwhile, so the peer's stream limits bound them.
     /// If the runtime is shutting down the task never runs and the stream
@@ -490,11 +497,15 @@ impl WtSession {
     /// raise is granted at once; a cut stops new credit until the peer has
     /// used the credit already granted (QUIC cannot take credit back), so
     /// the bound is the larger of the two until then.
-    pub fn set_receive_window(&self, bytes: u32) {
+    ///
+    /// noq neither caps the value nor rejects small ones: the caller picks
+    /// a sane window (zero is unrepresentable here; it would stall every
+    /// stream of the connection).
+    pub fn set_receive_window(&self, bytes: std::num::NonZeroU32) {
         self.inner
             .state
             .conn
-            .set_receive_window(noq::VarInt::from_u32(bytes));
+            .set_receive_window(noq::VarInt::from_u32(bytes.get()));
     }
 
     pub(crate) fn create(
