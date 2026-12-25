@@ -139,16 +139,13 @@ checkouts older than this change are not covered.
 
 The runner reuses the resource/process machinery reviewed in `0b20f816`, not its
 old task ledger. It forces `CARGO_BUILD_JOBS=2`, `CARGO_INCREMENTAL=0`, rejects
-Cargo target-directory overrides, and uses only worktree-local targets.
-The three root/tool targets count together. Free capacity must remain at least
-60 GiB (`MIN_FREE` in `bin/check`; changed from 75 GiB on 2026-11-23 after
-independent review). It is a sample, not a reservation, and other writers can
-still exhaust space between checks. Source authoring must keep this new lane below **2 GiB**. The runner
-proposes a **15 GiB combined execution target cap**, not permission to execute.
-A separate execution-budget review must approve that bound against measured
-warm aggregate size and projected cold growth before any expensive gate runs.
-The existing aggregate cache reached roughly 5.4 GiB; that is not a cold-peak
-measurement or proof that 15 GiB fits. Cold native peak is unmeasured. Do not begin
+Cargo target-directory overrides, in the environment or in a cargo configuration
+file, and uses only worktree-local targets. The directories that
+`target_directories()` in `bin/check` lists count together, as one sum, against
+`MAX_TARGET`. Free capacity must stay at or above `MIN_FREE`. Both constants are in
+`bin/check`. The free capacity is a sample, not a reservation, and other writers can
+still exhaust space between checks. The cap is a limit, not a promise that a cold
+build fits in it. Do not begin
 an expensive gate merely to discover that it exceeds the cap. Do not duplicate or borrow another lane's
 cache, remove its artifacts, or consume space up to ENOSPC.
 

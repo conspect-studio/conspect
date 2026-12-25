@@ -299,7 +299,8 @@ impl OutputRouting for Fake {
         Ok(PlanCost {
             needs_encoder: *feed != RoutedFeed::Program,
             sessions_in_use: 1,
-            sessions_max: 6,
+            sessions_max: Some(6),
+            encoder_full: false,
             needs_aux_canvas: matches!(feed, RoutedFeed::Layout(_)),
         })
     }

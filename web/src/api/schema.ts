@@ -7827,6 +7827,12 @@ export interface components {
         /** @description `OpenAPI` mirror of `multiview_config::audio::OutputAudio`. */
         OutputAudioDoc: {
             /**
+             * @description Mix-minus return: declared source ids this output's program leaves out
+             *     (at most 8 distinct sets per document; needs the program bus; not with
+             *     `slots.audio`). Omitted or empty = the ordinary program.
+             */
+            exclude?: string[];
+            /**
              * @description `auto` (program + every declared track), `program` (mixed bus) or
              *     `tracks` (explicit selection).
              */

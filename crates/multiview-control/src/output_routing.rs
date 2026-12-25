@@ -308,15 +308,15 @@ pub struct OutputTakeSet {
     pub arm: Option<Arc<multiview_engine::patch_set::SetArm>>,
 }
 
-/// Encoder sessions charged to one principal and its cap
-/// (`routing.max_encoders_per_principal`, §4.3), for the set admission of
-/// output-routing §12.8 rule 1 (#308).
+/// Encoder sessions charged to one principal (attribution only, ADR-0122).
+/// There is no per-caller cap. A new encode is admitted from GPU capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrincipalSessions {
     /// Live-opened keys, opens in flight and set reservations charged to it.
     pub held: usize,
-    /// Its cap.
-    pub max: usize,
+    /// No per-caller cap. Always `None` (ADR-0122). Kept so a reader cannot
+    /// mistake a missing field for the old constant 2.
+    pub max: Option<usize>,
 }
 
 /// Why a take could not be enqueued.
@@ -360,24 +360,40 @@ pub struct AudioPlanCost {
     pub needs_encoder: bool,
 }
 
+/// Operator sentence when the GPU encoder has no free session (ADR-0122).
+/// No fleet count. A scoped principal may see it.
+pub const GPU_ENCODER_FULL: &str =
+    "This output needs its own encoder and the GPU has no free encoder.";
+
 /// The predicted cost of a take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanCost {
     /// `true` when the take needs a new encoder (+1), `false` for +0.
     pub needs_encoder: bool,
     /// Live-opened encoder sessions in use (including opens in flight).
+    /// Readback only. Not the admit decision (ADR-0122).
     pub sessions_in_use: usize,
-    /// The live-opened encoder session limit.
-    pub sessions_max: usize,
+    /// The sampled GPU encoder ceiling, when the driver reported one.
+    /// `None` is not a cap and is not 6.
+    pub sessions_max: Option<usize>,
+    /// `true` when the latest GPU sample shows every reporting GPU at its
+    /// encoder ceiling. `false` when there is no sample, no ceiling, or a
+    /// GPU with room.
+    ///
+    /// Current drivers report no session ceiling, so this stays `false` and
+    /// the plan admits. The open is the refusal: the driver answers a full
+    /// encoder, and that answer is `refused:capacity` (ADR-0122).
+    pub encoder_full: bool,
     /// `true` when the take starts a new layout canvas (+1 aux canvas).
     pub needs_aux_canvas: bool,
 }
 
 impl PlanCost {
-    /// Whether the take fits the current encoder budget.
+    /// Whether the take fits. A shared encode (+0) always fits. A new encode
+    /// fits unless the GPU sample says the encoder is full.
     #[must_use]
     pub fn fits(&self) -> bool {
-        !self.needs_encoder || self.sessions_in_use < self.sessions_max
+        !self.needs_encoder || !self.encoder_full
     }
 }
 
@@ -620,10 +636,11 @@ pub struct RoutingLive {
     pub outputs: HashMap<String, OutputLive>,
     /// Video encoders running (base + live-opened).
     pub encoders: usize,
-    /// Live-opened encoder sessions in use and their limit.
+    /// Live-opened encoder sessions in use. Readback only (ADR-0122).
     pub sessions_in_use: usize,
-    /// The live-opened encoder session limit.
-    pub sessions_max: usize,
+    /// The sampled GPU encoder ceiling, when one is known. Absent when the
+    /// driver reports none. Not an admit cap.
+    pub sessions_max: Option<usize>,
     /// Clock ticks the routed-picture thread could not take.
     pub dropped_ticks: u64,
     /// Passthrough (P0) totals (#344 D2b).
@@ -811,14 +828,20 @@ pub trait OutputRouting: Send + Sync {
         let _ = set;
         Err(TakeSubmitError::Unroutable)
     }
-    /// The encoder sessions charged to `principal` now and its cap, from the
-    /// latest readback (§12.8 admission rule 1, #308). `None` when unknown
-    /// (no run, or an engine without per-principal accounting): the set
-    /// admission then checks the global sessions only and the engine's own
-    /// admission still refuses an over-cap set whole.
+    /// Encoder sessions charged to `principal` (attribution, ADR-0122).
+    /// `max` is always `None`: there is no per-caller cap. `None` for the
+    /// whole value when the run has no per-principal accounting.
     fn principal_sessions(&self, principal: &str) -> Option<PrincipalSessions> {
         let _ = principal;
         None
+    }
+    /// Whether `extra` new encodes fit the latest GPU sample (ADR-0122).
+    /// The default admits: a GPU-free build and a missing sample are not
+    /// proof the encoder is full. The open result stands. The output clock
+    /// does not call this.
+    fn encode_fits(&self, extra: usize) -> bool {
+        let _ = extra;
+        true
     }
     /// The complete identity of the encoder a take of `feed` onto `output`
     /// would open (#308 §12.8 rule 1): the engine's encoder-sharing key —

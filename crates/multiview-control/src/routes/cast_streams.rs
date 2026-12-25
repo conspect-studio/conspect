@@ -535,7 +535,7 @@ fn cast_plan_gate(
         Ok(cost) if !cost.fits() => Some(cast_problem(
             409,
             "cast-no-encoder",
-            capacity_text(principal, cost.sessions_in_use, cost.sessions_max),
+            capacity_text(principal),
         )),
         Err(PlanRefusal::AudioUnsupported) | Ok(_) => None,
     }
