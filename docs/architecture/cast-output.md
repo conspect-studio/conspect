@@ -105,7 +105,8 @@ video.m3u8 / audio.m3u8
 
 Token rules, limits, expiry and the redaction guarantees are in ADR-0111 decision 5. A take issued by the cast
 API has an operation id that starts with `cast:` and is not written to `[[routing.output]]`; when the last
-stream of an output ends, the output goes back to Program after a 10 s linger.
+stream of an output ends, the output goes back to Program after a 10 s linger, but only while it shows (or is
+being taken to) a feed that the cast API put there. A take by someone else stays.
 
 **Slow feeds.** The router refuses each take whose feed has no fresh picture after 50 ticks. A stream creation
 then issues a new take, for 10 s in total, and answers within 12 s (`lifecycle::take_when_fresh`). Only the HTTP

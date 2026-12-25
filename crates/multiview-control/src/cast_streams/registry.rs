@@ -107,8 +107,10 @@ impl Entry {
 pub(super) struct Slot {
     pub api_id: String,
     pub feed: RoutedFeed,
-    /// The cast API took this output to its feed (take back on end).
-    pub moved: bool,
+    /// The feeds the cast API took this output to: the last one that
+    /// landed, then those whose take was refused but may still land (distinct,
+    /// so bounded by the configured feeds). Taken back on end.
+    pub moved: Vec<RoutedFeed>,
     /// When its last stream ended (lingering), `None` while it has streams.
     pub empty_since: Option<u64>,
 }
@@ -419,8 +421,11 @@ pub struct Ended {
     pub output: String,
     /// The output's config id (the engine id).
     pub config_id: String,
-    /// The cast API moved its feed: take it back to Program.
-    pub moved: bool,
+    /// The feed of its last stream.
+    pub feed: RoutedFeed,
+    /// The feeds the cast API took it to: taken back to Program while it
+    /// shows one of them ([`super::lifecycle::finish`]).
+    pub moved: Vec<RoutedFeed>,
 }
 
 /// A new stream.
@@ -691,7 +696,8 @@ impl Registry {
                 ended.push(Ended {
                     output: slot.api_id.clone(),
                     config_id: config_id.clone(),
-                    moved: slot.moved,
+                    feed: slot.feed.clone(),
+                    moved: slot.moved.clone(),
                 });
             }
         }

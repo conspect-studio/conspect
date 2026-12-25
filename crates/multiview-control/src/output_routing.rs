@@ -2017,6 +2017,9 @@ async fn relay_one(
     // either: it lasts as long as its cast stream.
     if outcome.outcome == "applied" && persists_when_applied(&outcome.operation_id) {
         let audio_only = settled.as_ref().is_some_and(|p| p.feed.is_none());
+        if let Some(feed) = outcome.feed.as_ref().filter(|_| !audio_only) {
+            state.cast_streams.release_moved(&outcome.output, feed);
+        }
         let feed = if audio_only {
             None
         } else {

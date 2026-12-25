@@ -199,6 +199,13 @@ async fn take_and_wait(
 
 /// Finish the outputs whose last stream ended: deactivate each and, when the
 /// cast API moved its feed, take it back to Program (no wait).
+///
+/// Only a feed the cast API put there is taken back: an output that shows
+/// someone else's feed is left alone, and one that someone else is moving
+/// lingers again, because that take can still be refused. An output already
+/// on Program, or without a readback, is taken to Program as well: that cuts
+/// nobody's picture, and it registers the move with the labeller. The sink is
+/// deactivated in every case.
 pub fn finish(state: &AppState, ended: &[super::Ended]) {
     for end in ended {
         if let Some(engine) = state.cast_engine.as_ref() {
@@ -206,7 +213,19 @@ pub fn finish(state: &AppState, ended: &[super::Ended]) {
                 tracing::debug!(%error, output = %end.output, "cast: deactivate failed");
             }
         }
-        if end.moved {
+        if !end.moved.is_empty() {
+            let foreign = |bus: &str| {
+                bus != RoutedFeed::Program.bus_name()
+                    && !end.moved.iter().any(|feed| feed.bus_name() == bus)
+            };
+            match shown(state, &end.config_id) {
+                Some((_, Some(pending))) if foreign(&pending) => {
+                    state.cast_streams.linger_again(end);
+                    continue;
+                }
+                Some((bus, None)) if foreign(&bus) => continue,
+                _ => {}
+            }
             let op = cast_operation_id();
             if let Err(error) = submit_take(
                 state,

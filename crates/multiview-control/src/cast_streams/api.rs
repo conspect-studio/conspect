@@ -224,7 +224,7 @@ impl CastStreams {
                     Slot {
                         api_id: output.to_owned(),
                         feed: feed.clone(),
-                        moved: false,
+                        moved: Vec::new(),
                         empty_since: None,
                     },
                 );
@@ -254,11 +254,45 @@ impl CastStreams {
         Ok(Claim { id, token, first })
     }
 
-    /// Record that the cast API took `config_id` to its feed (so its end
-    /// takes it back to Program).
-    pub fn mark_moved(&self, config_id: &str) {
+    /// The cast API took the output to `feed`; `landed`: the engine applied
+    /// it (nothing earlier can still be on it), else it may still land.
+    pub fn mark_moved(&self, config_id: &str, feed: &RoutedFeed, landed: bool) {
         if let Some(slot) = self.lock().slots.get_mut(config_id) {
-            slot.moved = true;
+            if landed {
+                slot.moved.clear();
+            }
+            if !slot.moved.contains(feed) {
+                slot.moved.push(feed.clone());
+            }
+        }
+    }
+
+    /// Someone else's take to `feed` applied on the output: that feed is
+    /// theirs now, also when the cast API had put it there before.
+    pub(crate) fn release_moved(&self, config_id: &str, feed: &RoutedFeed) {
+        if let Some(slot) = self.lock().slots.get_mut(config_id) {
+            slot.moved.retain(|ours| ours != feed);
+        }
+    }
+
+    /// Let an output [`Self::sweep`] ended linger once more: what it will
+    /// show is not decided yet.
+    pub(crate) fn linger_again(&self, end: &Ended) {
+        let now = self.now_ms();
+        let mut inner = self.lock();
+        let slot = inner
+            .slots
+            .entry(end.config_id.clone())
+            .or_insert_with(|| Slot {
+                api_id: end.output.clone(),
+                feed: end.feed.clone(),
+                moved: Vec::new(),
+                empty_since: Some(now),
+            });
+        for feed in &end.moved {
+            if !slot.moved.contains(feed) {
+                slot.moved.push(feed.clone());
+            }
         }
     }
 

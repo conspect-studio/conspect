@@ -902,6 +902,7 @@ struct TakingClaim<'a> {
     state: &'a AppState,
     id: &'a str,
     config_id: &'a str,
+    feed: &'a RoutedFeed,
     settled: bool,
 }
 
@@ -909,7 +910,9 @@ impl TakingClaim<'_> {
     /// A take that may still land: let the output linger and be taken back
     /// to Program like any ended cast.
     fn end(&self) {
-        self.state.cast_streams.mark_moved(self.config_id);
+        self.state
+            .cast_streams
+            .mark_moved(self.config_id, self.feed, false);
         self.state.cast_streams.remove(self.id);
         crate::cast_streams::lifecycle::sweep_now(self.state);
     }
@@ -970,6 +973,7 @@ async fn open_stream(
             state,
             id: &claim.id,
             config_id: &status.id,
+            feed: &feed,
             settled: false,
         };
         let key = &principal.key_id;
@@ -997,7 +1001,7 @@ async fn open_stream(
             }
             return Ok(Err(response));
         }
-        state.cast_streams.mark_moved(&status.id);
+        state.cast_streams.mark_moved(&status.id, &feed, true);
     }
     // Pre-roll only when no take was needed: the buffered packets are the
     // picture the receiver asked for.

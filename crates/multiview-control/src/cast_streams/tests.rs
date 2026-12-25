@@ -111,7 +111,7 @@ fn first_shared_then_linger_and_end() {
         .claim("q", "o", "c1", &RoutedFeed::Source("s".into()), false)
         .unwrap();
     assert!(!b.first);
-    streams.mark_moved("c1");
+    streams.mark_moved("c1", &RoutedFeed::Source("s".into()), true);
     // Another feed on a used output with expect_free loses.
     assert_eq!(
         streams
@@ -133,7 +133,8 @@ fn first_shared_then_linger_and_end() {
         vec![Ended {
             output: "o".into(),
             config_id: "c1".into(),
-            moved: true
+            feed: RoutedFeed::Source("s".into()),
+            moved: vec![RoutedFeed::Source("s".into())],
         }]
     );
     assert_eq!(streams.sizes().1, 0);
