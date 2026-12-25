@@ -92,13 +92,22 @@ The engine reads its environment from `/etc/conspect/env` (`root`-owned, read by
 
 ## Verify
 
-With an Admin API key (the bearer `admin.<secret>` piped privately as in
-[production-deploy-and-rollback.md](production-deploy-and-rollback.md); never
-printed):
+With an Admin API key. Its bearer is `admin.<secret>`; the bare secret answers
+`401`. Read it into the shell without echoing it, and give it to `curl` on
+standard input: in `-H "Authorization: …"` it would be visible in the process
+list of that computer.
 
 ```bash
-curl -s -H "Authorization: Bearer $BEARER" https://$H/api/v1/account/status
+H=<engine host>
+IFS= read -rs BEARER   # paste admin.<secret>, then Enter; nothing is shown
+api() {                # usage: api GET /api/v1/account/status
+  printf 'header = "Authorization: Bearer %s"\n' "$BEARER" |
+    curl -sS -K - -X "$1" "https://$H$2"
+}
+api GET /api/v1/account/status
 ```
+
+Run `unset BEARER` when you have finished.
 
 Expect:
 
@@ -156,11 +165,23 @@ output and drops connected contributors, so plan both in a maintenance window.
 - **One session:** `DELETE /api/v1/account/sessions/{id}` (Admin) ends it at once
   (`410 operator-ended` to the app). No restart: programme output and every
   other contributor are unaffected.
-- **A leaked or wrong key:** remove that `kid:` entry and restart: new grants
-  signed with it are refused from the restart on. Until then, whoever holds a
-  leaked key can mint new grants for this engine at any time. The restart
-  interrupts programme output and drops contributors, so if the engine is on
-  air, decide with whoever runs the show; meanwhile end any session the key
-  opened as above (no restart needed) and watch `GET /api/v1/account/sessions`.
+- **A leaked key:** whoever holds it can open new sessions on this engine until
+  the engine restarts without that key. **The restart does not end sessions the
+  key already opened**: a session never looks at the key again, is restored after
+  a restart, and lasts until it is deleted or has had no connection for an hour.
+  So, in this order:
+  1. Now, without a restart: list `GET /api/v1/account/sessions` and `DELETE`
+     every session you cannot account for. The list does not say which key opened
+     a session.
+  2. Remove that `kid:` entry from `/etc/conspect/env` and restart. The restart
+     interrupts programme output and drops contributors, so if the engine is on
+     air, decide with whoever runs the show. Until it is done, repeat step 1.
+  3. After the restart, list the sessions again and delete any you cannot account
+     for: some may have been opened between steps 1 and 2.
+  4. Replace the key as the web runbook describes. If you cannot tell the sessions
+     apart, delete them all: real users connect again with a new grant, which
+     needs a trusted key.
+- **A wrong key** (mistyped, or never used by the backend): correct the entry and
+  restart, off air. No session can have been opened with it.
 - **Uplink only:** remove `MULTIVIEW_UPLINK` and restart (off air). Grants still
   work; each start holds new sessions for 120 s, and revokes need an operator.
