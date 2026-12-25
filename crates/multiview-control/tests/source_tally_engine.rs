@@ -26,7 +26,7 @@ use multiview_control::{AppState, EngineProjection, EngineStateSnapshot, TickRec
 use multiview_core::switcher::{FrameCount, SourceRef};
 use multiview_engine::switcher_control::{SwitcherControl, SwitcherVerb};
 use multiview_engine::{CompositedFrame, EnginePublisher};
-use rig::{cmd, dsk, step, Rig, LUMA_A, LUMA_B, LUMA_FILL};
+use rig::{cmd, dsk, step, usk, Rig, LUMA_A, LUMA_B, LUMA_FILL};
 
 fn app(switcher: &SwitcherControl, ids: &[(&str, &str)]) -> AppState {
     let (tx, _rx) = multiview_control::command_bus(4);
@@ -80,10 +80,17 @@ struct Run {
 
 impl Run {
     fn new() -> Self {
+        Self::with(&[dsk("dsk1", "gfx", None, 1)], &[])
+    }
+
+    fn with(
+        dsks: &[multiview_config::DownstreamKeyerConfig],
+        usks: &[multiview_config::UpstreamKeyerConfig],
+    ) -> Self {
         let mut rig = Rig::new(&["a", "b", "gfx", "dark"]);
         // `dark` turns stale, reconnecting and no-signal in 2/4/6 ticks.
         rig.fast("dark");
-        let (handle, hook, drive) = rig.build(&[dsk("dsk1", "gfx", None, 1)], 3.0, "a", "b");
+        let (handle, hook, drive) = rig.build_usk(dsks, usks, 20.0, "a", "b");
         let state = app(
             &handle,
             &[
@@ -292,4 +299,87 @@ fn a_gap_in_the_drawn_history_reads_unknown_unless_drawn_now() {
     // a is drawn now: certain. b might have been drawn in a lost set.
     assert_eq!(st(&s, "a", now).0, SourceTallyState::OnProgramme);
     assert_eq!(st(&s, "b", now).0, SourceTallyState::Unknown);
+}
+
+/// Review finding 5 (keyers): a keyer on air whose fill has lost its signal
+/// holds its last-good pair (`hold_last_good`); its contributor reads
+/// `unknown` from `reconnecting` on, never `on_programme` and never
+/// `not_used`. A stale fill is still its own picture: on programme. Through
+/// the real hook, compositor and sampler, on a DSK and on a USK.
+#[test]
+fn a_keyer_whose_fill_is_lost_or_reconnecting_reads_unknown() {
+    let mut dsk_cfg = dsk("dsk1", "dark", None, 1);
+    dsk_cfg.loss = multiview_config::KeyerLossPolicy::HoldLastGood;
+    let mut usk_cfg = usk("usk1", "dark", 1, None);
+    usk_cfg.loss = multiview_config::KeyerLossPolicy::HoldLastGood;
+    let usk_index = u8::try_from(multiview_engine::keyer::usk_slot(1).unwrap()).unwrap();
+    for (name, mut run, keyer) in [
+        ("dsk", Run::with(&[dsk_cfg], &[]), 0_u8),
+        ("usk", Run::with(&[], &[usk_cfg]), usk_index),
+    ] {
+        let now = Instant::now();
+        run.rig.publish("dark", 90, 0);
+        run.tick();
+        run.send(SwitcherVerb::KeyerCut { keyer, on: true });
+        run.rig.publish("dark", 90, run.index);
+        let frame = run.tick();
+        assert!(frame.drawn.keyer(keyer), "{name}: on air {:?}", frame.drawn);
+        let s = run.sample(now);
+        assert_eq!(
+            st(&s, "dark", now).0,
+            SourceTallyState::OnProgramme,
+            "{name}"
+        );
+        // No more fill frames: stale (2), reconnecting (4), no signal (6).
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            let frame = run.tick();
+            let state = run.rig.store("dark").state_at(frame.tick.pts);
+            assert!(frame.drawn.keyer(keyer), "{name}: the held pair is drawn");
+            let s = run.sample(now);
+            let tally = derive(&s, "dark", now);
+            let lost = matches!(
+                state,
+                multiview_core::traits::SourceState::Reconnecting
+                    | multiview_core::traits::SourceState::NoSignal
+            );
+            if lost {
+                assert_eq!(tally.state, SourceTallyState::Unknown, "{name} {state:?}");
+                assert!(tally.programmes.is_empty() && !tally.audible);
+            } else {
+                assert_eq!(
+                    tally.state,
+                    SourceTallyState::OnProgramme,
+                    "{name} {state:?}"
+                );
+            }
+            seen.push(state);
+        }
+        for want in [
+            multiview_core::traits::SourceState::Stale,
+            multiview_core::traits::SourceState::Reconnecting,
+            multiview_core::traits::SourceState::NoSignal,
+        ] {
+            assert!(seen.contains(&want), "{name}: {seen:?}");
+        }
+    }
+}
+
+/// Review finding 5a: a keyer engaged at a weight with no picture to draw
+/// reports its fill and key as missing; the sampler resolves them through
+/// the keyer definitions, so the contributor reads `unknown`, not
+/// `not_used`. (The live hook only puts a keyer on air through the fresh
+/// gate, so this frame is recorded directly.)
+#[test]
+fn a_keyer_engaged_with_nothing_to_draw_reports_its_sources_missing() {
+    let mut run = Run::new();
+    let now = Instant::now();
+    let mut frame = run.tick();
+    frame.drawn.keyers_missing = 1;
+    frame.tick.index = run.index;
+    run.publish(&frame);
+    let s = run.sample(now);
+    assert!(s.missing.contains("gfx"), "{:?}", s.missing);
+    assert_eq!(st(&s, "gfx", now).0, SourceTallyState::Unknown);
+    assert_eq!(st(&s, "a", now).0, SourceTallyState::OnProgramme);
 }

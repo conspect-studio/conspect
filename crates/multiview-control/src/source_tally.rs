@@ -606,17 +606,27 @@ pub fn sample(
                 let (Some(def), Ok(k)) = (def, u8::try_from(k)) else {
                     continue;
                 };
-                if set.keyer(k) {
-                    drawn.insert(def.fill_id.to_string());
-                    if let Some(key) = &def.key_id {
-                        drawn.insert(key.to_string());
-                    }
+                // Drawn, or engaged at a weight with no picture to draw
+                // (its sources are selected but missing).
+                let target = if set.keyer(k) {
+                    &mut drawn
+                } else if set.keyer_missing(k) {
+                    &mut missing
+                } else {
+                    continue;
+                };
+                target.insert(def.fill_id.to_string());
+                if let Some(key) = &def.key_id {
+                    target.insert(key.to_string());
                 }
             }
         }
         cursor.drawn = t.drawn.changes;
     }
-    let canvas = tick.map(|t| t.sources.as_ref().clone()).unwrap_or_default();
+    let mut canvas = tick.map(|t| t.sources.as_ref().clone()).unwrap_or_default();
+    if let Some(current) = tick.and_then(|t| t.drawn.current()) {
+        mark_lost_keyers(&mut canvas, current, defs.as_deref());
+    }
     let routing = state.audio_routing.snapshot().0;
     let routes = routing
         .as_ref()
@@ -659,6 +669,25 @@ pub fn sample(
         program_audio,
         aliases,
         known,
+    }
+}
+
+/// A keyer on air now whose fill or key has lost its signal: its sources
+/// read lost, exactly like a cell's (a stale one stays shown).
+fn mark_lost_keyers(
+    canvas: &mut HashMap<String, SourceState>,
+    current: &multiview_engine::Drawn,
+    defs: Option<&multiview_engine::keyer::KeyerDefinitions>,
+) {
+    for (k, def) in defs.iter().flat_map(|d| d.defs.iter().enumerate()) {
+        let (Some(def), Ok(k)) = (def, u8::try_from(k)) else {
+            continue;
+        };
+        if current.keyer_lost(k) {
+            for id in std::iter::once(&def.fill_id).chain(def.key_id.as_ref()) {
+                canvas.insert(id.to_string(), SourceState::NoSignal);
+            }
+        }
     }
 }
 

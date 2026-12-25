@@ -72,6 +72,12 @@ pub struct Drawn {
     pub missing: Vec<String>,
     /// Bit `k` set when keyer `k` was drawn with a non-zero weight.
     pub keyers: u32,
+    /// Bit `k` set when keyer `k` was engaged at a weight with no picture
+    /// to draw (its fill and key are missing).
+    pub keyers_missing: u32,
+    /// Bit `k` set when keyer `k` was engaged at a weight while its fill or
+    /// key had lost its signal (`Reconnecting` / `NoSignal`).
+    pub keyers_lost: u32,
 }
 
 impl Drawn {
@@ -97,6 +103,18 @@ impl Drawn {
     #[must_use]
     pub fn keyer(&self, k: u8) -> bool {
         k < 32 && self.keyers & (1 << k) != 0
+    }
+
+    /// Whether keyer `k` was selected with a weight but had nothing to draw.
+    #[must_use]
+    pub fn keyer_missing(&self, k: u8) -> bool {
+        k < 32 && self.keyers_missing & (1 << k) != 0
+    }
+
+    /// Whether keyer `k` was on air while a source of it had lost signal.
+    #[must_use]
+    pub fn keyer_lost(&self, k: u8) -> bool {
+        k < 32 && self.keyers_lost & (1 << k) != 0
     }
 }
 use multiview_compositor::pipeline::{CanvasColor, Nv12Image};
@@ -466,6 +484,9 @@ pub struct CompositorDrive<T> {
     /// in the same pass. All `None` without keyers (the steady state).
     /// Boxed once at construction (never per tick) to keep the drive small.
     keyers: Box<[Option<KeyerDraw>; MAX_KEYERS]>,
+    /// This tick's keyer health from the hook (#1070 tally), copied into
+    /// [`Drawn`].
+    keyer_health: crate::keyer::KeyerHealth,
     /// Whether the background takes part in the transition in flight
     /// (K3): `false` for a key-only transition, which draws no incoming
     /// picture or DIP colour and keeps Program audio on the outgoing source.
@@ -524,6 +545,7 @@ impl<T> CompositorDrive<T> {
             transition_fill_builds: 0,
             stinger_clip: None,
             keyers: Box::new([const { None }; MAX_KEYERS]),
+            keyer_health: crate::keyer::KeyerHealth::default(),
             transition_background: true,
             transition_colour: LinearRgba::opaque(0.0, 0.0, 0.0),
             scene_epoch: 0,
@@ -691,6 +713,12 @@ impl<T> CompositorDrive<T> {
         if changed {
             self.scene_epoch = self.scene_epoch.wrapping_add(1);
         }
+    }
+
+    /// Install this tick's keyer health (#1070 tally), reported in the
+    /// frame's [`Drawn`]. `Copy`, no allocation.
+    pub fn set_keyer_health(&mut self, health: crate::keyer::KeyerHealth) {
+        self.keyer_health = health;
     }
 
     /// The installed keyer draws.
@@ -1224,6 +1252,8 @@ impl CompositorDrive<Nv12Image> {
             }
         }
         shown.drawn.keyers |= self.push_keyer_tiles(held, placements, merge, KeyerFamily::Dsk);
+        shown.drawn.keyers_missing = self.keyer_health.missing;
+        shown.drawn.keyers_lost = self.keyer_health.lost;
 
         // Hand the compositor the held images as owned `Arc`s plus each cell's
         // DESTINATION rect (no pixel copy): a GPU backend composites the frame

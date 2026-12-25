@@ -938,6 +938,18 @@ impl TallySet {
     }
 }
 
+/// Which keyers, engaged at a non-zero weight on a tick, could not show
+/// their own sources' pictures (#1070 contributor tally). Bit `k` is keyer
+/// `k` (config index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyerHealth {
+    /// No fill/key pair to draw: the keyer drew nothing.
+    pub missing: u32,
+    /// The fill or key reads `Reconnecting` or `NoSignal` (a held pair may
+    /// still be drawn).
+    pub lost: u32,
+}
+
 /// Engine tally from the composed tile list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyerTally {
@@ -1196,6 +1208,8 @@ pub struct KeyerRuntime {
     staged_tally: KeyerTally,
     events: [Option<KeyerEvent>; MAX_QUEUED_KEYER_EVENTS],
     tally: KeyerTally,
+    /// This tick's on-air health of the contributing keyers (#1070 tally).
+    health: KeyerHealth,
     canvas: (u32, u32),
     counters: Arc<KeyerCounters>,
     reserved_cost: f64,
@@ -1251,6 +1265,7 @@ impl Default for KeyerRuntime {
             staged_tally: KeyerTally::default(),
             events: [None; MAX_QUEUED_KEYER_EVENTS],
             tally: KeyerTally::default(),
+            health: KeyerHealth::default(),
             canvas: (0, 0),
             counters: Arc::new(KeyerCounters::default()),
             reserved_cost: 0.0,
@@ -1710,6 +1725,7 @@ impl KeyerRuntime {
         for draw in out.iter_mut() {
             *draw = None;
         }
+        let mut health = KeyerHealth::default();
         let mut program = TallySet::default();
         program.insert(TallyRole::Program);
         if incoming_drawn {
@@ -1817,8 +1833,21 @@ impl KeyerRuntime {
             if weight <= 0.0 || weight.is_nan() {
                 continue;
             }
+            // #1070 tally: engaged at a weight, but a source has lost its
+            // signal (a held last-good pair, or nothing): its contributor
+            // cannot be told "on programme" or "not used". Stale is still
+            // the source's own (recent) picture.
+            let bit = 1_u32.checked_shl(u32::from(keyer)).unwrap_or(0);
+            if std::iter::once(&fill_read)
+                .chain(key_read.as_ref())
+                .any(|read| rank(read.state()) >= rank(SourceState::Reconnecting))
+            {
+                health.lost |= bit;
+            }
             let Some(mut draw) = slot.draw_at(keyer, weight.min(1.0), canvas) else {
-                // No pair yet: the keyer contributes nothing (never a slate).
+                // No pair yet: the keyer contributes nothing (never a slate),
+                // but it is selected with a weight: its sources are missing.
+                health.missing |= bit;
                 continue;
             };
             if let (Some(to_on), Some(envelope)) = (slot.flags.flight, auto_p) {
@@ -1857,6 +1886,7 @@ impl KeyerRuntime {
             *target = Some(draw);
         }
         self.tally = KeyerTally { program, preview };
+        self.health = health;
         assign_scene_roles(out);
     }
 
@@ -2139,6 +2169,12 @@ impl KeyerRuntime {
     #[must_use]
     pub fn tally(&self) -> KeyerTally {
         self.tally
+    }
+
+    /// The contributing keyers' health on the last resolved tick (#1070).
+    #[must_use]
+    pub const fn health(&self) -> KeyerHealth {
+        self.health
     }
 }
 

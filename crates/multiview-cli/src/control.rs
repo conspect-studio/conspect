@@ -5898,8 +5898,7 @@ input_id = "in_b"
             mix: None,
             drawn: multiview_engine::Drawn {
                 sources: vec![id.to_owned()],
-                missing: Vec::new(),
-                keyers: 0,
+                ..multiview_engine::Drawn::default()
             },
         }
     }

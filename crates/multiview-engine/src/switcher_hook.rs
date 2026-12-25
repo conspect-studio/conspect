@@ -371,6 +371,7 @@ impl<C: FnMut(&mut CompositorDrive<Nv12Image>)> FrameControl for SwitcherFrameHo
         self.driver
             .resolve_keyers(tick, envelope, incoming_drawn, &mut self.keyer_buf);
         drive.set_keyer_draws(&mut self.keyer_buf);
+        drive.set_keyer_health(self.driver.keyers().health());
     }
 
     fn after_compose(&mut self, frame: &CompositedFrame) {
