@@ -116,6 +116,8 @@ pub mod close_code {
     pub const REVOKED: u16 = 403;
     /// An operator deliberately ended the publish (waits for a person).
     pub const OPERATOR_ENDED: u16 = 410;
+    /// The source was removed from the configuration (`source_removed`).
+    pub const SOURCE_REMOVED: u16 = 404;
     /// The account member was removed (waits for a person).
     pub const MEMBER_REMOVED: u16 = 423;
     /// The engine was unlinked from the account (waits for a person).
@@ -158,6 +160,8 @@ pub enum EndReason {
     Refused(Refusal),
     /// The engine shut down.
     Shutdown,
+    /// The source was removed from the configuration.
+    SourceRemoved,
 }
 
 impl EndReason {
@@ -176,6 +180,7 @@ impl EndReason {
             Self::Expired => "expired",
             Self::Refused(_) => "refused",
             Self::Shutdown => "shutdown",
+            Self::SourceRemoved => "source_removed",
         }
     }
 
@@ -185,7 +190,11 @@ impl EndReason {
     pub const fn needs_person(self) -> bool {
         matches!(
             self,
-            Self::TakenOver | Self::OperatorEnded | Self::MemberRemoved | Self::EngineUnlinked
+            Self::TakenOver
+                | Self::OperatorEnded
+                | Self::MemberRemoved
+                | Self::EngineUnlinked
+                | Self::SourceRemoved
         )
     }
 
@@ -200,6 +209,7 @@ impl EndReason {
                 | Self::EngineUnlinked
                 | Self::Revoked
                 | Self::Refused(_)
+                | Self::SourceRemoved
         )
     }
 
@@ -210,6 +220,7 @@ impl EndReason {
             Self::Closed | Self::Shutdown | Self::Superseded | Self::Stopped => None,
             Self::TakenOver => Some(close_code::TAKEN_OVER),
             Self::OperatorEnded => Some(close_code::OPERATOR_ENDED),
+            Self::SourceRemoved => Some(close_code::SOURCE_REMOVED),
             Self::MemberRemoved => Some(close_code::MEMBER_REMOVED),
             Self::EngineUnlinked => Some(close_code::ENGINE_UNLINKED),
             Self::Revoked => Some(close_code::REVOKED),
@@ -1300,7 +1311,8 @@ struct HubInner {
 /// The ingest registry: configured `moq` sources, their leases, tickets and
 /// live sessions, plus the rendezvous the decode loops take publishers from.
 pub struct IngestHub {
-    policies: HashMap<String, SourcePolicy>,
+    /// The configured `moq` sources; changed live by the engine.
+    policies: std::sync::RwLock<HashMap<String, SourcePolicy>>,
     /// Keys publisher identities ([`identity_key`]).
     secret: Arc<Mutex<[u8; 32]>>,
     inner: Arc<Mutex<HubInner>>,
@@ -1313,7 +1325,14 @@ pub struct IngestHub {
 impl std::fmt::Debug for IngestHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IngestHub")
-            .field("sources", &self.policies.keys().collect::<Vec<_>>())
+            .field(
+                "sources",
+                &self
+                    .policies
+                    .read()
+                    .map(|p| p.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            )
             .field("live_sessions", &self.live_sessions.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -1360,7 +1379,7 @@ impl IngestHub {
     #[must_use]
     pub fn with_limits(policies: HashMap<String, SourcePolicy>, limits: IngestLimits) -> Self {
         Self {
-            policies,
+            policies: std::sync::RwLock::new(policies),
             secret: Arc::new(Mutex::new(fresh_secret())),
             inner: Arc::new(Mutex::new(HubInner::default())),
             store: Arc::new(ReservationStore::default()),
@@ -1372,14 +1391,58 @@ impl IngestHub {
 
     /// The source's policy, if it is a configured `moq` source.
     #[must_use]
-    pub fn policy(&self, source_id: &str) -> Option<&SourcePolicy> {
-        self.policies.get(source_id)
+    pub fn policy(&self, source_id: &str) -> Option<SourcePolicy> {
+        self.policies.read().ok()?.get(source_id).cloned()
+    }
+
+    fn knows(&self, source_id: &str) -> bool {
+        self.policies
+            .read()
+            .is_ok_and(|p| p.contains_key(source_id))
     }
 
     /// Whether any `moq` source is configured.
     #[must_use]
     pub fn has_sources(&self) -> bool {
-        !self.policies.is_empty()
+        self.policies.read().is_ok_and(|p| !p.is_empty())
+    }
+
+    /// Add a `moq` source, or change its policy (a live config edit). A
+    /// changed policy applies to the next lease; a live session holds.
+    pub fn set_source(&self, source_id: &str, policy: SourcePolicy) {
+        if let Ok(mut policies) = self.policies.write() {
+            policies.insert(source_id.to_owned(), policy);
+        }
+    }
+
+    /// Remove a `moq` source (a live config edit): its sessions end with
+    /// [`EndReason::SourceRemoved`], its tickets burn, its reservation goes.
+    /// Routing or unrouting the source never calls this.
+    pub fn remove_source(&self, source_id: &str) {
+        let known = self
+            .policies
+            .write()
+            .is_ok_and(|mut p| p.remove(source_id).is_some());
+        if known {
+            self.end_all(source_id, EndReason::SourceRemoved);
+        }
+    }
+
+    fn end_all(&self, source_id: &str, reason: EndReason) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let now = Instant::now();
+            inner.tickets.retain(|_, t| t.source != source_id);
+            if let Some(state) = inner.sources.get_mut(source_id) {
+                state.reserved = None;
+                for lease in &mut state.leases {
+                    lease.fence.fire(reason);
+                    if !lease.claimed && lease.ended_at.is_none() {
+                        lease.ended_at = Some(now);
+                    }
+                }
+            }
+        }
+        self.persist();
     }
 
     /// The limits in force.
@@ -1414,7 +1477,7 @@ impl IngestHub {
         if let (Some(serde_json::Value::Object(map)), Ok(mut inner)) = (restored, self.inner.lock())
         {
             for (source, entry) in map {
-                if !self.policies.contains_key(&source) {
+                if !self.knows(&source) {
                     continue;
                 }
                 let Some(identity) = entry
@@ -1513,23 +1576,10 @@ impl IngestHub {
     /// Operator end: stop the source's live session (as `OperatorEnded`), burn its
     /// pending tickets and drop its reservation. `false` for an unknown source.
     pub fn end_source(&self, source_id: &str) -> bool {
-        if !self.policies.contains_key(source_id) {
+        if !self.knows(source_id) {
             return false;
         }
-        if let Ok(mut inner) = self.inner.lock() {
-            let now = Instant::now();
-            inner.tickets.retain(|_, t| t.source != source_id);
-            if let Some(state) = inner.sources.get_mut(source_id) {
-                state.reserved = None;
-                for lease in &mut state.leases {
-                    lease.fence.fire(EndReason::OperatorEnded);
-                    if !lease.claimed && lease.ended_at.is_none() {
-                        lease.ended_at = Some(now);
-                    }
-                }
-            }
-        }
-        self.persist();
+        self.end_all(source_id, EndReason::OperatorEnded);
         true
     }
 
@@ -1584,7 +1634,7 @@ impl IngestHub {
         source_id: &str,
         request: LeaseRequest,
     ) -> Result<IssuedLease, LeaseReject> {
-        let policy = self.policies.get(source_id).ok_or(LeaseReject::NotFound)?;
+        let policy = self.policy(source_id).ok_or(LeaseReject::NotFound)?;
         let grants = Grants {
             camera: request.grants.camera,
             mic: request.grants.mic && policy.audio,
