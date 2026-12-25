@@ -412,7 +412,7 @@ internal class AudioDecoder(
     /** Decaying max of handler lateness, ms. Thread: handler. */
     private var lateMs = 0L
     private val edge = EdgeController()
-    private var seenUnderruns = 0
+    private val underrunGate = UnderrunGate(START_GRACE_MS).also { it.restart(0, SystemClock.elapsedRealtime()) }
     private var rateApplied = 1.0
     /** Ahead figures refused as implausible (timestamp jumps: a looped source, a new leg). */
     @Volatile var implausibleAhead = 0L
@@ -431,11 +431,11 @@ internal class AudioDecoder(
      */
     private fun trimToLiveEdge(newestUs: Long) {
         val played = lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
-        val ahead = LiveEdge.ahead(newestUs, played, System.nanoTime() - lastPlayedAtNs)
+        val ahead = LiveEdge.ahead(newestUs, played, System.nanoTime() - lastPlayedAtNs, rateApplied)
         if (ahead == null) { implausibleAhead++; return }
         val now = SystemClock.elapsedRealtime()
         val u = underruns
-        if (u > seenUnderruns) { seenUnderruns = u; edge.underrun(now, ahead, lateMs) }
+        if (underrunGate.counts(u, now)) edge.underrun(now, ahead, lateMs)
         val d = edge.decide(now, ahead, lateMs)
         if (d.rate != rateApplied) {
             rateApplied = d.rate
@@ -469,7 +469,7 @@ internal class AudioDecoder(
      */
     fun aheadMs(newestUs: Long): Long? {
         val played = lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return null
-        return LiveEdge.ahead(newestUs, played, System.nanoTime() - lastPlayedAtNs)
+        return LiveEdge.ahead(newestUs, played, System.nanoTime() - lastPlayedAtNs, rateApplied)
     }
 
     /** Set by a trim: the next PCM written to the track fades in ([SpliceFade]). Thread: handler. */
@@ -498,6 +498,7 @@ internal class AudioDecoder(
         written = 0; firstMediaUs = Long.MIN_VALUE; runs.clear()
         // A new leg: what was audible belongs to the old timeline.
         lastPlayedMediaUs = Long.MIN_VALUE
+        underrunGate.restart(underruns, SystemClock.elapsedRealtime())
     }
 
     private fun feed() {
@@ -586,7 +587,8 @@ internal class AudioDecoder(
     private fun syncClock(t: AudioTrack) {
         if (firstMediaUs == Long.MIN_VALUE || !t.getTimestamp(ts)) return
         val run = runs.lastOrNull { it[0] <= ts.framePosition } ?: runs.firstOrNull() ?: return
-        val mediaUs = run[1] + (ts.framePosition - run[0]) * 1_000_000L / sampleRate
+        // Frames are media samples whatever the playback rate: the map needs no rate term (see LiveEdge.ahead).
+        val mediaUs = LiveEdge.mediaAt(run[0], run[1], ts.framePosition, sampleRate)
         lastPlayedMediaUs = mediaUs; lastPlayedAtNs = ts.nanoTime
         val atDacNow = ts.framePosition + (System.nanoTime() - ts.nanoTime) * sampleRate / 1_000_000_000L
         trackMs = (written - atDacNow) * 1000L / sampleRate
@@ -609,6 +611,7 @@ internal class AudioDecoder(
         /** Live edge for return audio: trim when more than BOUND is queued ahead of the ear, down to TARGET. */
         const val EDGE_BOUND_MS = LiveEdge.BOUND_MS; const val EDGE_TARGET_MS = LiveEdge.TARGET_MS
         const val TRACK_MS = 80
+        const val START_GRACE_MS = 2_000L
     }
 }
 
@@ -637,11 +640,15 @@ internal object LiveEdge {
      * Newest received minus audible now, ms, or null when implausible. A looped source or a new leg restarts
      * timestamps, and run cc16dc21's steady window read -28895 ms. The policy must never act on such a value.
      */
-    fun ahead(newestUs: Long, playedMediaUs: Long, sincePlayedNs: Long): Long? {
+    fun ahead(newestUs: Long, playedMediaUs: Long, sincePlayedNs: Long, rate: Double = 1.0): Long? {
         if (sincePlayedNs < 0 || sincePlayedNs > 2_000_000_000L) return null // stale DAC timestamp
-        val ms = (newestUs - (playedMediaUs + sincePlayedNs / 1_000)) / 1_000
+        // Since the timestamp the DAC consumed media at [rate] × wall time.
+        val ms = (newestUs - (playedMediaUs + (sincePlayedNs / 1_000 * rate).toLong())) / 1_000
         return ms.takeIf { it in AHEAD_MIN_MS..AHEAD_MAX_MS }
     }
+
+    /** Media time of DAC frame [frame] in the run that started at written frame [runFrame] with media [runUs]. */
+    fun mediaAt(runFrame: Long, runUs: Long, frame: Long, sampleRate: Int): Long = runUs + (frame - runFrame) * 1_000_000L / sampleRate
 
     fun plan(aheadMs: Long, pending: List<Pair<Long, Boolean>>, inputPtsUs: List<Long>, newestUs: Long,
              bound: Long = BOUND_MS, target: Long = TARGET_MS): Plan {
@@ -759,5 +766,21 @@ internal object SpliceFade {
             val i = f * channels + c
             shorts.put(i, (shorts.get(i) * f / frames).toShort())
         }
+    }
+}
+
+/**
+ * Which track underruns count against the edge. Starting the track or a new leg starves it by design. Those, and
+ * any within [graceMs] after, never raise the target.
+ */
+internal class UnderrunGate(private val graceMs: Long) {
+    private var seen = 0
+    private var graceUntil = Long.MIN_VALUE
+    fun restart(count: Int, nowMs: Long) { seen = count; graceUntil = nowMs + graceMs }
+    /** True when new underruns appeared outside the grace window. */
+    fun counts(count: Int, nowMs: Long): Boolean {
+        if (count <= seen) return false
+        seen = count
+        return nowMs >= graceUntil
     }
 }

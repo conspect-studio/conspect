@@ -49,4 +49,48 @@ class EdgeControllerTest {
         assertEquals(0, cuts)
         assertTrue(e.events().isEmpty())
     }
+
+    /**
+     * 30 min of drift held by rate: the sender's clock is 0.3 % fast, the controller plays 0.5 % fast or slow. The DAC
+     * position (frames) maps to media time with no rate term, the extrapolation to now uses the rate, and the computed
+     * ahead must equal the true ahead every step: no creep.
+     */
+    @Test fun theAudiblePositionMapHoldsUnderRateCorrectionFor30Minutes() {
+        val sr = 48_000
+        val e = EdgeController()
+        var dacFrames = 0.0          // frames the DAC consumed
+        var newestUs = 180_000.0     // newest received media time; starts 180 ms ahead
+        var rate = 1.0
+        var maxErr = 0L
+        val stepMs = 21L
+        for (k in 0 until (30 * 60_000 / stepMs).toInt()) {
+            dacFrames += sr * stepMs / 1000.0 * rate
+            newestUs += stepMs * 1000.0 * 1.003
+            // The track timestamp is 8 ms old when read.
+            val sinceNs = 8_000_000L
+            val tsFrame = (dacFrames - sr * 0.008 * rate).toLong()
+            val played = LiveEdge.mediaAt(0, 0, tsFrame, sr)
+            val got = checkNotNull(LiveEdge.ahead(newestUs.toLong(), played, sinceNs, rate))
+            val truth = ((newestUs - dacFrames * 1_000_000.0 / sr) / 1000).toLong()
+            maxErr = maxOf(maxErr, kotlin.math.abs(got - truth))
+            val d = e.decide(k * stepMs, got, 0)
+            assertFalse("drift held by rate, never cut (k=$k, ahead=$got)", d.cut)
+            rate = d.rate
+        }
+        assertTrue("map error $maxErr ms", maxErr <= 1)
+        val endAhead = ((newestUs - dacFrames * 1_000_000.0 / sr) / 1000).toLong()
+        assertTrue("held near target after 30 min: $endAhead", kotlin.math.abs(endAhead - e.targetMs) <= EdgeController.DEADBAND_MS + 5)
+    }
+
+    /** A stream restart or a leg change is not an underrun of the edge: the target does not ratchet. */
+    @Test fun restartsAndLegChangesDoNotRaiseTheTarget() {
+        val g = UnderrunGate(2_000); val e = EdgeController()
+        g.restart(0, 0)
+        if (g.counts(3, 500)) e.underrun(500, 0, 0)            // start: starved by design
+        g.restart(3, 60_000)                                     // leg change (flush)
+        if (g.counts(5, 60_400)) e.underrun(60_400, 0, 0)
+        assertEquals(EdgeController.START_MS, e.targetMs)
+        assertTrue(g.counts(6, 70_000))                          // a real one later counts
+        assertFalse(g.counts(6, 70_100))                         // and only once
+    }
 }
