@@ -79,4 +79,19 @@ class TallyTest {
         p.connected()
         assertEquals(TallyNext.Reconnect(2_000), p.afterFailure(null, null))
     }
+
+    /** source-tally: `ended replaced` is terminal for the stream (never reconnected by itself) and shows unknown. */
+    @Test fun replacedIsTerminalAndShowsUnknown() {
+        val st = TallyStream("src")
+        val w = TallyWatch()
+        listOf("event: tally", "data: {\"source_id\":\"src\",\"state\":\"on_programme\",\"audible\":true,\"programmes\":[\"A\"]}", "")
+            .forEach { l -> st.line(l)?.let { w.on(it, 0) } }
+        assertEquals(TallyState.ON_PROGRAMME, w.shown(500).state)
+        var ended: TallyEvent? = null
+        listOf("event: ended", "data: {\"reason\":\"replaced\"}", "").forEach { l -> st.line(l)?.let { ended = it; w.on(it, 600) } }
+        assertEquals(TallyEvent.Ended("replaced"), ended)
+        assertEquals(TallyNext.Replaced, TallyPolicy().afterEnd(ended as TallyEvent.Ended))
+        assertEquals(Tally.UNKNOWN, w.shown(700))
+        assertFalse(TallyPolicy().afterEnd(ended as TallyEvent.Ended) is TallyNext.Reconnect)
+    }
 }

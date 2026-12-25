@@ -47,6 +47,8 @@ internal data class PublishView(
     val audio: Boolean,
     val tally: String,
     val quality: QualityDecision?,
+    /** Smoothed round trip of the live leg (QUIC stats), ms, or null before the first reading. */
+    val rttMs: Long? = null,
 )
 
 /**
@@ -165,11 +167,13 @@ internal class MoqPublisher(
         scope.launch { lost(classifyMoq(e)) }
     }
 
+    @Volatile private var rttMs: Long? = null
+
     private fun view() {
         val s = synchronized(lock) { machine.state }
         val st = status
         onView(PublishView(s, s is LegState.Live && st?.receiving == true, st?.video == true, st?.audio == true,
-            st?.tally ?: "unknown", lastQuality))
+            st?.tally ?: "unknown", lastQuality, rttMs))
     }
 
     private fun mark(name: String) = timeline("$name ${nowMs()}")
@@ -259,13 +263,16 @@ internal class MoqPublisher(
         var misses = 0
         while (synchronized(lock) { leg === l }) {
             val s = runCatching { src.status(l.lease) }.getOrNull()
+            val rtt = runCatching { l.moq.session.stats().rttUs?.toLong()?.div(1000) }.getOrNull()
+            val rttChanged = rtt != null && (rttMs == null || kotlin.math.abs(rtt - rttMs!!) >= 5)
+            if (rtt != null) rttMs = rtt
             if (s != null) {
                 misses = 0
                 val changed = s.receiving != status?.receiving || s.tally != status?.tally || s.video != status?.video || s.audio != status?.audio
                 status = s
                 if (s.receiving) reached("engine-receiving")
                 s.endFailure()?.let { if (it.hold != null) { lost(it); return } }
-                if (changed) view()
+                if (changed || rttChanged) view()
             } else if (++misses == 3 && status?.receiving == true) {
                 status = status?.copy(state = "unknown") // stop claiming "Sending" without the engine's word
                 view()

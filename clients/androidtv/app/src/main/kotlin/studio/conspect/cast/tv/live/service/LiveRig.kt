@@ -105,6 +105,9 @@ internal class LiveRig(
     }
 
     override val sending: Boolean get() = view?.sending == true
+    /** The live leg's round trip (ms) and the engine's tally wire value, for the screen. */
+    val rttMs: Long? get() = view?.rttMs
+    val tally: String get() = view?.tally ?: "unknown"
 
     override fun start(intent: LiveIntent) = h.post {
         if (running) return@post
@@ -183,7 +186,12 @@ internal class LiveRig(
         vRestart.started(nowMs())
     }
 
-    private fun videoFailed(@Suppress("UNUSED_PARAMETER") e: Exception) {
+    /** The last camera or mic failure, in plain words ([SourceFailure]). Cleared when media is sent. */
+    @Volatile override var failure: String? = null
+        private set
+
+    private fun videoFailed(e: Exception) {
+        failure = SourceFailure.camera(e)
         stopVideo()
         h.postDelayed(::startVideo, vRestart.failed(nowMs()))
     }
@@ -209,7 +217,8 @@ internal class LiveRig(
         aRestart.started(nowMs())
     }
 
-    private fun audioFailed(@Suppress("UNUSED_PARAMETER") e: Exception) {
+    private fun audioFailed(e: Exception) {
+        if (failure == null) failure = SourceFailure.mic(e)
         runCatching { audio?.stop() }
         aenc?.release(); aenc = null
         h.postDelayed(::startAudio, aRestart.failed(nowMs()))
@@ -264,4 +273,21 @@ internal class LiveRig(
     override fun stopIso() {}
 
     override fun release() { stopLive(); h.post { thread.quitSafely() } }
+}
+
+/** A source failure as the person reads it (lead, design gate 2: a start that fails says what failed). Pure. */
+internal object SourceFailure {
+    fun camera(e: Exception): String = when {
+        e is SecurityException -> "Camera permission off"
+        e.message == "camera busy" -> "Camera in use by the ISO recording"
+        e.message?.startsWith("camera error 1") == true || e.message?.startsWith("camera error 2") == true -> "Camera in use by another app"
+        e.message?.startsWith("camera error 3") == true -> "Camera turned off by a device policy"
+        e.message == "disconnected" -> "Camera taken by another app"
+        else -> "Camera could not start"
+    }
+    fun mic(e: Exception): String = when {
+        e is SecurityException -> "Microphone permission off"
+        e.message == "mic busy" -> "Microphone in use by the ISO recording"
+        else -> "Microphone could not start"
+    }
 }

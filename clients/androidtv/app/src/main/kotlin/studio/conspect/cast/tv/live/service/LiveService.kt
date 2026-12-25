@@ -64,7 +64,9 @@ class LiveService : Service() {
             for (fx in c.on(LiveEvent.Restored(intent, exit))) when (fx) {
                 LiveEffect.ClearIntent -> LiveIntentStore(intentFile(context)).clear()
                 is LiveEffect.RecordOutcome -> {
-                    OutcomeStore(outcomeFile(context)).record(fx.outcome)
+                    // After a death the app cannot know whether media went out; it was live when it died: sent.
+                    OutcomeStore(outcomeFile(context)).record(OutcomeRecord(fx.outcome, intent.startedAtMs,
+                        System.currentTimeMillis(), everSent = true))
                     android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} by=$by")
                 }
                 LiveEffect.PostInterrupted -> {
@@ -102,9 +104,10 @@ class LiveService : Service() {
          */
         internal fun correctToStoppedByYou(context: Context) {
             val store = LiveIntentStore(intentFile(context))
-            store.load() ?: return
+            val intent = store.load() ?: return
             store.clear()
-            OutcomeStore(outcomeFile(context)).record(Outcome.STOPPED_BY_YOU)
+            OutcomeStore(outcomeFile(context)).record(OutcomeRecord(Outcome.STOPPED_BY_YOU, intent.startedAtMs,
+                System.currentTimeMillis(), everSent = true))
             context.getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
             android.util.Log.i(ALERT_TAG, "corrected to=STOPPED_BY_YOU")
         }
@@ -141,6 +144,8 @@ class LiveService : Service() {
     private var lastOngoing: Pair<String, String>? = null
     /** The engine confirmed media at least once since this broadcast started: later silence is "not sending". */
     @Volatile internal var everSent = false
+    /** The running broadcast's start (wall clock), for its outcome record. */
+    private var startedWallMs = 0L
         private set
 
     override fun onCreate() {
@@ -274,13 +279,14 @@ class LiveService : Service() {
             // Cleared first, then unbound: the watchdog sees no intent and stays silent.
             LiveEffect.ClearIntent -> { store.clear(); watch(false) }
             is LiveEffect.StartMedia -> {
-                everSent = false
+                everSent = false; startedWallMs = fx.intent.startedAtMs
                 if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
                 rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor()
             }
             LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork() }
             LiveEffect.StopIso -> rig?.stopIso()
-            is LiveEffect.RecordOutcome -> OutcomeStore(outcomeFile(this)).record(fx.outcome)
+            is LiveEffect.RecordOutcome -> OutcomeStore(outcomeFile(this)).record(OutcomeRecord(fx.outcome,
+                startedWallMs, System.currentTimeMillis(), everSent, if (everSent) null else rig?.failure))
             // Opened by the activity that handled the tap; the service has nothing to start.
             is LiveEffect.OpenPreview -> {}
             is LiveEffect.MicLive -> rig?.micLive(fx.on)
@@ -448,6 +454,8 @@ internal interface MediaRig {
     fun stopLive()
     /** Closes the ISO file safely (moov written), keeping what was recorded. */
     fun stopIso()
+    /** Why the camera or mic could not start, in plain words, or null (shown when a start never sent). */
+    val failure: String? get() = null
     fun micLive(on: Boolean)
     fun cue(cue: LiveCue)
     fun networkChanged()

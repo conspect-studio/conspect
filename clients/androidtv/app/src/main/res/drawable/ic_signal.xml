@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Signal bars: link quality. Drawn for Conspect (board r4-04/r4-05); strokes 2 on a 24 grid, tinted at use. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M4,16h3v4h-3zM9.5,12h3v8h-3zM15,8h3v12h-3z" />
+</vector>

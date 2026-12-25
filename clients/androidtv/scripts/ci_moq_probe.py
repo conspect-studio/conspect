@@ -808,7 +808,9 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
         emulator = subprocess.Popen(
             [str(sdk / 'emulator/emulator'), '-avd', AVD, '-port', str(cc.PORT), '-accel', 'on',
              '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-no-metrics', '-gpu', 'swiftshader_indirect',
-             '-camera-back', 'none', '-camera-front', 'none'],
+             # The emulated back camera (a moving 3D scene): the live screen's preview and the sending
+             # screenshots show a real camera picture (run 51835974190 had none, so real=1 never sent).
+             '-camera-back', 'emulated', '-camera-front', 'none'],
             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True, env=cs.owned_env())
         cc.wait_for_boot(device, emulator)
         iso.verify_device(device)

@@ -61,6 +61,7 @@ internal sealed class LiveEffect {
     data object PostInterrupted : LiveEffect()
     data object CancelInterrupted : LiveEffect()
     data class OpenPreview(val intent: LiveIntent) : LiveEffect()
+    /** The service writes it with the broadcast's own facts (start, ever sent, failure): [OutcomeRecord]. */
     data class RecordOutcome(val outcome: Outcome) : LiveEffect()
     data object Locks : LiveEffect()
     data object ReleaseLocks : LiveEffect()

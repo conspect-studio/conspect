@@ -61,4 +61,51 @@ class LiveScreenModelTest {
         assertTrue(LiveScreenModel.screen(idle).meterInRow)
         assertFalse(LiveScreenModel.screen(idle.copy(fontScale = 2f)).meterInRow)
     }
+
+    /** Lead, design gate 2: every control has a drawn icon; Go live is the larger primary with its arrow. */
+    @Test fun everyControlHasAnIconAndGoLiveIsPrimary() {
+        for (p in LivePhase.entries) for (iso in listOf(false, true)) {
+            val s = LiveScreenModel.screen(idle.copy(phase = p, iso = iso))
+            assertTrue("$p/$iso", s.buttons.all { it.icon != null })
+            assertEquals(1, s.buttons.count { it.primary })
+            assertNotNull(s.chip.icon); assertNotNull(s.tally?.icon)
+        }
+        assertEquals(Icon.ARROW_UP, slot(LiveScreenModel.screen(idle), Slot.GO_LIVE).icon)
+        assertEquals(Icon.HELP, LiveScreenModel.screen(idle).tally!!.icon)
+        assertEquals(Icon.MINUS_CIRCLE, LiveScreenModel.screen(idle).chip.icon)
+        assertEquals(Icon.ARROW_UP, LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING)).chip.icon)
+    }
+
+    /** An empty picture never shows without its reason; Go live and ISO say why they are off. */
+    @Test fun noPictureAlwaysHasAReason() {
+        assertNull(LiveScreenModel.screen(idle).noPicture)
+        assertEquals("Camera permission off", LiveScreenModel.screen(idle.copy(cameraProblem = "Camera permission off")).noPicture)
+        val none = LiveScreenModel.screen(idle.copy(camera = false, micWanted = false))
+        assertEquals("Camera off", none.noPicture)
+        assertFalse(slot(none, Slot.GO_LIVE).enabled)
+        assertEquals("Camera and mic off · turn one on to go live", none.info!!.right)
+        assertEquals("ISO needs the camera", slot(none, Slot.RECORD_ISO).label)
+        assertFalse(slot(none, Slot.RECORD_ISO).enabled)
+        // Mic alone is a valid send: Go live stays on, and the row says what is sent.
+        val micOnly = LiveScreenModel.screen(idle.copy(cameraProblem = "Camera in use by another app"))
+        assertTrue(slot(micOnly, Slot.GO_LIVE).enabled)
+        assertEquals("Mic only: camera in use by another app", micOnly.info!!.right)
+    }
+
+    @Test fun readinessLineQualityAndRec() {
+        assertEquals("Ready: camera + mic", LiveScreenModel.screen(idle).info!!.right)
+        val sending = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, rttMs = 38, iso = true, sinceMs = 0, nowMs = 252_000))
+        assertEquals("Good · 38 ms", sending.info!!.right)
+        assertEquals("REC 00:04:12", sending.rec)
+        assertNull(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING)).rec)
+        assertTrue(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, rttMs = 400)).info!!.rightWarn)
+    }
+
+    /** "1 to check" says what it is; more than one is a count; both open the list. */
+    @Test fun theReadinessChipNamesASingleItem() {
+        val one = listOf(CheckRow(Check.NOTIFICATIONS, CheckState.MISSING), CheckRow(Check.CAMERA, CheckState.OK))
+        assertEquals("Notifications: Off", LiveScreenModel.screen(idle.copy(readiness = one)).readinessTitle)
+        assertEquals("3 to check", LiveScreenModel.screen(idle).readinessTitle)
+        assertNull(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING)).readinessTitle)
+    }
 }

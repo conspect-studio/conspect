@@ -54,9 +54,46 @@ internal class LiveIntentStore(private val file: File) {
     @Synchronized fun clear() { file.delete() }
 }
 
-/** The last outcome to show once at the next launch ("Stopped by you", "Ended: battery"). */
+/**
+ * The last broadcast's outcome, shown once at the next live screen ("Stopped by you", "Ended: battery"), tied to the
+ * broadcast it belongs to: its start time, whether it ever sent, and when it ended. A screen shows it only when it is
+ * recent ([OutcomeNote]); a broadcast that never sent is never "Stopped by you" but "Didn't go live", with the failure.
+ */
+internal data class OutcomeRecord(val outcome: Outcome, val broadcastStartedAtMs: Long, val endedAtMs: Long,
+    val everSent: Boolean, val failure: String? = null)
+
 internal class OutcomeStore(private val file: File) {
-    @Synchronized fun record(o: Outcome) { file.writeText(o.name) }
-    @Synchronized fun take(): Outcome? = if (!file.exists()) null else
-        runCatching { Outcome.valueOf(file.readText().trim()) }.getOrNull().also { file.delete() }
+    @Synchronized fun record(r: OutcomeRecord) {
+        file.writeText(JSONObject().put("v", 2).put("outcome", r.outcome.name).put("started", r.broadcastStartedAtMs)
+            .put("ended", r.endedAtMs).put("sent", r.everSent).also { o -> r.failure?.let { o.put("failure", it) } }.toString())
+    }
+    /** Read once and removed. An old-format or unreadable file is dropped: it cannot be tied to a broadcast. */
+    @Synchronized fun take(): OutcomeRecord? = if (!file.exists()) null else runCatching {
+        val o = JSONObject(file.readText())
+        require(o.getInt("v") == 2)
+        OutcomeRecord(Outcome.valueOf(o.getString("outcome")), o.getLong("started"), o.getLong("ended"),
+            o.getBoolean("sent"), o.optString("failure").takeIf { it.isNotEmpty() })
+    }.getOrNull().also { file.delete() }
+}
+
+/**
+ * What the live screen says about the last broadcast (lead, design gate 2: "Stopped by you" appeared when the user had
+ * stopped nothing; the start had never sent). Pure.
+ * - Older than [FRESH_MS]: nothing (a leftover from an earlier session is not news).
+ * - Never sent: "Didn't go live", with what failed when known; never "Stopped by you".
+ * - Otherwise the outcome, with how long it ran.
+ */
+internal object OutcomeNote {
+    const val FRESH_MS = 10 * 60_000L
+
+    fun text(r: OutcomeRecord?, nowMs: Long): String? {
+        if (r == null || nowMs - r.endedAtMs !in 0..FRESH_MS) return null
+        if (!r.everSent) return "Didn't go live" + (r.failure?.let { " · $it" } ?: " · nothing was sent")
+        val mins = ((r.endedAtMs - r.broadcastStartedAtMs) / 60_000).coerceAtLeast(0)
+        val ran = if (mins < 1) "under a minute" else "$mins min"
+        return when (r.outcome) {
+            Outcome.STOPPED_BY_YOU -> "You stopped live after $ran"
+            Outcome.ENDED_BATTERY -> "Ended: battery low, after $ran"
+        }
+    }
 }

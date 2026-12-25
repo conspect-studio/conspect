@@ -123,6 +123,12 @@ internal sealed class TallyNext {
     data class Person(val reason: PersonReason) : TallyNext()
     /** 403: this credential may not see this source. Not retried with the same session. */
     data object Forbidden : TallyNext()
+    /**
+     * `ended {"reason":"replaced"}` (source-tally): a newer stream of the same session for the same source took this
+     * one's place. Terminal for this stream, never reconnected by itself: two streams would evict each other for ever.
+     * Shown as unknown; the next user action or session renewal may open a stream again.
+     */
+    data object Replaced : TallyNext()
 }
 
 /**
@@ -136,6 +142,7 @@ internal class TallyPolicy(private var retryMs: Long = 2_000) {
     fun connected() { failures = 0 }
 
     fun afterEnd(e: TallyEvent.Ended): TallyNext = when {
+        e.reason == "replaced" -> TallyNext.Replaced
         e.person != null -> TallyNext.Person(checkNotNull(e.person))
         e.reason == "session-ended" -> TallyNext.NeedsSession
         else -> TallyNext.NeedsSession

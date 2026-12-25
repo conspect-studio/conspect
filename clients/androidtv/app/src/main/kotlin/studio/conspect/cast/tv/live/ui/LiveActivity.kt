@@ -27,11 +27,13 @@ import studio.conspect.cast.tv.live.service.LiveIntent
 import studio.conspect.cast.tv.live.service.LiveMode
 import studio.conspect.cast.tv.live.service.LiveService
 import studio.conspect.cast.tv.live.service.Outcome
+import studio.conspect.cast.tv.live.service.OutcomeNote
 import studio.conspect.cast.tv.live.service.OutcomeStore
 import studio.conspect.cast.tv.live.service.Readiness
 import studio.conspect.cast.tv.live.service.ReadinessProbe
 import studio.conspect.cast.tv.live.service.LiveController
 import kotlin.math.roundToInt
+import studio.conspect.cast.tv.R
 
 /**
  * The live screen (boards r4-05, r4-27): preview, state chip, readiness chip, info row and the five slots. The
@@ -51,6 +53,20 @@ class LiveActivity : Activity() {
         const val EXTRA_OBJECT = "object"
         const val EXTRA_DESTINATION = "destination"
         private const val REQ_PERMS = 7
+        private const val BG = 0xff0a0c10.toInt()
+        private const val PANEL = 0xff1b2230.toInt()
+        private const val SCRIM = 0xcc0a0c10.toInt()
+        private const val WHITE = 0xffedf1f7.toInt()
+        private const val MUTED = 0xffbec6d3.toInt()
+        private const val DIM = 0xff8a94a6.toInt()
+        private const val LINE = 0xff8a94a6.toInt()
+        private const val AMBER = 0xffffc05b.toInt()
+        private const val RED = 0xffff7e7e.toInt()
+        private const val BLUE = 0xff6aa6ff.toInt()
+        private const val BLUE_PRESSED = 0xff4a86df.toInt()
+        private const val CONTROL = 0xff181d27.toInt()
+        private const val CONTROL_LINE = 0xff5b6577.toInt()
+        private const val CONTROL_PRESSED = 0xff2a3140.toInt()
     }
 
     private var service: LiveService? = null
@@ -74,6 +90,16 @@ class LiveActivity : Activity() {
     private var chainAnswered = false
 
     private lateinit var root: FrameLayout
+    private lateinit var picture: FrameLayout
+    private lateinit var noPicture: TextView
+    private lateinit var rec: TextView
+    private lateinit var isoInfo: TextView
+    private lateinit var isoOnly: TextView
+    private lateinit var infoRight: TextView
+    /** The first preview frame arrived (until then the panel says "Starting camera…"). */
+    private var pictureSeen = false
+    /** The camera before Go live, on the same preview surface; closed when live starts (PreviewCamera). */
+    private val previewCamera by lazy { PreviewCamera(this) { runOnUiThread { render() } } }
     private lateinit var chip: TextView
     private lateinit var pill: TextView
     private lateinit var readinessChip: TextView
@@ -100,12 +126,11 @@ class LiveActivity : Activity() {
         // From "Sign in to keep sending": sign in now; the running broadcast resumes itself afterwards.
         if (state == null && intent.getBooleanExtra(EXTRA_SIGN_IN, false))
             startActivity(Intent(this, AccountActivity::class.java).putExtra(AccountActivity.EXTRA_RESUME, true))
-        // Outcome of the last broadcast, shown once ("Stopped by you", "Ended: battery").
-        when (OutcomeStore(LiveService.outcomeFile(this)).take()) {
-            Outcome.ENDED_BATTERY -> ended = EndReason.BATTERY
-            Outcome.STOPPED_BY_YOU -> awayNote = "Stopped by you"
-            null -> {}
-        }
+        // The last broadcast's outcome, once, only if recent, and true to it: a start that never sent says what
+        // failed, never "Stopped by you" (OutcomeNote). Dismissible.
+        val last = OutcomeStore(LiveService.outcomeFile(this)).take()
+        if (last?.outcome == Outcome.ENDED_BATTERY && last.everSent) ended = EndReason.BATTERY
+        else awayNote = OutcomeNote.text(last, System.currentTimeMillis())
     }
 
     override fun onSaveInstanceState(out: Bundle) {
@@ -123,6 +148,7 @@ class LiveActivity : Activity() {
         resumed = true
         service?.screenVisible(true)
         service?.takeAwayNoteMs()?.let { awayNote = "Not sending for ${it / 60_000} min while you were away" }
+        if (service?.state()?.mode !is LiveMode.Running) previewCamera.attach()
         render()
         root.post(meterTick)
     }
@@ -131,6 +157,7 @@ class LiveActivity : Activity() {
         resumed = false
         val live = service?.state()?.mode is LiveMode.Running
         service?.screenVisible(false)
+        previewCamera.detach() // never hold the camera while not shown
         // The first leave while live says once that the broadcast keeps going.
         if (live && ReadinessProbe.takeShownOnce(this, "first_leave")) shownOnce()
         super.onPause()
@@ -145,19 +172,43 @@ class LiveActivity : Activity() {
 
     // ---- view building -------------------------------------------------------------------------------------------
 
-    private fun outline(fill: Int, stroke: Int, radius: Int) = GradientDrawable().apply {
-        setColor(fill); cornerRadius = dp(radius).toFloat(); setStroke(dp(2), stroke)
+    private fun outline(fill: Int, stroke: Int, radius: Int, strokeDp: Int = 2) = GradientDrawable().apply {
+        setColor(fill); cornerRadius = dp(radius).toFloat(); if (strokeDp > 0) setStroke(dp(strokeDp), stroke)
     }
 
-    private fun label(size: Float, color: Int = 0xffedf1f7.toInt(), bold: Boolean = false) = TextView(this).apply {
+    private fun label(size: Float, color: Int = WHITE, bold: Boolean = false) = TextView(this).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, size); setTextColor(color)
         if (bold) setTypeface(Typeface.DEFAULT, Typeface.BOLD)
     }
 
+    /** A drawn vector icon (res/drawable), tinted; never a font glyph or emoji. */
+    private fun icon(res: Int, sizeDp: Int, tint: Int = WHITE): android.graphics.drawable.Drawable =
+        checkNotNull(getDrawable(res)).mutate().apply { setTint(tint); setBounds(0, 0, dp(sizeDp), dp(sizeDp)) }
+
+    private fun res(i: Icon) = when (i) {
+        Icon.MINUS_CIRCLE -> R.drawable.ic_minus_circle; Icon.SPINNER -> R.drawable.ic_spinner
+        Icon.ARROW_UP -> R.drawable.ic_arrow_up; Icon.WARNING -> R.drawable.ic_warning; Icon.HELP -> R.drawable.ic_help_circle
+        Icon.MIC -> R.drawable.ic_mic; Icon.MIC_OFF -> R.drawable.ic_mic_off; Icon.HEADPHONES -> R.drawable.ic_headphones
+        Icon.SWITCH -> R.drawable.ic_switch_camera; Icon.RECORD -> R.drawable.ic_record; Icon.STOP -> R.drawable.ic_stop_live
+        Icon.CHECK -> R.drawable.ic_check; Icon.SIGNAL -> R.drawable.ic_signal; Icon.CAMERA_OFF -> R.drawable.ic_camera_off
+        Icon.REC_DOT -> R.drawable.ic_rec_dot
+    }
+
+    /** Status, not a control: text with a leading icon, never clickable or focusable. */
+    private fun status(size: Float, bold: Boolean = true) = label(size, bold = bold).apply {
+        gravity = Gravity.CENTER_VERTICAL; compoundDrawablePadding = dp(8)
+        isClickable = false; isFocusable = false
+    }
+
     private fun build() {
-        root = FrameLayout(this).apply { setBackgroundColor(0xff0a0c10.toInt()); fitsSystemWindows = true }
-        // The preview is the live camera's own second target (LivePreview): exactly what is sent, never a second
-        // camera. Before Go live the frame stays dark ("Camera starts when you go live").
+        root = FrameLayout(this).apply { setBackgroundColor(BG); fitsSystemWindows = true }
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(column, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        // The picture panel: the camera's own second target (LivePreview), exactly what is sent; the preview camera
+        // runs before Go live too (PreviewCamera). No picture: the board's camera-off icon and the reason.
+        picture = FrameLayout(this).apply { setBackgroundColor(PANEL) }
+        column.addView(picture, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         val preview = android.view.TextureView(this).apply {
             contentDescription = "Camera preview"
             surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
@@ -165,34 +216,40 @@ class LiveActivity : Activity() {
                     t.setDefaultBufferSize(1280, 720)
                     previewSurface = android.view.Surface(t)
                     studio.conspect.cast.tv.live.service.LivePreview.set(previewSurface)
+                    previewCamera.attach()
                 }
                 override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) {}
                 override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean {
+                    previewCamera.detach()
                     // Detach from the camera first; the texture is released by the view after this returns.
                     if (studio.conspect.cast.tv.live.service.LivePreview.surface === previewSurface)
                         studio.conspect.cast.tv.live.service.LivePreview.set(null)
                     previewSurface?.release(); previewSurface = null
                     return true
                 }
-                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {}
+                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {
+                    if (!pictureSeen) { pictureSeen = true; runOnUiThread { render() } }
+                }
             }
         }
-        root.addView(View(this).apply { setBackgroundColor(0xff1b2230.toInt()) }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        root.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(column, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        picture.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        noPicture = status(17f, bold = false).apply {
+            gravity = Gravity.CENTER; setTextColor(MUTED); compoundDrawablePadding = dp(12)
+            setCompoundDrawablesRelative(null, icon(R.drawable.ic_camera_off, 56, MUTED), null, null)
+        }
+        picture.addView(noPicture, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
 
         val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), 0) }
-        column.addView(top, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        // Board r4-05: studio name left, tally chip right, above the state chip.
+        picture.addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+        // Board r4-05: studio name left, tally right, above the state chip.
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        studioChip = label(15f, bold = true).apply {
-            background = outline(0xcc0a0c10.toInt(), 0xcc0a0c10.toInt(), 20); setPadding(dp(14), dp(8), dp(14), dp(8))
+        studioChip = status(15f).apply {
+            background = outline(SCRIM, SCRIM, 20, 0); setPadding(dp(14), dp(8), dp(14), dp(8))
             text = intent.getStringExtra(EXTRA_DESTINATION) ?: "Studio"
         }
-        tally = label(15f).apply {
-            background = outline(0xcc0a0c10.toInt(), 0xff8a94a6.toInt(), 20); setPadding(dp(14), dp(8), dp(14), dp(8))
-            text = "Tally unknown"; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        tally = status(15f, bold = false).apply {
+            background = outline(SCRIM, LINE, 20); setPadding(dp(12), dp(8), dp(14), dp(8))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         bar.addView(studioChip)
         bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
@@ -203,41 +260,58 @@ class LiveActivity : Activity() {
             minimumHeight = dp(48); setPadding(dp(16), dp(6), dp(16), dp(6))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        chip = label(17f, bold = true)
-        pill = label(15f, 0xff0a0c10.toInt(), true).apply {
-            background = outline(0xffffc05b.toInt(), 0xffffc05b.toInt(), 20); setPadding(dp(10), dp(4), dp(10), dp(4))
+        chip = status(17f)
+        pill = status(15f).apply {
+            setTextColor(BG); background = outline(AMBER, AMBER, 20); setPadding(dp(10), dp(4), dp(10), dp(4))
         }
         chipRow.addView(chip)
         chipRow.addView(pill, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(10) })
         top.addView(chipRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        readinessChip = label(15f, 0xffffc05b.toInt(), true).apply {
-            background = outline(0xcc0a0c10.toInt(), 0xffffc05b.toInt(), 24)
-            setPadding(dp(14), dp(8), dp(14), dp(8)); minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL
+        rec = status(16f).apply {
+            background = outline(SCRIM, SCRIM, 20, 0); setPadding(dp(12), dp(6), dp(14), dp(6))
+            setCompoundDrawablesRelative(icon(R.drawable.ic_rec_dot, 18), null, null, null)
+        }
+        top.addView(rec, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        // The one tappable thing up here: reads as a link (underlined text, chevron), opens the list in one tap.
+        readinessChip = label(15f, AMBER, true).apply {
+            setPadding(dp(4), dp(8), dp(4), dp(8)); minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL
+            compoundDrawablePadding = dp(8); paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
             setOnClickListener { readiness() }
         }
-        top.addView(readinessChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        top.addView(readinessChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(6) })
 
-        column.addView(View(this), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        // ISO format and time left (board r4-04), above the bottom edge of the picture.
+        isoInfo = label(14f).apply {
+            background = outline(SCRIM, SCRIM, 14, 0); setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        picture.addView(isoInfo, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
+            .apply { setMargins(dp(16), 0, 0, dp(64)) })
         banner = label(15f, bold = true).apply {
-            background = outline(0xe60a0c10.toInt(), 0xffffc05b.toInt(), 14)
-            setPadding(dp(14), dp(10), dp(14), dp(10)); gravity = Gravity.CENTER
+            background = outline(0xe60a0c10.toInt(), AMBER, 14)
+            setPadding(dp(14), dp(10), dp(14), dp(10)); gravity = Gravity.CENTER; compoundDrawablePadding = dp(8)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        column.addView(banner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(8)) })
+        picture.addView(banner, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
+            .apply { setMargins(dp(16), 0, dp(16), dp(12)) })
 
         val bottom = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(0xff0a0c10.toInt())
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
             setPadding(dp(12), dp(8), dp(12), dp(16)) // 16 dp clearance above the gesture area
         }
         column.addView(bottom, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        micRow = label(14f).apply { minHeight = dp(40); gravity = Gravity.CENTER_VERTICAL }
+        // Info row (board r4-04/05): mic icon, name and meter on the left; readiness or link quality on the right.
+        val micLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(44) }
+        micRow = status(15f, bold = false)
         meter = MeterView(this, studio.conspect.cast.tv.live.service.MicLevel.STEPS)
-        val micLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        isoOnly = status(13f).apply { setTextColor(AMBER); background = outline(0, AMBER, 10); setPadding(dp(8), dp(2), dp(8), dp(2)); text = "ISO only" }
+        infoRight = status(15f, bold = false).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
         micLine.addView(micRow, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        micLine.addView(meter, LinearLayout.LayoutParams(dp(120), dp(24)).apply { leftMargin = dp(16) })
+        micLine.addView(meter, LinearLayout.LayoutParams(dp(96), dp(22)).apply { marginStart = dp(12) })
+        micLine.addView(isoOnly, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+        micLine.addView(infoRight, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
         bottom.addView(micLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        slots = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        slots = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         setContentView(root)
     }
 
@@ -245,14 +319,13 @@ class LiveActivity : Activity() {
 
     private var micLabel = "Phone mic"
 
-    /** "Phone mic ▮▮▮▮▮▯▯▯" (8 segments); dimmed when not sent for live, as on the board. */
+    /** Mic name with its drawn icon and the 8-bar meter; dimmed when not sent for live, as on the board. */
     private fun paintMeter() {
         if (!::micRow.isInitialized) return
         val lvl = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.micLevel ?: 0
         val n = studio.conspect.cast.tv.live.service.MicLevel.STEPS
         micRow.text = micLabel
         meter.level = lvl
-        meter.dim = service?.state()?.let { !it.micSending } ?: true
         micRow.contentDescription = "$micLabel, level $lvl of $n"
     }
 
@@ -266,10 +339,17 @@ class LiveActivity : Activity() {
             else -> LivePhase.CONNECTING
         }
         val rows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = true, wantMic = wantMic, wantIso = wantIso))
+        val rig = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
+        val problem = when {
+            checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED -> "Camera permission off"
+            r != null -> rig?.failure?.takeIf { it.startsWith("Camera") }
+            else -> previewCamera.problem
+        }
         return ScreenFacts(phase, camera = r?.intent?.camera ?: true, micWanted = r?.intent?.mic ?: wantMic,
             muted = c?.muted == true, inCall = c?.inCall == true, iso = r?.iso ?: false,
             returnOn = r?.intent?.returnOn ?: returnOn, readiness = rows, ended = if (r == null) ended else null,
-            fontScale = resources.configuration.fontScale)
+            fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
+            sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown")
     }
 
     private fun render() {
@@ -279,44 +359,118 @@ class LiveActivity : Activity() {
         chip.text = s.chip.text
         val chipRow = chip.parent as View
         chipRow.background = when (s.chip.style) {
-            ChipStyle.FILLED -> outline(0xffedf1f7.toInt(), 0xffedf1f7.toInt(), 24)
-            ChipStyle.OUTLINED -> outline(0xcc0a0c10.toInt(), 0xffedf1f7.toInt(), 24)
-            ChipStyle.WARNING -> outline(0xcc0a0c10.toInt(), 0xffff7e7e.toInt(), 24)
+            ChipStyle.FILLED -> outline(WHITE, WHITE, 24)
+            ChipStyle.OUTLINED -> outline(SCRIM, WHITE, 24)
+            ChipStyle.WARNING -> outline(SCRIM, RED, 24)
         }
-        chip.setTextColor(if (s.chip.style == ChipStyle.FILLED) 0xff0a0c10.toInt() else 0xffedf1f7.toInt())
+        val chipInk = if (s.chip.style == ChipStyle.FILLED) BG else WHITE
+        chip.setTextColor(chipInk)
+        chip.setCompoundDrawablesRelative(s.chip.icon?.let { icon(res(it), 22, chipInk) }, null, null, null)
         pill.visibility = if (s.chip.pill != null) View.VISIBLE else View.GONE
         pill.text = s.chip.pill
-        readinessChip.visibility = if (s.readinessChip != null) View.VISIBLE else View.GONE
-        readinessChip.text = s.readinessChip?.let { "⚠  $it ›" }
+        pill.setCompoundDrawablesRelative(if (s.chip.pill != null) icon(R.drawable.ic_mic_off, 18, BG) else null, null, null, null)
+        s.tally?.let { t ->
+            tally.text = t.text
+            val ink = if (t.style == ChipStyle.FILLED) BG else WHITE
+            tally.setTextColor(ink)
+            tally.background = if (t.style == ChipStyle.FILLED) outline(RED, RED, 20) else outline(SCRIM, LINE, 20)
+            tally.setCompoundDrawablesRelative(t.icon?.let { icon(res(it), 20, ink) }, null, null, null)
+        }
+        rec.visibility = if (s.rec != null) View.VISIBLE else View.GONE
+        rec.text = s.rec
+        readinessChip.visibility = if (s.readinessTitle != null) View.VISIBLE else View.GONE
+        readinessChip.text = s.readinessTitle
+        readinessChip.contentDescription = s.readinessTitle?.let { "$it. Open the list" }
+        readinessChip.setCompoundDrawablesRelative(icon(R.drawable.ic_warning, 20, AMBER), null, icon(R.drawable.ic_chevron, 18, AMBER), null)
+        // No picture: never an empty panel without the reason. Before the first frame: "Starting camera…".
+        val why = s.noPicture ?: if (!pictureSeen) "Starting camera…" else null
+        noPicture.visibility = if (why != null) View.VISIBLE else View.GONE
+        noPicture.text = why
+        // ISO: format and time left while choosing or recording (board r4-04).
+        val isoShown = wantIso || f.iso
+        isoInfo.visibility = if (isoShown && s.noPicture == null) View.VISIBLE else View.GONE
+        if (isoShown) isoInfo.text = isoLine(f.micWanted)
         // The sign-in chain ends 30 days after sign-in (server rule): said in the last days, never a stop.
         val note = s.banner ?: awayNote ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
         banner.visibility = if (note != null) View.VISIBLE else View.GONE
+        // The last broadcast's note is news, not a state: a tap dismisses it (a drawn cross).
+        val dismissible = s.banner == null && awayNote != null
         banner.text = note
-        micLabel = s.micLabel
+        banner.setCompoundDrawablesRelative(null, null, if (dismissible) icon(R.drawable.ic_close, 20) else null, null)
+        banner.setOnClickListener(if (dismissible) View.OnClickListener { awayNote = null; render() } else null)
+        banner.isClickable = dismissible
+        banner.contentDescription = if (dismissible) "$note. Dismiss" else null
+        // Info row.
+        val info = s.info
+        micLabel = s.micLabel.takeIf { it != "ISO only" } ?: "Phone mic"
+        if (info != null) {
+            val micInk = if (info.micIcon == Icon.MIC_OFF && f.muted) AMBER else WHITE
+            micRow.setCompoundDrawablesRelative(icon(res(info.micIcon), 22, micInk), null, null, null)
+            meter.dim = info.meterDim
+            meter.visibility = if (s.meterInRow) View.VISIBLE else View.GONE
+            isoOnly.visibility = if (info.isoOnly) View.VISIBLE else View.GONE
+            infoRight.text = info.right
+            infoRight.setTextColor(if (info.rightWarn) AMBER else WHITE)
+            infoRight.setCompoundDrawablesRelative(info.rightIcon?.let { icon(res(it), 20, if (info.rightWarn) AMBER else WHITE) }, null, null, null)
+        }
         paintMeter()
         slots.removeAllViews()
         for (b in s.buttons) slots.addView(slot(b), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
     }
 
+    /** "ISO 1080p30 · 5 Mb/s" and the time left on this phone's free space (IsoCapacity's estimate). */
+    private fun isoLine(mic: Boolean): String {
+        val free = runCatching { noBackupFilesDir.usableSpace }.getOrNull()
+        val secs = free?.let { studio.conspect.cast.tv.iso.IsoCapacity.secondsLeft(it, mic) }
+        val left = when {
+            secs == null -> "Free space unknown"
+            secs >= 3600 -> "${secs / 3600} h ${secs / 60 % 60} min free"
+            else -> "${secs / 60} min free"
+        }
+        return "ISO · ${studio.conspect.cast.tv.iso.IsoCapacity.VIDEO_BITS / 1_000_000} Mb/s\n$left"
+    }
+
+    /**
+     * One slot of the board: a round control with its drawn icon, the label under it. Go live is larger, with its
+     * label inside under the arrow. States: enabled (outlined), active (ring brighter), disabled (dim, says why in the
+     * label), pressed (a ripple-like fill), amber (muted / in call).
+     */
     private fun slot(b: studio.conspect.cast.tv.live.ui.Button): View {
         val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
-        val size = dp(64)
-        val control: View = if (b.hold) HoldButton(this, if (b.slot == Slot.STOP_LIVE) 0xffff7e7e.toInt() else 0xffedf1f7.toInt(),
+        val size = dp(if (b.primary) 84 else 62)
+        val ink = when { !b.enabled -> DIM; b.amber -> AMBER; else -> WHITE }
+        val control: View = if (b.hold) HoldButton(this, if (b.slot == Slot.STOP_LIVE) RED else WHITE,
             onHeld = { held(b.slot) }, onAccessibleClick = { confirm(b.slot) }).apply {
             glyph = if (b.slot == Slot.STOP_ISO) HoldButton.Glyph.STOP_ISO else HoldButton.Glyph.STOP_LIVE
             contentDescription = b.label
-        } else Button(this).apply {
-            isAllCaps = false; text = ""
-            contentDescription = b.label; isEnabled = b.enabled
-            background = when {
-                b.slot == Slot.GO_LIVE -> outline(0xff6aa6ff.toInt(), 0xff6aa6ff.toInt(), 40)
-                b.amber -> outline(0x33ffc05b, 0xffffc05b.toInt(), 40)
-                else -> outline(0xff181d27.toInt(), 0xff363f4d.toInt(), 40)
+        } else LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            isClickable = b.enabled; isFocusable = b.enabled; isEnabled = b.enabled
+            contentDescription = b.label + if (!b.enabled) ", unavailable" else ""
+            val fill = when { b.primary && b.enabled -> BLUE; b.primary -> CONTROL; b.amber -> 0x33ffc05b; else -> CONTROL }
+            val ring = when { b.primary && b.enabled -> BLUE; !b.enabled -> CONTROL_LINE; b.amber -> AMBER; b.active -> WHITE; else -> CONTROL_LINE }
+            val normal = outline(fill, ring, 48, if (b.active || b.amber) 3 else 2)
+            val pressed = outline(if (b.primary) BLUE_PRESSED else CONTROL_PRESSED, ring, 48, 3)
+            background = android.graphics.drawable.StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), pressed); addState(intArrayOf(), normal)
             }
+            alpha = if (b.enabled) 1f else 0.55f
+            val glyphInk = if (b.primary && b.enabled) BG else ink
+            if (b.slot == Slot.RECORD_ISO) {
+                // Board r4-04: a white disc in a ring; a dark disc when the ISO cannot record.
+                addView(View(context).apply { background = icon(R.drawable.ic_record, 40, if (b.enabled) WHITE else CONTROL_LINE) },
+                    LinearLayout.LayoutParams(dp(40), dp(40)))
+            } else addView(View(context).apply { background = icon(res(b.icon ?: Icon.MIC), if (b.primary) 30 else 26, glyphInk) },
+                LinearLayout.LayoutParams(dp(if (b.primary) 30 else 26), dp(if (b.primary) 30 else 26)))
+            if (b.primary) addView(label(14f, glyphInk, true).apply { text = b.label; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
+                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(2) })
+            if (b.icon == Icon.SPINNER) (getChildAt(0)).animate().rotationBy(360f * 1000).setDuration(1_000L * 1000)
+                .setInterpolator(android.view.animation.LinearInterpolator()).start()
             setOnClickListener { tap(b.slot) }
         }
         cell.addView(control, LinearLayout.LayoutParams(size, size))
-        cell.addView(label(13f, if (b.amber) 0xffffc05b.toInt() else 0xffedf1f7.toInt(), true).apply {
+        // Labels under every control (the hold cue under both stops, at all times); Go live has it inside.
+        if (!b.primary || b.hold) cell.addView(label(13f, ink, true).apply {
             text = b.label; gravity = Gravity.CENTER; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(6) })
         return cell
@@ -390,6 +544,8 @@ class LiveActivity : Activity() {
         }
         val i = LiveIntent(engine, obj, camera = true, mic = wantMic, iso = wantIso, returnOn = returnOn,
             startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION))
+        // The preview camera hands the device (and the camera gate) to the live camera, which shows on the same surface.
+        previewCamera.detach()
         val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START).putExtra(LiveService.EXTRA_INTENT, i.toJson())
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
         bindService(Intent(this, LiveService::class.java), conn, 0)
