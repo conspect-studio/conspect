@@ -1193,6 +1193,10 @@ async fn the_ticket_is_never_logged() {
         .with_ansi(false)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    // Tests on other threads (no subscriber) may have registered these
+    // callsites first as "never interested"; a scoped subscriber does not
+    // revisit that cache on its own, so this one would capture nothing.
+    tracing::callsite::rebuild_interest_cache();
 
     let door = door(DEFAULT_LIMITS).await;
     let body = lease(&door).await;
