@@ -16,10 +16,11 @@ class EdgeControllerTest {
 
     @Test fun smallErrorsAreCorrectedByRateNotByCutting() {
         val e = EdgeController()
-        assertEquals(EdgeController.Decision(1.0, false), e.decide(0, 180, 0))
-        assertEquals(EdgeController.Decision(1.005, false), e.decide(1, 300, 0))     // +120 ms: rate only
-        assertEquals(EdgeController.Decision(0.995, false), e.decide(2, 120, 0))
-        assertTrue(e.decide(3, 181 + 200, 0).cut)                                      // large: one cut
+        val s = EdgeController.START_MS
+        assertEquals(EdgeController.Decision(1.0, false), e.decide(0, s, 0))
+        assertEquals(EdgeController.Decision(1.005, false), e.decide(1, s + 120, 0))  // +120 ms: rate only
+        assertEquals(EdgeController.Decision(0.995, false), e.decide(2, s - 60, 0))
+        assertTrue(e.decide(3, s + 1 + 200, 0).cut)                                    // large: one cut
         assertFalse("at most one cut per 5 s", e.decide(1_000, 900, 0).cut)
         assertTrue(e.decide(5_003, 900, 0).cut)
     }
@@ -27,25 +28,26 @@ class EdgeControllerTest {
     @Test fun underrunsRaiseTheTargetFastAndCalmLowersItSlowly() {
         val e = EdgeController()
         e.underrun(0, 40, 0); e.underrun(100, 30, 120)
-        assertEquals(260L, e.targetMs)
+        assertEquals(EdgeController.START_MS + 2 * EdgeController.UNDERRUN_STEP_MS, e.targetMs)
         assertTrue(e.events().last().endsWith("stalled"))
         repeat(20) { e.underrun(200L + it, 0, 0) }
         assertEquals(EdgeController.MAX_MS, e.targetMs)
         var t = 1_000L
         var steps = 0
         while (e.targetMs > EdgeController.MIN_MS) { t += 1_000; e.decide(t, e.targetMs, 0); steps++ }
-        assertTrue("shrinks slowly: $steps s", steps >= 25 * 30)
+        val levels = (EdgeController.MAX_MS - EdgeController.MIN_MS) / EdgeController.SHRINK_STEP_MS
+        assertTrue("shrinks slowly: $steps s", steps >= levels * 30)
     }
 
     /**
-     * Jitter of ±60 ms around a 180 ms level, like the emulator's: no cut, no oscillating trims, the level is held by
+     * Jitter of ±60 ms around the starting level (the emulator showed ±60 ms around 180 ms): no cut, no oscillating trims, the level is held by
      * rate. The old policy cut here (bound 250).
      */
     @Test fun ordinaryJitterNeverCuts() {
         val e = EdgeController()
         val r = java.util.Random(7)
         var cuts = 0
-        for (k in 0 until 60 * 47) { if (e.decide(k * 21L, 180 + r.nextInt(121) - 60L, 0).cut) cuts++ }
+        for (k in 0 until 60 * 47) { if (e.decide(k * 21L, EdgeController.START_MS + r.nextInt(121) - 60L, 0).cut) cuts++ }
         assertEquals(0, cuts)
         assertTrue(e.events().isEmpty())
     }
@@ -102,9 +104,11 @@ class EdgeControllerTest {
     }
 
     @Test fun theTrackLevelFollowsTheTarget() {
-        assertEquals(80L, LiveEdge.trackLevelMs(EdgeController.START_MS))
-        assertEquals(160L, LiveEdge.trackLevelMs(260))
-        assertEquals(300L, LiveEdge.trackLevelMs(EdgeController.MAX_MS))
+        // Lead, after run 51856589238 (a 173 ms audio-thread stall against an 80-120 ms track): the 200 ms fill.
+        assertEquals(200L, LiveEdge.trackLevelMs(EdgeController.START_MS))
+        assertEquals(200L, LiveEdge.trackLevelMs(150))
+        assertEquals(260L, LiveEdge.trackLevelMs(360))
+        assertEquals(400L, LiveEdge.trackLevelMs(EdgeController.MAX_MS))
     }
 
     /** Lead: three gaps in a second are three audible gaps. The meter counts every one, with its length. */
