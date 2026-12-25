@@ -23,6 +23,9 @@ pub const FEED_WAIT: Duration = Duration::from_secs(10);
 /// What the last re-issued take may use on top of [`FEED_WAIT`]: a stream
 /// creation answers within the sum (12 s).
 pub const LAST_TAKE_GRACE: Duration = Duration::from_secs(2);
+/// The least time between two takes of one stream creation, so an engine that
+/// refuses at once is not flooded (50 ticks take longer at any usual cadence).
+const RETAKE_INTERVAL: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(25);
 
 /// The output's current picture feed from the engine readback (`None` when
@@ -116,6 +119,7 @@ pub async fn take_when_fresh(
     let before = shown(state, config_id).map(|(bus, _)| bus);
     let mut refused = false;
     loop {
+        let taken = tokio::time::Instant::now();
         let result = take_and_wait(state, config_id, feed, layout.clone(), principal, until).await;
         if refused && result == TakeResult::TimedOut {
             // Out of time on a later take: the feed is what was slow.
@@ -126,6 +130,7 @@ pub async fn take_when_fresh(
             return result;
         }
         refused = true;
+        tokio::time::sleep_until(taken + RETAKE_INTERVAL).await;
         // The readback can still show our own refused take as pending.
         let wanted = feed.bus_name();
         if let Some((bus, pending)) = shown(state, config_id) {

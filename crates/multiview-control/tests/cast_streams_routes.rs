@@ -1028,6 +1028,23 @@ async fn the_limit_during_a_later_take_still_says_no_picture() {
     assert_nothing_left(&rig);
 }
 
+/// An engine that refuses at once is asked again at a bounded rate.
+#[tokio::test]
+async fn an_immediate_refusal_does_not_spin() {
+    let rig = rig();
+    *rig.routing.refuse.lock().unwrap() = Some("refused:feed-not-fresh".to_owned());
+    let (status, doc) = create(
+        &rig,
+        OPERATOR_TOKEN,
+        serde_json::json!({"feed": {"source": "a"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+    // 1 s of waiting at one take per 500 ms, and the first take.
+    let takes = rig.routing.takes().len();
+    assert!((2..=3).contains(&takes), "{takes} takes");
+}
+
 /// Only a missing picture is waited for: every other outcome (here an
 /// operator take that replaced ours) answers at once.
 #[tokio::test]
