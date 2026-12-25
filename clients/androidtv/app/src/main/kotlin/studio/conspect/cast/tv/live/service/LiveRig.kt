@@ -10,6 +10,16 @@ import studio.conspect.cast.tv.live.media.LiveVideoEncoder
 import studio.conspect.cast.tv.live.media.PublishClock
 import studio.conspect.cast.tv.live.moq.MoqPublisher
 import studio.conspect.cast.tv.live.moq.PublishView
+import studio.conspect.cast.tv.live.session.Encoding
+import studio.conspect.cast.tv.live.session.LegId
+import studio.conspect.cast.tv.live.session.LegState
+import studio.conspect.cast.tv.live.session.LiveSupervisor
+import studio.conspect.cast.tv.live.session.Notice
+import studio.conspect.cast.tv.live.session.PersonReason
+import studio.conspect.cast.tv.live.session.RenewOutcome
+import studio.conspect.cast.tv.live.session.SupEffect
+import studio.conspect.cast.tv.live.session.SupEvent
+import studio.conspect.cast.tv.live.session.VideoStep
 
 /** A picture source the rig drives (the camera adapter, or a synthetic pattern in tests). */
 internal interface VideoSource {
@@ -40,7 +50,25 @@ internal class LiveRig(
         onView: (PublishView) -> Unit) -> MoqPublisher,
     private val onChanged: () -> Unit,
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
+    /**
+     * Session renewal for a SESSION hold (the engine no longer knows our session): the connected flow gets a fresh
+     * grant and session and reports the outcome. Called on the rig thread; must not block it (post the work). Null:
+     * no account flow (tests, lab), so a session hold is retried by the supervisor's slow timer only.
+     */
+    private val renewSession: ((done: (RenewOutcome, PersonReason?) -> Unit) -> Unit)? = null,
 ) : MediaRig {
+    /** Clears every hold while live (#1070): the legs redial ordinary failures, the supervisor what a redial cannot. */
+    private val supervisor = LiveSupervisor(
+        videoLadder = if (video != null) listOf(VideoStep(cfg.width, cfg.height, cfg.fps),
+            VideoStep(even(cfg.width * 2 / 3), even(cfg.height * 2 / 3), cfg.fps),
+            VideoStep(even(cfg.width / 2), even(cfg.height / 2), minOf(cfg.fps, 15))) else emptyList(),
+        wantAudio = audio != null)
+    /** What the supervisor allows the publisher to send now (a step down after an encoding hold). */
+    @Volatile private var encoding: Encoding? = null
+    private var lastIntent: LiveIntent? = null
+    /** The supervisor's notices for the live screen and notification (Renewing, SignInNeeded, AudioOnly, ...). */
+    @Volatile var notices: Set<Notice> = emptySet()
+        private set
     private val thread = HandlerThread("live-rig").apply { start() }
     private val h = Handler(thread.looper)
     private var publisher: MoqPublisher? = null
@@ -78,17 +106,64 @@ internal class LiveRig(
         clock = PublishClock(System.nanoTime(), SystemClock.elapsedRealtimeNanos() - System.nanoTime())
         val wantVideo = intent.camera && video != null
         val wantAudio = intent.mic && audio != null
-        publisher = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }) { v ->
-            val was = view?.sending
-            view = v
-            if (was != v.sending) onChanged()
-        }.also { it.start() }
+        lastIntent = intent
+        startPublisher(wantVideo, wantAudio)
         if (wantVideo) startVideo()
         if (wantAudio) startAudio()
     }.let {}
 
+    private fun startPublisher(wantVideo: Boolean, wantAudio: Boolean) {
+        publisher = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }) { v ->
+            val was = view?.sending
+            view = v
+            h.post { legChanged(v.leg) }
+            if (was != v.sending) onChanged()
+        }.also { it.start() }
+    }
+
+    /** Rig thread. The publish leg's state into the supervisor; its effects back onto the rig. */
+    private fun legChanged(leg: LegState) {
+        if (!running) return
+        val fx = when (leg) {
+            is LegState.Held -> supervisor.on(SupEvent.LegHeld(LegId.PUBLISH, leg.failure, leg.kind, nowMs()))
+            is LegState.Live -> supervisor.on(SupEvent.LegLive(LegId.PUBLISH, nowMs()))
+            else -> emptyList()
+        }
+        apply(fx)
+    }
+
+    private fun apply(fx: List<SupEffect>) {
+        for (e in fx) when (e) {
+            SupEffect.RenewSession -> renewSession?.invoke { outcome, person ->
+                h.post { if (running) apply(supervisor.on(SupEvent.Renewed(outcome, nowMs(), person))) }
+            } ?: h.postDelayed({ if (running) apply(supervisor.on(SupEvent.Renewed(RenewOutcome.BACKEND_UNREACHABLE, nowMs()))) }, 0)
+            is SupEffect.Reconfigure -> reconfigure(e.encoding)
+            is SupEffect.Resume -> if (e.leg == LegId.PUBLISH) publisher?.resume()
+            is SupEffect.ScheduleTick -> h.postDelayed({ if (running) apply(supervisor.on(SupEvent.Tick(nowMs()))) },
+                maxOf(0L, e.atMs - nowMs()))
+        }
+        val n = supervisor.notices
+        if (n != notices) { notices = n; onChanged() }
+    }
+
+    /**
+     * An encoding step from the supervisor: make before break. The new publisher (and video encoder) starts while the
+     * old one still sends whatever it can, then the old one stops.
+     */
+    private fun reconfigure(e: Encoding) {
+        encoding = e
+        val intent = lastIntent ?: return
+        val old = publisher
+        val wantVideo = intent.camera && video != null && e.video != null
+        val wantAudio = intent.mic && audio != null && e.audio
+        stopVideo()
+        startPublisher(wantVideo, wantAudio)
+        if (wantVideo) startVideo()
+        old?.stop()
+    }
+
     private fun startVideo() {
-        if (!running || video == null || step == DeviceStep.AUDIO_ONLY) return
+        if (!running || video == null || step == DeviceStep.AUDIO_ONLY || encoding?.let { it.video == null } == true) return
         val c = configFor(step)
         val clk = checkNotNull(clock)
         val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
@@ -148,12 +223,21 @@ internal class LiveRig(
         onChanged()
     }.let {}
 
-    private fun configFor(s: DeviceStep): LiveVideoConfig = when (s) {
+    private fun configFor(s: DeviceStep): LiveVideoConfig = supervisedConfig(when (s) {
         DeviceStep.FULL -> cfg
         DeviceStep.LOWER_BITRATE -> cfg.copy(bitrateBps = cfg.bitrateBps / 2)
         DeviceStep.LOWER_FRAME_RATE -> cfg.copy(bitrateBps = cfg.bitrateBps / 2, fps = minOf(cfg.fps, 15))
         DeviceStep.LOWER_RESOLUTION, DeviceStep.AUDIO_ONLY ->
             cfg.copy(width = even(cfg.width / 2), height = even(cfg.height / 2), fps = minOf(cfg.fps, 15), bitrateBps = cfg.bitrateBps / 4)
+    })
+
+    /** The device step and the supervisor's step: the smaller of the two wins. */
+    private fun supervisedConfig(c: LiveVideoConfig): LiveVideoConfig {
+        val v = encoding?.video ?: return c
+        if (v.width >= c.width) return c
+        val scale = v.width.toDouble() / cfg.width
+        return c.copy(width = v.width, height = v.height, fps = minOf(c.fps, v.fps),
+            bitrateBps = maxOf(150_000, (cfg.bitrateBps * scale * scale).toInt()))
     }
 
     private fun even(v: Int) = maxOf(160, v - v % 2)
