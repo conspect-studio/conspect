@@ -6,6 +6,14 @@
 //! [`PictureDelay`] is that wait: a bounded delay line (drop-oldest, never
 //! grows; invariant #10) released from the source's own decode thread, never
 //! the output clock. One implementation for every live ingest.
+//!
+//! The wait is applied twice over, because the tile ring is read by stamp
+//! (the latest entry stamped at or before output time): a picture is
+//! released the lead later in wall time (a source whose stamps trail the
+//! output, e.g. a phone joining late, latches the newest picture) AND
+//! stamped the lead later (a source whose stamps follow the output, e.g. a
+//! WHIP publisher present at start, is selected by stamp). Captions keep
+//! the true source time.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -23,7 +31,8 @@ pub const PICTURE_DELAY_CAP: usize = 8;
 /// A bounded picture delay line in front of a source's tile store.
 #[derive(Debug)]
 pub struct PictureDelay {
-    delayed: VecDeque<(Instant, Arc<Nv12Image>, MediaTime)>,
+    /// (due, picture, source pts, stamp lead).
+    delayed: VecDeque<(Instant, Arc<Nv12Image>, MediaTime, Duration)>,
     delay: Duration,
 }
 
@@ -67,7 +76,7 @@ impl PictureDelay {
             self.delayed.pop_front();
         }
         self.delayed
-            .push_back((Instant::now() + self.delay, image, pts));
+            .push_back((Instant::now() + self.delay, image, pts, self.delay));
         self.release(store, lifecycle)
     }
 
@@ -75,16 +84,18 @@ impl PictureDelay {
     /// due.
     pub fn release(&mut self, store: &TileStore<Nv12Image>, lifecycle: u64) -> Option<Instant> {
         let now = Instant::now();
-        while let Some((due, _, _)) = self.delayed.front() {
+        while let Some((due, _, _, _)) = self.delayed.front() {
             if *due > now {
                 return Some(*due);
             }
-            let Some((_, image, pts)) = self.delayed.pop_front() else {
+            let Some((_, image, pts, lead)) = self.delayed.pop_front() else {
                 break;
             };
             store.publish_arc_with_source_time(
                 image,
-                pts,
+                pts.saturating_add(MediaTime::from_nanos(
+                    i64::try_from(lead.as_nanos()).unwrap_or(i64::MAX),
+                )),
                 Some(SourceFrameTime {
                     event_clock: None,
                     pts,

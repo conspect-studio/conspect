@@ -62,14 +62,18 @@ fn ffmpeg(args: &[&str]) -> bool {
 
 /// The fixture's H.264 access units, each as the NALs (no start codes, AUD
 /// dropped) of one STAP-A payload.
-fn stap_a_units(dir: &Path, seconds: u64) -> Option<Vec<Vec<u8>>> {
+/// Black for `onset` seconds, then white.
+fn stap_a_units(dir: &Path, seconds: u64, onset: u64) -> Option<Vec<Vec<u8>>> {
     let h264 = dir.join("v.h264");
     let frames = (seconds * FPS).to_string();
     let ok = ffmpeg(&[
         "-f",
         "lavfi",
         "-i",
-        "color=c=white:s=640x360:r=25",
+        &format!(
+            "color=c=black:s=640x360:r=25,\
+             drawbox=c=white:t=fill:enable='gte(t,{onset})'"
+        ),
         "-frames:v",
         &frames,
         "-pix_fmt",
@@ -116,13 +120,15 @@ fn stap_a_units(dir: &Path, seconds: u64) -> Option<Vec<Vec<u8>>> {
     Some(units)
 }
 
-/// A 1 kHz stereo tone as 20 ms Opus packets.
-fn opus_tone(seconds: u64) -> Vec<Vec<u8>> {
+/// Silence for `onset` seconds, then a 1 kHz stereo tone, as 20 ms Opus
+/// packets.
+fn opus_tone(seconds: u64, onset: u64) -> Vec<Vec<u8>> {
     let mut encoder =
         multiview_ffmpeg::OpusEncoder::new(multiview_ffmpeg::PROGRAM_OPUS_BIT_RATE).unwrap();
     let samples: Vec<f32> = (0..seconds * 48_000)
         .flat_map(|n| {
-            let v = (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 48_000.0).sin() * 0.5;
+            let on = if n >= onset * 48_000 { 0.5 } else { 0.0 };
+            let v = (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 48_000.0).sin() * on;
             [v, v]
         })
         .collect();
@@ -281,17 +287,17 @@ fn zero_crossing_hz(samples: &[f32]) -> f64 {
 
 /// Runs the engine for `ticks`; the publisher starts `late` after the run
 /// starts. Returns (first picture s, first tone s), programme time.
-async fn measure(late: Duration, ticks: u64) -> Option<(f64, f64)> {
+async fn measure(late: Duration, onset: u64, ticks: u64) -> Option<(f64, f64)> {
     if !tool("ffmpeg") {
         missing("ffmpeg CLI unavailable");
         return None;
     }
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let Some(video) = stap_a_units(dir.path(), PUBLISH.as_secs() + 1) else {
+    let Some(video) = stap_a_units(dir.path(), PUBLISH.as_secs() + 1, onset) else {
         missing("ffmpeg cannot encode the H.264 fixture (libx264?)");
         return None;
     };
-    let audio = opus_tone(PUBLISH.as_secs() + 1);
+    let audio = opus_tone(PUBLISH.as_secs() + 1, onset);
     let playlist = dir.path().join("out/index.m3u8");
     let config = MultiviewConfig::load_from_toml(&config_text(&playlist)).expect("config");
     config.validate().expect("config validates");
@@ -334,11 +340,14 @@ async fn measure(late: Duration, ticks: u64) -> Option<(f64, f64)> {
 /// picture and sound meet within one frame + 20 ms either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_whip_publishers_picture_meets_its_sound() {
-    for (label, late, ticks) in [
-        ("at start", Duration::ZERO, 8 * FPS),
-        ("late", Duration::from_secs(3), 10 * FPS),
+    // At start: connected as the engine comes up (0.5 s) and in steady
+    // state when the content turns from black/silent to white/tone 2 s
+    // later, so the measurement is the running offset, not the connect.
+    for (label, late, onset, ticks) in [
+        ("at start", Duration::from_millis(500), 2, 8 * FPS),
+        ("late", Duration::from_secs(3), 0, 10 * FPS),
     ] {
-        let Some((picture, tone)) = measure(late, ticks).await else {
+        let Some((picture, tone)) = measure(late, onset, ticks).await else {
             return;
         };
         eprintln!(

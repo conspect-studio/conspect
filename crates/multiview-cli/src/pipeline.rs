@@ -21865,27 +21865,40 @@ fn drive_webrtc_producer(
         video_tb,
         plan.cadence,
     );
-    let start = Instant::now();
 
     // Audio: the Opus decoder + the shared ADR-T013 rebaser onto the store's
     // absolute frame index. Built lazily on the first audio unit; only when the
     // source carries an AudioStore (audio = true).
     let mut opus: Option<multiview_ffmpeg::OpusDecoder> = None;
     let mut live_audio = LiveRtpAudio::new(multiview_ffmpeg::OPUS_SAMPLE_RATE);
+    // Pictures wait the lead the sound is placed ahead of the bus (one
+    // implementation with `MoQ`: `live_av::PictureDelay`). Without an audio
+    // store there is no sound to meet: pictures show at once, as before.
+    let mut pictures = crate::live_av::PictureDelay::new();
+    if plan.webrtc_audio_store.is_some() {
+        pictures.set_delay(multiview_audio::live_place::LIVE_LEAD_DURATION);
+    }
 
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
-        // Publisher gone (ring closed + drained): end this session.
+        // Publisher gone (ring closed + drained): end this session, showing
+        // the pictures still waiting so the tile holds the last one.
         if ring.is_ended() {
+            pictures.flush(&plan.store, plan.lifecycle);
             return;
         }
+        let next_due = pictures.release(&plan.store, plan.lifecycle);
         let event = match producer.next_event() {
             Ok(Some(event)) => event,
             // Nothing ready this poll: nap briefly and re-check (never spin).
             Ok(None) => {
-                sleep_interruptible(Duration::from_millis(5), stop);
+                let idle = Duration::from_millis(5);
+                let wait = next_due.map_or(idle, |due| {
+                    due.saturating_duration_since(Instant::now()).min(idle)
+                });
+                sleep_interruptible(wait, stop);
                 continue;
             }
             Err(err) => {
@@ -21915,7 +21928,15 @@ fn drive_webrtc_producer(
                     tracing::debug!(source = %plan.id, error = %err, "h264 push dropped an access unit");
                     continue;
                 }
-                publish_webrtc_video(plan, dec, &mut to_tile, &mut normalizer, tag, start, stop);
+                publish_webrtc_video(
+                    plan,
+                    dec,
+                    &mut to_tile,
+                    &mut normalizer,
+                    tag,
+                    &mut pictures,
+                    stop,
+                );
             }
             MediaEvent::AudioFrame(unit) => {
                 let Some(store) = plan.webrtc_audio_store.as_ref() else {
@@ -21954,7 +21975,7 @@ fn publish_webrtc_video(
     to_tile: &mut TileScaler,
     normalizer: &mut multiview_input::normalize::PtsNormalizer,
     tag: multiview_core::color::ColorInfo,
-    start: Instant,
+    pictures: &mut crate::live_av::PictureDelay,
     stop: &AtomicBool,
 ) {
     loop {
@@ -21976,18 +21997,9 @@ fn publish_webrtc_video(
                     picture.raw_pts,
                     picture.meta.pts,
                 );
-                // Stamp publish with the source-relative instant; the OUTPUT clock
-                // paces emission, never this stamp (inputs are sampled, inv #1).
-                let _ = start;
-                plan.store.publish_arc_with_source_time(
-                    Arc::new(image),
-                    pts,
-                    Some(multiview_framestore::tile::SourceFrameTime {
-                        event_clock: None,
-                        pts,
-                        generation: plan.lifecycle,
-                    }),
-                );
+                // Into the delay line (shown once the audio lead passed); the
+                // OUTPUT clock paces emission, never this stamp (inv #1).
+                pictures.push(&plan.store, plan.lifecycle, Arc::new(image), pts);
             }
             Ok(None) => return, // decoder needs more input.
             Err(err) => {
