@@ -183,6 +183,65 @@ class RecoveryTableTest {
         assertEquals(LegFailure.PersonNeeded(PersonReason.TAKEN_OVER), LegFailure.fromHttp(409, "https://conspect.studio/problems/taken-over"))
     }
 
+    /** Lead (engine contract): offline for over an hour, the engine ended the session; on return, a new grant and
+     *  live again with no tap. Network failures for 70 min, then every dial is 410 session-ended until renewed. */
+    @Test fun anHourOfflineThenSessionEndedRenewsAndGoesLiveWithoutATap() {
+        var renewed = false
+        val w = World(faultUntilMs = Long.MAX_VALUE, fault = { _, _ ->
+            when {
+                w1 < 70 * 60_000L -> LegFailure.Network("no route")
+                !renewed -> LegFailure.fromHttp(410, "https://conspect.studio/problems/session-ended")
+                else -> null
+            }
+        }, renew = { renewed = true; RenewOutcome.OK })
+        w.start()
+        while (w.now < 70 * 60_000L) { w.run(w.now + 60_000); w1 = w.now }
+        assertFalse(renewed)
+        w.run(w.now + 2 * 60_000L); w1 = w.now
+        assertTrue("renewed by itself", renewed)
+        assertTrue(w.legs.values.all { it.state is LegState.Live })
+        assertTrue(w.sup.notices.none { it is Notice.Person })
+    }
+    private var w1 = 0L
+
+    /** An engine restarted with an empty session store answers 401 on its own endpoint: a new grant, no tap. */
+    @Test fun engineRestartWith401RenewsWithoutATap() {
+        var renewed = false
+        val w = World(faultUntilMs = Long.MAX_VALUE, fault = { _, _ -> if (!renewed) LegFailure.fromHttp(401, "https://conspect.studio/problems/unauthorized") else null },
+            renew = { renewed = true; RenewOutcome.OK })
+        w.start()
+        w.run(60_000)
+        assertTrue(renewed)
+        assertTrue(w.legs.values.all { it.state is LegState.Live })
+    }
+
+    /** 503 with Retry-After: waits at least that long, never gives up, live once the engine is back. */
+    @Test fun unavailableWithRetryAfterRetriesForEver() {
+        val f = LegFailure.fromHttp(503, null, TransportPolicy.retryAfterMs("120"))
+        assertTrue(f is LegFailure.Busy && f.hold == null)
+        val w = World(faultUntilMs = 3 * 60 * 60_000L, fault = { _, _ -> f })
+        w.start()
+        w.run(3 * 60 * 60_000L - 1)
+        assertTrue(w.legs.values.none { it.state is LegState.Held || it.state is LegState.Stopped })
+        w.run(3 * 60 * 60_000L + 5 * 60_000L)
+        assertTrue(w.legs.values.all { it.state is LegState.Live })
+    }
+
+    /** user-stopped, revoked, operator-ended, taken-over: held for a person, never renewed or redialled by themselves. */
+    @Test fun humanEndsNeverAutoResume() {
+        for (slug in listOf("user-stopped", "revoked", "operator-ended", "taken-over")) {
+            val f = LegFailure.fromHttp(410, "https://conspect.studio/problems/$slug")
+            assertTrue(slug, f is LegFailure.PersonNeeded)
+            var renews = 0
+            val w = World(faultUntilMs = 60_000, fault = { id, _ -> if (id == LegId.PUBLISH) f else null },
+                renew = { renews++; RenewOutcome.OK })
+            w.start()
+            w.run(3 * 60 * 60_000L)
+            assertTrue("$slug must wait for a person", w.legs.getValue(LegId.PUBLISH).state is LegState.Held)
+            assertEquals("$slug renewed a session", 0, renews)
+        }
+    }
+
     @Test fun aFailingReturnNeverDisturbsPublishing() {
         for (f in transient.values + LegFailure.Codec("decoder")) {
             val w = World(faultUntilMs = Long.MAX_VALUE, fault = { id, _ -> if (id == LegId.RETURN) f else null })
