@@ -8260,6 +8260,87 @@ fn a_retake_never_sees_a_picture_from_before_the_feed_was_released() {
     );
 }
 
+/// #745: a layout that no output shows or takes is not composed during its
+/// linger, but its encoder stays open. A take of it composes it again and
+/// adopts that encoder: no open, no gap, and never the picture from before.
+#[test]
+fn a_lingering_layout_is_not_composed_until_it_is_taken_again() {
+    let mut x = harness(2, 6, None);
+    let l1 = layout_bus("L1");
+    let composed = |x: &Harness| !x.r.aux.feeds.load().is_empty();
+    let mut t = on_layout(&mut x, &l1);
+    assert!(composed(&x));
+    let before = x.r.slot(&l1).unwrap();
+    x.h.try_take(take("back", 1, PictureBus::Program)).unwrap();
+    while x.r.dynamic[0].linger_deadline.is_none() {
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&l1));
+        assert!(t < 120);
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    assert!(!composed(&x) && !x.r.aux.active.load(Ordering::Acquire));
+    // Longer than the fallback limit: an idle feed is not a failed one.
+    for _ in 0..FALLBACK_AFTER_TICKS + 10 {
+        t += 1;
+        x.tick(t);
+        assert!(!composed(&x));
+    }
+    assert_eq!(x.h.snapshot().dynamic_encoders_live, 1, "still open");
+    // A pass that was running when the feed went idle publishes late.
+    before
+        .latest
+        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+            tick: t,
+            generation: 1,
+            frame: canvas(),
+        })));
+    x.h.try_take(take("again", 1, l1.clone())).unwrap();
+    for _ in 0..5 {
+        t += 1;
+        x.tick(t);
+        assert!(composed(&x), "composed again at once");
+    }
+    assert!(x.results().is_empty(), "waits for a new picture");
+    for _ in 0..20 {
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&l1));
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    assert_eq!(x.d.video_key_count(), 2, "+0 encoders");
+    let pts: Vec<i64> = x
+        .windows_of(1)
+        .iter()
+        .filter_map(|w| w.first().map(|p| p.0))
+        .collect();
+    assert!(pts.windows(2).all(|w| w[1] == w[0] + 1), "{pts:?}");
+    program_is_contiguous(&x, t);
+}
+
+/// #745: a layout that reads its own history is composed during its linger too:
+/// a pause would be a gap in it.
+#[test]
+fn a_lingering_layout_with_history_is_still_composed() {
+    let mut x = harness(2, 6, None);
+    let PictureBus::Layout(mut layout) = layout_bus("L1") else {
+        panic!("layout fixture")
+    };
+    let body = Arc::make_mut(&mut layout.body);
+    body.layout.cells = vec![multiview_core::layout::Cell::default()];
+    body.cell_indices.insert("back".to_owned(), 0);
+    let layout = layout
+        .with_clean_feedback([("back", 1)], usize::MAX)
+        .unwrap();
+    let l1 = PictureBus::Layout(layout);
+    let mut t = on_layout(&mut x, &l1);
+    x.h.try_take(take("back", 1, PictureBus::Program)).unwrap();
+    while x.r.dynamic[0].linger_deadline.is_none() {
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&l1));
+        assert!(t < 120);
+    }
+    assert_eq!(x.r.aux.feeds.load().len(), 1);
+}
+
 /// PR 2 (#306, §7): while the aux cadence is halved, a routed picture one
 /// tick old is still fresh and a skipped tick is not a hold, so a layout
 /// composed every second tick neither degrades nor falls back.

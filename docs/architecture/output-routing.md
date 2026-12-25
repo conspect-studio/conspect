@@ -1617,6 +1617,8 @@ The plan shows the arithmetic. A refused take returns 409 `capacity` with
   hold last-good on their picture bus. While a layout reads its own history, the thread takes every tick
   in order. After 60 consecutive held
   ticks the alarm `routing.degraded` is raised (§4.2 step 3).
+- A feed that only lingering encoders read is not composed. Its encoder stays open on its last picture, and
+  a take that adopts it composes it again (+0 encoders, one pass later). A layout with history goes on (#745).
 - If Program's own lateness p99 over a 10 s window exceeds 50 % of the tick, the aux thread halves
   its cadence (composes every second tick; picture buses hold) until the window recovers. It never
   touches Program.

@@ -120,7 +120,7 @@ impl LayoutRef {
         }
     }
 
-    fn has_private_history(&self) -> bool {
+    pub(crate) fn has_private_history(&self) -> bool {
         #[cfg(feature = "ffmpeg")]
         if self.formatted.is_some() {
             return true;

@@ -2004,6 +2004,9 @@ struct BusHealth {
     last_publication: Option<u64>,
     held: u64,
     fallen: bool,
+    /// Nobody shows or takes this feed (only lingering encoders read it), so
+    /// the aux thread does not compose it: its holds are no fault (#745).
+    idle: bool,
 }
 
 /// The per-run router (lives on the bake consumer).
@@ -4952,7 +4955,7 @@ impl OutputRouter {
                 health.last_publication = published;
             }
             let before = health.held >= DEGRADED_AFTER_TICKS;
-            if fresh || on_time {
+            if fresh || on_time || health.idle {
                 health.held = 0;
                 health.fallen = false;
             } else {
@@ -5092,9 +5095,10 @@ impl OutputRouter {
         }
         wanted.sort_unstable_by_key(feed_order);
         wanted.dedup();
+        let idle_changed = self.sync_idle(&wanted);
         let unchanged = wanted.iter().all(|b| self.feeds.contains_key(b))
             && self.feeds.keys().all(|b| wanted.contains(b));
-        if unchanged {
+        if unchanged && !idle_changed {
             return;
         }
         self.feeds.retain(|b, _| wanted.contains(b));
@@ -5110,7 +5114,7 @@ impl OutputRouter {
         let list: Vec<AuxFeed> = self
             .feeds
             .values()
-            .filter(|f| aux_composed(&f.bus))
+            .filter(|f| self.composing(f))
             .cloned()
             .collect();
         let active = !list.is_empty();
@@ -5118,6 +5122,52 @@ impl OutputRouter {
         self.aux.active.store(active, Ordering::Release);
         self.publish_sizing();
         self.dirty = true;
+    }
+
+    /// Whether the aux thread composes `feed` now.
+    fn composing(&self, feed: &AuxFeed) -> bool {
+        aux_composed(&feed.bus)
+            && !self
+                .health
+                .get(&(feed.bus.clone(), feed.format))
+                .is_some_and(|h| h.idle)
+    }
+
+    /// Mark each aux feed read only by lingering encoders as idle; `true` when
+    /// a mark changed. Its encoder stays open on its last picture and its
+    /// sources stay up, so a take adopts it at +0 encoders after one pass.
+    /// A layout with history goes on: a pause would be a gap in it.
+    fn sync_idle(&mut self, wanted: &[FeedKey]) -> bool {
+        let mut changed = false;
+        for key in wanted.iter().filter(|(bus, _)| aux_composed(bus)) {
+            let on = |bus: &PictureBus, format: Option<AuxFormat>| *bus == key.0 && format == key.1;
+            let used = self
+                .dynamic
+                .iter()
+                .any(|d| d.linger_deadline.is_none() && on(&d.bus, d.format))
+                || self.opens.values().any(|o| on(&o.bus, o.format))
+                || self.outputs.iter().enumerate().any(|(i, o)| {
+                    let taken = o.pending.as_ref().and_then(|p| p.take.bus.as_ref());
+                    taken.is_some_and(|bus| self.feed_key(i, bus) == *key)
+                });
+            let history =
+                |f: &AuxFeed| matches!(&f.bus, PictureBus::Layout(l) if l.has_private_history());
+            let idle = !used && !self.feeds.get(key).is_some_and(history);
+            let health = self.health.entry(key.clone()).or_default();
+            if health.idle == idle {
+                continue;
+            }
+            health.idle = idle;
+            changed = true;
+            if idle {
+                // Empty now, not at the next take: neither the last picture nor
+                // one that a running pass still publishes can count as fresh.
+                if let Some(feed) = self.feeds.get_mut(key) {
+                    feed.slot = Arc::default();
+                }
+            }
+        }
+        changed
     }
 
     pub(crate) fn attach_route_demand(
@@ -5414,7 +5464,7 @@ impl OutputRouter {
         let list: Vec<AuxFeed> = self
             .feeds
             .values()
-            .filter(|f| aux_composed(&f.bus))
+            .filter(|f| self.composing(f))
             .cloned()
             .collect();
         self.aux.feeds.store(Arc::new(list));
