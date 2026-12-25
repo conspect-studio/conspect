@@ -159,12 +159,24 @@ internal class CameraVideoSource(private val context: Context, private val camer
         active.set(true)
         val t = HandlerThread("live-camera").apply { start() }; thread = t
         val h = Handler(t.looper)
-        val r = ImageReader.newInstance(cfg.width, cfg.height, ImageFormat.YUV_420_888, 3); reader = r
+        // Only a size the camera lists for YUV output configures a session (run 51856589238: 640x360 on the emulator
+        // camera sent no frame in 20 s). The encoder scales the larger frame down to its own size.
+        val sizes = runCatching {
+            manager.getCameraCharacteristics(cameraId)[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
+                ?.getOutputSizes(ImageFormat.YUV_420_888)?.map { it.width to it.height }
+        }.getOrNull().orEmpty()
+        val (cw, ch) = captureSize(sizes, cfg.width, cfg.height)
+        android.util.Log.i("LiveCamera", "capture ${cw}x$ch for ${cfg.width}x${cfg.height} (${sizes.size} sizes listed)")
+        val r = ImageReader.newInstance(cw, ch, ImageFormat.YUV_420_888, 3); reader = r
         r.setOnImageAvailableListener({ rd ->
             val img = runCatching { rd.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try { if (active.get()) encoder.offer(img) { active.get() } } finally { img.close() }
         }, h)
-        val fail = { e: Exception -> if (active.get()) failed(e) }
+        val fail = { e: Exception ->
+            // The reason in logcat (no URLs or tokens here): the CI per-leg logcat is the only place a camera fault shows.
+            android.util.Log.w("LiveCamera", "camera source failed: ${e.javaClass.simpleName}: ${e.message}")
+            if (active.get()) failed(e)
+        }
         handler = h; fps = cfg.fps; onFail = fail
         LivePreview.listen(previewChanged)
         LivePreview.liveCameraOpen = true
@@ -310,4 +322,16 @@ internal object MicLevel {
         val db = 20 * kotlin.math.log10(peak / 32768.0)
         return kotlin.math.round((db + 54) / 54 * STEPS).toInt().coerceIn(0, STEPS)
     }
+}
+
+/**
+ * The capture size for an encoder of [w]x[h] (pure). The listed size itself if offered; else the smallest listed size
+ * of the same aspect that is at least as large; else the smallest listed size at least as large (the encoder then
+ * scales, with some stretch); else the largest listed. Nothing listed: the request itself (old devices).
+ */
+internal fun captureSize(listed: List<Pair<Int, Int>>, w: Int, h: Int): Pair<Int, Int> {
+    if (listed.isEmpty() || (w to h) in listed) return w to h
+    val big = listed.filter { (a, b) -> a >= w && b >= h }.sortedBy { (a, b) -> a.toLong() * b }
+    return big.firstOrNull { (a, b) -> a.toLong() * h == b.toLong() * w } ?: big.firstOrNull()
+        ?: listed.maxBy { (a, b) -> a.toLong() * b }
 }

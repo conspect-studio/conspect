@@ -97,15 +97,18 @@ internal class RigIsoRecorder(
 
     /** Camera thread. Borrow [image] only until return; never waits (a camera buffer must not be held). */
     fun offerImage(image: Image): Boolean {
-        if (image.format != ImageFormat.YUV_420_888 || image.width != width || image.height != height) {
+        if (image.format != ImageFormat.YUV_420_888 || image.width < width || image.height < height) {
             framesDropped++; return false
         }
         val src = image.planes
+        val same = image.width == width && image.height == height
         return offerFilled(image.timestamp, waitMs = 0) { dst ->
             for (i in 0..2) {
                 val d = if (i == 0) 1 else 2
-                copyPlane(src[i].buffer, src[i].rowStride, src[i].pixelStride, dst[i].buffer, dst[i].rowStride, dst[i].pixelStride,
+                if (same) copyPlane(src[i].buffer, src[i].rowStride, src[i].pixelStride, dst[i].buffer, dst[i].rowStride, dst[i].pixelStride,
                     width / d, height / d)
+                else studio.conspect.cast.tv.iso.camera.scalePlane(src[i].buffer, src[i].rowStride, src[i].pixelStride,
+                    image.width / d, image.height / d, dst[i].buffer, dst[i].rowStride, dst[i].pixelStride, width / d, height / d)
             }
         }
     }

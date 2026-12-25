@@ -74,13 +74,13 @@ class LiveLabActivity : Activity() {
             // crash on open fails the run in under a minute. Only the app's own screens, by fixed name.
             "open" -> {
                 val target = when (i.getStringExtra("screen")) {
-                    "iso" -> studio.conspect.cast.tv.iso.ui.IsoActivity::class.java
-                    "library" -> studio.conspect.cast.tv.iso.library.IsoLibraryActivity::class.java
-                    "account" -> studio.conspect.cast.tv.live.ui.AccountActivity::class.java
-                    "shell" -> studio.conspect.cast.tv.link.ShellActivity::class.java
+                    "iso" -> ".iso.ui.IsoActivity"
+                    "library" -> ".iso.library.IsoLibraryActivity"
+                    "account" -> ".live.ui.AccountActivity"
+                    "shell" -> ".link.ShellActivity"
                     else -> null
                 }
-                target?.let { startActivity(Intent(this, it)) }
+                target?.let { startActivity(Intent().setClassName(this, "studio.conspect.cast.tv$it")) }
                 Log.i(TAG, "op=open screen=${i.getStringExtra("screen")} started=${target != null}")
             }
             "mute" -> { startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_TOGGLE_MUTE)); Log.i(TAG, "op=mute") }
