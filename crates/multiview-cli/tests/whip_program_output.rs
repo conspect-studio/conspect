@@ -142,6 +142,29 @@ fn opus_tone(seconds: u64, onset: u64) -> Vec<Vec<u8>> {
     packets
 }
 
+/// Where the tone of `packets` starts (s) when decoded alone, by the same
+/// rule as the programme measurement: the fixture's own onset (encoder
+/// delay, pre-roll), to be subtracted from the measured A/V.
+fn fixture_tone_onset_s(packets: &[Vec<u8>]) -> f64 {
+    let mut decoder = multiview_ffmpeg::OpusDecoder::new(multiview_core::time::Rational::new(
+        1,
+        i64::from(multiview_ffmpeg::OPUS_SAMPLE_RATE),
+    ))
+    .unwrap();
+    let mut mono = Vec::new();
+    for packet in packets {
+        decoder.push(packet, None).unwrap();
+        while let Some(block) = decoder.receive_block().unwrap() {
+            let channels = usize::from(block.channels.max(1));
+            mono.extend(block.interleaved.chunks(channels).map(|c| c[0]));
+        }
+    }
+    mono.chunks(480)
+        .position(|c| rms(c) > 0.05)
+        .expect("fixture tone") as f64
+        * 0.01
+}
+
 fn config_text(playlist: &Path) -> String {
     format!(
         r##"
@@ -209,6 +232,7 @@ fn publish(registry: &WhipRegistry, video: &[Vec<u8>], audio: &[Vec<u8>], durati
                 marker: true,
                 ssrc: 0x1111,
                 payload: video[v].clone(),
+                received: None,
             });
             v += 1;
         }
@@ -220,6 +244,7 @@ fn publish(registry: &WhipRegistry, video: &[Vec<u8>], audio: &[Vec<u8>], durati
                 marker: false,
                 ssrc: 0x2222,
                 payload: audio[a].clone(),
+                received: None,
             });
             a += 1;
         }
@@ -287,7 +312,7 @@ fn zero_crossing_hz(samples: &[f32]) -> f64 {
 
 /// Runs the engine for `ticks`; the publisher starts `late` after the run
 /// starts. Returns (first picture s, first tone s), programme time.
-async fn measure(late: Duration, onset: u64, ticks: u64) -> Option<(f64, f64)> {
+async fn measure(late: Duration, onset: u64, ticks: u64) -> Option<(f64, f64, f64)> {
     if !tool("ffmpeg") {
         missing("ffmpeg CLI unavailable");
         return None;
@@ -298,6 +323,7 @@ async fn measure(late: Duration, onset: u64, ticks: u64) -> Option<(f64, f64)> {
         return None;
     };
     let audio = opus_tone(PUBLISH.as_secs() + 1, onset);
+    let audio_fixture = audio.clone();
     let playlist = dir.path().join("out/index.m3u8");
     let config = MultiviewConfig::load_from_toml(&config_text(&playlist)).expect("config");
     config.validate().expect("config validates");
@@ -333,7 +359,10 @@ async fn measure(late: Duration, onset: u64, ticks: u64) -> Option<(f64, f64)> {
         "programme tone frequency {}",
         zero_crossing_hz(second)
     );
-    Some((first_picture, first_tone))
+    // The fixture's own sound edge against its picture edge (the picture
+    // turns white at exactly `onset` s, the first frame at sender time 0).
+    let own = fixture_tone_onset_s(&audio_fixture) - onset as f64;
+    Some((first_picture, first_tone, own))
 }
 
 /// A WHIP publisher present at engine start, and one joining 3 s late:
@@ -347,12 +376,14 @@ async fn a_whip_publishers_picture_meets_its_sound() {
         ("at start", Duration::from_millis(500), 2, 8 * FPS),
         ("late", Duration::from_secs(3), 0, 10 * FPS),
     ] {
-        let Some((picture, tone)) = measure(late, onset, ticks).await else {
+        let Some((picture, tone, own)) = measure(late, onset, ticks).await else {
             return;
         };
         eprintln!(
-            "WHIP {label}: first picture {picture:.3} s, first tone {tone:.3} s, offset {:+.0} ms",
-            (tone - picture) * 1000.0
+            "WHIP {label}: first picture {picture:.3} s, first tone {tone:.3} s, offset {:+.0} ms; placement {:+.0} ms (fixture's own edge {:+.0} ms)",
+            (tone - picture) * 1000.0,
+            (tone - picture - own) * 1000.0,
+            own * 1000.0
         );
         assert!(
             (tone - picture).abs() <= 0.04 + 0.02,
