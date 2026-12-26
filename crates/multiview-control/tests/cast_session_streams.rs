@@ -189,17 +189,24 @@ impl CastEngine for FakeCast {
 /// A routing seam whose cast output shows Program; takes apply at once.
 struct FakeRouting {
     live: Mutex<RoutingLive>,
+    /// Outputs whose take needs an encoder that is not free (the plan).
+    no_encoder: Mutex<Vec<String>>,
+    /// Outputs whose takes the engine refuses, and with which outcome.
+    refuse: Mutex<Vec<(String, String)>>,
+    /// The outputs of the cast takes to a source or layout, in order.
+    takes: Mutex<Vec<String>>,
     tx: SyncSender<OutputOutcome>,
     rx: Mutex<Option<Receiver<OutputOutcome>>>,
 }
 
 impl OutputRouting for FakeRouting {
-    fn plan(&self, _output: &str, _feed: &RoutedFeed) -> Result<PlanCost, PlanRefusal> {
+    fn plan(&self, output: &str, _feed: &RoutedFeed) -> Result<PlanCost, PlanRefusal> {
+        let full = self.no_encoder.lock().unwrap().iter().any(|o| o == output);
         Ok(PlanCost {
-            needs_encoder: false,
+            needs_encoder: full,
             sessions_in_use: 0,
             sessions_max: None,
-            encoder_full: false,
+            encoder_full: full,
             needs_aux_canvas: false,
         })
     }
@@ -213,18 +220,28 @@ impl OutputRouting for FakeRouting {
     }
     fn try_take(&self, take: OutputTakeRequest) -> Result<(), TakeSubmitError> {
         let bus = take.video.as_ref().unwrap().bus_name();
-        self.live
-            .lock()
-            .unwrap()
-            .outputs
-            .get_mut(&take.output)
-            .unwrap()
-            .bus = bus;
+        if bus != "program" {
+            self.takes.lock().unwrap().push(take.output.clone());
+        }
+        let refused = {
+            let refuse = self.refuse.lock().unwrap();
+            let found = refuse.iter().find(|(output, _)| *output == take.output);
+            found.map(|(_, outcome)| outcome.clone())
+        };
+        if refused.is_none() {
+            self.live
+                .lock()
+                .unwrap()
+                .outputs
+                .get_mut(&take.output)
+                .unwrap()
+                .bus = bus;
+        }
         let _ = self.tx.send(OutputOutcome {
             operation_id: take.operation_id,
             output: take.output,
             tick: 1,
-            outcome: "applied".to_owned(),
+            outcome: refused.unwrap_or_else(|| "applied".to_owned()),
             feed: take.video,
             audio: None,
         });
@@ -258,6 +275,9 @@ fn routing() -> Arc<FakeRouting> {
     );
     Arc::new(FakeRouting {
         live: Mutex::new(live),
+        no_encoder: Mutex::default(),
+        refuse: Mutex::default(),
+        takes: Mutex::default(),
         tx,
         rx: Mutex::new(Some(rx)),
     })
@@ -306,6 +326,7 @@ fn device_script(
 
 struct Rig {
     router: axum::Router,
+    routing: Arc<FakeRouting>,
     state: AppState,
     sent: SentFrames,
     /// Milliseconds the stream clock is ahead of the wall clock.
@@ -370,6 +391,7 @@ fn make_browsing_rig(
         CastSessionConfig::test_fast(),
     );
     let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let routing = routing();
     let mut state = AppState::new(
         Arc::clone(&engine),
         sender,
@@ -387,7 +409,7 @@ fn make_browsing_rig(
         None,
     )))
     .with_output_routing({
-        let seam = routing();
+        let seam = Arc::clone(&routing);
         if profiles {
             let mut live = seam.live.lock().unwrap();
             let program = live.outputs["cast-1"].clone();
@@ -421,6 +443,7 @@ fn make_browsing_rig(
     }
     Rig {
         router: multiview_control::router(state.clone()),
+        routing,
         state,
         sent,
         ahead,
@@ -920,6 +943,277 @@ async fn unavailable_or_busy_hd_never_falls_through_to_full_resolution() {
     assert!(detail.contains("1280x720"), "{detail}");
     assert_eq!(token_of_only_stream(&rig.state), before);
     assert_eq!(rig.state.cast_sessions.list().len(), 0);
+}
+
+const HUB_AT: &str = "[2001:db8::20]:8009";
+const TV_AT: &str = "[2001:db8::21]:8009";
+const TV_2_AT: &str = "[2001:db8::22]:8009";
+
+/// A rig with a 1920x1080 (`output-0`) and a 1280x720 (`output-1`) cast
+/// output, and a discovered Nest Hub at [`HUB_AT`].
+fn sized_rig() -> Rig {
+    use multiview_control::devices::discovery::{DiscoveredService, RawDiscoveredService};
+    let rig = make_rig(Some(BASE), Some(APP), APP, "PLAYING", true);
+    let raw = RawDiscoveredService::new(
+        "_googlecast._tcp.local.",
+        "hub",
+        "hub.local.",
+        8009,
+        vec!["2001:db8::20".parse().unwrap()],
+        vec![("md".into(), "Google Nest Hub".into())],
+    );
+    rig.state.discovery.upsert(DiscoveredService::from_raw(
+        &raw,
+        None,
+        std::time::Instant::now() + Duration::from_secs(60),
+        None,
+    ));
+    rig
+}
+
+/// Cast `feed` to `address`: the output the session got.
+async fn output_for(rig: &Rig, address: &str, feed: serde_json::Value) -> String {
+    let mut body = start_body(Some(feed));
+    body["address"] = address.into();
+    let (status, doc) = start(rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{address}: {doc}");
+    doc["output"].as_str().unwrap().to_owned()
+}
+
+fn source_a() -> serde_json::Value {
+    serde_json::json!({"source": "a"})
+}
+
+/// The output of every live session, by address.
+fn session_outputs(rig: &Rig) -> std::collections::BTreeMap<String, String> {
+    let sessions = rig.state.cast_sessions.list().into_iter();
+    sessions.map(|s| (s.address, s.output)).collect()
+}
+
+/// A TV gets the free 1080p output although the same feed already plays on
+/// the 720p output for a Nest Hub, whose session stays where it is. The next
+/// TV shares the 1080p picture.
+#[tokio::test]
+async fn a_tv_gets_the_larger_output_while_a_hub_plays_the_same_feed() {
+    let rig = sized_rig();
+    assert_eq!(output_for(&rig, HUB_AT, source_a()).await, "output-1");
+    assert_eq!(output_for(&rig, TV_AT, source_a()).await, "output-0");
+    assert_eq!(output_for(&rig, TV_2_AT, source_a()).await, "output-0");
+    assert_eq!(*rig.routing.takes.lock().unwrap(), ["small", "cast-1"]);
+    let outputs = session_outputs(&rig);
+    assert_eq!(outputs[HUB_AT], "output-1", "not moved");
+}
+
+/// The other way round: the hub still gets the 720p output.
+#[tokio::test]
+async fn a_hub_gets_the_720p_output_while_a_tv_plays_the_same_feed() {
+    let rig = sized_rig();
+    assert_eq!(output_for(&rig, TV_AT, source_a()).await, "output-0");
+    assert_eq!(output_for(&rig, HUB_AT, source_a()).await, "output-1");
+    assert_eq!(session_outputs(&rig)[TV_AT], "output-0", "not moved");
+}
+
+/// The larger output casts something else: the smaller one is shared, as
+/// before.
+#[tokio::test]
+async fn a_tv_shares_the_smaller_output_when_the_larger_is_busy() {
+    let rig = sized_rig();
+    let program = serde_json::json!({"bus": "program"});
+    assert_eq!(output_for(&rig, TV_2_AT, program).await, "output-0");
+    assert_eq!(output_for(&rig, HUB_AT, source_a()).await, "output-1");
+    assert_eq!(output_for(&rig, TV_AT, source_a()).await, "output-1");
+    assert_eq!(*rig.routing.takes.lock().unwrap(), ["small"]);
+}
+
+/// A larger output that cannot be used now (no free encoder in the plan or at
+/// the open, or no picture in time) never refuses a cast that can share.
+#[tokio::test]
+async fn a_tv_shares_the_smaller_output_when_the_larger_is_refused() {
+    for refusal in ["plan", "refused:capacity", "refused:feed-not-fresh"] {
+        let rig = sized_rig();
+        rig.state.cast_streams.set_feed_wait(Duration::ZERO);
+        assert_eq!(output_for(&rig, HUB_AT, source_a()).await, "output-1");
+        if refusal == "plan" {
+            rig.routing.no_encoder.lock().unwrap().push("cast-1".into());
+        } else {
+            let mut refuse = rig.routing.refuse.lock().unwrap();
+            refuse.push(("cast-1".into(), refusal.into()));
+        }
+        assert_eq!(
+            output_for(&rig, TV_AT, source_a()).await,
+            "output-1",
+            "{refusal}"
+        );
+        let on_large = rig.state.cast_streams.list().into_iter();
+        assert_eq!(on_large.filter(|s| s.output == "output-0").count(), 0);
+        let takes = rig.routing.takes.lock().unwrap().clone();
+        let tried = if refusal == "plan" { 1 } else { 2 };
+        assert_eq!(takes.len(), tried, "{refusal}: {takes:?}");
+    }
+}
+
+/// Nobody shares: no encoder for the larger output leads to a take of the
+/// smaller one, but a feed without a picture is not tried twice.
+#[tokio::test]
+async fn a_refused_larger_output_leads_to_the_smaller_free_one() {
+    for (refusal, takes) in [
+        ("refused:capacity", vec!["cast-1", "small"]),
+        ("refused:feed-not-fresh", vec!["cast-1"]),
+    ] {
+        let rig = sized_rig();
+        rig.state.cast_streams.set_feed_wait(Duration::ZERO);
+        let refused = ("cast-1".to_owned(), refusal.to_owned());
+        rig.routing.refuse.lock().unwrap().push(refused);
+        let mut body = start_body(Some(source_a()));
+        body["address"] = TV_AT.into();
+        let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
+        if takes.len() == 2 {
+            assert_eq!(status, StatusCode::CREATED, "{doc}");
+            assert_eq!(doc["output"], "output-1");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+            assert_eq!(doc["type"], "/problems/refused-feed-not-fresh");
+            assert!(rig.state.cast_streams.list().is_empty(), "a claim is left");
+        }
+        assert_eq!(*rig.routing.takes.lock().unwrap(), takes);
+    }
+}
+
+/// The engine has probed source `a` as `width` x `height`.
+fn probed(rig: &Rig, width: u32, height: u32) {
+    use multiview_core::stream::{
+        StableStreamId, StreamDescriptor, StreamDetail, StreamInventory, StreamKind,
+    };
+    let video = StreamDescriptor::new(
+        StableStreamId::from_ts_pid(StreamKind::Video, 256),
+        StreamKind::Video,
+        "h264",
+        StreamDetail::Video {
+            width,
+            height,
+            frame_rate: None,
+        },
+    );
+    let streams = StreamInventory::from_streams(vec![video]);
+    rig.state.engine.state.publish(EngineStateSnapshot::from(
+        serde_json::json!({ "inputs": { "a": { "streams": streams } } }),
+    ));
+}
+
+/// The feed's own size decides, not the casts that play: no output larger
+/// than the feed while one that is not larger can be used.
+#[tokio::test]
+async fn a_cast_is_not_enlarged_while_it_can_be_avoided() {
+    for (width, height, expected) in [
+        (1280, 720, "output-1"),
+        // No output is as small: the smallest one above it.
+        (720, 576, "output-1"),
+        // Full height is not enlarged by the wider picture.
+        (1440, 1080, "output-0"),
+        (3840, 2160, "output-0"),
+        // Not declared: taken as the canvas, never guessed low.
+        (0, 0, "output-0"),
+    ] {
+        let rig = sized_rig();
+        probed(&rig, width, height);
+        let output = output_for(&rig, TV_AT, source_a()).await;
+        assert_eq!(output, expected, "{width}x{height}");
+    }
+}
+
+/// The only output of the feed's size casts something else: the larger one is
+/// used instead of a refusal.
+#[tokio::test]
+async fn a_small_feed_uses_the_larger_output_when_its_size_is_busy() {
+    let rig = sized_rig();
+    probed(&rig, 1280, 720);
+    let program = serde_json::json!({"bus": "program"});
+    assert_eq!(output_for(&rig, HUB_AT, program).await, "output-1");
+    assert_eq!(output_for(&rig, TV_AT, source_a()).await, "output-0");
+}
+
+/// The same rule for a browser's stream and for a display that reconnects by
+/// itself.
+#[tokio::test]
+async fn every_way_to_start_a_cast_gets_the_best_size() {
+    let rig = sized_rig();
+    assert_eq!(output_for(&rig, HUB_AT, source_a()).await, "output-1");
+    let stream = support::post_json(
+        "/api/v1/cast/streams",
+        OPERATOR_TOKEN,
+        &serde_json::json!({ "feed": source_a() }),
+    );
+    let stream = body_json(send(&rig.router, stream).await).await;
+    assert_eq!(stream["output"], "output-0", "{stream}");
+    let mut body = start_body(Some(source_a()));
+    body["address"] = TV_AT.into();
+    body["maintain"] = true.into();
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    assert_eq!(doc["output"], "output-0");
+}
+
+/// One line says that a cast did not get the best size, and why.
+#[test]
+fn a_cast_at_another_size_is_logged_once() {
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // See `a_refused_start_is_logged_once`: two subscribers, no cached "off".
+    let _second = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish(),
+    );
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for (full, reason) in [(false, "busy"), (true, "cast-no-encoder")] {
+            let rig = sized_rig();
+            assert_eq!(output_for(&rig, HUB_AT, source_a()).await, "output-1");
+            if full {
+                rig.routing.no_encoder.lock().unwrap().push("cast-1".into());
+            } else {
+                let program = serde_json::json!({"bus": "program"});
+                assert_eq!(output_for(&rig, TV_2_AT, program).await, "output-0");
+            }
+            assert_eq!(output_for(&rig, TV_AT, source_a()).await, "output-1");
+            let logs = std::mem::take(&mut *capture.0.lock().unwrap());
+            let lines: Vec<&str> = logs
+                .lines()
+                .filter(|l| l.contains("cast: not the best size"))
+                .collect();
+            // The hub got its best size: no line for it.
+            assert_eq!(lines.len(), 1, "{logs}");
+            for part in ["wanted=1920x1080", "given=1280x720", reason, "src:a"] {
+                assert!(lines[0].contains(part), "{part}: {}", lines[0]);
+            }
+        }
+    });
+}
+
+/// A named output is used as it is, or refused: never another one.
+#[tokio::test]
+async fn a_named_output_wins_over_the_larger_one() {
+    let rig = sized_rig();
+    let mut body = start_body(Some(source_a()));
+    body["address"] = TV_AT.into();
+    body["output"] = "output-1".into();
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    assert_eq!(doc["output"], "output-1");
+    rig.routing.no_encoder.lock().unwrap().push("cast-1".into());
+    body["address"] = TV_2_AT.into();
+    body["output"] = "output-0".into();
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+    assert_eq!(doc["type"], "/problems/cast-no-encoder");
 }
 
 #[tokio::test]

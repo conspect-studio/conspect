@@ -39,7 +39,10 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    must match an endpoint discovered within 120 seconds; a hostname does not match
    the model. Maintained assignments save the ceiling on creation. For an
    older assignment, stop it, scan and create it again to retain the HD limit.
-   A later unrestricted viewer may share an active HD picture for the same feed.
+   A viewer without a limit gets the largest output that does not enlarge the feed,
+   also when an HD output already casts the same feed. It uses the HD output for an HD
+   source, or when no larger output can be used; the log then says
+   `cast: not the best size`.
    Match the session output ID to the resource `id` in `GET /api/v1/outputs`.
    Check `body.id` and `body.format` for the configured name and picture size.
    For a discovered Nest Hub or Hub Max, check that `GET /api/v1/cast/sessions`
