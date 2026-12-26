@@ -37,8 +37,8 @@ Home Assistant asks for an OAuth client ID and client secret. An administrator r
 
 2. In Home Assistant, open **Settings > Devices & services**, choose **Add integration** and pick **Model Context Protocol**.
 3. Enter `https://<your Conspect host>/mcp` as the server URL.
-4. Home Assistant asks for application credentials. If it shows a menu, choose **Set up new credentials**.
-5. Enter any name, then the client ID and the client secret from step 1.
+4. Home Assistant asks for application credentials. If it shows a menu, choose **Set up new credentials**. Do not choose **Use existing credentials** when you saved a wrong client ID before: Home Assistant uses it again without asking.
+5. Enter a name, for example "Conspect", then the client ID and the client secret from step 1. If Home Assistant then shows a list of credentials, select this name. An older one can be selected already.
 6. The Conspect page opens. It must say "Added by an administrator". Paste a **Conspect key**, not the client secret: `admin.<secret>` or `<key id>.<secret>`.
 7. Choose **View only** or **Operate**, then **Connect**.
 8. The browser goes to my.home-assistant.io, which forwards it to the Home Assistant saved in this browser. If it asks for an address, enter the address of your own Home Assistant. Choose **Link account** if Home Assistant asks.
@@ -56,7 +56,13 @@ curl -fsS "$CONSPECT_ORIGIN/api/v1/registered-apps" -H "Authorization: Bearer $C
 curl -fsS -X DELETE "$CONSPECT_ORIGIN/api/v1/registered-apps/<client_id>" -H "Authorization: Bearer $CONSPECT_TOKEN"
 ```
 
-To replace a lost secret, remove the app and add it again. Then delete the old credentials in Home Assistant (**Settings > Devices & services**, three-dot menu, **Application credentials**) and sign in with the new ones. Disconnecting an app, as described next, ends one connection but keeps the app registered.
+To replace a lost secret, or after an app was removed:
+
+1. In Home Assistant, delete the Model Context Protocol entry for Conspect. **Reconfigure** does not help: it uses the old client ID again.
+2. In **Settings > Devices & services**, open the three-dot menu, choose **Application credentials** and delete the old credentials. Home Assistant refuses this while an entry uses them.
+3. In Conspect, remove the app if it is still registered. Then start again at step 1 above.
+
+Disconnecting an app, as described next, ends one connection but keeps the app registered.
 
 ### Disconnect an app
 
@@ -86,7 +92,7 @@ To disconnect every app that used one key, change that key's secret or remove th
 | The client says the server does not support sign-in | Check that `/.well-known/oauth-protected-resource/mcp` answers on the public host. If it is 404, check the requirements above. The log has `browser sign-in for MCP clients is ready` when it is on, and `browser sign-in for MCP clients is off` with an `error` when its storage cannot be used. |
 | "Conspect could not verify this app" | The server could not read the app's description, or the return address is not registered in it. Check outbound HTTPS. The log line `MCP sign-in refused: app not verified` has the `reason`. |
 | The same page, for a registered app | The client ID is not registered on this server, or the app returns to another address than the registered one. Compare the client ID with `/api/v1/registered-apps`. For Home Assistant, check whether it uses My Home Assistant. |
-| The app says that the client is invalid, or the log has `MCP sign-in: wrong client secret` | The client secret is wrong or its app was removed. Remove the app, add it again and enter the new client ID and secret. After 10 wrong secrets the server answers 429 to further wrong ones; the right secret always works. |
+| Home Assistant stops after the Conspect page with an authorization error, or the log has `MCP sign-in: wrong client secret` | The client secret is wrong or its app was removed. Remove the app, add it again and enter the new client ID and secret. After 10 wrong secrets the server answers 429 to further wrong ones; the right secret always works. |
 | The log says `registered apps are off` | `.multiview/oauth/registered.json` cannot be used. Other apps still work. It must be a 0600 file owned by the service user. If it is corrupt, move it away and restart, then register the apps again. |
 | "This app sent a request Conspect cannot use" | The client asked for something that Conspect does not accept. Check that the URL in the client is exactly `https://<your Conspect host>/mcp`. |
 | "Conspect cannot connect apps right now" | Too many apps are connected (256 at most, counting sign-ins that are not finished). Disconnect unused apps in Settings, then try again. The log line `MCP sign-in refused` has `error="temporarily_unavailable"`. With `error="server_error"`, the server could not make a sign-in request: check the host. A disk that cannot save does not show this page; see the 503 row below. |
