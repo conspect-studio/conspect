@@ -87,6 +87,12 @@ internal class RigIsoRecorder(
         private set
     /** The file's length on disk (grows by one fragment a second while recording). */
     val fileBytes: Long get() = file.length()
+    /** Samples the file thread has taken into the writer (progress between fragments). */
+    @Volatile var written = 0L
+        private set
+    /** Picture time of the last keyframe out of the encoder, and of the last sync-frame request. */
+    private var lastKeyUs = Long.MIN_VALUE
+    private var syncAskedUs = Long.MIN_VALUE
     /** Fragments written and fsynced. */
     @Volatile var fragments = 0
         private set
@@ -206,6 +212,7 @@ internal class RigIsoRecorder(
                 // AAC PTS must not go backwards in the file: a repeated stamp is nudged by 1 µs.
                 if (!isVideo) { if (info.presentationTimeUs <= lastAudioUs) info.presentationTimeUs = lastAudioUs + 1; lastAudioUs = info.presentationTimeUs }
                 val bytes = ByteArray(info.size); buf.position(info.offset); buf.get(bytes)
+                if (isVideo) keyCadence(info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
                 if (muxing) toFile(isVideo, bytes, info.presentationTimeUs, info.flags)
                 else if (early.size < 240) {
                     early.addLast(Triple(isVideo, bytes, MediaCodec.BufferInfo().apply { set(0, info.size, info.presentationTimeUs, info.flags) }))
@@ -214,6 +221,19 @@ internal class RigIsoRecorder(
             c.releaseOutputBuffer(index, false)
             if (eos) (if (isVideo) videoDone else audioDone).countDown()
         } catch (e: Throwable) { fail(e.asException("iso")) }
+    }
+
+    /**
+     * The encoder spaces keyframes by frame count at the configured rate; a camera giving 2-4 fps (run 51904479070)
+     * would get one every 8-15 s, and the file grows (and a kill loses) only per keyframe. Ask for one when a second
+     * of pictures has gone by without.
+     */
+    private fun keyCadence(ptsUs: Long, key: Boolean) {
+        if (key || lastKeyUs == Long.MIN_VALUE) { lastKeyUs = ptsUs; return }
+        if (ptsUs - lastKeyUs >= 1_000_000 && (syncAskedUs == Long.MIN_VALUE || ptsUs - syncAskedUs >= 1_000_000)) {
+            syncAskedUs = ptsUs
+            runCatching { video.setParameters(android.os.Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+        }
     }
 
     private fun counted(isVideo: Boolean, size: Int) {
@@ -240,6 +260,7 @@ internal class RigIsoRecorder(
                     val t = n[0].toInt() and 0x1f; t != 7 && t != 8 && t != 9
                 } else bytes
                 w.add(if (isVideo) 0 else 1, data, ptsUs, key)
+                written++
                 fragments = w.fragments
             } catch (e: Throwable) {
                 // Disk full or an I/O fault: everything fsynced so far stays; the take ends as incomplete. Live goes on.

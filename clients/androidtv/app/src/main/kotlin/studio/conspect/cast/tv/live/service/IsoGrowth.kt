@@ -10,18 +10,37 @@ internal class IsoGrowth(private val startMs: Long) {
         const val STALL_MS = 3_000L
         /** Before the first byte: the camera and encoders are still starting (the header comes with the first format). */
         const val START_MS = 10_000L
+        /**
+         * The file itself must grow at least this often while samples are being written. A fragment reaches the disk
+         * at a video keyframe (~1 s), so a healthy take at any camera rate grows well inside this.
+         */
+        const val FLUSH_MS = 10_000L
     }
 
     private var lastBytes = 0L
+    private var lastWritten = 0L
     private var grewAtMs = startMs
+    private var wroteAtMs = startMs
     var stalled = false
         private set
 
-    /** Returns true exactly when a stall starts. */
-    fun sample(nowMs: Long, bytesOnDisk: Long): Boolean {
-        if (bytesOnDisk > lastBytes) { lastBytes = bytesOnDisk; grewAtMs = nowMs; stalled = false; return false }
-        val limit = if (lastBytes == 0L) START_MS else STALL_MS
-        if (!stalled && nowMs - grewAtMs >= limit) { stalled = true; return true }
+    /** Old callers: the file size is the only progress signal. */
+    fun sample(nowMs: Long, bytesOnDisk: Long): Boolean = sample(nowMs, bytesOnDisk, bytesOnDisk)
+
+    /**
+     * [written]: samples the file thread has taken into the file (run 51904479070: at 2-4 fps the first fragment had
+     * not been cut 4 s in, the file was still its 1162-byte header, and a healthy take was called stalled). A stall is
+     * [STALL_MS] with neither the file nor the writer moving, or [FLUSH_MS] with the file not growing at all.
+     * Returns true exactly when a stall starts.
+     */
+    fun sample(nowMs: Long, bytesOnDisk: Long, written: Long): Boolean {
+        if (bytesOnDisk > lastBytes) { lastBytes = bytesOnDisk; grewAtMs = nowMs }
+        if (written > lastWritten) { lastWritten = written; wroteAtMs = nowMs }
+        val moved = maxOf(grewAtMs, wroteAtMs)
+        val limit = if (lastBytes == 0L && lastWritten == 0L) START_MS else STALL_MS
+        val now = nowMs - moved >= limit || (lastBytes > 0 && nowMs - grewAtMs >= FLUSH_MS)
+        if (!now) { stalled = false; return false }
+        if (!stalled) { stalled = true; return true }
         return false
     }
 }

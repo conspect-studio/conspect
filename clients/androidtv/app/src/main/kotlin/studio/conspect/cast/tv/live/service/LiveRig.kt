@@ -92,8 +92,10 @@ internal class LiveRig(
         fun close(clean: Boolean)
         val framesDropped: Long
         val bytes: Long
-        /** The take's size on disk now (what [isoRecording] is judged by). */
+        /** The take's size on disk now (what [isoRecording] is judged by, with [written]). */
         val fileBytes: Long get() = bytes
+        /** Samples the file thread has taken into the take (progress between fragments). */
+        val written: Long get() = fileBytes
         /** Frames offered by the camera, frames the ISO encoder refused (no free input), samples written (item 8). */
         val stats: String get() = ""
         /** Set by the rig: the recorder faulted (any thread). The rig closes this take and opens a new one. */
@@ -110,9 +112,9 @@ internal class LiveRig(
     private fun watchIso() {
         val take = iso ?: return
         val g = growth ?: return
-        if (g.sample(nowMs(), take.fileBytes)) {
+        if (g.sample(nowMs(), take.fileBytes, take.written)) {
             isoProblem = "The ISO is not writing to storage"
-            android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes}")
+            android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes} written=${take.written} ${take.stats}")
             onIsoStalled?.invoke(); onChanged()
         } else if (!g.stalled && isoProblem == "The ISO is not writing to storage") { isoProblem = null; onChanged() }
         h.postDelayed(::watchIso, 1_000)

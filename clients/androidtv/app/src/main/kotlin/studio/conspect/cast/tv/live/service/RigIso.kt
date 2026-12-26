@@ -61,6 +61,7 @@ internal class RigIso(private val context: Context, private val cameraId: String
         override val framesDropped: Long get() = rec.framesDropped
         override val bytes: Long get() = rec.bytes
         override val fileBytes: Long get() = rec.fileBytes
+        override val written: Long get() = rec.written
         @Volatile override var onFault: (() -> Unit)? = null
         override val stats: String get() = "in:${rec.framesIn};dropped:${rec.framesDropped};video_out:${rec.videoSamples};" +
             "audio_out:${rec.audioSamples};file_drops:${rec.fileDrops}"
