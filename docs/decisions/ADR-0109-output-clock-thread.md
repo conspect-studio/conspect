@@ -597,3 +597,24 @@ construction.
   scheduling is a separate R3 design, not a test change.
 
 Tracked as issues #496 and #491 (chaos p99 and RSS on loaded runners).
+
+### 11. Why a composed picture was late (#1156)
+
+**Measured.** In 454,765 ticks of a production run Program repeated 170 pictures. For 169
+the clock had given up on the GPU job; once the clock itself was late. Its own wake was
+never later than 16.7 ms. The log named one readback miss. The others were the 15 ms limit
+for the whole job (§10) or the busy worker after it, which could not be told apart.
+
+- **Every miss is counted by cause**: readback, whole job, busy worker, CPU fallback
+  (`GpuHealth::misses_for`). The four add up to the deadline misses.
+- **The worker logs a late picture** when it is done: how long it waited to start, how long
+  it ran, the counts by cause, and how many late pictures it did not log since the last
+  line. At most one line a second, and never on the clock thread.
+- **The compose workers ask for the clock's 300 us scheduler request** (§8). The clock
+  waits for them, so what delays their start delays Program. Niceness is not changed, and
+  they get no larger share of the CPU.
+
+The limits themselves are unchanged. A longer wait would show some of the late pictures,
+but the routed layouts get their tick after the Program compose, so it would take that time
+from them. It is a step of its own. The lateness histogram keeps its meaning then: a tick
+that is handed on after 17 to 25 ms is late, over half a tick, but it is not lost.

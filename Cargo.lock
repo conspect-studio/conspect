@@ -4013,6 +4013,7 @@ dependencies = [
  "cosmic-text",
  "criterion",
  "etagere",
+ "multiview-clocksys",
  "multiview-core",
  "naga",
  "pollster",
