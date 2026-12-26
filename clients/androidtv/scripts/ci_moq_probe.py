@@ -489,6 +489,11 @@ RECV_SKIPS = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=\S+)? session=(\d
 DELIVERY_MIN = 0.995
 
 
+# Seconds at the two ends (sent before the receiver's first media, or after its last line) left out of the ratio.
+# More than this is an outage at the start or the stop, not a part second: audio delivery then fails.
+DELIVERY_EDGE_MAX_S = 4
+
+
 def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: int, offset_ms: int = 0) -> dict:
     """Units sent on the phone vs units received at the receiver, for the whole session outside the deliberate network
     cut (from network-off to network-on + 30 s), matched by device wall-clock second, never from expected rates.
@@ -516,13 +521,22 @@ def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: in
     if not sent or not recv:
         return dict(judged=False, why='no per-second sender unix_ms ticks or no receiver lines')
     lo, hi = min(sent), max(sent)
-    secs = [t for t in range(lo, hi + 1) if t not in cut]
+    # Run 51940751639 (73 audio short, 99.59 %): the shortfall was all at the two ends, none at a cut. 25 units went
+    # out in the second before the receiver counted any media, and 46 in the last second, after the receiver's last
+    # RECV-SECOND line (its session closed at the stop without a line for that part second). Those seconds have
+    # nothing at the receiver to compare with: judged from the receiver's first media second to its last line, and
+    # the ends reported on their own, never hidden.
+    # Only this leg's window: the receiver's log also holds the other legs' sessions.
+    first_media = min((t for t, (rv0, ra0) in recv.items() if lo <= t <= hi and (rv0 or ra0)), default=lo)
+    last_line = max((t for t in recv if lo <= t <= hi), default=hi)
+    edge = [t for t in range(lo, hi + 1) if (t < first_media or t > last_line) and t not in cut]
+    secs = [t for t in range(max(lo, first_media), min(hi, last_line) + 1) if t not in cut]
     # The sender's second t is the unit's send time; one second of transport slack each side.
     sv = sum(sent.get(t, [0, 0])[0] for t in secs); sa = sum(sent.get(t, [0, 0])[1] for t in secs)
     unconfirmed = [sum(v[2] for v in sent.values() if len(v) > 2), sum(v[3] for v in sent.values() if len(v) > 2)]
     unconfirmed_outside = sum(sent.get(t, [0, 0, 0, 0])[3] if len(sent.get(t, [])) > 2 else 0 for t in secs)
-    rv = sum(recv.get(t, (0, 0))[0] for t in range(lo - 1, hi + 2) if t not in cut)
-    ra = sum(recv.get(t, (0, 0))[1] for t in range(lo - 1, hi + 2) if t not in cut)
+    rv = sum(recv.get(t, (0, 0))[0] for t in secs)
+    ra = sum(recv.get(t, (0, 0))[1] for t in secs)
     skips = {}
     for m in RECV_SKIPS.finditer(receiver_text):
         skips[m.group(2)] = dict(video_groups=int(m.group(3)), video_units=int(m.group(4)),
@@ -531,9 +545,11 @@ def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: in
     audio = ra / sa if sa else 0.0
     return dict(judged=True, seconds=len(secs), audio_sent=sa, audio_received=ra, audio_ratio=round(audio, 4),
                 video_sent=sv, video_received=rv, video_ratio=round(rv / sv, 4) if sv else None,
-                skipped=total, sessions=len(skips), audio_ok=audio >= DELIVERY_MIN,
+                skipped=total, sessions=len(skips), audio_ok=audio >= DELIVERY_MIN and len(edge) <= DELIVERY_EDGE_MAX_S,
                 unconfirmed_video=unconfirmed[0], unconfirmed_audio=unconfirmed[1],
-                unconfirmed_audio_outside_cut=unconfirmed_outside)
+                unconfirmed_audio_outside_cut=unconfirmed_outside,
+                edge_seconds=len(edge), edge_audio_sent=sum(sent.get(t, [0, 0])[1] for t in edge),
+                edge_video_sent=sum(sent.get(t, [0, 0])[0] for t in edge))
 
 
 def median_offset(events: list[dict]) -> int:
@@ -1954,7 +1970,8 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     d = verdict.get('delivery')
     if d is not None and (not d.get('judged') or not d.get('audio_ok')):
         receiver_bad.append(f"audio delivery {d.get('audio_received')}/{d.get('audio_sent')} = {d.get('audio_ratio')} "
-                            f"(min {DELIVERY_MIN}), skipped {d.get('skipped')}" if d.get('judged') else
+                            f"(min {DELIVERY_MIN}), skipped {d.get('skipped')}, edge seconds {d.get('edge_seconds')} (max {DELIVERY_EDGE_MAX_S})"
+                            if d.get('judged') else
                             f"audio delivery not judged: {d.get('why')}")
     if receiver_bad:
         raise cc.fail('background leg at the receiver: ' + '; '.join(receiver_bad))

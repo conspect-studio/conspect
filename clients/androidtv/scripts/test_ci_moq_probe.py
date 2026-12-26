@@ -1309,3 +1309,28 @@ class OrphanStagesTest(unittest.TestCase):
         self.assertEqual(2, r['periods'])
         self.assertIsNone(r['hand_max_ms'])  # no camera, no hand time: never a made-up number
         self.assertEqual(dict(n=300, avg_ms=20.0, max_ms=949.0), r['stages']['iso_encode'])
+
+
+class DeliveryEdgeTest(DeliveryTest):
+    """Run 51940751639 (99.59 %): the 73 short audio units were the two ends, not the cuts: units sent before the
+    receiver's first media and in the part second after its last line. Judged between them; the ends reported."""
+
+    def test_the_ends_are_reported_not_counted(self):
+        out = self.ticks(5, 200)
+        # Receiver lines for seconds 6..203 of the sender's 5..204: one second missing at each end.
+        recv = ''.join(l for l in self.recv(5, 200).splitlines(True)
+                       if 6 <= int(l.split('unix_ms=')[1].split()[0]) // 1000 <= 203)
+        d = mp.delivery(out, recv, [], 120)
+        self.assertEqual(1.0, d['audio_ratio'])
+        self.assertEqual(2, d['edge_seconds'])
+        self.assertEqual(2 * 47, d['edge_audio_sent'])
+        self.assertTrue(d['audio_ok'])
+
+    def test_a_loss_inside_still_fails_and_a_long_dark_start_fails(self):
+        d = mp.delivery(self.ticks(5, 200), self.recv(5, 200, short={50: 47, 51: 47}), [], 120)
+        self.assertFalse(d['audio_ok'])
+        # The receiver saw nothing for the first 10 s: an outage at the start, not a part second.
+        recv = ''.join(l for l in self.recv(5, 200).splitlines(True) if int(l.split('unix_ms=')[1].split()[0]) // 1000 >= 15)
+        d = mp.delivery(self.ticks(5, 200), recv, [], 120)
+        self.assertEqual(10, d['edge_seconds'])
+        self.assertFalse(d['audio_ok'])
