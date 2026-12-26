@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import threading
 import sys
@@ -215,16 +216,40 @@ RECEIVER_HTTPS = 4446
 RECEIVER_SOURCE = 'phone'
 
 
-def receiver_frame(receiver, out: Path, name: str) -> dict:
-    """The receiver's picture now (lead item 5: what the studio gets must be upright, not only the preview): its
-    snapshot y4m as a PNG next to the phone's screenshot. Evidence for a human eye; never fails a shot itself."""
+RECV_SNAPSHOT = re.compile(r'^RECV-SNAPSHOT unix_ms=(\d+) source=(\S+) session=(\d+) file=(\S+)', re.M)
+
+
+def newest_snapshot(receiver_text: str, source: str, after_ms: int | None = None) -> str | None:
+    """Pure: the file of the newest RECV-SNAPSHOT for [source] (moq-ingest 9b103427: `<dir>/<source>-<n>.y4m`, the
+    newest 30 kept), at or after [after_ms] when given (the picture at the shot, not an older one); None if none."""
+    rows = [(int(m[1]), m[4]) for m in RECV_SNAPSHOT.finditer(receiver_text)
+            if m[2] == source and (after_ms is None or int(m[1]) >= after_ms)]
+    return max(rows)[1] if rows else None
+
+
+def receiver_frame(receiver, out: Path, name: str, wait=time.sleep) -> dict:
+    """The receiver's picture at this shot (lead: the SENT picture must be upright in portrait and in landscape, not
+    only the preview): the receiver's newest snapshot written after the shot began, after its catalog rotation, as a
+    PNG next to the phone's screenshot. Evidence for a human eye; never fails a shot itself."""
     snap = getattr(receiver, 'snapshots', None)
-    src = snap / f'{RECEIVER_SOURCE}.y4m' if snap else None
-    if not src or not src.exists():
-        return dict(receiver_frame='none (receiver has no snapshot)')
+    if not snap:
+        return dict(receiver_frame='none (no receiver)')
+    since = int(time.time() * 1000)
+    path = None
+    for _ in range(4):  # one snapshot per second while pictures decode
+        wait(1)
+        path = newest_snapshot(receiver.text(), RECEIVER_SOURCE, since)
+        if path:
+            break
+    src = Path(path) if path else None
+    if not src or not src.exists() or src.parent.resolve() != Path(snap).resolve():
+        return dict(receiver_frame='none (no receiver snapshot since the shot)')
+    # The raw snapshot too (one 640x360 frame, ~346 KB): the receiver deletes all but its newest 30.
+    shutil.copyfile(src, out / f'{name}-receiver.y4m')
     png = out / f'{name}-receiver.png'
     r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(src), '-frames:v', '1', str(png)], capture_output=True, timeout=60)
-    return dict(receiver_frame=f'screens/{png.name}' if r.returncode == 0 and png.exists() else f'ffmpeg exit {r.returncode}')
+    return dict(receiver_frame=f'screens/{png.name}' if r.returncode == 0 and png.exists() else f'ffmpeg exit {r.returncode}',
+                receiver_snapshot=f'screens/{name}-receiver.y4m')
 
 
 class Receiver:

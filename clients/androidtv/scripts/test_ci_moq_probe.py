@@ -1334,3 +1334,36 @@ class DeliveryEdgeTest(DeliveryTest):
         d = mp.delivery(self.ticks(5, 200), recv, [], 120)
         self.assertEqual(10, d['edge_seconds'])
         self.assertFalse(d['audio_ok'])
+
+
+class ReceiverSnapshotTest(unittest.TestCase):
+    """moq-ingest 9b103427: snapshots are `<source>-<n>.y4m`, announced by RECV-SNAPSHOT lines; the shot uses the
+    newest one written after it began (lead: the SENT picture, upright in portrait and landscape)."""
+    LOG = ('RECV-SNAPSHOT unix_ms=1000 source=phone session=1 file=/w/snapshots/phone-1.y4m\n'
+           'RECV-SNAPSHOT unix_ms=2000 source=other session=1 file=/w/snapshots/other-1.y4m\n'
+           'RECV-SNAPSHOT unix_ms=3000 source=phone session=2 file=/w/snapshots/phone-2.y4m\n')
+
+    def test_newest_after_the_shot(self):
+        self.assertEqual('/w/snapshots/phone-2.y4m', mp.newest_snapshot(self.LOG, 'phone'))
+        self.assertEqual('/w/snapshots/phone-2.y4m', mp.newest_snapshot(self.LOG, 'phone', after_ms=2500))
+        self.assertIsNone(mp.newest_snapshot(self.LOG, 'phone', after_ms=3001))
+        self.assertIsNone(mp.newest_snapshot('', 'phone'))
+
+    def test_a_shot_keeps_the_raw_snapshot_and_a_png(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); snaps = d / 'snapshots'; snaps.mkdir(); out = d / 'screens'; out.mkdir()
+            f = snaps / 'phone-7.y4m'
+            f.write_bytes(b'YUV4MPEG2 W2 H2 F1:1 Ip A1:1 C420jpeg\nFRAME\n' + bytes(6))
+
+            class R:
+                snapshots = snaps
+                def text(self): return f'RECV-SNAPSHOT unix_ms={10 ** 13} source=phone session=1 file={f}\n'
+            r = mp.receiver_frame(R(), out, 'live-sending', wait=lambda s: None)
+            self.assertEqual('screens/live-sending-receiver.y4m', r['receiver_snapshot'])
+            self.assertTrue((out / 'live-sending-receiver.y4m').exists())
+
+            class Outside(R):
+                def text(self): return f'RECV-SNAPSHOT unix_ms={10 ** 13} source=phone session=1 file=/etc/passwd\n'
+            self.assertIn('none', mp.receiver_frame(Outside(), out, 'x', wait=lambda s: None)['receiver_frame'])
