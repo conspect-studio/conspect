@@ -239,7 +239,8 @@ class ReceiverTest(unittest.TestCase):
     def test_require_kill_needs_the_watchdog_itself(self):
         good = dict(live_before_kill=True, killed=True, watchdog_posted_s=1.8, sticky_posted_s=1.2,
                     tap_resumed=True, tap_video=40, intent_after_tap='present')
-        late = dict(good, tap_resumed=False, tap_video=0, intent_after_tap='absent')
+        late = dict(good, tap_resumed=False, tap_video=0, intent_after_tap='absent', tap_activity=mp.LIVE_ACTIVITY,
+                    tap_says=dict(chip='Not live · nothing sent', banner='Broadcast ended 6 min ago · the app was closed · not live now'))
         lmk = dict(good, killed=False, watchdog_posted_s=None)
         self.assertEqual(mp.require_kill({'sigkill': good, 'lmk': lmk, 'late-tap': late}), [])
         self.assertEqual(mp.require_kill({'skipped': 'probe'}), [])
@@ -249,6 +250,7 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(len(mp.require_kill({'sigkill': dict(good, tap_resumed=None)})), 1)
         self.assertEqual(len(mp.require_kill({'late-tap': dict(late, tap_resumed=True)})), 1)
         self.assertEqual(len(mp.require_kill({'late-tap': dict(late, intent_after_tap='present')})), 1)
+        self.assertEqual(len(mp.require_kill({'late-tap': dict(late, tap_says=dict(chip='Not live', banner='-'))})), 1)
         self.assertEqual(len(mp.require_kill({'sigkill': dict(good, killed=False)})), 1)
 
     def test_lmk_without_a_kill_reads_not_tested(self):
