@@ -663,7 +663,7 @@ AUDIO_NOMINAL = 48_000 / 1024  # AAC frames a second at 48 kHz
 
 def event_rates(seconds: dict[int, tuple[int, int]], start: int, end: int) -> dict:
     """Stutter, not only silence: seconds below 80 % of the nominal rate in [start, end). Nominal video is the median
-    of the 10 s before the event (the device step may have lowered it); audio is fixed at 48000/1024 a second."""
+    of the 10 s before the event; audio is fixed at 48000/1024 a second. The rate itself is judged by require_full_rate."""
     before = sorted(seconds.get(s, (0, 0))[0] for s in range(start - 10, start))
     video_nominal = before[len(before) // 2] if before else 0
     low = []
@@ -1936,6 +1936,42 @@ def require_receiver(rows: list[dict]) -> list[str]:
     return bad
 
 
+# Owner rule (#1156): nothing may lower the frame rate. The background leg's LiveRig sends 640x360 at 30 fps
+# (LiveServiceBackgroundTest); heat and battery steps give up bitrate and size, never the rate. Run 714f593c sent 15 fps
+# through thermal-critical and battery-12 and passed: nothing checked the rate.
+BG_FPS = 30
+FULL_RATE_EVENTS = ('thermal-critical', 'battery-12')
+# The step rebuilds the encoder: the first seconds after the event may dip; the rest must run at the full rate.
+FULL_RATE_SETTLE_S = 3
+FULL_RATE_LOW_MAX_S = 2
+
+
+def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], fps: int = BG_FPS,
+                      names=FULL_RATE_EVENTS) -> tuple[list[dict], list[str]]:
+    """Receiver video frames a second within each named event's window (to the next event), after the settle: the
+    median must be at least fps - 1 and at most FULL_RATE_LOW_MAX_S seconds may fall below 80 % of fps. Returns
+    (rows, failures). A named event that was not run, or a window with no receiver seconds, is a failure."""
+    rows, bad = [], []
+    for name in names:
+        i = next((k for k, e in enumerate(events) if e['event'] == name and e.get('unix_ms')), None)
+        if i is None:
+            bad.append(f'{name}: not run, the frame rate was not checked')
+            continue
+        start = events[i]['unix_ms'] // 1000 + FULL_RATE_SETTLE_S
+        end = events[i + 1]['unix_ms'] // 1000 if i + 1 < len(events) and events[i + 1].get('unix_ms') else start + 20
+        video = [seconds[sec][0] for sec in range(start, end) if sec in seconds]
+        if not video:
+            bad.append(f'{name}: no receiver seconds, the frame rate was not checked')
+            continue
+        median = sorted(video)[len(video) // 2]
+        low = sum(1 for v in video if v < 0.8 * fps)
+        rows.append(dict(event=name, seconds=len(video), median_fps=median, low_s=low, min_fps=min(video)))
+        if median < fps - 1 or low > FULL_RATE_LOW_MAX_S:
+            bad.append(f'{name}: video at {median} fps (median), {low} s below {int(0.8 * fps)} fps; '
+                       f'the rate must stay {fps} (#1156)')
+    return rows, bad
+
+
 def run_background(device, fingerprint: str, logs: Path, run_instrument=None, events=None, sleep=time.sleep,
                    receiver_text=lambda: '', receiver=None) -> dict:
     """Start the live service publishing, then drive the device through the events while it runs."""
@@ -2033,6 +2069,10 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
                  for r in verdict['path_cuts'] if r.get('same_connection') is False]
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
                                                                        if receiver is not None else [])
+    if recv:
+        verdict['full_rate'], rate_bad = require_full_rate(recv, done)
+        print('full rate under heat and battery steps: ' + json.dumps(verdict['full_rate']), file=sys.stderr)
+        receiver_bad += rate_bad
     d = verdict.get('delivery')
     if d is not None and (not d.get('judged') or not d.get('audio_ok')):
         receiver_bad.append(f"audio delivery {d.get('audio_received')}/{d.get('audio_sent')} = {d.get('audio_ratio')} "

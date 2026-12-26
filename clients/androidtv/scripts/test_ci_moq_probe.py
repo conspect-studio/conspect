@@ -1392,3 +1392,34 @@ class Y4mToPngTest(unittest.TestCase):
                     b'YUV4MPEG2 W4 H2\nFRAME\n' + bytes(5)):
             with self.assertRaises(ValueError):
                 mp.y4m_to_png(bad)
+
+
+class FullRateTest(unittest.TestCase):
+    """Owner rule (#1156): heat and battery steps never lower the frame rate; judged at the receiver."""
+    base = 1_800_000_000
+
+    def events(self):
+        return [dict(event='thermal-critical', unix_ms=(self.base + 0) * 1000), dict(event='thermal-reset', unix_ms=(self.base + 30) * 1000),
+                dict(event='battery-12', unix_ms=(self.base + 60) * 1000), dict(event='battery-reset', unix_ms=(self.base + 80) * 1000)]
+
+    def test_run_714f593c_shape_fails(self):
+        # Run 714f593c: 15 fps through thermal-critical and battery-12, and the leg passed.
+        secs = {self.base + t: (15 if t >= 2 else 30, 47) for t in range(0, 90)}
+        rows, bad = mp.require_full_rate(secs, self.events())
+        self.assertEqual([15, 15], [r['median_fps'] for r in rows])
+        self.assertEqual(2, len(bad))
+        self.assertIn('thermal-critical: video at 15 fps', bad[0])
+        self.assertIn('battery-12', bad[1])
+
+    def test_full_rate_with_a_dip_at_the_rebuild_passes(self):
+        secs = {self.base + t: (30, 47) for t in range(0, 90)}
+        secs.update({self.base: (4, 47), self.base + 1: (12, 47), self.base + 60: (0, 47), self.base + 64: (20, 47)})
+        rows, bad = mp.require_full_rate(secs, self.events())
+        self.assertEqual([], bad)
+        self.assertEqual([30, 30], [r['median_fps'] for r in rows])
+        self.assertEqual(1, rows[1]['low_s'])
+
+    def test_unrun_or_unseen_events_are_failures(self):
+        rows, bad = mp.require_full_rate({}, self.events()[:2])
+        self.assertEqual(['thermal-critical: no receiver seconds, the frame rate was not checked',
+                          'battery-12: not run, the frame rate was not checked'], bad)
