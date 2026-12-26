@@ -103,6 +103,7 @@ fn single_nal(seq: u16, timestamp: u32, marker: bool, nal: &[u8]) -> RtpFrame {
         timestamp,
         marker,
         payload: nal.to_vec(),
+        received: None,
     }
 }
 
@@ -114,6 +115,7 @@ fn opus_packet(seq: u16, timestamp: u32, payload: &[u8]) -> RtpFrame {
         timestamp,
         marker: false,
         payload: payload.to_vec(),
+        received: None,
     }
 }
 
@@ -193,6 +195,7 @@ fn depacketizer_reassembles_fu_a_fragments() {
             timestamp: 9000,
             marker: false,
             payload: start,
+            received: None,
         })
         .is_none());
     // End fragment (marker set) completes it; the reconstructed NAL is keyframe.
@@ -203,6 +206,7 @@ fn depacketizer_reassembles_fu_a_fragments() {
             timestamp: 9000,
             marker: true,
             payload: end,
+            received: None,
         })
         .expect("FU-A completes on the end fragment");
     assert!(out.keyframe);
@@ -301,6 +305,7 @@ fn depacketizer_bounds_fu_a_reassembly() {
             timestamp: 1000,
             marker: false,
             payload: start_payload,
+            received: None,
         })
         .is_none());
     // Nine 1 MiB continuations push the total past the 8 MiB cap.
@@ -314,6 +319,7 @@ fn depacketizer_bounds_fu_a_reassembly() {
                 timestamp: 1000,
                 marker: false,
                 payload,
+                received: None,
             })
             .is_none());
     }
@@ -324,7 +330,8 @@ fn depacketizer_bounds_fu_a_reassembly() {
         sequence: 11,
         timestamp: 1000,
         marker: true,
-        payload: vec![fu_indicator, 0x45, 0xEE], // E=1, type 5.
+        payload: vec![fu_indicator, 0x45, 0xEE], // E=1, type 5.,
+        received: None,
     });
     assert!(
         out.is_none(),
@@ -473,6 +480,7 @@ fn router_dispatches_by_negotiated_payload_type() {
             timestamp: 0,
             marker: false,
             payload: vec![0x00],
+            received: None,
         })
         .is_none());
     assert_eq!(router.unknown_dropped(), 1);
@@ -483,6 +491,7 @@ fn router_dispatches_by_negotiated_payload_type() {
             timestamp: 0,
             marker: true,
             payload: vec![],
+            received: None,
         })
         .is_none());
     assert_eq!(router.unknown_dropped(), 2);
@@ -620,6 +629,7 @@ fn producer_counts_and_drops_unknown_payload_types() {
             timestamp: 0,
             marker: false,
             payload: vec![0xFF, 0xFF],
+            received: None,
         },
         single_nal(1, 1000, true, IDR_NAL),
         RtpFrame {
@@ -628,6 +638,7 @@ fn producer_counts_and_drops_unknown_payload_types() {
             timestamp: 0,
             marker: true,
             payload: vec![0x00],
+            received: None,
         },
     ]);
     let mut producer = WebRtcProducer::new(Box::new(engine), &negotiated_av());

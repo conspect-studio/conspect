@@ -22168,7 +22168,7 @@ fn publish_webrtc_audio(
     // flag the depacketizer raises).
     let raw_ts = u32::try_from(unit.raw_pts.unwrap_or(0) & i64::from(u32::MAX)).unwrap_or(0);
     let (mut frame, mut new_leg) = live.timeline(raw_ts, 0, unit.discontinuity);
-    timing.audio_arrived(frame, new_leg);
+    timing.audio_arrived(frame, new_leg, unit.received);
     if let Err(err) = decoder.push(&unit.data, unit.raw_pts) {
         tracing::debug!(source = %id, error = %err, "opus push dropped a frame");
         return;
@@ -22246,10 +22246,10 @@ impl LiveRtpAudio {
 
 /// A WHIP session's picture timing: the arrival mapping between its two
 /// RTP clocks ([`crate::live_av::SenderMap`]) and the picture placement
-/// ([`crate::live_av::PictureClock`]). Arrival is when the decode thread
-/// takes the unit from the transport ring (a video access unit completes
-/// on its last, marker packet); decode backlog only raises a transit, and
-/// the window minimum ignores it.
+/// ([`crate::live_av::PictureClock`]). Arrival is when the network packet
+/// was received (str0m's receive instant; for a video access unit, its
+/// last packet), so a decode thread held up by a slow decode never skews
+/// it; without one (a test ring) the decode thread's dequeue time.
 #[cfg(feature = "webrtc-native")]
 #[derive(Debug)]
 struct WebrtcTiming {
@@ -22278,6 +22278,17 @@ impl WebrtcTiming {
         i64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(i64::MAX)
     }
 
+    /// Arrival (ns since the epoch) of a unit received at `received`.
+    fn arrival_ns(&self, received: Option<Instant>) -> i64 {
+        received.map_or_else(
+            || self.now_ns(),
+            |at| {
+                let since = at.saturating_duration_since(self.epoch).as_nanos();
+                i64::try_from(since).unwrap_or(i64::MAX)
+            },
+        )
+    }
+
     /// The 90 kHz RTP time `raw` unwrapped next to the last arrival.
     fn unwrap(&self, raw: i64) -> i64 {
         const WRAP: i64 = 1 << 32;
@@ -22294,15 +22305,15 @@ impl WebrtcTiming {
         let Some(raw) = unit.raw_pts else { return };
         let ticks = self.unwrap(raw);
         self.video_ticks = Some(ticks);
-        let now = self.now_ns();
+        let now = self.arrival_ns(unit.received);
         // A lost packet (`discontinuity`) is not a restart of the sender's
         // clock; a real restart shows as a transit jump the map detects.
         self.map
             .video(now, ticks.saturating_mul(100_000) / 9, false);
     }
 
-    fn audio_arrived(&mut self, frame: i64, new_leg: bool) {
-        let now = self.now_ns();
+    fn audio_arrived(&mut self, frame: i64, new_leg: bool, received: Option<Instant>) {
+        let now = self.arrival_ns(received);
         self.map
             .audio(now, frame.saturating_mul(1_000_000) / 48, new_leg);
     }
@@ -22336,6 +22347,49 @@ impl WebrtcTiming {
             plan.cadence,
             origin.as_deref(),
         )
+    }
+}
+
+#[cfg(all(test, feature = "webrtc-native"))]
+mod webrtc_timing_tests {
+    use super::WebrtcTiming;
+    use std::time::{Duration, Instant};
+
+    fn unit(raw: u32, received: Instant) -> multiview_input::webrtc::route::MediaUnit {
+        multiview_input::webrtc::route::MediaUnit {
+            codec: multiview_input::webrtc::Codec::H264,
+            data: Vec::new(),
+            raw_pts: Some(i64::from(raw)),
+            keyframe: true,
+            discontinuity: false,
+            received: Some(received),
+        }
+    }
+
+    /// Arrival is the network receive instant: a decode thread that takes
+    /// every packet of a second at once (a slow decode held it) maps video
+    /// to audio exactly as one that keeps up.
+    #[test]
+    fn a_held_decode_thread_does_not_skew_the_mapping() {
+        let t0 = Instant::now();
+        let mut timing = WebrtcTiming {
+            epoch: t0,
+            ..WebrtcTiming::default()
+        };
+        let (v0, a0) = (0x1234_5678u32, 48_000i64 * 7);
+        // 2 s of media received in real time (10 ms transit), all dequeued
+        // now (the thread was held), video at 25 fps and audio every 20 ms.
+        for n in 0..100u32 {
+            let at = t0 + Duration::from_millis(u64::from(n) * 20 + 10);
+            if n % 2 == 0 {
+                timing.video_arrived(&unit(v0.wrapping_add(n / 2 * 3_600), at));
+            }
+            timing.audio_arrived(a0 + i64::from(n) * 960, false, Some(at));
+        }
+        // The video unit sent with audio sender frame a0 (both at t=0).
+        let video_ns = i64::from(v0) * 100_000 / 9;
+        let mapped = timing.map.audio_of(video_ns).expect("mapped");
+        assert_eq!(mapped / 1_000_000, a0 * 1_000 / 48_000, "exact to the ms");
     }
 }
 
@@ -38316,6 +38370,7 @@ a=ts-refclk:ptp=IEEE1588-2008:AA-BB-CC-DD-EE-FF-00-11:0\r\na=mediaclk:direct=0\r
                 raw_pts: Some(i64::from(ts)),
                 keyframe: true,
                 discontinuity: first,
+                received: None,
             };
             first = false;
             publish_webrtc_audio(

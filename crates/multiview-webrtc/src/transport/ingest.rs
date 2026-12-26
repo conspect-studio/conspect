@@ -158,6 +158,7 @@ impl MediaEngine for RtpRingEngine {
                 timestamp: packet.timestamp,
                 marker: packet.marker,
                 payload: packet.payload,
+                received: packet.received,
             })),
             // Nothing buffered. If the publisher has gone and the ring is drained,
             // this is a clean end-of-stream (`Ok(None)`); otherwise it is simply
@@ -188,6 +189,7 @@ mod tests {
             marker: false,
             ssrc: 1,
             payload: vec![0x65, 0xAB, 0xCD],
+            received: None,
         }
     }
 

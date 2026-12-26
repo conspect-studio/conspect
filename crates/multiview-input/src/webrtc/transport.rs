@@ -72,6 +72,9 @@ pub struct RtpFrame {
     /// The decrypted RTP payload (the codec-specific bytes, e.g. an H.264 NAL or
     /// FU-A fragment).
     pub payload: Vec<u8>,
+    /// When the network packet was received, if the engine knows (arrival
+    /// timing for A/V mapping; never used for pacing).
+    pub received: Option<std::time::Instant>,
 }
 
 /// One reassembled video access unit emitted by the depacketizer.

@@ -55,6 +55,9 @@ pub struct MediaUnit {
     /// Whether a decode gap precedes this unit (a lost or locally dropped
     /// packet); downstream normalizers re-anchor on it (invariant #3).
     pub discontinuity: bool,
+    /// When the packet completing this unit was received from the network
+    /// (an H.264 access unit: its last packet), if the engine knows.
+    pub received: Option<std::time::Instant>,
 }
 
 impl MediaUnit {
@@ -177,6 +180,7 @@ impl RtpRouter {
                     raw_pts: frame.raw_pts,
                     keyframe: frame.keyframe,
                     discontinuity: frame.discontinuity,
+                    received: packet.received,
                 }));
             }
         }
@@ -191,6 +195,7 @@ impl RtpRouter {
                     // decoder entry point.
                     keyframe: true,
                     discontinuity: frame.discontinuity,
+                    received: packet.received,
                 }));
             }
         }

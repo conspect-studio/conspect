@@ -400,6 +400,7 @@ mod tests {
             marker: true,
             ssrc: 7,
             payload: vec![0x65, 0x10],
+            received: None,
         });
         reg.publish("cam-1", publisher(ring));
         let taken = reg
