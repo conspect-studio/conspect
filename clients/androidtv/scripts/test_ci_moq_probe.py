@@ -1297,3 +1297,15 @@ class InstrumentResultTest(unittest.TestCase):
         # Status code 2 is a progress report inside the test, never an end.
         out = self.block(self.M, 1) + self.block(self.M, 2) * 3 + self.block(self.M, 0) + '\nOK (1 test)\n'
         self.assertEqual([], mp.instrument_result(out, self.M))
+
+
+class OrphanStagesTest(unittest.TestCase):
+    """Run 51940751639: the pattern-source legs reported 0 periods; the encoder side's line now counts."""
+
+    def test_encoder_side_lines_count_without_a_camera(self):
+        log = ('1.0 1 2 I LiveStages: stages period_ms=5600 stages=iso_encode=150/30.0/949.0;live_queue=150/0.2/1.0\n'
+               '7.0 1 2 I LiveStages: stages period_ms=5500 stages=iso_encode=150/10.0/100.0\n')
+        r = mp.frame_stages(log)
+        self.assertEqual(2, r['periods'])
+        self.assertIsNone(r['hand_max_ms'])  # no camera, no hand time: never a made-up number
+        self.assertEqual(dict(n=300, avg_ms=20.0, max_ms=949.0), r['stages']['iso_encode'])

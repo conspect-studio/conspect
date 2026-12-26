@@ -948,9 +948,11 @@ def frame_stages(log: str) -> dict:
     acc: dict[str, list] = {}
     periods = 0
     hand = []
-    for m in re.finditer(r'LiveCamera: rate .*?hand_max_ms=(\d+).*?(?: stages=(\S+))?$', log, re.M):
+    # The camera's rate line, or (pattern source, no camera: run 51940751639) the encoder side's own stages line.
+    for m in re.finditer(r'(?:LiveCamera: rate .*?hand_max_ms=(\d+)|LiveStages\s*: stages period_ms=\d+).*?(?: stages=(\S+))?$', log, re.M):
         periods += 1
-        hand.append(int(m.group(1)))
+        if m.group(1) is not None:
+            hand.append(int(m.group(1)))
         for part in (m.group(2) or '').split(';'):
             k, _, v = part.partition('=')
             if not k:
@@ -990,7 +992,7 @@ def leg_logcat(device, name: str, logs: Path) -> list[str]:
     Clears logcat after reading (lead, run 9e82f26c: the screens leg read without clearing, so the background leg's
     file and stages repeated the screens' 33 camera periods; the per-leg timing was meaningless)."""
     text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', 'AndroidRuntime:E', 'ActivityManager:I', 'ActivityTaskManager:I',
-                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveIso:I', 'LiveScreen:I', 'LiveFault:W', 'LiveDiag:W', 'TestRunner:I', '*:S',
+                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveIso:I', 'LiveStages:I', 'LiveScreen:I', 'LiveFault:W', 'LiveDiag:W', 'TestRunner:I', '*:S',
                       timeout=60).stdout.decode('utf-8', 'replace')
     device.raw('shell', 'logcat', '-c', timeout=30)
     (logs / f'logcat-{name}.log').write_text(redact(text))

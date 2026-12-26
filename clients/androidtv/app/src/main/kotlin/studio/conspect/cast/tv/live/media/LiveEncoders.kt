@@ -235,6 +235,7 @@ internal class LiveVideoEncoder(
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) queuedAt.remove(info.presentationTimeUs)?.let { t ->
                     encodeMaxMs.accumulateAndGet(SystemClock.elapsedRealtime() - t, ::maxOf)
                 }
+                MediaStages.frames.drainIfOrphaned(MediaStages::orphanLine)
                 c.releaseOutputBuffer(index, false)
             } catch (e: Throwable) { if (!released) onError(e.asException("video-encoder")) }
         }
