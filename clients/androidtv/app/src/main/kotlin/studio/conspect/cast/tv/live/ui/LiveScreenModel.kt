@@ -93,7 +93,11 @@ internal object LiveScreenModel {
 
     fun toCheck(rows: List<CheckRow>) = rows.count { it.state != CheckState.OK }
 
-    fun screen(f: ScreenFacts): Screen {
+    fun screen(facts: ScreenFacts): Screen {
+        // One camera state (lead, run 51904479070, font 2.0): while sending, pictures going out IS the camera's state;
+        // a stale failure must not put "Camera could not start" over the live picture or disable ISO and Switch.
+        val f = if (facts.phase == LivePhase.SENDING && facts.camera && facts.cameraStopped == null && facts.cameraProblem != null &&
+            facts.cameraProblem != "Camera permission off") facts.copy(cameraProblem = null) else facts
         val micPill = when {
             f.phase != LivePhase.SENDING && f.phase != LivePhase.NOT_SENDING -> null
             f.inCall -> "MIC IN CALL"

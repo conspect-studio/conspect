@@ -462,8 +462,12 @@ class LiveActivity : Activity() {
         val rows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = true, wantMic = wantMic, wantIso = wantIso))
         val rig = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
         val flow = if (phase == LivePhase.SENDING) rig?.stopped() else null
+        // One state (lead, run 51904479070, font 2.0: "Camera could not start" over a live picture while the chip
+        // said Sending and ISO/Switch were off). While live, the camera has a problem only when pictures have
+        // stopped going out (the rig's own [stopped]); a failure that has since recovered is not shown.
         val problem = when {
             checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED -> "Camera permission off"
+            r != null && phase == LivePhase.SENDING -> flow?.camera?.let { rig?.failure?.takeIf { f -> f.startsWith("Camera") } ?: "Camera stopped" }
             r != null -> rig?.failure?.takeIf { it.startsWith("Camera") }
             else -> previewCamera.problem
         }

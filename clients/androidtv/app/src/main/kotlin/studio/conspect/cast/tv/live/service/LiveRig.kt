@@ -303,7 +303,11 @@ internal class LiveRig(
             val clk = checkNotNull(clock)
             val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
             val domain = video.domain
-            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, domain)) }, { u: EncodedUnit -> publisher?.video(u); lastVideoMs = nowMs() }) { e -> h.post { videoEncoderFailed(e) } }
+            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, domain)) }, { u: EncodedUnit ->
+                publisher?.video(u); lastVideoMs = nowMs()
+                // Pictures flow again: a camera failure from before is over (one state for the screen: lead, font 2.0).
+                if (failure?.startsWith("Camera") == true) failure = null
+            }) { e -> h.post { videoEncoderFailed(e) } }
         }
         if ((venc != null || iso != null) && !cameraOn) {
             cameraOn = true

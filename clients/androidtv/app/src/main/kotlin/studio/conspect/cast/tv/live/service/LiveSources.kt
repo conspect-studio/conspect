@@ -223,17 +223,31 @@ internal class CameraVideoSource(private val context: Context, private val camer
     private val previewChanged: () -> Unit = { handler?.post { if (active.get() && LivePreview.surface !== previewInSession) session() } }
 
     /** Camera thread. (Re)build the capture session: the encoder's reader, plus the screen's preview when shown. */
+    /**
+     * The current session's generation. A rebuild (the preview surface came or went) closes the old session, and
+     * a callback or repeating request still in flight for it then throws "Session has been closed". That is the
+     * normal hand-over, not a camera failure (lead, run 51904479070: two such throws put "Camera could not start"
+     * over a live picture). Only the current generation can fail the source.
+     */
+    private var generation = 0
+
     private fun session() {
         val d = device ?: return; val r = reader ?: return; val h = handler ?: return
         val preview = LivePreview.surface?.takeIf { it.isValid }
         previewInSession = preview
+        val gen = ++generation
+        val current = { gen == generation }
         runCatching { session?.close() }; session = null
+        val onFail: (Exception) -> Unit = { e ->
+            if (current()) this.onFail(e)
+            else { android.util.Log.i("LiveCamera", "old session ended: ${e.javaClass.simpleName}") }
+        }
         val targets = listOfNotNull(r.surface, preview)
         try {
             @Suppress("DEPRECATION")
             d.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) { guard("camera", onFail) {
-                    if (!active.get()) { s.close(); return@guard }
+                    if (!active.get() || !current()) { s.close(); return@guard }
                     session = s
                     runCatching {
                         val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
