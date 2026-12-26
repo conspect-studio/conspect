@@ -1796,6 +1796,9 @@ async fn an_account_session_publishes_its_own_object_and_a_revoke_ends_it_live()
         assert_eq!(status, StatusCode::FORBIDDEN, "{protocol}: BOLA");
         let lease = lease_for(&door, SOURCE, &token).await;
         assert!(!connected(&grants, &session), "no leg before the CONNECT");
+        // The minute sweep between lease and CONNECT ends nothing: the
+        // session is in its redial grace and its ticket still claims.
+        assert_eq!(grants.sweep(std::time::SystemTime::now()), 0);
         let publisher = publish(
             &door,
             lease["url"].as_str().unwrap(),
@@ -1808,6 +1811,13 @@ async fn an_account_session_publishes_its_own_object_and_a_revoke_ends_it_live()
         assert!(
             connected(&grants, &session),
             "{protocol}: the MoQ leg is bound"
+        );
+        // A sweep right after the CONNECT keeps the leg: the probe reads
+        // the lease as live (connected, not yet decoding).
+        assert_eq!(grants.sweep(std::time::SystemTime::now()), 0);
+        assert!(
+            connected(&grants, &session),
+            "{protocol}: the probe keeps a live leg"
         );
 
         // The member is removed: the live publish ends now, with 423.
@@ -1899,6 +1909,34 @@ async fn a_lost_moq_leg_detaches_once_and_the_session_redials() {
     .unwrap();
     let _ = take_publisher(&door.hub).await;
     assert!(connected(&grants, &session), "the redial binds a new leg");
+    // A half-open redial: the phone dials again while this leg is still
+    // up. The old leg closes with NO code (superseded: the app redials,
+    // never a stop), the session keeps exactly one live MoQ leg.
+    let third = lease_for(&door, SOURCE, &token).await;
+    let newest = publish(
+        &door,
+        third["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, ""),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        closed_code(&again).await,
+        None,
+        "the own redial is never a stop"
+    );
+    assert_eq!(
+        state_of(&door.hub, second["lease_id"].as_str().unwrap()).end_reason,
+        Some(EndReason::Superseded)
+    );
+    let _ = take_publisher(&door.hub).await;
+    assert!(connected(&grants, &session));
+    // The next sweep drops the superseded leg by its probe (its lease
+    // ended) and ends nothing: the session lives on its newest leg.
+    assert_eq!(grants.sweep(std::time::SystemTime::now()), 0);
+    assert!(connected(&grants, &session));
+    let (again, second) = (newest, third);
     // The publisher's own stop: exactly this leg is dropped, the session
     // lives on (its redial grace runs).
     let (status, _) = call(

@@ -1655,6 +1655,14 @@ impl crate::moq_publish::PublishGrants for AccountGrants {
 }
 
 /// The `MoQ` session end (and its close code) for an account end reason.
+///
+/// The app (`Leases.kt closeCodeFailure`) waits for a person on 409, 410,
+/// 423 and 424; takes a fresh lease on 401/403/408; redials on no code.
+/// Every later lease with the token answers `410` with the exact slug, so
+/// only a person's decision may carry a person code. An end the engine
+/// cannot name (unknown or future reason, grace elapsed) closes silently:
+/// the app redials, the lease answers `410 session-ended`, and the app
+/// asks for a new grant; it never stops for good on a guess.
 #[cfg(feature = "moq-transport")]
 const fn moq_end(reason: EndReason) -> multiview_moq::ingest::EndReason {
     use multiview_moq::ingest::EndReason as Moq;
@@ -1663,16 +1671,15 @@ const fn moq_end(reason: EndReason) -> multiview_moq::ingest::EndReason {
         EndReason::EngineUnlinked => Moq::EngineUnlinked,
         EndReason::OperatorEnded => Moq::OperatorEnded,
         EndReason::TakenOver => Moq::TakenOver,
-        EndReason::UserStopped => Moq::Stopped,
+        // A person's revoke elsewhere: 403, the next lease says why (410).
+        EndReason::Revoked
+        | EndReason::UserStopped
+        | EndReason::OrganisationEnded
+        | EndReason::AccountEnded => Moq::Revoked,
         // A newer leg of the same session (its own redial or the other
         // transport): closed silently, nothing for the app to act on.
         EndReason::LegReplaced => Moq::Superseded,
-        // The leg was already gone for the whole grace.
-        EndReason::GraceElapsed => Moq::Closed,
-        EndReason::Revoked
-        | EndReason::OrganisationEnded
-        | EndReason::AccountEnded
-        | EndReason::ReturnWouldEcho
-        | EndReason::Ended => Moq::Revoked,
+        // Not a person's decision the engine can name: silent close.
+        EndReason::GraceElapsed | EndReason::Ended | EndReason::ReturnWouldEcho => Moq::Closed,
     }
 }
