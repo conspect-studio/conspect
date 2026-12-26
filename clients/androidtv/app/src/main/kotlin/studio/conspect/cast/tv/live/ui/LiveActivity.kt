@@ -117,6 +117,8 @@ class LiveActivity : Activity() {
     private lateinit var pill: TextView
     private lateinit var readinessChip: TextView
     private lateinit var banner: TextView
+    /** A state note the person put away; shown again once the banner's words change. */
+    private var dismissedNote: String? = null
     private lateinit var micRow: TextView
     private lateinit var meter: MeterView
     private lateinit var studioChip: TextView
@@ -572,14 +574,21 @@ class LiveActivity : Activity() {
         // A broadcast that runs makes the last one's outcome history: dropped at once, and from the store.
         if (f.phase != LivePhase.IDLE && outcomeNote != null) { outcomeNote = null; OutcomeStore(LiveService.outcomeFile(this)).clear() }
         val past = LiveScreenModel.pastNote(awayNote, outcomeNote, f.phase)
-        val note = s.banner ?: past ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
+        val candidate = s.banner ?: past ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
+        // Lead (run 51983225529): the banner lies over the bottom of the picture, so every note can be put away
+        // with its cross. A state note stays away until its words change (a new state, or new numbers come back).
+        if (dismissedNote != null && candidate != dismissedNote) dismissedNote = null
+        val note = candidate?.takeIf { it != dismissedNote }
         banner.visibility = if (note != null) View.VISIBLE else View.GONE
-        // The last broadcast's note is news, not a state: a tap dismisses it (a drawn cross).
-        val dismissible = s.banner == null && past != null && note == past
+        val pastNote = s.banner == null && past != null && note == past
+        val dismissible = note != null
         banner.text = note
         banner.setCompoundDrawablesRelative(null, null, if (dismissible) icon(R.drawable.ic_close, 20) else null, null)
         banner.setOnClickListener(if (dismissible) View.OnClickListener {
-            awayNote = null; outcomeNote = null; ended = null; OutcomeStore(LiveService.outcomeFile(this)).clear(); render()
+            // The last broadcast's note is news: dismissed for good. A state note: hidden while its words stay.
+            if (pastNote) { awayNote = null; outcomeNote = null; ended = null; OutcomeStore(LiveService.outcomeFile(this)).clear() }
+            else dismissedNote = note
+            render()
         } else null)
         banner.isClickable = dismissible
         banner.contentDescription = if (dismissible) "$note. Dismiss" else null

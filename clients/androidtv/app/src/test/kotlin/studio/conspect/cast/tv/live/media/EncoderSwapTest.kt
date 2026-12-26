@@ -93,4 +93,21 @@ class EncoderSwapTest {
         swap.begin(b); val c = Enc("c"); swap.begin(c)
         assertEquals(listOf("b"), released); assertEquals(listOf(a, c), swap.targets())
     }
+
+    /** Lead (run 51983225529): a hand-off with no usable key says what the new encoder did, for the failure line. */
+    @Test fun theNextEncodersCountsSayWhyNoKeyWasUsable() {
+        swap.begin(a)
+        for (i in 0..9) out(a, i, key = i == 0)
+        now = 100; swap.begin(b)
+        assertTrue(swap.awaitingKey)
+        now = 160; out(b, 8, key = true)   // already covered by a: refused, a fresh key asked
+        out(b, 9); out(b, 10)
+        assertEquals(EncoderSwap.NextStats(units = 3, keys = 1, covered = 1, firstUnitMs = 60), swap.nextStats())
+        assertEquals(listOf("b"), asked)
+        assertTrue(swap.awaitingKey)
+        out(b, 11, key = true)
+        assertFalse(swap.awaitingKey)
+        now = 200; swap.begin(Enc("c"))
+        assertEquals(EncoderSwap.NextStats(0, 0, 0, null), swap.nextStats())
+    }
 }

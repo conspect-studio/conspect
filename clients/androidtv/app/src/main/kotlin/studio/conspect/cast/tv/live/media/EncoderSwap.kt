@@ -44,6 +44,15 @@ internal class EncoderSwap<E : Any>(
     private val held = ArrayList<Pair<Long, () -> Unit>>()
     @Volatile var lastHandoff: Handoff? = null
         private set
+    /**
+     * The next encoder so far (lead, run 51983225529: two grow-backs gave no keyframe in 2 s): units out, keyframes
+     * out, keyframes refused because the old one had already sent past them, ms from [begin] to its first unit.
+     */
+    data class NextStats(val units: Int, val keys: Int, val covered: Int, val firstUnitMs: Long?)
+    private var nUnits = 0; private var nKeys = 0; private var nCovered = 0; private var nFirstMs: Long? = null
+    fun nextStats(): NextStats = synchronized(lock) { NextStats(nUnits, nKeys, nCovered, nFirstMs) }
+    /** A hand-off is under way and its next encoder has no usable keyframe yet (the rig asks again). */
+    val awaitingKey: Boolean get() = synchronized(lock) { next != null && cut == null }
 
     /** Hard set (start, stop, failure, AUDIO_ONLY, a codec that cannot run two instances): the others are released. */
     fun set(e: E?) {
@@ -59,7 +68,11 @@ internal class EncoderSwap<E : Any>(
     fun begin(e: E) {
         val dropped = synchronized(lock) {
             if (current == null) { current = e; null }
-            else { val d = next; next = e; beganMs = nowMs(); lastCurrentMs = beganMs; cut = null; held.clear(); d }
+            else {
+                val d = next; next = e; beganMs = nowMs(); lastCurrentMs = beganMs; cut = null; held.clear()
+                nUnits = 0; nKeys = 0; nCovered = 0; nFirstMs = null
+                d
+            }
         }
         dropped?.let(release)
     }
@@ -81,9 +94,11 @@ internal class EncoderSwap<E : Any>(
                     else false
                 }
                 e === next -> {
+                    nUnits++; if (key) nKeys++
+                    if (nFirstMs == null) nFirstMs = nowMs() - beganMs
                     if (cut == null) {
                         if (!key) false
-                        else if (ptsUs <= lastPts) { askKey = true; false }
+                        else if (ptsUs <= lastPts) { askKey = true; nCovered++; false }
                         else {
                             cut = ptsUs; held += ptsUs to publish
                             if (nowMs() - lastCurrentMs >= stallMs) old = finish(forced = true)

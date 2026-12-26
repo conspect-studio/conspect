@@ -34,6 +34,8 @@ internal interface VideoSource {
     val cameras: List<Cam> get() = emptyList()
     /** Frames a second the camera really delivers (null: not known yet, or a pattern). */
     val deliveredFps: Double? get() = null
+    /** The screen's line for a camera that has been slower than the rate for a while, or null. */
+    val slowCamera: String? get() = null
     /** Choose the camera the next [start] opens; called only while stopped. */
     fun select(id: String) {}
     /**
@@ -458,7 +460,7 @@ internal class LiveRig(
     val cameraId: String? get() = video?.cameraId
     val canSwitch: Boolean get() = video != null && CameraChoice.switchable(video.cameras) && iso == null && !switcher.busy
     /** The camera gives fewer frames than the configured rate (low light), said on the screen (#1156). */
-    val lowLight: String? get() = video?.deliveredFps?.let { CameraChoice.lowLight(it, cfg.fps) }
+    val lowLight: String? get() = video?.slowCamera
     /** A switch is under way (the button waits: lead, five fast taps end on one camera). */
     val switching: Boolean get() = switcher.busy
     /** The last switch fell back to the previous camera, said once until the next tap. */
@@ -664,10 +666,22 @@ internal class LiveRig(
         if (second == null) { stepFailed(cur, c, "the new encoder could not be made"); return }
         swap.begin(second)
         // The working encoder keeps the wire until the new one's first keyframe: ask for it now, bound the overlap.
+        // Asked again every KEY_ASK_MS while none is usable: a request made before the encoder had its first input
+        // can be lost, and the interval key may be a second away (run 51983225529: 2 of 3 grow-backs gave none in 2 s).
         second.requestKeyframe()
+        val ask = object : Runnable {
+            override fun run() {
+                if (swap.next !== second || !swap.awaitingKey) return
+                second.requestKeyframe(); h.postDelayed(this, KEY_ASK_MS)
+            }
+        }
+        h.postDelayed(ask, KEY_ASK_MS)
         h.postDelayed({
             if (swap.next !== second) return@postDelayed
-            if (!swap.settle()) swap.current?.let { stepFailed(it, c, "no keyframe in $HANDOVER_MAX_MS ms") }
+            val st = swap.nextStats()
+            if (!swap.settle()) swap.current?.let { stepFailed(it, c, "no keyframe in $HANDOVER_MAX_MS ms: " +
+                "units=${st.units} keys=${st.keys} covered=${st.covered} first_unit_ms=${st.firstUnitMs ?: -1} fed=${second.offered} " +
+                "busy=${second.droppedBusy}") }
         }, HANDOVER_MAX_MS)
     }
 
@@ -726,6 +740,8 @@ internal class LiveRig(
         const val LOWEST_SHORT = 180
         /** A size step's overlap: the new encoder's first keyframe is due within one GOP (1 s) at most. */
         const val HANDOVER_MAX_MS = 2_000L
+        /** While a hand-off has no usable keyframe, the new encoder is asked again this often. */
+        const val KEY_ASK_MS = 500L
 
         /**
          * Pure: the live config for a device step (owner rule, #1156: the frame rate is always [cfg]'s). Bitrate first,

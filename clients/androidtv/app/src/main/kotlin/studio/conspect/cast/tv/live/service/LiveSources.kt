@@ -153,7 +153,15 @@ internal class CameraVideoSource(private val context: Context, initialId: String
         private set
     /** What limits the frame rate (lead, run 51873903508: 10 fps at the receiver): every 5 s, frames delivered by the
      *  camera, taken by the encoder, the slowest hand-off (copy + queue) and the camera's own frame spacing. */
-    private val rate = CameraRate(delivered = { deliveredFps = it }) { line -> android.util.Log.i("LiveCamera", line) }
+    private val rate = CameraRate(delivered = { fps ->
+        deliveredFps = fps
+        slowNote.period(fps, exposureNs, android.os.SystemClock.elapsedRealtime())
+    }) { line -> android.util.Log.i("LiveCamera", line + " exposure_ms=${exposureNs?.let { it / 1_000_000.0 } ?: -1}") }
+    /** The last capture result's exposure time (SENSOR_EXPOSURE_TIME), for the slow camera's line. */
+    @Volatile private var exposureNs: Long? = null
+    private var slowNote = SlowCameraNote(30)
+    /** "Camera is slow: N fps" once it has lasted (lead, run 51983225529), or null. */
+    override val slowCamera: String? get() = slowNote.line
     /** Frames a second the camera delivered over the last 5 s (null before the first period, and after a start). */
     @Volatile override var deliveredFps: Double? = null
         private set
@@ -233,6 +241,7 @@ internal class CameraVideoSource(private val context: Context, initialId: String
             ?.map { it.lower to it.upper }.orEmpty(), cfg.fps, manualSensor = false)
         fpsRange = plan.range
         deliveredFps = null
+        slowNote = SlowCameraNote(cfg.fps)
         android.util.Log.i("LiveCamera", "rate range ${plan.range.first}-${plan.range.second} for ${cfg.fps} fps")
         android.util.Log.i("LiveCamera", "capture ${cw}x$ch for ${cfg.width}x${cfg.height} (${sizes.size} sizes listed)")
         sized(cw, ch)
@@ -304,7 +313,12 @@ internal class CameraVideoSource(private val context: Context, initialId: String
                             targets.forEach { addTarget(it) }
                             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fpsRange.first, fpsRange.second))
                         }.build()
-                        s.setRepeatingRequest(req, null, h)
+                        s.setRepeatingRequest(req, object : CameraCaptureSession.CaptureCallback() {
+                            override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest,
+                                                            result: android.hardware.camera2.TotalCaptureResult) {
+                                exposureNs = result.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)
+                            }
+                        }, h)
                     }.onFailure { onFail(it as? Exception ?: RuntimeException(it)) }
                 } }
                 override fun onConfigureFailed(s: CameraCaptureSession) { guard("camera", onFail) {

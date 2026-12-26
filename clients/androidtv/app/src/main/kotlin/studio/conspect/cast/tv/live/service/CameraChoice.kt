@@ -55,9 +55,24 @@ internal object CameraChoice {
     /** CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR. */
     const val MANUAL_SENSOR = 1
 
-    /** The screen's line when the camera delivers fewer frames than the configured rate (low light), or null. */
+    /**
+     * The screen's line when the camera delivers fewer frames than the configured rate, or null (lead, run
+     * 51983225529: the app does not know why a camera is slow). [lowLight] only when the capture result shows it:
+     * the exposure takes at least [EXPOSURE_FULL] of the frame period, so the camera cannot be faster.
+     */
+    fun slowCamera(deliveredFps: Double, fps: Int, exposureNs: Long?): String? {
+        if (deliveredFps >= fps * SLOW_BELOW) return null
+        val dark = exposureNs != null && exposureNs >= EXPOSURE_FULL * 1_000_000_000.0 / fps
+        return "Camera is slow: ${deliveredFps.toInt()} fps" + if (dark) " · low light" else ""
+    }
+
+    /** The words before run 51983225529; no longer shown (removed with its test in the next commit). */
     fun lowLight(deliveredFps: Double, fps: Int): String? =
         if (deliveredFps < fps * 0.9) "Low light: camera gives ${deliveredFps.toInt()} fps" else null
+
+    /** Slower than this share of the rate counts as slow. */
+    const val SLOW_BELOW = 0.9
+    const val EXPOSURE_FULL = 0.9
 
     /** Sizes the camera can deliver at [fps] ([minFrameNs] per size, 0 when unknown counts as able). */
     fun atRate(sizes: List<Pair<Int, Int>>, minFrameNs: (Pair<Int, Int>) -> Long, fps: Int): List<Pair<Int, Int>> =
@@ -86,4 +101,28 @@ internal object CameraChoice {
 
     /** CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE (kept here so the rule stays pure). */
     const val BACKWARD_COMPATIBLE = 0
+}
+
+/**
+ * A slow camera is said only once it has lasted (lead: not for a short dip). The camera's rate comes every 5 s
+ * ([CameraRate]); the line shows after it has been slow for [SHOW_AFTER_MS] (two periods in a row) and goes once a
+ * period is back at the rate. Pure.
+ */
+internal class SlowCameraNote(private val fps: Int) {
+    private var slowSinceMs: Long? = null
+    var line: String? = null
+        private set
+
+    fun period(deliveredFps: Double, exposureNs: Long?, nowMs: Long): String? {
+        val words = CameraChoice.slowCamera(deliveredFps, fps, exposureNs)
+        if (words == null) { slowSinceMs = null; line = null; return null }
+        val since = slowSinceMs ?: (nowMs - PERIOD_MS).also { slowSinceMs = it }
+        line = if (nowMs - since >= SHOW_AFTER_MS) words else null
+        return line
+    }
+
+    companion object {
+        const val PERIOD_MS = 5_000L
+        const val SHOW_AFTER_MS = 10_000L
+    }
 }
