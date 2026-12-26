@@ -84,6 +84,47 @@ Every network-side hand-off is `try_push` into the ring: the moq-net reader neve
 
 The hang legacy container carries the app's media clock in µs (64-bit, no wrap). Video runs through the shared `PtsNormalizer` (no wrap bits) on that µs clock; audio maps to the 48 kHz clock and runs through the **same** `RtpAudioRebaser` as WHIP. Jump and backwards handling are therefore shared and already tested. A jump over 5 s or a step backwards marks a discontinuity (re-anchor plus keyframe gate). Zero-length frames are skipped: moq-mux closes every group with an empty frame stamped at the next group's start.
 
+## Lead (how far behind real time a phone is played)
+
+A phone's sound and picture are played `lead_ms` behind its own timestamps: 250 ms by default; 40 to 1000 ms may be set per source. The lead is the cushion that rides out a network stall. The operator sees it in ms with its reason ("rides out a 250 ms dropout") and can lower it on a good link. Changing it is a policy edit: the running session follows it live, with no reconnect.
+
+**What the lead buys** (`crates/multiview-audio/tests/live_cushion.rs`: 20 ms frames, the backlog delivered in one burst after the stall, bus read per 40 ms tick):
+
+| Stall | Lead 100 ms | Lead 250 ms | Lead 500 ms |
+|---|---|---|---|
+| 100 ms | none | none | none |
+| 250 ms | 137 ms dropout | none | none |
+| 500 ms | 377 ms | 227 ms | none |
+| 1000 ms | 857 ms | 707 ms | 457 ms |
+
+The rule is dropout ≈ stall − lead, heard as one clean hole with 2.5 ms fades. Nothing repeats or reorders. After the stall, sound is back on the session's anchor within 12.5 ms, so it stays with its pictures. Audio that arrives behind the bus is discarded and counted; it is never played late and never written over audio already placed.
+
+**Where the lead sits in the total delay.** The lead is measured from the sender's timestamp. It *contains* the reorder wait: a group that is waited for (lead + 100 ms `REORDER_MARGIN`) and still arrives inside the lead costs nothing. A group later than the lead is already behind the bus, and its audio is discarded as late. The 30 ms start hold happens once, before the first unit, and is then absorbed: the session's anchor is the bus cursor plus the lead *at the first placed block*, so the hold delays when the source first appears, not its steady-state delay. Steady state, from a sample's capture on the phone to the programme output:
+
+`phone encode + uplink one-way + lead + bus read (≤ 1 tick, 40 ms at 25 fps) + programme encode/packaging`
+
+The lead is the only term the operator sets. On a 40 ms uplink with the default 250 ms lead this is about 300 ms plus the output encoder's own delay.
+
+**Two-way conversation.** A presenter on a phone hears the programme return without themselves (a mix-minus), so the lead adds no echo. It does add to the conversation round trip: phone → programme is the delay above, and programme → phone is the return path's own delay (for example a WebRTC return, ~150–300 ms). That makes a round trip of about 0.6 s at the default. On a known-good link (wired or Wi-Fi with no stalls in the counters), lower the lead to 100 ms or below.
+
+**Changing the lead live.** Sound and pictures move by the difference at once, together (the placer's timeline and the picture delay line). A rate change is not used: 500 ppm would take minutes to move 100 ms. What is heard:
+
+- **Raise:** one marked gap of the difference (a fade-out, silence, then a fade-in), with nothing lost and nothing repeated. Pictures hold the last frame for that time.
+- **Lower:** the difference of not-yet-heard audio is skipped at one faded splice. Nothing repeats. Pictures already waiting keep their old due time; new pictures use the new delay.
+
+Tested both ways under tone (`a_live_lead_change_never_repeats_and_moves_sound_with_pictures`).
+
+**Re-anchors** (counted per session):
+
+- Audio returning after more than 2 s without audio.
+- A new session leg.
+- A lead above 4× the target, which is drained first and never overwritten.
+- A lead held under 20 ms for 200 ms while arriving at real time: the path's delay grew for good.
+
+A stall's burst never re-anchors. Clock drift between the phone and the engine is servoed by an inaudible stretch (±500 ppm).
+
+**Adapting the lead to measured jitter** is a later step. The status counters (late-discarded audio, re-anchors, longest gap) record what real phones see, so it can be judged from data.
+
 ## Orientation
 
 The picture is shown upright with contain fit: black bars, never stretched or cropped. Apps send upright pixels (a portrait phone publishes e.g. 1080×1920 coded with no rotation). A catalog `video.rotation` in quarter turns (0/90/180/270) is honoured; any other value is refused as `unsupported_codec`. The size cap is orientation-agnostic: long side ≤ 1920, short side ≤ 1088. A mid-session coded size change refits from the next decoded picture, but it needs an IDR with SPS/PPS.
