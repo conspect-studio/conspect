@@ -1325,6 +1325,11 @@ mod tests {
         assert_eq!(delivery.statuses()[1].admitted_batches, 2);
         assert_eq!(delivery.statuses()[0].reserved_packets, 2);
         drop(held); // slow mux completes; later packet remains outstanding
+                    // As above: the pump may still hold the first lease (#1141).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while delivery.statuses()[0].reserved_packets != 1 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         assert_eq!(delivery.statuses()[0].reserved_packets, 1);
         drop(healthy);
         drop(slow);

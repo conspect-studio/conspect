@@ -283,6 +283,31 @@ impl<P: PendingReadback> ReadbackGate<P> {
     }
 }
 
+/// Why the clock got no picture for a tick (#1156).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissCause {
+    /// The GPU did not finish within the readback deadline.
+    Readback,
+    /// The whole job (start of the worker, upload, submit, readback) took longer than
+    /// the clock waits.
+    JobWait,
+    /// The worker was still at an earlier frame.
+    Busy,
+    /// The CPU fallback was not ready.
+    CpuFallback,
+}
+
+impl MissCause {
+    const fn index(self) -> usize {
+        match self {
+            Self::Readback => 0,
+            Self::JobWait => 1,
+            Self::Busy => 2,
+            Self::CpuFallback => 3,
+        }
+    }
+}
+
 /// Device health shared by a GPU backend and its driver callbacks (issue
 /// #415): once the device is lost (wgpu's device-lost callback, an
 /// uncaptured device error, or a panic out of a device call), the backend
@@ -293,6 +318,8 @@ pub struct GpuHealth {
     reason: Mutex<Option<String>>,
     /// Every [`Error::GpuDeadline`] a backend returned to its caller.
     deadline_returns: AtomicU64,
+    /// Of them, by [`MissCause`].
+    misses: [AtomicU64; 4],
     /// Frames dispatched to the CPU reference fallback.
     cpu_fallback_frames: AtomicU64,
 }
@@ -340,9 +367,20 @@ impl GpuHealth {
             .clone()
     }
 
-    /// Count one [`Error::GpuDeadline`] returned to the caller.
-    pub(crate) fn record_deadline_return(&self) {
+    /// Count one [`Error::GpuDeadline`] returned to the caller, and its cause.
+    pub(crate) fn record_deadline_return(&self, cause: MissCause) {
         self.deadline_returns.fetch_add(1, Ordering::Relaxed);
+        if let Some(count) = self.misses.get(cause.index()) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Frames missed for `cause` so far.
+    #[must_use]
+    pub fn misses_for(&self, cause: MissCause) -> u64 {
+        self.misses
+            .get(cause.index())
+            .map_or(0, |count| count.load(Ordering::Relaxed))
     }
 
     /// [`Error::GpuDeadline`]s returned to the caller so far.
