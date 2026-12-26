@@ -3451,6 +3451,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sources/{id}/tally": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/sources/{id}/tally`: a server-sent-event stream of the
+         *     source's tally. On connect (with or without `Last-Event-ID`) a `tally`
+         *     snapshot; then a `tally` event on every change, a `: hb` comment every
+         *     second. The credential is re-checked every [`REAUTH_EVERY`]: an ended
+         *     contributor session sends `ended {reason}` and closes; a revoked
+         *     credential sends `ended {"reason":"revoked"}` and closes; an unavailable
+         *     authority ([`UNAVAILABLE_LIMIT`] times in a row) reads `unknown` and keeps
+         *     the stream.
+         */
+        get: operations["stream_tally"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/speech/{id}": {
         parameters: {
             query?: never;
@@ -10593,6 +10619,28 @@ export interface components {
          * @enum {string}
          */
         SourceStartingPhase: "queued" | "opening" | "awaiting_media";
+        /** @description One source's tally, as the stream delivers it. */
+        SourceTally: {
+            /**
+             * @description Heard in programme `main`'s mix (or a routed output's own audio);
+             *     always `false` when `state` is `unknown`.
+             */
+            audible: boolean;
+            /**
+             * @description The programmes / outputs carrying its picture (`main`, `output:<id>`),
+             *     names only; empty unless `on_programme`.
+             */
+            programmes: string[];
+            /** @description The source id (echoed so a client can assert it). */
+            source_id: string;
+            /** @description The state. */
+            state: components["schemas"]["SourceTallyState"];
+        };
+        /**
+         * @description A contributor's tally state.
+         * @enum {string}
+         */
+        SourceTallyState: "on_programme" | "on_preview" | "not_used" | "unknown";
         /** @description `OpenAPI` mirror of `multiview_config::SourceWallClock` (ADR-0038 verb). */
         SourceWallClockDoc: {
             /** @description `use` (rebase when Trusted) or `discard` (reclock-to-house). */
@@ -22878,6 +22926,74 @@ export interface operations {
             };
             /** @description Still in use; the detail names every consumer. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    stream_tally: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-sent events: `tally` (a SourceTally; snapshot on connect, then on change), `: hb` every second, `ended {reason}` when the contributor session ends (reason slug: user-stopped, operator-ended, member-removed, engine-unlinked, organisation-ended, account-ended, taken-over, session-ended) or the credential is revoked (`revoked`), or a newer stream of the same credential and source replaced this one (`replaced`; terminal: the client must not reconnect automatically). `on_programme` and `audible` are held for at least 1 s; `unknown` means not certain. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["SourceTally"];
+                };
+            };
+            /** @description Missing, invalid or revoked credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not this session's source, or not authorized to read it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The contributor session ended; `detail` is the reason slug. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many open tally streams for this credential or this node. At the credential's limit, a stream for a source it already streams replaces its oldest one (which ends with `replaced`) instead, unless that one is younger than 10 s. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The session authority is unavailable. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

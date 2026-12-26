@@ -13390,6 +13390,88 @@
         }
       }
     },
+    "/api/v1/sources/{id}/tally": {
+      "get": {
+        "tags": [
+          "sources"
+        ],
+        "summary": "`GET /api/v1/sources/{id}/tally`: a server-sent-event stream of the\nsource's tally. On connect (with or without `Last-Event-ID`) a `tally`\nsnapshot; then a `tally` event on every change, a `: hb` comment every\nsecond. The credential is re-checked every [`REAUTH_EVERY`]: an ended\ncontributor session sends `ended {reason}` and closes; a revoked\ncredential sends `ended {\"reason\":\"revoked\"}` and closes; an unavailable\nauthority ([`UNAVAILABLE_LIMIT`] times in a row) reads `unknown` and keeps\nthe stream.",
+        "operationId": "stream_tally",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Source id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-sent events: `tally` (a SourceTally; snapshot on connect, then on change), `: hb` every second, `ended {reason}` when the contributor session ends (reason slug: user-stopped, operator-ended, member-removed, engine-unlinked, organisation-ended, account-ended, taken-over, session-ended) or the credential is revoked (`revoked`), or a newer stream of the same credential and source replaced this one (`replaced`; terminal: the client must not reconnect automatically). `on_programme` and `audible` are held for at least 1 s; `unknown` means not certain.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceTally"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not this session's source, or not authorized to read it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The contributor session ended; `detail` is the reason slug.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many open tally streams for this credential or this node. At the credential's limit, a stream for a source it already streams replaces its oldest one (which ends with `replaced`) instead, unless that one is younger than 10 s.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The session authority is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/speech/{id}": {
       "post": {
         "tags": [
@@ -29670,6 +29752,47 @@
           "queued",
           "opening",
           "awaiting_media"
+        ]
+      },
+      "SourceTally": {
+        "type": "object",
+        "description": "One source's tally, as the stream delivers it.",
+        "required": [
+          "source_id",
+          "state",
+          "audible",
+          "programmes"
+        ],
+        "properties": {
+          "audible": {
+            "type": "boolean",
+            "description": "Heard in programme `main`'s mix (or a routed output's own audio);\nalways `false` when `state` is `unknown`."
+          },
+          "programmes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The programmes / outputs carrying its picture (`main`, `output:<id>`),\nnames only; empty unless `on_programme`."
+          },
+          "source_id": {
+            "type": "string",
+            "description": "The source id (echoed so a client can assert it)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/SourceTallyState",
+            "description": "The state."
+          }
+        }
+      },
+      "SourceTallyState": {
+        "type": "string",
+        "description": "A contributor's tally state.",
+        "enum": [
+          "on_programme",
+          "on_preview",
+          "not_used",
+          "unknown"
         ]
       },
       "SourceWallClockDoc": {

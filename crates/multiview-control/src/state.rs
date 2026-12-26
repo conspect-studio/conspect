@@ -153,6 +153,99 @@ pub struct EngineTick {
     pub height: u32,
     /// The state of every source on the canvas at this tick.
     pub sources: Arc<std::collections::HashMap<String, multiview_core::traits::SourceState>>,
+    /// The source pictures recently drawn (#1070 tally): every distinct
+    /// drawn set, so a reader that samples less often than the clock still
+    /// sees a one-frame appearance.
+    pub drawn: Arc<DrawnHistory>,
+    /// The last tick the compositor actually composed (a last-good repeat
+    /// re-emits an older picture under a new `tick` and does not advance it).
+    pub composed_tick: u64,
+}
+
+/// How many drawn-set changes an [`EngineTick`] remembers. A reader that
+/// falls further behind sees a gap and must not trust what it missed.
+pub const DRAWN_HISTORY: usize = 16;
+
+/// The recent drawn sets of the programme canvas: `changes` counts every
+/// change since the run started; `recent` holds the last
+/// [`DRAWN_HISTORY`] sets with their change numbers, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawnHistory {
+    /// Number of drawn-set changes so far (the newest entry's number).
+    pub changes: u64,
+    /// `(change number, set)`, oldest first; the last is the current set.
+    pub recent: std::collections::VecDeque<(u64, Arc<multiview_engine::Drawn>)>,
+}
+
+impl DrawnHistory {
+    /// The current drawn set (empty before the first frame).
+    #[must_use]
+    pub fn current(&self) -> Option<&multiview_engine::Drawn> {
+        self.recent.back().map(|(_, d)| d.as_ref())
+    }
+
+    /// Every set current at some point after change `seen` (exclusive),
+    /// and whether some of them were lost (the reader fell more than
+    /// [`DRAWN_HISTORY`] changes behind).
+    #[must_use]
+    pub fn since(&self, seen: u64) -> (Vec<&multiview_engine::Drawn>, bool) {
+        let oldest = self.recent.front().map_or(self.changes, |(n, _)| *n);
+        let gap = seen.saturating_add(1) < oldest;
+        let sets = self
+            .recent
+            .iter()
+            .filter(|(n, _)| *n > seen)
+            .map(|(_, d)| d.as_ref())
+            .collect();
+        (sets, gap)
+    }
+}
+
+/// Turns each composited frame into the [`EngineTick`] the clock publishes.
+/// Copies the source states and the drawn history only when they changed,
+/// so a steady tick allocates nothing (#769, invariant #1).
+#[derive(Debug, Default)]
+pub struct TickRecorder {
+    sources: Arc<std::collections::HashMap<String, multiview_core::traits::SourceState>>,
+    drawn: Arc<DrawnHistory>,
+    composed_tick: u64,
+}
+
+impl TickRecorder {
+    /// A recorder that has seen no frame.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The tick of `frame`.
+    pub fn record(&mut self, frame: &multiview_engine::CompositedFrame) -> EngineTick {
+        if *self.sources != frame.source_states {
+            self.sources = Arc::new(frame.source_states.clone());
+        }
+        if self.drawn.current() != Some(&frame.drawn) {
+            let mut next = (*self.drawn).clone();
+            next.changes = next.changes.saturating_add(1);
+            next.recent
+                .push_back((next.changes, Arc::new(frame.drawn.clone())));
+            while next.recent.len() > DRAWN_HISTORY {
+                next.recent.pop_front();
+            }
+            self.drawn = Arc::new(next);
+        }
+        if !frame.repeat {
+            self.composed_tick = frame.tick.index;
+        }
+        EngineTick {
+            tick: frame.tick.index,
+            pts_ns: frame.pts().as_nanos(),
+            width: frame.canvas.width(),
+            height: frame.canvas.height(),
+            sources: Arc::clone(&self.sources),
+            drawn: Arc::clone(&self.drawn),
+            composed_tick: self.composed_tick,
+        }
+    }
 }
 
 /// Builds the state document of a tick, on the thread of whoever reads it.
@@ -810,6 +903,12 @@ pub struct AppState {
     pub salvos: Arc<dyn SalvoRepository>,
     /// The resolved-tally mirror (latest-wins, fed from the engine event stream).
     pub tally: Arc<TallyMirror>,
+    /// Per-source contributor tally (#1070), derived off the clock from what
+    /// the engine composites and mixes (`source_tally::run_sampler`).
+    pub source_tally: Arc<crate::source_tally::SourceTallyBoard>,
+    /// The contributor-session check for the tally stream; `None`: only
+    /// control-plane principals may read it.
+    pub contributor_authority: Option<Arc<dyn crate::source_tally::ContributorAuthority>>,
     /// The operator manual-tally-override registry (the control-plane record of
     /// override requests submitted to the engine).
     pub tally_overrides: Arc<OverrideRegistry>,
@@ -1239,6 +1338,8 @@ impl AppState {
             warnings: Arc::new(InMemoryWarningStore::new()),
             salvos: Arc::new(InMemorySalvoStore::new()),
             tally: Arc::new(TallyMirror::new()),
+            source_tally: Arc::new(crate::source_tally::SourceTallyBoard::new()),
+            contributor_authority: None,
             tally_overrides: Arc::new(OverrideRegistry::new()),
             tally_profiles: Arc::new(InMemoryProfileStore::new()),
             nmos: Arc::new(NmosRegistry::new()),
@@ -1593,6 +1694,16 @@ impl AppState {
         self
     }
 
+    /// Install the contributor-session check of the source tally stream.
+    #[must_use]
+    pub fn with_contributor_authority(
+        mut self,
+        authority: Arc<dyn crate::source_tally::ContributorAuthority>,
+    ) -> Self {
+        self.contributor_authority = Some(authority);
+        self
+    }
+
     /// Declare which source kinds the running engine can apply live
     /// (ADR-W018): the binary sets this per run path so the
     /// `X-Multiview-Apply` header answers from the engine's real runtime
@@ -1880,6 +1991,9 @@ impl AppState {
     /// Install the account-grant store (Android connect).
     #[must_use]
     pub fn with_account_grants(mut self, grants: Arc<crate::account_grant::AccountGrants>) -> Self {
+        // Its sessions are also the source-tally contributor authority.
+        let authority: Arc<dyn crate::source_tally::ContributorAuthority> = grants.clone();
+        self.contributor_authority = Some(authority);
         self.account_grants = grants;
         self
     }

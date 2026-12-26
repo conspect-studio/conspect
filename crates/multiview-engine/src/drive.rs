@@ -54,6 +54,68 @@ struct FrameMeta {
     source_times: HashMap<String, multiview_framestore::tile::SourceFrameTime>,
     source_pictures: SourcePictures,
     mix: Option<MixOverlay>,
+    drawn: Drawn,
+}
+
+/// What a frame actually drew from sources (#1070 tally): the ids whose own
+/// picture (a real frame, never a slate) was placed with a non-zero weight —
+/// layout cells, the incoming picture of an AUTO while it contributes, the
+/// stinger clip's player — and a bitmask of the keyers drawn (by index;
+/// resolve fill/key ids through the keyer definitions).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Drawn {
+    /// Source (or player) ids, in drawing order, without duplicates.
+    pub sources: Vec<String>,
+    /// Ids selected onto this frame with a weight whose own picture is not
+    /// there (a cell's slate, an incoming or stinger source with no fresh
+    /// frame): the picture on air is not the contributor's.
+    pub missing: Vec<String>,
+    /// Bit `k` set when keyer `k` was drawn with a non-zero weight.
+    pub keyers: u32,
+    /// Bit `k` set when keyer `k` was engaged at a weight with no picture
+    /// to draw (its fill and key are missing).
+    pub keyers_missing: u32,
+    /// Bit `k` set when keyer `k` was engaged at a weight while its fill or
+    /// key had lost its signal (`Reconnecting` / `NoSignal`).
+    pub keyers_lost: u32,
+}
+
+impl Drawn {
+    fn add(&mut self, id: &str) {
+        if !self.sources.iter().any(|s| s == id) {
+            self.sources.push(id.to_owned());
+        }
+    }
+
+    fn lost(&mut self, id: &str) {
+        if !self.missing.iter().any(|s| s == id) {
+            self.missing.push(id.to_owned());
+        }
+    }
+
+    /// Whether `id` was drawn.
+    #[must_use]
+    pub fn contains(&self, id: &str) -> bool {
+        self.sources.iter().any(|s| s == id)
+    }
+
+    /// Whether keyer `k` was drawn.
+    #[must_use]
+    pub fn keyer(&self, k: u8) -> bool {
+        k < 32 && self.keyers & (1 << k) != 0
+    }
+
+    /// Whether keyer `k` was selected with a weight but had nothing to draw.
+    #[must_use]
+    pub fn keyer_missing(&self, k: u8) -> bool {
+        k < 32 && self.keyers_missing & (1 << k) != 0
+    }
+
+    /// Whether keyer `k` was on air while a source of it had lost signal.
+    #[must_use]
+    pub fn keyer_lost(&self, k: u8) -> bool {
+        k < 32 && self.keyers_lost & (1 << k) != 0
+    }
 }
 use multiview_compositor::pipeline::{CanvasColor, Nv12Image};
 use multiview_core::layout::Layout;
@@ -115,6 +177,9 @@ pub struct CompositedFrame {
     /// incoming source and `(elapsed, duration)` output ticks. Program audio
     /// derives its crossfade from it; tally and `source_states` do not.
     pub mix: Option<MixOverlay>,
+    /// The source pictures this frame actually drew ([`Drawn`]): what a
+    /// contributor tally must follow, never the bindings alone.
+    pub drawn: Drawn,
 }
 
 /// How the incoming picture of an AUTO is drawn over the outgoing one
@@ -419,6 +484,9 @@ pub struct CompositorDrive<T> {
     /// in the same pass. All `None` without keyers (the steady state).
     /// Boxed once at construction (never per tick) to keep the drive small.
     keyers: Box<[Option<KeyerDraw>; MAX_KEYERS]>,
+    /// This tick's keyer health from the hook (#1070 tally), copied into
+    /// [`Drawn`].
+    keyer_health: crate::keyer::KeyerHealth,
     /// Whether the background takes part in the transition in flight
     /// (K3): `false` for a key-only transition, which draws no incoming
     /// picture or DIP colour and keeps Program audio on the outgoing source.
@@ -477,6 +545,7 @@ impl<T> CompositorDrive<T> {
             transition_fill_builds: 0,
             stinger_clip: None,
             keyers: Box::new([const { None }; MAX_KEYERS]),
+            keyer_health: crate::keyer::KeyerHealth::default(),
             transition_background: true,
             transition_colour: LinearRgba::opaque(0.0, 0.0, 0.0),
             scene_epoch: 0,
@@ -644,6 +713,12 @@ impl<T> CompositorDrive<T> {
         if changed {
             self.scene_epoch = self.scene_epoch.wrapping_add(1);
         }
+    }
+
+    /// Install this tick's keyer health (#1070 tally), reported in the
+    /// frame's [`Drawn`]. `Copy`, no allocation.
+    pub fn set_keyer_health(&mut self, health: crate::keyer::KeyerHealth) {
+        self.keyer_health = health;
     }
 
     /// The installed keyer draws.
@@ -1099,6 +1174,7 @@ impl CompositorDrive<Nv12Image> {
             source_pictures: SourcePictures::default(),
             repeat: true,
             mix: None,
+            drawn: Drawn::default(),
         })
     }
 
@@ -1153,15 +1229,31 @@ impl CompositorDrive<Nv12Image> {
         // The AUTO dissolve's incoming picture: one full-canvas tile on top, in
         // this same pass. A missing frame is skipped (the outgoing picture shows
         // through), never a slate blended into Program.
-        self.push_transition(scenes.as_ref(), now, canvas, held, placements);
+        let incoming = self.push_transition(scenes.as_ref(), now, canvas, held, placements);
+        if let (Some(drew), Some(mix)) = (incoming, &self.mix_overlay) {
+            if drew {
+                shown.drawn.add(&mix.source);
+            } else {
+                shown.drawn.lost(&mix.source);
+            }
+        }
         // Keyers above the transition (ADR-0113 §3, render lists 3 and 4):
         // the USKs belong to the M/E scene, so the stinger clip, which is part
         // of the M/E transition (ADR-0112 §5), rolls over them and below the
         // downstream keyers.
         let merge = scenes.as_ref().map(|(merge, _)| *merge);
-        self.push_keyer_tiles(held, placements, merge, KeyerFamily::Usk);
-        self.push_stinger_clip(now, canvas.width, canvas.height, held, placements);
-        self.push_keyer_tiles(held, placements, merge, KeyerFamily::Dsk);
+        shown.drawn.keyers |= self.push_keyer_tiles(held, placements, merge, KeyerFamily::Usk);
+        let clip = self.push_stinger_clip(now, canvas.width, canvas.height, held, placements);
+        if let Some(store) = self.stinger_clip.as_deref() {
+            if clip {
+                shown.drawn.add(store.id());
+            } else {
+                shown.drawn.lost(store.id());
+            }
+        }
+        shown.drawn.keyers |= self.push_keyer_tiles(held, placements, merge, KeyerFamily::Dsk);
+        shown.drawn.keyers_missing = self.keyer_health.missing;
+        shown.drawn.keyers_lost = self.keyer_health.lost;
 
         // Hand the compositor the held images as owned `Arc`s plus each cell's
         // DESTINATION rect (no pixel copy): a GPU backend composites the frame
@@ -1211,6 +1303,7 @@ impl CompositorDrive<Nv12Image> {
                 source_pictures: shown.source_pictures,
                 repeat: false,
                 mix: None,
+                drawn: shown.drawn,
             });
         }
         drop(scratch);
@@ -1239,6 +1332,7 @@ impl CompositorDrive<Nv12Image> {
             source_pictures: shown.source_pictures,
             repeat: false,
             mix,
+            drawn: shown.drawn,
         })
     }
 
@@ -1262,6 +1356,15 @@ impl CompositorDrive<Nv12Image> {
             let sample = self.sample_cell(cell, now, observations, held);
             if let Some(source) = &cell.source {
                 sample.record(source, &mut shown.source_states, &mut shown.source_times);
+                // Its own picture, placed with a weight: a slate (no frame)
+                // or an opacity-0 cell shows nothing of the source.
+                if cell.opacity > 0.0 {
+                    if sample.image_index.is_some() {
+                        shown.drawn.add(source);
+                    } else {
+                        shown.drawn.lost(source);
+                    }
+                }
                 if !source_pictures.contains_key(source) {
                     let picture = sample.image_index.and_then(|index| held.get(index));
                     source_pictures.insert(source.clone(), picture.cloned());
@@ -1327,18 +1430,29 @@ impl CompositorDrive<Nv12Image> {
         canvas: &multiview_core::layout::Canvas,
         held: &mut Vec<Arc<Nv12Image>>,
         placements: &mut Vec<Placement>,
-    ) {
-        let Some(mix) = &self.mix_overlay else {
-            return;
-        };
+    ) -> Option<bool> {
+        // Whether the incoming picture was drawn (`Some(false)`: it should
+        // contribute but has no fresh frame), `None` when it takes no part.
+        let mix = self.mix_overlay.as_ref()?;
+        let contributes = mix.incoming_weight() > 0.0;
         match scenes {
             Some((merge, Some(incoming))) => {
                 self.push_grouped_incoming(mix, *merge, incoming, canvas, held, placements);
+                contributes.then_some(true)
             }
+            Some((_, None)) if self.transition_background => contributes.then_some(false),
             None if self.transition_background => {
-                self.push_transition_tiles(mix, now, canvas.width, canvas.height, held, placements);
+                let drew = self.push_transition_tiles(
+                    mix,
+                    now,
+                    canvas.width,
+                    canvas.height,
+                    held,
+                    placements,
+                );
+                contributes.then_some(drew)
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -1463,7 +1577,7 @@ impl CompositorDrive<Nv12Image> {
         height: u32,
         held: &mut Vec<Arc<Nv12Image>>,
         placements: &mut Vec<Placement>,
-    ) {
+    ) -> bool {
         let mut full_canvas = |image: Arc<Nv12Image>, opacity: f32, mask: Option<WipeMask>| {
             held.push(image);
             placements.push(Placement {
@@ -1547,14 +1661,17 @@ impl CompositorDrive<Nv12Image> {
                 1.0
             }
         };
+        let mut drew = false;
         if incoming > 0.0 {
             if let Some(frame) = fresh {
                 full_canvas(frame, incoming, mask);
+                drew = true;
             }
         }
         if let Some((fill, band_mask)) = band {
             full_canvas(fill, 1.0, Some(band_mask));
         }
+        drew
     }
 
     /// `source`'s frame at `now` if it is fresh (live), else `None`: never a
@@ -1583,7 +1700,7 @@ impl CompositorDrive<Nv12Image> {
         height: u32,
         held: &mut Vec<Arc<Nv12Image>>,
         placements: &mut Vec<Placement>,
-    ) {
+    ) -> bool {
         if let Some(frame) = self
             .stinger_clip
             .as_deref()
@@ -1601,7 +1718,9 @@ impl CompositorDrive<Nv12Image> {
                 key: None,
                 group: None,
             });
+            return true;
         }
+        false
     }
 
     /// Append one family's keyer tiles (fill, then its key) to the pooled
@@ -1616,10 +1735,14 @@ impl CompositorDrive<Nv12Image> {
         placements: &mut Vec<Placement>,
         merge: Option<SceneMerge>,
         family: KeyerFamily,
-    ) {
+    ) -> u32 {
+        let mut drawn = 0_u32;
         for draw in self.keyers.iter().flatten() {
             if draw.family != family || draw.weight.is_nan() || draw.weight <= 0.0 {
                 continue;
+            }
+            if draw.keyer < 32 {
+                drawn |= 1 << draw.keyer;
             }
             held.push(Arc::clone(&draw.fill));
             let image_index = held.len().saturating_sub(1);
@@ -1652,6 +1775,7 @@ impl CompositorDrive<Nv12Image> {
                 }),
             });
         }
+        drawn
     }
 
     /// A store's fresh frame at `now`, or `None` when it is not live.

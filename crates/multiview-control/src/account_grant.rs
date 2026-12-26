@@ -1093,6 +1093,24 @@ impl AccountGrants {
         Ok((session.id.clone(), session.claims.clone()))
     }
 
+    /// The tally read check (#1070): `token` is a live publish session for
+    /// exactly `object_id` (camera or mic). A pure read: it never ends an
+    /// echoing play, binds a leg, or touches the redial grace.
+    ///
+    /// # Errors
+    /// See [`AccountReject`]; a play session is [`AccountReject::Forbidden`].
+    pub fn authorize_tally(&self, token: &str, object_id: &str) -> Result<(), AccountReject> {
+        match self.check(token, object_id, GrantOperation::PublishCamera) {
+            Err(AccountReject::Forbidden) => {
+                self.check(token, object_id, GrantOperation::PublishMic)?;
+            }
+            other => {
+                other?;
+            }
+        }
+        Ok(())
+    }
+
     /// **The one publish check** (WHIP and `MoQ` ingest): the session token must
     /// cover `object_id` with at least one publish operation. Repeatable for
     /// every redial while the session lives, also after its `endsAt`.
@@ -1555,3 +1573,27 @@ mod store;
 
 #[cfg(test)]
 mod tests;
+
+/// The account sessions are the contributor-session authority for source
+/// tally (#1070): a `ces1.` publish session reads exactly the object it
+/// publishes, and an ended one is told why.
+impl crate::source_tally::ContributorAuthority for AccountGrants {
+    fn authorize(
+        &self,
+        token: &str,
+        source_id: &str,
+    ) -> Result<(), crate::source_tally::ContributorReject> {
+        use crate::source_tally::ContributorReject;
+        // Any other bearer (a control-plane key) takes the principal path.
+        if !Self::is_session_token(token) {
+            return Err(ContributorReject::Unauthorized);
+        }
+        self.authorize_tally(token, source_id)
+            .map_err(|reject| match reject {
+                AccountReject::Unauthorized => ContributorReject::Unauthorized,
+                AccountReject::Forbidden => ContributorReject::Forbidden,
+                AccountReject::Ended(reason) => ContributorReject::Ended(reason.slug()),
+                AccountReject::Unavailable => ContributorReject::Unavailable,
+            })
+    }
+}

@@ -26,6 +26,9 @@ use crate::repository::{Layout, LayoutInput, Repository, VersionedLayout, LAYOUT
 pub struct SqliteRepository {
     pool: SqlitePool,
     handle: tokio::runtime::Handle,
+    /// [`Repository::revision`]: moved after every committed layout write
+    /// through this store (the database is owned by this process).
+    revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SqliteRepository {
@@ -66,7 +69,16 @@ impl SqliteRepository {
         .execute(&pool)
         .await
         .map_err(|e| ControlError::Repository(e.to_string()))?;
-        Ok(Self { pool, handle })
+        Ok(Self {
+            pool,
+            handle,
+            revision: std::sync::Arc::default(),
+        })
+    }
+
+    fn bump(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Run an async closure to completion on the captured runtime handle,
@@ -150,6 +162,7 @@ impl Repository for SqliteRepository {
                     "layout {id:?} already exists"
                 )));
             }
+            self.bump();
             Ok(VersionedLayout {
                 version: Version::INITIAL,
                 layout: Layout {
@@ -180,6 +193,7 @@ impl Repository for SqliteRepository {
                     id: id.to_owned(),
                 });
             }
+            self.bump();
             self.get_layout(id)
         })
     }
@@ -197,9 +211,14 @@ impl Repository for SqliteRepository {
                     id: id.to_owned(),
                 })
             } else {
+                self.bump();
                 Ok(())
             }
         })
+    }
+
+    fn revision(&self) -> Option<u64> {
+        Some(self.revision.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 

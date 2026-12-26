@@ -587,6 +587,7 @@ async fn mixer_audio_impact_uses_only_the_visible_carried_mix() {
                     audio: Some(signal.into()),
                     pending_audio: Some("preview".into()),
                     private_audio: false,
+                    audio_outgoing: Vec::new(),
                     audio_silenced: None,
                 },
             )]),
@@ -632,6 +633,7 @@ async fn encoded_video_is_a_distinct_observed_tap_not_aux_work_or_a_layout_sourc
                         audio: None,
                         pending_audio: None,
                         private_audio: false,
+                        audio_outgoing: Vec::new(),
                         audio_silenced: None,
                     },
                 )]),
@@ -706,6 +708,7 @@ async fn picture_work_requires_both_output_and_upstream_visibility() {
                 audio: Some("src:bars".into()),
                 pending_audio: None,
                 private_audio: false,
+                audio_outgoing: Vec::new(),
                 audio_silenced: None,
             },
         )]),
@@ -744,6 +747,7 @@ async fn inventory_uses_carried_audio_not_picture_or_pending_choice() {
         audio: audio.map(str::to_owned),
         pending_audio: Some("src:bars".into()),
         private_audio: false,
+        audio_outgoing: Vec::new(),
         audio_silenced: None,
     };
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
@@ -808,6 +812,7 @@ async fn get_lists_output_slots_with_redaction_and_per_object_omission() {
                     audio: None,
                     pending_audio: None,
                     private_audio: false,
+                    audio_outgoing: Vec::new(),
                     audio_silenced: None,
                 },
             ),
@@ -822,6 +827,7 @@ async fn get_lists_output_slots_with_redaction_and_per_object_omission() {
                     audio: None,
                     pending_audio: None,
                     private_audio: false,
+                    audio_outgoing: Vec::new(),
                     audio_silenced: None,
                 },
             ),
@@ -2090,6 +2096,7 @@ async fn scoped_layout_readback_cannot_borrow_a_visible_successors_grants() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
             audio_silenced: None,
         };
         rig.fake.state.lock().unwrap().live = Some(RoutingLive {
@@ -2163,6 +2170,7 @@ async fn layout_inventory_requires_matching_landed_cell_owners() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
             audio_silenced: None,
         };
         rig.fake.state.lock().unwrap().live = Some(RoutingLive {
@@ -2674,6 +2682,7 @@ async fn get_without_a_readback_reports_the_live_state_unknown() {
                 audio: None,
                 pending_audio: None,
                 private_audio: false,
+                audio_outgoing: Vec::new(),
                 audio_silenced: None,
             },
         )]),
@@ -2875,6 +2884,7 @@ async fn cell_impact_does_not_claim_the_desired_owner_before_cutover() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
             audio_silenced: None,
         };
         rig.fake.state.lock().unwrap().live = Some(RoutingLive {
@@ -2933,6 +2943,7 @@ async fn get_patch_reads_only_the_layouts_on_air_and_never_lists_the_library() {
         audio: None,
         pending_audio: None,
         private_audio: false,
+        audio_outgoing: Vec::new(),
         audio_silenced: None,
     };
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
@@ -3056,6 +3067,7 @@ async fn plan_and_get_report_p0_and_the_passthrough_state() {
                     audio: None,
                     pending_audio: None,
                     private_audio: false,
+                    audio_outgoing: Vec::new(),
                     audio_silenced: None,
                 },
             )]),

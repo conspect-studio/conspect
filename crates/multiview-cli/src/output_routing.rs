@@ -669,6 +669,8 @@ pub struct OutputRouteView {
     pub formatted: FormattedTap,
     pub(crate) work_slot: WorkSlot,
     pub(crate) audio_settled: bool,
+    /// Sources still heard besides `audio` while a crossfade lands (labels).
+    pub(crate) audio_outgoing: Vec<String>,
     pub(crate) settled_track_input: Option<String>,
     /// Current bus name (`program`, `preview`, `clean`, `src:<id>`,
     /// `aux:<layout>`).
@@ -5275,6 +5277,11 @@ impl OutputRouter {
                         .as_ref()
                         .map_or_else(|| "program".to_owned(), |a| a.carried_label(i)),
                     audio_settled,
+                    audio_outgoing: self
+                        .audio
+                        .as_ref()
+                        .map(|a| a.outgoing_labels(i))
+                        .unwrap_or_default(),
                     settled_track_input: owner.map(str::to_owned),
                     audio_choice: self
                         .audio
