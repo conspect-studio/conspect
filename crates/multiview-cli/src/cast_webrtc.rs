@@ -24,6 +24,7 @@
 //! bake consumer. The feed thread is woken by the registry's bounded hand-off
 //! and never blocks on a viewer; every queue drops.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -226,7 +227,7 @@ impl CliCastWebRtc {
         let thread_stop = Arc::clone(&stop);
         std::thread::Builder::new()
             .name("cast-webrtc-feed".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 worker.run(&thread_stop, &retire);
                 retire.finish();
             })

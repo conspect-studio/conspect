@@ -26,6 +26,7 @@
 //! encoder can never back-pressure the consumer, let alone the engine. The
 //! egress sink is the output's bounded drop-oldest feed.
 
+use multiview_clocksys::SpawnAs as _;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 
@@ -97,7 +98,9 @@ pub fn spawn_return_egress(
     // restores it when its encoder opens again.
     let handle = std::thread::Builder::new()
         .name(format!("webrtc-return-{output_id}"))
-        .spawn(move || pump(&id, &rx, &sink))?;
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+            pump(&id, &rx, &sink);
+        })?;
     Ok((
         ReturnEgress {
             return_index,

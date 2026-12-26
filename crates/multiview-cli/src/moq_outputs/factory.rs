@@ -61,6 +61,7 @@ use crate::output_window_registry::{
     SubscribeError, Subscription, SubscriptionFactory, SubscriptionRevokeHandle,
     SubscriptionWindow, VideoDescriptor,
 };
+use multiview_clocksys::SpawnAs as _;
 use multiview_control::cast_streams::identity::{CastAttachment, Component, GateRefusal};
 use multiview_control::{
     auth::Principal,
@@ -1012,7 +1013,7 @@ fn spawn_group_worker(
     let worker_stop = stop.clone();
     let join = thread::Builder::new()
         .name("moq-family-convert".into())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
             run_group(&sink, &worker_stop, generation, &mut rungs);
         })
         .map_err(|_| MoqReject::Unavailable)?;
@@ -1723,8 +1724,9 @@ impl OffClockWorker {
         });
         let join = match thread::Builder::new()
             .name("moq-window-convert".to_owned())
-            .spawn(move || state.run(&thread_stop, &cancelled_rx))
-        {
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
+                state.run(&thread_stop, &cancelled_rx);
+            }) {
             Ok(join) => join,
             Err(error) => {
                 observer.abort();

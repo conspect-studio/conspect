@@ -61,6 +61,7 @@
 //!   `libx264` path is reachable only when the crate is built with
 //!   `gpl-codecs`. No FFI lives here — the crate stays `unsafe_code = forbid`.
 
+use multiview_clocksys::SpawnAs as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
@@ -8941,7 +8942,9 @@ impl StreamEgress {
             };
             let audio = program_audio.get(i).cloned();
             let tracks = track_streams.clone();
-            match builder.spawn(move || runner(rx, params, time_base, audio, tracks)) {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+                runner(rx, params, time_base, audio, tracks)
+            }) {
                 Ok(handle) => sinks.push(handle),
                 Err(e) => {
                     // A sink thread that cannot spawn is a real failure (we cannot
@@ -8975,7 +8978,7 @@ impl StreamEgress {
         let builder = std::thread::Builder::new().name("multiview-bake-consumer".to_owned());
         let window_slot_guard = WindowSlotGuard(window_subscriptions);
         let consumer = builder
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::OnAir, move || {
                 let _window_slot_guard = window_slot_guard;
                 let _consumer_guard = consumer_guard;
                 // The hot receive end the consumer pulls: the real bounded queue,
@@ -8995,7 +8998,7 @@ impl StreamEgress {
                             std::sync::mpsc::sync_channel::<StreamItem>(policy.queue_cap());
                         let forwarder = std::thread::Builder::new()
                             .name("multiview-bake-fault".to_owned())
-                            .spawn(move || {
+                            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                                 let mut forwarded = 0u64;
                                 while let Ok(item) = hot_rx.recv() {
                                     // Frame-substitution seam: DETERMINISTICALLY
@@ -11857,15 +11860,18 @@ fn consumer_main<D: WindowDelivery>(
     drop(event_tx);
     let joiner = std::thread::Builder::new()
         .name("multiview-worker-join".to_owned())
-        .spawn(move || -> Result<(), PipelineError> {
-            for (worker, _) in workers {
-                worker.join()?;
-            }
-            if let Some(worker) = audio_worker {
-                worker.join()?;
-            }
-            Ok(())
-        })
+        .spawn_as(
+            multiview_clocksys::ThreadClass::Media,
+            move || -> Result<(), PipelineError> {
+                for (worker, _) in workers {
+                    worker.join()?;
+                }
+                if let Some(worker) = audio_worker {
+                    worker.join()?;
+                }
+                Ok(())
+            },
+        )
         .map_err(|e| PipelineError::Output {
             kind: "worker-join",
             reason: e.to_string(),
@@ -13646,7 +13652,7 @@ impl IngestSupervisor {
                     let rr_thread_stop = Arc::clone(&rr_stop);
                     let rr_builder =
                         std::thread::Builder::new().name(format!("multiview-yt-reresolve-{id}"));
-                    match rr_builder.spawn(move || {
+                    match rr_builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                         let _exit = rr_exit_guard;
                         youtube_reresolve_thread(
                             &watch_url,
@@ -13700,7 +13706,7 @@ impl IngestSupervisor {
             let exit_guard = crate::live_sources::ExitGuard::new(&exited);
             let thread_stop = Arc::clone(&stop);
             let builder = std::thread::Builder::new().name(format!("multiview-audio-{id}"));
-            match builder.spawn(move || {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let _exit = exit_guard;
                 crate::audio::audio_ingest_loop(&plan, &store, &thread_stop);
             }) {
@@ -13726,7 +13732,7 @@ impl IngestSupervisor {
             let exit_guard = crate::live_sources::ExitGuard::new(&exited);
             let thread_stop = Arc::clone(&stop);
             let builder = std::thread::Builder::new().name(format!("multiview-tone-{id}"));
-            match builder.spawn(move || {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let _exit = exit_guard;
                 crate::audio::tone_publish_loop(&plan, &store, &thread_stop);
             }) {
@@ -13760,7 +13766,7 @@ impl IngestSupervisor {
                 let builder =
                     std::thread::Builder::new().name(format!("multiview-player-audio-{id}"));
                 let slot_on_failure = plan.commit.clone();
-                match builder.spawn(move || {
+                match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                     let _exit = exit_guard;
                     crate::audio::player_audio_loop(&plan, &store, &thread_stop);
                 }) {
@@ -13796,7 +13802,7 @@ impl IngestSupervisor {
             let exit_guard = crate::live_sources::ExitGuard::new(&exited);
             let thread_stop = Arc::clone(&stop);
             let builder = std::thread::Builder::new().name(format!("multiview-captions-{id}"));
-            match builder.spawn(move || {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Background, move || {
                 let _exit = exit_guard;
                 crate::captions::caption_loop(&plan, &thread_stop);
             }) {
@@ -13984,7 +13990,7 @@ impl IngestSupervisor {
             let exit_guard = crate::live_sources::ExitGuard::new(&exited);
             let thread_stop = Arc::clone(&stop);
             let builder = std::thread::Builder::new().name(format!("multiview-aes67-rx-{id}"));
-            match builder.spawn(move || {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let _exit = exit_guard;
                 drive_aes67_rx(&plan, &thread_stop);
             }) {
@@ -14025,7 +14031,7 @@ fn spawn_player_producer(
     let thread_stop = Arc::clone(&stop);
     match std::thread::Builder::new()
         .name(format!("multiview-ingest-{id}"))
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let _exit = exit_guard;
             let handle = plan.player.as_ref()?;
             player_runtime_loop(&plan, handle, &thread_stop)
@@ -14052,7 +14058,7 @@ fn spawn_ingest_producer(
     let exit_guard = crate::live_sources::ExitGuard::new(&exited);
     let thread_stop = Arc::clone(&stop);
     let builder = std::thread::Builder::new().name(format!("multiview-ingest-{id}"));
-    match builder.spawn(move || {
+    match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
         let _exit = exit_guard;
         ingest_loop(&plan, &thread_stop);
     }) {
@@ -14370,7 +14376,7 @@ fn spawn_live_audio(
     let thread_store = Arc::clone(&store);
     match std::thread::Builder::new()
         .name(format!("multiview-audio-{id}"))
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let _exit = exit_guard;
             crate::audio::audio_ingest_loop(&plan, &thread_store, &thread_stop);
         }) {
@@ -14507,12 +14513,14 @@ impl LiveIngestSpawner {
                 let guard = crate::live_sources::ExitGuard::new(&exited);
                 let thread_stop = Arc::clone(&stop);
                 let builder = std::thread::Builder::new().name(format!("multiview-captions-{id}"));
-                if let Err(error) = builder.spawn(move || {
-                    let _exit = guard;
-                    if let Some(captions) = caption_plan {
-                        crate::captions::caption_loop(&captions, &thread_stop);
-                    }
-                }) {
+                if let Err(error) =
+                    builder.spawn_as(multiview_clocksys::ThreadClass::Background, move || {
+                        let _exit = guard;
+                        if let Some(captions) = caption_plan {
+                            crate::captions::caption_loop(&captions, &thread_stop);
+                        }
+                    })
+                {
                     tracing::warn!(%id, %error, "caption reader spawn failed; video continues");
                 }
             } else if plan.embedded_cc.is_none() && plan.caption_route.is_none() {
@@ -14611,7 +14619,7 @@ fn spawn_live_youtube_reresolve(
     let thread_stop = Arc::clone(stop);
     if let Err(e) = std::thread::Builder::new()
         .name(format!("multiview-yt-reresolve-{id}"))
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let _exit = exit_guard;
             youtube_reresolve_thread(
                 &watch_url,
@@ -14705,7 +14713,7 @@ impl crate::source_rails::RailSpawner for DemandSpawner {
         let thread_store = Arc::clone(&store);
         let handle = std::thread::Builder::new()
             .name(format!("multiview-audio-{}", source.id))
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let stop = stop;
                 crate::audio::audio_ingest_loop(&plan, &thread_store, &stop.stop);
                 drop(stop.exit);
@@ -14776,7 +14784,7 @@ impl DemandSpawner {
         let thread_id = id.clone();
         let handle = std::thread::Builder::new()
             .name(format!("multiview-synth-{id}"))
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let stop = stop;
                 crate::synth::generator_loop_fenced(
                     kind,
@@ -19376,7 +19384,7 @@ fn open_device_bounded_with<T: Send + 'static>(
     let key = device.to_owned();
     let spawned = std::thread::Builder::new()
         .name("multiview-device-open".to_owned())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let result = open();
             DEVICE_OPENS_IN_FLIGHT
                 .lock()
@@ -24813,7 +24821,7 @@ where
     });
     let thread = std::thread::Builder::new()
         .name(format!("multiview-read-{source_id}"))
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             // Attribute libav's log lines on this thread to the source (ADR-0060).
             let _resource = ingest_resource_scope(&id);
             while !thread_cancel.load(Ordering::Acquire) {

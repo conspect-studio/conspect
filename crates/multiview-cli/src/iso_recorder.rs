@@ -7,6 +7,7 @@
 //! copies the packet's bytes. A [`Recorder`] owns the other end on a thread of its
 //! own, which alone touches the disk (invariants #1 and #10).
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -350,7 +351,7 @@ impl Recorder {
         let checked = folder.clone();
         std::thread::Builder::new()
             .name("multiview-iso-checksum".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 for (name, mut notes) in finished_files {
                     let result = sha256(&checked.join(&name)).and_then(|sum| {
                         if let Some(entry) = notes.get_mut("sha256") {
@@ -384,7 +385,7 @@ impl Recorder {
         let writer_tap = Arc::clone(&tap);
         let spawned = std::thread::Builder::new()
             .name("multiview-iso-writer".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 writer.run(&items);
                 // The slot is free only now: a stuck write keeps it taken.
                 writer_tap.feed.store(None);

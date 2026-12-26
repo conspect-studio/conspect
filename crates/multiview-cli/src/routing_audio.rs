@@ -43,6 +43,7 @@
 //! full = the bus fails alone). The dispatcher's dynamic audio stage never
 //! gates a base window. The consumer never joins or waits for a bus thread.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -3140,7 +3141,7 @@ fn spawn_bus_worker(
     let (jobs_tx, jobs) = mpsc::sync_channel::<Vec<f32>>(PRIVATE_AUDIO_QUEUE);
     std::thread::Builder::new()
         .name("routing-audio".to_owned())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::OnAir, move || {
             let _permit = permit;
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 bus_worker(&worker, &jobs, &failed)

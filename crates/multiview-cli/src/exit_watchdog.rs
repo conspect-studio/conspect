@@ -9,6 +9,7 @@
 //! code. Teardown that finishes in time is not affected: `main` returns and the
 //! process exits normally.
 
+use multiview_clocksys::SpawnAs as _;
 #[cfg(not(all(unix, feature = "ffmpeg")))]
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -202,7 +203,7 @@ impl Watchdog {
         }
         match std::thread::Builder::new()
             .name("multiview-exit-watchdog".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Service, move || {
                 // #350: on a loaded host a normal-priority sleeper can wake
                 // late; the watchdog runs at the same raised class as the
                 // output clock (macOS QoS user-interactive; no-op elsewhere).
@@ -256,7 +257,7 @@ fn exit_process(cause: ExitCause) {
     );
     let backstop = std::thread::Builder::new()
         .name("multiview-exit-backstop".to_owned())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Service, move || {
             std::thread::sleep(EXIT_PATH_GRACE);
             multiview_clocksys::exit_now(cause.code());
         });

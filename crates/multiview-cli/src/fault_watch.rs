@@ -3,6 +3,7 @@
 //! See `docs/architecture/fault-detection-off-clock.md`. The clock thread calls
 //! [`FaultWatch::tick`], which never waits for the detection.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
@@ -99,7 +100,7 @@ impl Beside {
         let found = Arc::clone(&latest);
         std::thread::Builder::new()
             .name("multiview-fault-watch".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
                 let Some(mut detect) = detect() else { return };
                 while let Ok(look) = queue.recv() {
                     let faults = detect(&look);

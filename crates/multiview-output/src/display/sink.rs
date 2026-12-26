@@ -11,6 +11,7 @@
 //! (invariants #1 + #10) — its failure mode is a frozen monitor showing the
 //! last framebuffer while program output continues untouched.
 
+use multiview_clocksys::SpawnAs as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -230,7 +231,9 @@ impl DisplaySink {
             let poll = poll_interval;
             std::thread::Builder::new()
                 .name(format!("display-{}", setup.connector))
-                .spawn(move || flip_loop(backend, &reader, &stop, &stats, poll, &output_id))
+                .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+                    flip_loop(backend, &reader, &stop, &stats, poll, &output_id);
+                })
                 .map_err(|e| DisplayError::Device(format!("spawning the sink thread: {e}")))?
         };
         Ok((

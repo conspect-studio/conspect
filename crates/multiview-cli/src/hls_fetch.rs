@@ -15,6 +15,7 @@
 //! thread. Nothing touches the output clock or blocks the data plane
 //! (invariants #1/#10). Memory is bounded: at most [`WINDOW`] segments are kept.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
@@ -1069,7 +1070,7 @@ impl HlsFetcher {
         }
         std::thread::Builder::new()
             .name(format!("multiview-hls-{source_id}"))
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let origin = Origin {
                     id: &id,
                     agent: &agent,
@@ -1966,7 +1967,7 @@ fn spawn_server(source_id: &str, listener: TcpListener, shared: Arc<Shared>) -> 
     let active = Arc::new(AtomicUsize::new(0));
     std::thread::Builder::new()
         .name(format!("multiview-hls-srv-{source_id}"))
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             while !shared.stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -1978,7 +1979,7 @@ fn spawn_server(source_id: &str, listener: TcpListener, shared: Arc<Shared>) -> 
                         // A failed spawn drops the closure, and the slot with it.
                         let _ = std::thread::Builder::new()
                             .name(format!("multiview-hls-conn-{id}"))
-                            .spawn(move || {
+                            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                                 let _slot = slot;
                                 serve_connection(stream, &shared);
                             });

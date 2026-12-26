@@ -1563,7 +1563,12 @@ static OVERLAY_TEAM: std::sync::Mutex<std::sync::OnceLock<Option<rayon_core::Thr
 fn overlay_team(workers: usize) -> Option<rayon_core::ThreadPool> {
     let builder = rayon_core::ThreadPoolBuilder::new()
         .num_threads(workers.clamp(1, 8))
-        .thread_name(|index| format!("overlay-{index}"));
+        .thread_name(|index| format!("overlay-{index}"))
+        // Shared, and started by whichever thread first bakes a large rectangle: its
+        // own class, not that thread's (#1156).
+        .start_handler(|_| {
+            let _ = multiview_clocksys::enter(multiview_clocksys::ThreadClass::OnAir);
+        });
     #[cfg(test)]
     let builder = builder.spawn_handler(|thread| {
         std::thread::Builder::new().spawn(move || thread.run())?;

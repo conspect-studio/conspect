@@ -1,6 +1,7 @@
 //! Which sources are being recorded (#95): starts and ends a
 //! [`Recorder`](crate::iso_recorder::Recorder) per source for the control API.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,7 +92,7 @@ impl Recordings {
         let this = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("multiview-iso-start".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 for source in armed {
                     if let Err(reason) = this.arm(&source) {
                         tracing::warn!(source = %source.id, %reason, "iso recording: armed in the configuration, but nothing is recorded");

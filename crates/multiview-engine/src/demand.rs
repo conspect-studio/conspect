@@ -32,6 +32,7 @@
 //! with no timeout unless a source is active or a deadline is pending, so there
 //! is no per-source timer and no periodic work while everything is idle.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1087,8 +1088,9 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         let inner = Arc::clone(&self.inner);
         match std::thread::Builder::new()
             .name("multiview-demand".to_owned())
-            .spawn(move || worker_loop(&inner))
-        {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+                worker_loop(&inner);
+            }) {
             Ok(handle) => {
                 let _ = self.inner.worker.set(handle.thread().clone());
                 *slot = Some(handle);
@@ -2355,7 +2357,7 @@ impl<T: Send + Sync + 'static> Inner<T> {
         let thread_id = Arc::clone(id);
         let spawned = std::thread::Builder::new()
             .name("multiview-demand-rail".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let requested = inner
                     .registry
                     .requested_supremum(&SourceKey::from_canonical(&*thread_id));
