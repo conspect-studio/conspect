@@ -309,6 +309,78 @@ def y4m_luma(data: bytes) -> tuple[int, int, bytes]:
     return w, h, data[f + 1:f + 1 + w * h]
 
 
+ORIENT_N = 24  # the comparison grid: coarse enough for a scaled, compressed picture, fine enough for this scene
+PICTURE_BOX = re.compile(r'\|picture=\[(\d+),(\d+)\]\[(\d+),(\d+)\],front=(true|false)')
+
+
+def _grid(get, w: int, h: int, n: int = ORIENT_N) -> list[list[float]]:
+    """Mean luma of n x n cells of a w x h picture read through get(x, y)."""
+    out = []
+    for gy in range(n):
+        row = []
+        for gx in range(n):
+            x0, x1 = gx * w // n, max(gx * w // n + 1, (gx + 1) * w // n)
+            y0, y1 = gy * h // n, max(gy * h // n + 1, (gy + 1) * h // n)
+            xs = range(x0, x1, max(1, (x1 - x0) // 4)); ys = range(y0, y1, max(1, (y1 - y0) // 4))
+            vals = [get(x, y) for y in ys for x in xs]
+            row.append(sum(vals) / len(vals))
+        out.append(row)
+    return out
+
+
+def _turned(g: list[list[float]], quarter: int, mirror: bool) -> list[list[float]]:
+    """[g] turned clockwise by quarter x 90 degrees, mirrored left-right first when [mirror]."""
+    if mirror:
+        g = [list(reversed(r)) for r in g]
+    for _ in range(quarter % 4):
+        g = [list(r) for r in zip(*g[::-1])]
+    return g
+
+
+def _ncc(a: list[list[float]], b: list[list[float]]) -> float:
+    xa = [v for r in a for v in r]; xb = [v for r in b for v in r]
+    ma = sum(xa) / len(xa); mb = sum(xb) / len(xb)
+    da = [v - ma for v in xa]; db = [v - mb for v in xb]
+    den = (sum(v * v for v in da) * sum(v * v for v in db)) ** 0.5
+    return sum(x * y for x, y in zip(da, db)) / den if den else 0.0
+
+
+def picture_area(luma: bytes, w: int, h: int, black: int = 24) -> tuple[int, int, int, int]:
+    """Pure: the box inside a frame's black bars (columns and rows whose mean luma is under [black])."""
+    col = [sum(luma[y * w + x] for y in range(0, h, 4)) / len(range(0, h, 4)) for x in range(w)]
+    row = [sum(luma[y * w + x] for x in range(0, w, 4)) / len(range(0, w, 4)) for y in range(h)]
+    xs = [i for i, v in enumerate(col) if v >= black] or [0, w - 1]
+    ys = [i for i, v in enumerate(row) if v >= black] or [0, h - 1]
+    return xs[0], ys[0], xs[-1] + 1, ys[-1] + 1
+
+
+def orientation_proof(screen_png: bytes, receiver_y4m: bytes, box: tuple[int, int, int, int], front: bool) -> dict:
+    """Pure (lead, run 51973343466: the front preview was upside down while the sent picture was right): the picture
+    on the phone's screen against the receiver's, over all 8 orientations (4 turns, with and without a mirror). The
+    expected one is the receiver's as is for the back camera and mirrored for the front; it must score best."""
+    w, h, bpp, rows = cc.png_pixels(screen_png)
+    x0, y0, x1, y1 = max(0, box[0]), max(0, box[1]), min(w, box[2]), min(h, box[3])
+    if x1 - x0 < ORIENT_N or y1 - y0 < ORIENT_N:
+        return dict(ok=False, problems=[f'the picture box {box} is not on the {w}x{h} screen'])
+    shown = _grid(lambda x, y: sum(rows[y0 + y][(x0 + x) * bpp:(x0 + x) * bpp + 3]) / 3, x1 - x0, y1 - y0)
+    rw, rh, luma = y4m_luma(receiver_y4m)
+    # A portrait picture is sent pillarboxed in the landscape frame: compare the picture, not its black bars.
+    cx0, cy0, cx1, cy1 = picture_area(luma, rw, rh)
+    sent = _grid(lambda x, y: luma[(cy0 + y) * rw + cx0 + x], cx1 - cx0, cy1 - cy0)
+    scores = {}
+    for mirror in (False, True):
+        for q in range(4):
+            t = _turned(sent, q, mirror)
+            scores[f"{'mirror+' if mirror else ''}{q * 90}"] = round(_ncc(t, shown), 3)
+    want = 'mirror+0' if front else '0'
+    best = max(scores, key=scores.get)
+    out = dict(front=front, expected=want, best=best, scores=scores)
+    out['problems'] = [] if best == want else [
+        f"the preview is {best} against the sent picture ({scores[best]}); expected {want} ({scores[want]})"]
+    out['ok'] = not out['problems']
+    return out
+
+
 SWITCH_LINE = re.compile(r'camera switched front=(true|false) rotation=(\d+) in (\d+) ms')
 SWITCH_FAILED = re.compile(r'camera switch failed after (\d+) ms')
 # The emulator's camera opens in well under a second; real phones take 0.5-1.5 s (lead), so this limit is the
@@ -1330,6 +1402,20 @@ def lab_op(device, op: str, *extra: str, wait_s: float = 15, sleep=time.sleep) -
     return False
 
 
+def preview_orientation(device, screen_png: bytes, receiver_file: Path) -> dict:
+    """The orientation check for one shot: the picture box and camera side from the app's last controls line."""
+    try:
+        log = device.raw('shell', 'logcat', '-d', '-s', 'LiveScreen:I', timeout=30).stdout.decode('utf-8', 'replace')
+        m = PICTURE_BOX.search(controls_line(log))
+        if not m:
+            return dict(ok=False, problems=['the app logged no picture box'])
+        if not receiver_file.exists():
+            return dict(ok=False, problems=['no receiver picture to compare'])
+        return orientation_proof(screen_png, receiver_file.read_bytes(), tuple(map(int, m.groups()[:4])), m[5] == 'true')
+    except Exception as exc:  # noqa: BLE001 - an unchecked orientation is a failure, not a pass
+        return dict(ok=False, problems=[f'orientation check {type(exc).__name__}'])
+
+
 def screen_says(device) -> dict:
     """The live screen's last debug state line (LiveScreen: state chip=...|pill=...|...), parsed; {} when none."""
     log = device.raw('shell', 'logcat', '-d', '-s', 'LiveScreen:I', timeout=30).stdout.decode('utf-8', 'replace')
@@ -1490,8 +1576,12 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             (out / f'{name}.png').write_bytes(data)
             w, h, _ = cc.png_stats(data)
             shots[name] = dict(file=f'screens/{name}.png', width=w, height=h, **state)
-            if name in ('live-sending', 'live-landscape'):
+            if name in ('live-sending', 'live-landscape', 'live-switched'):
                 shots[name].update(receiver_frame(receiver, out, name))
+                shots[name]['orientation'] = preview_orientation(device, data, out / f'{name}-receiver.y4m')
+                if not shots[name]['orientation'].get('ok'):
+                    shots[name]['state'] = 'FAILED'
+                    shots[name].setdefault('why', []).extend(shots[name]['orientation']['problems'])
         except Exception as exc:  # the capture itself failed: record why, and the state
             shots[name] = dict(error=type(exc).__name__, **state)
 

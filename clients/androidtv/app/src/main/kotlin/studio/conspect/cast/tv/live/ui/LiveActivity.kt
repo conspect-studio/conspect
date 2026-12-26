@@ -162,8 +162,9 @@ class LiveActivity : Activity() {
         // The turn the texture really applies (its transform matrix), not an assumed one: on the run's emulator the
         // landscape preview lay on its side because the texture had turned it already (lead, run 51873903508).
         val upright = studio.conspect.cast.tv.iso.camera.recordingRotation(sensor, display / 90, previewFront())
-        val f = LiveLayout.previewFitFor(v.width, v.height, 1280, 720, textureDeg ?: sensor, upright)
+        val f = LiveLayout.previewFitFor(v.width, v.height, 1280, 720, textureDeg ?: sensor, upright, textureMirror)
         val cx = v.width / 2f; val cy = v.height / 2f
+        if (f != lastFit) { lastFit = f; lastControls = null }
         val flip = LiveLayout.flipPreview(previewFront(), textureMirror)
         v.setTransform(android.graphics.Matrix().apply {
             setScale(f.sx, f.sy, cx, cy); postRotate(f.rotateDeg, cx, cy); if (flip) postScale(-1f, 1f, cx, cy)
@@ -172,6 +173,7 @@ class LiveActivity : Activity() {
 
     /** The clockwise turn in the preview texture's own transform, once a frame has arrived. */
     private var textureDeg: Int? = null
+    private var lastFit: LiveLayout.PreviewFit? = null
     private var textureMirror = false
     private val textureMatrix = FloatArray(16)
 
@@ -325,7 +327,7 @@ class LiveActivity : Activity() {
                     val mirror = LiveLayout.textureMirrored(textureMatrix)
                     if (turn != textureDeg || mirror != textureMirror) {
                         textureDeg = turn; textureMirror = mirror
-                        if (studio.conspect.cast.tv.BuildConfig.DEBUG) android.util.Log.i("LiveScreen", "texture turn=$turn sensor=${previewSensorDeg()}")
+                        if (studio.conspect.cast.tv.BuildConfig.DEBUG) android.util.Log.i("LiveScreen", "texture turn=$turn mirrored=$mirror sensor=${previewSensorDeg()} front=${previewFront()}")
                         fitPreview(previewView)
                     }
                     if (!pictureSeen) { pictureSeen = true; runOnUiThread { render() } }
@@ -658,6 +660,16 @@ class LiveActivity : Activity() {
         @Suppress("DEPRECATION") windowManager.defaultDisplay.getRealSize(real)
         val parts = mutableListOf("pid=${android.os.Process.myPid()}", "disp=${real.x}x${real.y}",
             "win=[${at[0]},${at[1]}][${at[0] + root.width},${at[1] + root.height}]")
+        // The shown picture's box on screen (lead: the probe compares it with the receiver's picture, all 8 turns).
+        if (::previewView.isInitialized && previewView.width > 0) {
+            val p = IntArray(2); previewView.getLocationOnScreen(p)
+            val f = lastFit
+            if (f != null) {
+                val cx = p[0] + previewView.width / 2f; val cy = p[1] + previewView.height / 2f
+                parts += "picture=[${(cx - f.shownW / 2).toInt()},${(cy - f.shownH / 2).toInt()}][${(cx + f.shownW / 2).toInt()},${(cy + f.shownH / 2).toInt()}]" +
+                    ",front=${previewFront()}"
+            }
+        }
         for ((label, v) in shownControls) {
             if (!v.isAttachedToWindow || v.width == 0) { parts += "$label=none"; continue }
             v.getLocationOnScreen(at)
@@ -680,6 +692,7 @@ class LiveActivity : Activity() {
     }
 
     private var lastState: String? = null
+    private var lastStateCamera: String? = null
 
     /**
      * Debug builds only: one line per change of what the screen says, so the emulator script can check that a
@@ -690,8 +703,12 @@ class LiveActivity : Activity() {
         if (!studio.conspect.cast.tv.BuildConfig.DEBUG) return
         val line = "chip=${s.chip.text}|pill=${s.chip.pill ?: "-"}|rec=${s.rec ?: "-"}|picture=${if (noPictureWhy == null) "shown" else noPictureWhy}" +
             "|banner=${note ?: "-"}|buttons=${s.buttons.joinToString("/") { it.label }}"
-        if (line == lastState) return
-        lastState = line
+        // Lead (run 51973343466): a camera switch leaves the words as they were, so the line is said again for the new
+        // camera (the probe reads it after the switch, from a cleared log).
+        val cam = previewCameraId()
+        if (line == lastState && cam == lastStateCamera) return
+        if (cam != lastStateCamera) lastControls = null // the controls line follows with it (same pid, fresh line)
+        lastState = line; lastStateCamera = cam
         android.util.Log.i("LiveScreen", "state $line")
     }
 

@@ -22,14 +22,19 @@ internal object LiveLayout {
      * sensor orientation on most devices, but some Android versions fold the display rotation in); [uprightDeg] is the
      * clockwise turn that makes the buffer upright in the view as it is now. The rest is turned here.
      */
-    fun previewFitFor(viewW: Int, viewH: Int, bufW: Int, bufH: Int, textureDeg: Int, uprightDeg: Int): PreviewFit {
+    fun previewFitFor(viewW: Int, viewH: Int, bufW: Int, bufH: Int, textureDeg: Int, uprightDeg: Int,
+                      textureMirrored: Boolean = false): PreviewFit {
         val t = ((textureDeg % 360) + 360) % 360
         val u = ((uprightDeg % 360) + 360) % 360
         val quarter = u % 180 == 90
         val aspect = if (quarter) bufH.toFloat() / bufW else bufW.toFloat() / bufH
         val vw = viewW.toFloat(); val vh = viewH.toFloat()
         val (shownW, shownH) = if (vw / vh > aspect) vh * aspect to vh else vw to vw / aspect
-        val r = ((u - t) % 360 + 360) % 360
+        // A mirrored texture flips the buffer before its turn (lead, run 51973343466: the front preview was upside
+        // down). The view's turn r and its flip ([flipPreview], applied after r) must give the upright picture,
+        // mirrored for the front camera: Flip^f R(r) R(t) Flip = Flip^front R(u). Since R(a) Flip = Flip R(-a), with
+        // the texture's own flip that is r = -u - t; without it r = u - t (checked for every case in PreviewTurnTest).
+        val r = ((if (textureMirrored) -u - t else u - t) % 360 + 360) % 360
         val sideways = r == 90 || r == 270
         val preW = if (sideways) shownH else shownW
         val preH = if (sideways) shownW else shownH

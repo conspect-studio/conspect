@@ -101,6 +101,13 @@ def png_stats(data: bytes) -> tuple[int, int, int]:
 
     A lit pixel has a colour channel above 127: the app draws white text on black, so zero means nothing drew.
     """
+    width, height, bpp, rows = png_pixels(data)
+    lit = sum(1 for row in rows for x in range(0, width * bpp, bpp) if max(row[x:x + 3]) > 127)
+    return width, height, lit
+
+
+def png_pixels(data: bytes) -> tuple[int, int, int, list[bytearray]]:
+    """(width, height, bytes per pixel, unfiltered rows) of an 8-bit RGB/RGBA non-interlaced PNG; else refused."""
     if data[:8] != PNG_SIGNATURE:
         raise fail("not a PNG")
     offset, header, idat, ended = 8, None, b"", False
@@ -128,7 +135,7 @@ def png_stats(data: bytes) -> tuple[int, int, int]:
     raw = zlib.decompress(idat)
     if len(raw) != (stride + 1) * height:
         raise fail("PNG pixel data has the wrong length")
-    previous, lit = bytearray(stride), 0
+    previous, rows = bytearray(stride), []
     for y in range(height):
         start = y * (stride + 1)
         kind = raw[start]
@@ -151,9 +158,9 @@ def png_stats(data: bytes) -> tuple[int, int, int]:
                     pa, pb, pc = abs(estimate - left), abs(estimate - up), abs(estimate - corner)
                     predictor = left if pa <= pb and pa <= pc else up if pb <= pc else corner
                 row[i] = (row[i] + predictor) & 0xFF
-        lit += sum(1 for x in range(0, stride, bpp) if max(row[x:x + 3]) > 127)
+        rows.append(row)
         previous = row
-    return width, height, lit
+    return width, height, bpp, rows
 
 
 def resumed_component(dump: str) -> str:

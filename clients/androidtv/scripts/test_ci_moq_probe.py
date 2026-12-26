@@ -1503,6 +1503,73 @@ class SizeHandoffTest(unittest.TestCase):
         self.assertEqual([900000, '640x360'], [rows[0]['bitrate_in_place'], rows[1]['kept']])
 
 
+class OrientationTest(unittest.TestCase):
+    """Lead (run 51973343466): the front preview was upside down while the sent picture was right."""
+    W, H = 64, 36  # the sent frame; the picture (36 x 36 wide... a pillarboxed portrait 20 x 36) sits in the middle
+
+    def scene(self, x, y):
+        # Asymmetric: a bright roof band at the top, a tree on the left, a dark house on the right.
+        if y < 8:
+            return 230
+        if x < 7:
+            return 170
+        if x > 12 and y > 20:
+            return 40
+        return 120
+
+    def y4m(self):
+        luma = bytearray(self.W * self.H)
+        for y in range(self.H):
+            for x in range(22, 42):
+                luma[y * self.W + x] = self.scene(x - 22, y)
+        return b'YUV4MPEG2 W64 H36 F30:1 C420\nFRAME\n' + bytes(luma) + bytes(self.W * self.H // 2)
+
+    def screen(self, turn, mirror):
+        # A 200 x 360 screen with the picture (20 x 36 scaled by 10) drawn turned/mirrored, as the phone shows it.
+        import struct, zlib
+        pw, ph = 20, 36
+        g = [[self.scene(x, y) for x in range(pw)] for y in range(ph)]
+        if mirror:
+            g = [list(reversed(r)) for r in g]
+        for _ in range(turn // 90):
+            g = [list(r) for r in zip(*g[::-1])]
+        gh, gw = len(g), len(g[0])
+        w, h = 400, 400
+        rows = b''
+        for y in range(h):
+            row = bytearray([0])
+            for x in range(w):
+                gy, gx = y // 10, x // 10
+                v = g[gy][gx] if gy < gh and gx < gw else 0
+                row += bytes([v, v, v])
+            rows += bytes(row)
+        def chunk(k, d):
+            return struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d))
+        png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+        return png + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''), (0, 0, gw * 10, gh * 10)
+
+    def test_the_expected_orientation_wins_and_an_upside_down_front_fails(self):
+        png, box = self.screen(0, False)
+        self.assertTrue(mp.orientation_proof(png, self.y4m(), box, front=False)['ok'])
+        png, box = self.screen(0, True)
+        self.assertTrue(mp.orientation_proof(png, self.y4m(), box, front=True)['ok'])
+        # The run's front preview: mirrored and turned 180.
+        png, box = self.screen(180, True)
+        r = mp.orientation_proof(png, self.y4m(), box, front=True)
+        self.assertFalse(r['ok'])
+        self.assertEqual('mirror+180', r['best'])
+        # A back preview shown mirrored fails too.
+        png, box = self.screen(0, True)
+        self.assertFalse(mp.orientation_proof(png, self.y4m(), box, front=False)['ok'])
+
+    def test_the_bars_are_cut_and_a_box_off_screen_fails(self):
+        _, _, luma = mp.y4m_luma(self.y4m())
+        self.assertEqual((22, 0, 42, 36), mp.picture_area(luma, self.W, self.H))
+        png, _ = self.screen(0, False)
+        self.assertFalse(mp.orientation_proof(png, self.y4m(), (390, 390, 900, 900), front=False)['ok'])
+        self.assertEqual(['no screen state line'], mp.says_mismatch({}, {}))
+
+
 class SwitchTapsTest(unittest.TestCase):
     def test_five_fast_taps_must_give_one_switch(self):
         one = 'I LiveRig: camera switched front=false rotation=90 in 380 ms\n'
