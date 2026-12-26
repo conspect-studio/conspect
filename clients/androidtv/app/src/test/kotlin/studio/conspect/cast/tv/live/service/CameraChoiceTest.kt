@@ -88,7 +88,7 @@ class CameraChoiceTest {
         assertEquals(CameraChoice.RatePlan(7 to 30, 33_333_333L, false), CameraChoice.ratePlan(listOf(15 to 30, 7 to 30), 30, manualSensor = true))
         assertEquals(CameraChoice.RatePlan(15 to 30, null, true), CameraChoice.ratePlan(listOf(15 to 30, 7 to 30), 30, manualSensor = false))
         assertEquals(CameraChoice.RatePlan(30 to 30, null, true), CameraChoice.ratePlan(listOf(7 to 24), 30, manualSensor = false))
-        assertEquals("Low light: camera gives 15 fps", CameraChoice.lowLight(15.4, 30))
-        assertNull(CameraChoice.lowLight(28.0, 30))
+        assertEquals("Camera is slow: 15 fps", CameraChoice.slowCamera(15.4, 30, exposureNs = null))
+        assertNull(CameraChoice.slowCamera(28.0, 30, exposureNs = null))
     }
 }

@@ -66,10 +66,6 @@ internal object CameraChoice {
         return "Camera is slow: ${deliveredFps.toInt()} fps" + if (dark) " · low light" else ""
     }
 
-    /** The words before run 51983225529; no longer shown (removed with its test in the next commit). */
-    fun lowLight(deliveredFps: Double, fps: Int): String? =
-        if (deliveredFps < fps * 0.9) "Low light: camera gives ${deliveredFps.toInt()} fps" else null
-
     /** Slower than this share of the rate counts as slow. */
     const val SLOW_BELOW = 0.9
     const val EXPOSURE_FULL = 0.9
