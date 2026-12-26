@@ -41,7 +41,10 @@ form{margin:20px 0 0}
 .consent{margin-bottom:16px}
 label.field,legend{display:block;font-weight:600;margin-bottom:4px;padding:0}
 input[type=password]{width:100%;min-height:44px;margin-top:6px;border:1px solid var(--control);border-radius:8px;background:transparent;color:var(--fg);padding:8px 12px;font-family:inherit;font-size:1rem}
-input[aria-invalid=true]{border:2px solid var(--danger)}
+input[aria-invalid=true]{border:2px solid var(--danger);margin:10px 0}
+.under{margin-top:6px}
+.nw{white-space:nowrap}
+@container (max-width:18em){.nwh{white-space:normal}}
 input[aria-invalid=true]:focus-visible{outline-color:var(--danger)}
 .error{margin:8px 0 0}.error.below{margin:6px 0 0}
 fieldset{border:0;padding:0;margin:20px 0 0;min-width:0}
@@ -66,11 +69,17 @@ fieldset{border:0;padding:0;margin:20px 0 0;min-width:0}
 /// The mark before a warning; screen readers get the words alone.
 const WARNING: &str = "<span aria-hidden=\"true\">⚠ </span>";
 
+/// The shared page that forwards to the Home Assistant saved in a browser.
+const MY_HOME_ASSISTANT_HOST: &str = "my.home-assistant.io";
+
 /// Why the key was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyError {
     /// Empty, unknown or wrong.
     NotAccepted,
+    /// Text without a dot, so not a whole key: often the client secret of a
+    /// registered app. Other apps are told it was not accepted.
+    Incomplete,
     /// The key can only view, and Operate was chosen. View only is now selected.
     ViewOnly,
 }
@@ -91,8 +100,6 @@ pub enum AppIdentity {
     Registered {
         /// The name the administrator typed.
         name: String,
-        /// It returns through the shared My Home Assistant page.
-        my_home_assistant: bool,
     },
 }
 
@@ -307,18 +314,21 @@ fn identity(view: &Connect) -> String {
             wrapping_host(host),
             format!(
                 "<p class=\"muted\">The app calls itself “<bdi>{}</bdi>”. Any app can use any \
-                 name.</p>",
+                 name.</p>\n",
                 escape(claimed_name)
             ),
             escape(host),
         ),
-        AppIdentity::Registered { name, .. } => {
+        AppIdentity::Registered { name } => {
             let name = format!("<bdi>{}</bdi>", escape(name));
-            let says = "<p class=\"muted\">Added by an administrator.</p>".to_owned();
-            ("App", name.clone(), says, name)
+            (
+                "Added by an administrator",
+                name.clone(),
+                String::new(),
+                name,
+            )
         }
     };
-    let back = wrapping_host(&view.return_host);
     let mut out = if view.local {
         let port = view
             .port
@@ -327,55 +337,71 @@ fn identity(view: &Connect) -> String {
             "<div class=\"app\">\n<p class=\"label\">After this, you go back to</p>\n\
              <p class=\"host\">This computer</p>\n<p class=\"muted\">{address}{port}</p>\n<hr>\n\
              <p class=\"label\">{label}</p>\n<p class=\"back\">{app}</p>\n\
-             {says}\n</div>\n<div class=\"note\"><strong>{WARNING}This goes to an app on this \
+             {says}</div>\n<div class=\"note\"><strong>{WARNING}This goes to an app on this \
              computer</strong>Any program on this computer can claim to be {claimed}.</div>\n",
             address = escape(&view.return_host),
         )
     } else {
         format!(
             "<div class=\"app\">\n<p class=\"label\">{label}</p>\n\
-             <p class=\"host\">{app}</p>\n{says}\n<hr>\n\
-             <p class=\"label\">After this, you go back to</p>\n<p class=\"back\">{back}</p>\n</div>\n"
+             <p class=\"host\">{app}</p>\n{says}<hr>\n{back}</div>\n",
+            back = goes_back(view),
         )
     };
-    match view.app {
-        AppIdentity::Verified {
-            hosts_differ: true, ..
-        } => {
-            let _ = writeln!(
-                out,
-                "<div class=\"note\">{WARNING}The address you go back to is different from the \
-                 app web address. Connect only if you recognise both addresses.</div>"
-            );
-        }
-        AppIdentity::Registered {
-            my_home_assistant: true,
-            ..
-        } => {
-            let _ = writeln!(
-                out,
-                "<div class=\"note\">my.home-assistant.io forwards you to the Home Assistant that \
-                 is saved in this browser. Connect only if that is your own Home Assistant.</div>"
-            );
-        }
-        AppIdentity::Verified { .. } | AppIdentity::Registered { .. } => {}
+    if let AppIdentity::Verified {
+        hosts_differ: true, ..
+    } = view.app
+    {
+        let _ = writeln!(
+            out,
+            "<div class=\"note\">{WARNING}The address you go back to is different from the \
+             app web address. Connect only if you recognise both addresses.</div>"
+        );
     }
     out
 }
 
+/// Where a browser that leaves this computer goes. My Home Assistant sends it
+/// on to an address this server cannot see, so a registered app says so.
+fn goes_back(view: &Connect) -> String {
+    let registered = matches!(view.app, AppIdentity::Registered { .. });
+    if registered && view.return_host == MY_HOME_ASSISTANT_HOST {
+        format!(
+            "<p>You go back to <strong class=\"nw nwh\">{MY_HOME_ASSISTANT_HOST}</strong>. It \
+             opens the Home Assistant address saved in this browser. If you are not sure that \
+             address is yours, choose Cancel and check it at \
+             <span class=\"nw nwh\">{MY_HOME_ASSISTANT_HOST}</span>.</p>\n"
+        )
+    } else {
+        format!(
+            "<p class=\"label\">After this, you go back to</p>\n<p class=\"back\">{}</p>\n",
+            wrapping_host(&view.return_host)
+        )
+    }
+}
+
+const NOT_ACCEPTED: &str = "That key was not accepted. Check it and try again.";
+
+const INCOMPLETE: &str = "That is not a complete Conspect key. A Conspect key has a dot in it, \
+     such as <span class=\"nw\">admin.&lt;secret&gt;</span>. Do not use the OAuth client secret \
+     here.";
+
+/// An error under the key field. `text` is fixed markup, never outside input.
+fn error_below(text: &'static str) -> String {
+    format!("<p class=\"error below\" id=\"key-error\" role=\"alert\">{WARNING}{text}</p>\n")
+}
+
 /// The key, the access choice and the two buttons.
 fn form(view: &Connect) -> String {
+    let registered = matches!(view.app, AppIdentity::Registered { .. });
     // A wrong key is explained under the field. A view-only key also changes
     // the access choice, so that is explained above it.
-    let (above, below, described) = match view.error {
-        None => (String::new(), String::new(), "key-form key-hint key-limit"),
-        Some(KeyError::NotAccepted) => (
+    let (above, below) = match view.error {
+        None => (String::new(), String::new()),
+        Some(KeyError::NotAccepted) => (String::new(), error_below(NOT_ACCEPTED)),
+        Some(KeyError::Incomplete) => (
             String::new(),
-            format!(
-                "<p class=\"error below\" id=\"key-error\" role=\"alert\">{WARNING}That key was \
-                 not accepted. Check it and try again.</p>\n"
-            ),
-            "key-form key-hint key-limit key-error",
+            error_below(if registered { INCOMPLETE } else { NOT_ACCEPTED }),
         ),
         Some(KeyError::ViewOnly) => (
             format!(
@@ -384,9 +410,27 @@ fn form(view: &Connect) -> String {
                  that can operate.</p>\n"
             ),
             String::new(),
-            "key-error key-form key-hint key-limit",
         ),
     };
+    // A registered app has a secret of its own, which is easy to paste here.
+    let shape = if registered {
+        "<p class=\"muted under\" id=\"key-shape\">Use your Conspect key, not the OAuth client \
+         secret. It starts with <span class=\"nw\">admin.</span> or another key name and a \
+         dot.</p>\n"
+    } else {
+        ""
+    };
+    // Read in this order: an error above the field, the hints, an error below.
+    let described = [
+        (!above.is_empty()).then_some("key-error"),
+        Some("key-hint key-limit"),
+        registered.then_some("key-shape"),
+        (!below.is_empty()).then_some("key-error"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
     let invalid = if view.error.is_some() {
         " aria-invalid=\"true\" autofocus"
     } else {
@@ -396,10 +440,6 @@ fn form(view: &Connect) -> String {
         Access::View => (" checked", ""),
         Access::Operate => ("", " checked"),
     };
-    let not_a_key = match view.app {
-        AppIdentity::Verified { .. } => "",
-        AppIdentity::Registered { .. } => " The app’s client secret is not a key.",
-    };
     let request = escape(&view.request);
     let (absolute, idle) = (days(view.absolute), days(view.idle));
     format!(
@@ -408,15 +448,13 @@ fn form(view: &Connect) -> String {
          <p class=\"consent\">Connect only if you just started this yourself. If someone sent you \
          this link, choose Cancel.</p>\n\
          <label class=\"field\" for=\"key\">Conspect key</label>\n\
-         <p class=\"muted\" id=\"key-form\">A key looks like admin.&lt;secret&gt; or \
-         &lt;key id&gt;.&lt;secret&gt;.{not_a_key}</p>\n\
          <p class=\"muted\" id=\"key-hint\">The app never receives your key.</p>\n\
          <p class=\"muted\" id=\"key-limit\">The app can never do more than this key allows.</p>\n\
          {above}\
          <input type=\"password\" id=\"key\" name=\"key\" required \
          autocomplete=\"current-password\" spellcheck=\"false\" \
          aria-describedby=\"{described}\"{invalid}>\n\
-         {below}\
+         {shape}{below}\
          <fieldset>\n<legend>What the app can do</legend>\n\
          <label class=\"choice\"><input type=\"radio\" name=\"access\" value=\"view\"{view_only}>\
          <span><b>View only</b><span class=\"muted\">See sources, layouts, outputs, players and \
@@ -574,39 +612,49 @@ mod tests {
         assert!(html.contains("Connect only if you recognise both addresses."));
     }
 
-    fn registered(name: &str, my_home_assistant: bool) -> AppIdentity {
+    fn registered(name: &str) -> AppIdentity {
         AppIdentity::Registered {
             name: name.to_owned(),
-            my_home_assistant,
         }
     }
 
     #[test]
     fn a_registered_app_is_shown_as_added_and_never_as_verified() {
         let html = page(Connect {
-            app: registered("Home <b>Assistant</b>", true),
+            app: registered("Home <b>Assistant</b>"),
             return_host: "my.home-assistant.io".to_owned(),
             ..connect()
         });
-        assert!(html.contains("Added by an administrator."));
+        assert!(html.contains("<p class=\"label\">Added by an administrator</p>"));
         assert!(html.contains("<bdi>Home &lt;b&gt;Assistant&lt;/b&gt;</bdi>"));
-        assert!(html.contains("my.<wbr>home-assistant.io"));
-        assert!(html.contains("forwards you to the Home Assistant that is saved in this browser"));
+        assert!(
+            html.contains("You go back to <strong class=\"nw nwh\">my.home-assistant.io</strong>.")
+        );
+        assert!(html.contains("the Home Assistant address saved in this browser"));
+        assert!(html.contains("check it at <span class=\"nw nwh\">my.home-assistant.io</span>"));
         let own = page(Connect {
-            app: registered("Home Assistant", false),
+            app: registered("Home Assistant"),
             return_host: "home.example".to_owned(),
             ..connect()
         });
-        assert!(own.contains("home.example") && !own.contains("forwards you"));
+        assert!(own.contains("After this, you go back to"));
+        assert!(own.contains("home.<wbr>example") || own.contains("home.example"));
+        assert!(!own.contains("saved in this browser"));
         for html in [html, own] {
             let text = html.to_lowercase();
             for claim in ["verif", "web address", "calls itself", "any name"] {
                 assert!(!text.contains(claim), "{claim}");
             }
         }
+        // Only a registered app gets the sentence, whatever the host.
+        let verified = page(Connect {
+            return_host: "my.home-assistant.io".to_owned(),
+            ..connect()
+        });
+        assert!(!verified.contains("saved in this browser"));
         // On this computer the usual warning stays.
         let local = page(Connect {
-            app: registered("Tool", false),
+            app: registered("Tool"),
             return_host: "localhost".to_owned(),
             port: Some(8123),
             local: true,
@@ -614,15 +662,32 @@ mod tests {
         });
         assert!(local.contains("This goes to an app on this computer"));
         assert!(local.contains("can claim to be <bdi>Tool</bdi>"));
-        assert!(local.contains("Added by an administrator."));
+        assert!(local.contains("Added by an administrator"));
     }
 
     #[test]
-    fn the_key_field_says_what_a_key_looks_like() {
-        let html = page(connect());
-        let hint = "A key looks like admin.&lt;secret&gt; or &lt;key id&gt;.&lt;secret&gt;.";
-        assert!(html.contains(hint));
-        assert!(html.contains("aria-describedby=\"key-form key-hint key-limit\""));
+    fn only_a_registered_app_is_told_what_a_key_is_not() {
+        let added = |error| {
+            page(Connect {
+                app: registered("Home Assistant"),
+                error,
+                ..connect()
+            })
+        };
+        let html = added(None);
+        assert!(html.contains("Use your Conspect key, not the OAuth client secret."));
+        assert!(html.contains("aria-describedby=\"key-hint key-limit key-shape\""));
+        let html = added(Some(KeyError::Incomplete));
+        assert!(html.contains("That is not a complete Conspect key."));
+        assert!(html.contains("<span class=\"nw\">admin.&lt;secret&gt;</span>"));
+        assert!(html.contains("aria-describedby=\"key-hint key-limit key-shape key-error\""));
+        assert!(added(Some(KeyError::NotAccepted)).contains(NOT_ACCEPTED));
+        // An app with a metadata document has no client secret.
+        for error in [None, Some(KeyError::Incomplete)] {
+            let html = page(Connect { error, ..connect() });
+            assert!(!html.contains("client secret") && !html.contains("key-shape\""));
+            assert_eq!(html.contains(NOT_ACCEPTED), error.is_some());
+        }
     }
 
     #[test]
@@ -631,16 +696,8 @@ mod tests {
         assert!(!html.contains("autofocus") && !html.contains("aria-invalid=\"true\" "));
         let field = "<input type=\"password\"";
         for (error, describedby, above) in [
-            (
-                KeyError::NotAccepted,
-                "key-form key-hint key-limit key-error",
-                false,
-            ),
-            (
-                KeyError::ViewOnly,
-                "key-error key-form key-hint key-limit",
-                true,
-            ),
+            (KeyError::NotAccepted, "key-hint key-limit key-error", false),
+            (KeyError::ViewOnly, "key-error key-hint key-limit", true),
         ] {
             let html = page(Connect {
                 error: Some(error),

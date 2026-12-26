@@ -19,7 +19,7 @@ use super::flow::{valid_challenge, Pending, Redemption};
 use super::limits::Limit;
 use super::page::{render, AppIdentity, Connect, KeyError, View, STYLE};
 use super::redirect::Redirect;
-use super::registered::{AppId, MY_HOME_ASSISTANT};
+use super::registered::AppId;
 use super::service::CodeRefused;
 use super::table::{Access, Caller, Client, Grant, Issued, Refused, ABSOLUTE_TTL, IDLE_TTL};
 use super::{OAuth, OAuthError};
@@ -129,7 +129,6 @@ impl Site {
             },
             Client::Registered(app) => AppIdentity::Registered {
                 name: app.name.clone(),
-                my_home_assistant: redirect.as_requested() == MY_HOME_ASSISTANT,
             },
         };
         let view = View::Connect(Box::new(Connect {
@@ -470,7 +469,12 @@ async fn submit(
     }
     let Ok(principal) = state.api_keys.verify(key) else {
         tracing::warn!(%peer, "MCP sign-in: key not accepted");
-        return again(access, KeyError::NotAccepted);
+        let error = if key.contains('.') {
+            KeyError::NotAccepted
+        } else {
+            KeyError::Incomplete
+        };
+        return again(access, error);
     };
     if access == Access::Operate && !principal.role.can(Action::Write) {
         return again(Access::View, KeyError::ViewOnly);

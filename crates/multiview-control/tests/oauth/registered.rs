@@ -738,3 +738,26 @@ async fn a_removal_that_cannot_be_saved_is_a_503_and_can_be_repeated() {
     assert!(f.oauth.apps().unwrap().is_empty());
     Tokens::of(&f.refresh(&document.refresh, &[]).await);
 }
+
+/// The client secret pasted as the key: the page says what a key looks like.
+#[tokio::test]
+async fn a_key_without_a_dot_is_explained_to_a_registered_app() {
+    let f = fixture();
+    let app = add(&f).await;
+    for (key, incomplete) in [(app.secret.as_str(), true), ("operator-key.WRONG", false)] {
+        let page = app.page(&f, &[]).await;
+        let again = f
+            .send(submit(&page.request_id(), &[("key", Some(key))]))
+            .await;
+        assert_eq!(again.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            again.text.contains("That is not a complete Conspect key."),
+            incomplete
+        );
+        assert_eq!(
+            again.text.contains("That key was not accepted."),
+            !incomplete
+        );
+        assert!(!again.text.contains(key));
+    }
+}
