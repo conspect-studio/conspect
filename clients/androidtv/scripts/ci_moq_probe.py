@@ -930,6 +930,20 @@ def log_window(log: str) -> list[float] | None:
     return [ts[0], ts[-1]] if ts else None
 
 
+def iso_pcm(log: str) -> dict | None:
+    """Pure (lead item 3: where does an ISO sound hole start?): the last `iso stats` line's mic counters. pcm_dropped
+    > 0: our queue to the AAC encoder was full (encoder side). pcm_gap_max_ms over a block: the mic's own stamps
+    jumped (AudioRecord, upstream). Neither, with a hole in the file: the muxer side. None: no line."""
+    rows = [dict(kv.split(':', 1) for kv in m[1].split(';') if ':' in kv)
+            for m in re.finditer(r'LiveRig\s*: (?:iso stats|iso stalled [^\n]*?) (in:[^\s]+)', log)]
+    if not rows:
+        return None
+    last = rows[-1]
+    num = lambda k: int(last[k]) if last.get(k, '').lstrip('-').isdigit() else None
+    return dict(pcm_in=num('pcm_in'), pcm_dropped=num('pcm_dropped'), pcm_gap_max_ms=num('pcm_gap_max_ms'),
+                frames_in=num('in'), frames_dropped=num('dropped'), audio_out=num('audio_out'), file_drops=num('file_drops'))
+
+
 def leg_logcat(device, name: str, logs: Path) -> list[str]:
     """This leg's logcat since the previous leg's read: crashes, activity manager and our tags. Returns FATAL lines.
     Clears logcat after reading (lead, run 9e82f26c: the screens leg read without clearing, so the background leg's
@@ -941,6 +955,7 @@ def leg_logcat(device, name: str, logs: Path) -> list[str]:
     (logs / f'logcat-{name}.log').write_text(redact(text))
     stages = frame_stages(text)
     stages['window'] = log_window(text)
+    stages['iso_pcm'] = iso_pcm(text)
     if not stages['periods']:
         stages['why'] = 'no camera rate lines in this leg (no camera source, or no 5 s period)'
     (logs / f'stages-{name}.json').write_text(json.dumps(stages, indent=1))
@@ -1518,6 +1533,9 @@ ISO_KILL_AFTER_S = 25
 ISO_KILL_MAX_LOSS_S = 2.0
 
 
+ISO_HEADROOM_SIZE = '320x180'
+
+
 def iso_kill_verdict(recovered: list[dict], iso: dict | None, recorded_s: float) -> list[str]:
     """The ISO after a SIGKILL mid-take (lead): exactly one take, published as RECOVERED, decodes strictly with
     ordered pictures and no gap over 100 ms, and reaches to within ISO_KILL_MAX_LOSS_S of the kill."""
@@ -1556,7 +1574,7 @@ def pull_raw_iso(device, match, logs: Path, name: str):
     return len(data)
 
 
-def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -> dict:
+def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep, iso_size: str | None = None) -> dict:
     """#1070 (lead): an abrupt end may lose a few seconds of the ISO, never the take. Live with the rig ISO from the
     lab (a normal app process: an instrumented one is force-stopped on death), SIGKILL about ISO_KILL_AFTER_S into
     the take, then the lab's recover op opens the library (recovery runs first), pull the published file and
@@ -1568,8 +1586,9 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -
     sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
     acks = []
     op = lambda name, *extra: lab_op(device, name, *extra, sleep=sleep) or acks.append(name)
+    leg = 'iso-headroom' if iso_size else 'iso-kill'
     op('start', '--es', 'receiver', receiver.base(), '--es', 'iso', '1', '--es', 'source', RECEIVER_SOURCE,
-       '--es', 'token', receiver.token, '--es', 'pin', receiver.fingerprint)
+       '--es', 'token', receiver.token, '--es', 'pin', receiver.fingerprint, *(('--es', 'iso_size', iso_size) if iso_size else ()))
     live = False
     for _ in range(LIVE_WAIT_S // 2):
         sleep(2)
@@ -1582,24 +1601,25 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -
     began = device_now(sh)
     sleep(ISO_KILL_AFTER_S)
     pid = sh('pidof', es.APP_ID).strip().split()
+    pcm = iso_pcm(device.raw('shell', 'logcat', '-d', '-s', 'LiveRig:I', timeout=30).stdout.decode('utf-8', 'replace'))
     killed_at = device_now(sh)
     killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
     sleep(3)
-    sh('logcat', '-c')
+    leg_logcat(device, leg + '-take', logs)
     # The lab config would re-install the rig at the next start; the recover op only opens the library.
     op('recover')
     sleep(6)
     log = lab_logs(device)
-    leg_logcat(device, 'iso-kill', logs)
+    leg_logcat(device, leg, logs)
     recovered = [dict(status=m[1], bytes=int(m[2]), path=m[3]) for m in
                  re.finditer(r'op=recover clip status=(\w+) bytes=(\d+) path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log)]
     op('stop')
     pull_raw_iso(device, re.search(r'op=recover needs_repair bytes=\d+ path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log), logs,
-                 'iso-kill-raw.mp4')
+                 leg + '-raw.mp4')
     iso = None
     if recovered and '..' not in recovered[0]['path']:
         data = device.checked('exec-out', 'run-as', es.APP_ID, 'cat', recovered[0]['path'], timeout=120)
-        clip = work / 'iso-kill.mp4'
+        clip = work / f'{leg}.mp4'
         clip.write_bytes(data)
         try:
             iso = inspect_iso.inspect(clip, True, require_ordered_video=True)
@@ -1610,10 +1630,11 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -
     recorded_s = round(killed_at - began, 1)
     bad = ([] if killed else ['the kill could not be made']) + iso_kill_verdict(recovered, iso, recorded_s)
     v = dict(killed=killed, recorded_s=recorded_s, recovered=[{k: r[k] for k in ('status', 'bytes')} for r in recovered],
-             iso=iso, ok=not bad, failures=bad)
-    print('ISO kill: ' + json.dumps(v), file=sys.stderr)
-    (logs / 'iso-kill.json').write_text(json.dumps(v, indent=1))
-    if bad:
+             iso=iso, iso_pcm=pcm, iso_size=iso_size or '1280x720', ok=not bad, failures=bad)
+    print(f'ISO {"headroom" if iso_size else "kill"}: ' + json.dumps(v), file=sys.stderr)
+    (logs / f'{leg}.json').write_text(json.dumps(v, indent=1))
+    # The headroom take is evidence for lead item 3 (CPU starvation), never a verdict: the limits stay on the 720p rounds.
+    if bad and not iso_size:
         raise cc.fail('; '.join(bad))
     return v
 
@@ -2209,6 +2230,12 @@ def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dic
         bg = dict(bg or {}, iso_kill=iso_kill_round(device, receiver, logs, work))
     except es.Fail as exc:
         failures.append(f'ISO kill: {exc}')
+    try:
+        # Lead item 3: the same take at a small size. Sound holes and iso_encode gone here, present at 720p:
+        # the software encoder starved the CPU. Reported only.
+        bg = dict(bg or {}, iso_headroom=iso_kill_round(device, receiver, logs, work, iso_size=ISO_HEADROOM_SIZE))
+    except es.Fail as exc:
+        print(f'ISO headroom (reported only): {exc}', file=sys.stderr)
     try:
         bg = dict(bg or {}, faults=fault_round(device, receiver, logs))
     except es.Fail as exc:

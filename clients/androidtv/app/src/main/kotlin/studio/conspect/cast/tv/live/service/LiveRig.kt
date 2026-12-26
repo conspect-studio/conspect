@@ -78,6 +78,8 @@ internal class LiveRig(
     private val returnFor: ((onChanged: () -> Unit) -> ReturnLeg?)? = null,
     /** The ISO take for an intent with the ISO on (#1070 (b)); null: this rig records none. */
     private val isoFor: IsoTakeFactory? = null,
+    /** The ISO take's size; null: 1280x720 at the live rate (a lab override proves encoder headroom, lead item 3). */
+    isoConfig: LiveVideoConfig? = null,
 ) : MediaRig {
     /** Opens the store reservation and the recorder for one take; [IsoTake.close] publishes it. */
     internal fun interface IsoTakeFactory {
@@ -119,6 +121,8 @@ internal class LiveRig(
             android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes} written=${take.written} ${take.stats}")
             onIsoStalled?.invoke(); onChanged()
         } else if (!g.stalled && isoProblem == "The ISO is not writing to storage") { isoProblem = null; onChanged() }
+        // Every 5 s: the take's counters, for the emulator rounds that have no instrumentation (iso-kill, headroom).
+        if (++isoTicks % 5 == 0) android.util.Log.i("LiveRig", "iso stats ${take.stats}")
         if (take.soundLost && isoProblem == null) {
             isoProblem = "ISO sound has gaps · the take is kept, marked incomplete"
             android.util.Log.w("LiveRig", "iso sound lost ${take.stats}")
@@ -136,7 +140,8 @@ internal class LiveRig(
      * own (step) size. 1280x720 at [IsoCapacity.VIDEO_BITS] (5 Mb/s, twice live's full rate): the size every Camera2
      * device lists for a YUV stream next to a preview, and what the standalone ISO records. 1080p is a later step.
      */
-    private val isoCfg = LiveVideoConfig(1280, 720, cfg.fps, studio.conspect.cast.tv.iso.IsoCapacity.VIDEO_BITS)
+    private val isoCfg = isoConfig ?: LiveVideoConfig(1280, 720, cfg.fps, studio.conspect.cast.tv.iso.IsoCapacity.VIDEO_BITS)
+    private var isoTicks = 0
     private var returnLeg: ReturnLeg? = null
     /** The return is playing: the screen shows the PiP and "Return on" as active only then. */
     val returnPlaying: Boolean get() = returnLeg?.playing == true

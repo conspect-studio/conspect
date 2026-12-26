@@ -110,6 +110,7 @@ class LiveLabActivity : Activity() {
                 val cfg = JSONObject().put("receiver", i.getStringExtra("receiver")).put("source", i.getStringExtra("source"))
                     .put("token", i.getStringExtra("token")).put("pin", i.getStringExtra("pin"))
                     .put("real", i.getStringExtra("real") == "1").put("iso", i.getStringExtra("iso") == "1")
+                    .put("iso_size", i.getStringExtra("iso_size") ?: "")
                 labFile(this).writeText(cfg.toString())
                 LiveLabInstaller.install(this)
                 val live = LiveIntent("lab", "android-lab", camera = true, mic = true, iso = i.getStringExtra("iso") == "1", returnOn = false,
@@ -201,7 +202,11 @@ class LiveLabInstaller : ContentProvider() {
                     MoqPublisher(leases, MoqTls(listOf(pin)), wantVideo = v, wantAudio = a, videoHint = 640 to 360,
                         audioConfig = asc, quality = null, requestKeyframe = key, applyQuality = {}, onView = onView)
                         .also { publisher = it }
-                }, changed, isoFor = if (cfg.optBoolean("iso")) studio.conspect.cast.tv.live.service.RigIso(context, camId ?: "0") else null)
+                }, changed, isoFor = if (cfg.optBoolean("iso")) studio.conspect.cast.tv.live.service.RigIso(context, camId ?: "0") else null,
+                    // Lead item 3: a small ISO ("WxH") proves or refutes CPU starvation of the software encoder.
+                    isoConfig = Regex("""(\d{3,4})x(\d{3,4})""").matchEntire(cfg.optString("iso_size"))?.let {
+                        LiveVideoConfig(it.groupValues[1].toInt(), it.groupValues[2].toInt(), 30, 1_000_000)
+                    })
                 // One line every 2 s while sending: the emulator check's app-side evidence (no ids, no URLs).
                 val h = Handler(Looper.getMainLooper())
                 val started = SystemClock.elapsedRealtime()

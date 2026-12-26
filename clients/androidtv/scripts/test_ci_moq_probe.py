@@ -1234,3 +1234,18 @@ class PromiseTest(unittest.TestCase):
                      'revoked-early-tap: the screen does not say'):
             self.assertIn(want, bad)
         self.assertEqual([], mp.promise_problems({'skipped': 'x'}))
+
+
+class IsoPcmTest(unittest.TestCase):
+    """Lead item 3: the take's mic counters tell the encoder side (queue full) from the mic side (stamp gaps)."""
+
+    def test_the_last_stats_line_wins(self):
+        log = ('1.0 I LiveRig : iso stats in:10;dropped:0;video_out:9;audio_out:40;file_drops:0;pcm_in:50;pcm_dropped:0;pcm_gap_max_ms:21\n'
+               '2.0 W LiveRig : iso stalled bytes=1 written=1 in:20;dropped:1;video_out:19;audio_out:80;file_drops:0;'
+               'pcm_in:100;pcm_dropped:3;pcm_gap_max_ms:171\n')
+        r = mp.iso_pcm(log)
+        self.assertEqual(dict(pcm_in=100, pcm_dropped=3, pcm_gap_max_ms=171, frames_in=20, frames_dropped=1,
+                              audio_out=80, file_drops=0), r)
+        self.assertIsNone(mp.iso_pcm('nothing here\n'))
+        # An older build without the mic counters: the fields are None, never a guess.
+        self.assertIsNone(mp.iso_pcm('I LiveRig : iso stats in:1;dropped:0\n')['pcm_dropped'])
