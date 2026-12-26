@@ -532,6 +532,10 @@ name = "h3_site"
 required-features = ["moq-transport"]
 
 [[test]]
+name = "moq_ingest"
+required-features = ["moq-transport"]
+
+[[test]]
 name = "h3_chrome_moq"
 required-features = ["moq-browser-integration"]
 
@@ -539,6 +543,11 @@ required-features = ["moq-browser-integration"]
 # The real authority fixture imports the optional native MoQ provider.
 # Its feature-enabled unit tests remain required by the main draft gate.
 name = "abr_authority"
+required-features = ["moq-transport"]
+
+[[example]]
+# Interop probe for third-party MoQ clients (moq-ffi / Android, #1070).
+name = "moq_interop"
 required-features = ["moq-transport"]
 
 [lints]

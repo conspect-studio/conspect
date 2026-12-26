@@ -13302,6 +13302,261 @@
         }
       }
     },
+    "/api/v1/sources/{id}/moq-publish": {
+      "post": {
+        "tags": [
+          "sources"
+        ],
+        "operationId": "moq_publish_open",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The moq source id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Lease: dial `url` once (single-use ticket).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoqPublishLease"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unrecognised credential.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The credential may not publish to this source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a moq source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A different publisher is live.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many unclaimed tickets.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "MoQ ingest unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/sources/{id}/moq-publish/{lease_id}": {
+      "get": {
+        "tags": [
+          "sources"
+        ],
+        "operationId": "moq_publish_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The moq source id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "lease_id",
+            "in": "path",
+            "description": "The lease id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What the engine receives.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoqPublishStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing credential.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not for this source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown lease.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "sources"
+        ],
+        "operationId": "moq_publish_close",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The moq source id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "lease_id",
+            "in": "path",
+            "description": "The lease id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "generation",
+            "in": "query",
+            "description": "The lease generation.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lease ended; its live session is closed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoqPublishRevoked"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing credential.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not for this source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown lease or generation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v1/sources/{id}/network": {
       "post": {
         "tags": [
@@ -23415,6 +23670,212 @@
           }
         }
       },
+      "MoqPublishLease": {
+        "type": "object",
+        "description": "The lease a publisher dials. Secret-bearing (`url`), so not `Debug`.",
+        "required": [
+          "lease_id",
+          "generation",
+          "url",
+          "broadcast",
+          "protocol",
+          "tracks",
+          "ticket_expires_in_ms",
+          "expires_at",
+          "expires_in_ms"
+        ],
+        "properties": {
+          "broadcast": {
+            "type": "string",
+            "description": "The broadcast path to publish: the source id."
+          },
+          "expires_at": {
+            "type": "string",
+            "description": "The session cut-off (RFC 3339)."
+          },
+          "expires_in_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Milliseconds until the cut-off.",
+            "minimum": 0
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Per-source generation (required by DELETE).",
+            "minimum": 0
+          },
+          "lease_id": {
+            "type": "string",
+            "description": "Lease identifier (status / DELETE path segment)."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "The `MoQ` protocol the endpoint speaks."
+          },
+          "ticket_expires_in_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Milliseconds the ticket stays claimable.",
+            "minimum": 0
+          },
+          "tracks": {
+            "$ref": "#/components/schemas/MoqPublishTracks",
+            "description": "What may be published."
+          },
+          "url": {
+            "type": "string",
+            "description": "Dial exactly this URL: WebTransport, `reconnect = false`. Carries the\nsingle-use ticket; never log it."
+          }
+        }
+      },
+      "MoqPublishReceiving": {
+        "type": "object",
+        "description": "Per-kind media confirmation.",
+        "required": [
+          "video",
+          "audio"
+        ],
+        "properties": {
+          "audio": {
+            "type": "boolean",
+            "description": "Audio decoded within the last 2 s."
+          },
+          "video": {
+            "type": "boolean",
+            "description": "Video decoded within the last 2 s."
+          }
+        }
+      },
+      "MoqPublishRevoked": {
+        "type": "object",
+        "description": "DELETE acknowledgement.",
+        "required": [
+          "lease_id",
+          "generation",
+          "revoked"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Generation.",
+            "minimum": 0
+          },
+          "lease_id": {
+            "type": "string",
+            "description": "Lease identifier."
+          },
+          "revoked": {
+            "type": "boolean",
+            "description": "Always `true`: the live session's fence fired."
+          }
+        }
+      },
+      "MoqPublishStatus": {
+        "type": "object",
+        "description": "What the engine is receiving from the publisher.",
+        "required": [
+          "lease_id",
+          "generation",
+          "state",
+          "receiving",
+          "decoded_keyframe",
+          "dropped_units",
+          "tally"
+        ],
+        "properties": {
+          "decoded_keyframe": {
+            "type": "boolean",
+            "description": "At least one keyframe decoded this session."
+          },
+          "degraded": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The latest runtime degradation in the last 5 s, while live: media was\ndropped and resynced at the next keyframe, the session kept\n(`frame_too_large` | `resolution_too_high` | `frame_rate_too_high` |\n`decode_error` | `overflow` | `timestamp_jump`)."
+          },
+          "dropped_units": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Units the bounded ingest ring dropped.",
+            "minimum": 0
+          },
+          "end_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Waits for a person: `taken_over` | `operator_ended` | `member_removed` |\n`engine_unlinked`. Retry: `closed` | `superseded` (own redial) |\n`stopped` (own DELETE) | `revoked` | `expired` (ticket never used) |\n`refused` | `shutdown`."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Generation.",
+            "minimum": 0
+          },
+          "last_media_ms_ago": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Milliseconds since the last decoded unit.",
+            "minimum": 0
+          },
+          "lease_id": {
+            "type": "string",
+            "description": "Lease identifier."
+          },
+          "receiving": {
+            "$ref": "#/components/schemas/MoqPublishReceiving",
+            "description": "Kinds decoded within the last 2 s."
+          },
+          "refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The policy refusal, when `end_reason` is `refused`."
+          },
+          "reserved_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Once ended without an explicit stop: milliseconds the source stays\nreserved for this publisher to redial (`null` otherwise).",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`waiting` | `connected` | `receiving` | `ended`."
+          },
+          "tally": {
+            "type": "string",
+            "description": "Per-source tally (`unknown` until the engine reports it)."
+          }
+        }
+      },
+      "MoqPublishTracks": {
+        "type": "object",
+        "description": "Granted kinds.",
+        "required": [
+          "camera",
+          "mic"
+        ],
+        "properties": {
+          "camera": {
+            "type": "boolean",
+            "description": "One H.264 video rendition."
+          },
+          "mic": {
+            "type": "boolean",
+            "description": "One Opus or AAC-LC audio rendition."
+          }
+        }
+      },
       "MoqRevoked": {
         "type": "object",
         "description": "Acknowledges a synchronous stop-enqueue fence, not transport shutdown.",
@@ -29809,6 +30270,58 @@
               "url": {
                 "type": "string",
                 "description": "Source URL."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "WHIP ingest (RFC 9725) contribution source; the endpoint is\n`POST /api/v1/whip/{id}`, derived from the source id.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "audio": {
+                "type": "boolean",
+                "description": "Accept the publisher's Opus audio (default `true`)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "webrtc"
+                ]
+              },
+              "token": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Optional per-source publisher bearer token (write-only secret)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Media-over-QUIC ingest contribution source. A publisher leases a\nsingle-use ticket URL from `POST /api/v1/sources/{id}/moq-publish`\n(Bearer credential) and publishes the broadcast named the source id.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "audio": {
+                "type": "boolean",
+                "description": "Ingest the publisher's audio rendition (default `true`)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "moq"
+                ]
+              },
+              "token": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Optional per-source publisher bearer token (write-only secret)."
               }
             }
           },

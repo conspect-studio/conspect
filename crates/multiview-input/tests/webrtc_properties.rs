@@ -60,6 +60,7 @@ fn arb_rtp_frame() -> impl Strategy<Value = RtpFrame> {
                 timestamp,
                 marker,
                 payload,
+                received: None,
             },
         )
 }
@@ -141,6 +142,7 @@ proptest! {
                 timestamp,
                 marker: false,
                 payload: vec![0x78; payload_len],
+                received: None,
             };
             let frame = depack.push(&packet).expect("a valid payload always emits");
             let expect_gap = i > 0 && delta > 1;

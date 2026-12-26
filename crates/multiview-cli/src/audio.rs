@@ -95,6 +95,19 @@ pub(crate) fn new_live_store() -> Arc<AudioStore> {
     ))
 }
 
+/// A store for a live contribution whose sound a
+/// [`LiveAudioPlacer`](multiview_audio::live_place::LiveAudioPlacer) places
+/// ahead of the bus (a `MoQ` phone): a [`timeline`](AudioStore::timeline)
+/// store, so the bus reads it at its own sample clock and a store frame is
+/// an output-timeline frame however late the source joined the bus. Its
+/// pictures are placed on the tick of that frame (`live_av::PictureClock`).
+pub(crate) fn new_placed_store() -> Arc<AudioStore> {
+    Arc::new(AudioStore::timeline(
+        canonical_format(),
+        STORE_CAPACITY_FRAMES,
+    ))
+}
+
 /// A store for a live source running **audio only**. No video stamps a timeline
 /// for a [`timeline`](AudioStore::timeline) store, and that store plays nothing
 /// without an anchor, so this one buffers on its own clock instead.

@@ -296,7 +296,12 @@ pub struct MoqWt {
     runtime: Arc<multiview_moq::provider::Runtime>,
     protocols: [&'static str; 1],
     peers: Option<multiview_moq::provider::PeerHook>,
+    ingest: Option<Arc<multiview_moq::ingest::IngestHub>>,
+    grants: Option<crate::moq_publish::SharedPublishGrants>,
 }
+
+/// The admission token of a `/moq/ingest/{id}` CONNECT.
+struct IngestToken(multiview_moq::ingest::IngestClaim);
 
 impl std::fmt::Debug for MoqWt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -324,8 +329,30 @@ impl MoqWt {
             runtime,
             protocols: [protocol],
             peers,
+            ingest: None,
+            grants: None,
         })
     }
+
+    /// Also admit publishers: a CONNECT to `/moq/ingest/{source_id}?ticket=`
+    /// claims an [`IngestHub`](multiview_moq::ingest::IngestHub) lease ticket.
+    /// `grants` binds account-session publishers so a revoke ends them live.
+    #[must_use]
+    pub fn with_ingest(
+        mut self,
+        hub: Arc<multiview_moq::ingest::IngestHub>,
+        grants: Option<crate::moq_publish::SharedPublishGrants>,
+    ) -> Self {
+        self.ingest = Some(hub);
+        self.grants = grants;
+        self
+    }
+}
+
+/// The source id of an ingest CONNECT path (`/moq/ingest/{id}`), if it is one.
+fn ingest_source(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/moq/ingest/")?.trim_end_matches('/');
+    (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
 impl multiview_h3::WtHandler for MoqWt {
@@ -335,6 +362,44 @@ impl multiview_h3::WtHandler for MoqWt {
         _peer: SocketAddr,
     ) -> Result<multiview_h3::AdmitToken, axum::http::StatusCode> {
         use multiview_moq::provider::ClaimReject;
+        if let Some(source) = ingest_source(req.uri.path()) {
+            use multiview_moq::ingest::IngestClaimReject;
+            let Some(hub) = self.ingest.as_ref() else {
+                return Err(axum::http::StatusCode::NOT_FOUND);
+            };
+            let claim = hub.claim(source, req.uri.query()).map_err(|e| match e {
+                IngestClaimReject::Unauthorized => axum::http::StatusCode::UNAUTHORIZED,
+                IngestClaimReject::Forbidden => axum::http::StatusCode::FORBIDDEN,
+                IngestClaimReject::Conflict => axum::http::StatusCode::CONFLICT,
+                IngestClaimReject::Capacity => axum::http::StatusCode::TOO_MANY_REQUESTS,
+            })?;
+            // An account session's revoke must end the live transport: bind
+            // the closer now, before the 200. A refused bind ends the claim.
+            if let Some(grant_id) = claim.grant_id() {
+                // The leg is named by its lease and probed through the hub:
+                // a leg that ended on its own is dropped by the account
+                // sweep once, without firing.
+                let probe: crate::moq_publish::LegProbe = {
+                    let (hub, source, lease) = (
+                        Arc::clone(hub),
+                        claim.source_id().to_owned(),
+                        claim.lease_id().to_owned(),
+                    );
+                    Arc::new(move || {
+                        hub.status(&source, &lease)
+                            .is_some_and(|s| s.state != multiview_moq::ingest::LeaseState::Ended)
+                    })
+                };
+                let bound = self.grants.as_ref().is_some_and(|g| {
+                    g.bind_leg(grant_id, claim.lease_id(), probe, claim.reasoned_closer())
+                });
+                if !bound {
+                    claim.refuse();
+                    return Err(axum::http::StatusCode::FORBIDDEN);
+                }
+            }
+            return Ok(Box::new(IngestToken(claim)));
+        }
         match self.runtime.claim_ticket(req.uri.query()) {
             Ok(claim) => Ok(Box::new(claim)),
             Err(ClaimReject::Unauthorized) => Err(axum::http::StatusCode::UNAUTHORIZED),
@@ -352,6 +417,20 @@ impl multiview_h3::WtHandler for MoqWt {
     ) -> multiview_h3::BoxFuture<'static, ()> {
         let runtime = Arc::clone(&self.runtime);
         let peers = self.peers.clone();
+        let token = match token.downcast::<IngestToken>() {
+            Ok(ingest) => {
+                let hub = self.ingest.clone();
+                let versions = runtime.session_versions();
+                return Box::pin(async move {
+                    let (Some(hub), Ok(versions)) = (hub, versions) else {
+                        return;
+                    };
+                    session.set_receive_window(multiview_moq::ingest::INGEST_RECEIVE_WINDOW);
+                    hub.serve_webtransport(ingest.0, session, versions).await;
+                });
+            }
+            Err(token) => token,
+        };
         Box::pin(async move {
             let Ok(claim) = token.downcast::<multiview_moq::provider::Claim>() else {
                 return;
@@ -397,6 +476,52 @@ pub fn start_h3(
         .map_err(|_| MoqReject::Unavailable)?;
     let wt = Arc::new(MoqWt::new(Arc::clone(&runtime), None)?);
     Ok((Arc::new(WebTransportProvider::new(runtime, factory)), wt))
+}
+
+/// [`start_h3`] that also admits publishers to `ingest`'s `moq` sources
+/// (`/moq/ingest/{id}`), returning the control-plane wiring for their lease
+/// routes. `tokens` are the sources' static publish tokens.
+///
+/// # Errors
+/// As [`start_h3`].
+pub fn start_h3_with_ingest(
+    endpoint: &str,
+    protocol: &str,
+    factory: Option<Arc<dyn AuthorizedFeedFactory>>,
+    ingest: Arc<multiview_moq::ingest::IngestHub>,
+    tokens: crate::moq_publish::SourceTokens,
+    grants: Option<crate::moq_publish::SharedPublishGrants>,
+) -> Result<H3Ingest, MoqReject> {
+    let factory = factory.ok_or(MoqReject::Unavailable)?;
+    let endpoint = h3_endpoint(endpoint)?;
+    let runtime = multiview_moq::provider::Runtime::external(endpoint.clone(), protocol)
+        .map_err(|_| MoqReject::Unavailable)?;
+    let wt =
+        Arc::new(MoqWt::new(Arc::clone(&runtime), None)?.with_ingest(Arc::clone(&ingest), grants));
+    let wiring = crate::moq_publish::MoqIngest::new(ingest, &endpoint, protocol, tokens);
+    Ok(H3Ingest {
+        provider: Arc::new(WebTransportProvider::new(runtime, factory)),
+        wt,
+        wiring,
+    })
+}
+
+/// What [`start_h3_with_ingest`] starts.
+pub struct H3Ingest {
+    /// The viewer `MoQ` provider (as [`start_h3`]).
+    pub provider: Arc<dyn crate::moq::MoqProvider>,
+    /// The endpoint's WebTransport handler (viewers and publishers).
+    pub wt: Arc<MoqWt>,
+    /// The control-plane wiring for the lease routes.
+    pub wiring: crate::moq_publish::MoqIngest,
+}
+
+impl std::fmt::Debug for H3Ingest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("H3Ingest")
+            .field("wiring", &self.wiring)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Start only with an actual authorized shared-rendition factory.

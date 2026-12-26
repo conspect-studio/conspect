@@ -51,6 +51,7 @@ fn idr_packet(seq: u16, ts: u32) -> ReceivedRtp {
         marker: true,
         ssrc: 0x1111,
         payload,
+        received: None,
     }
 }
 
@@ -63,6 +64,7 @@ fn opus_packet(seq: u16, ts: u32) -> ReceivedRtp {
         marker: false,
         ssrc: 0x2222,
         payload: vec![0xFC, 0x01, 0x02, 0x03],
+        received: None,
     }
 }
 
@@ -130,6 +132,7 @@ fn delta_before_keyframe_is_gated_off() {
             p.extend(std::iter::repeat_n(0xAB, 32));
             p
         },
+        received: None,
     });
     let pubr = publisher(ring.clone());
     let session = pubr.negotiated_session();

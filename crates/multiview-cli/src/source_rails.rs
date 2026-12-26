@@ -216,7 +216,7 @@ pub fn kind_has_video(kind: &SourceKind) -> bool {
 /// the video rail.
 #[must_use]
 pub fn kind_audio_rides_video(kind: &SourceKind) -> bool {
-    matches!(kind, SourceKind::Webrtc { .. })
+    matches!(kind, SourceKind::Webrtc { .. } | SourceKind::Moq { .. })
 }
 
 /// Starts one rail. Implemented by the pipeline, faked in tests.

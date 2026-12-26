@@ -47,6 +47,8 @@ pub mod logs;
 pub mod media_players;
 pub mod mesh;
 pub mod moq;
+#[cfg(feature = "moq-transport")]
+pub mod moq_publish;
 pub mod output_routing;
 pub mod outputs;
 pub mod overlays;
@@ -1763,7 +1765,18 @@ fn health_router() -> Router<AppState> {
 /// routes, which are wired by [`crate::router()`]).
 #[allow(clippy::too_many_lines)] // One `.route()` line per endpoint; splitting it loses the single at-a-glance map.
 pub fn api_router() -> Router<AppState> {
-    Router::new()
+    let router = Router::new();
+    // `MoQ` ingest leases (docs/architecture/moq-ingest.md): their own Bearer
+    // resolution (account session → Write API key → source token), so not
+    // Principal-extracted. Native publishers only: no CORS.
+    #[cfg(feature = "moq-transport")]
+    let router = router
+        .route("/sources/{id}/moq-publish", post(moq_publish::open))
+        .route(
+            "/sources/{id}/moq-publish/{lease_id}",
+            get(moq_publish::status).delete(moq_publish::close),
+        );
+    router
         .route("/cloudflare/credentials", post(cloudflare::save))
         .route("/cloudflare/{action}", post(cloudflare::execute))
         .merge(resource_router())

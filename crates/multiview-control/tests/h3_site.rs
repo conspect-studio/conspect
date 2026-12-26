@@ -503,3 +503,86 @@ async fn moq_without_a_protocol_offer_negotiates_in_the_setup() {
     assert!(!fence.revocation().is_revoked());
     endpoint.shutdown().await;
 }
+
+/// A revoked viewer reads the session close code, not a bare local close:
+/// the transport session is closed with the code before moq resets its
+/// streams (a viewer acting on a reset closes its side first and never
+/// reads the code). Repeated: the race was one in a few.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_viewer_reads_the_close_code() {
+    let runtime = Runtime::external("https://localhost/moq".into(), "moq-transport-16").unwrap();
+    let wt: Arc<dyn WtHandler> = Arc::new(MoqWt::new(Arc::clone(&runtime), None).unwrap());
+    let (_signal, watch) = tokio::sync::watch::channel(false);
+    let (endpoint, addr) = endpoint(Arc::new(H3Site::new(router(), watch)), Some(wt)).await;
+    let quic_endpoint = noq::Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
+    quic_endpoint
+        .set_default_client_config(client::insecure_client_config(provider(), b"h3").unwrap());
+    let mut bare = Vec::new();
+    for round in 0..20 {
+        let (url, fence, _keep) = admit_lease(&runtime);
+        let query = url.split_once('?').unwrap().1.to_owned();
+        let connection =
+            tokio::time::timeout(TIMEOUT, quic_endpoint.connect(addr, "localhost").unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+        let target: url::Url = format!("https://localhost:{}/moq/?{query}", addr.port())
+            .parse()
+            .unwrap();
+        let session = tokio::time::timeout(
+            TIMEOUT,
+            web_transport_moq::Session::connect(connection, target),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let watcher = session.clone();
+        let sub_origin = moq_tokio::origin::spawn();
+        let consumer = sub_origin.consume();
+        let mut announcements = consumer.announced();
+        let (_moq, driver) = tokio::time::timeout(
+            TIMEOUT,
+            moq_net::Client::new()
+                .with_versions(vec!["moq-transport-14".parse().unwrap()].into())
+                .with_subscriber(sub_origin)
+                .connect(
+                    tokio::time::Instant::now().into_std(),
+                    moq_tokio::transport::Session::new(session),
+                ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::spawn(moq_net::time::run(driver));
+        tokio::time::timeout(TIMEOUT, announcements.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let remote = tokio::time::timeout(TIMEOUT, consumer.request_broadcast("media"))
+            .await
+            .unwrap()
+            .unwrap();
+        // Open streams to reset: a live subscription.
+        let mut sub = remote
+            .track("catalog.json")
+            .unwrap()
+            .subscribe(None)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(TIMEOUT, sub.recv_group()).await;
+        fence.revoke();
+        let err = tokio::time::timeout(TIMEOUT, watcher.closed())
+            .await
+            .expect("the revoked session closed");
+        if !matches!(
+            &err,
+            web_transport_moq::SessionError::WebTransportError(
+                web_transport_moq::WebTransportError::Closed(..)
+            )
+        ) {
+            bare.push(format!("round {round}: {err}"));
+        }
+    }
+    assert!(bare.is_empty(), "bare closes: {bare:?}");
+    endpoint.shutdown().await;
+}

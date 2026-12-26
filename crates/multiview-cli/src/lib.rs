@@ -297,6 +297,11 @@ mod binding_delivery;
 pub mod cast_output;
 /// Bounded process exit after a fatal fault or a stop signal (#309).
 pub mod exit_watchdog;
+/// The `MoQ` ingest drive loop (docs/architecture/moq-ingest.md).
+#[cfg(any(feature = "moq-output", feature = "webrtc-native"))]
+pub mod live_av;
+#[cfg(feature = "moq-output")]
+pub mod moq_ingest;
 /// Existing encoded output conversion and authorized MoQ family adapter.
 #[cfg(feature = "moq-output")]
 pub mod moq_outputs;
@@ -474,6 +479,8 @@ pub mod routing_aux;
 /// Subtitle slots on outputs (slice F #345): the off-clock cue sampler that
 /// fills HLS WebVTT renditions from each slot's patched source.
 pub mod subtitle_slots;
+/// Upright, contained placement of a contributed (phone) picture in its tile.
+pub mod upright_fit;
 
 /// The shared monitor wall (ADR-0103): one composed, once-encoded MoQ stream.
 #[cfg(feature = "moq-output")]

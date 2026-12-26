@@ -1877,6 +1877,12 @@ segment_ms = 1000
             load_source: Box::new(CountingLoadSource {
                 polls: std::sync::Arc::clone(&polls),
             }),
+            #[cfg(feature = "moq-output")]
+            moq_ingest: std::sync::Arc::new(multiview_moq::ingest::IngestHub::new(
+                std::collections::HashMap::new(),
+            )),
+            #[cfg(feature = "webrtc-native")]
+            webrtc_registry: crate::webrtc_ingest::WhipRegistry::new(),
         };
 
         let (placement, slot) = spawner.decode_placement_for("live1");
@@ -1996,6 +2002,12 @@ segment_ms = 1000
             load_source: Box::new(CountingLoadSource {
                 polls: std::sync::Arc::clone(&polls),
             }),
+            #[cfg(feature = "moq-output")]
+            moq_ingest: std::sync::Arc::new(multiview_moq::ingest::IngestHub::new(
+                std::collections::HashMap::new(),
+            )),
+            #[cfg(feature = "webrtc-native")]
+            webrtc_registry: crate::webrtc_ingest::WhipRegistry::new(),
         };
 
         let source: multiview_config::Source = serde_json::from_value(serde_json::json!({
@@ -2905,6 +2917,11 @@ pub struct Pipeline {
     /// under `webrtc-native`.
     #[cfg(feature = "webrtc-native")]
     webrtc_registry: crate::webrtc_ingest::WhipRegistry,
+    /// The `MoQ` ingest hub (docs/architecture/moq-ingest.md): one per run,
+    /// holding every `moq` source's leases and live publisher. The run wiring
+    /// hands it to the front door's `MoqWt` and the control plane.
+    #[cfg(feature = "moq-output")]
+    moq_ingest: Arc<multiview_moq::ingest::IngestHub>,
     /// The shared WebRTC **output** egress rendezvous (ADR-0049): one
     /// [`EgressFeed`](multiview_webrtc::egress::EgressFeed) per `webrtc`/`whip_push`
     /// output, fed the encode-once program AUs by that output's
@@ -3313,6 +3330,13 @@ struct IngestPlan {
     /// off / not a webrtc source. Only under `webrtc-native`.
     #[cfg(feature = "webrtc-native")]
     webrtc_audio_store: Option<Arc<multiview_audio::store::AudioStore>>,
+    /// The `MoQ` ingest hub a `moq` source's [`drive_moq`] takes its publisher
+    /// from (docs/architecture/moq-ingest.md). `None` for other kinds.
+    #[cfg(feature = "moq-output")]
+    moq_ingest: Option<Arc<multiview_moq::ingest::IngestHub>>,
+    /// The `AudioStore` a `moq` source's decoded mic audio is published into.
+    #[cfg(feature = "moq-output")]
+    moq_audio_store: Option<Arc<multiview_audio::store::AudioStore>>,
     /// The `[system.ndi] accept_license` flag for this run (ADR-0008 §7.5),
     /// stamped from `config.system` in [`Pipeline::build`]. Defaults to `false`
     /// (declined): an NDI source is refused (`ndi_unlicensed`) and never starts
@@ -4037,9 +4061,45 @@ impl Pipeline {
             if let SourceLocation::Webrtc { audio } = &plan.location {
                 plan.webrtc_registry = Some(webrtc_registry.clone());
                 if *audio {
-                    let store = crate::audio::new_store();
+                    let store = crate::audio::new_placed_store();
                     audio_stores.insert(plan.id.clone(), Arc::clone(&store));
                     plan.webrtc_audio_store = Some(store);
+                }
+            }
+        }
+
+        // `MoQ` ingest (docs/architecture/moq-ingest.md): one hub over every
+        // `moq` source; each plan gets it (and, accepting audio, a fresh store
+        // that joins the program bus below).
+        #[cfg(feature = "moq-output")]
+        let moq_ingest = {
+            let policies = config
+                .sources
+                .iter()
+                .filter_map(|source| match &source.kind {
+                    SourceKind::Moq { audio, .. } => Some((
+                        source.id.clone(),
+                        multiview_moq::ingest::SourcePolicy { audio: *audio },
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let hub = Arc::new(multiview_moq::ingest::IngestHub::new(policies));
+            for source in &config.sources {
+                if let Some(lead_ms) = source.kind.moq_lead_ms() {
+                    hub.set_lead(&source.id, Duration::from_millis(u64::from(lead_ms)));
+                }
+            }
+            hub
+        };
+        #[cfg(feature = "moq-output")]
+        for plan in &mut ingest_plans {
+            if let SourceLocation::Moq { audio } = &plan.location {
+                plan.moq_ingest = Some(Arc::clone(&moq_ingest));
+                if *audio {
+                    let store = crate::audio::new_placed_store();
+                    audio_stores.insert(plan.id.clone(), Arc::clone(&store));
+                    plan.moq_audio_store = Some(store);
                 }
             }
         }
@@ -4478,6 +4538,8 @@ impl Pipeline {
             booted_players: Arc::new(booted_players),
             #[cfg(feature = "webrtc-native")]
             webrtc_registry,
+            #[cfg(feature = "moq-output")]
+            moq_ingest,
             #[cfg(feature = "webrtc-native")]
             egress_registry,
             #[cfg(feature = "webrtc-native")]
@@ -5425,6 +5487,10 @@ impl Pipeline {
             island: Arc::clone(&self.live_island),
             #[cfg(feature = "gpu")]
             load_source: crate::system_metrics::default_load_source(),
+            #[cfg(feature = "moq-output")]
+            moq_ingest: Arc::clone(&self.moq_ingest),
+            #[cfg(feature = "webrtc-native")]
+            webrtc_registry: self.webrtc_registry.clone(),
         }
     }
 
@@ -5449,6 +5515,13 @@ impl Pipeline {
     #[must_use]
     pub fn webrtc_registry(&self) -> crate::webrtc_ingest::WhipRegistry {
         self.webrtc_registry.clone()
+    }
+
+    /// The `MoQ` ingest hub for the front door and the control plane.
+    #[cfg(feature = "moq-output")]
+    #[must_use]
+    pub fn moq_ingest(&self) -> Arc<multiview_moq::ingest::IngestHub> {
+        Arc::clone(&self.moq_ingest)
     }
 
     /// The shared WebRTC **output** egress rendezvous (ADR-0049). The run wiring
@@ -6243,6 +6316,12 @@ impl Pipeline {
     /// run starts (nothing is created here).
     pub fn set_state_dir(&mut self, state_dir: &Path) {
         self.switcher_state_dir = Some(state_dir.to_path_buf());
+        // MoQ ingest reservations survive an engine restart: a publisher that
+        // was live keeps its source and may redial within the grace period.
+        // Also with no `moq` source at boot: one may be added live.
+        #[cfg(feature = "moq-output")]
+        self.moq_ingest
+            .set_reservation_file(state_dir.join("moq-ingest-reservations.json"));
         for output in &mut self.outputs {
             if let RunnableOutput::Cast {
                 id,
@@ -14115,6 +14194,15 @@ struct LiveIngestSpawner {
     /// (NVML in production; injectable for the placement-consult tests).
     #[cfg(feature = "gpu")]
     load_source: Box<dyn multiview_hal::LoadSource + Send + Sync>,
+    /// The run's `MoQ` ingest hub: a live add/edit/remove of a `moq` source
+    /// updates its definition (policy + token, one swap) at once, so a phone
+    /// can publish before the source is routed.
+    #[cfg(feature = "moq-output")]
+    moq_ingest: Arc<multiview_moq::ingest::IngestHub>,
+    /// The run's WHIP publisher rendezvous, stamped on a live-planned
+    /// `webrtc` source exactly as boot stamps it.
+    #[cfg(feature = "webrtc-native")]
+    webrtc_registry: crate::webrtc_ingest::WhipRegistry,
 }
 
 #[cfg(feature = "overlay")]
@@ -14150,6 +14238,7 @@ impl LiveIngestSpawner {
 
 impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
     fn catalogue(&self, spawn: &crate::live_sources::SourceSpawn) -> bool {
+        self.define_moq(&spawn.source);
         let Some((catalogue, manager)) = &self.demand else {
             return false;
         };
@@ -14236,6 +14325,9 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
     }
 
     fn update_policy(&self, spawn: &crate::live_sources::SourceSpawn) -> bool {
+        // A token is not media: a token-only edit lands here and keeps the
+        // running session; the hub takes the new definition either way.
+        self.define_moq(&spawn.source);
         let Some((catalogue, manager)) = &self.demand else {
             return false;
         };
@@ -14261,6 +14353,7 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
         registry: &crate::live_sources::StopRegistry,
     ) -> Option<crate::live_sources::SpawnedProducer> {
         let crate::live_sources::SourceSpawn { source, store } = spawn;
+        self.define_moq(&source);
         let audio = self.audio_route.load();
         // The hub has stopped both old rails before this same-id edit. Do not
         // let the replacement audio decode place B against A's video anchor
@@ -14271,7 +14364,13 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
             .load()
             .map_or(0, |anchor| anchor.generation);
         let produced = self.spawn_video(&source, store, registry, lifecycle, None);
-        if let Some(handle) = audio {
+        // A push kind's audio rides its video receive: `spawn_video` joined
+        // its store to the bus already.
+        let rides_video = (cfg!(feature = "moq-output")
+            && matches!(source.kind, SourceKind::Moq { .. }))
+            || (cfg!(feature = "webrtc-native")
+                && matches!(source.kind, SourceKind::Webrtc { .. }));
+        if let Some(handle) = audio.filter(|_| !rides_video) {
             let audio_store = produced.as_ref().and_then(|p| {
                 spawn_live_audio(&source, &p.stop, registry, lifecycle, anchor_floor)
             });
@@ -14300,6 +14399,9 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
     }
 
     fn source_removed(&self, id: &str) {
+        // Config removal (never routing): a moq session ends source_removed.
+        #[cfg(feature = "moq-output")]
+        self.moq_ingest.remove_source(id);
         #[cfg(feature = "overlay")]
         crate::caption_status::forget(id);
         #[cfg(feature = "youtube")]
@@ -14383,6 +14485,40 @@ fn spawn_live_audio(
 }
 
 impl LiveIngestSpawner {
+    /// Hand a live source definition to the `MoQ` ingest hub: a `moq` source
+    /// is (re)defined with its policy and token in one swap; any other kind
+    /// under that id is not a `moq` source (an edit away from `moq` ends a
+    /// session as `source_removed`).
+    #[cfg(feature = "moq-output")]
+    fn define_moq(&self, source: &Source) {
+        if let SourceKind::Moq {
+            token,
+            audio,
+            lead_ms,
+        } = &source.kind
+        {
+            let policy = multiview_moq::ingest::SourcePolicy { audio: *audio };
+            // Before the definition: a session the new definition admits
+            // starts on the new lead.
+            self.moq_ingest
+                .set_lead(&source.id, Duration::from_millis(u64::from(*lead_ms)));
+            if self
+                .moq_ingest
+                .set_source(&source.id, policy, token.as_deref())
+                .is_err()
+            {
+                // Config validation refuses an empty token first.
+                tracing::warn!(source = %source.id, "moq source definition refused; the previous one stays");
+            }
+        } else if self.moq_ingest.policy(&source.id).is_some() {
+            self.moq_ingest.remove_source(&source.id);
+        }
+    }
+
+    #[cfg(not(feature = "moq-output"))]
+    #[allow(clippy::unused_self)]
+    fn define_moq(&self, _source: &Source) {}
+
     /// The video half of [`crate::live_sources::IngestSpawner::spawn`].
     #[allow(clippy::too_many_lines)]
     // reason: live caption setup shares source planning but runs only on the hub worker.
@@ -14431,6 +14567,31 @@ impl LiveIngestSpawner {
         plan.output_origin = Arc::clone(&self.output_origin);
         plan.display = decode_follows_layout(&source.kind).then(|| self.display.clone());
         plan.lifecycle = lifecycle;
+        #[cfg(feature = "webrtc-native")]
+        if let SourceLocation::Webrtc { audio } = &plan.location {
+            // The boot stamping's live twin (item 7).
+            plan.webrtc_registry = Some(self.webrtc_registry.clone());
+            if let Some(route) = self.audio_route.load().filter(|_| *audio) {
+                let store = crate::audio::new_placed_store();
+                route.allow_unrouted_unity(&source.id);
+                if route.set_source_audio(&source.id, Some(Arc::clone(&store))) {
+                    plan.webrtc_audio_store = Some(store);
+                }
+            }
+        }
+        #[cfg(feature = "moq-output")]
+        if let SourceLocation::Moq { audio } = &plan.location {
+            // The boot stamping's live twin: the hub, and (accepting audio,
+            // on a run with a program bus) a fresh store joined to the bus.
+            plan.moq_ingest = Some(Arc::clone(&self.moq_ingest));
+            if let Some(route) = self.audio_route.load().filter(|_| *audio) {
+                let store = crate::audio::new_placed_store();
+                route.allow_unrouted_unity(&source.id);
+                if route.set_source_audio(&source.id, Some(Arc::clone(&store))) {
+                    plan.moq_audio_store = Some(store);
+                }
+            }
+        }
         plan.source_events = source_events_enabled(&source)
             .then(|| self.source_events.activate(&source.id, lifecycle))
             .flatten();
@@ -18214,6 +18375,7 @@ fn decode_follows_layout(kind: &SourceKind) -> bool {
             | SourceKind::GraphicsChannel { .. }
             | SourceKind::Ndi { .. }
             | SourceKind::Webrtc { .. }
+            | SourceKind::Moq { .. }
     )
 }
 
@@ -18454,6 +18616,17 @@ fn ingest_plan_for(
                     .to_owned(),
             });
         }
+        // A `MoQ` ingest source (docs/architecture/moq-ingest.md): a publisher
+        // pushes to the front door, so `live` and nothing to dial.
+        #[cfg(feature = "moq-output")]
+        SourceKind::Moq { audio, .. } => (SourceLocation::Moq { audio: *audio }, true),
+        #[cfg(not(feature = "moq-output"))]
+        SourceKind::Moq { .. } => {
+            return Err(PipelineError::Ingest {
+                id: source.id.clone(),
+                reason: "MoQ ingest requires the `moq-output` feature (off by default)".to_owned(),
+            });
+        }
         // ADR-M012: a media-player source never opens anything; the build
         // aliases it to its player's store (`bind_media_player_sources`) and the
         // control drain does the same live. Reaching here is a wiring bug.
@@ -18517,6 +18690,10 @@ fn ingest_plan_for(
         webrtc_registry: None,
         #[cfg(feature = "webrtc-native")]
         webrtc_audio_store: None,
+        #[cfg(feature = "moq-output")]
+        moq_ingest: None,
+        #[cfg(feature = "moq-output")]
+        moq_audio_store: None,
         // Declined by default; the NDI license acceptance (ADR-0008 §7.5) is
         // stamped from `config.system` after build (like `cuda_ordinal`), so an
         // NDI source is refused (`ndi_unlicensed`) until the operator accepts.
@@ -18931,6 +19108,10 @@ fn build_media_player_boot_with_state(
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -19401,6 +19582,13 @@ fn open_device_bounded_with<T: Send + 'static>(
 
 /// Where a source's media lives.
 enum SourceLocation {
+    /// A `MoQ` ingest source (docs/architecture/moq-ingest.md): a publisher
+    /// pushes to the front door; nothing to dial.
+    #[cfg(feature = "moq-output")]
+    Moq {
+        /// Accept the publisher's audio.
+        audio: bool,
+    },
     /// A local filesystem path.
     Path(PathBuf),
     /// A libav-openable URL (rtsp/hls/ts/srt/rtmp).
@@ -19600,6 +19788,8 @@ fn ingest_open_options(location: &SourceLocation) -> ffmpeg::Dictionary<'static>
         // loop decodes per-packet), so it gets no libav open options.
         #[cfg(feature = "webrtc-native")]
         SourceLocation::Webrtc { .. } => false,
+        #[cfg(feature = "moq-output")]
+        SourceLocation::Moq { .. } => false,
         SourceLocation::Path(_) | SourceLocation::Synthetic(_) | SourceLocation::Device { .. } => {
             false
         }
@@ -19666,6 +19856,8 @@ fn is_hls_location(location: &SourceLocation) -> bool {
         // WHIP ingest opens no libav input, so it is never an HLS master.
         #[cfg(feature = "webrtc-native")]
         SourceLocation::Webrtc { .. } => return false,
+        #[cfg(feature = "moq-output")]
+        SourceLocation::Moq { .. } => return false,
         SourceLocation::Synthetic(_) | SourceLocation::Device { .. } => return false,
     };
     // An `.m3u8` (with or without a query string) is an HLS playlist.
@@ -21428,6 +21620,26 @@ fn ingest_loop(plan: &IngestPlan, stop: &Arc<AtomicBool>) {
         drive_webrtc(plan, *audio, stop);
         return;
     }
+    // `MoQ` ingest: a publisher pushes to the front door; the drive loop takes
+    // it from the hub and decodes its bounded ring (docs/architecture/moq-ingest.md).
+    #[cfg(feature = "moq-output")]
+    if let SourceLocation::Moq { .. } = &plan.location {
+        crate::moq_ingest::drive_moq(
+            &crate::moq_ingest::MoqDrive {
+                id: &plan.id,
+                hub: plan.moq_ingest.as_deref(),
+                audio: plan.moq_audio_store.as_deref(),
+                store: &plan.store,
+                tile_w: plan.tile_w,
+                tile_h: plan.tile_h,
+                cadence: plan.cadence,
+                lifecycle: plan.lifecycle,
+                output_origin: Some(&plan.output_origin),
+            },
+            stop,
+        );
+        return;
+    }
     // NDI ingest is a host-memory receive that bypasses libav: route it to its own
     // supervised drive loop (over `multiview-input`'s runtime-loaded receive seam),
     // not `open_and_stream`. Like every ingest path it only writes the last-good
@@ -21947,30 +22159,44 @@ fn drive_webrtc_producer(
         video_tb,
         plan.cadence,
     );
-    let start = Instant::now();
 
     // Audio: the Opus decoder + the shared ADR-T013 rebaser onto the store's
     // absolute frame index. Built lazily on the first audio unit; only when the
     // source carries an AudioStore (audio = true).
     let mut opus: Option<multiview_ffmpeg::OpusDecoder> = None;
-    let mut rebaser = multiview_input::rtp_audio::RtpAudioRebaser::new(
-        multiview_ffmpeg::OPUS_SAMPLE_RATE,
-        multiview_ffmpeg::OPUS_SAMPLE_RATE,
-    );
+    let mut live_audio = LiveRtpAudio::new(multiview_ffmpeg::OPUS_SAMPLE_RATE);
+    // Pictures wait the lead the sound is placed ahead of the bus (one
+    // implementation with `MoQ`: `live_av::PictureDelay`). Without an audio
+    // store there is no sound to meet: pictures show at once, as before.
+    let mut pictures = crate::live_av::PictureDelay::new();
+    if plan.webrtc_audio_store.is_some() {
+        pictures.set_delay(multiview_audio::live_place::LIVE_LEAD_DURATION);
+    }
+    // Pictures on the output tick their sound plays at (as `MoQ`): video
+    // sender time → audio sender time (arrival mapping, no RTCP SR) → the
+    // placer's bus position → output tick.
+    let mut timing = WebrtcTiming::default();
 
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
-        // Publisher gone (ring closed + drained): end this session.
+        // Publisher gone (ring closed + drained): end this session, showing
+        // the pictures still waiting so the tile holds the last one.
         if ring.is_ended() {
+            pictures.flush(&plan.store, plan.lifecycle);
             return;
         }
+        let next_due = pictures.release(&plan.store, plan.lifecycle);
         let event = match producer.next_event() {
             Ok(Some(event)) => event,
             // Nothing ready this poll: nap briefly and re-check (never spin).
             Ok(None) => {
-                sleep_interruptible(Duration::from_millis(5), stop);
+                let idle = Duration::from_millis(5);
+                let wait = next_due.map_or(idle, |due| {
+                    due.saturating_duration_since(Instant::now()).min(idle)
+                });
+                sleep_interruptible(wait, stop);
                 continue;
             }
             Err(err) => {
@@ -21993,6 +22219,7 @@ fn drive_webrtc_producer(
                 if unit.discontinuity {
                     normalizer.mark_discontinuity();
                 }
+                timing.video_arrived(&unit);
                 // Feed the access unit; a structurally-corrupt AU is a recoverable
                 // condition — log (rate-limited by the libav bridge) and ride
                 // last-good (inv #2).
@@ -22000,7 +22227,17 @@ fn drive_webrtc_producer(
                     tracing::debug!(source = %plan.id, error = %err, "h264 push dropped an access unit");
                     continue;
                 }
-                publish_webrtc_video(plan, dec, &mut to_tile, &mut normalizer, tag, start, stop);
+                publish_webrtc_video(
+                    plan,
+                    dec,
+                    &mut to_tile,
+                    &mut normalizer,
+                    tag,
+                    &mut pictures,
+                    stop,
+                    &mut timing,
+                    &mut live_audio,
+                );
             }
             MediaEvent::AudioFrame(unit) => {
                 let Some(store) = plan.webrtc_audio_store.as_ref() else {
@@ -22021,7 +22258,7 @@ fn drive_webrtc_producer(
                         }
                     }
                 };
-                publish_webrtc_audio(plan, &unit, dec, &mut rebaser, store);
+                publish_webrtc_audio(&plan.id, &unit, dec, &mut live_audio, store, &mut timing);
             }
             // `MediaEvent` is `#[non_exhaustive]`: a future media kind we do not
             // decode is sampled away (never an error, never a stall — inv #1/#2).
@@ -22033,14 +22270,17 @@ fn drive_webrtc_producer(
 /// Drain the H.264 decoder, scaling + normalizing each decoded NV12 frame and
 /// publishing it into the last-good store. Never paces the engine.
 #[cfg(feature = "webrtc-native")]
+#[allow(clippy::too_many_arguments)] // reason: the decode thread's per-source state, borrowed apart.
 fn publish_webrtc_video(
     plan: &IngestPlan,
     decoder: &mut multiview_ffmpeg::H264PacketDecoder,
     to_tile: &mut TileScaler,
     normalizer: &mut multiview_input::normalize::PtsNormalizer,
     tag: multiview_core::color::ColorInfo,
-    start: Instant,
+    pictures: &mut crate::live_av::PictureDelay,
     stop: &AtomicBool,
+    timing: &mut WebrtcTiming,
+    live: &mut LiveRtpAudio,
 ) {
     loop {
         if stop.load(Ordering::Acquire) {
@@ -22061,18 +22301,18 @@ fn publish_webrtc_video(
                     picture.raw_pts,
                     picture.meta.pts,
                 );
-                // Stamp publish with the source-relative instant; the OUTPUT clock
-                // paces emission, never this stamp (inputs are sampled, inv #1).
-                let _ = start;
-                plan.store.publish_arc_with_source_time(
-                    Arc::new(image),
-                    pts,
-                    Some(multiview_framestore::tile::SourceFrameTime {
-                        event_clock: None,
-                        pts,
-                        generation: plan.lifecycle,
-                    }),
-                );
+                // Into the delay line, placed on its sound's output tick
+                // (or the lead by wall time before the programme runs); the
+                // OUTPUT clock paces emission, never this stamp (inv #1).
+                let image = Arc::new(image);
+                match timing.place(plan, picture.raw_pts, live) {
+                    Some((due, stamp)) => {
+                        pictures.push_at(&plan.store, plan.lifecycle, image, pts, due, stamp);
+                    }
+                    None => {
+                        pictures.push(&plan.store, plan.lifecycle, image, pts);
+                    }
+                }
             }
             Ok(None) => return, // decoder needs more input.
             Err(err) => {
@@ -22087,23 +22327,24 @@ fn publish_webrtc_video(
 /// `AudioStore` at the rebased absolute frame index (ADR-T013). Never paces.
 #[cfg(feature = "webrtc-native")]
 fn publish_webrtc_audio(
-    plan: &IngestPlan,
+    id: &str,
     unit: &multiview_input::webrtc::route::MediaUnit,
     decoder: &mut multiview_ffmpeg::OpusDecoder,
-    rebaser: &mut multiview_input::rtp_audio::RtpAudioRebaser,
+    live: &mut LiveRtpAudio,
     store: &multiview_audio::store::AudioStore,
+    timing: &mut WebrtcTiming,
 ) {
     // The rebaser maps the packet's RTP timestamp to the store's absolute frame.
     // The Opus RTP clock has no SSRC surfaced at this seam, so a single logical
     // stream is assumed (a real SSRC change re-anchors via the discontinuity
     // flag the depacketizer raises).
     let raw_ts = u32::try_from(unit.raw_pts.unwrap_or(0) & i64::from(u32::MAX)).unwrap_or(0);
-    let anchor = rebaser.rebase(raw_ts, 0, unit.discontinuity);
+    let (mut frame, mut new_leg) = live.timeline(raw_ts, 0, unit.discontinuity);
+    timing.audio_arrived(frame, new_leg, unit.received);
     if let Err(err) = decoder.push(&unit.data, unit.raw_pts) {
-        tracing::debug!(source = %plan.id, error = %err, "opus push dropped a frame");
+        tracing::debug!(source = %id, error = %err, "opus push dropped a frame");
         return;
     }
-    let mut frame = anchor.store_frame;
     loop {
         match decoder.receive_block() {
             Ok(Some(samples)) => {
@@ -22111,18 +22352,216 @@ fn publish_webrtc_audio(
                     continue;
                 };
                 let frames = i64::try_from(block.frame_count()).unwrap_or(0);
-                if let Err(err) = store.publish_at(frame, &block) {
-                    tracing::debug!(source = %plan.id, error = %err, "webrtc audio publish rejected");
+                if let Err(err) = live.place(store, frame, &block, new_leg) {
+                    tracing::debug!(source = %id, error = %err, "webrtc audio publish rejected");
                     return;
                 }
+                new_leg = false;
                 frame = frame.saturating_add(frames);
             }
             Ok(None) => return,
             Err(err) => {
-                tracing::debug!(source = %plan.id, error = %err, "webrtc audio decode error");
+                tracing::debug!(source = %id, error = %err, "webrtc audio decode error");
                 return;
             }
         }
+    }
+}
+
+/// A live RTP sender's audio onto its store: the [`RtpAudioRebaser`] unwraps
+/// the 32-bit RTP clock into a continuous 48 kHz sender timeline (an SSRC
+/// change or a gap flags `reanchored`), and the [`LiveAudioPlacer`] puts that
+/// timeline ahead of the program bus's read cursor and servoes the sender's
+/// clock (a sender joining after boot is heard; no slips).
+///
+/// [`RtpAudioRebaser`]: multiview_input::rtp_audio::RtpAudioRebaser
+/// [`LiveAudioPlacer`]: multiview_audio::live_place::LiveAudioPlacer
+#[cfg(any(feature = "aes67", feature = "webrtc-native"))]
+pub(crate) struct LiveRtpAudio {
+    rebaser: multiview_input::rtp_audio::RtpAudioRebaser,
+    placer: multiview_audio::live_place::LiveAudioPlacer,
+}
+
+#[cfg(any(feature = "aes67", feature = "webrtc-native"))]
+impl LiveRtpAudio {
+    /// RTP clock `wire_rate` onto a 48 kHz stereo store.
+    pub(crate) fn new(wire_rate: u32) -> Self {
+        use multiview_audio::format::{AudioFormat, ChannelLayout};
+        Self {
+            rebaser: multiview_input::rtp_audio::RtpAudioRebaser::new(wire_rate, 48_000),
+            placer: multiview_audio::live_place::LiveAudioPlacer::new(AudioFormat::new(
+                48_000,
+                ChannelLayout::Stereo,
+            )),
+        }
+    }
+
+    /// The sender-timeline position (48 kHz frames) of an RTP timestamp, and
+    /// whether it starts a new leg.
+    pub(crate) fn timeline(&mut self, rtp: u32, ssrc: u32, discontinuity: bool) -> (i64, bool) {
+        let rebased = self.rebaser.rebase(rtp, ssrc, discontinuity);
+        (rebased.store_frame, rebased.reanchored || discontinuity)
+    }
+
+    /// Place `block`, which starts at sender frame `at` (48 kHz).
+    pub(crate) fn place(
+        &mut self,
+        store: &multiview_audio::store::AudioStore,
+        at: i64,
+        block: &multiview_audio::format::AudioBlock,
+        new_leg: bool,
+    ) -> multiview_audio::Result<()> {
+        let pts_us = at.saturating_mul(1_000) / 48;
+        self.placer.place(store, pts_us, block, new_leg).map(|_| ())
+    }
+}
+
+/// A WHIP session's picture timing: the arrival mapping between its two
+/// RTP clocks ([`crate::live_av::SenderMap`]) and the picture placement
+/// ([`crate::live_av::PictureClock`]). Arrival is when the network packet
+/// was received (str0m's receive instant; for a video access unit, its
+/// last packet), so a decode thread held up by a slow decode never skews
+/// it; without one (a test ring) the decode thread's dequeue time.
+#[cfg(feature = "webrtc-native")]
+#[derive(Debug)]
+struct WebrtcTiming {
+    epoch: Instant,
+    map: crate::live_av::SenderMap,
+    placing: crate::live_av::PictureClock,
+    /// The last arrived video RTP time, unwrapped (90 kHz ticks).
+    video_ticks: Option<i64>,
+}
+
+#[cfg(feature = "webrtc-native")]
+impl Default for WebrtcTiming {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            map: crate::live_av::SenderMap::default(),
+            placing: crate::live_av::PictureClock::default(),
+            video_ticks: None,
+        }
+    }
+}
+
+#[cfg(feature = "webrtc-native")]
+impl WebrtcTiming {
+    fn now_ns(&self) -> i64 {
+        i64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(i64::MAX)
+    }
+
+    /// Arrival (ns since the epoch) of a unit received at `received`.
+    fn arrival_ns(&self, received: Option<Instant>) -> i64 {
+        received.map_or_else(
+            || self.now_ns(),
+            |at| {
+                let since = at.saturating_duration_since(self.epoch).as_nanos();
+                i64::try_from(since).unwrap_or(i64::MAX)
+            },
+        )
+    }
+
+    /// The 90 kHz RTP time `raw` unwrapped next to the last arrival.
+    fn unwrap(&self, raw: i64) -> i64 {
+        const WRAP: i64 = 1 << 32;
+        let raw = raw.rem_euclid(WRAP);
+        self.video_ticks.map_or(raw, |last| {
+            // The signed 32-bit wrapping distance between RTP stamps.
+            let step = (raw - last.rem_euclid(WRAP)).rem_euclid(WRAP);
+            let step = if step >= WRAP / 2 { step - WRAP } else { step };
+            last.saturating_add(step)
+        })
+    }
+
+    fn video_arrived(&mut self, unit: &multiview_input::webrtc::route::MediaUnit) {
+        let Some(raw) = unit.raw_pts else { return };
+        let ticks = self.unwrap(raw);
+        self.video_ticks = Some(ticks);
+        let now = self.arrival_ns(unit.received);
+        // A lost packet (`discontinuity`) is not a restart of the sender's
+        // clock; a real restart shows as a transit jump the map detects.
+        self.map
+            .video(now, ticks.saturating_mul(100_000) / 9, false);
+    }
+
+    fn audio_arrived(&mut self, frame: i64, new_leg: bool, received: Option<Instant>) {
+        let now = self.arrival_ns(received);
+        self.map
+            .audio(now, frame.saturating_mul(1_000_000) / 48, new_leg);
+    }
+
+    /// Where a decoded picture with RTP time `raw` goes (see
+    /// [`crate::live_av::PictureClock`]).
+    fn place(
+        &mut self,
+        plan: &IngestPlan,
+        raw: Option<i64>,
+        live: &mut LiveRtpAudio,
+    ) -> Option<crate::live_av::Placement> {
+        let video_ns = self.unwrap(raw?).saturating_mul(100_000) / 9;
+        let heard = plan.webrtc_audio_store.as_deref().and_then(|store| {
+            let audio_us = self.map.audio_of(video_ns)? / 1_000;
+            let _ = live.placer.follow_bus(store);
+            live.placer
+                .position_of(audio_us)
+                .map(|frame| (frame, store.format().sample_rate()))
+        });
+        let lead = if plan.webrtc_audio_store.is_some() {
+            multiview_audio::live_place::LIVE_LEAD_DURATION
+        } else {
+            Duration::ZERO
+        };
+        let origin = plan.output_origin.load().clone();
+        self.placing.place(
+            video_ns / 1_000,
+            heard,
+            lead,
+            plan.cadence,
+            origin.as_deref(),
+        )
+    }
+}
+
+#[cfg(all(test, feature = "webrtc-native"))]
+mod webrtc_timing_tests {
+    use super::WebrtcTiming;
+    use std::time::{Duration, Instant};
+
+    fn unit(raw: u32, received: Instant) -> multiview_input::webrtc::route::MediaUnit {
+        multiview_input::webrtc::route::MediaUnit {
+            codec: multiview_input::webrtc::Codec::H264,
+            data: Vec::new(),
+            raw_pts: Some(i64::from(raw)),
+            keyframe: true,
+            discontinuity: false,
+            received: Some(received),
+        }
+    }
+
+    /// Arrival is the network receive instant: a decode thread that takes
+    /// every packet of a second at once (a slow decode held it) maps video
+    /// to audio exactly as one that keeps up.
+    #[test]
+    fn a_held_decode_thread_does_not_skew_the_mapping() {
+        let t0 = Instant::now();
+        let mut timing = WebrtcTiming {
+            epoch: t0,
+            ..WebrtcTiming::default()
+        };
+        let (v0, a0) = (0x1234_5678u32, 48_000i64 * 7);
+        // 2 s of media received in real time (10 ms transit), all dequeued
+        // now (the thread was held), video at 25 fps and audio every 20 ms.
+        for n in 0..100u32 {
+            let at = t0 + Duration::from_millis(u64::from(n) * 20 + 10);
+            if n % 2 == 0 {
+                timing.video_arrived(&unit(v0.wrapping_add(n / 2 * 3_600), at));
+            }
+            timing.audio_arrived(a0 + i64::from(n) * 960, false, Some(at));
+        }
+        // The video unit sent with audio sender frame a0 (both at t=0).
+        let video_ns = i64::from(v0) * 100_000 / 9;
+        let mapped = timing.map.audio_of(video_ns).expect("mapped");
+        assert_eq!(mapped / 1_000_000, a0 * 1_000 / 48_000, "exact to the ms");
     }
 }
 
@@ -22223,10 +22662,7 @@ fn drive_aes67_rx(plan: &Aes67RxPlan, stop: &AtomicBool) {
         // The ADR-T013 rebaser maps each packet's 32-bit RTP media timestamp onto
         // the store's absolute 48 kHz frame index. Wire rate is the SDP clock; the
         // store is canonical 48 kHz.
-        let mut rebaser = multiview_input::rtp_audio::RtpAudioRebaser::new(
-            plan.session.clock_rate,
-            AES67_STORE_RATE_HZ,
-        );
+        let mut live_audio = LiveRtpAudio::new(plan.session.clock_rate);
         loop {
             if stop.load(Ordering::Acquire) {
                 return;
@@ -22243,7 +22679,7 @@ fn drive_aes67_rx(plan: &Aes67RxPlan, stop: &AtomicBool) {
                 // yields to the runtime so `receive_loop` makes progress (never
                 // spins); AES67 Class-A packets are 1 ms, so this keeps pace.
                 () = tokio::time::sleep(Duration::from_millis(2)) => {
-                    if !drain_aes67_producer(plan, &mut producer, &mut rebaser) {
+                    if !drain_aes67_producer(plan, &mut producer, &mut live_audio) {
                         return; // producer fault: end the session.
                     }
                 }
@@ -22260,18 +22696,19 @@ fn drive_aes67_rx(plan: &Aes67RxPlan, stop: &AtomicBool) {
 fn drain_aes67_producer(
     plan: &Aes67RxPlan,
     producer: &mut multiview_input::st2110::Aes67AudioProducer,
-    rebaser: &mut multiview_input::rtp_audio::RtpAudioRebaser,
+    live: &mut LiveRtpAudio,
 ) -> bool {
     loop {
         match producer.next_audio() {
             Ok(Some(frame)) => {
                 // AES67 passes the REAL SSRC (not the WebRTC path's hardcoded 0),
                 // so a mid-stream SSRC change re-anchors the store timeline.
-                let anchor = rebaser.rebase(frame.raw_timestamp, frame.ssrc, frame.discontinuity);
+                let (at, new_leg) =
+                    live.timeline(frame.raw_timestamp, frame.ssrc, frame.discontinuity);
                 let Some(block) = aes67_audio_block(&frame) else {
                     continue; // degenerate shape: skip (bad inputs are the product).
                 };
-                if let Err(e) = plan.store.publish_at(anchor.store_frame, &block) {
+                if let Err(e) = live.place(&plan.store, at, &block, new_leg) {
                     tracing::debug!(source = %plan.id, error = %e, "aes67 audio publish rejected");
                 }
             }
@@ -22864,6 +23301,10 @@ fn open_and_stream(
         #[cfg(feature = "webrtc-native")]
         SourceLocation::Webrtc { .. } => {
             return Err("webrtc source has no libav media to open".to_owned());
+        }
+        #[cfg(feature = "moq-output")]
+        SourceLocation::Moq { .. } => {
+            return Err("moq source has no libav media to open".to_owned());
         }
     };
 
@@ -30476,6 +30917,10 @@ mod media_player_loop_tests {
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -30652,6 +31097,10 @@ mod media_player_loop_tests {
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -30772,6 +31221,10 @@ mod media_player_loop_tests {
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_audio_store: None,
+            #[cfg(feature = "moq-output")]
+            moq_ingest: None,
+            #[cfg(feature = "moq-output")]
+            moq_audio_store: None,
             #[cfg(feature = "ndi")]
             ndi_accept_license: false,
             #[cfg(feature = "ndi")]
@@ -38143,3 +38596,146 @@ mod follower_state_tests {
 #[cfg(all(test, feature = "moq-output", feature = "gpl-codecs"))]
 #[path = "mix_minus_pipeline_tests.rs"]
 mod mix_minus_pipeline_tests;
+
+/// Item 3 (lead): do WHIP and AES67 audio reach a program bus that has been
+/// reading the store since boot? The bus cursor sits at uptime x 48 kHz when a
+/// sender connects; audio anchored at store frame 0 is never heard.
+#[cfg(all(test, any(feature = "aes67", feature = "webrtc-native")))]
+mod late_sender_audio_anchor_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    /// A store the bus has been reading for `seconds` (25 fps ticks).
+    fn store_read_for(seconds: u32) -> Arc<multiview_audio::store::AudioStore> {
+        let store = crate::audio::new_store();
+        for _ in 0..seconds * 25 {
+            let _ = store.read(1_920);
+        }
+        store
+    }
+
+    /// Mean square of the next second the bus reads.
+    fn next_second_energy(store: &multiview_audio::store::AudioStore) -> f64 {
+        let mut sum = 0.0;
+        let mut n = 0usize;
+        for _ in 0..25 {
+            for s in store.read(1_920).interleaved() {
+                sum += f64::from(*s) * f64::from(*s);
+                n += 1;
+            }
+        }
+        sum / f64::from(u32::try_from(n.max(1)).unwrap_or(u32::MAX))
+    }
+
+    #[cfg(feature = "aes67")]
+    #[test]
+    fn aes67_audio_from_a_sender_joining_late_reaches_the_bus() {
+        use multiview_input::st2110::transport::{ChannelPacketSource, St2110Packet};
+        use multiview_input::st2110::v30::{Aes3Format, SampleDepth};
+        let store = store_read_for(30);
+        let format = Aes3Format {
+            channels: 2,
+            depth: SampleDepth::L24,
+        };
+        let (sink, source) = ChannelPacketSource::bounded(1_024);
+        let mut producer =
+            multiview_input::st2110::Aes67AudioProducer::new(Box::new(source), format, 98);
+        // 300 ms of a loud square wave in 1 ms L24 packets, RTP clock from an
+        // arbitrary epoch (as a real PTP-locked sender's is).
+        for n in 0u32..300 {
+            let mut payload = Vec::with_capacity(48 * 6);
+            for f in 0..48u32 {
+                let v: [u8; 3] = if (n * 48 + f) / 24 % 2 == 0 {
+                    [0x40, 0, 0]
+                } else {
+                    [0xC0, 0, 0]
+                };
+                payload.extend_from_slice(&v);
+                payload.extend_from_slice(&v);
+            }
+            sink.push(St2110Packet {
+                marker: false,
+                timestamp: 1_234_567_u32.wrapping_add(n * 48),
+                sequence: u16::try_from(n).unwrap(),
+                ssrc: 7,
+                payload_type: 98,
+                payload,
+            });
+        }
+        let plan = Aes67RxPlan {
+            id: "aes-in".to_owned(),
+            session: aes67_test_session(),
+            group: "[ff3e::1]:5004".parse().unwrap(),
+            store: Arc::clone(&store),
+        };
+        let mut live = LiveRtpAudio::new(48_000);
+        assert!(drain_aes67_producer(&plan, &mut producer, &mut live));
+        let energy = next_second_energy(&store);
+        assert!(
+            energy > 0.01,
+            "an AES67 sender joining 30 s after boot is heard: energy {energy}"
+        );
+    }
+
+    #[cfg(feature = "aes67")]
+    fn aes67_test_session() -> multiview_input::st2110::sdp::AudioSdpSession {
+        multiview_input::st2110::sdp::AudioSdpSession::parse(
+            "v=0\r\no=- 1 1 IN IP6 2001:db8::1\r\ns=t\r\nc=IN IP6 ff3e::1\r\nt=0 0\r\n\
+m=audio 5004 RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\na=ptime:1\r\n\
+a=ts-refclk:ptp=IEEE1588-2008:AA-BB-CC-DD-EE-FF-00-11:0\r\na=mediaclk:direct=0\r\n",
+        )
+        .expect("test SDP")
+    }
+
+    #[cfg(feature = "webrtc-native")]
+    #[test]
+    fn whip_audio_from_a_publisher_joining_late_reaches_the_bus() {
+        let store = store_read_for(30);
+        let mut encoder =
+            multiview_ffmpeg::OpusEncoder::new(multiview_ffmpeg::PROGRAM_OPUS_BIT_RATE)
+                .expect("opus encoder");
+        let tone: Vec<f32> = (0..48_000usize)
+            .flat_map(|i| {
+                let v = if i / 24 % 2 == 0 { 0.5 } else { -0.5 };
+                [v, v]
+            })
+            .collect();
+        let mut packets = Vec::new();
+        for chunk in tone.chunks(960 * 2) {
+            encoder.push_interleaved_f32(chunk).unwrap();
+            while let Some(packet) = encoder.receive_packet().unwrap() {
+                packets.push(packet.payload().unwrap_or_default().to_vec());
+            }
+        }
+        let mut decoder = multiview_ffmpeg::OpusDecoder::new(Rational::new(1, 48_000)).unwrap();
+        let mut live = LiveRtpAudio::new(48_000);
+        let mut ts: u32 = 3_000_000_000;
+        let mut first = true;
+        for data in packets {
+            let unit = multiview_input::webrtc::route::MediaUnit {
+                codec: multiview_input::webrtc::Codec::OPUS,
+                data,
+                raw_pts: Some(i64::from(ts)),
+                keyframe: true,
+                discontinuity: first,
+                received: None,
+            };
+            first = false;
+            publish_webrtc_audio(
+                "whip-in",
+                &unit,
+                &mut decoder,
+                &mut live,
+                &store,
+                &mut WebrtcTiming::default(),
+            );
+            ts = ts.wrapping_add(960);
+        }
+        let energy = next_second_energy(&store);
+        assert!(
+            energy > 0.01,
+            "a WHIP publisher joining 30 s after boot is heard: energy {energy}"
+        );
+    }
+}

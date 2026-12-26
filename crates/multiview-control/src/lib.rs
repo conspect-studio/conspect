@@ -88,6 +88,11 @@ pub mod me_layouts;
 pub mod moq;
 #[cfg(feature = "moq-transport")]
 pub mod moq_provider;
+/// `MoQ` ingest admission: Bearer credential → lease with a single-use ticket.
+#[cfg(feature = "moq-transport")]
+pub mod moq_publish;
+/// `MoQ` ingest lease wire types + `OpenAPI` stubs (handlers: `routes::moq_publish`).
+pub mod moq_publish_api;
 #[cfg(feature = "moq-transport")]
 pub mod moq_startup;
 pub mod nmos;

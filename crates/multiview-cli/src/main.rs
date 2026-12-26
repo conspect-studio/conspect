@@ -664,6 +664,12 @@ fn persist_loaded_best_effort(boot_model: &multiview_control::boot_model::BootMo
 struct ControlPlaneWiring {
     #[cfg(feature = "moq-output")]
     moq_factory: Option<Arc<dyn multiview_control::moq_provider::AuthorizedFeedFactory>>,
+    /// The `MoQ` ingest hub + static source tokens, when a `moq` source exists.
+    #[cfg(feature = "moq-output")]
+    moq_ingest: Option<(
+        Arc<multiview_moq::ingest::IngestHub>,
+        std::collections::HashMap<String, String>,
+    )>,
     #[cfg(feature = "moq-output")]
     moq_slot: Option<multiview_cli::output_window_registry::WindowSubscriptionSlot>,
     /// The shared program-frame slot the run loop fills for previews.
@@ -747,6 +753,10 @@ async fn start_moq_listener(
     factory: Option<Arc<dyn multiview_control::moq_provider::AuthorizedFeedFactory>>,
     front_door: Option<&mut multiview_cli::frontdoor::FrontDoorRun>,
     tls: Option<&TlsWiring>,
+    ingest: Option<(
+        Arc<multiview_moq::ingest::IngestHub>,
+        std::collections::HashMap<String, String>,
+    )>,
 ) -> anyhow::Result<Option<Arc<multiview_control::moq::MoqRegistry>>> {
     #[cfg(not(all(feature = "acme", unix)))]
     let _ = tls;
@@ -795,9 +805,25 @@ async fn start_moq_listener(
             };
             (config.endpoint, config.protocol, fallback)
         };
-        let (provider, wt) =
-            multiview_control::moq_startup::start_h3(&endpoint, &protocol, factory)
+        // `MoQ` ingest (docs/architecture/moq-ingest.md) rides the same
+        // endpoint under /moq/ingest/{id}; only when a `moq` source exists.
+        let (provider, wt) = match ingest {
+            Some((hub, tokens)) => {
+                let started = multiview_control::moq_startup::start_h3_with_ingest(
+                    &endpoint,
+                    &protocol,
+                    factory,
+                    hub,
+                    tokens,
+                    Some(multiview_cli::moq_ingest::account_seam()),
+                )
                 .map_err(|_| anyhow::anyhow!("MoQ startup on the front door failed"))?;
+                multiview_cli::moq_ingest::install(Some(started.wiring));
+                (started.provider, started.wt)
+            }
+            None => multiview_control::moq_startup::start_h3(&endpoint, &protocol, factory)
+                .map_err(|_| anyhow::anyhow!("MoQ startup on the front door failed"))?,
+        };
         let deferred = Arc::new(multiview_control::moq_startup::DeferredProvider::default());
         let registry = Arc::new(multiview_control::moq::MoqRegistry::new(
             deferred.clone(),
@@ -852,6 +878,8 @@ async fn serve_control_plane(
     let ControlPlaneWiring {
         #[cfg(feature = "moq-output")]
         moq_factory,
+        #[cfg(feature = "moq-output")]
+        moq_ingest,
         #[cfg(feature = "moq-output")]
         moq_slot,
         program_slot,
@@ -1029,7 +1057,8 @@ async fn serve_control_plane(
     // revert-to-start/promote actions, and is the persister's target.
     let boot_model = Arc::new(start.to_boot_model(config_path));
     #[cfg(feature = "moq-output")]
-    let moq = start_moq_listener(moq_factory, front_door.as_mut(), tls.as_ref()).await?;
+    let moq =
+        start_moq_listener(moq_factory, front_door.as_mut(), tls.as_ref(), moq_ingest).await?;
     let (addr, handle, state) = control::bind_and_serve_with_moq(
         listen,
         config,
@@ -1369,6 +1398,14 @@ async fn run_pipeline_until_ctrl_c(
             ControlPlaneWiring {
                 #[cfg(feature = "moq-output")]
                 moq_factory: Some(pipeline.moq_feed_factory()),
+                #[cfg(feature = "moq-output")]
+                moq_ingest: {
+                    let tokens = multiview_cli::moq_ingest::source_tokens(&start.running);
+                    let hub = pipeline.moq_ingest();
+                    // Always wired: a `moq` source may be added live to a
+                    // run that booted with none (an unknown id is 404).
+                    Some((hub, tokens))
+                },
                 #[cfg(feature = "moq-output")]
                 moq_slot: Some(pipeline.window_subscriptions()),
                 program_slot: Arc::clone(&preview_slot),
@@ -1932,6 +1969,8 @@ async fn run_software_until_ctrl_c(
             ControlPlaneWiring {
                 #[cfg(feature = "moq-output")]
                 moq_factory: None,
+                #[cfg(feature = "moq-output")]
+                moq_ingest: None,
                 #[cfg(feature = "moq-output")]
                 moq_slot: None,
                 program_slot: engine.program_preview(),

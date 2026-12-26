@@ -840,6 +840,43 @@ pub enum SourceKind {
         )]
         audio: bool,
     },
+    /// Media-over-QUIC ingest: a **contribution** source an app (moq-android,
+    /// `moq-ffi`) publishes to over WebTransport on the front door's HTTP/3
+    /// endpoint. Multiview is the server; there is nothing to dial.
+    ///
+    /// A publisher first `POST`s `/api/v1/sources/{id}/moq-publish` with
+    /// `Authorization: Bearer <credential>` and receives a lease whose `url`
+    /// carries a short-lived single-use ticket; it then dials that url and
+    /// publishes the broadcast named exactly the source id. A credential never
+    /// rides the QUIC URL. One publisher per source at a time; an unpublished
+    /// source shows the `NO_SIGNAL` placeholder. See
+    /// `docs/architecture/moq-ingest.md`.
+    Moq {
+        /// Optional per-source bearer token the lease `POST` accepts. `None` ⇒
+        /// a lease requires a Write-scope control-plane API key (object-scoped)
+        /// or an account engine session. When set it must be non-empty, with
+        /// the same config-secret posture as the `webrtc` token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        /// Whether the publisher's audio rendition (Opus or AAC-LC) is
+        /// ingested (`true`, the default) or the lease grants camera only
+        /// (`false`).
+        #[serde(
+            default = "default_webrtc_source_audio",
+            skip_serializing_if = "is_true"
+        )]
+        audio: bool,
+        /// How far behind real time this contributor is played, in ms
+        /// (sound and picture together): a network dropout up to this long
+        /// is ridden out without a gap. 40 to 1000; default 250 (a phone on
+        /// a cellular link). Policy: a live edit moves the source without a
+        /// restart (see `docs/architecture/moq-ingest.md`, "Lead").
+        #[serde(
+            default = "default_moq_lead_ms",
+            skip_serializing_if = "is_default_moq_lead_ms"
+        )]
+        lead_ms: u32,
+    },
     /// NDI input, bound by source name.
     Ndi {
         /// NDI source name (e.g. `STUDIO (CAM 1)`).
@@ -1008,6 +1045,20 @@ const fn is_true(value: &bool) -> bool {
     *value
 }
 
+/// The default `moq` source lead (ms).
+pub const DEFAULT_MOQ_LEAD_MS: u32 = 250;
+/// The `moq` source leads that validate (ms).
+pub const MOQ_LEAD_MS_RANGE: std::ops::RangeInclusive<u32> = 40..=1000;
+
+const fn default_moq_lead_ms() -> u32 {
+    DEFAULT_MOQ_LEAD_MS
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // reason: serde's skip_serializing_if signature.
+const fn is_default_moq_lead_ms(value: &u32) -> bool {
+    *value == DEFAULT_MOQ_LEAD_MS
+}
+
 /// Skip-serializing predicate for a default-`false` bool field (so an unset
 /// flag never appears in the canonical JSON/TOML wire form).
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1016,6 +1067,32 @@ const fn is_false(value: &bool) -> bool {
 }
 
 impl SourceKind {
+    /// A `moq` source's lead (ms); `None` for every other kind.
+    #[must_use]
+    pub const fn moq_lead_ms(&self) -> Option<u32> {
+        match self {
+            Self::Moq { lead_ms, .. } => Some(*lead_ms),
+            _ => None,
+        }
+    }
+
+    /// `self` with a `moq` lead normalised to the default, so two kinds that
+    /// differ only in that policy compare equal.
+    fn media_identity(&self) -> std::borrow::Cow<'_, Self> {
+        match self {
+            Self::Moq {
+                token,
+                audio,
+                lead_ms,
+            } if *lead_ms != DEFAULT_MOQ_LEAD_MS => std::borrow::Cow::Owned(Self::Moq {
+                token: token.clone(),
+                audio: *audio,
+                lead_ms: DEFAULT_MOQ_LEAD_MS,
+            }),
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
     /// Whether this kind is produced **in-process** (`bars`/`solid`/`clock`,
     /// ADR-0027) rather than decoded from external media.
     ///
@@ -1288,7 +1365,8 @@ impl Source {
     /// Whether `self` and `other` define the same **media**: they differ at
     /// most in the fields that never touch the producer —
     /// presentation (`epg`, `playlist_metadata`) and standing policy
-    /// (`events.automation`, `activation` and its legacy `demand` alias).
+    /// (`events.automation`, `activation` and its legacy `demand` alias, a
+    /// `moq` source's `lead_ms`).
     /// This is the one definition of "media-affecting" that the control plane
     /// (guide-only edits), the engine drain and the demand hub all share
     /// (reviews DMD-09, R2-02, R3-02). `events.observe` stays media.
@@ -1320,7 +1398,8 @@ impl Source {
         } = self;
         *id == other.id
             && *display_name == other.display_name
-            && *kind == other.kind
+            // A `moq` lead is policy: the running decode follows it live.
+            && kind.media_identity() == other.kind.media_identity()
             && *auth == other.auth
             && *color_override == other.color_override
             && *captions == other.captions

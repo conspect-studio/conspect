@@ -309,6 +309,9 @@ const ASYNCAPI_JSON: &str = include_str!("../../../docs/api/asyncapi.json");
         crate::tls_api::doc::tls_issue,
         crate::tls_api::doc::tls_setup_code,
         crate::tls_api::doc::tls_credential,
+        crate::moq_publish_api::doc::moq_publish_open,
+        crate::moq_publish_api::doc::moq_publish_status,
+        crate::moq_publish_api::doc::moq_publish_close,
         crate::routes::moq::program_open,
         crate::routes::moq::program_close,
         crate::routes::moq::wall_open,
@@ -378,6 +381,11 @@ const ASYNCAPI_JSON: &str = include_str!("../../../docs/api/asyncapi.json");
         crate::routes::cloudflare::CloudflareUpstreams,
         crate::routes::cloudflare::CloudflareUpstream,
         crate::routes::cloudflare::CloudflareResult,
+        crate::moq_publish_api::MoqPublishLease,
+        crate::moq_publish_api::MoqPublishTracks,
+        crate::moq_publish_api::MoqPublishStatus,
+        crate::moq_publish_api::MoqPublishReceiving,
+        crate::moq_publish_api::MoqPublishRevoked,
         crate::moq::MoqLease,
         crate::moq::MoqRevoked,
         crate::preview::WallGeometry,
@@ -958,6 +966,10 @@ const REST_ROUTES: &[(&str, &str)] = &[
     // DELETE the session resource to tear it down (PATCH is 405, OPTIONS is the
     // CORS preflight — documented via utoipa, not enumerated as primary verbs).
     ("POST", "/api/v1/whip/{source_id}"),
+    // `MoQ` ingest leases (docs/architecture/moq-ingest.md).
+    ("POST", "/api/v1/sources/{id}/moq-publish"),
+    ("GET", "/api/v1/sources/{id}/moq-publish/{lease_id}"),
+    ("DELETE", "/api/v1/sources/{id}/moq-publish/{lease_id}"),
     ("DELETE", "/api/v1/whip/{source_id}/sessions/{session_id}"),
     // WHEP-serve output viewers (ADR-0049 §5.1): view an output-derived endpoint;
     // DELETE the session resource to release the slot (PATCH 405 / OPTIONS CORS

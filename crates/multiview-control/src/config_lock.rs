@@ -96,6 +96,9 @@ fn is_operational_or_recovery(path: &str) -> bool {
         || p.ends_with("/set-mode")
         || p.ends_with("/set-mode/plan")
         || p == "/tally/override"
+        // A `MoQ` publisher (re)leasing or ending its session is live
+        // contribution, not reconfiguration.
+        || (p.starts_with("/sources/") && p.contains("/moq-publish"))
         || p.starts_with("/routing/")
     {
         return true;

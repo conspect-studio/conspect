@@ -402,6 +402,11 @@ where
     if let Some(moq) = moq {
         state = state.with_moq(moq);
     }
+    // `MoQ` ingest lease routes (docs/architecture/moq-ingest.md).
+    #[cfg(feature = "moq-output")]
+    if let Some(ingest) = crate::moq_ingest::installed_wiring() {
+        state = state.with_moq_ingest(ingest);
+    }
     if let Some(switcher) = switcher {
         state = state.with_switcher(switcher);
         if let Some(restart) = switcher_restart {
@@ -660,6 +665,11 @@ where
     {
         state = next;
     }
+    // The account sessions also admit and end `MoQ` ingest legs: the front
+    // door (started earlier) binds through this seam. A disabled store
+    // refuses every session credential, as for WHIP.
+    #[cfg(feature = "moq-output")]
+    crate::moq_ingest::install_account_grants(state.account_grants.clone());
 
     // IPTV-ORG source browser (ADR-M015): catalogue sync, link tracker and the
     // bounded deep probe, all on the control plane (invariants #1/#10). Wired only
@@ -4000,6 +4010,17 @@ impl CommandDrain {
             Some(slot) if *slot == *source => return false,
             Some(slot) => slot.clone_from(source),
             None => self.config.sources.push(source.clone()),
+        }
+        // A `moq` lead is policy: the running session follows it live.
+        #[cfg(feature = "moq-output")]
+        if let (Some(lead_ms), Some(ingest)) = (
+            source.kind.moq_lead_ms(),
+            crate::moq_ingest::installed_wiring(),
+        ) {
+            ingest.hub.set_lead(
+                &source.id,
+                std::time::Duration::from_millis(u64::from(lead_ms)),
+            );
         }
         tracing::debug!(
             source = %source.id,

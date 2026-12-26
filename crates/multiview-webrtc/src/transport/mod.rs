@@ -351,6 +351,9 @@ pub struct ReceivedRtp {
     pub ssrc: u32,
     /// The decrypted, header-free RTP payload (codec bytes).
     pub payload: Vec<u8>,
+    /// When the network packet was received (str0m's receive instant), if
+    /// known: arrival timing that a busy consumer cannot skew.
+    pub received: Option<std::time::Instant>,
 }
 
 impl std::fmt::Debug for Session {
@@ -1026,6 +1029,7 @@ impl Session {
                     marker: header.marker,
                     ssrc: *header.ssrc,
                     payload: packet.payload,
+                    received: Some(packet.timestamp),
                 });
             }
             Event::KeyframeRequest(_) => self.keyframe_requested = true,
