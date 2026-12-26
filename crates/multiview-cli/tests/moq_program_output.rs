@@ -108,14 +108,23 @@ struct Fixture {
 /// A white picture (Y 235) at 640x360/25 and a 1 kHz AAC-LC 48 kHz stereo
 /// tone, as elementary streams.
 fn fixture(dir: &Path, seconds: u64) -> Option<Fixture> {
-    let h264 = dir.join("v.h264");
-    let aac = dir.join("a.aac");
+    fixture_of(dir, seconds, "white", true)
+}
+
+/// A `colour` picture and a 1 kHz tone (`tone`) or silence, as elementary
+/// streams with the same encoder settings (so streams can be spliced at an
+/// IDR).
+fn fixture_of(dir: &Path, seconds: u64, colour: &str, tone: bool) -> Option<Fixture> {
+    let h264 = dir.join(format!("v-{colour}.h264"));
+    let aac = dir.join(format!("a-{tone}.aac"));
     let frames = (seconds * FPS).to_string();
+    let colour_src = format!("color=c={colour}:s=640x360:r=25");
+    let amp = if tone { "1" } else { "0" };
     let ok = ffmpeg(&[
         "-f",
         "lavfi",
         "-i",
-        "color=c=white:s=640x360:r=25",
+        &colour_src,
         "-frames:v",
         &frames,
         "-pix_fmt",
@@ -134,6 +143,8 @@ fn fixture(dir: &Path, seconds: u64) -> Option<Fixture> {
         "lavfi",
         "-i",
         &format!("sine=frequency=1000:sample_rate=48000:duration={seconds}"),
+        "-af",
+        &format!("volume={amp}"),
         "-ac",
         "2",
         "-c:a",
@@ -422,4 +433,283 @@ async fn a_late_phone_reaches_programme_pixels_and_tone() {
         (first_tone - first_picture).abs() <= 0.04 + 0.02,
         "A/V offset at connect: picture {first_picture:.3} s, tone {first_tone:.3} s"
     );
+}
+
+/// The real path: a moq-tokio publisher over QUIC/HTTP3 on `protocol` into
+/// the front door, the hub, the decode loop and programme output. The
+/// publisher stalls `stall` once (its writes are held, then the backlog is
+/// written at once, as a phone's stack does when the radio returns). With
+/// the source's lead at 250 ms, returns (heard dropout in ms, the A/V offset
+/// in ms of an edge marked on both 1.5 s after the stall: sound minus
+/// picture).
+async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) {
+    use multiview_h3::{EndpointParts, H3Endpoint, H3Limits, WtHandler};
+    const STALL_AT: Duration = Duration::from_secs(2);
+    /// Sender time of the black/silent edge (an IDR: keyint 25).
+    const MARK_US: u64 = 4_000_000;
+    const RUN: Duration = Duration::from_secs(5);
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let fixture = fixture(dir.path(), RUN.as_secs() + 1).expect("fixture");
+    // From sender time MARK on, the picture is black and the sound silent:
+    // one edge on both, whose programme times give the A/V offset.
+    let after = fixture_of(dir.path(), RUN.as_secs() + 1, "black", false).expect("fixture");
+    let playlist = dir.path().join("out/index.m3u8");
+    let text = config_text(&playlist).replace(
+        "token = \"test-token-0123456789abcdef0123456789\"",
+        "token = \"test-token-0123456789abcdef0123456789\"\nlead_ms = 250",
+    );
+    let config = MultiviewConfig::load_from_toml(&text).expect("config");
+    config.validate().expect("config validates");
+    let mut pipeline = Pipeline::build(&config).expect("pipeline");
+    pipeline.enable_program_audio();
+    let hub = pipeline.moq_ingest();
+
+    // The front door: a real HTTP/3 endpoint with the ingest handler.
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.der().clone()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+    )
+    .unwrap();
+    let runtime =
+        multiview_moq::provider::Runtime::external("https://localhost/moq".into(), protocol)
+            .unwrap();
+    let wt: std::sync::Arc<dyn WtHandler> = std::sync::Arc::new(
+        multiview_control::moq_startup::MoqWt::new(runtime, None)
+            .unwrap()
+            .with_ingest(std::sync::Arc::clone(&hub), None),
+    );
+    let socket = std::net::UdpSocket::bind("[::1]:0").unwrap();
+    let socket = noq::Runtime::wrap_udp_socket(&noq::TokioRuntime, socket).unwrap();
+    let (_signal, watch) = tokio::sync::watch::channel(false);
+    let endpoint = H3Endpoint::start(EndpointParts {
+        socket,
+        endpoint: noq::EndpointConfig::default(),
+        incoming: (64, 4 * 1024 * 1024),
+        tls: std::sync::Arc::new(tls),
+        runtime: tokio::runtime::Handle::current(),
+        site: std::sync::Arc::new(multiview_control::h3_site::H3Site::new(
+            axum::Router::new(),
+            watch,
+        )),
+        wt: Some(wt),
+        limits: H3Limits::default(),
+        peers: None,
+        refuse_source: None,
+        retry_above_handshakes: None,
+        retry_counter: None,
+    })
+    .await
+    .unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    let lease = hub
+        .issue(
+            "phone",
+            LeaseRequest {
+                identity: "phone-installation".into(),
+                grants: Grants {
+                    camera: true,
+                    mic: true,
+                },
+                expires_at: SystemTime::now() + Duration::from_secs(600),
+                grant_id: None,
+            },
+        )
+        .unwrap();
+    let url = format!(
+        "https://[::1]:{port}/moq/ingest/phone?ticket={}",
+        lease.ticket
+    );
+
+    let publisher = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let origin = moq_tokio::origin::spawn();
+        let producer = origin.create_broadcast("phone").unwrap();
+        producer
+            .announce(moq_net::origin::Route::default())
+            .unwrap();
+        let mut catalog = producer
+            .create_track(
+                "catalog.json",
+                hang::catalog::Catalog::<()>::default_track_info(),
+            )
+            .unwrap();
+        catalog
+            .write_frame(
+                moq_net::Timestamp::from_millis(0).unwrap(),
+                bytes::Bytes::from_static(
+                    br#"{"video":{"renditions":{"video":{"codec":"avc3.42c01e","codedWidth":640,"codedHeight":360,"framerate":25.0}}},"audio":{"renditions":{"audio":{"codec":"mp4a.40.2","sampleRate":48000,"numberOfChannels":2,"description":"1190"}}}}"#,
+                ),
+            )
+            .unwrap();
+        let video = producer
+            .create_track(
+                "video",
+                hang::container::track_info(hang::catalog::PRIORITY.video),
+            )
+            .unwrap();
+        let audio = producer
+            .create_track(
+                "audio",
+                hang::container::track_info(hang::catalog::PRIORITY.audio),
+            )
+            .unwrap();
+        let mut config = moq_tokio::connect::Config::default();
+        config.tls.insecure = Some(true);
+        config.bind = Some("[::1]:0".parse().unwrap());
+        config.version = vec![protocol.parse().unwrap()];
+        let client = config
+            .init(moq_tokio::quic::Config::default())
+            .unwrap()
+            .with_publisher(origin.consume());
+        let connection = client
+            .with_reconnect(false)
+            .connect(url.parse::<url::Url>().unwrap())
+            .established()
+            .await
+            .expect("publisher connects");
+        let frame = |pts: u64, payload: &[u8]| {
+            let mut wire = bytes::BytesMut::new();
+            hang::container::Frame {
+                timestamp: hang::container::Timestamp::from_micros(pts).unwrap(),
+                payload: bytes::Bytes::copy_from_slice(payload),
+            }
+            .encode(&mut wire)
+            .unwrap();
+            (moq_net::Timestamp::from_micros(pts).unwrap(), wire.freeze())
+        };
+        // One video group per second (keyint 25), audio one group per frame.
+        let start = Instant::now();
+        let (mut v, mut a) = (0usize, 0usize);
+        let mut group: Option<moq_net::group::Producer> = None;
+        let stall_from = STALL_AT;
+        let stall_to = STALL_AT + stall;
+        while start.elapsed() < RUN {
+            let now = start.elapsed();
+            if now >= stall_from && now < stall_to {
+                // The radio is gone: nothing leaves the phone.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            let now_us = now.as_micros() as u64;
+            while v < fixture.video.len() && (v as u64) * 40_000 <= now_us {
+                let pts = v as u64 * 40_000;
+                let au = if pts >= MARK_US {
+                    &after.video[v]
+                } else {
+                    &fixture.video[v]
+                };
+                if multiview_moq::ingest::au_is_idr(au, true) {
+                    if let Some(mut g) = group.take() {
+                        let (ts, wire) = frame(pts, &[]);
+                        g.write_frame(ts, wire).unwrap();
+                        g.finish().unwrap();
+                    }
+                    group = Some(video.append_group().unwrap());
+                }
+                if let Some(g) = group.as_mut() {
+                    let (ts, wire) = frame(pts, au);
+                    g.write_frame(ts, wire).unwrap();
+                }
+                v += 1;
+            }
+            while a < fixture.audio.len() && (a as u64) * 1_024_000_000 / 48_000 <= now_us {
+                let pts = (a as u64) * 1_024_000_000 / 48_000;
+                let mut g = audio.append_group().unwrap();
+                let au = if pts >= MARK_US {
+                    &after.audio[a]
+                } else {
+                    &fixture.audio[a]
+                };
+                let (ts, wire) = frame(pts, au);
+                g.write_frame(ts, wire).unwrap();
+                g.finish().unwrap();
+                a += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(connection);
+    });
+    let report = pipeline.run_for(8 * FPS).await.expect("bounded run");
+    publisher.await.unwrap();
+    if let Some(status) = hub.status("phone", &lease.lease_id) {
+        eprintln!(
+            "{protocol} stall {} ms: hub lead {} ms, audio_late_discarded {} ms, audio_reanchors {}, dropped_units {}",
+            stall.as_millis(),
+            status.lead_ms,
+            status.audio_late_discarded_ms,
+            status.audio_reanchors,
+            status.dropped_units
+        );
+    }
+    drop(endpoint);
+    assert!(!report.faltered, "the publisher never falters the output");
+
+    let ts = dir.path().join("out/program.ts");
+    let pcm = program_audio(&ts);
+    let luma = program_centre_luma(&ts);
+    // Audio: 10 ms windows; the dropout is the silence between the first
+    // tone and the marked edge (the last tone).
+    let tone: Vec<bool> = pcm.chunks(480).map(|c| rms(c) > 0.05).collect();
+    let first = tone.iter().position(|t| *t).expect("tone appears");
+    let last = tone.iter().rposition(|t| *t).unwrap();
+    let silent: Vec<usize> = (first..=last).filter(|i| !tone[*i]).collect();
+    let dropout_ms = silent.len() as f64 * 10.0;
+    // The marked edge: the first programme frame that is black after the
+    // picture appeared, and the first silent 10 ms after the last tone.
+    let lit = luma
+        .iter()
+        .position(|&y| y > 200.0)
+        .expect("picture appears");
+    let dark = lit
+        + luma[lit..]
+            .iter()
+            .position(|&y| y < 100.0)
+            .expect("picture edge");
+    let picture_edge_ms = dark as f64 * 1000.0 / FPS as f64;
+    let sound_edge_ms = (last + 1) as f64 * 10.0;
+    let av_ms = sound_edge_ms - picture_edge_ms;
+    eprintln!(
+        "{protocol} stall {} ms, lead 250 ms: heard dropout {dropout_ms} ms; edge: picture {picture_edge_ms} ms, sound {sound_edge_ms} ms, A/V {av_ms:+} ms",
+        stall.as_millis()
+    );
+    (dropout_ms, av_ms)
+}
+
+/// The cushion table's 250 and 500 ms rows through the real path, on both
+/// wire versions: with a 250 ms lead a 250 ms stall is not heard and a
+/// 500 ms one costs about 250 ms, and the tone returns on its timeline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stall_through_the_real_path_costs_stall_minus_lead() {
+    if !tool("ffmpeg") {
+        missing("ffmpeg CLI unavailable");
+        return;
+    }
+    for protocol in ["moq-transport-16", "moq-transport-18"] {
+        let (short, _) = real_path_stall(protocol, Duration::from_millis(250)).await;
+        let (long, av) = real_path_stall(protocol, Duration::from_millis(500)).await;
+        assert!(
+            short <= 40.0,
+            "{protocol}: 250 ms stall under a 250 ms lead: {short} ms heard"
+        );
+        assert!(
+            (long - 250.0).abs() <= 60.0,
+            "{protocol}: 500 ms stall under a 250 ms lead: {long} ms heard"
+        );
+        // A/V after the stall within one frame + 20 ms.
+        assert!(
+            av.abs() <= 60.0,
+            "{protocol}: A/V after the stall: {av:+} ms"
+        );
+    }
 }
