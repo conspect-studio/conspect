@@ -254,10 +254,14 @@ class ReceiverTest(unittest.TestCase):
     def test_a_lab_that_never_goes_live_fails_fast_with_its_state(self):
         calls = []
 
+        acks = []
+
         class Dev:
             def raw(self, *a, timeout=30):
                 calls.append(a)
-                out = b'1798210000.100  1  2 I LiveLab : rig installed\n' if 'logcat' in a and '-d' in a else b''
+                if 'seq' in a:  # the lab acknowledges each op (ci_moq_probe.lab_op)
+                    acks.append(f"I LiveLab : op={a[a.index('op') + 1]} ack={a[a.index('seq') + 1]}\n".encode())
+                out = b'1798210000.100  1  2 I LiveLab : rig installed\n' + b''.join(acks) if 'logcat' in a and '-d' in a else b''
                 if 'dumpsys' in a:
                     out = b'ServiceRecord{x studio.conspect.cast.tv/.live.service.LiveService}'
                 return type('R', (), {'stdout': out, 'returncode': 0})()
@@ -673,11 +677,15 @@ class ScreenSaysTest(unittest.TestCase):
 
 class OpenEveryScreenTest(unittest.TestCase):
     def dev(self, crash_on=None):
-        state = {'screen': None, 'pid': '100'}
+        state = {'screen': None, 'pid': '100', 'acks': ''}
 
         class Dev:
             def raw(self, *a, timeout=30):
                 out = ''
+                if 'seq' in a:  # the lab acknowledges each op (ci_moq_probe.lab_op)
+                    state['acks'] += f"I LiveLab : op={a[a.index('op') + 1]} ack={a[a.index('seq') + 1]}\n"
+                if 'logcat' in a and '-s' in a and 'LiveLab:I' in a:
+                    return subprocess.CompletedProcess(a, 0, state['acks'].encode(), b'')
                 if a[:2] == ('shell', 'am') and 'start' in a:
                     name = a[a.index('screen') + 1] if 'open' in a else 'live'
                     state['screen'] = name
