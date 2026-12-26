@@ -679,11 +679,23 @@ def screen_says(device) -> dict:
     return dict(kv.split('=', 1) for kv in lines[-1].split('|') if '=' in kv)
 
 
+# (field, regex when, field, regex that must then be absent): a screen that says both is wrong whatever the shot
+# claims (lead, run 51873903508: "Didn't go live · nothing was sent" stayed up while the chip said Sending).
+SAYS_CONTRADICTIONS = [
+    ('chip', r'^(Sending|Connecting|Not sending)', 'banner', r"Didn't go live|nothing was sent|Stopped by you"),
+]
+
+
 def says_mismatch(says: dict, want: dict) -> list[str]:
-    """What the screen says against what a shot's name claims. A value in [want] is a regex on that field."""
+    """What the screen says against what a shot's name claims. A value in [want] is a regex on that field. Every shot
+    is also checked for banners that contradict its chip ([SAYS_CONTRADICTIONS])."""
     if not says:
         return ['no screen state line']
-    return [f"{k} is {says.get(k)!r}, not /{v}/" for k, v in want.items() if not re.search(v, says.get(k, ''))]
+    bad = [f"{k} is {says.get(k)!r}, not /{v}/" for k, v in want.items() if not re.search(v, says.get(k, ''))]
+    for when_k, when_v, k, v in SAYS_CONTRADICTIONS:
+        if re.search(when_v, says.get(when_k, '')) and says.get(k, '-') != '-' and re.search(v, says.get(k, '')):
+            bad.append(f"{k} {says.get(k)!r} contradicts {when_k} {says.get(when_k)!r}")
+    return bad
 
 
 def real_source_proof(source: str, seconds: dict[int, tuple[int, int]], start: int, end: int) -> dict:

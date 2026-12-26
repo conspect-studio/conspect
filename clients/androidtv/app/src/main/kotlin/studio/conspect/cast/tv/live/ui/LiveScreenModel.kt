@@ -76,6 +76,13 @@ internal data class Screen(
 )
 
 internal object LiveScreenModel {
+    /**
+     * The dismissible note about the past. "While you were away" belongs to the running broadcast; the last
+     * broadcast's outcome only to the idle preview, never next to Connecting/Sending (run 51873903508).
+     */
+    fun pastNote(away: String?, outcome: String?, phase: LivePhase): String? =
+        away ?: outcome.takeIf { phase == LivePhase.IDLE }
+
     const val FOLD_SCALE = 1.75f
 
     fun toCheck(rows: List<CheckRow>) = rows.count { it.state != CheckState.OK }

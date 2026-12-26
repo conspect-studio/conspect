@@ -87,6 +87,9 @@ class LiveActivity : Activity() {
     private var returnOn = true
     private var ended: EndReason? = null
     private var awayNote: String? = null
+    /** The last broadcast's outcome ("Didn't go live · nothing was sent"): about the past, so never shown while a
+     *  broadcast runs, however it was started (lead, run 51873903508: it stayed up next to "Sending"). */
+    private var outcomeNote: String? = null
     private var chainAnswered = false
 
     private lateinit var root: FrameLayout
@@ -159,7 +162,7 @@ class LiveActivity : Activity() {
         // failed, never "Stopped by you" (OutcomeNote). Dismissible.
         val last = OutcomeStore(LiveService.outcomeFile(this)).peek()
         if (last?.outcome == Outcome.ENDED_BATTERY && last.everSent) ended = EndReason.BATTERY
-        else awayNote = OutcomeNote.text(last, System.currentTimeMillis())
+        else outcomeNote = OutcomeNote.text(last, System.currentTimeMillis())
     }
 
     override fun onSaveInstanceState(out: Bundle) {
@@ -468,14 +471,17 @@ class LiveActivity : Activity() {
         isoInfo.visibility = if (isoShown && s.noPicture == null) View.VISIBLE else View.GONE
         if (isoShown) isoInfo.text = isoLine(f.micWanted)
         // The sign-in chain ends 30 days after sign-in (server rule): said in the last days, never a stop.
-        val note = s.banner ?: awayNote ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
+        // A broadcast that runs makes the last one's outcome history: dropped at once, and from the store.
+        if (f.phase != LivePhase.IDLE && outcomeNote != null) { outcomeNote = null; OutcomeStore(LiveService.outcomeFile(this)).clear() }
+        val past = LiveScreenModel.pastNote(awayNote, outcomeNote, f.phase)
+        val note = s.banner ?: past ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
         banner.visibility = if (note != null) View.VISIBLE else View.GONE
         // The last broadcast's note is news, not a state: a tap dismisses it (a drawn cross).
-        val dismissible = s.banner == null && awayNote != null
+        val dismissible = s.banner == null && past != null && note == past
         banner.text = note
         banner.setCompoundDrawablesRelative(null, null, if (dismissible) icon(R.drawable.ic_close, 20) else null, null)
         banner.setOnClickListener(if (dismissible) View.OnClickListener {
-            awayNote = null; ended = null; OutcomeStore(LiveService.outcomeFile(this)).clear(); render()
+            awayNote = null; outcomeNote = null; ended = null; OutcomeStore(LiveService.outcomeFile(this)).clear(); render()
         } else null)
         banner.isClickable = dismissible
         banner.contentDescription = if (dismissible) "$note. Dismiss" else null
@@ -657,7 +663,7 @@ class LiveActivity : Activity() {
                 .setNegativeButton("Not now", null).show()
             return
         }
-        ended = null; awayNote = null
+        ended = null; awayNote = null; outcomeNote = null
         OutcomeStore(LiveService.outcomeFile(this)).clear()
         val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return
         val obj = intent.getStringExtra(EXTRA_OBJECT) ?: return

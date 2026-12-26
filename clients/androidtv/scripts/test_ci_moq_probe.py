@@ -674,6 +674,14 @@ class ScreenSaysTest(unittest.TestCase):
         self.assertEqual(['no screen state line'], mp.says_mismatch({}, dict(chip='^Sending')))
         self.assertTrue(mp.says_mismatch(dict(chip='Sending camera + mic', pill='-'), dict(chip='^Sending', pill='MUTED')))
 
+    def test_a_past_outcome_next_to_sending_fails_any_shot(self):
+        # Run 51873903508: the chip said Sending while the old "Didn't go live" banner stayed up.
+        bad = mp.says_mismatch(dict(chip='Sending camera + mic', banner="Didn't go live · nothing was sent"), dict(chip='^Sending'))
+        self.assertTrue(any('contradicts' in b for b in bad))
+        self.assertEqual([], mp.says_mismatch(dict(chip='Sending camera + mic', banner='-'), dict(chip='^Sending')))
+        self.assertEqual([], mp.says_mismatch(dict(chip='Not live', banner="Didn't go live · nothing was sent"),
+                                              dict(chip='^Not live', banner="^Didn't go live")))
+
 
 class OpenEveryScreenTest(unittest.TestCase):
     def dev(self, crash_on=None):
