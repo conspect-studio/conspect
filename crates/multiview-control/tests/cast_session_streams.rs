@@ -1132,6 +1132,24 @@ async fn a_small_feed_uses_the_larger_output_when_its_size_is_busy() {
     assert_eq!(output_for(&rig, TV_AT, source_a()).await, "output-0");
 }
 
+/// Known consequence of the rule: a TV on a 720p source holds the only 720p
+/// output. A hub shares it for the same feed and is refused for another one.
+#[tokio::test]
+async fn a_tv_on_a_720p_source_holds_the_only_720p_output() {
+    let rig = sized_rig();
+    probed(&rig, 1280, 720);
+    assert_eq!(output_for(&rig, TV_AT, source_a()).await, "output-1");
+    let mut other = start_body(Some(serde_json::json!({"bus": "program"})));
+    other["address"] = HUB_AT.into();
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, other).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+    assert_eq!(doc["type"], "/problems/cast-capacity");
+    let detail = doc["detail"].as_str().unwrap();
+    assert!(detail.contains("1280x720"), "{detail}");
+    assert_eq!(output_for(&rig, HUB_AT, source_a()).await, "output-1");
+    assert_eq!(*rig.routing.takes.lock().unwrap(), ["small"], "shared");
+}
+
 /// The same rule for a browser's stream and for a display that reconnects by
 /// itself.
 #[tokio::test]
