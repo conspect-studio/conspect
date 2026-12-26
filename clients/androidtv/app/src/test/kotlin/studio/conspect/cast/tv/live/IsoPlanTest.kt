@@ -2,6 +2,7 @@ package studio.conspect.cast.tv.live
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import studio.conspect.cast.tv.live.media.CameraCaps
 import studio.conspect.cast.tv.live.media.EncoderCaps
@@ -59,5 +60,36 @@ class IsoPlanTest {
         assertEquals(1920 to 1080, p.format.width to p.format.height)
         assertNull(IsoPlan.choose(back.copy(minFrameNs = emptyMap()), listOf(hevc), live, gpuBudgetBytes = gb))
         assertEquals(FrameQueues.needed(listOf(1, 1, 1, 16)), IsoPlan.choose(back, listOf(hevc), live, gb)!!.poolSlots)
+    }
+
+    /** Lead: a camera that reports 33 333 334 ns (or up to 1 % more) for 30 fps still gives 30. */
+    @Test fun aMinimumFrameDurationJustOverOneThirtiethCounts() {
+        val cam = back.copy(minFrameNs = mapOf((3840 to 2160) to 33_333_334L, (1920 to 1080) to 33_666_000L, (1280 to 720) to 33_700_000L))
+        assertEquals(setOf(3840 to 2160, 1920 to 1080), cam.sizesAt(30))
+    }
+
+    /**
+     * Lead: without a measurement 2160p never fits, so the trial runs there with the depth that fits, and its
+     * measured stall decides later takes.
+     */
+    @Test fun theTrialRunsAt2160pWithTheDepthThatFitsAndItsMeasurementDecides() {
+        val budget = 512L shl 20
+        assertEquals(1920, IsoPlan.choose(back, listOf(hevc), live, budget)!!.format.width)
+        val t = IsoPlan.trial(back, listOf(hevc), live, budget)!!
+        assertEquals(3840 to 2160, t.format.width to t.format.height)
+        assertEquals(8, t.isoDepth)                    // 512 MB / 33.2 MB = 16 slots; 16 - 7 others - 1 written
+        assertTrue(t.poolBytes <= budget)
+        assertEquals(3840, IsoPlan.choose(back, listOf(hevc), live, budget, measuredStallMs = 100)!!.format.width)
+        assertEquals(1280, IsoPlan.trial(back, listOf(hevc), live, 64L shl 20)!!.format.width)  // 18 x 3.7 MB at 720p
+        assertNull(IsoPlan.trial(back, listOf(hevc), live, 32L shl 20))
+    }
+
+    @Test fun theBudgetIsAShareOfFreeMemoryAndATrimLowersOnlyTheNext() {
+        assertEquals(1L shl 30, IsoPlan.budgetFrom(6L shl 30, lowRam = false))
+        assertEquals(500L shl 20, IsoPlan.budgetFrom(2000L shl 20, lowRam = false))
+        assertEquals(250L shl 20, IsoPlan.budgetFrom(2000L shl 20, lowRam = true))
+        assertEquals(400L shl 20, IsoPlan.afterTrim(800L shl 20, 15))
+        assertEquals(600L shl 20, IsoPlan.afterTrim(800L shl 20, 10))
+        assertEquals(800L shl 20, IsoPlan.afterTrim(800L shl 20, 5))
     }
 }

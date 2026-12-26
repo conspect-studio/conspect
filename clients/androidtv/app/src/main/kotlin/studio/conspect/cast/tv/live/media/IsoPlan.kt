@@ -12,7 +12,8 @@ internal data class CameraCaps(
     /** SENSOR_INFO_TIMESTAMP_SOURCE is REALTIME (BOOTTIME); otherwise UNKNOWN, with the offset measured per session. */
     val realtimeTimestamps: Boolean,
 ) {
-    fun sizesAt(fps: Int): Set<Pair<Int, Int>> = minFrameNs.filterValues { it in 1..1_000_000_000L / fps }.keys
+    /** Sizes that give [fps]: a reported minimum frame duration up to 1 % over 1/fps still counts (33 333 334 ns). */
+    fun sizesAt(fps: Int): Set<Pair<Int, Int>> = minFrameNs.filterValues { it in 1..(1_010_000_000L / fps) }.keys
 }
 
 /**
@@ -51,6 +52,12 @@ internal data class EncoderCaps(
  *   being written) must fit the GPU budget.
  * - A size whose covering depth does not fit is passed over for the next size down. A deeper queue at 1080p
  *   (8 MB a slot) is better than 2 slots at 2160p (33 MB a slot).
+ * All streams share one ISO-size RGBA texture per slot (a stream scales it as it draws), so one pool is right; the
+ * cost is that live and preview hold ISO-size slots too (2 each: one queued, one drawn).
+ * The GPU budget: Android has no API for it. Slot textures come from system memory (gralloc), not the Java heap,
+ * so [budgetFrom] takes a share of what ActivityManager.MemoryInfo says is free when the take starts. The pool is
+ * then allocated before the take, and an allocation failure steps down a size ([GlFanOut.start] returns null).
+ * onTrimMemory never touches a running take; it only lowers the budget for the next one ([afterTrim]).
  * The file queue behind the ISO encoder is separate and bounded by bytes (RigIsoRecorder): fsync never backs up
  * into the encoder, and an overflow there is reported as a gap.
  */
@@ -64,6 +71,41 @@ internal data class IsoPlan(val format: IsoFormat, val isoDepth: Int, val poolSl
         fun depthFor(stallMs: Int, fps: Int): Int = maxOf(MIN_DEPTH, (stallMs.toLong() * fps + 999).toInt() / 1000 + 1)
 
         fun slotBytes(w: Int, h: Int): Long = w.toLong() * h * 4
+
+        /** A quarter of the free memory at the start, capped at 1 GB; 1/8 on a low-RAM device. */
+        fun budgetFrom(availBytes: Long, lowRam: Boolean): Long = minOf(availBytes / (if (lowRam) 8 else 4), 1L shl 30)
+
+        /** After onTrimMemory at [level] (ComponentCallbacks2): the next take's budget. The running take is untouched. */
+        fun afterTrim(budget: Long, level: Int): Long = when {
+            level >= 15 -> budget / 2   // TRIM_MEMORY_RUNNING_CRITICAL and above
+            level >= 10 -> budget * 3 / 4 // TRIM_MEMORY_RUNNING_LOW
+            else -> budget
+        }
+
+        /**
+         * The stored trial (correction 6, lead's item 2): it runs at the best size the camera and encoders allow
+         * with the deepest ISO queue that fits the budget there (at least [MIN_DEPTH]), so 2160p is measured too.
+         * Its measured worst stall then goes to [choose]. Null when not even [MIN_DEPTH] fits at any size.
+         */
+        fun trial(
+            camera: CameraCaps,
+            encoders: List<EncoderCaps>,
+            live: Triple<Int, Int, Int>,
+            gpuBudgetBytes: Long,
+            sessionOk: (Int, Int) -> Boolean = { _, _ -> true },
+            fps: Int = 30,
+        ): IsoPlan? {
+            val depthAt = { w: Int, h: Int -> (gpuBudgetBytes / slotBytes(w, h)).toInt() - FrameQueues.needed(OTHERS) - 1 }
+            val f = IsoFormat.choose(
+                camera.sizesAt(fps),
+                { w, h -> depthAt(w, h) >= MIN_DEPTH && sessionOk(w, h) },
+                { hevc, w, h, r -> encoders.filter { it.hevc == hevc }.mapNotNull { it.bitrateFor(w, h, r, live) }.maxOrNull() },
+                fps,
+            ) ?: return null
+            val depth = minOf(depthAt(f.width, f.height), depthFor(UNMEASURED_STALL_MS, fps))
+            val slots = FrameQueues.needed(OTHERS + depth)
+            return IsoPlan(f, depth, slots, slots * slotBytes(f.width, f.height), (depth - 1) * 1000 / fps)
+        }
 
         /**
          * The best ISO the camera, the session, the encoders and the GPU budget all allow, or null.
