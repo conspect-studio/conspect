@@ -531,8 +531,22 @@ async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) 
         lease.ticket
     );
 
+    let running = dir.path().join("out/program.ts");
     let publisher = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // A phone joins a programme that is already running (the bus reads
+        // its cursor): the lead is then measured from a moving cursor. A
+        // phone that dials an engine still starting gets the lead plus the
+        // start-up wait (drained at 500 ppm); not what this row measures.
+        let waited = Instant::now();
+        while std::fs::metadata(&running).map_or(true, |m| m.len() == 0) {
+            assert!(
+                waited.elapsed() < Duration::from_secs(20),
+                "programme starts"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        eprintln!("publisher dials after {:?}", waited.elapsed());
         let origin = moq_tokio::origin::spawn();
         let producer = origin.create_broadcast("phone").unwrap();
         producer
@@ -640,7 +654,9 @@ async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) 
         }
         drop(connection);
     });
-    let report = pipeline.run_for(8 * FPS).await.expect("bounded run");
+    let run_started = Instant::now();
+    let report = pipeline.run_for(20 * FPS).await.expect("bounded run");
+    eprintln!("programme ran {:?}", run_started.elapsed());
     publisher.await.unwrap();
     if let Some(status) = hub.status("phone", &lease.lease_id) {
         eprintln!(
