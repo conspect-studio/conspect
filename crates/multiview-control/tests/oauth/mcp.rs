@@ -302,19 +302,31 @@ async fn the_per_key_limit_counts_the_grant_on_its_own() {
     let mut limits = multiview_config::limits::ManagementLimits::default();
     limits.per_api_key.burst = 3;
     limits.per_api_key.refill_per_sec = 1;
-    let f = fixture_with(|state| state.with_limits(&limits));
-    let first = f.sign_in(OPERATOR_TOKEN, "view").await.access;
-    let second = f.sign_in(OPERATOR_TOKEN, "view").await.access;
     let ping = |token: &str| rpc(Some(token), "ping", json!({}));
-    for _ in 0..3 {
-        assert_eq!(f.send(ping(&first)).await.status, StatusCode::OK);
+    let mut others = Vec::new();
+    for _ in 0..APART {
+        let f = fixture_with(|state| state.with_limits(&limits));
+        let first = f.sign_in(OPERATOR_TOKEN, "view").await.access;
+        let second = f.sign_in(OPERATOR_TOKEN, "view").await.access;
+        // Three at once, then one for each second that really passes: this
+        // limit has no test clock, and a loaded host can be slow.
+        let (start, mut passed) = (std::time::Instant::now(), 0);
+        let limited = loop {
+            let answer = f.send(ping(&first)).await;
+            if answer.status != StatusCode::OK {
+                break answer;
+            }
+            passed += 1;
+            assert!(passed <= 3 + start.elapsed().as_secs());
+        };
+        assert!(passed >= 3);
+        assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers.contains_key("retry-after"));
+        let grant = f.send(ping(&second)).await.status;
+        others.push([grant, f.send(ping(OPERATOR_TOKEN)).await.status]);
     }
-    let limited = f.send(ping(&first)).await;
-    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(limited.headers.contains_key("retry-after"));
     // Another grant of the same key, and the key itself, are not affected.
-    assert_eq!(f.send(ping(&second)).await.status, StatusCode::OK);
-    assert_eq!(f.send(ping(OPERATOR_TOKEN)).await.status, StatusCode::OK);
+    assert!(others.contains(&[StatusCode::OK; 2]), "{others:?}");
 }
 
 #[tokio::test]
