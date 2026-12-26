@@ -117,10 +117,15 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
     override fun start() {
         if (player != null) return
         output = ReturnRoute.apply(context)
+        android.util.Log.i("LiveReturn", "return start output=$output")
         player = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, ReturnPreview.surface?.takeIf { it.isValid }, tls, { st ->
+            // The leg's state by kind and failure class only (never a URL or ticket): the combined round's return
+            // never played in run 51862616491 with nothing in logcat to say why.
+            android.util.Log.i("LiveReturn", "return state ${st.javaClass.simpleName}" +
+                ((st as? studio.conspect.cast.tv.live.session.LegState.Held)?.let { " failure=${it.failure.javaClass.simpleName}" } ?: ""))
             val now = st is studio.conspect.cast.tv.live.session.LegState.Live
             if (now != live) { live = now; changed() }
-        }).also { it.start() }
+        }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }).also { it.start() }
     }
     override fun stop() {
         player?.stop(); player = null

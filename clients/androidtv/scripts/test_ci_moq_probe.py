@@ -590,6 +590,13 @@ class CombinedTest(unittest.TestCase):
         self.assertIn(mp.BG_CLASS + '#sendsPlaysAndRecordsThroughACut', args)
         self.assertEqual(args[args.index('moqSeconds') + 1], str(mp.COMBINED_S))
 
+    def test_the_return_is_pinned_to_the_probe_not_the_receiver(self):
+        """Run 51862616491: the combined return was pinned to the receiver's certificate and never played."""
+        recv = type('R', (), dict(base=lambda self: 'https://10.0.2.2:4446', token='t0k'))()
+        args = mp.instrument_args('combined', 'ab' * 32, [], recv, play_fingerprint='cd' * 32)
+        self.assertEqual('cd' * 32, args[args.index('moqPlayFingerprint') + 1])
+        self.assertEqual('ab' * 32, args[args.index('moqFingerprint') + 1])
+
 
 class ScreenStateTest(unittest.TestCase):
     """Lead, after run 51856589238: a crash dialog was reported as a fine screenshot. Each capture is judged."""

@@ -464,7 +464,8 @@ def event_rates(seconds: dict[int, tuple[int, int]], start: int, end: int) -> di
                 steady_after_s=(low[-1][0] + 1) if low else 0)
 
 
-def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: 'Receiver | None' = None) -> list[str]:
+def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: 'Receiver | None' = None,
+                    play_fingerprint: str = '') -> list[str]:
     """`am instrument` arguments. No empty value is ever passed: adb shell joins arguments into one command line, so
     an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
     # One method per run, so "OK (1 test)" is that leg's own result (run bb9a7505: the play leg passed, but the class
@@ -480,6 +481,10 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: '
         args += ['-e', 'moqSeconds', str(bg_seconds(bg_events()))]
     if mode == 'combined':
         args += ['-e', 'moqSeconds', str(COMBINED_S)]
+        # The return plays the PROBE (its own certificate), the send goes to the receiver (run 51862616491: the
+        # return was pinned to the receiver's certificate only, so it never connected).
+        if play_fingerprint:
+            args += ['-e', 'moqPlayFingerprint', play_fingerprint]
     if receiver is not None:
         args += ['-e', 'moqReceiver', receiver.base(), '-e', 'moqSource', RECEIVER_SOURCE, '-e', 'moqToken', receiver.token]
     args.append(f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner')
@@ -488,13 +493,14 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: '
     return args
 
 
-def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: list[str], receiver=None) -> str:
+def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: list[str], receiver=None,
+               play_fingerprint: str = '') -> str:
     # Each query is a single-use ticket; no ticket is ever logged by this script.
     # The background leg runs for its whole event script; the others finish within minutes.
     # play: three variants, the 3 s check and the 60 s steady window.
     timeout = (bg_seconds(bg_events()) + 240 if mode == 'background' else RENEW_TIMEOUT_S if mode == 'renew'
                else COMBINED_S + 240 if mode == 'combined' else 300)
-    return device.shell(*instrument_args(mode, fingerprint, tickets, receiver), timeout=timeout)
+    return device.shell(*instrument_args(mode, fingerprint, tickets, receiver, play_fingerprint), timeout=timeout)
 
 
 class Probe:
@@ -595,7 +601,7 @@ def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
 def leg_logcat(device, name: str, logs: Path) -> list[str]:
     """This leg's logcat since its own `logcat -c`: crashes, activity manager and our tags. Returns FATAL lines."""
     text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', 'AndroidRuntime:E', 'ActivityManager:I', 'ActivityTaskManager:I',
-                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'TestRunner:I', '*:S',
+                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveScreen:I', 'TestRunner:I', '*:S',
                       timeout=60).stdout.decode('utf-8', 'replace')
     (logs / f'logcat-{name}.log').write_text(redact(text))
     foreign: list[str] = []
@@ -1446,7 +1452,8 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
                 iso=iso_result, receiver=recv_rows, ok=not bad, failures=bad)
 
 
-def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Path, run_instrument=None) -> dict:
+def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Path, run_instrument=None,
+                 play_fingerprint: str = '') -> dict:
     """Probe-based (the return is the probe's stream, not an engine mix-minus): the real receiver takes the send."""
     run_instrument = run_instrument or instrument
     for perm in ('CAMERA', 'RECORD_AUDIO', 'POST_NOTIFICATIONS'):
@@ -1454,7 +1461,8 @@ def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Pa
     result: dict = {}
     with RefillForwarder(device, probe_port_refill):
         worker = threading.Thread(target=lambda: result.setdefault(
-            'out', run_instrument(device, 'combined', receiver.fingerprint, [], receiver)), daemon=True)
+            'out', run_instrument(device, 'combined', receiver.fingerprint, [], receiver,
+                                  play_fingerprint=play_fingerprint)), daemon=True)
         began = time.monotonic()
         worker.start()
         done = []
@@ -1506,7 +1514,8 @@ def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dic
     except es.Fail as exc:
         failures.append(f'background: {exc}')
     try:
-        bg = dict(bg or {}, combined=run_combined(device, receiver, logs, work / 'tickets.txt.refill', work))
+        bg = dict(bg or {}, combined=run_combined(device, receiver, logs, work / 'tickets.txt.refill', work,
+                                                  play_fingerprint=fingerprint))
     except es.Fail as exc:
         failures.append(f'combined: {exc}')
     try:

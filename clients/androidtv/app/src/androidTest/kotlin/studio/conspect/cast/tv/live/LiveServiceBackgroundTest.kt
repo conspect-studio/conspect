@@ -173,10 +173,14 @@ class LiveServiceBackgroundTest {
     /** Fresh probe tickets the host forwards into the app's files (as MoqProbeInstrumentedTest.RefillLeases). */
     private class RefillPlayLeases(private val file: java.io.File, private val base: String) : LeaseSource {
         private val used = HashSet<String>()
+        /** Acquires, and those refused for want of a forwarded ticket (the combined round's return evidence). */
+        @Volatile var acquires = 0
+        @Volatile var refused = 0
         override fun acquire(): Lease {
+            acquires++
             val q = runCatching { file.readLines() }.getOrDefault(emptyList()).map { it.substringAfter(' ') }
                 .lastOrNull { it.isNotBlank() && it !in used }
-                ?: throw studio.conspect.cast.tv.live.session.LeaseRefused(studio.conspect.cast.tv.live.session.LegFailure.Busy(503))
+                ?: run { refused++; throw studio.conspect.cast.tv.live.session.LeaseRefused(studio.conspect.cast.tv.live.session.LegFailure.Busy(503)) }
             used += q
             return Lease("refill-${used.size}", 1, "$base?$q", "media", 48_000, SystemClock.elapsedRealtime(), "audio", "video")
         }
@@ -200,6 +204,9 @@ class LiveServiceBackgroundTest {
         val ctx = instrumentation.targetContext
         val playBase = "https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/"
         val playLeases = RefillPlayLeases(java.io.File(ctx.filesDir, "moq-refill.txt"), playBase)
+        // The return plays the probe, which has its own certificate (run 51862616491: pinned to the receiver's only,
+        // the return never connected and played nothing).
+        val playTls = MoqTls(listOf(checkNotNull(args.getString("moqPlayFingerprint")) { "moqPlayFingerprint" }))
         var publisher: MoqPublisher? = null
         var rig: LiveRig? = null
         var ret: studio.conspect.cast.tv.live.service.MoqReturnLeg? = null
@@ -208,7 +215,7 @@ class LiveServiceBackgroundTest {
                 MoqPublisher(leases, tls, wantVideo = v, wantAudio = a, videoHint = 640 to 360, audioConfig = asc,
                     quality = null, requestKeyframe = key, applyQuality = {}, onView = onView,
                     timeline = { report("moq_combined_leg", it) }).also { publisher = it }
-            }, changed, returnFor = { ch -> studio.conspect.cast.tv.live.service.MoqReturnLeg(c, playLeases, tls, ch).also { ret = it } },
+            }, changed, returnFor = { ch -> studio.conspect.cast.tv.live.service.MoqReturnLeg(c, playLeases, playTls, ch).also { ret = it } },
                 isoFor = studio.conspect.cast.tv.live.service.RigIso(c, "0")).also { rig = it }
         }
         val intent = LiveIntent("probe", "android-combined", camera = true, mic = true, iso = true, returnOn = true,
@@ -235,7 +242,8 @@ class LiveServiceBackgroundTest {
                 "iso=${rig?.isoRecording},iso_problem=${rig?.isoProblem?.replace(' ', '_')}")
             lastV = v; lastA = a; lastFrames = played
         }
-        report("moq_combined_return", ret?.player_?.let { "silent_ms=${it.audioSilentMs},${it.renewalReport()}" } ?: "none")
+        report("moq_combined_return", (ret?.player_?.let { "silent_ms=${it.audioSilentMs},${it.renewalReport()}" } ?: "none") +
+            ",lease_acquires=${playLeases.acquires},lease_refused=${playLeases.refused},leg_made=${ret != null}")
         // Stop the ISO first (the file is closed and published), then live.
         ctx.startService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_STOP_ISO))
         Thread.sleep(5_000)
