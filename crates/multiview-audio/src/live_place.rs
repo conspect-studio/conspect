@@ -231,6 +231,18 @@ impl LiveAudioClock {
         }
     }
 
+    /// The store frame where sender time `pts_us` plays: the session's
+    /// current mapping (anchor, lead, gaps, stretch and cuts included), so a
+    /// picture stamped with the same sender time can be placed on its sound.
+    /// `None` before the first block.
+    #[must_use]
+    pub fn position_of(&self, pts_us: i64) -> Option<i64> {
+        let (next, expected) = (self.next?, self.expected_us?);
+        let delta = i128::from(pts_us.saturating_sub(expected)) * i128::from(self.rate);
+        let frames = i64::try_from(delta.div_euclid(1_000_000)).ok()?;
+        Some(next.saturating_add(frames))
+    }
+
     /// Continue the timeline at `at` (the start cut: audio written while the
     /// bus was not reading was replaced up to `at`).
     fn cut_to(&mut self, at: i64) {
@@ -451,6 +463,23 @@ impl LiveAudioPlacer {
     #[must_use]
     pub const fn clock(&self) -> &LiveAudioClock {
         &self.clock
+    }
+
+    /// Apply the start cut now if the bus has started reading since this
+    /// session anchored (see `start_cut`), so [`position_of`](Self::position_of)
+    /// answers on the timeline the bus will play.
+    ///
+    /// # Errors
+    /// The store's write rejection.
+    pub fn follow_bus(&mut self, store: &AudioStore) -> crate::error::Result<()> {
+        self.start_cut(store, store.read_cursor(), store.format())
+    }
+
+    /// The store frame where sender time `pts_us` plays (see
+    /// [`LiveAudioClock::position_of`]).
+    #[must_use]
+    pub fn position_of(&self, pts_us: i64) -> Option<i64> {
+        self.clock.position_of(pts_us)
     }
 
     /// Place `block` (sender time `pts_us`) into `store` relative to its bus
