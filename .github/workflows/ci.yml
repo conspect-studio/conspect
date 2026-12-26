@@ -142,7 +142,7 @@ jobs:
             cast:
               - '{crates/multiview-output/src/hls/**,crates/multiview-output/examples/cast_*,crates/multiview-cli/src/cast_output*,crates/multiview-cli/src/cast_output/**,crates/multiview-control/src/cast*,crates/multiview-control/src/cast*/**,crates/multiview-control/src/routes/cast*,tools/cast-proof/**,web/src/cast/**,.github/workflows/ci.yml}'
             monitorwall:
-              - '{crates/multiview-cli/src/monitor_wall.rs,crates/multiview-cli/src/output_window_registry.rs,crates/multiview-cli/src/whep.rs,crates/multiview-webrtc/src/whep_egress.rs,crates/multiview-webrtc/src/transport/**,crates/multiview-moq/src/**,crates/multiview-audio/src/**,crates/multiview-cli/src/moq_ingest.rs,crates/multiview-cli/src/pipeline.rs,crates/multiview-cli/tests/moq_*.rs,.github/workflows/ci.yml}'
+              - '{crates/multiview-cli/src/monitor_wall.rs,crates/multiview-cli/src/output_window_registry.rs,crates/multiview-cli/src/whep.rs,crates/multiview-webrtc/src/whep_egress.rs,crates/multiview-webrtc/src/transport/**,crates/multiview-moq/**,crates/multiview-audio/**,crates/multiview-webrtc/**,crates/multiview-cli/src/live_av.rs,crates/multiview-cli/src/moq_ingest.rs,crates/multiview-cli/src/webrtc_ingest.rs,crates/multiview-cli/src/audio.rs,crates/multiview-cli/src/pipeline.rs,crates/multiview-cli/tests/moq_*.rs,crates/multiview-cli/tests/whip_program_output.rs,.github/workflows/ci.yml}'
             androidtv:
               - '{clients/androidtv/**,docs/contracts/android-app/**,.github/workflows/ci.yml,.github/workflows/android-release.yml}'
 
@@ -927,10 +927,18 @@ jobs:
           fi
           ffmpeg -hide_banner -encoders | grep -q libx264
           CONSPECT_REQUIRE_FFMPEG_CLI=1 cargo test --locked -p multiview-cli --features moq-output \
-            --test moq_program_output --test moq_live_source -- --color never 2>&1 | tee moq-ingest-e2e.log
+            --test moq_program_output --test moq_live_source -- --color never --nocapture 2>&1 | tee moq-ingest-e2e.log
           grep -Fq 'test a_late_phone_reaches_programme_pixels_and_tone ... ok' moq-ingest-e2e.log
+          grep -Fq 'test a_phone_dialled_before_the_programme_starts_plays_at_its_lead ... ok' moq-ingest-e2e.log
+          grep -Fq 'test a_stall_through_the_real_path_costs_stall_minus_lead ... ok' moq-ingest-e2e.log
           grep -Fq 'test a_moq_source_added_live_is_published_routed_unrouted_and_removed ... ok' moq-ingest-e2e.log
           if grep -Fq 'SKIPPED:' moq-ingest-e2e.log; then echo "::error::a MoQ e2e test skipped"; exit 1; fi
+          # WHIP into programme output: picture meets its sound (same fixture
+          # needs: the ffmpeg CLI with libx264, required by name, no skip).
+          CONSPECT_REQUIRE_FFMPEG_CLI=1 cargo test --locked -p multiview-cli --features gpl-codecs,webrtc-native \
+            --test whip_program_output -- --color never --nocapture 2>&1 | tee whip-program-e2e.log
+          grep -Fq 'test a_whip_publishers_picture_meets_its_sound ... ok' whip-program-e2e.log
+          if grep -Fq 'SKIPPED:' whip-program-e2e.log; then echo "::error::a WHIP e2e test skipped"; exit 1; fi
           TRIXIE
 
   # Cast playback proof (ADR-0111, tools/cast-proof/README.md): the REAL engine
