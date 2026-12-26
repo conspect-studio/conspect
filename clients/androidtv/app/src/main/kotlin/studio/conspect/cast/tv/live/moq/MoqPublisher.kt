@@ -363,6 +363,10 @@ internal class MoqPublisher(
     /** Stalls seen, stalls that recovered on the same connection, and switches to a new leg after a long stall. */
     @Volatile var stalls = 0L
         private set
+    /** Steps where peer packets arrived but the RTT did not move, over every leg ([AckWatch.unprovenSteps]; lead: the
+     *  false-alarm risk of the RTT rule, counted outside the cuts by the emulator). */
+    @Volatile var unprovenSteps = 0L
+        private set
     @Volatile var stallsRecovered = 0L
         private set
     @Volatile var stallSwitches = 0L
@@ -394,8 +398,9 @@ internal class MoqPublisher(
             delay(AckWatch.STEP_MS)
             val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
             val now = nowMs()
-            val verdict = w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), now,
-                rttUs = st.rttUs?.toLong(), packetsLost = st.packetsLost?.toLong())
+            val before = w.unprovenSteps
+            val verdict = w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), now, rttUs = st.rttUs?.toLong())
+            unprovenSteps += w.unprovenSteps - before
             when (StallPolicy.on(verdict, peerSilent, peerStalled)) {
                 StallPolicy.Action.NONE -> {}
                 // Lead (run 51949868154, path-dead-2 missed): the steps are marked at every silence window, not only at
@@ -535,8 +540,15 @@ internal object StallPolicy {
  * no acked-packet or in-flight count (moq-ffi 0.4.27 MoqSessionStats: rtt, send-rate estimate, bytes and packets
  * sent/received/lost). An ACK that acknowledges NEW packets is what moves the smoothed RTT (a sample is taken only
  * when the largest acknowledged packet advances) or declares losses; a peer probe or PING while it hears nothing
- * moves neither. So, when the RTT is reported: heard = a peer packet arrived AND (the RTT changed, or losses grew, or
- * a burst of [BURST] packets arrived in one step, which no probe sends). Without an RTT: any peer packet, as before.
+ * moves neither. So heard = a peer packet arrived AND the RTT (microseconds) changed.
+ *
+ * Arrivals alone never count, however many (lead, on 7bb6e246): keep-alives and probes prove nothing about our
+ * direction. Return media is no exception and cannot inflate these counters anyway: [MoqReturnPlayer] dials its own
+ * session on its own lease. Declared losses do not count either: a time-threshold loss can be declared after the
+ * last ACK without any new one.
+ *
+ * Until the RTT has moved once on this connection (no RTT yet, or the transport's initial default before its first
+ * sample) any peer packet counts, as before: a fresh connection is never declared dead on a value that cannot move yet.
  */
 internal class AckWatch {
     enum class Verdict { OK, SILENT, DEAD }
@@ -553,23 +565,28 @@ internal class AckWatch {
     val recent = ArrayDeque<String>()
 
     private var lastRtt: Long? = null
-    private var lost = -1L
+    /** The RTT has moved at least once on this connection: from here on only its movement is evidence. */
+    private var rttLive = false
+    /** Steps where peer packets arrived but the RTT did not move, after it went live (diagnostics: false-alarm risk). */
+    var unprovenSteps = 0L
+        private set
 
-    fun sample(packetsSent: Long?, packetsReceived: Long?, nowMs: Long, rttUs: Long? = null, packetsLost: Long? = null): Verdict {
+    fun sample(packetsSent: Long?, packetsReceived: Long?, nowMs: Long, rttUs: Long? = null): Verdict {
         if (packetsSent == null || packetsReceived == null) return Verdict.OK
         val got = if (received >= 0) packetsReceived - received else 0
         val rttMoved = rttUs != null && lastRtt != null && rttUs != lastRtt
-        val lossGrew = packetsLost != null && lost >= 0 && packetsLost > lost
+        if (rttMoved) rttLive = true
+        val arrived = received >= 0 && packetsReceived > received
+        val proven = rttLive && rttUs != null
+        if (proven && arrived && !rttMoved) unprovenSteps++
         if (sent >= 0) {
-            // "sent/received" and, with an RTT, "+" when it moved (an ACK of new packets) or "!" when it did not.
-            recent.addLast("${packetsSent - sent}/$got" + if (rttUs == null || got == 0L) "" else if (rttMoved || lossGrew) "+" else "!")
+            // "sent/received" and, once the RTT is live, "+" when it moved (an ACK of new packets) or "!" when not.
+            recent.addLast("${packetsSent - sent}/$got" + if (!proven || got == 0L) "" else if (rttMoved) "+" else "!")
             if (recent.size > 20) recent.removeFirst()
         }
-        val arrived = received >= 0 && packetsReceived > received
-        val heard = arrived && (rttUs == null || rttMoved || lossGrew || got >= BURST)
+        val heard = arrived && (!proven || rttMoved)
         sent = packetsSent; received = packetsReceived
         if (rttUs != null) lastRtt = rttUs
-        if (packetsLost != null) lost = packetsLost
         // A reply is owed while anything was sent since the peer was last heard. Run 51862616491 (path-dead-5,
         // 2136 ms): a dead path fills QUIC's congestion window, the sender then STOPS sending new packets, and
         // "nothing sent this step" used to restart the silence clock. Only a quiet sender with nothing outstanding
@@ -588,9 +605,5 @@ internal class AckWatch {
     /** 1.25 s of total silence while sending, measured from the last sample that heard the peer (an ACK is due
      * every couple of packets). Worst case from the cut: the last reply heard up to one RTT plus one [STEP_MS] after
      * it, then [SILENT_MS], then the view's post: about 1.25 + 0.1 + RTT + post, inside the 2 s lead asked for. */
-    companion object {
-        const val SILENT_MS = 1_250L; const val STEP_MS = 100L
-        /** Peer packets in one step that only acknowledgements explain (a PTO probe is one or two datagrams). */
-        const val BURST = 4L
-    }
+    companion object { const val SILENT_MS = 1_250L; const val STEP_MS = 100L }
 }

@@ -463,7 +463,7 @@ def path_cuts(output: str, events: list[dict]) -> list[dict]:
     ticks = []
     for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=.*?unix_ms=(\d+),([^\r\n]*)', output, re.M):
         kv = dict(x.split('=', 1) for x in m.group(2).split(',') if '=' in x)
-        ticks.append((int(m.group(1)), {k: int(kv[k]) for k in ('stalls', 'stalls_recovered', 'switches', 'redials')
+        ticks.append((int(m.group(1)), {k: int(kv[k]) for k in ('stalls', 'stalls_recovered', 'switches', 'redials', 'unproven')
                                         if k in kv and kv[k].lstrip('-').isdigit()}))
     rows = []
     for e in events:
@@ -480,8 +480,19 @@ def path_cuts(output: str, events: list[dict]) -> list[dict]:
         row = dict(cut_s=secs, **d)
         if secs <= 2:
             row['same_connection'] = d['switches'] == 0 and d['redials'] == 0
+        if any('unproven' in c for _, c in ticks):
+            row['unproven'] = after.get('unproven', 0) - before.get('unproven', 0)
         rows.append(row)
     return rows
+
+
+def unproven_outside_cuts(output: str, events: list[dict]) -> int | None:
+    """Lead (on 7bb6e246): steps where peer packets arrived but the RTT did not move, outside the dead-path windows
+    (cut start to 15 s after restore): the RTT rule's false-alarm risk on a working link. None when not reported."""
+    last = [int(m.group(1)) for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=[^\r\n]*?,unproven=(\d+)', output, re.M)]
+    if not last:
+        return None
+    return max(last) - sum(r.get('unproven', 0) for r in path_cuts(output, events))
 
 
 def state_changes(output: str, events: list[dict]) -> list[dict]:
@@ -2049,6 +2060,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     verdict['events'] = done
     verdict['state_change'] = state_changes(out, done)
     verdict['path_cuts'] = path_cuts(out, done)
+    verdict['unproven_outside_cuts'] = unproven_outside_cuts(out, done)
     for row in verdict['path_cuts']:
         print('path cut ' + ' '.join(f'{k}={v}' for k, v in row.items()), file=sys.stderr)
     for row in verdict['state_change']:

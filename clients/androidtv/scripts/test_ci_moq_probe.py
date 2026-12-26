@@ -662,6 +662,15 @@ class DeadLinkTest(unittest.TestCase):
         bad = '\n'.join([tick(9_000, 0, 0, 0, 0), tick(13_000, 1, 0, 1, 0)])
         self.assertFalse(mp.path_cuts(bad, events)[0]['same_connection'])
 
+    def test_unproven_steps_are_counted_outside_the_cuts(self):
+        tick = 'INSTRUMENTATION_STATUS: moq_bg_tick=t={t},unix_ms={ms},video=30,audio=47,stalls=0,stalls_recovered=0,switches=0,redials=0,unproven={u}'
+        out = '\n'.join(tick.format(t=t, ms=t * 1000, u=u) for t, u in [(1, 0), (5, 2), (9, 9), (40, 10), (60, 13)])
+        ev = [dict(event='path-dead-2', offset_ms=0, clock_error_ms=5, started_ms=6_000, unix_ms=6_000),
+              dict(event='path-restored-2', offset_ms=0, clock_error_ms=5, started_ms=8_000, unix_ms=8_000)]
+        self.assertEqual(7, mp.path_cuts(out, ev)[0]['unproven'])  # 2 -> 9 inside [6 s, 23 s]
+        self.assertEqual(6, mp.unproven_outside_cuts(out, ev))     # 13 in all, 7 inside
+        self.assertIsNone(mp.unproven_outside_cuts(out.replace(',unproven=', ',x='), ev))
+
     def test_unconfirmed_units_count_as_sent_and_are_reported(self):
         tick = 'INSTRUMENTATION_STATUS: moq_bg_tick=t={t},unix_ms={ms},video=30,audio={a},leases=-1,audio_lag_ms=1,enc_busy=0,unconfirmed_video=0,unconfirmed_audio={u}'
         out = '\n'.join(tick.format(t=i, ms=1_000_000 + i * 1000, a=47 - (10 if i == 5 else 0), u=10 if i == 5 else 0)

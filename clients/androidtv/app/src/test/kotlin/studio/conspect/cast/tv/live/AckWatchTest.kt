@@ -138,26 +138,36 @@ class AckWatchTest {
     /** Lead, run 51949868154 (path-dead-2 never noticed, the receiver got nothing for 2 s): the cut drops only our
      *  direction, so the peer's lone probes still arrive. They acknowledge nothing new: the RTT does not move. */
     @Test fun loneProbesThatAcknowledgeNothingDoNotHideADeadPath() {
+        assertDeadAfterOneWayCut(peerPacketsPerProbe = 1, everyMs = 300)
+    }
+
+    /** Lead, on 7bb6e246: arrivals prove nothing about our direction however many there are. 20 peer packets in
+     *  every step with a frozen RTT (keep-alives, probes, anything the peer sends) must still be DEAD. */
+    @Test fun manyPeerPacketsPerStepWithAFrozenRttAreStillDead() {
+        assertDeadAfterOneWayCut(peerPacketsPerProbe = 20, everyMs = AckWatch.STEP_MS)
+    }
+
+    private fun assertDeadAfterOneWayCut(peerPacketsPerProbe: Long, everyMs: Long) {
         val w = AckWatch()
         var sent = 0L; var recv = 0L; var t = 0L; var rtt = 40_000L
-        for (i in 0 until 50) { sent += 10; recv += 5; rtt += if (i % 2 == 0) 37 else -29; w.sample(sent, recv, t, rtt, 0); t += 100 }
+        for (i in 0 until 50) { sent += 10; recv += 5; rtt += if (i % 2 == 0) 37 else -29; w.sample(sent, recv, t, rtt); t += 100 }
         val cut = t
         var dead = -1L
         while (t < cut + 3_000 && dead < 0) {
             sent += 3
-            if ((t - cut) % 300 == 0L) recv += 1                // a probe or PING from the peer, every 300 ms
-            if (w.sample(sent, recv, t, rtt, 0) == DEAD) dead = t // the RTT is frozen: no new packet acknowledged
+            if ((t - cut) % everyMs == 0L) recv += peerPacketsPerProbe
+            if (w.sample(sent, recv, t, rtt) == DEAD) dead = t // the RTT is frozen: no new packet acknowledged
             t += 100
         }
         assertTrue("dead ${dead - cut} ms after the cut", dead > 0 && dead - cut <= AckWatch.SILENT_MS + AckWatch.STEP_MS)
     }
 
-    /** ...while real acknowledgements, even a single one per step, keep it alive: the RTT moves with each. */
+    /** Real acknowledgements, even a single one per step, keep it alive: the smoothed RTT (microseconds) moves. */
     @Test fun acknowledgementsThatMoveTheRttKeepItAlive() {
         val w = AckWatch()
         var sent = 0L; var recv = 0L; var rtt = 40_000L
         for (i in 0 until 200) { sent += 10; recv += 1; rtt += if (i % 2 == 0) 50 else -40
-            assertEquals(OK, w.sample(sent, recv, i * 100L, rtt, 0)) }
+            assertEquals(OK, w.sample(sent, recv, i * 100L, rtt)) }
     }
 
     /** "A 1.15 s reply gap is never dead" holds with the RTT too: each reply moves it. */
@@ -168,8 +178,48 @@ class AckWatchTest {
         while (t < 30_000) {
             sent += 10
             if (t >= next) { recv += 1; rtt += 11; next = t + gap }
-            assertNotEquals("at $t", DEAD, w.sample(sent, recv, t, rtt, 0))
+            assertNotEquals("at $t", DEAD, w.sample(sent, recv, t, rtt))
             t += AckWatch.STEP_MS
         }
+    }
+
+    /** Lead, false alarms (1/3): mic only, about 47 small packets a second, on a very steady link. The RTT moves by a
+     *  microsecond or more on nearly every ACK; even when several ACKs in a row leave it unchanged, an ACK that moves
+     *  it within SILENT_MS keeps the link alive. Here: the RTT moves on only every 8th ACK (one every ~800 ms). */
+    @Test fun micOnlyOnASteadyLinkIsNeverDead() {
+        val w = AckWatch()
+        var sent = 0L; var recv = 0L; var rtt = 20_000L; var acks = 0
+        for (i in 0 until 600) {
+            sent += if (i % 2 == 0) 5 else 4                       // ~47 audio packets a second
+            recv += 1; acks++                                      // one ACK per step
+            if (acks % 8 == 0) rtt += if (acks % 16 == 0) 1 else -1
+            assertNotEquals("step $i", DEAD, w.sample(sent, recv, i * 100L, rtt))
+        }
+    }
+
+    /** False alarms (2/3): a long delayed-ACK peer (max_ack_delay up to 1 s instead of 25 ms): one ACK a second,
+     *  each moving the RTT. Never DEAD; SILENT between ACKs is expected and only holds units unconfirmed. */
+    @Test fun aLongDelayedAckPeerIsNeverDead() {
+        val w = AckWatch()
+        var sent = 0L; var recv = 0L; var rtt = 60_000L
+        for (i in 0 until 300) {
+            sent += 10
+            if (i % 10 == 0) { recv += 1; rtt += if (i % 20 == 0) 900 else -700 }
+            assertNotEquals("step $i", DEAD, w.sample(sent, recv, i * 100L, rtt))
+        }
+    }
+
+    /** False alarms (3/3): the first second after connecting. No RTT yet (null), then the transport's initial
+     *  default (kInitialRtt, 333 ms in RFC 9002) that has not moved: any peer packet is evidence until the RTT first moves. */
+    @Test fun theFirstSecondAfterConnectingIsNeverDeadOnAnUnmovedRtt() {
+        val w = AckWatch()
+        var sent = 0L; var recv = 0L
+        for (i in 0 until 5) { sent += 10; recv += 2; assertEquals(OK, w.sample(sent, recv, i * 100L, null)) }
+        for (i in 5 until 30) { sent += 10; recv += 2; assertEquals(OK, w.sample(sent, recv, i * 100L, 333_000)) }
+        assertEquals(0L, w.unprovenSteps)
+        // Once it has moved, an unmoved RTT is no longer evidence, and steps that only had arrivals are counted.
+        sent += 10; recv += 2; assertEquals(OK, w.sample(sent, recv, 3_000, 41_000))
+        for (i in 31 until 50) { sent += 10; recv += 2; w.sample(sent, recv, i * 100L, 41_000) }
+        assertTrue(w.unprovenSteps > 0)
     }
 }
