@@ -667,6 +667,12 @@ class FatalAttributionTest(unittest.TestCase):
 
 
 class ScreenSaysTest(unittest.TestCase):
+    def test_an_away_alert_over_the_live_screen_is_seen(self):
+        rec = f'  NotificationRecord(0x0abc: pkg={mp.es.APP_ID} user=UserHandle{{0}} id=1072 tag=null importance=4 key=0|x)'
+        self.assertTrue(mp.away_alert_shown(rec))
+        self.assertFalse(mp.away_alert_shown(rec.replace('id=1072', 'id=1070')))
+        self.assertFalse(mp.away_alert_shown(rec.replace(mp.es.APP_ID, 'com.other')))
+
     def test_a_shot_must_say_the_state_its_name_claims(self):
         says = dict(chip='Not live · nothing sent', pill='-', picture='shown')
         self.assertEqual([], mp.says_mismatch(says, dict(chip='^Not live')))

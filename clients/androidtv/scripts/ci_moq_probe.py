@@ -597,6 +597,11 @@ def screen_state(sh, expect: str | None, pid_at_launch: str | None) -> dict:
     return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:])
 
 
+def away_alert_shown(notifications: str) -> bool:
+    """Pure: the app's "you left the app" style event notification (id 1072) is posted (dumpsys notification)."""
+    return bool(re.search(r'NotificationRecord\([^)]*pkg=' + re.escape(es.APP_ID) + r'[^)]*id=1072\b', notifications))
+
+
 def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
     """FATAL EXCEPTION blocks (first lines) and ANRs from a logcat dump, redacted and bounded. Attributed by process
     (lead, run 51862616491: SystemUI's own flipendo crash is Google's): a block whose "Process:" line names another
@@ -780,6 +785,14 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             state = screen_state(sh, expect, launched['pid'] if pid_check else None)
         except Exception as exc:
             state = dict(state='FAILED', why=[f'state check {type(exc).__name__}'])
+        # Lead (run 51873903508): the away alert must never cover the open live screen.
+        if expect == LIVE_ACTIVITY and state.get('state') == 'OK':
+            try:
+                if away_alert_shown(sh('dumpsys', 'notification', '--noredact')):
+                    state['state'] = 'FAILED'
+                    state.setdefault('why', []).append('an away alert is posted while the live screen is open')
+            except Exception:  # noqa: BLE001 - a missing dumpsys is no evidence either way
+                pass
         if says is not None:
             told = screen_says(device)
             state['says'] = told

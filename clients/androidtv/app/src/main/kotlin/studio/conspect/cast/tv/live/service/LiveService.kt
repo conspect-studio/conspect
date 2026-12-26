@@ -54,6 +54,8 @@ class LiveService : Service() {
         private const val MONITOR_MS = 1_000L
 
         /** Builds the media side for an intent. Set by the connected flow (and by the emulator background test). */
+        /** "You left the app" waits this long, so a rotation or a lab move never raises it. */
+        const val LEFT_ALERT_DELAY_MS = 2_000L
         @Volatile internal var rigFactory: ((Context, LiveIntent, onChanged: () -> Unit) -> MediaRig)? = null
 
         /** Called from the app's start: a persisted intent means the last process died while live. */
@@ -277,8 +279,28 @@ class LiveService : Service() {
     /** An activity showing the broadcast came on screen or left it (binding alone is not "on screen"). */
     internal fun screenVisible(on: Boolean) {
         visibleScreens = maxOf(0, visibleScreens + if (on) 1 else -1)
-        post(offScreen.visibility(visibleScreens > 0, controller.mode is LiveMode.Running))
+        val events = offScreen.visibility(visibleScreens > 0, controller.mode is LiveMode.Running)
+        main.removeCallbacks(leftAlert)
+        if (visibleScreens > 0) {
+            // Back on screen: an away alert is stale; withdraw it (lead, run 51873903508: it covered the live screen).
+            getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_EVENT)
+        } else if (OffScreenEvent.LEFT_WHILE_LIVE in events) {
+            // A rotation, the shade or a dialog pauses the screen for a moment: alert only if it stays away.
+            main.postDelayed(leftAlert, LEFT_ALERT_DELAY_MS)
+        }
+        post(events - OffScreenEvent.LEFT_WHILE_LIVE)
     }
+
+    private val leftAlert = Runnable {
+        if (visibleScreens == 0 && !appOnScreen()) post(listOf(OffScreenEvent.LEFT_WHILE_LIVE))
+    }
+
+    /** Another of the app's own screens (the library, sign-in) is not "left the app". */
+    private fun appOnScreen(): Boolean = runCatching {
+        val me = android.app.ActivityManager.RunningAppProcessInfo()
+        android.app.ActivityManager.getMyMemoryState(me)
+        me.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }.getOrDefault(false)
 
     /** "Not sending for 4 min while you were away": read once by the screen that comes back. */
     internal fun takeAwayNoteMs(): Long? = offScreen.takeAwayNoteMs()
