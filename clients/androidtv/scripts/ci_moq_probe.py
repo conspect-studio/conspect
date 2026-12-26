@@ -242,7 +242,51 @@ PATH_DEAD_S = (2, 5, 20)
 HOST_FW = ('__host__:iptables', '__host__:ip6tables')
 # Lead (#1070): from a dead link to the live screen leaving "Sending".
 STATE_CHANGE_MAX_MS = 2_000
-CLOCK_SKEW_MS = 250
+# Lead (run 9e82f26c): the device clock was ~0.8 s behind the host's, so a fixed tolerance hid it and flattered three
+# path-dead passes. The offset is MEASURED around each event (clock_offset); the tolerance is that measurement's own
+# error, and an event whose error is over CLOCK_ERROR_MAX_MS is "clock not measured", a failure.
+CLOCK_ERROR_MAX_MS = 100
+# AckWatch.SILENT_MS (MoqPublisher.kt): the publisher cannot call a link dead before this much silence.
+SILENT_MS = 1_250
+# The last ack before a cut may precede the cut's start by up to one unit interval (30 fps video, 47/s audio): a
+# flip earlier than SILENT_MS minus this (and minus the clock error) is a measurement fault, never a pass.
+LAST_ACK_SLACK_MS = 100
+
+
+def clock_offset(read_device, now=time.time, samples: int = 3) -> dict:
+    """Device clock minus host clock, in ms, from [samples] reads of the device clock each between two host
+    timestamps: offset = device - midpoint, error = half the round trip (the read happened somewhere inside it).
+    The sample with the smallest error is kept. Device ms = host ms + offset_ms. Never raises."""
+    best = None
+    for _ in range(samples):
+        h0 = now()
+        try:
+            d = read_device()
+        except Exception:  # noqa: BLE001 - a failed read is no sample
+            d = None
+        h1 = now()
+        if d is None:
+            continue
+        err, off = (h1 - h0) / 2 * 1000, (d - (h0 + h1) / 2) * 1000
+        if best is None or err < best[1]:
+            best = (off, err)
+    if best is None:
+        return dict(offset_ms=None, clock_error_ms=None)
+    return dict(offset_ms=round(best[0]), clock_error_ms=round(best[1], 1))
+
+
+def clock_problem(e: dict) -> str | None:
+    """Pure: why an event's clock conversion cannot be trusted, or None."""
+    if e.get('offset_ms') is None or e.get('clock_error_ms') is None:
+        return f"{e['event']}: clock not measured"
+    if e['clock_error_ms'] > CLOCK_ERROR_MAX_MS:
+        return f"{e['event']}: clock not measured (error {e['clock_error_ms']} ms > {CLOCK_ERROR_MAX_MS} ms)"
+    return None
+
+
+def dev_ms(e: dict, key: str = 'unix_ms') -> int:
+    """Pure: a host-clock event time converted to the device clock with that event's measured offset."""
+    return int(e[key]) + int(e.get('offset_ms') or 0)
 
 
 def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[str]]]]:
@@ -321,7 +365,9 @@ def path_cuts(output: str, events: list[dict]) -> list[dict]:
             continue
         secs = int(e['event'].rsplit('-', 1)[1])
         back = next((r for r in events if r['event'] == f'path-restored-{secs}'), None)
-        lo = e.get('started_ms', e['unix_ms']); hi = (back['unix_ms'] if back else lo + secs * 1000) + 15_000
+        # Ticks carry the device clock; the events the host's: converted with each event's measured offset.
+        lo = dev_ms(e, 'started_ms' if 'started_ms' in e else 'unix_ms')
+        hi = (dev_ms(back) if back else lo + secs * 1000) + 15_000
         before = next((c for t, c in reversed(ticks) if t < lo), {})
         after = next((c for t, c in reversed(ticks) if t <= hi), {})
         d = {k: after.get(k, 0) - before.get(k, 0) for k in ('stalls', 'stalls_recovered', 'switches', 'redials')}
@@ -333,27 +379,37 @@ def path_cuts(output: str, events: list[dict]) -> list[dict]:
 
 
 def state_changes(output: str, events: list[dict]) -> list[dict]:
-    """For each link-killing event, ms from the event's start to the first view that is not "Sending" (device wall
-    clock against the runner's; the emulator takes the host clock). ok needs it within STATE_CHANGE_MAX_MS."""
+    """For each link-killing event, ms from the event's start to the first view that is not "Sending". Views carry
+    the device clock and events the host's: each event is converted with the offset measured around it, and the
+    tolerance is that measurement's error (lead, run 9e82f26c). ok needs it within STATE_CHANGE_MAX_MS, a measured
+    clock, and, for a dead path, no flip before the publisher could have seen SILENT_MS of silence (a measurement
+    fault, never a pass)."""
     views = [(int(m.group(1)), m.group(2), m.group(3) == 'true') for m in VIEW.finditer(output)]
     rows = []
     for e in events:
         if e['event'] != 'network-off' and not e['event'].startswith('path-dead-'):
             continue
-        at = e.get('started_ms', e['unix_ms'])
-        # The device stamps views with its own clock and the host stamps the event with its own: they differ by tens
-        # of ms (run 51904479070, network-off: the screen left Sending at device 520496, the host started the
-        # command at its 52051x, so the flip looked "before" the event and the next non-sending view, 2 min later,
-        # was taken). A flip up to CLOCK_SKEW_MS before the event counts as immediate (0 ms); before that it is not
-        # caused by the event.
-        lo = at - CLOCK_SKEW_MS
+        bad_clock = clock_problem(e)
+        if bad_clock:
+            rows.append(dict(event=e['event'], ok=False, why=bad_clock, ms=None))
+            continue
+        err = e['clock_error_ms']
+        at = dev_ms(e, 'started_ms' if 'started_ms' in e else 'unix_ms')
+        # A flip within the measured error before the event counts as immediate (0 ms); earlier, it is not the event's.
+        lo = at - err
         before = [v for v in views if v[0] <= lo]
         was_sending = bool(before) and before[-1][2]
         after = next((v for v in views if v[0] > lo and not v[2]), None)
         ms = max(0, after[0] - at) if after else None
-        rows.append(dict(event=e['event'], was_sending=was_sending, ms=ms, to=after[1] if after else None,
-                         ms_after_applied=max(0, after[0] - e['applied_ms']) if after and 'applied_ms' in e else None,
-                         ok=was_sending and ms is not None and ms <= STATE_CHANGE_MAX_MS))
+        row = dict(event=e['event'], was_sending=was_sending, ms=ms, to=after[1] if after else None,
+                   ms_after_applied=max(0, after[0] - dev_ms(e, 'applied_ms')) if after and 'applied_ms' in e else None,
+                   offset_ms=e['offset_ms'], clock_error_ms=err,
+                   ok=was_sending and ms is not None and ms <= STATE_CHANGE_MAX_MS)
+        floor = SILENT_MS - LAST_ACK_SLACK_MS - err
+        if e['event'].startswith('path-dead-') and ms is not None and ms < floor:
+            row.update(ok=False, why=f'measurement fault: {ms} ms is under the {floor:.0f} ms the publisher needs '
+                                     f'to see a dead link (SILENT_MS {SILENT_MS})')
+        rows.append(row)
     return rows
 
 
@@ -393,7 +449,7 @@ RECV_SKIPS = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=\S+)? session=(\d
 DELIVERY_MIN = 0.995
 
 
-def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: int) -> dict:
+def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: int, offset_ms: int = 0) -> dict:
     """Units sent on the phone vs units received at the receiver, for the whole session outside the deliberate network
     cut (from network-off to network-on + 30 s), matched by device wall-clock second, never from expected rates.
     Received is decoded at the receiver: delivery, not what a listener heard. Skip counters (cumulative per receiver
@@ -405,7 +461,8 @@ def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: in
         # Units written into a connection that was not acknowledging count as SENT for the ratio (lead: the
         # criterion must not hide them) and are reported on their own.
         v, a = int(uv.group(1)) if uv else 0, int(ua.group(1)) if ua else 0
-        sent[int(m.group(1)) // 1000] = [int(m.group(2)) + v, int(m.group(3)) + a, v, a]
+        # The sender's second in the HOST clock, the receiver's and the events' clock ([offset_ms] measured).
+        sent[(int(m.group(1)) - offset_ms) // 1000] = [int(m.group(2)) + v, int(m.group(3)) + a, v, a]
     recv = receiver_seconds(receiver_text)
     off = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'network-off'), None)
     on = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'network-on'), None)
@@ -437,6 +494,12 @@ def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: in
                 skipped=total, sessions=len(skips), audio_ok=audio >= DELIVERY_MIN,
                 unconfirmed_video=unconfirmed[0], unconfirmed_audio=unconfirmed[1],
                 unconfirmed_audio_outside_cut=unconfirmed_outside)
+
+
+def median_offset(events: list[dict]) -> int:
+    """Pure: the median measured offset over a leg's events (0 when none was measured; that is failed elsewhere)."""
+    offs = sorted(e['offset_ms'] for e in events if e.get('offset_ms') is not None)
+    return offs[len(offs) // 2] if offs else 0
 
 
 def receiver_seconds(probe_text: str) -> dict[int, tuple[int, int]]:
@@ -1614,6 +1677,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     done = []
     for at, label, cmds in events:
         sleep(max(0.0, at - (time.monotonic() - began)))
+        clk = clock_offset(lambda: device_now(lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')))
         started_ms = int(time.time() * 1000)
         codes = []
         applied_ms = None
@@ -1640,8 +1704,9 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         # (run 775f24d0, path-dead-20 at 2022 ms): the rule lands somewhere between started_ms and applied_ms, so the
         # verdict stays on started_ms, the stricter clock; ms_after_applied shows how much of it was the host.
         done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000), started_ms=started_ms,
-                         applied_ms=applied_ms or started_ms))
-        print(f'background event t={at}s {label} exit={codes}', file=sys.stderr)
+                         applied_ms=applied_ms or started_ms, **clk))
+        print(f'background event t={at}s {label} exit={codes} offset_ms={clk["offset_ms"]} '
+              f'clock_error_ms={clk["clock_error_ms"]}', file=sys.stderr)
     worker.join(timeout=bg_seconds(events) + 240)
     leg_log(device, 'background', logs)
     out = result.get('out', '')
@@ -1672,12 +1737,13 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         for line in (r.get('am_lines', []) if isinstance(r, dict) else []):
             print(f'process kill {mode} am: {line}', file=sys.stderr)
     if receiver is not None:
-        verdict['delivery'] = delivery(out, receiver_text(), done, NET_LOSS_S)
+        verdict['delivery'] = delivery(out, receiver_text(), done, NET_LOSS_S, offset_ms=median_offset(done))
         d = verdict['delivery']
         print('delivery (outside the network cut, received = decoded at the receiver, not heard): ' +
               ' '.join(f'{k}={v}' for k, v in d.items()), file=sys.stderr)
     kill_bad = require_kill(verdict['process_kill'])
-    kill_bad += [f"{r['event']}: live screen left Sending after {r['ms']} ms (max {STATE_CHANGE_MAX_MS})"
+    kill_bad += [p for p in (clock_problem(e) for e in done) if p]
+    kill_bad += [f"{r['event']}: " + (r['why'] if r.get('why') else f"live screen left Sending after {r['ms']} ms (max {STATE_CHANGE_MAX_MS})")
                  for r in verdict['state_change'] if not r['ok']]
     kill_bad += [f"{r['cut_s']} s dead path: not ridden out on the same connection ({r})"
                  for r in verdict['path_cuts'] if r.get('same_connection') is False]
@@ -1873,8 +1939,10 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
     """Pure. Return playing and ISO recording through the cut, judged from the per-second ticks around the event
     wall clock; the ISO file must be frame-complete (no >100 ms picture gap, no regression, strict decode)."""
     ticks = combined_ticks(out)
-    off = next((e['unix_ms'] for e in events if e['event'] == 'network-off'), None)
-    on = next((e['unix_ms'] for e in events if e['event'] == 'network-on'), None)
+    # Ticks carry the device clock; events the host's, converted with each event's measured offset.
+    off = next((dev_ms(e) for e in events if e['event'] == 'network-off'), None)
+    on = next((dev_ms(e) for e in events if e['event'] == 'network-on'), None)
+    bad = [p for p in (clock_problem(e) for e in events) if p]
     def window(t):
         ms = int(t.get('unix_ms', 0))
         return 'before' if off is None or ms < off else 'cut' if on is None or ms < on else 'after'
@@ -1886,7 +1954,6 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
     sent_back = next((i for i, t in enumerate(after) if int(t.get('video', 0)) > 0), None)
     return_back = next((i for i, t in enumerate(after) if int(t.get('return_frames', 0)) > 0), None)
     iso_on = [t.get('iso') == 'true' for t in ticks if t.get('iso') is not None]
-    bad = []
     if not ticks:
         bad.append('no ticks')
     if any(not x for x in iso_on[3:]):
@@ -1927,8 +1994,9 @@ def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Pa
         done = []
         for at, label, cmds in combined_events():
             time.sleep(max(0.0, at - (time.monotonic() - began)))
+            clk = clock_offset(lambda: device_now(lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')))
             codes = [device.raw('shell', *c, timeout=30).returncode for c in cmds]
-            done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000)))
+            done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000), **clk))
         worker.join(timeout=COMBINED_S + 240)
     leg_log(device, 'combined', logs)
     out = result.get('out', '')

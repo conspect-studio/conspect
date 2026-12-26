@@ -1101,3 +1101,61 @@ class LegLogcatTest(unittest.TestCase):
         self.assertEqual((1, 0), (a['periods'], b['periods']))
         self.assertEqual([1798281542.1, 1798281542.1], a['window'])
         self.assertIn('no camera rate lines', b['why'])
+
+
+class ClockOffsetTest(unittest.TestCase):
+    """Lead (run 9e82f26c): the device clock was ~0.8 s behind the host's; measure it around each event."""
+
+    def view(self, ms, leg, sending):
+        return f'INSTRUMENTATION_STATUS: moq_bg_view=unix_ms={ms},leg={leg},sending={str(sending).lower()}'
+
+    def test_offset_is_device_minus_the_host_midpoint_and_the_tightest_sample_wins(self):
+        host = iter([100.000, 100.300, 200.000, 200.020, 300.000, 300.100])   # round trips 300, 20, 100 ms
+        dev = iter([99.0, 199.210, 299.3])
+        r = mp.clock_offset(lambda: next(dev), now=lambda: next(host))
+        self.assertEqual(dict(offset_ms=-800, clock_error_ms=10.0), r)
+
+    def test_no_read_means_not_measured(self):
+        def boom():
+            raise RuntimeError('adb')
+        self.assertEqual(dict(offset_ms=None, clock_error_ms=None), mp.clock_offset(boom, now=lambda: 1.0))
+
+    def test_the_9e82f26c_flip_is_timed_on_one_clock(self):
+        # Host network-off start 1798282190808; the device showed Reconnecting at its 1798282190291 while 800 ms
+        # behind: on one clock the flip came 283 ms after the event, not 517 ms before it.
+        out = '\n'.join([self.view(1798282100000, 'Live', True), self.view(1798282190291, 'Reconnecting', False)])
+        r = mp.state_changes(out, [dict(event='network-off', started_ms=1798282190808, unix_ms=1798282190900,
+                                        offset_ms=-800, clock_error_ms=12)])[0]
+        self.assertEqual((True, 283, True), (r['was_sending'], r['ms'], r['ok']))
+
+    def test_a_path_dead_flip_before_silent_ms_is_a_measurement_fault(self):
+        # 450 ms (as read in 9e82f26c with the clocks mixed): AckWatch cannot call a link dead that fast.
+        out = '\n'.join([self.view(1_000, 'Live', True), self.view(10_450, 'Reconnecting', False)])
+        r = mp.state_changes(out, [dict(event='path-dead-2', started_ms=10_000, unix_ms=10_050, offset_ms=0, clock_error_ms=10)])[0]
+        self.assertFalse(r['ok'])
+        self.assertIn('measurement fault', r['why'])
+        ok = mp.state_changes(out.replace('10450', '11300'), [dict(event='path-dead-2', started_ms=10_000, unix_ms=10_050,
+                                                                   offset_ms=0, clock_error_ms=10)])[0]
+        self.assertEqual((1300, True), (ok['ms'], ok['ok']))
+
+    def test_an_unmeasured_or_loose_clock_fails(self):
+        out = self.view(1_000, 'Live', True)
+        self.assertEqual('network-off: clock not measured', mp.state_changes(out, [dict(event='network-off', started_ms=5000, unix_ms=5000)])[0]['why'])
+        self.assertIn('error 140 ms > 100 ms', mp.clock_problem(dict(event='x', offset_ms=-800, clock_error_ms=140)))
+
+    def test_delivery_and_combined_convert_the_device_clock(self):
+        # Device 800 ms behind: a device tick at ...999.5 s belongs to host second 1000, where the receiver counted.
+        tick = 'INSTRUMENTATION_STATUS: moq_bg_tick=t={t},unix_ms={ms},video=30,audio=47,leases=-1'
+        out = '\n'.join(tick.format(t=i, ms=(1000 + i) * 1000 - 300) for i in range(1, 20))
+        recv = '\n'.join(f'RECV-SECOND unix_ms={(1000 + i) * 1000 + 600} session=1 video=30 audio=47' for i in range(1, 20))
+        self.assertEqual(1.0, mp.delivery(out, recv, [], 120, offset_ms=-800)['audio_ratio'])
+        ev = [dict(event='network-off', unix_ms=60_800, offset_ms=-800, clock_error_ms=5),
+              dict(event='network-on', unix_ms=75_800, offset_ms=-800, clock_error_ms=5)]
+        lines = [f'INSTRUMENTATION_STATUS: moq_combined_tick=unix_ms={s * 1000 + 500},video={0 if 60 <= s < 75 else 30},'
+                 f'audio=47,sending=true,return_playing=true,return_frames={0 if 60 <= s < 75 else 48000},iso=true,iso_problem=null'
+                 for s in range(120)]
+        v = mp.combined_verdict('\n'.join(lines), ev, dict(gaps_over_100ms=0, regressions=0, repeats=0,
+                                video_packet_order_violations=0, audio_coverage_ok=True), None)
+        self.assertEqual((15, True), (v['cut_ticks'], v['ok']))
+        v = mp.combined_verdict('\n'.join(lines), [dict(event='network-off', unix_ms=60_000)], None, None)
+        self.assertIn('network-off: clock not measured', v['failures'])
