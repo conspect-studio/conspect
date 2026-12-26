@@ -131,6 +131,7 @@ const ASYNCAPI_JSON: &str = include_str!("../../../docs/api/asyncapi.json");
         crate::routes::sources::delete_source,
         crate::routes::sources::list_source_status,
         crate::routes::sources::get_source_status,
+        crate::source_tally::stream_tally,
         crate::routes::sources::start_source,
         crate::routes::sources::stop_source,
         crate::routes::inputs::get_input_streams,
@@ -342,6 +343,8 @@ const ASYNCAPI_JSON: &str = include_str!("../../../docs/api/asyncapi.json");
         crate::realtime::ws_ticket_handler,
     ),
     components(schemas(
+        crate::source_tally::SourceTally,
+        crate::source_tally::SourceTallyState,
         crate::routes::graphics::DataSourceDoc,
         crate::routes::graphics::DataSourceInput,
         crate::routes::graphics::DataSourceView,

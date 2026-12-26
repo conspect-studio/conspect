@@ -1089,6 +1089,30 @@ impl RoutedAudio {
         self.carried(output).label()
     }
 
+    /// The sources still heard on `output` besides [`Self::carried_label`]:
+    /// both ends of a crossfade in flight (the label already names its
+    /// destination, or a change queued behind it), by label.
+    pub(crate) fn outgoing_labels(&self, output: usize) -> Vec<String> {
+        let Some(o) = self.outputs.get(output) else {
+            return Vec::new();
+        };
+        if o.program_exit.is_some() {
+            return Vec::new();
+        }
+        let Some(bus) = o.staged.as_ref().map(|s| &s.bus).or(o.bus.as_ref()) else {
+            return Vec::new();
+        };
+        let target = bus.target().label();
+        let mut out: Vec<String> = bus
+            .fade
+            .iter()
+            .flat_map(|f| [f.from.label(), f.to.label()])
+            .filter(|l| *l != target)
+            .collect();
+        out.dedup();
+        out
+    }
+
     /// A settled binding, including the default Program path. A scheduled
     /// target is not evidence of a landed binding during fades or splices.
     fn settled_source(&self, output: usize) -> Option<&AudioSource> {

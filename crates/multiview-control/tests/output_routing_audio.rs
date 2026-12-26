@@ -794,6 +794,7 @@ async fn track_impact_requires_the_settled_owner_not_a_name_or_pending_target() 
                         audio: Some("track:eng".into()),
                         pending_audio: Some("track:deu".into()),
                         private_audio: true,
+                        audio_outgoing: Vec::new(),
                         audio_silenced: None,
                     },
                 )]
@@ -848,6 +849,7 @@ async fn readback_effective_audio_is_the_live_audio_redacted_per_object() {
             audio: Some("src:secret-cam".into()),
             pending_audio: Some("track:eng".into()),
             private_audio: true,
+            audio_outgoing: Vec::new(),
             audio_silenced: None,
         },
     );

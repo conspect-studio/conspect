@@ -613,6 +613,9 @@ pub struct OutputLive {
     pub pending_audio: Option<String>,
     /// Whether the output runs a private encoded audio bus now.
     pub private_audio: bool,
+    /// Sources still heard besides `audio` while an audio crossfade lands
+    /// (engine labels): `audio` already names the destination.
+    pub audio_outgoing: Vec<String>,
     /// Why a mix-minus return output carries silence instead of what
     /// `audio` names: `excluded:<id>` (the routed source is one the return
     /// leaves out) or `no_return` (its return bus is missing); `None`
