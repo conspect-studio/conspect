@@ -167,6 +167,15 @@ internal class CameraVideoSource(private val context: Context, private val camer
     private var reader: ImageReader? = null
     private val token = Any()
     private val active = AtomicBoolean()
+    /** Debug lab stress only: the camera the next [start] opens instead of [cameraId] (front/back switches). The
+     *  orientation and clock domain stay [cameraId]'s; the lab's stress checks lifetimes, not the picture. */
+    @Volatile private var labOpenId: String? = null
+
+    internal fun labOtherCamera() {
+        val ids = runCatching { manager.cameraIdList.toList() }.getOrDefault(emptyList())
+        val now = labOpenId ?: cameraId
+        labOpenId = ids.firstOrNull { it != now } ?: now
+    }
 
     @SuppressLint("MissingPermission") // checked just below; a revoked grant fails the open, which goes to failed
     override fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
@@ -183,8 +192,9 @@ internal class CameraVideoSource(private val context: Context, private val camer
         val h: Handler = GuardedHandler(t.looper, "camera", fail)
         // Only a size the camera lists for YUV output configures a session (run 51856589238: 640x360 on the emulator
         // camera sent no frame in 20 s). The encoder scales the larger frame down to its own size.
+        val openId = labOpenId ?: cameraId
         val sizes = runCatching {
-            manager.getCameraCharacteristics(cameraId)[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
+            manager.getCameraCharacteristics(openId)[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
                 ?.getOutputSizes(ImageFormat.YUV_420_888)?.map { it.width to it.height }
         }.getOrNull().orEmpty()
         val (cw, ch) = captureSize(sizes, cfg.width, cfg.height)
@@ -203,7 +213,7 @@ internal class CameraVideoSource(private val context: Context, private val camer
         LivePreview.listen(previewChanged)
         LivePreview.liveCameraOpen = true
         try {
-            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+            manager.openCamera(openId, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) { guard("camera", fail) {
                     if (!active.get()) { d.close(); return@guard }
                     device = d

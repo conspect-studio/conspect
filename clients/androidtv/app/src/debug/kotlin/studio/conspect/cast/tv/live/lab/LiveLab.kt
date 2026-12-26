@@ -105,6 +105,23 @@ class LiveLabActivity : Activity() {
                 studio.conspect.cast.tv.live.media.Faults.inject = point
                 Log.i(TAG, "op=fault point=${point ?: "-"}")
             }
+            // Lead (run 51959080246, a native crash at an encoder restart): N rebuilds of the live encoder while the
+            // camera runs, with a camera and an ISO rebuild every 10th. Paced by the rig's own thread (each restart is
+            // posted after the last), so the race window is hit at every frame phase.
+            "stress" -> {
+                val n = i.getStringExtra("n")?.toIntOrNull()?.coerceIn(1, 200) ?: 50
+                val rig = LiveLabInstaller.rig ?: run { Log.i(TAG, "op=stress no-rig"); return }
+                val h = Handler(Looper.getMainLooper())
+                Log.i(TAG, "op=stress n=$n")
+                var k = 0
+                h.post(object : Runnable {
+                    override fun run() {
+                        k++
+                        rig.labRestart(when { k % 10 == 5 -> "camera"; k % 10 == 0 -> "iso"; k % 10 == 3 || k % 10 == 7 -> "switch"; else -> "encoder" })
+                        if (k < n) h.postDelayed(this, 150L + (k * 37L) % 120) else Log.i(TAG, "stress done n=$n")
+                    }
+                })
+            }
             "mute" -> { startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_TOGGLE_MUTE)); Log.i(TAG, "op=mute") }
             "start" -> {
                 val cfg = JSONObject().put("receiver", i.getStringExtra("receiver")).put("source", i.getStringExtra("source"))
@@ -184,6 +201,9 @@ class LiveLabInstaller : ContentProvider() {
     override fun update(u: Uri, v: ContentValues?, s: String?, a: Array<out String>?) = 0
 
     companion object {
+        /** The installed rig, for the stress op only. */
+        @Volatile internal var rig: studio.conspect.cast.tv.live.service.LiveRig? = null
+
         fun install(context: Context) {
             val cfg = runCatching { JSONObject(LiveLabActivity.labFile(context).readText()) }.getOrNull() ?: return
             val pin = cfg.getString("pin")
@@ -216,7 +236,7 @@ class LiveLabInstaller : ContentProvider() {
                         if (SystemClock.elapsedRealtime() - started < 600_000) h.postDelayed(this, 2_000)
                     }
                 })
-                rig
+                rig.also { LiveLabInstaller.rig = it }
             }
             Log.i(LiveLabActivity.TAG, "rig installed")
         }

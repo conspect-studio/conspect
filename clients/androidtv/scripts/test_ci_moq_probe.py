@@ -850,6 +850,25 @@ class ScreenStateTest(unittest.TestCase):
                                  'fatal': ['E AndroidRuntime: FATAL EXCEPTION: main']})
         self.assertEqual(['live-preview: crash or ANR dialog has focus', 'FATAL EXCEPTION: E AndroidRuntime: FATAL EXCEPTION: main'], bad)
 
+    def test_a_native_crash_is_named_with_its_thread_and_frames_and_another_process_is_foreign(self):
+        log = ('  1798297477.900 18688 19601 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x7a '
+               'in tid 19601 (live-camera), pid 18688 (studio.conspect.cast.tv)\n'
+               '  1798297477.910 20003 20003 F DEBUG   :       #00 pc 00000000000c1a3c  /apex/libc.so (memcpy+12)\n'
+               '  1798297477.900 900 901 F libc    : Fatal signal 6 (SIGABRT), code -1 in tid 901 (x), pid 900 (com.android.systemui)\n')
+        foreign = []
+        got = mp.fatal_lines(log, foreign)
+        self.assertEqual('NATIVE CRASH SIGSEGV on thread live-camera', got[0])
+        self.assertIn('memcpy', got[1])
+        self.assertEqual(2, len(got))
+        self.assertEqual(['com.android.systemui: native SIGABRT'], foreign)
+
+    def test_stress_fails_on_a_native_crash_a_new_pid_an_unfinished_series_or_stopped_video(self):
+        self.assertEqual([], mp.stress_verdict('10', '10', True, 100, 400, []))
+        self.assertIn('NATIVE CRASH', mp.stress_verdict('10', '', True, 100, 400, ['NATIVE CRASH SIGSEGV on thread live-camera'])[0])
+        self.assertIn('process changed', mp.stress_verdict('10', '11', True, 100, 400, [])[0])
+        self.assertIn('did not finish', mp.stress_verdict('10', '10', False, 100, 400, [])[0])
+        self.assertIn('no video', mp.stress_verdict('10', '10', True, 100, 100, [])[0])
+
     def test_fatal_lines_pick_the_exception_block(self):
         log = ('1.0 I ActivityManager: Start proc\n1.1 E AndroidRuntime: FATAL EXCEPTION: main\n'
                '1.1 E AndroidRuntime: java.lang.UnsupportedOperationException: TextureView doesn\'t support displaying a background drawable\n')

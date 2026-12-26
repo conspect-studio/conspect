@@ -991,6 +991,20 @@ def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
     out = []
     lines = log.splitlines()
     for i, l in enumerate(lines):
+        # A native crash (lead, run 51959080246: SIGSEGV with crash_dump64 and no Java trace): libc's "Fatal signal"
+        # names our process; the DEBUG tombstone header follows. Named as such, never a plain FATAL EXCEPTION.
+        # libc: "Fatal signal 11 (SIGSEGV), code 1 (...), fault addr 0x0 in tid 19601 (live-camera), pid 18688 (studio...)".
+        native = re.search(r'Fatal signal \d+ \((SIG\w+)\)', l)
+        if native:
+            proc = re.search(r'pid \d+ \(([\w.:-]+)\)', l)
+            if proc and proc[1].split(':')[0] != es.APP_ID:
+                if foreign is not None:
+                    foreign.append(f'{proc[1]}: native {native[1]}')
+                continue
+            thread = re.search(r'in tid \d+ \(([^)]*)\)', l)
+            frames = [redact(x)[-200:] for x in lines[i + 1:i + 80] if re.search(r'#\d\d pc |Abort message', x)][:12]
+            out += [f"NATIVE CRASH {native[1]} on thread {thread[1] if thread else '?'}"] + ['  native: ' + f for f in frames]
+            continue
         if 'FATAL EXCEPTION' in l or 'ANR in ' + es.APP_ID in l:
             block = [redact(x)[-240:] for x in lines[i:i + 6]]
             proc = next((re.search(r'Process: ([\w.:]+)', x)[1] for x in lines[i:i + 3] if re.search(r'Process: ([\w.:]+)', x)), None)
@@ -1099,11 +1113,14 @@ def leg_logcat(device, name: str, logs: Path) -> list[str]:
     """This leg's logcat since the previous leg's read: crashes, activity manager and our tags. Returns FATAL lines.
     Clears logcat after reading (lead, run 9e82f26c: the screens leg read without clearing, so the background leg's
     file and stages repeated the screens' 33 camera periods; the per-leg timing was meaningless)."""
-    text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', 'AndroidRuntime:E', 'ActivityManager:I', 'ActivityTaskManager:I',
+    text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-b', 'main', '-b', 'system', '-b', 'crash',
+                      'AndroidRuntime:E', 'DEBUG:*', 'libc:F', 'crash_dump64:*', 'ActivityManager:I', 'ActivityTaskManager:I',
                       'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveIso:I', 'LiveStages:I', 'LiveScreen:I', 'LiveFault:W', 'LiveDiag:W', 'TestRunner:I', '*:S',
                       timeout=60).stdout.decode('utf-8', 'replace')
     device.raw('shell', 'logcat', '-c', timeout=30)
     (logs / f'logcat-{name}.log').write_text(redact(text))
+    if re.search(r'Fatal signal \d+|crash_dump', text):
+        tombstones(device, name, logs)
     stages = frame_stages(text)
     stages['window'] = log_window(text)
     stages['iso_pcm'] = iso_pcm(text)
@@ -1118,6 +1135,19 @@ def leg_logcat(device, name: str, logs: Path) -> list[str]:
     for line in foreign[:6]:
         print(f'FATAL [{name}] in another process (not ours, reported only): {line}', file=sys.stderr)
     return fatal
+
+
+def tombstones(device, name: str, logs: Path) -> None:
+    """A native crash in this leg: the dropbox record (adb can read it without root) and the newest tombstone if the
+    image lets us list it. Bounded, redacted; a failure to read is written down, never raised."""
+    out = []
+    for cmd in (('dumpsys', 'dropbox', '--print', 'data_app_native_crash'), ('ls', '-t', '/data/tombstones')):
+        try:
+            r = device.raw('shell', *cmd, timeout=60)
+            out.append(f'$ {" ".join(cmd)}\n' + r.stdout.decode('utf-8', 'replace')[-65536:])
+        except Exception as e:  # noqa: BLE001 - diagnostics only
+            out.append(f'$ {" ".join(cmd)}\nunreadable: {type(e).__name__}')
+    (logs / f'tombstone-{name}.txt').write_text(redact('\n'.join(out)))
 
 
 SCREENS = (('shell', es.APP_ID + '/.link.ShellActivity'), ('account', es.APP_ID + '/.live.ui.AccountActivity'),
@@ -1159,7 +1189,7 @@ def open_every_screen(device, logs: Path, sleep=time.sleep) -> dict:
     fatal = leg_logcat(device, 'screens-open', logs)
     bad = [f"{n}: {'; '.join(r['why'])}" for n, r in rows.items() if r['state'] != 'OK']
     if fatal:
-        bad.append('FATAL EXCEPTION in logcat: ' + fatal[0])
+        bad.append(fatal[0] if fatal[0].startswith('NATIVE CRASH') else 'FATAL EXCEPTION in logcat: ' + fatal[0])
     (logs / 'screens-open.json').write_text(json.dumps(dict(rows=rows, fatal=fatal), indent=1))
     if bad:
         raise cc.fail('screen open check: ' + ' | '.join(bad))
@@ -1872,9 +1902,11 @@ def fault_round(device, receiver, logs: Path, sleep=time.sleep) -> dict:
             bad += got
             if now_pid != pid:
                 break
+    if live and not bad:
+        bad += stress_round(device, op, sh, logs, sleep=sleep)
     fatal = leg_logcat(device, 'faults', logs)
     op('stop')
-    bad += [f'FATAL EXCEPTION: {f}' for f in fatal]
+    bad += [(f if f.startswith(('NATIVE CRASH', '  native: ')) else f'FATAL EXCEPTION: {f}') for f in fatal]
     if acks:
         bad.append('lab ops not acknowledged: ' + ', '.join(acks))
     v = dict(points=points, ok=not bad, failures=bad)
@@ -1883,6 +1915,50 @@ def fault_round(device, receiver, logs: Path, sleep=time.sleep) -> dict:
     if bad:
         raise cc.fail('; '.join(bad))
     return v
+
+
+STRESS_RESTARTS = 50
+STRESS_WAIT_S = 30
+
+
+def stress_verdict(pid: str, now_pid: str, done: bool, before: int, after: int, native: list[str]) -> list[str]:
+    """Pure (lead, run 51959080246): 50 live-encoder rebuilds with camera and ISO rebuilds mixed in, while the camera
+    runs. Same process, no native crash, the series finished, and video still moving afterwards."""
+    bad = []
+    if native:
+        bad.append(native[0])
+    if now_pid != pid:
+        bad.append(f'stress: the process changed ({pid or "none"} -> {now_pid or "none"})')
+    elif not done:
+        bad.append(f'stress: the {STRESS_RESTARTS} restarts did not finish in {STRESS_WAIT_S} s')
+    elif after <= before:
+        bad.append(f'stress: no video sent after the restarts (video {before} -> {after})')
+    return bad
+
+
+def stress_round(device, op, sh, logs: Path, sleep=time.sleep) -> list[str]:
+    """Rebuild the live encoder STRESS_RESTARTS times (every 10th a camera or ISO rebuild) and check the process."""
+    pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+    before = sent_video(lab_logs(device))
+    op('stress', '--es', 'n', str(STRESS_RESTARTS))
+    done = False
+    for _ in range(STRESS_WAIT_S // 2):
+        sleep(2)
+        if 'stress done' in sh('logcat', '-d', '-s', 'LiveLab:I'):
+            done = True
+            break
+    sleep(4)
+    text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-b', 'main', '-b', 'crash', '-s', 'LiveLab:I', 'libc:F', 'DEBUG:*',
+                      timeout=30).stdout.decode('utf-8', 'replace')
+    series = sent_series(text)
+    after = series[-1][1] if series else 0
+    native = [f for f in fatal_lines(text) if f.startswith('NATIVE CRASH')]
+    now_pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+    got = stress_verdict(pid, now_pid, done, before, after, native)
+    (logs / 'stress.json').write_text(json.dumps(dict(pid_same=now_pid == pid, done=done, video_before=before,
+                                                      video_after=after, failures=got), indent=1))
+    print('stress: ' + json.dumps(dict(done=done, video=[before, after], failures=got)), file=sys.stderr)
+    return got
 
 
 def round_verdict(kill: str, live: bool, killed: bool) -> str:
@@ -2485,7 +2561,7 @@ def screens_failed(shots: dict) -> list[str]:
     if shots.get('error'):
         bad.append(f"screens leg raised {shots['error']}")
     if shots.get('fatal'):
-        bad.append('FATAL EXCEPTION: ' + shots['fatal'][0])
+        bad.append(shots['fatal'][0] if shots['fatal'][0].startswith('NATIVE CRASH') else 'FATAL EXCEPTION: ' + shots['fatal'][0])
     if shots.get('missing_acks'):
         bad.append('lab ops not acknowledged: ' + ', '.join(shots['missing_acks']))
     return bad

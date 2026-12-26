@@ -367,6 +367,27 @@ internal class LiveRig(
         h.postDelayed(::startVideo, vRestart.failed(nowMs()))
     }
 
+    /**
+     * Debug lab stress (lead, run 51959080246): rebuild one part now, through the same release and start paths as a
+     * failure but without the restart backoff, while the camera keeps delivering frames. "encoder": the live video
+     * encoder; "camera": the camera source (both encoders keep theirs); "iso": a new ISO take.
+     */
+    internal fun labRestart(part: String) = h.post {
+        if (!running) return@post
+        when (part) {
+            "encoder" -> { venc?.release(); venc = null; startVideo() }
+            "camera" -> { stopCamera(); startVideo() }
+            // A quick front/back switch: the next start opens the other camera (lab only; see CameraVideoSource).
+            "switch" -> { (video as? CameraVideoSource)?.labOtherCamera(); stopCamera(); startVideo() }
+            "iso" -> iso?.let { t ->
+                iso = null; growth = null
+                Thread({ t.close(clean = true) }, "rig-iso-close").start()
+                startIso(lastIntent?.mic == true) {}
+            }
+        }
+        android.util.Log.i("LiveRig", "lab restart $part")
+    }
+
     /** Live video only: the camera stays on while the ISO records. */
     private fun stopVideo() {
         if (iso == null) stopCamera()
