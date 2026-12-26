@@ -52,7 +52,18 @@ internal data class PublishView(
     val rttMs: Long? = null,
     /** The live leg is kept but nothing has been acknowledged for [AckWatch.SILENT_MS]: never shown as Sending. */
     val stalled: Boolean = false,
+    /** The last lease was refused because another device holds the source ([OtherDevice]); cleared once live. */
+    val otherDevice: Boolean = false,
 )
+
+/**
+ * A lease refused 409 with no problem type: moq-ingest's IngestClaimReject::Conflict, another installation's live
+ * session holds the source (multiview-moq ingest.rs claim: the same installation supersedes its own session instead,
+ * silently). Our own redial is never this. Pure.
+ */
+internal object OtherDevice {
+    fun of(f: LegFailure): Boolean = f is LegFailure.Busy && f.status == 409
+}
 
 /**
  * Publishes the phone's camera (H.264, Annex-B with inline SPS/PPS = AVC3) and mic (AAC-LC) to the engine over MoQ
@@ -133,6 +144,7 @@ internal class MoqPublisher(
         private set
     @Volatile private var peerSilent = false
     @Volatile private var avcC: ByteArray? = null
+    @Volatile private var otherDevice = false
 
     internal companion object {
         const val AUDIO_FRAMES_PER_GROUP = 5 // 5 x 1024 / 48 kHz = 107 ms
@@ -263,7 +275,7 @@ internal class MoqPublisher(
         val st = status
         val stalled = peerStalled
         onView(PublishView(s, s is LegState.Live && st?.receiving == true && !stalled, st?.video == true, st?.audio == true,
-            st?.tally ?: "unknown", lastQuality, rttMs, stalled))
+            st?.tally ?: "unknown", lastQuality, rttMs, stalled, otherDevice))
     }
 
     private fun mark(name: String) = timeline("$name ${nowMs()}")
@@ -308,8 +320,9 @@ internal class MoqPublisher(
         if (wantVideo && videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1 && avcC == null)
             return lost(LegFailure.Codec("video encoder produced no config"))
         this.avcC = avcC
-        val lease = try { leases.acquire() } catch (e: LeaseRefused) { return lost(e.failure) }
+        val lease = try { leases.acquire() } catch (e: LeaseRefused) { otherDevice = OtherDevice.of(e.failure); view(); return lost(e.failure) }
             catch (e: Throwable) { return lost(LegFailure.Network(e.javaClass.simpleName)) }
+        otherDevice = false
         reached("lease"); mark("lease")
         val grant = (leases as? EnginePublishLeases)?.lastGrant
         val video = wantVideo && (grant?.camera ?: true)

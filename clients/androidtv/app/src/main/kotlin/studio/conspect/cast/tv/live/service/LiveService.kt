@@ -170,6 +170,8 @@ class LiveService : Service() {
     /** The away alert on screen is the battery one (withdrawn when charging starts). */
     private var lastBatteryAlert = false
     private var lastRefused: studio.conspect.cast.tv.live.session.RefusedPart? = null
+    private var lastPerson: studio.conspect.cast.tv.live.session.PersonReason? = null
+    private var lastOtherDevice = false
 
     private fun watchShutdown(on: Boolean) {
         if (on == shutdownRegistered) return
@@ -486,6 +488,17 @@ class LiveService : Service() {
                 if (refused != null && visibleScreens == 0) post(listOf(
                     if (refused == studio.conspect.cast.tv.live.session.RefusedPart.PICTURE) OffScreenEvent.PICTURE_REFUSED
                     else OffScreenEvent.SOUND_REFUSED))
+            }
+            // A person hold (each of the nine reasons) and another device holding the source: one away alert per change.
+            val person = r.personHold
+            if (person != lastPerson) {
+                lastPerson = person
+                if (person != null && visibleScreens == 0) post(listOf(NotificationModel.personEvent(person)))
+            }
+            val other = r.otherDevice
+            if (other != lastOtherDevice) {
+                lastOtherDevice = other
+                if (other && visibleScreens == 0) post(listOf(OffScreenEvent.OTHER_DEVICE))
             }
             val signIn = studio.conspect.cast.tv.live.session.Notice.SignInNeeded in n && r.sessionLost
             apply(controller.on(LiveEvent.SessionNotice(held, signIn)))

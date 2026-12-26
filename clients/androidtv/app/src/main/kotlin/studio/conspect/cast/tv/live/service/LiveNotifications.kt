@@ -79,6 +79,17 @@ internal object LiveNotifications {
         Text.LIVE_ALERT_QUALITY_LOWERED_TEXT -> R.string.live_alert_quality_lowered_text
         Text.LIVE_ALERT_BATTERY_LOW -> R.string.live_alert_battery_low
         Text.LIVE_ALERT_BATTERY_LOW_TEXT -> R.string.live_alert_battery_low_text
+        Text.LIVE_ALERT_ENGINE_UNLINKED -> if (public) R.string.live_alert_engine_unlinked_public else R.string.live_alert_engine_unlinked
+        Text.LIVE_ALERT_MEMBER_REMOVED -> R.string.live_alert_member_removed
+        Text.LIVE_ALERT_ROLE_CHANGED -> R.string.live_alert_role_changed
+        Text.LIVE_ALERT_USER_STOPPED -> R.string.live_alert_user_stopped
+        Text.LIVE_ALERT_ORGANISATION_ENDED -> R.string.live_alert_organisation_ended
+        Text.LIVE_ALERT_ACCOUNT_ENDED -> R.string.live_alert_account_ended
+        Text.LIVE_ALERT_REVOKED -> R.string.live_alert_revoked
+        Text.LIVE_ALERT_OTHER_DEVICE -> R.string.live_alert_other_device
+        Text.LIVE_ALERT_OTHER_DEVICE_TEXT -> R.string.live_alert_other_device_text
+        Text.LIVE_ALERT_HELD_TEXT -> R.string.live_alert_held_text
+        Text.LIVE_ALERT_HELD_RECORDING_TEXT -> R.string.live_alert_held_recording_text
         Text.LIVE_ALERT_PICTURE_REFUSED -> R.string.live_alert_picture_refused
         Text.LIVE_ALERT_SOUND_REFUSED -> R.string.live_alert_sound_refused
         Text.LIVE_ALERT_REFUSED_TEXT -> R.string.live_alert_refused_text

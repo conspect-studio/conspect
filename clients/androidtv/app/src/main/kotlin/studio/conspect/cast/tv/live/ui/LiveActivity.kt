@@ -486,6 +486,8 @@ class LiveActivity : Activity() {
             cameraStopped = flow?.camera, micStopped = flow?.mic, returnAvailable = if (r != null) rig?.returnAvailable else null,
             overloaded = r != null && service?.encoderOverloaded == true,
             batteryWarning = if (r != null) service?.batteryWarning else null,
+            personHold = if (r != null) rig?.personHold else null,
+            otherDevice = r != null && rig?.otherDevice == true,
             refusal = if (r != null) rig?.notices?.filterIsInstance<studio.conspect.cast.tv.live.session.Notice.Refused>()
                 ?.firstOrNull()?.let(studio.conspect.cast.tv.live.session.RefusalWords::line) else null)
     }

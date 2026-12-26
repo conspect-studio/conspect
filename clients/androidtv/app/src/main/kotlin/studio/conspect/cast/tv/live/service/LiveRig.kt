@@ -158,6 +158,12 @@ internal class LiveRig(
     /** The supervisor's notices for the live screen and notification (Renewing, SignInNeeded, AudioOnly, ...). */
     @Volatile var notices: Set<Notice> = emptySet()
         private set
+
+    /** Why sending is held for a person, if it is ([Notice.Person] on the publish leg). */
+    val personHold: studio.conspect.cast.tv.live.session.PersonReason?
+        get() = notices.filterIsInstance<Notice.Person>().firstOrNull { it.leg == LegId.PUBLISH }?.reason
+    /** The last lease was refused because another device holds the source. */
+    val otherDevice: Boolean get() = view?.otherDevice == true
     /** The mic meter 0..8 (from the mic source when it measures; 0 otherwise). */
     val micLevel: Int get() = audio?.level ?: 0
         /** The publish leg is held for a new session (the engine ended or forgot ours): nothing reaches the studio. */
@@ -237,10 +243,10 @@ internal class LiveRig(
     private fun startPublisher(wantVideo: Boolean, wantAudio: Boolean) {
         val spec = PublishSpec(encoding?.format ?: studio.conspect.cast.tv.live.session.VideoFormat.AVC3) { venc?.avcC }
         publisher = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }, { v ->
-            val was = view?.sending
+            val was = view
             view = v
             h.post { legChanged(v.leg) }
-            if (was != v.sending) onChanged()
+            if (was?.sending != v.sending || was?.otherDevice != v.otherDevice) onChanged()
         }, spec).also { it.rotate(sentRotation); it.start() }
     }
 

@@ -28,6 +28,10 @@ internal data class OffScreenFacts(
 internal enum class OffScreenEvent {
     LEFT_WHILE_LIVE, NOT_SENDING, RESTORED, MIC_TAKEN, MIC_BACK, CAMERA_BACK,
     OPERATOR_ENDED, TAKEN_OVER, STORAGE_FULL, QUALITY_LOWERED, ISO_STALLED,
+    /** The other person holds ([studio.conspect.cast.tv.live.session.PersonReason]); each has its own alert. */
+    MEMBER_REMOVED, ROLE_CHANGED, ENGINE_UNLINKED, USER_STOPPED, ORGANISATION_ENDED, ACCOUNT_ENDED, REVOKED,
+    /** A lease refused because another device holds the source: retried. */
+    OTHER_DEVICE,
     /** Battery crossed 15, 10 or 5 % unplugged ([BatteryWarning]): live continues. */
     BATTERY_LOW,
     /** The studio refused the picture: sound only, trying the picture again. */
@@ -51,6 +55,17 @@ internal enum class Text(val namesEngine: Boolean = false) {
     LIVE_ALERT_CAMERA_BACK,
     LIVE_ALERT_CAMERA_BACK_TEXT,
     LIVE_ALERT_ISO_STALLED,
+    LIVE_ALERT_MEMBER_REMOVED,
+    LIVE_ALERT_ROLE_CHANGED,
+    LIVE_ALERT_ENGINE_UNLINKED(namesEngine = true),
+    LIVE_ALERT_USER_STOPPED,
+    LIVE_ALERT_ORGANISATION_ENDED,
+    LIVE_ALERT_ACCOUNT_ENDED,
+    LIVE_ALERT_REVOKED,
+    LIVE_ALERT_OTHER_DEVICE,
+    LIVE_ALERT_OTHER_DEVICE_TEXT,
+    LIVE_ALERT_HELD_TEXT,
+    LIVE_ALERT_HELD_RECORDING_TEXT,
     LIVE_ALERT_PICTURE_REFUSED,
     LIVE_ALERT_SOUND_REFUSED,
     LIVE_ALERT_REFUSED_TEXT,
@@ -130,14 +145,39 @@ internal object NotificationModel {
         OffScreenEvent.MIC_TAKEN -> Line(Text.LIVE_ALERT_MIC_TAKEN, Text.LIVE_ALERT_PICTURE_STILL_SENT, Priority.HIGH, Cue.HAPTIC)
         OffScreenEvent.MIC_BACK -> Line(Text.LIVE_ALERT_MIC_BACK, Text.LIVE_ALERT_MIC_BACK_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.CAMERA_BACK -> Line(Text.LIVE_ALERT_CAMERA_BACK, Text.LIVE_ALERT_CAMERA_BACK_TEXT, Priority.DEFAULT, Cue.HAPTIC)
-        OffScreenEvent.OPERATOR_ENDED -> Line(Text.LIVE_ALERT_OPERATOR_ENDED, Text.LIVE_ALERT_OPEN_TO_GO_LIVE, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
-        OffScreenEvent.TAKEN_OVER -> Line(Text.LIVE_ALERT_TAKEN_OVER, Text.LIVE_ALERT_OPEN_TO_GO_LIVE, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.OPERATOR_ENDED -> held(Text.LIVE_ALERT_OPERATOR_ENDED, f)
+        OffScreenEvent.TAKEN_OVER -> held(Text.LIVE_ALERT_TAKEN_OVER, f)
+        OffScreenEvent.MEMBER_REMOVED -> held(Text.LIVE_ALERT_MEMBER_REMOVED, f)
+        OffScreenEvent.ROLE_CHANGED -> held(Text.LIVE_ALERT_ROLE_CHANGED, f)
+        OffScreenEvent.ENGINE_UNLINKED -> held(Text.LIVE_ALERT_ENGINE_UNLINKED, f)
+        OffScreenEvent.USER_STOPPED -> held(Text.LIVE_ALERT_USER_STOPPED, f)
+        OffScreenEvent.ORGANISATION_ENDED -> held(Text.LIVE_ALERT_ORGANISATION_ENDED, f)
+        OffScreenEvent.ACCOUNT_ENDED -> held(Text.LIVE_ALERT_ACCOUNT_ENDED, f)
+        OffScreenEvent.REVOKED -> held(Text.LIVE_ALERT_REVOKED, f)
+        OffScreenEvent.OTHER_DEVICE -> Line(Text.LIVE_ALERT_OTHER_DEVICE, Text.LIVE_ALERT_OTHER_DEVICE_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.STORAGE_FULL -> Line(Text.LIVE_ALERT_STORAGE_FULL, Text.LIVE_ALERT_STORAGE_FULL_TEXT, Priority.HIGH, Cue.HAPTIC)
         OffScreenEvent.ISO_STALLED -> Line(Text.LIVE_ALERT_ISO_STALLED, Text.LIVE_ALERT_ISO_STALLED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.BATTERY_LOW -> Line(Text.LIVE_ALERT_BATTERY_LOW, Text.LIVE_ALERT_BATTERY_LOW_TEXT, Priority.HIGH, Cue.HAPTIC)
         OffScreenEvent.PICTURE_REFUSED -> Line(Text.LIVE_ALERT_PICTURE_REFUSED, Text.LIVE_ALERT_REFUSED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.SOUND_REFUSED -> Line(Text.LIVE_ALERT_SOUND_REFUSED, Text.LIVE_ALERT_REFUSED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.QUALITY_LOWERED -> Line(Text.LIVE_ALERT_QUALITY_LOWERED, Text.LIVE_ALERT_QUALITY_LOWERED_TEXT, Priority.LOW, Cue.NONE)
+    }
+
+    /** Sending held for a person: never an end; the recording goes on if there is one. */
+    private fun held(title: Text, f: OffScreenFacts) =
+        Line(title, if (f.iso) Text.LIVE_ALERT_HELD_RECORDING_TEXT else Text.LIVE_ALERT_HELD_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+
+    /** The alert for a person hold. */
+    fun personEvent(r: studio.conspect.cast.tv.live.session.PersonReason): OffScreenEvent = when (r) {
+        studio.conspect.cast.tv.live.session.PersonReason.TAKEN_OVER -> OffScreenEvent.TAKEN_OVER
+        studio.conspect.cast.tv.live.session.PersonReason.OPERATOR_ENDED -> OffScreenEvent.OPERATOR_ENDED
+        studio.conspect.cast.tv.live.session.PersonReason.MEMBER_REMOVED -> OffScreenEvent.MEMBER_REMOVED
+        studio.conspect.cast.tv.live.session.PersonReason.ROLE_CHANGED -> OffScreenEvent.ROLE_CHANGED
+        studio.conspect.cast.tv.live.session.PersonReason.ENGINE_UNLINKED -> OffScreenEvent.ENGINE_UNLINKED
+        studio.conspect.cast.tv.live.session.PersonReason.USER_STOPPED -> OffScreenEvent.USER_STOPPED
+        studio.conspect.cast.tv.live.session.PersonReason.ORGANISATION_ENDED -> OffScreenEvent.ORGANISATION_ENDED
+        studio.conspect.cast.tv.live.session.PersonReason.ACCOUNT_ENDED -> OffScreenEvent.ACCOUNT_ENDED
+        studio.conspect.cast.tv.live.session.PersonReason.REVOKED -> OffScreenEvent.REVOKED
     }
 
     /** Keys whose text names the engine: only these take `%1$s`, and only in the private version. */

@@ -56,6 +56,10 @@ internal data class ScreenFacts(
     val batteryWarning: String? = null,
     /** The studio refused the picture or the sound ([studio.conspect.cast.tv.live.session.RefusalWords.line]). */
     val refusal: String? = null,
+    /** Sending held for a person ([studio.conspect.cast.tv.live.session.PersonWords]). */
+    val personHold: studio.conspect.cast.tv.live.session.PersonReason? = null,
+    /** Another device holds the source; this one keeps trying. */
+    val otherDevice: Boolean = false,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -148,6 +152,8 @@ internal object LiveScreenModel {
             f.phase == LivePhase.IDLE && f.ended == EndReason.OPERATOR -> "Live ended: the studio ended your session. Go live is one tap again."
             f.phase == LivePhase.IDLE && f.ended == EndReason.TAKEN_OVER -> "Live ended: another device took over this source. Go live is one tap again."
             f.phase == LivePhase.IDLE && f.ended == EndReason.BATTERY -> "Ended: battery"
+            f.phase != LivePhase.IDLE && f.personHold != null -> studio.conspect.cast.tv.live.session.PersonWords.line(f.personHold, f.iso)
+            f.phase != LivePhase.IDLE && f.otherDevice -> studio.conspect.cast.tv.live.session.PersonWords.OTHER_DEVICE
             f.phase != LivePhase.IDLE && f.refusal != null -> f.refusal
             cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
             f.phase != LivePhase.IDLE && f.batteryWarning != null -> f.batteryWarning
