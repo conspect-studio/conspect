@@ -166,6 +166,8 @@ section.connected-apps { container-type: inline-size; min-width: 0; padding: 24p
 .connected-apps .ca-x[aria-disabled="true"] { opacity: 0.4; cursor: default; }
 /* Title and text scroll; the button row stays put. The layered background is a
    soft fade above that row while there is more to scroll to. */
+/* Drawn inside: an outer ring on the scroll area would be clipped to one edge. */
+.connected-apps .ca-scroll:focus-visible { outline-offset: -3px; }
 .connected-apps .ca-body { display: flex; flex-direction: column; min-height: 0; }
 .connected-apps.ca-fixed-foot .ca-scroll {
   flex: 1 1 auto; padding-bottom: 16px; scroll-padding-bottom: 36px;

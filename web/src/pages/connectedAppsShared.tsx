@@ -110,7 +110,9 @@ export function SectionDialog({
             }}
           >
             <div className="ca-body">
-              <div className="ca-scroll" ref={scrollRef} tabIndex={-1}>
+              {/* A confirmation has no control inside its text, so the text itself
+                  must be reachable to scroll it by keyboard. */}
+              <div className="ca-scroll" ref={scrollRef} tabIndex={role === "alertdialog" ? 0 : -1}>
                 <DialogTitle className="ca-title">{title}</DialogTitle>
                 {children}
               </div>
