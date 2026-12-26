@@ -1,0 +1,196 @@
+package studio.conspect.cast.tv.live.service
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class LiveControllerTest {
+    private val intent = LiveIntent("eng", "src", camera = true, mic = true, iso = true, returnOn = true, startedAtMs = 5)
+
+    @Test fun nothingStartsWithoutTheUsersTapAndOnlyTheUserStops() {
+        val c = LiveController()
+        for (e in listOf(LiveEvent.ToggleMute, LiveEvent.StopAsk, LiveEvent.CallStarted, LiveEvent.CallEnded,
+                LiveEvent.ResumeTap(1, 1), LiveEvent.NotificationDismissed)) {
+            assertFalse(c.on(e).any { it is LiveEffect.StartMedia })
+        }
+        assertEquals(LiveMode.Idle, c.mode)
+        val fx = c.on(LiveEvent.UserStart(intent, 10))
+        assertEquals(LiveEffect.Persist(intent), fx.first())
+        assertTrue(LiveEffect.StartMedia(intent) in fx && LiveEffect.Locks in fx)
+        assertFalse(c.on(LiveEvent.StopAsk).any { it == LiveEffect.StopLive })
+        assertTrue(c.confirmingStop)
+        c.on(LiveEvent.StopCancel)
+        assertTrue(c.mode is LiveMode.Running)
+        // Stop all: everything ends and "Stopped by you" is recorded for the next launch.
+        val stop = c.on(LiveEvent.StopAll)
+        assertTrue(LiveEffect.StopLive in stop && LiveEffect.StopIso in stop && LiveEffect.ClearIntent in stop &&
+            LiveEffect.ReleaseLocks in stop && LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU) in stop)
+        assertEquals(LiveMode.Ended(Outcome.STOPPED_BY_YOU), c.mode)
+    }
+
+    @Test fun swipingTheNotificationAwayRepostsItAndStopsNothing() {
+        val c = LiveController()
+        c.on(LiveEvent.UserStart(intent, 0))
+        assertEquals(listOf(LiveEffect.Notify), c.on(LiveEvent.NotificationDismissed))
+        assertTrue((c.mode as LiveMode.Running).live)
+    }
+
+    @Test fun notificationStopEndsLiveOnlyAndTheIsoHasItsOwnStop() {
+        val c = LiveController()
+        c.on(LiveEvent.UserStart(intent, 0))
+        val fx = c.on(LiveEvent.StopLiveConfirmed)
+        assertTrue(LiveEffect.StopLive in fx && LiveEffect.Cue(LiveCue.LIVE_STOPPED_ISO_CONTINUES) in fx)
+        assertFalse(LiveEffect.StopIso in fx || LiveEffect.StopService in fx || LiveEffect.ClearIntent in fx)
+        val r = c.mode as LiveMode.Running
+        assertFalse(r.live); assertTrue(r.iso)
+        assertFalse(c.micSending)
+        val end = c.on(LiveEvent.StopIso)
+        assertTrue(LiveEffect.StopIso in end && LiveEffect.StopService in end && LiveEffect.ClearIntent in end)
+        // Without an ISO the notification's Stop ends everything.
+        val d = LiveController()
+        d.on(LiveEvent.UserStart(intent.copy(iso = false), 0))
+        assertTrue(LiveEffect.StopService in d.on(LiveEvent.StopLiveConfirmed))
+    }
+
+    @Test fun flatBatteryClosesTheIsoSafelyAndSaysSoNextTime() {
+        val c = LiveController()
+        c.on(LiveEvent.UserStart(intent, 0))
+        val fx = c.on(LiveEvent.BatteryFlat)
+        assertTrue(fx.indexOf(LiveEffect.StopIso) < fx.indexOf(LiveEffect.StopService))
+        assertTrue(LiveEffect.RecordOutcome(Outcome.ENDED_BATTERY) in fx)
+        assertEquals(LiveMode.Ended(Outcome.ENDED_BATTERY), c.mode)
+    }
+
+    @Test fun callTakesTheMicAndGivesItBackUnlessMuted() {
+        val c = LiveController()
+        c.on(LiveEvent.UserStart(intent, 0))
+        assertTrue(c.micSending)
+        assertEquals(listOf(LiveEffect.MicLive(false), LiveEffect.Cue(LiveCue.MIC_IN_CALL), LiveEffect.Notify), c.on(LiveEvent.CallStarted))
+        assertTrue(c.mode is LiveMode.Running) // camera keeps going
+        assertEquals(listOf(LiveEffect.MicLive(true), LiveEffect.Cue(LiveCue.MIC_BACK), LiveEffect.Notify), c.on(LiveEvent.CallEnded))
+        assertTrue(c.micSending)
+        c.on(LiveEvent.ToggleMute)
+        c.on(LiveEvent.CallStarted)
+        val after = c.on(LiveEvent.CallEnded)
+        assertFalse(after.any { it == LiveEffect.MicLive(true) })
+        assertTrue(LiveEffect.Cue(LiveCue.CALL_ENDED_STILL_MUTED) in after)
+        assertFalse(c.micSending)
+    }
+
+    @Test fun killedProcessResumesOnTapWithinFiveMinutesElseOpensThePreview() {
+        val alive = intent.copy(aliveAtMs = 1_000_000)
+        val c = LiveController()
+        assertEquals(listOf(LiveEffect.PostInterrupted), c.on(LiveEvent.Restored(alive, ExitKind.OTHER)))
+        val fx = c.on(LiveEvent.ResumeTap(99, 1_000_000 + 4 * 60_000))
+        assertEquals(LiveEffect.CancelInterrupted, fx.first())
+        assertTrue(LiveEffect.StartMedia(alive) in fx)
+        val late = LiveController()
+        late.on(LiveEvent.Restored(alive, ExitKind.OTHER))
+        val lfx = late.on(LiveEvent.ResumeTap(99, 1_000_000 + 6 * 60_000))
+        assertTrue(LiveEffect.OpenPreview(alive) in lfx)
+        assertFalse(lfx.any { it is LiveEffect.StartMedia })
+        // Lead: the person is told it ENDED (recorded from the persisted intent), not just shown "Not live".
+        assertTrue(LiveEffect.RecordInterrupted(alive) in lfx)
+        val note = OutcomeNote.text(OutcomeRecord(Outcome.INTERRUPTED, alive.startedAtMs, alive.aliveAtMs, everSent = true),
+            alive.aliveAtMs + 6 * 60_000)
+        assertEquals("Broadcast ended 6 min ago · the app was closed · not live now", note)
+        // ShellActivity opens the preview itself on the same rule (run 9e82f26c: nothing opened it).
+        assertFalse(LiveController.resumeExpired(alive, alive.aliveAtMs + LiveController.RESUME_WINDOW_MS))
+        assertTrue(LiveController.resumeExpired(alive, alive.aliveAtMs + LiveController.RESUME_WINDOW_MS + 1))
+        // Android's own Stop / force-stop is the user's stop.
+        val d = LiveController()
+        val stopped = d.on(LiveEvent.Restored(intent, ExitKind.USER_REQUESTED))
+        assertTrue(LiveEffect.ClearIntent in stopped && LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU) in stopped)
+        assertFalse(stopped.any { it is LiveEffect.StartMedia || it == LiveEffect.PostInterrupted })
+    }
+
+    @Test fun intentRoundTripsWithoutCredentials() {
+        val json = intent.toJson()
+        assertEquals(intent, LiveIntent.parse(json))
+        assertFalse(json.contains("http") || json.contains("ces1") || json.contains("token"))
+        assertNull(LiveIntent.parse("{\"v\":2}"))
+    }
+
+    /**
+     * Lead, run 51890651300: a start that never sent, stopped and then force-stopped, read "You stopped live after
+     * under a minute" because the ending recorded at the next app start assumed it had sent.
+     */
+    @Test fun anEndingAfterADeathKnowsWhetherTheBroadcastSent() {
+        val never = intent.copy(sent = false)
+        assertEquals(never, LiveIntent.parse(never.toJson()))
+        val r = OutcomeRecord.afterDeath(Outcome.STOPPED_BY_YOU, never, never.startedAtMs + 5_000)
+        assertEquals("Didn't go live · nothing was sent", OutcomeNote.text(r, never.startedAtMs + 6_000))
+        val sent = OutcomeRecord.afterDeath(Outcome.STOPPED_BY_YOU, intent.copy(sent = true), intent.startedAtMs + 5_000)
+        assertEquals("You stopped live after under a minute", OutcomeNote.text(sent, intent.startedAtMs + 6_000))
+        // An intent written before the field existed keeps the old reading (it was live when it died).
+        val old = org.json.JSONObject(never.toJson()).apply { remove("sent") }.toString()
+        assertTrue(checkNotNull(LiveIntent.parse(old)).sent)
+    }
+
+    @Test fun deviceGovernorDegradesAtOnceAndRecoversSlowly() {
+        val g = DeviceGovernor(upHoldMs = 60_000)
+        assertEquals(DeviceStep.FULL, g.update(DeviceFacts(1, 80, false), 0))
+        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(DeviceFacts(3, 80, false), 1))
+        assertEquals(DeviceStep.AUDIO_ONLY, g.update(DeviceFacts(5, 80, false), 2))
+        // Cooler: nothing changes until every cause has been clear for a full minute, then back to FULL.
+        assertEquals(DeviceStep.AUDIO_ONLY, g.update(DeviceFacts(0, 80, false), 10))
+        assertEquals(DeviceStep.AUDIO_ONLY, g.update(DeviceFacts(0, 80, false), 60_009))
+        assertEquals(DeviceStep.FULL, g.update(DeviceFacts(0, 80, false), 60_010))
+        // Back to warm within the minute restarts the hold for that level.
+        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(DeviceFacts(3, 80, false), 60_011))
+        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(DeviceFacts(0, 80, false), 90_000))
+        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(DeviceFacts(0, 80, false), 149_999))
+        assertEquals(DeviceStep.FULL, g.update(DeviceFacts(0, 80, false), 150_000))
+        // Low battery on its own degrades; a charger lifts it.
+        assertEquals(DeviceStep.AUDIO_ONLY, DeviceGovernor().update(DeviceFacts(null, 4, false), 0))
+        assertEquals(DeviceStep.FULL, DeviceGovernor().update(DeviceFacts(null, 4, true), 0))
+    }
+
+    @Test fun readinessSaysWhatIsMissingAndLetsTheUserGoOn() {
+        val f = Facts(wantCamera = true, wantMic = true, wantIso = true, camera = true, mic = false, notifications = false,
+            batteryExempt = false, dataSaverBlocks = true, backgroundDataOff = null, manufacturer = "Xiaomi",
+            batteryPercent = 41, charging = false, freeBytes = 1L shl 30)
+        val rows = Readiness.rows(f)
+        assertFalse(Readiness.ready(rows))
+        assertEquals(setOf(Check.MICROPHONE, Check.NOTIFICATIONS, Check.BATTERY_EXEMPTION, Check.BACKGROUND_DATA),
+            rows.filter { it.state == CheckState.MISSING }.map { it.check }.toSet())
+        assertEquals(CheckState.ADVICE, rows.single { it.check == Check.MAKER_BATTERY }.state)
+        assertEquals(CheckState.ADVICE, rows.single { it.check == Check.STORAGE }.state)
+        assertTrue(Readiness.blocksTrack(rows, Check.MICROPHONE))
+        val ok = Readiness.rows(f.copy(mic = true, notifications = null, batteryExempt = true, dataSaverBlocks = false,
+            manufacturer = "Google", freeBytes = 8L shl 30))
+        assertTrue(Readiness.ready(ok))
+        assertTrue(Readiness.short(ok, ok.map { it.check }.toSet()).isEmpty())
+        // Not charging at 41 % is fine; a warning starts under the threshold. The maker row can be marked done.
+        assertEquals(CheckState.OK, ok.single { it.check == Check.BATTERY }.state)
+        assertEquals(CheckState.ADVICE, Readiness.rows(f.copy(batteryPercent = 19)).single { it.check == Check.BATTERY }.state)
+        assertEquals(CheckState.OK, Readiness.rows(f.copy(makerDone = true)).single { it.check == Check.MAKER_BATTERY }.state)
+    }
+
+    /** Lead: every Held state (revoked, operator-ended, taken-over, session loss, sign-in refused) ends only the live
+     *  leg's sending; the ISO and the intent continue, and nothing stops. */
+    @Test fun heldStatesNeverStopTheIsoOrTheBroadcast() {
+        val stops = setOf(LiveEffect.StopLive, LiveEffect.StopIso, LiveEffect.ClearIntent, LiveEffect.ReleaseLocks, LiveEffect.StopService)
+        for ((held, signIn) in listOf(true to false, true to true, false to true, false to false)) {
+            val c = LiveController()
+            c.on(LiveEvent.UserStart(intent, 0))
+            repeat(3) {
+                val fx = c.on(LiveEvent.SessionNotice(held, signIn))
+                assertTrue("$held/$signIn: $fx", fx.none { it in stops || it is LiveEffect.RecordOutcome })
+            }
+            val r = c.mode as LiveMode.Running
+            assertTrue(r.live && r.iso)
+        }
+    }
+
+    @Test fun signInWhileLostAlertsOnceAndClearsWhenResolved() {
+        val c = LiveController()
+        c.on(LiveEvent.UserStart(intent, 0))
+        assertFalse(c.on(LiveEvent.SessionNotice(held = true, signInWhileLost = false)).any { it is LiveEffect.SignInAlert })
+        assertTrue(LiveEffect.SignInAlert(true) in c.on(LiveEvent.SessionNotice(true, true)))
+        assertFalse(c.on(LiveEvent.SessionNotice(true, true)).any { it is LiveEffect.SignInAlert })   // once
+        assertTrue(LiveEffect.SignInAlert(false) in c.on(LiveEvent.SessionNotice(false, false)))
+        // Not live (ISO only, or idle): no alert about sending.
+        val iso = LiveController(); iso.on(LiveEvent.UserStart(intent, 0)); iso.on(LiveEvent.StopLiveConfirmed)
+        assertTrue(iso.on(LiveEvent.SessionNotice(true, true)).isEmpty())
+    }
+}

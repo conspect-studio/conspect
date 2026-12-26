@@ -13,6 +13,26 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Live broadcast service (#1070): keeps sending when the user leaves or locks; only the user's Stop ends it. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Android 11+ package visibility: find a browser that offers Custom Tabs for sign-in (#1070). -->
+    <queries>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
 
     <application
         android:name=".ConspectApp"
@@ -27,8 +47,39 @@
             android:name="com.google.android.gms.cast.tv.RECEIVER_OPTIONS_PROVIDER_CLASS_NAME"
             android:value="studio.conspect.cast.tv.CastReceiverOptionsProvider" />
 
+        <service
+            android:name=".live.service.LiveService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="camera|microphone|mediaPlayback" />
+
         <activity
             android:name=".iso.ui.IsoActivity"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+        <!-- Alerts within seconds when the live process dies (#1070). Own process, private, bound only by LiveService. -->
+        <service
+            android:name=".live.service.LiveWatchdog"
+            android:exported="false"
+            android:process=":watchdog" />
+        <!-- The connected flow (#1070): sign in (Custom Tab + PKCE), engines, connect. The only exported part is the
+             registered OAuth redirect; the code is useless without the verifier kept in no-backup storage. -->
+        <activity
+            android:name=".live.ui.AccountActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="studio.conspect.cast.tv" android:path="/oauth2/callback" />
+            </intent-filter>
+        </activity>
+        <!-- The live screen (#1070): attaches to LiveService; rotation recreates it, nothing live restarts. -->
+        <activity
+            android:name=".live.ui.LiveActivity"
             android:exported="false"
             android:hardwareAccelerated="true"
             android:theme="@android:style/Theme.Material.NoActionBar" />

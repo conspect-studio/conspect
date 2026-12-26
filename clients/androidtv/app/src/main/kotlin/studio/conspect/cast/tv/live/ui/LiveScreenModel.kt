@@ -1,0 +1,209 @@
+package studio.conspect.cast.tv.live.ui
+
+import studio.conspect.cast.tv.live.service.CheckRow
+import studio.conspect.cast.tv.live.service.CheckState
+
+/**
+ * What the live screen shows (boards r4-05, r4-27, round 4 with the lead's changes), pure so every rule is tested:
+ * - Go live is always one tap. Readiness is a chip ("3 to check") on the preview, never a sheet after the tap.
+ * - Only "Sending" is a filled chip. Connecting, Not live and Not sending are outlined.
+ * - MIC MUTED and MIC IN CALL use the same amber pill; the picture is still sent.
+ * - Stop live and Stop ISO are two separate hold-to-stop slots with different glyphs.
+ * - Ended by the operator or taken over: the reason is shown and Go live is one tap again.
+ */
+internal enum class ChipStyle { FILLED, OUTLINED, WARNING }
+
+internal enum class LivePhase { IDLE, CONNECTING, SENDING, NOT_SENDING }
+
+/** Why live ended without the user (shown on the preview with the same one-tap Go live). */
+internal enum class EndReason { OPERATOR, TAKEN_OVER, BATTERY }
+
+internal data class ScreenFacts(
+    val phase: LivePhase,
+    val camera: Boolean,
+    val micWanted: Boolean,
+    val muted: Boolean,
+    val inCall: Boolean,
+    val iso: Boolean,
+    val returnOn: Boolean,
+    val readiness: List<CheckRow>,
+    val ended: EndReason? = null,
+    /** Text scale (Configuration.fontScale). At 1.75+ the meter folds into the mic button. */
+    val fontScale: Float = 1f,
+    /** Why the camera cannot show or send, in plain words (permission off, in use), or null. */
+    val cameraProblem: String? = null,
+    /** The live leg's round trip, ms, while sending. */
+    val rttMs: Long? = null,
+    /** Since when the broadcast runs (elapsed ms) and now, for the REC timer. */
+    val sinceMs: Long? = null,
+    val nowMs: Long = 0,
+    /** The engine's tally wire value (on_programme, on_preview, not_used, unknown). */
+    val tally: String = "unknown",
+    /**
+     * While sending: why the camera / the mic stopped reaching the connection (nothing new handed over for 2 s), or
+     * null while it flows. The chip follows what is really sent (lead, run 51890651300).
+     */
+    val cameraStopped: String? = null,
+    val micStopped: String? = null,
+    /** This broadcast has a return to play (the rig has a return output); null before live (not known yet). */
+    val returnAvailable: Boolean? = null,
+)
+
+/** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
+internal enum class Icon { MINUS_CIRCLE, SPINNER, ARROW_UP, WARNING, HELP, MIC, MIC_OFF, HEADPHONES, SWITCH, RECORD, STOP,
+    CHECK, SIGNAL, CAMERA_OFF, REC_DOT }
+
+/** The info row under the picture: the mic on the left; readiness before going live, the link quality while live. */
+internal data class InfoRow(val micLabel: String, val micIcon: Icon, val meterDim: Boolean, val isoOnly: Boolean,
+    val right: String?, val rightIcon: Icon?, val rightWarn: Boolean)
+
+internal data class Chip(val text: String, val style: ChipStyle, val pill: String? = null, val icon: Icon? = null)
+
+internal enum class Slot { RECORD_ISO, STOP_ISO, MIC, GO_LIVE, GOING_LIVE, STOP_LIVE, RETURN, SWITCH }
+
+internal data class Button(val slot: Slot, val label: String, val enabled: Boolean = true, val hold: Boolean = false,
+    val amber: Boolean = false, val icon: Icon? = null, val active: Boolean = false, val primary: Boolean = false)
+
+internal data class Screen(
+    val chip: Chip,
+    /** "3 to check", or null when nothing is left to check. Never shown while live. */
+    val readinessChip: String?,
+    val banner: String?,
+    val buttons: List<Button>,
+    val meterInRow: Boolean,
+    val micLabel: String,
+    val info: InfoRow? = null,
+    /** "Tally unknown" etc. with its icon. */
+    val tally: Chip? = null,
+    /** "REC 00:04:12" while the ISO records, or null. */
+    val rec: String? = null,
+    /** The picture panel when there is no picture: icon and the reason (never an empty frame without one). */
+    val noPicture: String? = null,
+    /** The readiness chip's own words: the single item, or "N to check" (both open the list in one tap). */
+    val readinessTitle: String? = null,
+)
+
+internal object LiveScreenModel {
+    /**
+     * The dismissible note about the past. "While you were away" belongs to the running broadcast; the last
+     * broadcast's outcome only to the idle preview, never next to Connecting/Sending (run 51873903508).
+     */
+    fun pastNote(away: String?, outcome: String?, phase: LivePhase): String? =
+        away ?: outcome.takeIf { phase == LivePhase.IDLE }
+
+    const val FOLD_SCALE = 1.75f
+
+    fun toCheck(rows: List<CheckRow>) = rows.count { it.state != CheckState.OK }
+
+    fun screen(facts: ScreenFacts): Screen {
+        // One camera state (lead, run 51904479070, font 2.0): while sending, pictures going out IS the camera's state;
+        // a stale failure must not put "Camera could not start" over the live picture or disable ISO and Switch.
+        val f = if (facts.phase == LivePhase.SENDING && facts.camera && facts.cameraStopped == null && facts.cameraProblem != null &&
+            facts.cameraProblem != "Camera permission off") facts.copy(cameraProblem = null) else facts
+        val micPill = when {
+            f.phase != LivePhase.SENDING && f.phase != LivePhase.NOT_SENDING -> null
+            f.inCall -> "MIC IN CALL"
+            f.micWanted && f.muted -> "MIC MUTED"
+            else -> null
+        }
+        val micOnAir = f.micWanted && micPill == null
+        val chip = when (f.phase) {
+            LivePhase.IDLE -> Chip("Not live · nothing sent", ChipStyle.OUTLINED, icon = Icon.MINUS_CIRCLE)
+            LivePhase.CONNECTING -> Chip("Connecting…", ChipStyle.OUTLINED, icon = Icon.SPINNER)
+            LivePhase.NOT_SENDING -> Chip("Not sending · still trying", ChipStyle.WARNING, micPill, Icon.WARNING)
+            LivePhase.SENDING -> {
+                val cam = f.camera && f.cameraStopped == null
+                val mic = micOnAir && f.micStopped == null
+                val stopped = listOfNotNull("camera".takeIf { f.camera && f.cameraStopped != null },
+                    "mic".takeIf { micOnAir && f.micStopped != null })
+                val tail = if (stopped.isEmpty()) "" else " · " + stopped.joinToString(" and ") + " stopped"
+                when {
+                    cam && mic -> Chip("Sending camera + mic", ChipStyle.FILLED, micPill, Icon.ARROW_UP)
+                    cam -> Chip("Sending camera$tail", ChipStyle.FILLED, micPill, Icon.ARROW_UP)
+                    mic -> Chip("Sending mic$tail", ChipStyle.FILLED, micPill, Icon.ARROW_UP)
+                    // Nothing the person asked for goes out: never a filled "Sending".
+                    else -> Chip("Not sending$tail", ChipStyle.WARNING, micPill, Icon.WARNING)
+                }
+            }
+        }
+        val cameraStopNote = if (f.phase == LivePhase.SENDING && f.camera && f.cameraStopped != null)
+            "Camera stopped: " + f.cameraStopped.replaceFirstChar { it.lowercase() } +
+                (if (f.iso) " · the ISO needs the camera" else "") else null
+        val micStopNote = if (f.phase == LivePhase.SENDING && micOnAir && f.micStopped != null)
+            "Mic stopped: " + f.micStopped.replaceFirstChar { it.lowercase() } else null
+        val n = toCheck(f.readiness)
+        val readiness = if (f.phase == LivePhase.IDLE && n > 0) "$n to check" else null
+        val banner = when {
+            f.phase == LivePhase.IDLE && f.ended == EndReason.OPERATOR -> "Live ended: the studio ended your session. Go live is one tap again."
+            f.phase == LivePhase.IDLE && f.ended == EndReason.TAKEN_OVER -> "Live ended: another device took over this source. Go live is one tap again."
+            f.phase == LivePhase.IDLE && f.ended == EndReason.BATTERY -> "Ended: battery"
+            cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
+            f.inCall && f.phase != LivePhase.IDLE -> "Mic in call · the picture is still being sent"
+            f.muted && f.iso && f.phase != LivePhase.IDLE -> "Muted for live · still recording to ISO"
+            else -> null
+        }
+        val live = f.phase != LivePhase.IDLE
+        val cameraOk = f.camera && f.cameraProblem == null
+        val canSend = cameraOk || f.micWanted
+        val micOff = !f.micWanted || f.muted || f.inCall
+        val buttons = listOf(
+            if (f.iso) Button(Slot.STOP_ISO, "Hold to stop ISO", hold = true, icon = Icon.STOP)
+            else Button(Slot.RECORD_ISO, if (cameraOk) "Record ISO" else "ISO needs the camera", enabled = cameraOk, icon = Icon.RECORD),
+            Button(Slot.MIC, when { !f.micWanted -> "Mic off"; f.inCall -> "Mic in call"; f.muted -> "Mic muted"; else -> "Mic on" },
+                enabled = !f.inCall, amber = f.muted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
+            when (f.phase) {
+                LivePhase.IDLE -> Button(Slot.GO_LIVE, "Go live", enabled = canSend, icon = Icon.ARROW_UP, primary = true)
+                // The tap was taken: a second tap does nothing; Cancel lives in the banner.
+                LivePhase.CONNECTING -> Button(Slot.GOING_LIVE, "Going live", enabled = false, icon = Icon.SPINNER, primary = true)
+                else -> Button(Slot.STOP_LIVE, "Hold to stop live", hold = true, icon = Icon.STOP, primary = true)
+            },
+            // Lead (run 51904479070): "Return off" while live hid that this broadcast has no return at all.
+            if (f.returnAvailable == false) Button(Slot.RETURN, "No return", enabled = false, icon = Icon.HEADPHONES)
+            else Button(Slot.RETURN, if (f.returnOn) "Return on" else "Return off", icon = Icon.HEADPHONES, active = f.returnOn),
+            Button(Slot.SWITCH, "Switch", enabled = cameraOk && (!live || f.camera), icon = Icon.SWITCH),
+        )
+        val idle = f.phase == LivePhase.IDLE
+        val n2 = n
+        val right: Triple<String?, Icon?, Boolean> = when {
+            idle && !canSend -> Triple("Camera and mic off · turn one on to go live", Icon.WARNING, true)
+            idle && f.cameraProblem != null -> Triple("Mic only: ${f.cameraProblem.replaceFirstChar { it.lowercase() }}", Icon.WARNING, true)
+            idle -> Triple("Ready: " + if (f.micWanted) "camera + mic" else "camera", Icon.CHECK, false)
+            f.phase == LivePhase.SENDING && f.rttMs != null -> Triple(Quality.label(f.rttMs), Icon.SIGNAL, false)
+            else -> Triple(null, null, false)
+        }
+        val micLabel = if (f.micWanted && f.muted && f.iso && live) "ISO only" else "Phone mic"
+        val info = InfoRow("Phone mic", if (micOff) Icon.MIC_OFF else Icon.MIC, meterDim = micOff || (!live && !f.micWanted),
+            isoOnly = micLabel == "ISO only", right = right.first, rightIcon = right.second, rightWarn = right.third)
+        val tally = when (f.tally) {
+            "on_programme" -> Chip("On air", ChipStyle.FILLED, icon = Icon.REC_DOT)
+            "on_preview" -> Chip("In preview", ChipStyle.OUTLINED, icon = Icon.REC_DOT)
+            "not_used" -> Chip("Not on air", ChipStyle.OUTLINED, icon = Icon.MINUS_CIRCLE)
+            else -> Chip("Tally unknown", ChipStyle.OUTLINED, icon = Icon.HELP)
+        }
+        val rec = if (f.iso && f.sinceMs != null) "REC " + clock(f.nowMs - f.sinceMs) else null
+        val noPicture = when {
+            !f.camera -> "Camera off"
+            f.cameraProblem != null -> f.cameraProblem
+            else -> null
+        }
+        val title = if (!idle || n2 == 0) null
+            else if (n2 == 1) ReadinessList.items(f.readiness).first.firstOrNull()?.let { it.headline ?: "${it.title}: ${it.state}" } ?: "1 to check"
+            else "$n2 to check"
+        return Screen(chip, if (title != null) readiness else null, banner, buttons, meterInRow = f.fontScale < FOLD_SCALE,
+            micLabel = micLabel, info = info, tally = tally, rec = rec, noPicture = noPicture, readinessTitle = title)
+    }
+}
+
+/**
+ * The link figure (lead: a word like "Good" from the round trip alone says nothing about loss or throughput). Only
+ * the measured number until the word can come from round trip, send backlog and encoder step-downs together.
+ */
+internal object Quality {
+    fun label(rttMs: Long) = "Round trip $rttMs ms"
+}
+
+/** h:mm:ss with two-digit hours (board: "REC 00:04:12"). */
+internal fun clock(ms: Long): String {
+    val t = (ms.coerceAtLeast(0) / 1000)
+    return String.format(java.util.Locale.ROOT, "%02d:%02d:%02d", t / 3600, t / 60 % 60, t % 60)
+}

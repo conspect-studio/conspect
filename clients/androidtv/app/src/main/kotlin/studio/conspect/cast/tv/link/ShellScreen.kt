@@ -44,6 +44,8 @@ class ShellScreen(
     /** True only for the debug fixture: its active state is a pure simulation and must say so. */
     private val simulated: Boolean = false,
     private val onOfflineSetup: (() -> Unit)? = null,
+    /** Phone and tablet: sign in to connect to engines (#1070 connected flow). Never on TV, never in the fixture. */
+    private val onSignIn: (() -> Unit)? = null,
     private val sink: (LinkEvent) -> Unit,
 ) {
     val root = LinearLayout(context).apply {
@@ -185,6 +187,11 @@ class ShellScreen(
         }
         body.addView(panel)
         if (setup != null) text(body, R.string.shell_unlinked_body)
+        onSignIn?.takeUnless { tv || simulated }?.let { go ->
+            val entry = button(context.getString(R.string.connected_sign_in), onClick = go)
+            val width = if (form == FormFactor.TABLET) dp(320) else LinearLayout.LayoutParams.MATCH_PARENT
+            body.addView(entry, LinearLayout.LayoutParams(width, -2).apply { topMargin = dp(16) })
+        }
     }
 
     private fun pendingCard(s: LinkState, body: LinearLayout, bar: LinearLayout) {

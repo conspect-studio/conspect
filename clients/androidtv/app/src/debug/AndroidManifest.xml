@@ -8,5 +8,18 @@
             android:name=".link.FixtureShellActivity"
             android:exported="true"
             android:theme="@android:style/Theme.Material.NoActionBar" />
+        <!-- (#1070) LiveLab: the process-kill check on a normal (uninstrumented) app process. Exported only so the
+             emulator script can `am start` it; absent from release (manifest and dex checks). -->
+        <activity
+            android:name=".live.lab.LiveLabActivity"
+            android:exported="true"
+            android:taskAffinity="studio.conspect.cast.tv.lab"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <provider
+            android:name=".live.lab.LiveLabInstaller"
+            android:authorities="${applicationId}.livelab"
+            android:exported="false" />
     </application>
 </manifest>

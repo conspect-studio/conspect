@@ -244,6 +244,8 @@ class IsoLibraryActivity : Activity() {
             })
             if (preview == null) {
                 item(text(getString(S.iso_library_keep)), 24)
+                // Needs repair: the bytes as recorded can always leave the phone (lead, run 51873903508).
+                if (row.clip == null) item(button(S.iso_library_export_raw) { chooseRawDestination(row) }, 20)
             } else {
                 val surface = PlayerView(context).apply {
                     useController = false
@@ -353,8 +355,37 @@ class IsoLibraryActivity : Activity() {
         }
     }
 
+    private fun chooseRawDestination(row: LibraryRow) {
+        pendingExport = row.id
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "video/mp4"
+                putExtra(Intent.EXTRA_TITLE, "Conspect-${row.shortId}-needs-repair.mp4")
+            }, EXPORT_RAW)
+        } catch (_: RuntimeException) {
+            pendingExport = null
+            notice(S.iso_library_export_error)
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == EXPORT_RAW) {
+            val id = pendingExport ?: return
+            pendingExport = null
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri?.scheme != "content" || uri.authority.isNullOrBlank()) {
+                if (resultCode == RESULT_OK) notice(S.iso_library_export_error)
+                return
+            }
+            progress(S.iso_library_copying)
+            val resolver = applicationContext.contentResolver
+            controller.library({ store -> checkNotNull(resolver.openOutputStream(uri, "wt")).use { store.exportNeedsRepair(id, it) } }) { result ->
+                if (alive) { notice(if (result.isSuccess) S.iso_library_exported else S.iso_library_export_error); load(id, id, true) }
+            }
+            return
+        }
         if (requestCode != EXPORT) return
         val id = pendingExport ?: return
         pendingExport = null
@@ -424,7 +455,7 @@ class IsoLibraryActivity : Activity() {
         if (!working && selected != null && page != null) showList(selected) else finish()
     }
 
-    private companion object { const val EXPORT = 860 }
+    private companion object { const val EXPORT = 860; const val EXPORT_RAW = 861 }
 }
 
 internal fun exportIntent(row: LibraryRow): Intent {

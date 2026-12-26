@@ -68,6 +68,11 @@ is reported.
 | OpenSSL 3.5.1 (libsrt's crypto, built into srtdroid) | Apache-2.0 |
 | AndroidX Media3 | Apache-2.0 |
 | Google Play services Cast TV | Google's SDK terms (proprietary) |
+| moq-android 0.5.3 and moq-ffi-android 0.4.27 (Kotlin bindings plus `libmoq_ffi.so`; source: [moq-dev/moq](https://github.com/moq-dev/moq)) | MIT OR Apache-2.0 |
+| Rust crates compiled into `libmoq_ffi.so` | various permissive; list not yet audited (#1068) |
+| JNA 5.19.1 (`libjnidispatch.so`) | Apache-2.0 OR LGPL-2.1-or-later |
+| kotlinx-coroutines 1.11.0, kotlinx-serialization 1.11.0, Kotlin stdlib 2.4.20 | Apache-2.0 |
+| AndroidX Browser (Custom Tabs) | Apache-2.0 |
 
 No notice file is generated or edited here. The repo has no notice tooling for this app
 (`tools/`, `scripts/`, `xtask/` have none); one that lists the dependency licences would need the Gradle

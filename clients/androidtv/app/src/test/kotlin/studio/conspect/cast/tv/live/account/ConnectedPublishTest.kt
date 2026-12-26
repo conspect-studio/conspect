@@ -1,0 +1,63 @@
+package studio.conspect.cast.tv.live.account
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import studio.conspect.cast.tv.live.session.EngineHttp
+import studio.conspect.cast.tv.live.session.EngineResponse
+import studio.conspect.cast.tv.live.session.PersonReason
+import studio.conspect.cast.tv.live.session.RenewOutcome
+
+class ConnectedPublishTest {
+    private val grant = """{"grantId":"grt_1","credential":"cgr1.SECRET","redeemBy":"2026-12-24T03:31:00Z",
+        "engine":{"baseUrl":"https://studio-a.example.net",
+        "openSession":"https://studio-a.example.net/api/v1/account/sessions"},"excludes":null,"attachments":[]}"""
+    private val session = """{"sessionId":"ses_1","sessionToken":"ces1.TOKEN","objectId":"cam-1",
+        "operations":["publish_camera","publish_mic"],"excludes":null}"""
+    private val engine = EngineEntry("eng_1", "org_1", "Studio A", true, null, true,
+        listOf(PublishObject("cam-1", true, true)), emptyList())
+    private val install = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+    private fun http(vararg answers: EngineResponse, calls: MutableList<String> = mutableListOf()) = object : EngineHttp {
+        var i = 0
+        override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse {
+            calls += "$method $url ${bearer?.take(5)}"
+            return answers[i++]
+        }
+    }
+
+    private fun publish(h: EngineHttp, access: ConnectedPublish.AccessResult = ConnectedPublish.AccessResult.Token("acc.X")) =
+        ConnectedPublish(AccountApi(h, "https://api.example.net/v0"), { access }, engine, engine.publishObjects[0], install)
+
+    @Test fun opensOnceAndKeepsTheTokenInMemory() {
+        val calls = mutableListOf<String>()
+        val p = publish(http(EngineResponse(201, grant, null), EngineResponse(201, session, null), calls = calls))
+        assertEquals(RenewOutcome.OK to null, p.open())
+        assertEquals("ces1.TOKEN", p.sessionToken())
+        assertEquals("https://studio-a.example.net", p.engineBaseUrl)
+        assertEquals(listOf("POST https://api.example.net/v0/engines/eng_1/connect acc.X",
+            "POST https://studio-a.example.net/api/v1/account/sessions cgr1."), calls)
+        assertTrue("toString names no secret", !p.toString().contains("ces1") && !p.toString().contains("cgr1"))
+    }
+
+    @Test fun refusalsMapToTheSupervisorsOutcomes() {
+        assertEquals(RenewOutcome.REFRESH_REFUSED to null, publish(http(), ConnectedPublish.AccessResult.RefreshRefused).renew())
+        assertEquals(RenewOutcome.BACKEND_UNREACHABLE to null, publish(http(), ConnectedPublish.AccessResult.Unreachable).renew())
+        assertEquals(RenewOutcome.BACKEND_UNREACHABLE to null, publish(http(EngineResponse(503, null, null))).renew())
+        assertEquals(RenewOutcome.OK to PersonReason.MEMBER_REMOVED,
+            publish(http(EngineResponse(410, null, "https://conspect.studio/problems/member-removed"))).renew())
+    }
+
+    @Test fun aFailedRenewalKeepsTheOldSession() {
+        val p = publish(http(EngineResponse(201, grant, null), EngineResponse(201, session, null), EngineResponse(503, null, null)))
+        p.open()
+        assertEquals(RenewOutcome.BACKEND_UNREACHABLE, p.renew().first)
+        assertEquals("ces1.TOKEN", p.sessionToken())
+    }
+
+    @Test fun noTokenBeforeOpen() {
+        val p = publish(http())
+        assertNull(runCatching { p.sessionToken() }.getOrNull())
+    }
+}

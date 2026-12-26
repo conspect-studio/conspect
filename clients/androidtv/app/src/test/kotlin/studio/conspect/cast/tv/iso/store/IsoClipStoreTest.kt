@@ -209,4 +209,22 @@ class IsoClipStoreTest {
         }
         assertEquals("silent", outside.readText())
     }
+
+    /** #1070 (lead): a live take killed mid-write is cut to its last whole fragment and published as recovered. */
+    @Test fun aTornFragmentedTakeIsCutBackAndPublishedAsRecovered() {
+        fun box(type: String, payload: Int) = java.nio.ByteBuffer.allocate(8 + payload).apply { putInt(8 + payload); put(type.toByteArray()) }.array()
+        val whole = box("ftyp", 8) + box("moov", 8 + 8).also { m ->
+            // moov { mvex {} }: the fragmented-movie marker the scan looks for.
+            java.nio.ByteBuffer.wrap(m, 8, 8).apply { putInt(8); put("mvex".toByteArray()) }
+        } + box("moof", 16) + box("mdat", 100) + box("moof", 16) + box("mdat", 100)
+        val torn = whole + box("moof", 16) + box("mdat", 4000).copyOf(300)
+        var validated: Long = -1
+        val library = IsoClipStore(temp.root) { file, _ -> validated = file.length(); true }
+        val take = library.reserve(true, 10)
+        take.file.writeBytes(torn)
+        val recovered = IsoClipStore(temp.root) { file, _ -> validated = file.length(); true }.recover().single()
+        assertEquals(IsoClipStore.Status.RECOVERED, recovered.status)
+        assertEquals(whole.size.toLong(), validated)
+        assertEquals(whole.size.toLong(), recovered.bytes)
+    }
 }

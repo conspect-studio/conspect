@@ -175,6 +175,17 @@ internal class IsoController(
         }
     }
 
+    /**
+     * The live rig's ISO take (#1070 (b)): reserved through this controller's single store on its disk worker, so
+     * startup recovery has run first and never sees the rig's open output as a crashed take. [done] runs on main.
+     */
+    fun reserveForRig(microphone: Boolean, done: (Result<IsoClipStore.Reservation>) -> Unit) =
+        io({ it.reserve(microphone, IsoCapacity.HEADROOM * 2) }, done)
+
+    /** After the rig's muxer closed: publish (validated by [IsoClipProbe.inspectForPublication]) or keep incomplete. */
+    fun publishForRig(id: String, clean: Boolean, done: (Result<IsoClipStore.Clip?>) -> Unit) =
+        io({ it.publish(id, if (clean) IsoClipStore.Status.COMPLETE else IsoClipStore.Status.INTERRUPTED) }, done)
+
     /** Library clients may list, read, export or delete. Do not retain the store or recover here. */
     fun <T> library(work: (IsoClipStore) -> T, done: (Result<T>) -> Unit) {
         if (busy) return done(Result.failure(IllegalStateException("Recorder busy")))

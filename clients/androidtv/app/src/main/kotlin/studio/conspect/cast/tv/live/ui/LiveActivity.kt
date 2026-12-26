@@ -1,0 +1,909 @@
+package studio.conspect.cast.tv.live.ui
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ComponentName
+import android.content.Intent
+import android.content.ServiceConnection
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import studio.conspect.cast.tv.live.service.LiveIntent
+import studio.conspect.cast.tv.live.service.LiveMode
+import studio.conspect.cast.tv.live.service.LiveService
+import studio.conspect.cast.tv.live.service.Outcome
+import studio.conspect.cast.tv.live.service.OutcomeNote
+import studio.conspect.cast.tv.live.service.OutcomeStore
+import studio.conspect.cast.tv.live.service.Readiness
+import studio.conspect.cast.tv.live.service.ReadinessProbe
+import studio.conspect.cast.tv.live.service.LiveController
+import kotlin.math.roundToInt
+import studio.conspect.cast.tv.R
+
+/**
+ * The live screen (boards r4-05, r4-27): preview, state chip, readiness chip, info row and the five slots. The
+ * broadcast belongs to [LiveService]; this activity only attaches. Leaving, locking or rotating changes nothing live,
+ * and a recreated activity simply re-binds. Go live is one tap from here (a visible activity, as Android 14+
+ * requires for camera and microphone foreground services).
+ */
+class LiveActivity : Activity() {
+    companion object {
+        const val EXTRA_ENGINE = "engine"
+        /** Opened from "Sign in to keep sending": start sign-in; on success the running broadcast resumes itself. */
+        const val EXTRA_SIGN_IN = "sign_in"
+        private const val REQ_NOTIF = 43
+        /** What a refused notification permission costs, said plainly (Go live). */
+        const val NOTIFICATIONS_OFF = "If Android stops the broadcast, you will not be told until you open Conspect again, " +
+            "and Stop will not be in the notification shade. Sending still works."
+        const val EXTRA_OBJECT = "object"
+        const val EXTRA_DESTINATION = "destination"
+        private const val REQ_PERMS = 7
+        private const val BG = 0xff0a0c10.toInt()
+        private const val PANEL = 0xff1b2230.toInt()
+        private const val SCRIM = 0xcc0a0c10.toInt()
+        private const val WHITE = 0xffedf1f7.toInt()
+        private const val MUTED = 0xffbec6d3.toInt()
+        private const val DIM = 0xff8a94a6.toInt()
+        private const val LINE = 0xff8a94a6.toInt()
+        private const val AMBER = 0xffffc05b.toInt()
+        private const val RED = 0xffff7e7e.toInt()
+        private const val BLUE = 0xff6aa6ff.toInt()
+        private const val BLUE_PRESSED = 0xff4a86df.toInt()
+        private const val CONTROL = 0xff181d27.toInt()
+        private const val CONTROL_LINE = 0xff5b6577.toInt()
+        private const val CONTROL_PRESSED = 0xff2a3140.toInt()
+    }
+
+    private var service: LiveService? = null
+    private val listener: (LiveController) -> Unit = { runOnUiThread { render() } }
+    private val conn = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            service = (binder as? LiveService.Local)?.service?.also {
+                it.observe(listener)
+                if (resumed) it.screenVisible(true)
+            }
+            render()
+        }
+        override fun onServiceDisconnected(name: ComponentName?) { service = null; render() }
+    }
+    private var resumed = false
+    private var wantIso = false
+    private var wantMic = true
+    private var returnOn = true
+    private var ended: EndReason? = null
+    private var awayNote: String? = null
+    /** The last broadcast's outcome ("Didn't go live · nothing was sent"): about the past, so never shown while a
+     *  broadcast runs, however it was started (lead, run 51873903508: it stayed up next to "Sending"). */
+    private var outcomeNote: String? = null
+    private var chainAnswered = false
+
+    private lateinit var root: FrameLayout
+    private lateinit var picture: FrameLayout
+    private lateinit var noPicture: TextView
+    private lateinit var rec: TextView
+    private lateinit var isoInfo: TextView
+    private lateinit var pip: android.view.TextureView
+    private lateinit var pipLabel: TextView
+    private lateinit var pipFrame: View
+    private var pipSurface: android.view.Surface? = null
+    private lateinit var isoOnly: TextView
+    private lateinit var infoRight: TextView
+    /** The first preview frame arrived (until then the panel says "Starting camera…"). */
+    private var pictureSeen = false
+    /** The camera before Go live, on the same preview surface; closed when live starts (PreviewCamera). */
+    private val previewCamera by lazy { PreviewCamera(this) { runOnUiThread { render() } } }
+    private lateinit var chip: TextView
+    private lateinit var pill: TextView
+    private lateinit var readinessChip: TextView
+    private lateinit var banner: TextView
+    private lateinit var micRow: TextView
+    private lateinit var meter: MeterView
+    private lateinit var studioChip: TextView
+    private lateinit var tally: TextView
+    private var previewSurface: android.view.Surface? = null
+    /** The meter repaints at 10 Hz while the screen is shown (the level is a volatile read, no binder call). */
+    private var lastFlow: studio.conspect.cast.tv.live.service.MediaFlow.Stopped? = null
+    private val meterTick = object : Runnable {
+        private var n = 0
+        override fun run() {
+            if (!resumed) return
+            paintMeter()
+            // Once a second: what each medium really sends changes without any event (a source that went quiet).
+            // Re-rendered only when that changes: a rebuild of the slots would cut a hold-to-stop in progress.
+            if (++n % 10 == 0) {
+                val flow = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)
+                    ?.takeIf { service?.state()?.mode is LiveMode.Running }?.stopped()
+                if (flow != lastFlow) { lastFlow = flow; render() }
+            }
+            root.postDelayed(this, 100)
+        }
+    }
+    private lateinit var slots: LinearLayout
+    private lateinit var previewView: android.view.TextureView
+    private lateinit var meterLine: LinearLayout
+    /** Landscape on a phone-sized height: controls at the side (board r4-07). */
+    private val side: Boolean get() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    private fun sideWidthDp(): Int {
+        val c = resources.configuration
+        // Large text needs a wider panel for whole labels (run 775f24d0, font 2.0); sideWidthDp caps it at 42 %.
+        return LiveLayout.sideWidthDp(c.screenWidthDp, c.screenHeightDp, (200 * c.fontScale.coerceAtMost(2f)).roundToInt())
+    }
+
+    /** The preview keeps the sent frame's aspect and is upright at every view size and display rotation. */
+    private fun fitPreview(v: android.view.TextureView) {
+        if (v.width == 0 || v.height == 0) return
+        val sensor = previewSensorDeg()
+        @Suppress("DEPRECATION")
+        val display = when (windowManager.defaultDisplay.rotation) {
+            android.view.Surface.ROTATION_90 -> 90; android.view.Surface.ROTATION_180 -> 180
+            android.view.Surface.ROTATION_270 -> 270; else -> 0
+        }
+        // The turn the texture really applies (its transform matrix), not an assumed one: on the run's emulator the
+        // landscape preview lay on its side because the texture had turned it already (lead, run 51873903508).
+        val upright = studio.conspect.cast.tv.iso.camera.recordingRotation(sensor, display / 90, false)
+        val f = LiveLayout.previewFitFor(v.width, v.height, 1280, 720, textureDeg ?: sensor, upright)
+        val cx = v.width / 2f; val cy = v.height / 2f
+        v.setTransform(android.graphics.Matrix().apply { setScale(f.sx, f.sy, cx, cy); postRotate(f.rotateDeg, cx, cy) })
+    }
+
+    /** The clockwise turn in the preview texture's own transform, once a frame has arrived. */
+    private var textureDeg: Int? = null
+    private val textureMatrix = FloatArray(16)
+
+    private fun previewSensorDeg(): Int = runCatching {
+        val m = getSystemService(android.hardware.camera2.CameraManager::class.java)
+        val id = m.cameraIdList.firstOrNull() ?: return 90
+        m.getCameraCharacteristics(id)[android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION] ?: 90
+    }.getOrDefault(90)
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        wantIso = state?.getBoolean("iso") ?: false
+        wantMic = state?.getBoolean("mic") ?: true
+        returnOn = state?.getBoolean("return") ?: true
+        build()
+        // From "Sign in to keep sending": sign in now; the running broadcast resumes itself afterwards.
+        if (state == null && intent.getBooleanExtra(EXTRA_SIGN_IN, false))
+            startActivity(Intent(this, AccountActivity::class.java).putExtra(AccountActivity.EXTRA_RESUME, true))
+        // The last broadcast's outcome, once, only if recent, and true to it: a start that never sent says what
+        // failed, never "Stopped by you" (OutcomeNote). Dismissible.
+        val last = OutcomeStore(LiveService.outcomeFile(this)).peek()
+        if (last?.outcome == Outcome.ENDED_BATTERY && last.everSent) ended = EndReason.BATTERY
+        else outcomeNote = OutcomeNote.text(last, System.currentTimeMillis())
+    }
+
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        out.putBoolean("iso", wantIso); out.putBoolean("mic", wantMic); out.putBoolean("return", returnOn)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        bindService(Intent(this, LiveService::class.java), conn, 0)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        service?.screenVisible(true)
+        service?.takeAwayNoteMs()?.let { awayNote = "Not sending for ${it / 60_000} min while you were away" }
+        if (service?.state()?.mode !is LiveMode.Running) previewCamera.attach()
+        render()
+        root.post(meterTick)
+    }
+
+    override fun onPause() {
+        resumed = false
+        val live = service?.state()?.mode is LiveMode.Running
+        service?.screenVisible(false)
+        previewCamera.detach() // never hold the camera while not shown
+        // The first leave while live says once that the broadcast keeps going.
+        if (live && ReadinessProbe.takeShownOnce(this, "first_leave")) shownOnce()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        service?.unobserve(listener)
+        runCatching { unbindService(conn) }
+        service = null
+        super.onStop()
+    }
+
+    // ---- view building -------------------------------------------------------------------------------------------
+
+    private fun outline(fill: Int, stroke: Int, radius: Int, strokeDp: Int = 2) = GradientDrawable().apply {
+        setColor(fill); cornerRadius = dp(radius).toFloat(); if (strokeDp > 0) setStroke(dp(strokeDp), stroke)
+    }
+
+    private fun label(size: Float, color: Int = WHITE, bold: Boolean = false) = TextView(this).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, size); setTextColor(color)
+        if (bold) setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+    }
+
+    /** A drawn vector icon (res/drawable), tinted; never a font glyph or emoji. */
+    private fun icon(res: Int, sizeDp: Int, tint: Int = WHITE): android.graphics.drawable.Drawable =
+        checkNotNull(getDrawable(res)).mutate().apply { setTint(tint); setBounds(0, 0, dp(sizeDp), dp(sizeDp)) }
+
+    private fun res(i: Icon) = when (i) {
+        Icon.MINUS_CIRCLE -> R.drawable.ic_minus_circle; Icon.SPINNER -> R.drawable.ic_spinner
+        Icon.ARROW_UP -> R.drawable.ic_arrow_up; Icon.WARNING -> R.drawable.ic_warning; Icon.HELP -> R.drawable.ic_help_circle
+        Icon.MIC -> R.drawable.ic_mic; Icon.MIC_OFF -> R.drawable.ic_mic_off; Icon.HEADPHONES -> R.drawable.ic_headphones
+        Icon.SWITCH -> R.drawable.ic_switch_camera; Icon.RECORD -> R.drawable.ic_record; Icon.STOP -> R.drawable.ic_stop_live
+        Icon.CHECK -> R.drawable.ic_check; Icon.SIGNAL -> R.drawable.ic_signal; Icon.CAMERA_OFF -> R.drawable.ic_camera_off
+        Icon.REC_DOT -> R.drawable.ic_rec_dot
+    }
+
+    /** Status, not a control: text with a leading icon, never clickable or focusable. */
+    private fun status(size: Float, bold: Boolean = true) = label(size, bold = bold).apply {
+        gravity = Gravity.CENTER_VERTICAL; compoundDrawablePadding = dp(8)
+        isClickable = false; isFocusable = false
+    }
+
+    private fun build() {
+        root = FrameLayout(this).apply { setBackgroundColor(BG); fitsSystemWindows = true }
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(column, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        // The picture panel: the camera's own second target (LivePreview), exactly what is sent; the preview camera
+        // runs before Go live too (PreviewCamera). No picture: the board's camera-off icon and the reason.
+        picture = FrameLayout(this).apply { setBackgroundColor(PANEL) }
+        column.addView(picture, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        val preview = android.view.TextureView(this).apply {
+            contentDescription = "Camera preview"
+            // Aspect kept at every size and rotation, upright, with bars (lead, run 51862616491: square in portrait,
+            // 7:1 in landscape): the stretch is undone and the display's turn taken back (LiveLayout.previewFit).
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> fitPreview(v as android.view.TextureView) }
+            surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                    t.setDefaultBufferSize(1280, 720)
+                    previewSurface = android.view.Surface(t)
+                    studio.conspect.cast.tv.live.service.LivePreview.set(previewSurface)
+                    previewCamera.attach()
+                }
+                override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) { fitPreview(previewView) }
+                override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean {
+                    previewCamera.detach()
+                    // Detach from the camera first; the texture is released by the view after this returns.
+                    if (studio.conspect.cast.tv.live.service.LivePreview.surface === previewSurface)
+                        studio.conspect.cast.tv.live.service.LivePreview.set(null)
+                    previewSurface?.release(); previewSurface = null
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {
+                    t.getTransformMatrix(textureMatrix)
+                    val turn = LiveLayout.textureTurn(textureMatrix)
+                    if (turn != textureDeg) {
+                        textureDeg = turn
+                        if (studio.conspect.cast.tv.BuildConfig.DEBUG) android.util.Log.i("LiveScreen", "texture turn=$turn sensor=${previewSensorDeg()}")
+                        fitPreview(previewView)
+                    }
+                    if (!pictureSeen) { pictureSeen = true; runOnUiThread { render() } }
+                }
+            }
+        }
+        previewView = preview
+        picture.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        noPicture = status(17f, bold = false).apply {
+            gravity = Gravity.CENTER; setTextColor(MUTED); compoundDrawablePadding = dp(12)
+            setCompoundDrawablesRelative(null, icon(R.drawable.ic_camera_off, 56, MUTED), null, null)
+        }
+        picture.addView(noPicture, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+
+        val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), 0) }
+        picture.addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+        // Board r4-05: studio name left, tally right, above the state chip.
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        studioChip = status(15f).apply {
+            background = outline(SCRIM, SCRIM, 20, 0); setPadding(dp(14), dp(8), dp(14), dp(8))
+            text = intent.getStringExtra(EXTRA_DESTINATION) ?: "Studio"
+        }
+        tally = status(15f, bold = false).apply {
+            background = outline(SCRIM, LINE, 20); setPadding(dp(12), dp(8), dp(14), dp(8))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        bar.addView(studioChip)
+        bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        bar.addView(tally)
+        top.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+            minimumHeight = dp(48); setPadding(dp(16), dp(6), dp(16), dp(6))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        chip = status(17f)
+        pill = status(15f).apply {
+            setTextColor(BG); background = outline(AMBER, AMBER, 20); setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        chipRow.addView(chip)
+        chipRow.addView(pill, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(10) })
+        top.addView(chipRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        rec = status(16f).apply {
+            background = outline(SCRIM, SCRIM, 20, 0); setPadding(dp(12), dp(6), dp(14), dp(6))
+            setCompoundDrawablesRelative(icon(R.drawable.ic_rec_dot, 18), null, null, null)
+        }
+        top.addView(rec, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        // The one tappable thing up here: reads as a link (underlined text, chevron), opens the list in one tap.
+        readinessChip = label(15f, AMBER, true).apply {
+            // Its own scrim: amber straight on a bright picture is unreadable (lead, run 51862616491).
+            background = outline(0xe60a0c10.toInt(), 0xe60a0c10.toInt(), 14, 0)
+            setPadding(dp(12), dp(8), dp(12), dp(8)); minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL
+            compoundDrawablePadding = dp(8); paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+            setOnClickListener { readiness() }
+        }
+        top.addView(readinessChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+
+        // The return picture-in-picture (board r4-04/05): shown only while the return really plays; the surface is
+        // handed to the return player when it starts (ReturnPreview).
+        pip = android.view.TextureView(this).apply {
+            contentDescription = "Return picture"
+            // No background here: TextureView throws on any non-null background (targetSdk >= 24), which crashed
+            // this screen on open (run 51856589238). pipBox draws the outline.
+            surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                    pipSurface = android.view.Surface(t); studio.conspect.cast.tv.live.service.ReturnPreview.surface = pipSurface
+                }
+                override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean {
+                    if (studio.conspect.cast.tv.live.service.ReturnPreview.surface === pipSurface)
+                        studio.conspect.cast.tv.live.service.ReturnPreview.surface = null
+                    pipSurface?.release(); pipSurface = null; return true
+                }
+                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {}
+            }
+        }
+        pipLabel = label(13f, WHITE, true).apply { text = "Return"; setPadding(dp(8), dp(4), dp(8), dp(4)) }
+        val pipBox = FrameLayout(this).apply { background = outline(0xff000000.toInt(), WHITE, 8) }
+        pipBox.addView(pip, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        pipBox.addView(pipLabel, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END))
+        picture.addView(pipBox, FrameLayout.LayoutParams(dp(168), dp(96), Gravity.BOTTOM or Gravity.END)
+            .apply { setMargins(0, 0, dp(16), dp(128)) })
+        pipFrame = pipBox
+
+        // ISO format and time left (board r4-04), above the bottom edge of the picture.
+        isoInfo = label(14f).apply {
+            background = outline(SCRIM, SCRIM, 14, 0); setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        picture.addView(isoInfo, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
+            .apply { setMargins(dp(16), 0, 0, dp(64)) })
+        banner = label(15f, bold = true).apply {
+            background = outline(0xe60a0c10.toInt(), AMBER, 14)
+            setPadding(dp(14), dp(10), dp(14), dp(10)); gravity = Gravity.CENTER; compoundDrawablePadding = dp(8)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        picture.addView(banner, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
+            .apply { setMargins(dp(16), 0, dp(16), dp(12)) })
+
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
+            setPadding(dp(12), dp(8), dp(12), dp(16)) // 16 dp clearance above the gesture area
+        }
+        column.addView(bottom, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        // Info row (board r4-04/05): mic icon, name and meter on the left; readiness or link quality on the right.
+        val micLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(44) }
+        micRow = status(15f, bold = false)
+        meter = MeterView(this, studio.conspect.cast.tv.live.service.MicLevel.STEPS)
+        isoOnly = status(13f).apply { setTextColor(AMBER); background = outline(0, AMBER, 10); setPadding(dp(8), dp(2), dp(8), dp(2)); text = "ISO only" }
+        // Wraps onto more lines rather than being cut (lead, run 51873903508: "Round trip 20 m" at font 2.0 and
+        // "Mic only: camera perm…" at normal size): it takes the row's slack and never more than the row.
+        infoRight = status(15f, bold = false).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; ellipsize = null; setSingleLine(false) }
+        micLine.addView(micRow, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        micLine.addView(meter, LinearLayout.LayoutParams(dp(96), dp(22)).apply { marginStart = dp(12) })
+        micLine.addView(isoOnly, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+        // The check (or signal) stays beside its words: the right text takes the slack and wraps inside it.
+        micLine.addView(infoRight, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
+        bottom.addView(micLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        // Font scale >= 1.75: the meter leaves the row and gets its own line (never dropped; lead, font-2 shot).
+        meterLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bottom.addView(meterLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+        slots = LinearLayout(this).apply {
+            orientation = if (side) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            // Every control's box starts at the same line (lead: button tops varied with their label's height).
+            gravity = if (side) Gravity.CENTER else Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            isBaselineAligned = false
+        }
+        if (side) {
+            // Board r4-07 (landscape): the picture keeps the height, the controls stand at the side. Lead, run
+            // 51904479070: in a 176 dp panel the round-trip text got no width, wrapped a letter per line and took the
+            // panel's height, and the five controls were drawn over each other at the bottom. Here the info row
+            // stacks (mic and meter, then the right-hand text), and the controls get the rest (sidePlan).
+            column.orientation = LinearLayout.HORIZONTAL
+            (picture.layoutParams as LinearLayout.LayoutParams).apply { width = 0; height = MATCH_PARENT; weight = 1f }
+            bottom.layoutParams = LinearLayout.LayoutParams(dp(sideWidthDp()), MATCH_PARENT)
+            bottom.setPadding(dp(8), dp(8), dp(8), dp(8))
+            micLine.removeView(infoRight)
+            (meter.layoutParams as LinearLayout.LayoutParams).width = dp(64)
+            infoRight.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            bottom.addView(infoRight, 1, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
+            slots.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) root.post { render() } }
+        } else bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        setContentView(root)
+    }
+
+    // ---- state ---------------------------------------------------------------------------------------------------
+
+    private var micLabel = "Phone mic"
+
+    /** Mic name with its drawn icon and the 8-bar meter; dimmed when not sent for live, as on the board. */
+    private fun paintMeter() {
+        if (!::micRow.isInitialized) return
+        val lvl = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.micLevel ?: 0
+        val n = studio.conspect.cast.tv.live.service.MicLevel.STEPS
+        // setText and a new description 10 times a second each fired an accessibility content change, so TalkBack
+        // would re-announce the level without end. The text changes only with the label; the spoken level moves in
+        // coarse steps. (The empty uiautomator dumps of runs 775f24d0/72c500b8 were the harness's /dev/tty, not this:
+        // no run ever logged "could not get idle state".)
+        if (micRow.text?.toString() != micLabel) micRow.text = micLabel
+        meter.level = lvl
+        val said = "$micLabel, level ${MicLevelWords.coarse(lvl, n)}"
+        if (micRow.contentDescription?.toString() != said) micRow.contentDescription = said
+    }
+
+    private fun facts(): ScreenFacts {
+        val c = service?.state()
+        val r = c?.mode as? LiveMode.Running
+        val phase = when {
+            r == null || !r.live -> LivePhase.IDLE
+            service?.rig?.sending == true -> LivePhase.SENDING
+            service?.everSent == true -> LivePhase.NOT_SENDING
+            else -> LivePhase.CONNECTING
+        }
+        val rows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = true, wantMic = wantMic, wantIso = wantIso))
+        val rig = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
+        val flow = if (phase == LivePhase.SENDING) rig?.stopped() else null
+        // One state (lead, run 51904479070, font 2.0: "Camera could not start" over a live picture while the chip
+        // said Sending and ISO/Switch were off). While live, the camera has a problem only when pictures have
+        // stopped going out (the rig's own [stopped]); a failure that has since recovered is not shown.
+        val problem = when {
+            checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED -> "Camera permission off"
+            r != null && phase == LivePhase.SENDING -> flow?.camera?.let { rig?.failure?.takeIf { f -> f.startsWith("Camera") } ?: "Camera stopped" }
+            r != null -> rig?.failure?.takeIf { it.startsWith("Camera") }
+            else -> previewCamera.problem
+        }
+        return ScreenFacts(phase, camera = r?.intent?.camera ?: true, micWanted = r?.intent?.mic ?: wantMic,
+            // REC only while the rig's file is really being written (a take that could not start shows no timer).
+            muted = c?.muted == true, inCall = c?.inCall == true, iso = (r?.iso ?: false) && (rig?.isoRecording ?: true),
+            returnOn = r?.intent?.returnOn ?: returnOn, readiness = rows, ended = if (r == null) ended else null,
+            fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
+            sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown",
+            cameraStopped = flow?.camera, micStopped = flow?.mic, returnAvailable = if (r != null) rig?.returnAvailable else null)
+    }
+
+    private fun render() {
+        if (!::slots.isInitialized) return
+        val f = facts()
+        val s = LiveScreenModel.screen(f)
+        chip.text = s.chip.text
+        val chipRow = chip.parent as View
+        chipRow.background = when (s.chip.style) {
+            ChipStyle.FILLED -> outline(WHITE, WHITE, 24)
+            ChipStyle.OUTLINED -> outline(SCRIM, WHITE, 24)
+            ChipStyle.WARNING -> outline(SCRIM, RED, 24)
+        }
+        val chipInk = if (s.chip.style == ChipStyle.FILLED) BG else WHITE
+        chip.setTextColor(chipInk)
+        chip.setCompoundDrawablesRelative(s.chip.icon?.let { icon(res(it), 22, chipInk) }, null, null, null)
+        pill.visibility = if (s.chip.pill != null) View.VISIBLE else View.GONE
+        pill.text = s.chip.pill
+        pill.setCompoundDrawablesRelative(if (s.chip.pill != null) icon(R.drawable.ic_mic_off, 18, BG) else null, null, null, null)
+        s.tally?.let { t ->
+            tally.text = t.text
+            val ink = if (t.style == ChipStyle.FILLED) BG else WHITE
+            tally.setTextColor(ink)
+            tally.background = if (t.style == ChipStyle.FILLED) outline(RED, RED, 20) else outline(SCRIM, LINE, 20)
+            tally.setCompoundDrawablesRelative(t.icon?.let { icon(res(it), 20, ink) }, null, null, null)
+        }
+        rec.visibility = if (s.rec != null) View.VISIBLE else View.GONE
+        rec.text = s.rec
+        readinessChip.visibility = if (s.readinessTitle != null) View.VISIBLE else View.GONE
+        readinessChip.text = s.readinessTitle
+        readinessChip.contentDescription = s.readinessTitle?.let { "$it. Open the list" }
+        readinessChip.setCompoundDrawablesRelative(icon(R.drawable.ic_warning, 20, AMBER), null, icon(R.drawable.ic_chevron, 18, AMBER), null)
+        // No picture: never an empty panel without the reason. Before the first frame: "Starting camera…".
+        val why = s.noPicture ?: if (!pictureSeen) "Starting camera…" else null
+        noPicture.visibility = if (why != null) View.VISIBLE else View.GONE
+        noPicture.text = why
+        // ISO: format and time left while choosing or recording (board r4-04).
+        val isoShown = wantIso || f.iso
+        isoInfo.visibility = if (isoShown && s.noPicture == null) View.VISIBLE else View.GONE
+        if (isoShown) isoInfo.text = isoLine(f.micWanted)
+        // The sign-in chain ends 30 days after sign-in (server rule): said in the last days, never a stop.
+        // A broadcast that runs makes the last one's outcome history: dropped at once, and from the store.
+        if (f.phase != LivePhase.IDLE && outcomeNote != null) { outcomeNote = null; OutcomeStore(LiveService.outcomeFile(this)).clear() }
+        val past = LiveScreenModel.pastNote(awayNote, outcomeNote, f.phase)
+        val note = s.banner ?: past ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
+        banner.visibility = if (note != null) View.VISIBLE else View.GONE
+        // The last broadcast's note is news, not a state: a tap dismisses it (a drawn cross).
+        val dismissible = s.banner == null && past != null && note == past
+        banner.text = note
+        banner.setCompoundDrawablesRelative(null, null, if (dismissible) icon(R.drawable.ic_close, 20) else null, null)
+        banner.setOnClickListener(if (dismissible) View.OnClickListener {
+            awayNote = null; outcomeNote = null; ended = null; OutcomeStore(LiveService.outcomeFile(this)).clear(); render()
+        } else null)
+        banner.isClickable = dismissible
+        banner.contentDescription = if (dismissible) "$note. Dismiss" else null
+        // Info row.
+        val info = s.info
+        micLabel = s.micLabel.takeIf { it != "ISO only" } ?: "Phone mic"
+        if (info != null) {
+            val micInk = if (info.micIcon == Icon.MIC_OFF && f.muted) AMBER else WHITE
+            micRow.setCompoundDrawablesRelative(icon(res(info.micIcon), 22, micInk), null, null, null)
+            meter.dim = info.meterDim
+            // Never dropped: in the row at normal sizes, on its own line at large font scales.
+            val host = if (s.meterInRow) micRow.parent as LinearLayout else meterLine
+            if (meter.parent !== host) {
+                (meter.parent as? LinearLayout)?.removeView(meter)
+                if (host === meterLine) host.addView(meter, LinearLayout.LayoutParams(dp(160), dp(22)).apply { marginStart = dp(34) })
+                else host.addView(meter, 1, LinearLayout.LayoutParams(dp(96), dp(22)).apply { marginStart = dp(12) })
+            }
+            meter.visibility = View.VISIBLE
+            meterLine.visibility = if (s.meterInRow) View.GONE else View.VISIBLE
+            isoOnly.visibility = if (info.isoOnly) View.VISIBLE else View.GONE
+            infoRight.text = info.right
+            infoRight.setTextColor(if (info.rightWarn) AMBER else WHITE)
+            infoRight.setCompoundDrawablesRelative(info.rightIcon?.let { icon(res(it), 20, if (info.rightWarn) AMBER else WHITE) }, null, null, null)
+        }
+        // The PiP only while the return plays: no picture is drawn that is not the engine's (no placeholder).
+        val rigNow = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
+        pipFrame.visibility = if (rigNow?.returnPlaying == true) View.VISIBLE else View.INVISIBLE
+        paintMeter()
+        slots.removeAllViews()
+        shownControls.clear(); shownLabels.clear()
+        if (side) {
+            val density = resources.displayMetrics.density
+            val availH = if (slots.height > 0) (slots.height / density).toInt()
+                else resources.configuration.screenHeightDp - 140
+            // One label line at the person's font (13 sp label): its real line height from the paint, in dp.
+            val lineDp = run {
+                val p = android.graphics.Paint().apply { textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics); isFakeBoldText = true }
+                kotlin.math.ceil(p.fontMetrics.let { it.descent - it.ascent } / density).toInt()
+            }
+            val plan = LiveLayout.sidePlan(availH, sideWidthDp() - 16, s.buttons.size, labelLineDp = lineDp)
+            // More than one column: the label goes under its box on ONE line (a beside label would get ~20 dp). Run
+            // 775f24d0, font 2.0: two-line labels under 48 dp boxes were cut in half, Stop's included. The plan keeps
+            // the label's line height in each row; if less is left, the label's text shrinks to fit it.
+            val two = plan.cols > 1
+            val labelHpx = if (two) dp(plan.labelHdp).toFloat() else Float.MAX_VALUE
+            val sizes = LiveLayout.SlotSizes(plan.boxDp, plan.boxDp)
+            for (row in LiveLayout.sideRows(s.buttons.size, plan.cols)) {
+                val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                for (i in row) line.addView(slot(s.buttons[i], sizes, plan.cellWdp, beside = !two,
+                    labelLines = if (two) 2 else 3, labelHpx = labelHpx), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                if (row.size < plan.cols) line.addView(View(this), LinearLayout.LayoutParams(0, 1, (plan.cols - row.size).toFloat()))
+                slots.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            }
+        } else {
+            val widthDp = ((resources.displayMetrics.widthPixels / resources.displayMetrics.density) - 24) / s.buttons.size
+            val sizes = LiveLayout.slotSizes(widthDp.toInt(), side)
+            for (b in s.buttons) slots.addView(slot(b, sizes, widthDp.toInt()), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+        if (::previewView.isInitialized) fitPreview(previewView)
+        stateLine(s, why, note)
+        if (studio.conspect.cast.tv.BuildConfig.DEBUG) slots.post { controlsLine() }
+    }
+
+    private val shownControls = mutableListOf<Pair<String, View>>()
+    private val shownLabels = mutableListOf<Pair<String, android.widget.TextView>>()
+    private var lastControls: String? = null
+
+    /**
+     * Debug builds: each control's box on screen (px) and whether its label is cut off, for the CI layout check (the
+     * app knows its own layout, including whether a label is cut off, which a UI dump cannot say). No ids, tokens or URLs.
+     */
+    private fun controlsLine() {
+        val at = IntArray(2)
+        root.getLocationOnScreen(at)
+        // pid and the display's real size: the harness rejects a line from another process or another rotation (lead:
+        // the app logs only on change, so the last line in logcat could be an old screen's).
+        val real = android.graphics.Point()
+        @Suppress("DEPRECATION") windowManager.defaultDisplay.getRealSize(real)
+        val parts = mutableListOf("pid=${android.os.Process.myPid()}", "disp=${real.x}x${real.y}",
+            "win=[${at[0]},${at[1]}][${at[0] + root.width},${at[1] + root.height}]")
+        for ((label, v) in shownControls) {
+            if (!v.isAttachedToWindow || v.width == 0) { parts += "$label=none"; continue }
+            v.getLocationOnScreen(at)
+            val tv = shownLabels.firstOrNull { it.first == label }?.second
+            // Cut off: the text needs more height than its view has, is ellipsized, or the view runs past its cell.
+            val lay = tv?.layout
+            val clipped = tv != null && lay != null && (lay.height + tv.paddingTop + tv.paddingBottom > tv.height + 1 ||
+                (0 until lay.lineCount).any { lay.getEllipsisCount(it) > 0 } ||
+                tv.bottom > ((tv.parent as? View)?.height ?: Int.MAX_VALUE) + 1)
+            // The label's effective size in dp, and whether its short form is shown (lead: a floor, checked in CI).
+            val sizeDp = tv?.let { "%.1f".format(java.util.Locale.ROOT, it.textSize / resources.displayMetrics.density) }
+            val short = tv != null && tv.text.toString() != label
+            parts += "$label=[${at[0]},${at[1]}][${at[0] + v.width},${at[1] + v.height}]" + (if (clipped) "clipped" else "") +
+                (sizeDp?.let { ",dp=$it" } ?: "") + (if (short) ",short" else "")
+        }
+        val line = parts.joinToString("|")
+        if (line == lastControls) return
+        lastControls = line
+        android.util.Log.i("LiveScreen", "controls $line")
+    }
+
+    private var lastState: String? = null
+
+    /**
+     * Debug builds only: one line per change of what the screen says, so the emulator script can check that a
+     * screenshot shows the state its name claims (lead, run 51862616491: five "sending" shots said Not live). Only
+     * the screen's own words; no ids, tokens or addresses.
+     */
+    private fun stateLine(s: Screen, noPictureWhy: String?, note: String?) {
+        if (!studio.conspect.cast.tv.BuildConfig.DEBUG) return
+        val line = "chip=${s.chip.text}|pill=${s.chip.pill ?: "-"}|rec=${s.rec ?: "-"}|picture=${if (noPictureWhy == null) "shown" else noPictureWhy}" +
+            "|banner=${note ?: "-"}|buttons=${s.buttons.joinToString("/") { it.label }}"
+        if (line == lastState) return
+        lastState = line
+        android.util.Log.i("LiveScreen", "state $line")
+    }
+
+    /** "ISO 1080p30 · 5 Mb/s" and the time left on this phone's free space (IsoCapacity's estimate). */
+    private fun isoLine(mic: Boolean): String {
+        val free = runCatching { noBackupFilesDir.usableSpace }.getOrNull()
+        val secs = free?.let { studio.conspect.cast.tv.iso.IsoCapacity.secondsLeft(it, mic) }
+        val left = when {
+            secs == null -> "Free space unknown"
+            secs >= 3600 -> "${secs / 3600} h ${secs / 60 % 60} min free"
+            else -> "${secs / 60} min free"
+        }
+        return "ISO · ${studio.conspect.cast.tv.iso.IsoCapacity.VIDEO_BITS / 1_000_000} Mb/s\n$left"
+    }
+
+    /**
+     * One slot of the board: a round control with its drawn icon, the label under it. Go live is larger, with its
+     * label inside under the arrow. States: enabled (outlined), active (ring brighter), disabled (dim, says why in the
+     * label), pressed (a ripple-like fill), amber (muted / in call).
+     */
+    /** [beside]: the label stands beside the control (one landscape column); otherwise under it. */
+    private fun slot(b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int, beside: Boolean = side,
+                     labelLines: Int = 3, labelHpx: Float = Float.MAX_VALUE): View {
+        val cell = LinearLayout(this).apply {
+            orientation = if (beside) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = if (beside) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
+        }
+        val size = dp(if (b.primary) sizes.primary else sizes.control)
+        val ink = when { !b.enabled -> DIM; b.amber -> AMBER; else -> WHITE }
+        val control: View = if (b.hold) HoldButton(this, if (b.slot == Slot.STOP_LIVE) RED else WHITE,
+            onHeld = { held(b.slot) }, onAccessibleClick = { confirm(b.slot) }).apply {
+            glyph = if (b.slot == Slot.STOP_ISO) HoldButton.Glyph.STOP_ISO else HoldButton.Glyph.STOP_LIVE
+            contentDescription = b.label
+        } else LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            isClickable = b.enabled; isFocusable = b.enabled; isEnabled = b.enabled
+            contentDescription = b.label + if (!b.enabled) ", unavailable" else ""
+            val fill = when { b.primary && b.enabled -> BLUE; b.primary -> CONTROL; b.amber -> 0x33ffc05b; else -> CONTROL }
+            val ring = when { b.primary && b.enabled -> BLUE; !b.enabled -> CONTROL_LINE; b.amber -> AMBER; b.active -> WHITE; else -> CONTROL_LINE }
+            val normal = outline(fill, ring, 48, if (b.active || b.amber) 3 else 2)
+            val pressed = outline(if (b.primary) BLUE_PRESSED else CONTROL_PRESSED, ring, 48, 3)
+            background = android.graphics.drawable.StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), pressed); addState(intArrayOf(), normal)
+            }
+            alpha = if (b.enabled) 1f else 0.55f
+            val glyphInk = if (b.primary && b.enabled) BG else ink
+            if (b.slot == Slot.RECORD_ISO) {
+                // Board r4-04: a white disc in a ring; a dark disc when the ISO cannot record.
+                addView(View(context).apply { background = icon(R.drawable.ic_record, 40, if (b.enabled) WHITE else CONTROL_LINE) },
+                    LinearLayout.LayoutParams(dp(40), dp(40)))
+            } else addView(View(context).apply { background = icon(res(b.icon ?: Icon.MIC), if (b.primary) 30 else 26, glyphInk) },
+                LinearLayout.LayoutParams(dp(if (b.primary) 30 else 26), dp(if (b.primary) 30 else 26)))
+            if (b.primary) addView(label(14f, glyphInk, true).apply { text = b.label; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
+                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(2) })
+            if (b.icon == Icon.SPINNER) (getChildAt(0)).animate().rotationBy(360f * 1000).setDuration(1_000L * 1000)
+                .setInterpolator(android.view.animation.LinearInterpolator()).start()
+            setOnClickListener { tap(b.slot) }
+        }
+        // Equal cells: each control centred in a box as tall as the largest one, so tops and labels line up.
+        val box = FrameLayout(this)
+        box.addView(control, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
+        val boxSide = dp(maxOf(sizes.primary, sizes.control))
+        cell.addView(box, if (beside) LinearLayout.LayoutParams(boxSide, boxSide).apply { marginStart = dp(2) } else LinearLayout.LayoutParams(MATCH_PARENT, boxSide))
+        // Labels under every control (the hold cue under both stops, at all times); Go live has it inside.
+        // The label wraps between words only (lead: "Rec/ord/ISO" at font scale 2.0): shrunk until each word fits.
+        shownControls += b.label to control
+        if (!b.primary || b.hold) cell.addView(label(13f, ink, true).apply {
+            text = b.label; gravity = if (beside) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            // Kept inside its own slot with a gap to the next (lead: "Mic on" ran into "to stop" at font 2.0): the
+            // whole label must fit [room] in at most 3 lines, words unbroken, so no line can spill into a neighbour.
+            val room = dp(if (beside) slotDp - maxOf(sizes.primary, sizes.control) - 8 else slotDp - 10).toFloat()
+            val probe = android.graphics.Paint(paint)
+            // Never below LABEL_FLOOR_DP (lead: smaller text is no answer for someone who asked for large text). If
+            // the full label cannot fit at the floor, its shorter form is tried; the spoken name stays the full one.
+            val floor = dp(LiveLayout.LABEL_FLOOR_DP).toFloat()
+            val factor = probe.fontMetrics.let { (it.descent - it.ascent) / probe.textSize }
+            val height = if (labelHpx == Float.MAX_VALUE) Float.MAX_VALUE else labelHpx
+            fun plan(t: String) = LiveLayout.labelPlan(t, room, height, maxOf(textSize, floor), floor, labelLines, factor) { w, sz ->
+                probe.textSize = sz; probe.measureText(w) }
+            var p = plan(b.label)
+            if (!p.fits) LiveLayout.shortLabel(b.label)?.let { short -> plan(short).takeIf { it.fits }?.let { p = it; text = short } }
+            val px = p.px
+            if (labelHpx != Float.MAX_VALUE) includeFontPadding = false
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
+            maxLines = labelLines
+            shownLabels += b.label to this
+            if (!beside) setPadding(dp(3), 0, dp(3), 0)
+        }, (if (beside) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) }
+            else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply {
+                if (!beside) topMargin = dp(if (labelHpx == Float.MAX_VALUE) 6 else LiveLayout.LABEL_GAP_DP) })
+        return cell
+    }
+
+    // ---- actions -------------------------------------------------------------------------------------------------
+
+    private fun tap(slot: Slot) {
+        when (slot) {
+            Slot.GO_LIVE -> goLive()
+            Slot.MIC -> if (service?.state()?.mode is LiveMode.Running) service?.toggleMute() else { wantMic = !wantMic; render() }
+            Slot.RECORD_ISO -> { wantIso = !wantIso; render() }
+            Slot.RETURN -> {
+                returnOn = !returnOn
+                // While live: the rig starts or stops the return only; sending is untouched.
+                (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.returnOn(returnOn)
+                render()
+            }
+            Slot.SWITCH, Slot.GOING_LIVE, Slot.STOP_LIVE, Slot.STOP_ISO -> {}
+        }
+    }
+
+    private fun held(slot: Slot) {
+        when (slot) {
+            Slot.STOP_LIVE -> service?.stopLive()
+            Slot.STOP_ISO -> startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_STOP_ISO))
+            else -> {}
+        }
+    }
+
+    /** Assistive technology cannot hold: it gets a plain confirm, with Keep sending as the default. */
+    private fun confirm(slot: Slot) {
+        val live = slot == Slot.STOP_LIVE
+        AlertDialog.Builder(this)
+            .setTitle(if (live) "Stop live now?" else "Stop recording now?")
+            .setMessage(if (live) (if (service?.state()?.mode.let { it is LiveMode.Running && it.iso }) "Recording continues." else "Nothing more is sent.")
+                else "The take is saved. Live continues.")
+            .setPositiveButton(if (live) "Stop live now" else "Stop recording") { _, _ -> held(slot) }
+            .setNegativeButton(if (live) "Keep sending" else "Keep recording", null)
+            .show()
+    }
+
+    private fun goLive() {
+        val missing = buildList {
+            if (checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.CAMERA)
+            if (wantMic && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (missing.any { it != Manifest.permission.POST_NOTIFICATIONS }) {
+            // Camera and mic are asked at the tap; the tap still counts once they are granted.
+            requestPermissions(missing.toTypedArray(), REQ_PERMS); return
+        }
+        if (missing.isNotEmpty() && !notificationsAnswered) {
+            // Asked at the tap, before going live: the interrupted alert and the shade's Stop depend on it.
+            requestPermissions(missing.toTypedArray(), REQ_NOTIF); return
+        }
+        val chain = studio.conspect.cast.tv.live.service.LiveConnection.chain()
+        if (chain != null && chain.nearForGoLive && !chainAnswered) {
+            AlertDialog.Builder(this)
+                .setMessage("${chain.text}\nA broadcast that is running keeps sending; after the limit it cannot reconnect until you sign in.")
+                .setPositiveButton("Go live") { _, _ -> chainAnswered = true; goLive() }
+                .setNegativeButton("Not now", null).show()
+            return
+        }
+        ended = null; awayNote = null; outcomeNote = null
+        OutcomeStore(LiveService.outcomeFile(this)).clear()
+        val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return
+        val obj = intent.getStringExtra(EXTRA_OBJECT) ?: return
+        // The real rig from the connected flow's open session. Without one (signed out, process restarted) nothing
+        // can send: say so instead of starting a broadcast that cannot reach the studio.
+        if (LiveService.rigFactory == null && !studio.conspect.cast.tv.live.service.LiveConnection.installFor(engine, obj)) {
+            AlertDialog.Builder(this).setMessage("Connect to the studio again to go live.")
+                .setPositiveButton("Connect") { _, _ -> startActivity(Intent(this, AccountActivity::class.java)); finish() }
+                .setNegativeButton("Not now", null).show()
+            return
+        }
+        val i = LiveIntent(engine, obj, camera = true, mic = wantMic, iso = wantIso, returnOn = returnOn,
+            startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION))
+        // The preview camera hands the device (and the camera gate) to the live camera, which shows on the same surface.
+        previewCamera.detach()
+        val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START).putExtra(LiveService.EXTRA_INTENT, i.toJson())
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+        bindService(Intent(this, LiveService::class.java), conn, 0)
+        if (ReadinessProbe.takeShownOnce(this, "first_check")) shownOnce()
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        if (code == REQ_PERMS && results.isNotEmpty() && results.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }) goLive()
+        else if (code == REQ_NOTIF) {
+            if (results.isNotEmpty() && results.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }) {
+                notificationsAnswered = true; goLive()
+            } else notificationsRefused()
+        }
+        else render()
+    }
+
+    /** Answered once per screen: a refusal is not asked again on every Go live (Android would refuse silently anyway). */
+    private var notificationsAnswered = false
+
+    /**
+     * Notifications refused: say plainly what that costs, then let the person choose. The broadcast itself works
+     * (a foreground service runs without the permission), but nothing can tell them it stopped.
+     */
+    private fun notificationsRefused() {
+        AlertDialog.Builder(this)
+            .setTitle("Notifications are off")
+            .setMessage(NOTIFICATIONS_OFF)
+            .setPositiveButton("Go live anyway") { _, _ -> notificationsAnswered = true; goLive() }
+            .setNeutralButton("Open settings") { _, _ ->
+                runCatching { startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)) }
+            }
+            .setNegativeButton("Not now", null)
+            .show()
+    }
+
+    private fun shownOnce() {
+        AlertDialog.Builder(this).setMessage(ReadinessList.SHOWN_ONCE).setPositiveButton("Got it", null).show()
+    }
+
+    // ---- readiness list (opened from the chip) -------------------------------------------------------------------
+
+    private fun readiness() {
+        val rows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = true, wantMic = wantMic, wantIso = wantIso))
+        val (check, ok) = ReadinessList.items(rows)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(16)) }
+        val scroll = ScrollView(this).apply { addView(body) }
+        val dialog = AlertDialog.Builder(this).setTitle("Before a long broadcast").setView(scroll)
+            .setPositiveButton("Back to preview", null).create()
+        body.addView(label(13f, 0xffbec6d3.toInt(), true).apply { text = "TO CHECK · ${check.size}" })
+        for (item in check) {
+            body.addView(label(17f, bold = true).apply { text = item.title }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
+            item.state?.let { body.addView(label(15f, 0xffffc05b.toInt()).apply { text = "⚠  $it" }) }
+            item.why?.let { body.addView(label(15f, 0xffbec6d3.toInt()).apply { text = it }) }
+            for ((fix, text) in item.fixes) body.addView(Button(this).apply {
+                isAllCaps = false; this.text = text; minHeight = dp(48)
+                setOnClickListener { fix(fix); dialog.dismiss(); render() }
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+        }
+        body.addView(label(13f, 0xffbec6d3.toInt(), true).apply { text = "OK · ${ok.size}" },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(20) })
+        for (item in ok) body.addView(label(15f).apply { text = "✓  ${item.title}" + (item.state?.let { " · $it" } ?: "") },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        dialog.show()
+    }
+
+    private fun fix(f: Fix) {
+        when (f) {
+            Fix.GRANT_CAMERA -> requestPermissions(arrayOf(Manifest.permission.CAMERA), 0)
+            Fix.GRANT_MIC -> requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 0)
+            Fix.GRANT_NOTIFICATIONS -> if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+            Fix.ALLOW_BACKGROUND -> if (Build.VERSION.SDK_INT >= 23) runCatching {
+                @android.annotation.SuppressLint("BatteryLife")
+                val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                startActivity(i)
+            }
+            Fix.DATA_SAVER -> if (Build.VERSION.SDK_INT >= 24) runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS, Uri.parse("package:$packageName")))
+            }
+            Fix.OPEN_GUIDE -> runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://dontkillmyapp.com/" + Build.MANUFACTURER.lowercase())))
+            }
+            Fix.MARK_DONE -> ReadinessProbe.markMakerDone(this)
+            Fix.NONE -> {}
+        }
+    }
+}

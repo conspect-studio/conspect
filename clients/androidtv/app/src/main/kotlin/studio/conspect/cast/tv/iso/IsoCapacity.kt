@@ -15,4 +15,20 @@ internal object IsoCapacity {
         val budgetPerSecond = (bitsPerSecond * 11L + 79) / 80
         return (freeBytes - STOP_AT) / budgetPerSecond
     }
+
+    /**
+     * Reserve and headroom scaled with the take's rate (lead: 64 MB + 8 MB is ~13 s at 45 Mb/s). The reserve keeps
+     * ~15 s of the take's own rate free for the system (never below [RESERVE]); headroom is ~3 s of writing between
+     * free-space checks (never below [HEADROOM]).
+     */
+    fun reserveFor(bitsPerSecond: Long): Long = maxOf(RESERVE, bitsPerSecond / 8 * 15)
+    fun headroomFor(bitsPerSecond: Long): Long = maxOf(HEADROOM, bitsPerSecond / 8 * 3)
+    fun stopAtFor(bitsPerSecond: Long): Long = reserveFor(bitsPerSecond) + headroomFor(bitsPerSecond)
+
+    /** Seconds of a take at [bitsPerSecond] (video + audio) that fit in [freeBytes], after the scaled reserve. */
+    fun secondsLeftAt(freeBytes: Long, bitsPerSecond: Long): Long {
+        val stop = stopAtFor(bitsPerSecond)
+        if (freeBytes <= stop || bitsPerSecond <= 0) return 0
+        return (freeBytes - stop) / ((bitsPerSecond * 11 + 79) / 80)
+    }
 }

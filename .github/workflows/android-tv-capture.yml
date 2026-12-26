@@ -191,3 +191,151 @@ jobs:
           path: ${{ runner.temp }}/android-shell-capture/logs/*.log
           if-no-files-found: warn
           retention-days: 14
+
+  # Verification only (#1070): the app's MoQ player and publisher against the engine's MoQ interop probe
+  # (moq-ingest examples/moq_interop.rs, pinned below) on the same runner. API 36 emulator, synthetic media.
+  # Opt-in per PR: label `android-moq-probe`. Not physical-device, cellular, account or production-engine proof.
+  moq-probe:
+    name: android moq probe (emulator)
+    if: contains(github.event.pull_request.labels.*.name, 'android-moq-probe')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    permissions:
+      contents: read
+      packages: read # the pinned FFmpeg base image for the receiver build
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # moq-ingest at the probe commit (lead-verified on origin). Replace with main once the ingest merges.
+      PROBE_SHA: ca3b67c3c2ba7fed310fe06621e68f30b42b51c0
+      # moq-ingest's real receiver (lease API over HTTPS, IngestHub, engine decode) for the background leg: receiver
+      # evidence per second, with per-session skip counters, and one upright snapshot per second as .y4m (moq-ingest
+      # 9b103427, draft PR #1168). Empty runs the background leg against the probe.
+      RECEIVER_SHA: 9b1034272ec4ff734a199344de856ede5946cb1c
+    defaults:
+      run:
+        shell: bash
+        working-directory: clients/androidtv
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.PROBE_SHA }}
+          path: probe-src
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.RECEIVER_SHA != ''
+        with:
+          ref: ${{ env.RECEIVER_SHA }}
+          path: receiver-src
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: script tests
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_ci_moq_probe.py' -v
+          python3 -m unittest discover -s scripts -p 'test_check_android_resources.py' -v
+          python3 -m unittest discover -s scripts -p 'test_gradle_retry.py' -v
+          python3 -B scripts/check_android_resources.py app/src
+      # The APKs first (~3 min): a build mistake shows before the ~10 min Rust builds below, not after them. The SDK
+      # platform and build-tools come first because Gradle needs them; the emulator image is installed with them.
+      - name: enable KVM on this ephemeral runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+      - name: install official SDK packages under the runner's existing licence acceptance
+        run: |
+          IMAGE="system-images;android-36;google_apis;x86_64"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.0" "build-tools;36.0.0" "platform-tools" "emulator" "$IMAGE" < /dev/null
+          for package in platforms/android-37.0 build-tools/36.0.0 "${IMAGE//;//}"; do
+            test -f "$ANDROID_HOME/$package/source.properties" || { echo "::error::SDK package not installed: $package"; exit 1; }
+          done
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      # Restore only, the same key as ci.yml's Android job (it may miss until that cache is saved for this branch).
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-androidtv-${{ hashFiles('clients/androidtv/**/*.gradle.kts', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-androidtv-
+      # Run 51932433779: Maven Central answered 429 before anything was tested. Retried only when a repository answered
+      # 429 or 5xx (3 attempts, 30 s and 90 s apart); a compile error or any other failure fails on the first attempt.
+      # (Not a separate `dependencies` step: that task exits 0 with an unresolved dependency, so it cannot see a 429.)
+      - name: build the debug and instrumentation APKs
+        run: python3 -B scripts/gradle_retry.py ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
+      - name: build the engine MoQ probe
+        working-directory: probe-src
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          # CI-only refill of fresh subscribe tickets for the renewal leg (the runtime clamps each to 60 s).
+          patch -p1 --forward < "$GITHUB_WORKSPACE/clients/androidtv/scripts/patches/moq-interop-refill.patch"
+          cargo build --locked --release -p multiview-control --features moq-transport --example moq_interop
+          test -x target/release/examples/moq_interop
+      - name: log in to GHCR (pinned FFmpeg base for the receiver)
+        if: env.RECEIVER_SHA != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The receiver links the engine's libav decode (feature moq-output -> ffmpeg), against the same pinned LGPL
+      # FFmpeg 9.0.2 prefix as ci.yml's ffmpeg legs (ADR-0031): extracted from the base image, never apt's libav.
+      - name: build the moq-ingest receiver
+        if: env.RECEIVER_SHA != ''
+        working-directory: receiver-src
+        env:
+          FFMPEG_TAG: 9.0.2-srt1.5.7-r2-lgpl
+          FFMPEG_PREFIX: /opt/multiview-ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends pkg-config clang libclang-dev nasm libva2 libva-drm2 libopus0 libvpl2
+          image="$(scripts/resolve-ffmpeg-image.sh "${{ github.repository_owner }}" "${FFMPEG_TAG}")"
+          docker pull "${image}"
+          cid="$(docker create "${image}" /nonexistent)"
+          sudo docker cp "${cid}:${FFMPEG_PREFIX}" "${FFMPEG_PREFIX}"
+          docker rm "${cid}" >/dev/null
+          modver="$(PKG_CONFIG_PATH="${FFMPEG_PREFIX}/lib/pkgconfig" pkg-config --modversion libavcodec)"
+          case "${modver}" in 63.*) ;; *) echo "::error::expected libavcodec 63.x, got ${modver}"; exit 1 ;; esac
+          PKG_CONFIG_PATH="${FFMPEG_PREFIX}/lib/pkgconfig" \
+            cargo build --locked --release -p multiview-cli --features moq-output --example moq_ingest_receiver
+          test -x target/release/examples/moq_ingest_receiver
+          # Name any runtime soname the pinned prefix or the apt list misses, before the emulator boots.
+          if LD_LIBRARY_PATH="${FFMPEG_PREFIX}/lib" ldd target/release/examples/moq_ingest_receiver | grep 'not found'; then exit 1; fi
+          # Only the receiver process gets the pinned libraries (the script sets them for it alone).
+          echo "MOQ_RECEIVER_LD_LIBRARY_PATH=${FFMPEG_PREFIX}/lib" >> "$GITHUB_ENV"
+      - name: boot, play and publish
+        # Play and publish take ~5 min; the background leg ~10 (120 s network loss) or ~19 (MOQ_BG_NET_LOSS_S=600).
+        timeout-minutes: 45
+        env:
+          MOQ_BG_NET_LOSS_S: ${{ contains(github.event.pull_request.labels.*.name, 'android-moq-long-offline') && '600' || '120' }}
+        run: |
+          receiver=()
+          if [ -n "$RECEIVER_SHA" ]; then receiver=("$GITHUB_WORKSPACE/receiver-src/target/release/examples/moq_ingest_receiver"); fi
+          python3 scripts/ci_moq_probe.py "$GITHUB_WORKSPACE/probe-src/target/release/examples/moq_interop" "$RUNNER_TEMP/android-moq-probe" "${receiver[@]}"
+      - name: upload evidence
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-moq-probe-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/android-moq-probe/evidence
+          if-no-files-found: error
+          retention-days: 30
+      - name: upload redacted logs (always)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-moq-probe-logs-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/android-moq-probe/logs
+          if-no-files-found: warn
+          retention-days: 14

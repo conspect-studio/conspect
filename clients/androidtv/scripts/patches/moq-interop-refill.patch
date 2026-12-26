@@ -1,0 +1,86 @@
+--- a/crates/multiview-control/examples/moq_interop.rs
++++ b/crates/multiview-control/examples/moq_interop.rs
+@@ -672,25 +672,55 @@
+         "audio": {"renditions": audio_json}
+     });
+     let mut queries = Vec::new();
+-    let mut fences = Vec::new();
++    let fences = Arc::new(std::sync::Mutex::new(Vec::new()));
++    let admit_one = {
++        let runtime = Arc::clone(&runtime);
++        let catalog = serde_json::to_vec(&catalog).unwrap();
++        let has_audio_track = audio.is_some();
++        let fences = Arc::clone(&fences);
++        move || -> String {
++            let (fence, windows) = Fence::channel(8);
++            let feed = Feed {
++                generation: 1,
++                catalog: catalog.clone().into(),
++                audio_tracks: if has_audio_track { vec!["audio".to_owned()] } else { vec![] },
++                windows,
++                demand: Box::new(()),
++            };
++            let admission = runtime
++                .admit(feed, Arc::clone(&fence), Duration::from_secs(seconds + 5))
++                .unwrap();
++            fences.lock().unwrap().push(fence);
++            admission.url.split_once('?').unwrap().1.to_owned()
++        }
++    };
++    // CI-only (android connected-media, #1070): MOQ_INTEROP_REFILL_SECS=<n> mints one fresh ticket every n
++    // seconds, appended to <ticket-out-file>.refill, so a long play test always has a ticket minted seconds ago
++    // (the runtime clamps each subscription to 60 s from admit). Spent fences are dropped (the cap is 16).
++    if let Ok(every) = std::env::var("MOQ_INTEROP_REFILL_SECS") {
++        let every: u64 = every.parse().expect("MOQ_INTEROP_REFILL_SECS");
++        let refill = format!("{}.refill", args[2]);
++        let admit_one = admit_one.clone();
++        let fences = Arc::clone(&fences);
++        tokio::spawn(async move {
++            let mut tick = tokio::time::interval(Duration::from_secs(every));
++            loop {
++                tick.tick().await;
++                {
++                    // Each subscription lives at most 60 s: keep the newest fences only.
++                    let mut all = fences.lock().unwrap();
++                    let n = all.len();
++                    if n > 12 { all.drain(0..n - 12); }
++                }
++                let q = admit_one();
++                use std::io::Write;
++                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&refill).unwrap();
++                writeln!(f, "{port} {q}").unwrap();
++            }
++        });
++    }
+     for _ in 0..tickets {
+-        let (fence, windows) = Fence::channel(8);
+-        let feed = Feed {
+-            generation: 1,
+-            catalog: serde_json::to_vec(&catalog).unwrap().into(),
+-            audio_tracks: if audio.is_some() {
+-                vec!["audio".to_owned()]
+-            } else {
+-                vec![]
+-            },
+-            windows,
+-            demand: Box::new(()),
+-        };
+-        let admission = runtime
+-            .admit(feed, Arc::clone(&fence), Duration::from_secs(seconds + 5))
+-            .unwrap();
+-        queries.push(admission.url.split_once('?').unwrap().1.to_owned());
+-        fences.push(fence);
++        queries.push(admit_one());
+     }
+     let lines: String = queries.iter().map(|q| format!("{port} {q}\n")).collect();
+     std::fs::write(&args[2], lines).unwrap();
+@@ -717,7 +747,8 @@
+                 });
+                 audio_index += 1;
+             }
+-            for fence in &fences {
++            let live: Vec<Arc<Fence>> = fences.lock().unwrap().clone();
++            for fence in &live {
+                 let mut audio = std::collections::BTreeMap::new();
+                 if has_audio {
+                     audio.insert("audio".to_owned(), audio_packets.clone());

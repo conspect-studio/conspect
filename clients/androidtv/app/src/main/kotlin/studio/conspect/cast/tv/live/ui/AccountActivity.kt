@@ -1,0 +1,258 @@
+package studio.conspect.cast.tv.live.ui
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.browser.customtabs.CustomTabsIntent
+import studio.conspect.cast.tv.live.account.AccessTokens
+import studio.conspect.cast.tv.live.account.AccountApi
+import studio.conspect.cast.tv.live.account.AccountRefused
+import studio.conspect.cast.tv.live.account.AccountSession
+import studio.conspect.cast.tv.live.account.ConnectedPublish
+import studio.conspect.cast.tv.live.account.EngineEntry
+import studio.conspect.cast.tv.live.account.InstallationId
+import studio.conspect.cast.tv.live.account.KeystoreKey
+import studio.conspect.cast.tv.live.account.PublishObject
+import studio.conspect.cast.tv.live.account.SignIn
+import studio.conspect.cast.tv.live.service.LiveConnection
+import studio.conspect.cast.tv.live.session.HttpsEngineHttp
+import studio.conspect.cast.tv.live.session.RenewOutcome
+import java.io.File
+import kotlin.math.roundToInt
+
+/**
+ * The connected flow (#1070, board r3-01): sign in (Custom Tab, PKCE), choose an engine, choose what to send, connect,
+ * then the live screen for that engine and object. Also the redirect target of `studio.conspect.cast.tv:/oauth2/callback`
+ * (singleTask), and the "Sign in to keep sending" path ([EXTRA_RESUME]: after sign-in, straight back to live).
+ * Network calls run on one background thread; no token, ticket or URL is ever logged or shown.
+ */
+class AccountActivity : Activity() {
+    companion object {
+        /** Return to the running broadcast after sign-in (no engine list, no second tap). */
+        const val EXTRA_RESUME = "resume"
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val http by lazy { HttpsEngineHttp(null) }
+    private val signIn by lazy { SignIn(http, File(noBackupFilesDir, "signin-pending.json")) }
+    private val tokens: AccessTokens by lazy { AccountSession.shared { AccessTokens(http, KeystoreKey.store(this)) } }
+    private val api by lazy { AccountApi(http) }
+    private lateinit var body: LinearLayout
+    private var resume = false
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        resume = intent.getBooleanExtra(EXTRA_RESUME, false) || (state?.getBoolean("resume") ?: false)
+        LiveConnection.account = tokens
+        body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(24), dp(24), dp(24)) }
+        setContentView(ScrollView(this).apply { setBackgroundColor(BG); fitsSystemWindows = true; addView(body) })
+        if (!handleRedirect(intent)) start()
+    }
+
+    override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out); out.putBoolean("resume", resume) }
+
+    override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); handleRedirect(i) }
+
+    private fun start() {
+        when (tokens.get()) {
+            is ConnectedPublish.AccessResult.Token -> afterSignIn()
+            ConnectedPublish.AccessResult.Unreachable -> afterSignIn() // signed in, offline: the list says so
+            ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
+        }
+    }
+
+    /** Off the main thread, then back. */
+    private fun io(work: () -> Unit) = Thread({ work() }, "account").start()
+
+    // ---- signed out -------------------------------------------------------------------------------------------
+
+    private fun signedOut(note: String?) {
+        body.removeAllViews()
+        body.addView(text("Conspect", 30f, bold = true).apply { gravity = Gravity.CENTER; setPadding(0, dp(96), 0, dp(8)) })
+        body.addView(text("Sign in to connect to your engines", 17f, MUTED).apply { gravity = Gravity.CENTER })
+        note?.let { body.addView(text(it, 15f, WARN).apply { gravity = Gravity.CENTER; setPadding(0, dp(16), 0, 0) }) }
+        body.addView(button("Sign in with Conspect", primary = true) { openSignIn() }, lp(top = 64))
+        body.addView(text("Opens a browser tab to sign in.", 14f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) })
+    }
+
+    private fun openSignIn() {
+        val url = signIn.begin()
+        runCatching { CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(this, Uri.parse(url)) }
+            .onFailure { runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                .onFailure { signedOut("No browser on this device can open the sign-in page.") } }
+    }
+
+    private fun handleRedirect(i: Intent?): Boolean {
+        val uri = i?.data?.toString()
+        if (!signIn.isCallback(uri)) return false
+        i?.data = null
+        body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
+        io {
+            val r = signIn.complete(checkNotNull(uri))
+            main.post {
+                when (r) {
+                    is SignIn.Result.SignedIn -> io { tokens.signedIn(r.tokens); main.post { afterSignIn() } }
+                    is SignIn.Result.Refused -> signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
+                    SignIn.Result.Unreachable -> signedOut("Could not reach Conspect. Check the connection and try again.")
+                }
+            }
+        }
+        return true
+    }
+
+    private fun afterSignIn() {
+        if (resume) {
+            // The held broadcast renews its session with the new sign-in and resumes by itself (same destination).
+            LiveConnection.signedIn()
+            finish(); return
+        }
+        loadEngines()
+    }
+
+    // ---- engines ------------------------------------------------------------------------------------------------
+
+    private fun loadEngines() {
+        body.removeAllViews(); header("Engines")
+        body.addView(text("Loading…", 15f, MUTED))
+        io {
+            val result: Any = when (val a = tokens.get()) {
+                is ConnectedPublish.AccessResult.Token -> runCatching { api.engines(a.value) }.getOrElse { it }
+                else -> a
+            }
+            main.post { showEngines(result) }
+        }
+    }
+
+    private fun showEngines(result: Any) {
+        body.removeAllViews(); header("Engines")
+        tokens.chain()?.text?.let { body.addView(text(it, 15f, WARN), lp(bottom = 8)) }
+        @Suppress("UNCHECKED_CAST")
+        when (result) {
+            is List<*> -> {
+                val engines = result as List<EngineEntry>
+                if (engines.isEmpty()) body.addView(text("No engines yet. An engine your organisation adds appears here.", 15f, MUTED))
+                else body.addView(text("Choose an engine to connect to.", 15f, MUTED), lp(bottom = 12))
+                engines.forEach { body.addView(engineCard(it), lp(bottom = 12)) }
+            }
+            ConnectedPublish.AccessResult.RefreshRefused -> return signedOut("Your sign-in ended. Sign in again.")
+            else -> {
+                body.addView(text("Could not load engines. Check the connection.", 15f, WARN))
+                body.addView(button("Try again") { loadEngines() }, lp(top = 12))
+            }
+        }
+        body.addView(button("Sign out") { signOut() }, lp(top = 24))
+    }
+
+    private fun engineCard(e: EngineEntry): View {
+        val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = card(); setPadding(dp(16), dp(14), dp(16), dp(14)) }
+        c.addView(text(e.name, 19f, bold = true))
+        val status = when {
+            !e.online -> "Offline" + (e.lastSeenAtMs?.let { " · seen ${ago(it)}" } ?: "")
+            !e.canConnect -> "Online · Needs operator role"
+            else -> "Online"
+        }
+        c.addView(text(status, 15f, if (!e.canConnect && e.online) WARN else MUTED))
+        if (e.online && e.canConnect) {
+            c.isClickable = true; c.isFocusable = true
+            c.contentDescription = "${e.name}, $status"
+            c.setOnClickListener { chooseSend(e) }
+        }
+        return c
+    }
+
+    private fun ago(ms: Long): String {
+        val m = (System.currentTimeMillis() - ms) / 60_000
+        return when { m < 1 -> "just now"; m < 60 -> "$m min ago"; m < 48 * 60 -> "${m / 60} h ago"; else -> "${m / 1440} d ago" }
+    }
+
+    // ---- choose what to send, connect ---------------------------------------------------------------------------
+
+    private fun chooseSend(e: EngineEntry) {
+        body.removeAllViews(); header(e.name)
+        if (e.publishObjects.isEmpty()) {
+            body.addView(text("This engine has no phone source set up yet. Ask the operator to add one.", 15f, MUTED))
+        }
+        e.publishObjects.forEach { p ->
+            body.addView(button("Publish as ${p.id}", primary = true) { connect(e, p) }, lp(top = 12))
+        }
+        body.addView(button("Engines") { loadEngines() }, lp(top = 24))
+    }
+
+    private fun connect(e: EngineEntry, p: PublishObject) {
+        body.removeAllViews(); header(e.name)
+        body.addView(text("Connecting…", 15f, MUTED))
+        val id = InstallationId.get(File(noBackupFilesDir, "installation-id"))
+        val publish = ConnectedPublish(api, { tokens.get() }, e, p, id)
+        io {
+            val (outcome, person) = runCatching { publish.open() }.getOrElse { RenewOutcome.BACKEND_UNREACHABLE to null }
+            main.post {
+                if (outcome == RenewOutcome.OK) {
+                    LiveConnection.current = publish
+                    startActivity(Intent(this, LiveActivity::class.java)
+                        .putExtra(LiveActivity.EXTRA_ENGINE, e.engineId)
+                        .putExtra(LiveActivity.EXTRA_OBJECT, p.id)
+                        .putExtra(LiveActivity.EXTRA_DESTINATION, e.name))
+                    finish()
+                } else {
+                    body.removeAllViews(); header(e.name)
+                    body.addView(text(when {
+                        person != null -> "The studio needs a person: ${person.name.lowercase().replace('_', ' ')}."
+                        outcome == RenewOutcome.REFRESH_REFUSED -> "Your sign-in ended. Sign in again."
+                        else -> "Could not connect. Check the connection and try again."
+                    }, 15f, WARN))
+                    body.addView(button("Try again", primary = true) { connect(e, p) }, lp(top = 12))
+                    body.addView(button("Engines") { loadEngines() }, lp(top = 12))
+                }
+            }
+        }
+    }
+
+    private fun signOut() {
+        KeystoreKey.store(this).clear()
+        LiveConnection.current = null
+        signedOut(null)
+    }
+
+    // ---- views ---------------------------------------------------------------------------------------------------
+
+    private fun header(t: String) = body.addView(text(t, 28f, bold = true), lp(bottom = 8))
+
+    private fun text(t: String, size: Float, color: Int = FG, bold: Boolean = false) = TextView(this).apply {
+        text = t; setTextSize(TypedValue.COMPLEX_UNIT_SP, size); setTextColor(color)
+        if (bold) setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+    }
+
+    private fun button(label: String, primary: Boolean = false, onClick: () -> Unit) = Button(this).apply {
+        text = label; isAllCaps = false; setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f); setTextColor(FG)
+        background = GradientDrawable().apply {
+            setColor(if (primary) 0xff1d2a44.toInt() else 0xff10141c.toInt()); cornerRadius = dp(28).toFloat()
+            setStroke(dp(2), if (primary) 0xff5b8def.toInt() else 0xff3a4252.toInt())
+        }
+        minHeight = dp(56); setOnClickListener { onClick() }
+    }
+
+    private fun card() = GradientDrawable().apply { setColor(0xff151a23.toInt()); cornerRadius = dp(16).toFloat(); setStroke(dp(1), 0xff2a3140.toInt()) }
+
+    private fun lp(top: Int = 0, bottom: Int = 0) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+        topMargin = dp(top); bottomMargin = dp(bottom)
+    }
+
+    private val BG = 0xff0a0c10.toInt(); private val FG = 0xffedf1f7.toInt()
+    private val MUTED = 0xffa9b2c3.toInt(); private val WARN = 0xffffc266.toInt()
+}

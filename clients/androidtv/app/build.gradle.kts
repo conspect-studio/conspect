@@ -20,6 +20,18 @@ android {
         versionCode = releaseVersionCode.get()
         versionName = releaseVersionName.get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            // Native code: libmoq_ffi (MoQ), libjnidispatch (JNA) and libsrtdroid. Only ABIs every one of them ships
+            // and a device can run: no x86 (libmoq_ffi has none), no mips/armeabi (JNA only). #1070.
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Stored uncompressed and page-aligned in the APK so they map in place (16 KB pages, #1070).
+            useLegacyPackaging = false
+        }
     }
 
     buildTypes {
@@ -45,6 +57,10 @@ android {
     lint {
         abortOnError = true
         warningsAsErrors = false
+        // Print every finding in the CI log, not only the first (the HTML report is not uploaded).
+        textReport = true
+        textOutput = file("stdout")
+        lintConfig = file("lint.xml")
     }
 
     testOptions {
@@ -63,10 +79,18 @@ dependencies {
     implementation(libs.androidx.media)
     implementation(libs.play.services.cast.tv)
     implementation(libs.srtdroid.core)
+    // MoQ (#1070). JNA must be the Android AAR (it carries libjnidispatch.so); the plain jar it would pull
+    // transitively has desktop natives only.
+    implementation(libs.moq) { exclude(group = "net.java.dev.jna", module = "jna") }
+    implementation(libs.moq.ffi) { exclude(group = "net.java.dev.jna", module = "jna") }
+    implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.browser)
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
     testImplementation(libs.robolectric)
+    testImplementation(libs.kotlinx.coroutines.test)
 
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.runner)

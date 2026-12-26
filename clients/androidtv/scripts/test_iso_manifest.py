@@ -37,6 +37,16 @@ class ManifestTest(unittest.TestCase):
             self.a+'name': 'studio.conspect.cast.tv.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'})
         self.assertEqual(check_manifest(ET.tostring(self.root)), 36)
 
+    def test_live_service_is_private_with_exactly_its_types(self):
+        app = self.root.find('application')
+        service, = [s for s in app.findall('service') if s.get(self.a+'name') == '.live.service.LiveService']
+        service.set(self.a+'exported', 'true'); self.reject(); service.set(self.a+'exported', 'false')
+        service.set(self.a+'foregroundServiceType', 'camera|microphone|mediaPlayback|location'); self.reject()
+        service.set(self.a+'foregroundServiceType', 'camera|microphone|mediaPlayback')
+        ET.SubElement(service, 'intent-filter'); self.reject()
+        service.remove(service.find('intent-filter'))
+        app.remove(service); self.reject()
+
     def test_require_explicit_backup_and_cleartext_opt_out(self):
         app = self.root.find('application')
         for name in ('allowBackup', 'usesCleartextTraffic'):
@@ -125,6 +135,22 @@ class ManifestTest(unittest.TestCase):
         ET.SubElement(self.root, 'uses-feature', {self.a+'name': 'android.hardware.camera.front'})
         self.reject()
 
+    def test_rejects_the_debug_live_lab(self):
+        import xml.etree.ElementTree as ET
+        app = self.root.find('application')
+        lab = ET.SubElement(app, 'activity', {self.a+'name': '.live.lab.LiveLabActivity', self.a+'exported': 'false'})
+        self.reject()
+        app.remove(lab)
+
+    def test_live_watchdog_is_private_and_in_its_own_process(self):
+        dog = next(s for s in self.root.findall('application/service') if s.get(self.a+'name') == '.live.service.LiveWatchdog')
+        for attr, value in ((self.a+'exported', 'true'), (self.a+'process', ''), (self.a+'foregroundServiceType', 'camera')):
+            old = dog.get(attr)
+            dog.set(attr, value)
+            self.reject()
+            if old is None: del dog.attrib[attr]
+            else: dog.set(attr, old)
+
     def test_private_iso_and_exported_launchers(self):
         for activity in self.root.findall('application/activity'):
             old = activity.get(self.a+'exported')
@@ -154,3 +180,18 @@ class ManifestTest(unittest.TestCase):
             del component.attrib[self.a+'enabled']
         app.set(self.a+'debuggable', 'true')
         self.reject()
+
+    def test_the_oauth_redirect_is_the_only_extra_entry_point(self):
+        account = next(x for x in self.root.findall('application/activity') if x.get(self.a+'name') == '.live.ui.AccountActivity')
+        data = account.find('intent-filter/data')
+        for attr, value in ((self.a+'path', '/'), (self.a+'scheme', 'https'), (self.a+'host', 'evil.example')):
+            old = data.get(attr)
+            data.set(attr, value)
+            self.reject()
+            if old is None: del data.attrib[attr]
+            else: data.set(attr, old)
+        extra = ET.SubElement(account, 'intent-filter')
+        ET.SubElement(extra, 'action', {self.a+'name': 'android.intent.action.MAIN'})
+        self.reject()
+        account.remove(extra)
+        check_manifest(ET.tostring(self.root))

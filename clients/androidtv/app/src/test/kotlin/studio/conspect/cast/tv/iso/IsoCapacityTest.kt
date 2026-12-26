@@ -20,4 +20,15 @@ class IsoCapacityTest {
         assertTrue(IsoCapacity.secondsLeft(bytes, false) > IsoCapacity.secondsLeft(bytes, true))
         assertTrue(IsoCapacity.secondsLeft(Long.MAX_VALUE, true) > 0)
     }
+
+    /** #1070 (lead): 64 MB + 8 MB is ~13 s at 45 Mb/s; the live rig's reserve scales with its rate. */
+    @Test fun reserveAndHeadroomScaleWithTheRate() {
+        assertEquals(IsoCapacity.RESERVE, IsoCapacity.reserveFor(5_000_000))
+        assertEquals(45_000_000L / 8 * 15, IsoCapacity.reserveFor(45_000_000))
+        assertEquals(45_000_000L / 8 * 3, IsoCapacity.headroomFor(45_000_000))
+        // 10 GB free at 45.256 Mb/s (HEVC 4K + AAC 256k): about 26.5 minutes after the scaled reserve and 10 % margin.
+        val s = IsoCapacity.secondsLeftAt(10_000_000_000, 45_256_000)
+        assertTrue("$s", s in 1_550..1_620)
+        assertEquals(0, IsoCapacity.secondsLeftAt(IsoCapacity.stopAtFor(45_256_000), 45_256_000))
+    }
 }

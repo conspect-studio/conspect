@@ -1,0 +1,2429 @@
+#!/usr/bin/env python3
+"""#1070 MoQ interop on a hosted emulator against the engine's CI probe (moq-ingest examples/moq_interop.rs).
+
+ci_moq_probe.py <probe-binary> <out-dir>
+
+The probe runs on this runner, bound dual-stack on [::]:4443; the API 36 phone emulator reaches it at 10.0.2.2
+over UDP with the probe's self-signed certificate pinned by SHA-256. Synthetic media only: generated H.264/AAC
+from ffmpeg for playback, a generated YUV pattern and tone for publish. Not a physical device, real network,
+account, production engine or camera/microphone proof.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import threading
+import sys
+import tempfile
+import time
+import zlib
+
+import ci_capture as cc
+import ci_capture_shell as cs
+import ci_iso_phone as iso
+import emulator_smoke as es
+import inspect_iso
+
+TEST_CLASS = es.APP_ID + '.live.MoqProbeInstrumentedTest'
+AVD = 'conspect-moq-probe-ci'
+PORT = 4443
+SUMMARY = re.compile(r'^PUBLISH-SUMMARY (.*)$', re.M)
+
+
+def parse_summary(text: str) -> dict:
+    lines = SUMMARY.findall(text)
+    if not lines:
+        raise cc.fail('probe printed no PUBLISH-SUMMARY')
+    fields = dict(kv.split('=', 1) for kv in lines[-1].split())
+    for key in ('video_frames', 'idr', 'idr_with_sps', 'audio_frames', 'aac_frames'):
+        fields[key] = int(fields[key])
+    return fields
+
+
+def require_publish(summary: dict) -> None:
+    if summary.get('result') != 'PASS':
+        raise cc.fail(f'probe publish verdict {summary.get("result")}')
+    if summary['video_frames'] < 150 or summary['idr'] < 3 or summary['idr'] != summary['idr_with_sps']:
+        raise cc.fail('publish video below the bar (150 frames, an IDR with SPS/PPS at least every 2 s)')
+    if summary['aac_frames'] < 300 or summary.get('monotonic') != 'true':
+        raise cc.fail('publish audio below the bar or not monotonic')
+
+
+def redact(text: str) -> str:
+    return re.sub(r'(ticket=)[^&\s,"\']*', r'\1<redacted>', text)
+
+
+def stages(output: str, key: str) -> list[str]:
+    return re.findall(rf'^INSTRUMENTATION_STATUS: {key}=([a-z0-9:-]+)\s*$', output, re.M)
+
+
+def diagnostics(output: str) -> list[str]:
+    """Surface variants and codec faults from the play leg, redacted, for the job log."""
+    lines = re.findall(r'^INSTRUMENTATION_STATUS: (moq_play_variant|moq_play_steady|moq_codec_fault)=([^\r\n]*)', output, re.M)
+    return [redact(f'{k}: {v}') for k, v in lines]
+
+
+def parse_status(output: str, key: str, method: str) -> dict:
+    records = re.findall(rf'^INSTRUMENTATION_STATUS: {key}=([^\r\n]*)', output, re.M)
+    if len(records) != 1 or instrument_result(output, method):
+        # The failure text (stack and message) never carries a ticket from the app; redact anyway.
+        print(redact(output)[-6000:], file=sys.stderr)
+        raise cc.fail(f'instrumentation {key} failed: ' + '; '.join(
+            (['want 1 status record, got ' + str(len(records))] if len(records) != 1 else []) + instrument_result(output, method)))
+    return dict(kv.split('=', 1) for kv in records[0].split(','))
+
+
+def media(work: Path) -> tuple[Path, Path]:
+    h264, aac = work / 'probe.h264', work / 'tone.aac'
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30', '-t', '4',
+                    '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '30', '-bf', '0', '-pix_fmt', 'yuv420p',
+                    '-x264-params', 'aud=1', '-f', 'h264', str(h264)], check=True, timeout=120)
+    # The probe splits access units on AUD NAL units (type 9); without them it has no frames to serve.
+    require_aud(h264.read_bytes())
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '4',
+                    '-ac', '1', '-c:a', 'aac', '-b:a', '96k', '-f', 'adts', str(aac)], check=True, timeout=120)
+    return h264, aac
+
+
+def require_aud(data: bytes, minimum: int = 30) -> None:
+    count = sum(1 for i in range(len(data) - 3)
+                if data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 1 and data[i + 3] & 0x1f == 9)
+    if count < minimum:
+        raise cc.fail(f'fixture has {count} access unit delimiters; the probe needs one per frame')
+
+
+def ffprobe_frames(path: Path, stream: str) -> int:
+    out = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', stream, '-count_frames',
+                                   '-show_entries', 'stream=nb_read_frames,codec_name', '-of', 'json', str(path)],
+                                  text=True, timeout=120)
+    streams = json.loads(out)['streams']
+    return int(streams[0]['nb_read_frames']) if streams else 0
+
+
+def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subprocess.Popen, str, list[str], Path]:
+    tickets, dump, log = work / 'tickets.txt', work / 'dump', work / 'probe.log'
+    dump.mkdir()
+    env = dict(os.environ, MOQ_INTEROP_BIND=f'[::]:{PORT}', MOQ_INTEROP_SECS='3600', MOQ_INTEROP_TICKETS='6', MOQ_INTEROP_REFILL_SECS=str(REFILL_S),
+               MOQ_INTEROP_DUMP=str(dump))
+    proc = subprocess.Popen([str(binary), str(h264), str(tickets), str(aac)], stdout=log.open('w'),
+                            stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    for _ in range(600):
+        text = log.read_text() if log.exists() else ''
+        m = re.search(r'^READY port=(\d+) .*cert_sha256=([0-9a-f]{64})', text, re.M)
+        if m:
+            if int(m[1]) != PORT:
+                raise cc.fail('probe bound an unexpected port')
+            queries = [line.split(' ', 1)[1] for line in tickets.read_text().splitlines() if line]
+            return proc, m[2], queries, log
+        if proc.poll() is not None:
+            raise cc.fail('probe exited before READY')
+        time.sleep(0.5)
+    raise cc.fail('probe not ready')
+
+
+BG_CLASS = 'studio.conspect.cast.tv.live.LiveServiceBackgroundTest'
+BG_MODES = ('background', 'combined')
+TEST_METHODS = {'play': 'playsProbeOutput', 'publish': 'publishesToProbe', 'renew': 'renewsPlaybackLeasesWithoutGaps'}
+BG_METHODS = {'background': 'keepsPublishingThroughDeviceEvents', 'combined': 'sendsPlaysAndRecordsThroughACut'}
+
+
+def leg_test(mode: str) -> str:
+    """`Class#method` of a leg's one test."""
+    return BG_CLASS + '#' + BG_METHODS[mode] if mode in BG_MODES else TEST_CLASS + '#' + TEST_METHODS[mode]
+
+
+def instrument_result(output: str, method: str) -> list[str]:
+    """Pure: why a leg's `am instrument -r` output is not exactly its one test passing; [] when it is. Three separate
+    conditions (lead): the run's own count line is "OK (1 test)"; the run ran exactly one test; and that test is
+    [method] and finished with status 0 (not -1 failure, -2 error, -3 ignored, -4 assumption failure)."""
+    bad = []
+    ok = re.findall(r'^OK \((\d+) tests?\)\s*$', output, re.M)
+    if not ok:
+        bad.append('the instrumentation did not end OK' + (' (FAILURES!!!)' if 'FAILURES!!!' in output else ''))
+    elif ok[-1] != '1':
+        bad.append(f'the instrumentation counted {ok[-1]} tests, not the leg\'s 1')
+    # Status blocks: the keys before each INSTRUMENTATION_STATUS_CODE line.
+    ends, block = [], {}
+    for line in output.splitlines():
+        m = re.match(r'^INSTRUMENTATION_STATUS: (class|test)=(\S+)', line)
+        if m:
+            block[m[1]] = m[2]
+            continue
+        m = re.match(r'^INSTRUMENTATION_STATUS_CODE: (-?\d+)', line)
+        if m:
+            if m[1] != '1' and m[1] != '2':  # 1 = started, 2 = in-progress report; anything else ends a test
+                ends.append((block.get('test'), int(m[1])))
+            block = {}
+    mine = [code for test, code in ends if test == method]
+    if not mine:
+        bad.append(f'{method} never finished')
+    elif mine[-1] != 0:
+        bad.append(f'{method} finished with status {mine[-1]}, not 0')
+    others = sorted({t for t, _ in ends if t != method})
+    if others:
+        bad.append('other tests ran in this leg: ' + ', '.join(str(t) for t in others))
+    return bad
+# The probe mints one fresh ticket this often (scripts/patches/moq-interop-refill.patch), for the renewal leg: a ticket
+# is at most ~10 s old when taken (8 s + forwarding), and about 8 stay admitted at once (the runtime cap is 16).
+REFILL_S = 8
+RENEW_TIMEOUT_S = 600
+
+
+class RefillForwarder:
+    """Forwards each ticket the probe mints into the app's private files on the device (run-as, debug APK), where
+    the renewal test takes the newest unused one at every acquire. Tickets never reach a log or an argument list
+    that is printed."""
+
+    def __init__(self, device, refill: Path, sleep=time.sleep) -> None:
+        self.device, self.refill, self.sleep = device, refill, sleep
+        self.sent = 0
+        self.stop_flag = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def forward_new(self) -> int:
+        lines = self.refill.read_text().splitlines() if self.refill.exists() else []
+        n = 0
+        for line in lines[self.sent:]:
+            query = line.split(' ', 1)[-1]
+            if not re.fullmatch(r'[A-Za-z0-9=&_.~%-]+', query):
+                raise cc.fail('unexpected ticket shape')
+            self.device.raw('shell', 'run-as', es.APP_ID, 'sh', '-c', f"'echo {query} >> files/moq-refill.txt'", timeout=30)
+            n += 1
+        self.sent += n
+        return n
+
+    def run(self) -> None:
+        while not self.stop_flag.is_set():
+            try:
+                self.forward_new()
+            except Exception as exc:  # evidence: a forwarding fault shows as refused acquires in the test
+                print(f'refill forward: {type(exc).__name__}', file=sys.stderr)
+            self.stop_flag.wait(2)
+
+    def __enter__(self):
+        self.device.raw('shell', 'run-as', es.APP_ID, 'sh', '-c', "'rm -f files/moq-refill.txt'", timeout=30)
+        self.forward_new()
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop_flag.set()
+        self.thread.join(10)
+RECEIVER_HTTPS = 4446
+RECEIVER_SOURCE = 'phone'
+
+
+RECV_SNAPSHOT = re.compile(r'^RECV-SNAPSHOT unix_ms=(\d+) source=(\S+) session=(\d+) file=(\S+)', re.M)
+
+
+def newest_snapshot(receiver_text: str, source: str, after_ms: int | None = None) -> str | None:
+    """Pure: the file of the newest RECV-SNAPSHOT for [source] (moq-ingest 9b103427: `<dir>/<source>-<n>.y4m`, the
+    newest 30 kept), at or after [after_ms] when given (the picture at the shot, not an older one); None if none."""
+    rows = [(int(m[1]), m[4]) for m in RECV_SNAPSHOT.finditer(receiver_text)
+            if m[2] == source and (after_ms is None or int(m[1]) >= after_ms)]
+    return max(rows)[1] if rows else None
+
+
+def receiver_frame(receiver, out: Path, name: str, wait=time.sleep) -> dict:
+    """The receiver's picture at this shot (lead: the SENT picture must be upright in portrait and in landscape, not
+    only the preview): the receiver's newest snapshot written after the shot began, after its catalog rotation, as a
+    PNG next to the phone's screenshot. Evidence for a human eye; never fails a shot itself."""
+    snap = getattr(receiver, 'snapshots', None)
+    if not snap:
+        return dict(receiver_frame='none (no receiver)')
+    since = int(time.time() * 1000)
+    path = None
+    for _ in range(4):  # one snapshot per second while pictures decode
+        wait(1)
+        path = newest_snapshot(receiver.text(), RECEIVER_SOURCE, since)
+        if path:
+            break
+    src = Path(path) if path else None
+    if not src or not src.exists() or src.parent.resolve() != Path(snap).resolve():
+        return dict(receiver_frame='none (no receiver snapshot since the shot)')
+    # The raw snapshot too (one 640x360 frame, ~346 KB): the receiver deletes all but its newest 30.
+    shutil.copyfile(src, out / f'{name}-receiver.y4m')
+    png = out / f'{name}-receiver.png'
+    try:
+        png.write_bytes(y4m_to_png(src.read_bytes()))
+    except ValueError as exc:  # a recorded problem, never an exception that ends the leg
+        return dict(receiver_frame=f'unreadable snapshot: {exc}', receiver_snapshot=f'screens/{name}-receiver.y4m')
+    return dict(receiver_frame=f'screens/{png.name}', receiver_snapshot=f'screens/{name}-receiver.y4m')
+
+
+def y4m_to_png(data: bytes) -> bytes:
+    """Pure (lead, run 51949167076: no ffmpeg at the script tests): the first frame of a 4:2:0 Y4M as an RGB PNG,
+    BT.601 limited range (the receiver's snapshot). ValueError on anything else."""
+    nl = data.find(b'\n')
+    if not data.startswith(b'YUV4MPEG2 ') or nl < 0:
+        raise ValueError('not a Y4M stream')
+    params = {t[:1]: t[1:] for t in data[10:nl].split(b' ') if t}
+    try:
+        w, h = int(params[b'W']), int(params[b'H'])
+    except (KeyError, ValueError):
+        raise ValueError('no frame size') from None
+    if not params.get(b'C', b'420').startswith(b'420') or w <= 0 or h <= 0 or w % 2 or h % 2:
+        raise ValueError('only even-sized 4:2:0')
+    f = data.find(b'\n', nl + 1)
+    if not data[nl + 1:].startswith(b'FRAME') or f < 0:
+        raise ValueError('no frame')
+    y0, cw = f + 1, w // 2
+    u0 = y0 + w * h
+    v0 = u0 + cw * (h // 2)
+    if len(data) < v0 + cw * (h // 2):
+        raise ValueError('frame truncated')
+    clip = lambda x: 0 if x < 0 else 255 if x > 255 else x
+    rows = bytearray()
+    for j in range(h):
+        rows.append(0)  # filter: none
+        yr, cr = y0 + j * w, (j // 2) * cw
+        for i in range(w):
+            c = 298 * (data[yr + i] - 16)
+            d, e = data[u0 + cr + i // 2] - 128, data[v0 + cr + i // 2] - 128
+            rows += bytes((clip((c + 409 * e + 128) >> 8), clip((c - 100 * d - 208 * e + 128) >> 8), clip((c + 516 * d + 128) >> 8)))
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body) & 0xFFFFFFFF)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(bytes(rows), 6)) + chunk(b'IEND', b''))
+
+
+class Receiver:
+    """moq-ingest's real receiver (examples/moq_ingest_receiver): the lease API over HTTPS and MoQ ingest on QUIC,
+    both with one self-signed certificate the test pins. The app's own lease client mints every ticket."""
+
+    def __init__(self, binary: Path | None) -> None:
+        self.binary, self.proc, self.log, self.snapshots = binary, None, None, None
+        self.token = secrets.token_urlsafe(24)
+        self.fingerprint = ''
+
+    def start(self, work: Path) -> None:
+        self.log = work / 'receiver.log'
+        env = dict(os.environ, MOQ_RECEIVER_BIND=f'[::]:{PORT + 10}', MOQ_RECEIVER_HTTP='[::1]:4445',
+                   MOQ_RECEIVER_HTTPS=f'[::]:{RECEIVER_HTTPS}', MOQ_RECEIVER_HOST='10.0.2.2',
+                   MOQ_RECEIVER_SOURCES=RECEIVER_SOURCE, MOQ_RECEIVER_TOKEN=self.token, MOQ_RECEIVER_SECS='3600')
+        # The receiver's own decoded tile, about once a second, as the programme shows it (moq-ingest: upright,
+        # fitted with bars). Receivers that predate it ignore the variable.
+        self.snapshots = work / 'snapshots'
+        self.snapshots.mkdir(exist_ok=True)
+        env['MOQ_RECEIVER_SNAPSHOT_DIR'] = str(self.snapshots)
+        if os.environ.get('MOQ_RECEIVER_LD_LIBRARY_PATH'):
+            env['LD_LIBRARY_PATH'] = os.environ['MOQ_RECEIVER_LD_LIBRARY_PATH']
+        self.proc = subprocess.Popen([str(self.binary)], stdout=self.log.open('w'), stderr=subprocess.STDOUT, env=env,
+                                     start_new_session=True)
+        for _ in range(600):
+            m = re.search(r'^READY https=\S+ .*cert_sha256=([0-9a-f]{64})', self.text(), re.M)
+            if m:
+                self.fingerprint = m[1]
+                return
+            if self.proc.poll() is not None:
+                raise cc.fail('receiver exited before READY')
+            time.sleep(0.5)
+        raise cc.fail('receiver not ready')
+
+    def base(self) -> str:
+        return f'https://10.0.2.2:{RECEIVER_HTTPS}'
+
+    def text(self) -> str:
+        return self.log.read_text() if self.log is not None and self.log.exists() else ''
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+# Device events for the background leg, (start second, label, adb shell commands). Network loss defaults to 120 s
+# in CI; MOQ_BG_NET_LOSS_S=600 gives the 10-minute case (needs the longer job). The recents swipe is not scripted:
+# the instrumented process has no task of its own; LiveService.onTaskRemoved does nothing and is unit-tested.
+NET_LOSS_S = int(os.environ.get('MOQ_BG_NET_LOSS_S', '120'))
+PATH_DEAD_S = (2, 5, 20)
+# Runner firewall (GitHub-hosted runners have passwordless sudo); the emulator reaches the receiver through the host.
+HOST_FW = ('__host__:iptables', '__host__:ip6tables')
+# Lead (#1070): from a dead link to the live screen leaving "Sending".
+STATE_CHANGE_MAX_MS = 2_000
+# Lead (run 9e82f26c): the device clock was ~0.8 s behind the host's, so a fixed tolerance hid it and flattered three
+# path-dead passes. The offset is MEASURED around each event (clock_offset); the tolerance is that measurement's own
+# error, and an event whose error is over CLOCK_ERROR_MAX_MS is "clock not measured", a failure.
+CLOCK_ERROR_MAX_MS = 100
+# AckWatch.SILENT_MS (MoqPublisher.kt): the publisher cannot call a link dead before this much silence.
+SILENT_MS = 1_250
+# The last ack before a cut may precede the cut's start by up to one unit interval (30 fps video, 47/s audio): a
+# flip earlier than SILENT_MS minus this (and minus the clock error) is a measurement fault, never a pass.
+LAST_ACK_SLACK_MS = 100
+
+
+def clock_offset(read_device, now=time.time, samples: int = 3) -> dict:
+    """Device clock minus host clock, in ms, from [samples] reads of the device clock each between two host
+    timestamps: offset = device - midpoint, error = half the round trip (the read happened somewhere inside it).
+    The sample with the smallest error is kept. Device ms = host ms + offset_ms. Never raises."""
+    best = None
+    for _ in range(samples):
+        h0 = now()
+        try:
+            d = read_device()
+        except Exception:  # noqa: BLE001 - a failed read is no sample
+            d = None
+        h1 = now()
+        if d is None:
+            continue
+        err, off = (h1 - h0) / 2 * 1000, (d - (h0 + h1) / 2) * 1000
+        if best is None or err < best[1]:
+            best = (off, err)
+    if best is None:
+        return dict(offset_ms=None, clock_error_ms=None)
+    return dict(offset_ms=round(best[0]), clock_error_ms=round(best[1], 1))
+
+
+def clock_problem(e: dict) -> str | None:
+    """Pure: why an event's clock conversion cannot be trusted, or None."""
+    if e.get('offset_ms') is None or e.get('clock_error_ms') is None:
+        return f"{e['event']}: clock not measured"
+    if e['clock_error_ms'] > CLOCK_ERROR_MAX_MS:
+        return f"{e['event']}: clock not measured (error {e['clock_error_ms']} ms > {CLOCK_ERROR_MAX_MS} ms)"
+    return None
+
+
+def dev_ms(e: dict, key: str = 'unix_ms') -> int:
+    """Pure: a host-clock event time converted to the device clock with that event's measured offset."""
+    return int(e[key]) + int(e.get('offset_ms') or 0)
+
+
+def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[str]]]]:
+    t, out = 20, []
+
+    def add(gap, label, *cmds):
+        nonlocal t
+        out.append((t, label, [list(c) for c in cmds]))
+        t += gap
+    add(20, 'lock', ['input', 'keyevent', 'KEYCODE_SLEEP'])
+    add(10, 'unlock', ['input', 'keyevent', 'KEYCODE_WAKEUP'], ['wm', 'dismiss-keyguard'])
+    add(20, 'home', ['input', 'keyevent', 'KEYCODE_HOME'])
+    # Recents swipe: remove the app's tasks the way the recents screen does (ActivityTaskManager.removeTask).
+    # Open the app so it has a task in recents, then remove that task as the recents swipe does.
+    add(20, 'recents-swipe', ['am', 'start', '-W', '-n', es.APP_ID + '/.link.ShellActivity'], ['__tasks__', 'remove'])
+    # Activity recreation: open the shell, rotate it (config change), close it; the service owns the broadcast.
+    add(20, 'activity-recreate', ['am', 'start', '-n', es.APP_ID + '/.link.ShellActivity'],
+        ['settings', 'put', 'system', 'user_rotation', '1'], ['settings', 'put', 'system', 'user_rotation', '0'],
+        ['input', 'keyevent', 'KEYCODE_BACK'])
+    add(20, 'rotate', ['settings', 'put', 'system', 'accelerometer_rotation', '0'],
+        ['settings', 'put', 'system', 'user_rotation', '1'])
+    add(10, 'rotate-back', ['settings', 'put', 'system', 'user_rotation', '0'])
+    add(40, 'doze', ['dumpsys', 'battery', 'unplug'], ['input', 'keyevent', 'KEYCODE_SLEEP'],
+        ['dumpsys', 'deviceidle', 'force-idle'])
+    add(10, 'doze-end', ['dumpsys', 'deviceidle', 'unforce'], ['dumpsys', 'battery', 'reset'],
+        ['input', 'keyevent', 'KEYCODE_WAKEUP'])
+    add(30, 'thermal-critical', ['cmd', 'thermalservice', 'override-status', '4'])
+    add(30, 'thermal-reset', ['cmd', 'thermalservice', 'reset'])
+    add(20, 'battery-12', ['dumpsys', 'battery', 'unplug'], ['dumpsys', 'battery', 'set', 'level', '12'])
+    add(10, 'battery-reset', ['dumpsys', 'battery', 'reset'])
+    add(20, 'low-storage', ['cmd', 'devicestoragemonitor', 'force-low'])
+    add(10, 'storage-reset', ['cmd', 'devicestoragemonitor', 'reset'])
+    out.append((t, 'call', [['__emu__', 'gsm', 'call', '5551234']]))
+    t += 20
+    out.append((t, 'call-end', [['__emu__', 'gsm', 'cancel', '5551234']]))
+    t += 20
+    # A dead path while Android still reports the network up (lead): the runner drops the receiver's QUIC packets.
+    # 2 s (a cell handover: the same connection must carry on, no switch), 5 s and 20 s. The live screen must
+    # leave "Sending" within 2 s of each, and the receiver's outage is reported per cut.
+    for secs in PATH_DEAD_S:
+        add(secs, f'path-dead-{secs}', *([c, '-I', 'INPUT', '-p', 'udp', '--dport', str(PORT + 10), '-j', 'DROP'] for c in HOST_FW))
+        add(30, f'path-restored-{secs}', *([c, '-D', 'INPUT', '-p', 'udp', '--dport', str(PORT + 10), '-j', 'DROP'] for c in HOST_FW))
+    add(net_loss_s, 'network-off', ['cmd', 'connectivity', 'airplane-mode', 'enable'])
+    add(60, 'network-on', ['cmd', 'connectivity', 'airplane-mode', 'disable'])
+    return out
+
+
+def app_task_ids(listing: str) -> list[str]:
+    """Task ids of the app in `am stack list` output (API 30+: `taskId=N: pkg/.Activity bounds=...`)."""
+    return re.findall(rf'taskId=(\d+):\s+{re.escape(es.APP_ID)}/', listing)
+
+
+def bg_seconds(events) -> int:
+    return events[-1][0] + 60
+
+
+def host_run(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, timeout=30)
+
+
+VIEW = re.compile(r'^INSTRUMENTATION_STATUS: moq_bg_view=unix_ms=(\d+),leg=(\w+),sending=(true|false)', re.M)
+
+
+def path_cuts(output: str, events: list[dict]) -> list[dict]:
+    """Per dead-path cut (lead): the publisher's cumulative stall counters on the ticks (stalls, stalls_recovered,
+    switches = a new leg after 5 s of silence), from the cut's start to 15 s after the path came back. The 2 s cut must be
+    ridden out on the same connection: no switch to a new leg and no redial (leg loss)."""
+    ticks = []
+    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=.*?unix_ms=(\d+),([^\r\n]*)', output, re.M):
+        kv = dict(x.split('=', 1) for x in m.group(2).split(',') if '=' in x)
+        ticks.append((int(m.group(1)), {k: int(kv[k]) for k in ('stalls', 'stalls_recovered', 'switches', 'redials')
+                                        if k in kv and kv[k].lstrip('-').isdigit()}))
+    rows = []
+    for e in events:
+        if not e['event'].startswith('path-dead-'):
+            continue
+        secs = int(e['event'].rsplit('-', 1)[1])
+        back = next((r for r in events if r['event'] == f'path-restored-{secs}'), None)
+        # Ticks carry the device clock; the events the host's: converted with each event's measured offset.
+        lo = dev_ms(e, 'started_ms' if 'started_ms' in e else 'unix_ms')
+        hi = (dev_ms(back) if back else lo + secs * 1000) + 15_000
+        before = next((c for t, c in reversed(ticks) if t < lo), {})
+        after = next((c for t, c in reversed(ticks) if t <= hi), {})
+        d = {k: after.get(k, 0) - before.get(k, 0) for k in ('stalls', 'stalls_recovered', 'switches', 'redials')}
+        row = dict(cut_s=secs, **d)
+        if secs <= 2:
+            row['same_connection'] = d['switches'] == 0 and d['redials'] == 0
+        rows.append(row)
+    return rows
+
+
+def state_changes(output: str, events: list[dict]) -> list[dict]:
+    """For each link-killing event, ms from the event's start to the first view that is not "Sending". Views carry
+    the device clock and events the host's: each event is converted with the offset measured around it, and the
+    tolerance is that measurement's error (lead, run 9e82f26c). ok needs it within STATE_CHANGE_MAX_MS, a measured
+    clock, and, for a dead path, no flip before the publisher could have seen SILENT_MS of silence (a measurement
+    fault, never a pass)."""
+    views = [(int(m.group(1)), m.group(2), m.group(3) == 'true') for m in VIEW.finditer(output)]
+    rows = []
+    for e in events:
+        if e['event'] != 'network-off' and not e['event'].startswith('path-dead-'):
+            continue
+        bad_clock = clock_problem(e)
+        if bad_clock:
+            rows.append(dict(event=e['event'], ok=False, why=bad_clock, ms=None))
+            continue
+        err = e['clock_error_ms']
+        at = dev_ms(e, 'started_ms' if 'started_ms' in e else 'unix_ms')
+        # A flip within the measured error before the event counts as immediate (0 ms); earlier, it is not the event's.
+        lo = at - err
+        before = [v for v in views if v[0] <= lo]
+        was_sending = bool(before) and before[-1][2]
+        after = next((v for v in views if v[0] > lo and not v[2]), None)
+        ms = max(0, after[0] - at) if after else None
+        row = dict(event=e['event'], was_sending=was_sending, ms=ms, to=after[1] if after else None,
+                   ms_after_applied=max(0, after[0] - dev_ms(e, 'applied_ms')) if after and 'applied_ms' in e else None,
+                   offset_ms=e['offset_ms'], clock_error_ms=err,
+                   ok=was_sending and ms is not None and ms <= STATE_CHANGE_MAX_MS)
+        floor = SILENT_MS - LAST_ACK_SLACK_MS - err
+        if e['event'].startswith('path-dead-') and ms is not None and ms < floor:
+            row.update(ok=False, why=f'measurement fault: {ms} ms is under the {floor:.0f} ms the publisher needs '
+                                     f'to see a dead link (SILENT_MS {SILENT_MS})')
+        rows.append(row)
+    return rows
+
+
+EVENT_SLACK_S = 5
+
+
+def bg_verdict(output: str, events, net_loss_s: int) -> dict:
+    """Per-second sender ticks: media must flow in every second outside the network loss and 30 s after it."""
+    ticks = {}
+    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=t=(-?\d+),(?:unix_ms=\d+,)?video=(\d+),audio=(\d+),leases=(-?\d+)', output, re.M):
+        ticks[int(m.group(1))] = (int(m.group(2)), int(m.group(3)))
+    if not ticks:
+        raise cc.fail('background leg reported no ticks')
+    off = next(t for t, label, _ in events if label == 'network-off')
+    # Event t is the runner's schedule from the worker start; tick t is the test's own count from its start, which
+    # runs ahead of it by the instrumentation start-up (run 51873903508: silent [348, 349] for path-dead-2 scheduled
+    # at 350). The deliberate cuts are exempted from EVENT_SLACK_S before their scheduled time.
+    allowed = set(range(off - EVENT_SLACK_S, off + net_loss_s + 30))
+    for t, label, _ in events:
+        if label.startswith('path-dead-'):
+            allowed |= set(range(t - EVENT_SLACK_S, t + int(label.rsplit('-', 1)[1]) + 30))
+    first = min(t for t, (v, _) in ticks.items() if v > 0) if any(v for v, _ in ticks.values()) else None
+    if first is None or first > 15:
+        raise cc.fail('background leg never started sending')
+    silent = sorted(t for t, (v, a) in ticks.items() if t >= first and t not in allowed and (v == 0 or a == 0))
+    by_event = {label: sum(ticks.get(s, (0, 0))[0] for s in range(t, t + 10)) for t, label, _ in events}
+    return dict(seconds=len(ticks), silent_seconds=silent, video_in_10s_after=by_event,
+                recovered=any(ticks.get(s, (0, 0))[0] > 0 for s in range(off + net_loss_s, off + net_loss_s + 30)))
+
+
+# Probe and real-ingest receiver lines (moq-ingest d20f5fac adds source=<id> after unix_ms).
+RECV_SECOND = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=\S+)? session=(\d+) video=(\d+) audio=(\d+)', re.M)
+
+
+RECV_SKIPS = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=\S+)? session=(\d+) .*?video_groups_skipped=(\d+) '
+                        r'video_units_skipped=(\d+) audio_groups_skipped=(\d+) audio_units_skipped=(\d+)', re.M)
+DELIVERY_MIN = 0.995
+
+
+# Seconds at the two ends (sent before the receiver's first media, or after its last line) left out of the ratio.
+# More than this is an outage at the start or the stop, not a part second: audio delivery then fails.
+DELIVERY_EDGE_MAX_S = 4
+
+
+def delivery(output: str, receiver_text: str, events: list[dict], net_loss_s: int, offset_ms: int = 0) -> dict:
+    """Units sent on the phone vs units received at the receiver, for the whole session outside the deliberate network
+    cut (from network-off to network-on + 30 s), matched by device wall-clock second, never from expected rates.
+    Received is decoded at the receiver: delivery, not what a listener heard. Skip counters (cumulative per receiver
+    session, moq-ingest 406facf2) say whether a shortfall was skipped as too late or never arrived."""
+    sent: dict[int, list[int]] = {}
+    unconfirmed = [0, 0]
+    for m in re.finditer(r'^INSTRUMENTATION_STATUS: moq_bg_tick=.*?unix_ms=(\d+),.*?video=(\d+),audio=(\d+)([^\r\n]*)', output, re.M):
+        uv = re.search(r'unconfirmed_video=(\d+)', m.group(4)); ua = re.search(r'unconfirmed_audio=(\d+)', m.group(4))
+        # Units written into a connection that was not acknowledging count as SENT for the ratio (lead: the
+        # criterion must not hide them) and are reported on their own.
+        v, a = int(uv.group(1)) if uv else 0, int(ua.group(1)) if ua else 0
+        # The sender's second in the HOST clock, the receiver's and the events' clock ([offset_ms] measured).
+        sent[(int(m.group(1)) - offset_ms) // 1000] = [int(m.group(2)) + v, int(m.group(3)) + a, v, a]
+    recv = receiver_seconds(receiver_text)
+    off = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'network-off'), None)
+    on = next((e['unix_ms'] // 1000 for e in events if e['event'] == 'network-on'), None)
+    cut = set(range(off, (on if on is not None else off + net_loss_s) + 30)) if off is not None else set()
+    for e in events:
+        if e['event'].startswith('path-dead-'):
+            secs = int(e['event'].rsplit('-', 1)[1])
+            back = next((r['unix_ms'] // 1000 for r in events if r['event'] == f'path-restored-{secs}'), None)
+            start = e['unix_ms'] // 1000
+            cut |= set(range(start, (back if back is not None else start + secs) + 30))
+    if not sent or not recv:
+        return dict(judged=False, why='no per-second sender unix_ms ticks or no receiver lines')
+    lo, hi = min(sent), max(sent)
+    # Run 51940751639 (73 audio short, 99.59 %): the shortfall was all at the two ends, none at a cut. 25 units went
+    # out in the second before the receiver counted any media, and 46 in the last second, after the receiver's last
+    # RECV-SECOND line (its session closed at the stop without a line for that part second). Those seconds have
+    # nothing at the receiver to compare with: judged from the receiver's first media second to its last line, and
+    # the ends reported on their own, never hidden.
+    # Only this leg's window: the receiver's log also holds the other legs' sessions.
+    first_media = min((t for t, (rv0, ra0) in recv.items() if lo <= t <= hi and (rv0 or ra0)), default=lo)
+    last_line = max((t for t in recv if lo <= t <= hi), default=hi)
+    edge = [t for t in range(lo, hi + 1) if (t < first_media or t > last_line) and t not in cut]
+    secs = [t for t in range(max(lo, first_media), min(hi, last_line) + 1) if t not in cut]
+    # The sender's second t is the unit's send time; one second of transport slack each side.
+    sv = sum(sent.get(t, [0, 0])[0] for t in secs); sa = sum(sent.get(t, [0, 0])[1] for t in secs)
+    unconfirmed = [sum(v[2] for v in sent.values() if len(v) > 2), sum(v[3] for v in sent.values() if len(v) > 2)]
+    unconfirmed_outside = sum(sent.get(t, [0, 0, 0, 0])[3] if len(sent.get(t, [])) > 2 else 0 for t in secs)
+    rv = sum(recv.get(t, (0, 0))[0] for t in secs)
+    ra = sum(recv.get(t, (0, 0))[1] for t in secs)
+    skips = {}
+    for m in RECV_SKIPS.finditer(receiver_text):
+        skips[m.group(2)] = dict(video_groups=int(m.group(3)), video_units=int(m.group(4)),
+                                 audio_groups=int(m.group(5)), audio_units=int(m.group(6)))
+    total = {k: sum(v[k] for v in skips.values()) for k in ('video_groups', 'video_units', 'audio_groups', 'audio_units')}
+    audio = ra / sa if sa else 0.0
+    return dict(judged=True, seconds=len(secs), audio_sent=sa, audio_received=ra, audio_ratio=round(audio, 4),
+                video_sent=sv, video_received=rv, video_ratio=round(rv / sv, 4) if sv else None,
+                skipped=total, sessions=len(skips), audio_ok=audio >= DELIVERY_MIN and len(edge) <= DELIVERY_EDGE_MAX_S,
+                unconfirmed_video=unconfirmed[0], unconfirmed_audio=unconfirmed[1],
+                unconfirmed_audio_outside_cut=unconfirmed_outside,
+                edge_seconds=len(edge), edge_audio_sent=sum(sent.get(t, [0, 0])[1] for t in edge),
+                edge_video_sent=sum(sent.get(t, [0, 0])[0] for t in edge))
+
+
+def median_offset(events: list[dict]) -> int:
+    """Pure: the median measured offset over a leg's events (0 when none was measured; that is failed elsewhere)."""
+    offs = sorted(e['offset_ms'] for e in events if e.get('offset_ms') is not None)
+    return offs[len(offs) // 2] if offs else 0
+
+
+def receiver_seconds(probe_text: str) -> dict[int, tuple[int, int]]:
+    """Receiver-side media per wall-clock second (summed over sessions), from the probe's RECV-SECOND lines."""
+    out: dict[int, list[int]] = {}
+    for m in RECV_SECOND.finditer(probe_text):
+        sec = int(m.group(1)) // 1000
+        v = out.setdefault(sec, [0, 0])
+        v[0] += int(m.group(3)); v[1] += int(m.group(4))
+    return {k: (v[0], v[1]) for k, v in out.items()}
+
+
+def event_gaps(seconds: dict[int, tuple[int, int]], events: list[dict], window_s: int = 60) -> list[dict]:
+    """For each device event (with unix_ms): the longest run of seconds without video or without audio at the
+    receiver within [event, next event or +window), and the seconds until both flowed again."""
+    rows = []
+    times = sorted(seconds)
+    for i, ev in enumerate(events):
+        start = ev['unix_ms'] // 1000
+        end = events[i + 1]['unix_ms'] // 1000 if i + 1 < len(events) else start + window_s
+        end = max(end, start + 1)
+        longest = run = 0
+        recover = None
+        for sec in range(start, end):
+            v, a = seconds.get(sec, (0, 0))
+            if v == 0 or a == 0:
+                run += 1; longest = max(longest, run)
+            else:
+                if recover is None and run > 0:
+                    recover = sec - start
+                run = 0
+        rows.append(dict(event=ev['event'], longest_gap_s=longest, recovered_after_s=recover if longest else 0,
+                         still_silent_at_end=run > 0, **event_rates(seconds, start, end)))
+    return rows
+
+
+AUDIO_NOMINAL = 48_000 / 1024  # AAC frames a second at 48 kHz
+
+
+def event_rates(seconds: dict[int, tuple[int, int]], start: int, end: int) -> dict:
+    """Stutter, not only silence: seconds below 80 % of the nominal rate in [start, end). Nominal video is the median
+    of the 10 s before the event (the device step may have lowered it); audio is fixed at 48000/1024 a second."""
+    before = sorted(seconds.get(s, (0, 0))[0] for s in range(start - 10, start))
+    video_nominal = before[len(before) // 2] if before else 0
+    low = []
+    for sec in range(start, end):
+        v, a = seconds.get(sec, (0, 0))
+        if (video_nominal and v < 0.8 * video_nominal) or a < 0.8 * AUDIO_NOMINAL:
+            low.append((sec - start, v, a))
+    worst = min(((sec - start,) + seconds.get(sec, (0, 0)) for sec in range(start, end)),
+                key=lambda x: min(x[1] / video_nominal if video_nominal else 1, x[2] / AUDIO_NOMINAL), default=None)
+    return dict(video_nominal=video_nominal,
+                video_low_s=sum(1 for _, v, _ in low if video_nominal and v < 0.8 * video_nominal),
+                audio_low_s=sum(1 for _, _, a in low if a < 0.8 * AUDIO_NOMINAL),
+                worst=dict(at_s=worst[0], video=worst[1], audio=worst[2]) if worst else None,
+                steady_after_s=(low[-1][0] + 1) if low else 0)
+
+
+def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: 'Receiver | None' = None,
+                    play_fingerprint: str = '') -> list[str]:
+    """`am instrument` arguments. No empty value is ever passed: adb shell joins arguments into one command line, so
+    an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
+    # One method per run, so "OK (1 test)" is that leg's own result (run bb9a7505: the play leg passed, but the class
+    # run also counted the skipped publish test as "OK (2 tests)").
+    # Run 51940751639: the background leg named the whole class, so the combined test (assumption-skipped) also
+    # counted and the leg ended "OK (2 tests)" with nothing wrong. Every leg names its one method.
+    test = leg_test(mode)
+    args = ['am', 'instrument', '-w', '-r', '-e', 'class', test,
+            '-e', 'moqProbe', 'ci-avd',
+            '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
+    if tickets:
+        args += ['-e', 'moqTickets', ','.join(tickets)]
+    if mode == 'background':
+        args += ['-e', 'moqSeconds', str(bg_seconds(bg_events()))]
+    if mode == 'combined':
+        args += ['-e', 'moqSeconds', str(COMBINED_S)]
+        # The return plays the PROBE (its own certificate), the send goes to the receiver (run 51862616491: the
+        # return was pinned to the receiver's certificate only, so it never connected).
+        if play_fingerprint:
+            args += ['-e', 'moqPlayFingerprint', play_fingerprint]
+    if receiver is not None:
+        args += ['-e', 'moqReceiver', receiver.base(), '-e', 'moqSource', RECEIVER_SOURCE, '-e', 'moqToken', receiver.token]
+    args.append(f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner')
+    if any(a == '' or any(c.isspace() for c in a) for a in args):
+        raise cc.fail('instrumentation argument would be split or lost by the device shell')
+    return args
+
+
+def instrument(device: cs.OwnedDevice, mode: str, fingerprint: str, tickets: list[str], receiver=None,
+               play_fingerprint: str = '') -> str:
+    # Each query is a single-use ticket; no ticket is ever logged by this script.
+    # The background leg runs for its whole event script; the others finish within minutes.
+    # play: three variants, the 3 s check and the 60 s steady window.
+    timeout = (bg_seconds(bg_events()) + 240 if mode == 'background' else RENEW_TIMEOUT_S if mode == 'renew'
+               else COMBINED_S + 240 if mode == 'combined' else 300)
+    return device.shell(*instrument_args(mode, fingerprint, tickets, receiver, play_fingerprint), timeout=timeout)
+
+
+class Probe:
+    """The probe process for one run. Started only once the device is booted and installed: the engine clamps a
+    subscribe lease to 60 s whatever MOQ_INTEROP_SECS says, so tickets minted before a 2-minute boot are dead."""
+
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+        self.log: Path | None = None
+
+    def start(self, binary: Path, work: Path, h264: Path, aac: Path) -> tuple[str, list[str]]:
+        self.proc, fingerprint, tickets, self.log = start_probe(binary, work, h264, aac)
+        return fingerprint, tickets
+
+    def text(self) -> str:
+        return self.log.read_text() if self.log is not None and self.log.exists() else ''
+
+    def stop(self) -> None:
+        if self.proc is None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, receiver=None, clock=time.monotonic) -> dict:
+    """A system kill while live cannot be survived on Android 14+ (no camera or mic from the background), so the user
+    must be told at once: "Broadcast interrupted, tap to resume". Run on a NORMAL app process (the debug-only
+    LiveLabActivity, no instrumentation: an instrumented process's death force-stops the package). Per round: go
+    live, kill, time each poster separately from its LiveAlert line (watchdog, sticky-restart, app-start), record the
+    ActivityManager lines and whether :watchdog survived the kill, then tap (the notification's own intent via
+    am start) inside the 5-minute window (must be live again) or after it (must not go live)."""
+    if receiver is None:
+        return {'skipped': 'needs the real receiver (the lab publishes through engine leases)'}
+    rounds = {}
+    for mode, kill in (('sigkill', 'sigkill'), ('lmk', 'lmk'), ('late-tap', 'sigkill')):
+        rounds[mode] = lab_round(device, fingerprint, receiver, mode, kill, sleep, clock)
+        if not rounds[mode]['live_before_kill']:
+            # Never went live: every later round would fail the same way and prove nothing. Stop here with the state.
+            rounds[mode]['aborted'] = 'never went live; later rounds skipped'
+            break
+    return rounds
+
+
+LAB = es.APP_ID + '/.live.lab.LiveLabActivity'
+SHELL = es.APP_ID + '/.link.ShellActivity'
+RESUME_ACTION = 'studio.conspect.cast.tv.live.RESUME'
+
+
+LIVE_ACTIVITY = es.APP_ID + '/.live.ui.LiveActivity'
+CRASH = re.compile(r'(keeps stopping|isn.t responding|has stopped|Application Not Responding|mCurrentFocus=Window\{[^}]*Application Error)', re.I)
+
+
+def resumed_activity(sh) -> str:
+    """`pkg/.Activity` of the resumed activity, or ''. API 29+ prints topResumedActivity; older mResumedActivity."""
+    text = sh('dumpsys', 'activity', 'activities')
+    m = re.search(r'(?:topResumedActivity|mResumedActivity|ResumedActivity)[:=][^\n]*?\s([\w.]+/[\w.$]+)', text)
+    return m.group(1) if m else ''
+
+
+def screen_state(sh, expect: str | None, pid_at_launch: str | None) -> dict:
+    """Pure over the shell: what is on screen, judged. FAILED when a crash/ANR dialog has focus, the resumed activity
+    is not [expect] (when given), or the app's pid changed since launch (a crash restarted it)."""
+    # Run 51890651300: `dumpsys window windows` printed no mCurrentFocus on API 35, so a "keeps stopping" dialog over
+    # the live screen passed. `dumpsys window` carries it; the dialog's own words come from the UI hierarchy.
+    focus = sh('dumpsys', 'window') + '\n' + sh('dumpsys', 'window', 'windows')
+    focused = next((l.strip() for l in focus.splitlines() if 'mCurrentFocus' in l), '')
+    raw = ''
+    for _ in range(2):  # one retry, should a window busy for a moment answer "could not get idle state" (never seen yet)
+        raw = ui_dump(sh)
+        if ui_tree(raw):
+            break
+    ui = ui_tree(raw)
+    resumed = resumed_activity(sh)
+    pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+    why = []
+    # Lead (run 51926574209): the same dump feeds the crash check, so without a tree the dialog's words go unseen.
+    if not ui:
+        why.append('no UI dump: ' + ui_dump_failure(raw))
+    if crash_on_screen(focused, ui):
+        why.append('crash or ANR dialog has focus')
+    if expect and resumed != expect:
+        why.append(f'resumed activity is {resumed or "none"}, not {expect}')
+    if pid_at_launch and pid != pid_at_launch:
+        why.append(f'app pid changed ({pid_at_launch} -> {pid or "none"})')
+    return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:],
+                ui_nodes=ui_nodes(ui), ui_raw=raw)
+
+
+UI_DUMP_PATH = '/data/local/tmp/conspect-moq-probe-ui.xml'
+
+
+def ui_dump(sh) -> str:
+    """The current UI tree as uiautomator wrote it, or the failure text. Lead (run 51926574209): `uiautomator dump
+    /dev/tty` wrote the XML to a terminal our adb shell does not have; every dump held only "UI hierchary dumped to:
+    /dev/tty", so the crash check never saw a tree in any run. As ci_capture does: dump to a file and read it back.
+    The file (unique to this harness) is removed first, so a failed dump can never return the previous screen's
+    tree. Never raises."""
+    try:
+        sh('rm', '-f', UI_DUMP_PATH)
+        said = sh('uiautomator', 'dump', UI_DUMP_PATH)
+        xml = sh('cat', UI_DUMP_PATH)
+    except Exception as exc:  # noqa: BLE001 - recorded as the failure text
+        return f'ERROR: {type(exc).__name__}'
+    if ui_tree(xml):
+        return xml
+    return f'uiautomator said: {said.strip()[:160]!r}; file: ' + (repr(xml.strip()[:80]) if xml.strip() else 'empty')
+
+
+def ui_dump_failure(raw: str) -> str:
+    """Pure: why [raw] holds no tree, in words: the window never went idle, an empty file, or what came back."""
+    if 'could not get idle state' in raw:
+        return 'could not get idle state (the window kept changing)'
+    if raw.endswith('file: empty') or not raw.strip():
+        return 'the dump file was empty'
+    return raw.strip().splitlines()[-1][:200] if raw.strip() else 'empty'
+
+
+def ui_nodes(ui: str) -> int:
+    """Pure: the number of nodes in a tree (evidence that a dump really held the screen)."""
+    return ui.count('<node ')
+
+
+def ui_tree(raw: str) -> str:
+    """Pure: the <hierarchy> XML in a dump's text, or '' when there is none ("ERROR: could not get idle state.", the
+    tty-only "UI hierchary dumped to: ..." line, an exception, or nothing)."""
+    m = re.search(r'<\?xml.*?</hierarchy>|<hierarchy.*?</hierarchy>', raw, re.S)
+    return m.group(0) if m else ''
+
+
+def spoken_controls(ui: str, labels: list[str]) -> list[str]:
+    """Pure: the controls a TalkBack user cannot reach (no node whose content-desc starts with the label), from a
+    uiautomator tree. Lead (run 775f24d0): proves a person who cannot see the screen can still stop a broadcast."""
+    descs = re.findall(r'content-desc="([^"]*)"', ui)
+    return [f'control {l!r} is not in the accessibility tree' for l in labels if not any(d.startswith(l) for d in descs)]
+
+
+BOUNDS = re.compile(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]')
+
+
+CONTROL_BOX = re.compile(r'^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\](clipped)?(?:,dp=([\d.]+))?(,short)?$')
+LABEL_FLOOR_DP = 13.0
+
+
+def controls_line(log: str) -> str:
+    """The live screen's last `LiveScreen: controls ...` line (debug builds), or ''. The app logs its own boxes and
+    whether a label is cut off, which a UI dump cannot say."""
+    lines = [l.split('controls ', 1)[1] for l in log.splitlines() if 'LiveScreen' in l and 'controls ' in l]
+    return lines[-1].strip() if lines else ''
+
+
+def display_size(sh) -> tuple[int, int] | None:
+    """The display's current size in px as rotated (`dumpsys window displays` cur=WxH), or None."""
+    m = re.search(r'\bcur=(\d+)x(\d+)', sh('dumpsys', 'window', 'displays'))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def controls_layout(line: str, labels: list[str], density: int, pid: str | None = None,
+                    display: tuple[int, int] | None = None) -> dict:
+    """Pure, from the app's controls line (pid=..|disp=WxH|win=[x0,y0][x1,y1]|<label>=[x0,y0][x1,y1][clipped][,dp=N]
+    [,short]|...). Fails a line from another process or another display size/rotation ("stale controls line": the
+    app logs only on change), a label shown twice (labels are the keys), and, for every control the state line
+    names: under 48 dp, outside the window, overlapping another, a label cut off, or label text under
+    LABEL_FLOOR_DP (lead: never smaller than the 13 sp default)."""
+    win = None
+    head: dict[str, str] = {}
+    boxes, clipped, sizes, short, seen = {}, set(), {}, set(), []
+    for part in line.split('|'):
+        k, _, v = part.partition('=')
+        if k in ('pid', 'disp'):
+            head[k] = v
+            continue
+        m = CONTROL_BOX.match(v)
+        if not m:
+            continue
+        box = tuple(map(int, m.groups()[:4]))
+        if k == 'win':
+            win = box
+            continue
+        seen.append(k)
+        if k in labels and k not in boxes:
+            boxes[k] = box
+            if m.group(5):
+                clipped.add(k)
+            if m.group(6):
+                sizes[k] = float(m.group(6))
+            if m.group(7):
+                short.add(k)
+    if not line:
+        return dict(boxes={}, problems=['no controls line from the screen'])
+    bad = []
+    if pid and head.get('pid') != str(pid).strip():
+        bad.append(f"stale controls line (pid {head.get('pid')} is not the app's {pid})")
+    if display and head.get('disp') != f'{display[0]}x{display[1]}':
+        bad.append(f"stale controls line (display {head.get('disp')} is not {display[0]}x{display[1]})")
+    for d in sorted({x for x in seen if seen.count(x) > 1}):
+        bad.append(f'label {d!r} is shown on more than one control')
+    min_px = 48 * density / 160
+    for label in labels:
+        if label not in boxes:
+            bad.append(f'control {label!r} not on screen')
+    for label, (x0, y0, x1, y1) in boxes.items():
+        if x1 - x0 + 1 < min_px or y1 - y0 + 1 < min_px:
+            bad.append(f'control {label!r} is {x1 - x0}x{y1 - y0} px, under 48 dp ({min_px:.0f} px)')
+        if win and (x0 < win[0] or y0 < win[1] or x1 > win[2] or y1 > win[3]):
+            bad.append(f'control {label!r} is outside the window')
+        if label in clipped:
+            bad.append(f'label {label!r} is cut off')
+        if label in sizes and sizes[label] < LABEL_FLOOR_DP - 0.05:
+            bad.append(f'label {label!r} is {sizes[label]} dp, under {LABEL_FLOOR_DP:g} dp')
+    items = list(boxes.items())
+    for i, (a, (ax0, ay0, ax1, ay1)) in enumerate(items):
+        for b, (bx0, by0, bx1, by1) in items[i + 1:]:
+            if min(ax1, bx1) > max(ax0, bx0) and min(ay1, by1) > max(ay0, by0):
+                bad.append(f'controls {a!r} and {b!r} overlap')
+    return dict(boxes={k: list(v) for k, v in boxes.items()}, label_dp=sizes, short=sorted(short), problems=bad)
+
+
+def device_density(sh) -> int:
+    """The density in effect (an override from `wm density` wins)."""
+    out = sh('wm', 'density')
+    m = re.search(r'Override density: (\d+)', out) or re.search(r'Physical density: (\d+)', out)
+    return int(m.group(1)) if m else 160
+
+
+def crash_on_screen(focused: str, ui: str) -> bool:
+    """Pure: a crash or ANR dialog is up, from the focused window line or the visible UI text ("keeps stopping",
+    "isn't responding")."""
+    if CRASH.search(focused) or 'Application Error' in focused or 'Not Responding' in focused:
+        return True
+    return bool(re.search(r'text="[^"]*(keeps stopping|isn.t responding|has stopped)', ui, re.I))
+
+
+def away_alert_shown(notifications: str) -> bool:
+    """Pure: the app's "you left the app" style event notification (id 1072) is posted (dumpsys notification)."""
+    return bool(re.search(r'NotificationRecord\([^)]*pkg=' + re.escape(es.APP_ID) + r'[^)]*id=1072\b', notifications))
+
+
+def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
+    """FATAL EXCEPTION blocks (first lines) and ANRs from a logcat dump, redacted and bounded. Attributed by process
+    (lead, run 51862616491: SystemUI's own flipendo crash is Google's): a block whose "Process:" line names another
+    package goes to [foreign] (reported, never failing); ours, or one without a Process line, is returned."""
+    out = []
+    lines = log.splitlines()
+    for i, l in enumerate(lines):
+        if 'FATAL EXCEPTION' in l or 'ANR in ' + es.APP_ID in l:
+            block = [redact(x)[-240:] for x in lines[i:i + 6]]
+            proc = next((re.search(r'Process: ([\w.:]+)', x)[1] for x in lines[i:i + 3] if re.search(r'Process: ([\w.:]+)', x)), None)
+            if proc and proc.split(':')[0] != es.APP_ID:
+                if foreign is not None:
+                    foreign.append(f'{proc}: ' + (block[2] if len(block) > 2 else block[0]))
+                continue
+            out += block
+    return out[:60]
+
+
+INTERRUPTED_TITLE = r'Broadcast interrupted'
+
+
+def node_center(ui: str, text_re: str) -> tuple[int, int] | None:
+    """Pure: the centre of the first node whose text or content-desc matches [text_re], from a UI tree."""
+    for m in re.finditer(r'<node\b[^>]*>', ui):
+        node = m.group(0)
+        t = re.search(r'\btext="([^"]*)"', node); d = re.search(r'\bcontent-desc="([^"]*)"', node)
+        if any(x and re.search(text_re, x.group(1)) for x in (t, d)):
+            b = BOUNDS.search(node)
+            if b:
+                x0, y0, x1, y1 = map(int, b.groups())
+                return (x0 + x1) // 2, (y0 + y1) // 2
+    return None
+
+
+def tap_notification(sh, title_re: str, sleep=time.sleep) -> str:
+    """Opens the shade, finds the notification by its title in the UI tree and taps it: 'notification', or why not
+    ('not in the shade: ...'), in which case the shade is closed again."""
+    sh('cmd', 'statusbar', 'expand-notifications')
+    sleep(2)
+    ui = ui_tree(ui_dump(sh))
+    at = node_center(ui, title_re) if ui else None
+    if at is None:
+        sh('cmd', 'statusbar', 'collapse')
+        return 'not in the shade: ' + ('no UI tree' if not ui else f'no node /{title_re}/ ({ui_nodes(ui)} nodes)')
+    sh('input', 'tap', str(at[0]), str(at[1]))
+    return 'notification'
+
+
+def late_tap_problems(r: dict) -> list[str]:
+    """Pure: a tap on "interrupted" after the resume window must show the live screen not live, telling the person
+    the broadcast ENDED (lead: they must not think it is still running)."""
+    bad = []
+    if r.get('tap_via', 'notification') != 'notification':
+        bad.append(f"late-tap: the interrupted notification was {r['tap_via']}; tapped through the shell action instead")
+    if r.get('tap_activity') != LIVE_ACTIVITY:
+        bad.append(f"late-tap: resumed activity is {r.get('tap_activity') or 'none'}, not the live preview")
+    says = r.get('tap_says') or {}
+    if not re.match(r'^Not live', says.get('chip', '')):
+        bad.append(f"late-tap: chip is {says.get('chip')!r}, not 'Not live'")
+    if not re.search(r'[Ee]nded', says.get('banner', '')):
+        bad.append(f"late-tap: the screen does not say the broadcast ended (banner {says.get('banner')!r})")
+    return bad
+
+
+def frame_stages(log: str) -> dict:
+    """Pure, from a leg's logcat (lead, run 775f24d0: which stage of the frame path takes hand_max_ms, and is the ISO
+    encoder software?): the encoders named, and per stage over the whole leg the count, mean and worst ms, from the
+    camera's rate lines (`stages=name=n/avg/max;...`). iso_depth is frames inside the ISO encoder (not ms)."""
+    enc = sorted(set(re.findall(r'(?:LiveCamera|LiveIso): encoder (\S+ \d+x\d+@\d+ software=\w+)', log)))
+    acc: dict[str, list] = {}
+    periods = 0
+    hand = []
+    # The camera's rate line, or (pattern source, no camera: run 51940751639) the encoder side's own stages line.
+    for m in re.finditer(r'(?:LiveCamera: rate .*?hand_max_ms=(\d+)|LiveStages\s*: stages period_ms=\d+).*?(?: stages=(\S+))?$', log, re.M):
+        periods += 1
+        if m.group(1) is not None:
+            hand.append(int(m.group(1)))
+        for part in (m.group(2) or '').split(';'):
+            k, _, v = part.partition('=')
+            if not k:
+                continue
+            f = v.split('/')
+            a = acc.setdefault(k, [0, 0.0, 0.0])
+            n = int(f[0]); a[0] += n
+            if len(f) == 3:
+                a[1] += n * float(f[1]); a[2] = max(a[2], float(f[2]))
+    out = {k: (dict(n=a[0], avg_ms=round(a[1] / a[0], 2) if a[0] else 0, max_ms=a[2]) if a[1] or a[2] else dict(n=a[0]))
+           for k, a in sorted(acc.items())}
+    return dict(encoders=enc, periods=periods, hand_max_ms=max(hand) if hand else None, stages=out)
+
+
+def log_window(log: str) -> list[float] | None:
+    """Pure: [first, last] epoch seconds of a `logcat -v epoch` text, so each leg's file shows the span it covers."""
+    ts = [float(m) for m in re.findall(r'^\s*(\d{9,}\.\d+)\s', log, re.M)]
+    return [ts[0], ts[-1]] if ts else None
+
+
+def iso_pcm(log: str) -> dict | None:
+    """Pure (lead item 3: where does an ISO sound hole start?): the last `iso stats` line's mic counters. pcm_dropped
+    > 0: our queue to the AAC encoder was full (encoder side). pcm_gap_max_ms over a block: the mic's own stamps
+    jumped (AudioRecord, upstream). Neither, with a hole in the file: the muxer side. None: no line."""
+    rows = [dict(kv.split(':', 1) for kv in m[1].split(';') if ':' in kv)
+            for m in re.finditer(r'LiveRig\s*: (?:iso stats|iso stalled [^\n]*?) (in:[^\s]+)', log)]
+    if not rows:
+        return None
+    last = rows[-1]
+    num = lambda k: int(last[k]) if last.get(k, '').lstrip('-').isdigit() else None
+    return dict(pcm_in=num('pcm_in'), pcm_dropped=num('pcm_dropped'), pcm_gap_max_ms=num('pcm_gap_max_ms'),
+                frames_in=num('in'), frames_dropped=num('dropped'), audio_out=num('audio_out'), file_drops=num('file_drops'))
+
+
+def leg_logcat(device, name: str, logs: Path) -> list[str]:
+    """This leg's logcat since the previous leg's read: crashes, activity manager and our tags. Returns FATAL lines.
+    Clears logcat after reading (lead, run 9e82f26c: the screens leg read without clearing, so the background leg's
+    file and stages repeated the screens' 33 camera periods; the per-leg timing was meaningless)."""
+    text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', 'AndroidRuntime:E', 'ActivityManager:I', 'ActivityTaskManager:I',
+                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveIso:I', 'LiveStages:I', 'LiveScreen:I', 'LiveFault:W', 'LiveDiag:W', 'TestRunner:I', '*:S',
+                      timeout=60).stdout.decode('utf-8', 'replace')
+    device.raw('shell', 'logcat', '-c', timeout=30)
+    (logs / f'logcat-{name}.log').write_text(redact(text))
+    stages = frame_stages(text)
+    stages['window'] = log_window(text)
+    stages['iso_pcm'] = iso_pcm(text)
+    if not stages['periods']:
+        stages['why'] = 'no camera rate lines in this leg (no camera source, or no 5 s period)'
+    (logs / f'stages-{name}.json').write_text(json.dumps(stages, indent=1))
+    print(f'frame stages [{name}]: ' + json.dumps(stages), file=sys.stderr)
+    foreign: list[str] = []
+    fatal = fatal_lines(text, foreign)
+    for line in fatal:
+        print(f'FATAL [{name}]: {line}', file=sys.stderr)
+    for line in foreign[:6]:
+        print(f'FATAL [{name}] in another process (not ours, reported only): {line}', file=sys.stderr)
+    return fatal
+
+
+SCREENS = (('shell', es.APP_ID + '/.link.ShellActivity'), ('account', es.APP_ID + '/.live.ui.AccountActivity'),
+           ('live', LIVE_ACTIVITY), ('iso', es.APP_ID + '/.iso.ui.IsoActivity'),
+           ('library', es.APP_ID + '/.iso.library.IsoLibraryActivity'))
+
+
+def open_every_screen(device, logs: Path, sleep=time.sleep) -> dict:
+    """First and fast (lead, after run 51856589238): every screen opened and held 3 s. A crash, an ANR, another
+    activity on top or a changed pid fails the run before any long leg. The account screen may hand off to a browser
+    tab; then the check is no crash and the same pid."""
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    for perm in ('CAMERA', 'RECORD_AUDIO', 'POST_NOTIFICATIONS'):
+        device.raw('shell', 'pm', 'grant', es.APP_ID, 'android.permission.' + perm, timeout=30)
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    sh('logcat', '-c')
+    rows = {}
+    for name, activity in SCREENS:
+        sh('am', 'force-stop', es.APP_ID)
+        acked = lab_op(device, 'screen', sleep=sleep) if name == 'live' else \
+            lab_op(device, 'open', '--es', 'screen', name, sleep=sleep)
+        sleep(1)
+        pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+        sleep(3)
+        row = screen_state(sh, None if name == 'account' else activity, pid or None)
+        try:  # the raw tree is evidence (lead, run 775f24d0): kept as a file, not in the json
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / f'screen-open-{name}.ui.xml').write_text(row.pop('ui_raw', ''))
+        except Exception:  # noqa: BLE001 - the verdict already records a missing tree
+            row.pop('ui_raw', None)
+        if not pid:
+            row['why'].append('app not running after open'); row['state'] = 'FAILED'
+        if not acked:
+            row['why'].append('lab op not acknowledged'); row['state'] = 'FAILED'
+        rows[name] = row
+        # One real dump per screen, shown (lead): the node count proves the tree held the screen.
+        print(f"screen open {name}: {row['state']} ui_nodes={row.get('ui_nodes')} {' '.join(row['why'])}", file=sys.stderr)
+    sh('am', 'force-stop', es.APP_ID)
+    fatal = leg_logcat(device, 'screens-open', logs)
+    bad = [f"{n}: {'; '.join(r['why'])}" for n, r in rows.items() if r['state'] != 'OK']
+    if fatal:
+        bad.append('FATAL EXCEPTION in logcat: ' + fatal[0])
+    (logs / 'screens-open.json').write_text(json.dumps(dict(rows=rows, fatal=fatal), indent=1))
+    if bad:
+        raise cc.fail('screen open check: ' + ' | '.join(bad))
+    return rows
+
+
+_SEQ = [0]
+
+
+def lab_op(device, op: str, *extra: str, wait_s: float = 15, sleep=time.sleep) -> bool:
+    """One lab op through its own task (it cannot be swallowed by the screen it opened), then wait for the lab's own
+    "op=<op> ack=<seq>" line. Returns False when the ack never came; the caller records it."""
+    _SEQ[0] += 1
+    seq = str(_SEQ[0])
+    device.raw('shell', 'am', 'start', '-W', '-n', LAB, '--es', 'op', op, '--es', 'seq', seq, *extra, timeout=60)
+    for _ in range(int(wait_s * 2)):
+        log = device.raw('shell', 'logcat', '-d', '-s', 'LiveLab:I', timeout=30).stdout.decode('utf-8', 'replace')
+        if re.search(rf'op={re.escape(op)} ack={seq}\b', log):
+            return True
+        sleep(0.5)
+    return False
+
+
+def screen_says(device) -> dict:
+    """The live screen's last debug state line (LiveScreen: state chip=...|pill=...|...), parsed; {} when none."""
+    log = device.raw('shell', 'logcat', '-d', '-s', 'LiveScreen:I', timeout=30).stdout.decode('utf-8', 'replace')
+    lines = [l.split('state ', 1)[1] for l in log.splitlines() if 'LiveScreen' in l and 'state ' in l]
+    if not lines:
+        return {}
+    return dict(kv.split('=', 1) for kv in lines[-1].split('|') if '=' in kv)
+
+
+# (field, regex when, field, regex that must then be absent): a screen that says both is wrong whatever the shot
+# claims (lead, run 51873903508: "Didn't go live · nothing was sent" stayed up while the chip said Sending).
+SAYS_CONTRADICTIONS = [
+    ('chip', r'^(Sending|Connecting|Not sending)', 'banner', r"Didn't go live|nothing was sent|Stopped by you"),
+]
+
+
+def says_mismatch(says: dict, want: dict) -> list[str]:
+    """What the screen says against what a shot's name claims. A value in [want] is a regex on that field. Every shot
+    is also checked for banners that contradict its chip ([SAYS_CONTRADICTIONS])."""
+    if not says:
+        return ['no screen state line']
+    bad = [f"{k} is {says.get(k)!r}, not /{v}/" for k, v in want.items() if not re.search(v, says.get(k, ''))]
+    for when_k, when_v, k, v in SAYS_CONTRADICTIONS:
+        if re.search(when_v, says.get(when_k, '')) and says.get(k, '-') != '-' and re.search(v, says.get(k, '')):
+            bad.append(f"{k} {says.get(k)!r} contradicts {when_k} {says.get(when_k)!r}")
+    return bad
+
+
+def real_source_proof(source: str, seconds: dict[int, tuple[int, int]], start: int, end: int) -> dict:
+    """Pure: the real camera and mic sending, judged at the receiver (video and audio units over [start, end])."""
+    video = sum(v for t, (v, a) in seconds.items() if start <= t <= end)
+    audio = sum(a for t, (v, a) in seconds.items() if start <= t <= end)
+    ok = source == 'camera+mic' and video > 0 and audio > 0
+    return dict(source=source, receiver_video_units=video, receiver_audio_units=audio, seconds=end - start, ok=ok)
+
+
+def real_source_failed(shots: dict) -> list[str]:
+    """Lead: one round must send from the real camera and mic, with units counted at the receiver."""
+    rs = shots.get('real_source')
+    if 'skipped' in shots or 'error' in shots:
+        return []
+    return [] if (rs or {}).get('ok') else [f"real camera + mic not proven at the receiver: {rs or 'the camera round never sent'}"]
+
+
+def lab_logs(device) -> str:
+    return device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveAlert:I', 'LiveLab:I', 'ActivityManager:I',
+                      timeout=30).stdout.decode('utf-8', 'replace')
+
+
+def device_now(sh) -> float:
+    """The device's wall clock (epoch seconds), the same clock as logcat -v epoch. toybox date has %N; if a shell
+    prints it literally, whole seconds."""
+    try:
+        return float(sh('date', '+%s.%N').strip())
+    except ValueError:
+        return float(sh('date', '+%s').strip())
+
+
+def epoch_of(log: str, pattern: str) -> float | None:
+    """Epoch seconds of the first logcat line (-v epoch) matching [pattern]."""
+    for line in log.splitlines():
+        if re.search(pattern, line):
+            m = re.match(r'\s*(\d+\.\d+)', line)
+            if m:
+                return float(m[1])
+    return None
+
+
+def sent_video(log: str) -> int:
+    counts = [int(v) for v in re.findall(r'LiveLab\s*: sent video=(\d+)', log)]
+    return max(counts) if counts else 0
+
+
+def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> dict:
+    """Screenshots of the live screen (`adb screencap`, nothing rendered) in the states of boards r4-04/r4-05, with the
+    emulated camera's moving scene: preview, camera off, connecting, after a failed start, sending, muted,
+    reconnecting, landscape, tablet, font scale 2.0, interrupted (the shade alert). Recording + sending is reported
+    as skipped (no ISO in the live rig yet). Per shot the file and size, or why it was not taken. Evidence only."""
+    if receiver is None:
+        return {'skipped': 'needs the real receiver (the lab publishes through engine leases)'}
+    out.mkdir(parents=True, exist_ok=True)
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    shots = {}
+    launched = {'pid': None}
+
+    crashed: list[str] = []
+
+    def shot(name, expect=LIVE_ACTIVITY, says=None, pid_check=True):
+        # Judged before the picture is kept (lead: a crash dialog was reported as a fine screenshot): the live screen
+        # must be the resumed activity, with no crash or ANR dialog and the pid it was opened with; and (lead, run
+        # 51862616491) it must SAY the state the name claims, from its own debug state line.
+        try:
+            state = screen_state(sh, expect, launched['pid'] if pid_check else None)
+        except Exception as exc:
+            state = dict(state='FAILED', why=[f'state check {type(exc).__name__}'])
+        # Lead (run 51890651300): any FATAL of ours earlier in this leg fails this and every later shot, whatever the
+        # screen looks like (a crash dialog covered three screens that were marked OK).
+        try:
+            crashed.extend(f for f in fatal_lines(sh('logcat', '-d', '-b', 'crash', '-b', 'main', 'AndroidRuntime:E', '*:S'))
+                           if f not in crashed)
+        except Exception:  # noqa: BLE001 - the screen checks above still judge
+            pass
+        if crashed:
+            state['state'] = 'FAILED'
+            state.setdefault('why', []).append('the app crashed earlier in this leg: ' + crashed[0][-120:])
+        # Lead (run 51873903508): the away alert must never cover the open live screen.
+        if expect == LIVE_ACTIVITY and state.get('state') == 'OK':
+            try:
+                if away_alert_shown(sh('dumpsys', 'notification', '--noredact')):
+                    state['state'] = 'FAILED'
+                    state.setdefault('why', []).append('an away alert is posted while the live screen is open')
+            except Exception:  # noqa: BLE001 - a missing dumpsys is no evidence either way
+                pass
+        raw = state.pop('ui_raw', '')
+        try:
+            (out / f'{name}.ui.xml').write_text(raw)
+        except Exception:  # noqa: BLE001 - the verdict above already records a missing tree
+            pass
+        if says is not None:
+            told = screen_says(device)
+            state['says'] = told
+            bad = says_mismatch(told, says)
+            if bad:
+                state['state'] = 'FAILED'
+                state.setdefault('why', []).extend(bad)
+            # Every control reachable: full 48 dp targets, inside the window, none over another (lead, landscape).
+            labels = [l for l in told.get('buttons', '').split('/') if l]
+            if labels:
+                try:
+                    log = device.raw('shell', 'logcat', '-d', '-s', 'LiveScreen:I', timeout=30).stdout.decode('utf-8', 'replace')
+                    pid_now = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+                    lay = controls_layout(controls_line(log), labels, device_density(sh), pid=pid_now, display=display_size(sh))
+                except Exception as exc:  # noqa: BLE001 - recorded as a failure: an unchecked layout is not a pass
+                    lay = dict(boxes={}, problems=[f'layout check {type(exc).__name__}'])
+                state['controls'] = lay['boxes']
+                state['label_dp'] = lay.get('label_dp', {})
+                if lay.get('short'):
+                    state['short_labels'] = lay['short']
+                if ui_tree(raw):
+                    lay['problems'] += spoken_controls(ui_tree(raw), labels)
+                if lay['problems']:
+                    state['state'] = 'FAILED'
+                    state.setdefault('why', []).extend(lay['problems'])
+        try:
+            data = cc.screencap(device)
+            (out / f'{name}.png').write_bytes(data)
+            w, h, _ = cc.png_stats(data)
+            shots[name] = dict(file=f'screens/{name}.png', width=w, height=h, **state)
+            if name in ('live-sending', 'live-landscape'):
+                shots[name].update(receiver_frame(receiver, out, name))
+        except Exception as exc:  # the capture itself failed: record why, and the state
+            shots[name] = dict(error=type(exc).__name__, **state)
+
+    def clear_outcome():
+        # Each state shot starts without an earlier round's outcome note; the note itself has its own shot.
+        device.raw('shell', 'run-as', es.APP_ID, 'rm', '-f', 'no_backup/live-outcome.txt', timeout=30)
+
+    acks = shots.setdefault('missing_acks', [])
+
+    def op(name, *extra):
+        if not lab_op(device, name, *extra, sleep=sleep):
+            acks.append(name)
+
+    def screen(wait=4, keep_outcome=False):
+        if not keep_outcome:
+            clear_outcome()
+        op('screen')
+        sleep(wait)
+        launched['pid'] = (sh('pidof', es.APP_ID).strip().split() or [None])[0]
+
+    def start(base, real):
+        op('start', '--es', 'receiver', base, '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token,
+           '--es', 'pin', fingerprint, '--es', 'real', real)
+
+    def stop():
+        op('stop')
+        sleep(2)
+
+    def step(name, fn):
+        try:
+            fn()
+        except Exception as exc:  # evidence only: one failed state never hides the others
+            shots[name] = dict(error=type(exc).__name__)
+
+    sh('am', 'force-stop', es.APP_ID)
+    sh('logcat', '-c')
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    # Preview ready: the emulated camera's moving scene before Go live.
+    screen(6)
+    shot('live-preview', says=dict(chip='^Not live', picture='^shown$'))
+    # Camera off: the permission revoked (Android kills the app for that); the panel must say why.
+    def camera_off():
+        sh('pm', 'revoke', es.APP_ID, 'android.permission.CAMERA')
+        screen()
+        shot('live-camera-off', says=dict(chip='^Not live', picture='[Cc]amera'))
+        sh('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
+    step('live-camera-off', camera_off)
+    # Connecting: a receiver address nothing answers, so the engine never confirms.
+    def connecting():
+        start('https://[::1]:9', '1')
+        screen(3)
+        shot('live-connecting', says=dict(chip='^Connecting'))
+        stop()
+        # The start never sent: the next screen must say so, never "Stopped by you" (lead, gate 2 item 1).
+        sh('am', 'force-stop', es.APP_ID)
+        screen(4, keep_outcome=True)
+        shot('live-after-failed-start', says=dict(chip='^Not live', banner="^Didn't go live"))
+        # Who recorded the outcome (the service's stop, or the next app start after the force-stop), and with what.
+        shots['failed-start-outcome'] = [redact(l)[-120:] for l in lab_logs(device).splitlines()
+                                         if re.search(r'LiveAlert.*(outcome=|corrected)|op=stop', l)][-6:]
+    step('live-connecting', connecting)
+    live, source = False, None
+    # The emulator's own camera and mic first (what a phone shows); if that never sends, the lab pattern, so the
+    # sending state is still shown and the reason is recorded.
+    for real in ('1', '0'):
+        sh('logcat', '-c')
+        began = int(time.time())
+        start(receiver.base(), real)
+        log = ''
+        for _ in range(LIVE_WAIT_S // 2):
+            sleep(2)
+            log = lab_logs(device)
+            if sent_video(log) > 0:
+                live = True
+                # The rig's own line says what it used (real=1 on a device without a camera is the pattern).
+                m = re.search(r'rig source video=(\w+) audio=(\w+)', log)
+                source = f'{m[1]}+{m[2]}' if m else 'unknown'
+                if real == '1':
+                    # Lead: the real camera and mic as a live source, counted AT THE RECEIVER, not by the sender.
+                    sleep(10)
+                    try:
+                        shots['real_source'] = real_source_proof(source, receiver_seconds(receiver.text()), began, int(time.time()))
+                    except Exception as exc:
+                        shots['real_source'] = dict(ok=False, error=type(exc).__name__)
+                break
+        if live:
+            break
+        wide = device.raw('shell', 'logcat', '-d', '*:W', 'LiveLab:I', timeout=30).stdout.decode('utf-8', 'replace')
+        shots['not_live_' + ('camera' if real == '1' else 'pattern')] = [
+            redact(l)[-200:] for l in wide.splitlines()
+            if re.search(r'LiveLab|studio\.conspect|Camera|AudioRecord|FATAL|Exception', l)][-12:]
+        stop()
+    shots['live'] = live
+    shots['source'] = source
+    sending = dict(chip='^Sending')
+    screen(5)
+    shot('live-sending', says=sending)
+    op('mute')
+    sleep(3)
+    shot('live-sending-muted', says=dict(chip='^Sending', pill='MUTED'))
+    op('mute')
+    sleep(2)
+    # Reconnecting: the network cut while sending ("Not sending · still trying").
+    def reconnecting():
+        sh('svc', 'wifi', 'disable'); sh('svc', 'data', 'disable')
+        sleep(8)
+        shot('live-reconnecting', says=dict(chip='^Not sending'))
+        sh('svc', 'wifi', 'enable'); sh('svc', 'data', 'enable')
+        sleep(10)
+    step('live-reconnecting', reconnecting)
+    def turned(name):
+        # Lead (run 51904479070): the landscape preview was sideways. `user_rotation` turns only the display: the
+        # emulated camera's scene stays fixed to the un-turned device, so a correctly compensated preview LOOKS
+        # sideways. A person turns the phone: `emu rotate` turns the emulated device (sensors and camera scene) and
+        # the display follows with auto-rotate on. Four quarter turns bring it back.
+        sh('settings', 'put', 'system', 'accelerometer_rotation', '1')
+        device.raw('emu', 'rotate', timeout=30)
+        sleep(4)
+        shot(name, says=sending)
+        for _ in range(3):
+            device.raw('emu', 'rotate', timeout=30)
+        sleep(1)
+        sh('settings', 'put', 'system', 'accelerometer_rotation', '0')
+        sh('settings', 'put', 'system', 'user_rotation', '0')
+        sleep(3)
+
+    def landscape():
+        turned('live-landscape')
+    step('live-landscape', landscape)
+    def tablet():
+        sh('wm', 'size', '1600x2560'); sh('wm', 'density', '320')
+        sleep(5)
+        shot('live-tablet', says=sending)
+        turned('live-tablet-landscape')
+        sh('wm', 'size', 'reset'); sh('wm', 'density', 'reset')
+        sleep(4)
+    step('live-tablet', tablet)
+    def font2():
+        sh('settings', 'put', 'system', 'font_scale', '2.0')
+        sleep(5)
+        shot('live-font-2', says=sending)
+        turned('live-font-2-landscape')
+        sh('settings', 'put', 'system', 'font_scale', '1.0')
+        sleep(3)
+    step('live-font-2', font2)
+    # Interrupted: the app process killed while live; the alert in the shade is the screen the person sees.
+    def interrupted():
+        sh('input', 'keyevent', 'KEYCODE_HOME')
+        sleep(2)
+        pid = sh('pidof', es.APP_ID).strip().split()
+        if pid:
+            device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30)
+        sleep(6)
+        sh('cmd', 'statusbar', 'expand-notifications')
+        sleep(2)
+        # The shade over the launcher; the app was killed on purpose, so no activity or pid check (by design).
+        shot('live-interrupted', expect=None, pid_check=False)
+        launched['pid'] = None
+        sh('cmd', 'statusbar', 'collapse')
+    step('live-interrupted', interrupted)
+    # Recording and sending: NOT captured. The live rig does not record an ISO yet (#1070 priority 3); a REC chip
+    # here would claim a recording that does not exist.
+    shots['live-recording-sending'] = dict(skipped='the live rig records no ISO yet')
+    stop()
+    shots['fatal'] = leg_logcat(device, 'screens', out.parent)
+    return shots
+
+
+PROMISE_CRASH = re.compile(r'ForegroundServiceDidNotStartInTime|did not then call Service\.startForeground|'
+                           r'FATAL EXCEPTION|ANR in ' + re.escape(es.APP_ID))
+
+
+def promise_check(sh, log: str, notifications: str) -> dict:
+    """Pure over a step's logcat and `dumpsys notification` of the app: crashed (the foreground promise broken, or
+    any fatal), whether a live (ongoing, id 1070) notification is up, and whether camera or mic was opened."""
+    crash = [l.strip()[:200] for l in log.splitlines() if PROMISE_CRASH.search(l)]
+    live_up = bool(re.search(r'NotificationRecord\([^)]*pkg=' + re.escape(es.APP_ID) + r'[^)]*id=1070\b', notifications))
+    captured = bool(re.search(r'rig source video=|LiveCamera\s*: (?:capture |encoder |rate )', log))
+    return dict(crash=crash, live_notification=live_up, captured=captured,
+                not_started=(re.search(r'LiveService\s*: (?:not started|resume not started): ([^\r\n]*)', log) or [None, None])[1])
+
+
+def promise_round(device, fingerprint, receiver, sleep=time.sleep) -> dict:
+    """Lead (foreground promise, by source reading): every startForegroundService start must reach startForeground,
+    or Android kills the process. Steps: a bad start extra; a resume tap with nothing stored; camera revoked after a
+    broadcast then the early tap; then the late tap. Per step: no crash, nothing captured, no live notification; the
+    revoked-camera taps must show the live screen saying the camera permission is off."""
+    if receiver is None:
+        return {'skipped': 'needs the real receiver (the lab publishes through engine leases)'}
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    logs = lambda: device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveService:I', 'LiveLab:I', 'LiveCamera:I',
+                              'AndroidRuntime:E', 'ActivityManager:W', timeout=30).stdout.decode('utf-8', 'replace')
+    notes = lambda: sh('dumpsys', 'notification', '--noredact')
+    acks: list[str] = []
+    op = lambda name, *extra: lab_op(device, name, *extra, sleep=sleep) or acks.append(name)
+    steps = {}
+
+    def step(name, act, wait=8):
+        sh('logcat', '-c')
+        act()
+        sleep(wait)
+        r = promise_check(sh, logs(), notes())
+        r['pid_after'] = bool(sh('pidof', es.APP_ID).strip())
+        steps[name] = r
+        return r
+    sh('am', 'force-stop', es.APP_ID); sh('cmd', 'notification', 'cancel_all', es.APP_ID)
+    step('bad-start', lambda: op('bad-start'))
+    step('resume-empty', lambda: op('resume-empty'))
+    # A broadcast, then the camera revoked (Android kills the process), the watchdog alert, then the taps.
+    op('start', '--es', 'receiver', receiver.base(), '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token,
+       '--es', 'pin', fingerprint)
+    sleep(LIVE_WAIT_S)
+    sh('input', 'keyevent', 'KEYCODE_HOME')
+    sh('pm', 'revoke', es.APP_ID, 'android.permission.CAMERA')
+    try:  # the later rounds need the camera: granted again whatever happens here
+        sleep(ALERT_WAIT_S)
+        for name, age in (('revoked-early-tap', False), ('revoked-late-tap', True)):
+            if age:
+                op('age')
+
+            def tap(name=name):
+                via = tap_notification(sh, INTERRUPTED_TITLE, sleep)
+                steps.setdefault('_via', {})[name] = via
+                if via != 'notification':
+                    sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)
+            r = step(name, tap, wait=6)
+            r['activity'] = resumed_activity(sh)
+            r['says'] = screen_says(device)
+            sh('input', 'keyevent', 'KEYCODE_HOME')
+    finally:
+        sh('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
+    op('stop')
+    sleep(3)
+    steps['missing_acks'] = acks
+    return steps
+
+
+def promise_problems(r: dict) -> list[str]:
+    """Pure: what the promise round found wrong."""
+    if not isinstance(r, dict) or 'skipped' in r:
+        return []
+    bad = []
+    for name in ('bad-start', 'resume-empty', 'revoked-early-tap', 'revoked-late-tap'):
+        s = r.get(name)
+        if not isinstance(s, dict):
+            bad.append(f'promise {name}: not run'); continue
+        if s.get('crash'):
+            bad.append(f"promise {name}: crash: {s['crash'][0]}")
+        if s.get('live_notification'):
+            bad.append(f'promise {name}: a live notification is up although nothing is live')
+        if s.get('captured'):
+            bad.append(f'promise {name}: camera or mic opened although nothing should start')
+    for name, want in (('revoked-early-tap', r'[Cc]amera permission off'), ('revoked-late-tap', r'[Ee]nded')):
+        s = r.get(name) or {}
+        if s.get('activity') != LIVE_ACTIVITY:
+            bad.append(f"promise {name}: resumed activity is {s.get('activity') or 'none'}, not the live screen")
+        says = s.get('says') or {}
+        if not re.search(want, says.get('banner', '') + ' ' + says.get('chip', '') + ' ' + says.get('picture', '')):
+            bad.append(f'promise {name}: the screen does not say /{want}/ ({says})')
+    if r.get('missing_acks'):
+        bad.append('promise: lab ops not acknowledged: ' + ', '.join(r['missing_acks']))
+    return bad
+
+
+def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    sh('am', 'force-stop', es.APP_ID)
+    sh('cmd', 'notification', 'cancel_all', es.APP_ID)
+    sh('logcat', '-c')
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    acks = []
+    op = lambda name, *extra: lab_op(device, name, *extra, sleep=sleep) or acks.append(name)
+    op('start', '--es', 'receiver', receiver.base(), '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token,
+       '--es', 'pin', fingerprint)
+    live, before = False, ''
+    for _ in range(LIVE_WAIT_S // 2):  # fail fast: live within LIVE_WAIT_S, else report why
+        sleep(2)
+        before = lab_logs(device)
+        if sent_video(before) > 0:
+            live = True
+            break
+    if not live:
+        op('stop')
+        return dict(not_live_state(sh, before, kill), missing_acks=acks)
+    sh('input', 'keyevent', 'KEYCODE_HOME')  # off screen, as a real kill finds it
+    sleep(2)
+    pid = sh('pidof', es.APP_ID).strip().split()
+    dog_pid = sh('pidof', es.APP_ID + ':watchdog').strip().split()
+    # Both times from the DEVICE clock (logcat -v epoch is device time; the host's clock can differ). Any alert
+    # already posted before the kill would be a false alarm during a broadcast: recorded and failed.
+    pre = lab_logs(device)
+    killed_at = device_now(sh)
+    if kill == 'lmk':
+        # The closest to a low-memory kill this image allows for a foreground service: ask the system to kill the
+        # app's background processes. A foreground service is protected, so this usually does NOTHING; reported.
+        sh('am', 'kill', es.APP_ID)
+        sleep(3)
+        killed = sh('pidof', es.APP_ID).strip().split() != pid
+    else:
+        killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
+    sleep(ALERT_WAIT_S)
+    log = lab_logs(device)
+    dog_alive = bool(dog_pid) and sh('pidof', es.APP_ID + ':watchdog').strip().split() == dog_pid
+
+    def after(pattern):
+        t = epoch_of(log, pattern)
+        return round(t - killed_at, 1) if t is not None else None
+    result = dict(live_before_kill=live, kill=kill, killed=killed, clock='device',
+                  alert_before_kill=bool(re.search(r'LiveAlert.*posted by=', pre)),
+                  verdict=round_verdict(kill, live, killed), watchdog_pid_alive_after=dog_alive,
+                  watchdog_unbound_s=after(r'LiveAlert.*watchdog unbound'),
+                  watchdog_posted_s=after(r'LiveAlert.*posted by=watchdog'),
+                  sticky_posted_s=after(r'LiveAlert.*posted by=sticky-restart'),
+                  app_start_posted_s=after(r'LiveAlert.*posted by=app-start'),
+                  corrected=bool(re.search(r'LiveAlert.*corrected', log)),
+                  am_lines=[re.sub(r'^\s*\d+\.\d+\s+', '', l)[:200] for l in log.splitlines()
+                            if 'ActivityManager' in l and es.APP_ID in l][:12])
+    result['source'] = (lambda m: f'{m[1]}+{m[2]}' if m else 'unknown')(re.search(r'rig source video=(\w+) audio=(\w+)', before))
+    if not killed:
+        op('stop')
+        sleep(3)
+        result['missing_acks'] = acks
+        return result
+    if mode == 'late-tap':
+        op('age')
+        sleep(2)
+    sh('logcat', '-c')
+    # Lead (run 9e82f26c): tap the notification itself, so its own PendingIntent (ShellActivity with the resume
+    # action, the app's flags) is what runs, as when a person taps it. Not found in the shade: recorded and failed.
+    result['tap_via'] = tap_notification(sh, INTERRUPTED_TITLE, sleep)
+    if result['tap_via'] != 'notification':
+        sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)
+    sleep(12)
+    tap = lab_logs(device)
+    if mode == 'late-tap':
+        # Lead: the late tap opens the preview AND says the broadcast ended (not just "Not live"). Read BEFORE the
+        # status op: a lab op starts LiveLabActivity in its own task, which then is the resumed activity (run
+        # 9e82f26c reported LiveLabActivity for that reason, whatever the tap had opened).
+        result.update(tap_activity=resumed_activity(sh), tap_says=screen_says(device))
+    op('status')
+    status = lab_logs(device)
+    result.update(tap_resumed=sent_video(tap) > 0, tap_video=sent_video(tap),
+                  intent_after_tap='present' if 'intent=present' in status else 'absent')
+    op('stop')
+    sleep(3)
+    result['missing_acks'] = acks
+    return result
+
+
+LIVE_WAIT_S = 20
+ISO_KILL_AFTER_S = 25
+ISO_KILL_MAX_LOSS_S = 2.0
+
+
+ISO_HEADROOM_SIZE = '320x180'
+
+
+def iso_kill_verdict(recovered: list[dict], iso: dict | None, recorded_s: float) -> list[str]:
+    """The ISO after a SIGKILL mid-take (lead): exactly one take, published as RECOVERED, decodes strictly with
+    ordered pictures and no gap over 100 ms, and reaches to within ISO_KILL_MAX_LOSS_S of the kill."""
+    bad = []
+    if len(recovered) != 1:
+        bad.append(f'{len(recovered)} takes after the kill (want 1)')
+    elif recovered[0]['status'] != 'RECOVERED':
+        bad.append(f"take published as {recovered[0]['status']}, not RECOVERED")
+    if iso is None:
+        bad.append('no recovered file to inspect')
+    elif iso.get('error'):
+        bad.append(f"recovered file: {iso['error']}")
+    else:
+        for k in ('gaps_over_100ms', 'regressions', 'repeats', 'video_packet_order_violations'):
+            if iso.get(k):
+                bad.append(f'ISO {k}={iso[k]}')
+        bad += iso_sound_holes(iso)
+        span = (iso.get('picture_span_us_floor') or 0) / 1e6
+        if recorded_s - span > ISO_KILL_MAX_LOSS_S:
+            bad.append(f'kept {span:.1f} s of about {recorded_s:.1f} s recorded (max loss {ISO_KILL_MAX_LOSS_S} s)')
+    return bad
+
+
+def pull_raw_iso(device, match, logs: Path, name: str):
+    """A take that failed the app's check is kept as recorded: copy it into the uploaded logs (lead: upload the raw
+    ISO on failure) so the cause can be read from the bytes. Evidence only; never fails the round by itself."""
+    if not match or '..' in match.group(1):
+        return None
+    try:
+        data = device.checked('exec-out', 'run-as', es.APP_ID, 'cat', match.group(1), timeout=120)
+    except Exception as exc:  # noqa: BLE001 - evidence only
+        print(f'raw ISO pull failed: {type(exc).__name__}', file=sys.stderr)
+        return None
+    (logs / name).write_bytes(data)
+    print(f'raw ISO kept: {name} bytes={len(data)}', file=sys.stderr)
+    return len(data)
+
+
+def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep, iso_size: str | None = None) -> dict:
+    """#1070 (lead): an abrupt end may lose a few seconds of the ISO, never the take. Live with the rig ISO from the
+    lab (a normal app process: an instrumented one is force-stopped on death), SIGKILL about ISO_KILL_AFTER_S into
+    the take, then the lab's recover op opens the library (recovery runs first), pull the published file and
+    inspect it strictly. recorded_s is measured from the ISO's first log line to the kill (device clock)."""
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    sh('am', 'force-stop', es.APP_ID)
+    sh('run-as', es.APP_ID, 'rm', '-rf', 'no_backup/iso-clips')
+    sh('logcat', '-c')
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    acks = []
+    op = lambda name, *extra: lab_op(device, name, *extra, sleep=sleep) or acks.append(name)
+    leg = 'iso-headroom' if iso_size else 'iso-kill'
+    op('start', '--es', 'receiver', receiver.base(), '--es', 'iso', '1', '--es', 'source', RECEIVER_SOURCE,
+       '--es', 'token', receiver.token, '--es', 'pin', receiver.fingerprint, *(('--es', 'iso_size', iso_size) if iso_size else ()))
+    live = False
+    for _ in range(LIVE_WAIT_S // 2):
+        sleep(2)
+        if sent_video(lab_logs(device)) > 0:
+            live = True
+            break
+    if not live:
+        op('stop')
+        raise cc.fail('ISO kill: never went live' + (f' (lab ops not acknowledged: {", ".join(acks)})' if acks else ''))
+    began = device_now(sh)
+    sleep(ISO_KILL_AFTER_S)
+    pid = sh('pidof', es.APP_ID).strip().split()
+    pcm = iso_pcm(device.raw('shell', 'logcat', '-d', '-s', 'LiveRig:I', timeout=30).stdout.decode('utf-8', 'replace'))
+    killed_at = device_now(sh)
+    killed = bool(pid) and device.raw('shell', 'run-as', es.APP_ID, 'kill', '-9', pid[0], timeout=30).returncode == 0
+    sleep(3)
+    leg_logcat(device, leg + '-take', logs)
+    # The lab config would re-install the rig at the next start; the recover op only opens the library.
+    op('recover')
+    sleep(6)
+    log = lab_logs(device)
+    leg_logcat(device, leg, logs)
+    recovered = [dict(status=m[1], bytes=int(m[2]), path=m[3]) for m in
+                 re.finditer(r'op=recover clip status=(\w+) bytes=(\d+) path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log)]
+    op('stop')
+    pull_raw_iso(device, re.search(r'op=recover needs_repair bytes=\d+ path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log), logs,
+                 leg + '-raw.mp4')
+    iso = None
+    if recovered and '..' not in recovered[0]['path']:
+        data = device.checked('exec-out', 'run-as', es.APP_ID, 'cat', recovered[0]['path'], timeout=120)
+        clip = work / f'{leg}.mp4'
+        clip.write_bytes(data)
+        try:
+            iso = inspect_iso.inspect(clip, True, require_ordered_video=True)
+        except ValueError as exc:
+            iso = dict(error=str(exc))
+        iso['bytes'] = len(data)
+    # The take starts a moment after live begins; the ~2 s live wait above makes this an upper bound on loss.
+    recorded_s = round(killed_at - began, 1)
+    bad = ([] if killed else ['the kill could not be made']) + iso_kill_verdict(recovered, iso, recorded_s)
+    v = dict(killed=killed, recorded_s=recorded_s, recovered=[{k: r[k] for k in ('status', 'bytes')} for r in recovered],
+             iso=iso, iso_pcm=pcm, iso_size=iso_size or '1280x720', ok=not bad, failures=bad)
+    print(f'ISO {"headroom" if iso_size else "kill"}: ' + json.dumps(v), file=sys.stderr)
+    (logs / f'{leg}.json').write_text(json.dumps(v, indent=1))
+    # The headroom take is evidence for lead item 3 (CPU starvation), never a verdict: the limits stay on the 720p rounds.
+    if bad and not iso_size:
+        raise cc.fail('; '.join(bad))
+    return v
+
+
+# Lead (run 51890651300): one source's unexpected throw fails that source only. Each point is armed through the lab;
+# the media it does not belong to must keep counting, and its own medium must come back. 'iso' belongs to neither:
+# the take fails (kept as incomplete) and live continues untouched.
+FAULT_POINTS = (('iso', None), ('camera', 'video'), ('video-encoder', 'video'), ('mic', 'audio'), ('audio-encoder', 'audio'))
+FAULT_WINDOW_S = 10
+
+
+def sent_series(log: str) -> list[tuple[float, int, int]]:
+    """(device epoch s, video, audio) from the lab's "sent" lines (logcat -v epoch)."""
+    return [(float(m[1]), int(m[2]), int(m[3])) for m in
+            re.finditer(r'(\d+\.\d+)\s+\d+\s+\d+ I LiveLab\s*: sent video=(\d+) audio=(\d+)', log)]
+
+
+def fault_verdict(point: str, medium: str | None, series: list[tuple[float, int, int]], at: float, pid_before: str,
+                  pid_after: str, fault_logged: bool) -> list[str]:
+    """Pure. After the fault at device time [at]: same pid, the fault logged, every other medium counting at every
+    sample (no 2 s step without new units), and the faulted medium counting again over the window's last 4 s."""
+    bad = []
+    if not pid_before or pid_after != pid_before:
+        bad.append(f'{point}: app pid changed ({pid_before or "none"} -> {pid_after or "none"})')
+    if not fault_logged:
+        bad.append(f'{point}: no "source {point} failed" line (the fault never fired)')
+    before = [x for x in series if x[0] <= at]
+    after = [x for x in series if x[0] > at]
+    if not before or len(after) < 3:
+        return bad + [f'{point}: too few sent samples around the fault ({len(before)} before, {len(after)} after)']
+    chain = before[-1:] + after
+    for idx, name in ((1, 'video'), (2, 'audio')):
+        if name == medium:
+            # Back: counting again over the window's last two samples (4 s), not just more than before the fault.
+            if chain[-1][idx] <= chain[-3][idx]:
+                bad.append(f'{point}: {name} did not come back within {FAULT_WINDOW_S} s')
+            continue
+        stalls = [round(b[0] - chain[0][0], 1) for a, b in zip(chain, chain[1:]) if b[idx] <= a[idx]]
+        if stalls:
+            bad.append(f'{point}: {name} stopped counting at +{stalls[0]} s (it must keep going)')
+    return bad
+
+
+def fault_round(device, receiver, logs: Path, sleep=time.sleep) -> dict:
+    """Live from the lab with the real camera, mic and the rig ISO; each fault point armed in turn (FAULT_POINTS)."""
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    sh('am', 'force-stop', es.APP_ID)
+    sh('logcat', '-c')
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    acks = []
+    op = lambda name, *extra: lab_op(device, name, *extra, sleep=sleep) or acks.append(name)
+    op('start', '--es', 'receiver', receiver.base(), '--es', 'iso', '1', '--es', 'real', '1', '--es', 'source',
+       RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', receiver.fingerprint)
+    live = False
+    for _ in range(LIVE_WAIT_S // 2):
+        sleep(2)
+        if sent_video(lab_logs(device)) > 0:
+            live = True
+            break
+    points, bad = {}, []
+    if not live:
+        bad.append('never went live')
+    else:
+        sleep(4)
+        for point, medium in FAULT_POINTS:
+            pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+            at = device_now(sh)
+            op('fault', '--es', 'point', point)
+            sleep(FAULT_WINDOW_S)
+            text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveLab:I', 'LiveFault:W', timeout=30).stdout.decode('utf-8', 'replace')
+            fired = bool(re.search(r'LiveFault\s*: source ' + re.escape(point) + r' failed', text))
+            now_pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+            got = fault_verdict(point, medium, sent_series(text), at, pid, now_pid, fired)
+            points[point] = dict(ok=not got, failures=got)
+            bad += got
+            if now_pid != pid:
+                break
+    fatal = leg_logcat(device, 'faults', logs)
+    op('stop')
+    bad += [f'FATAL EXCEPTION: {f}' for f in fatal]
+    if acks:
+        bad.append('lab ops not acknowledged: ' + ', '.join(acks))
+    v = dict(points=points, ok=not bad, failures=bad)
+    print('faults: ' + json.dumps(v), file=sys.stderr)
+    (logs / 'faults.json').write_text(json.dumps(v, indent=1))
+    if bad:
+        raise cc.fail('; '.join(bad))
+    return v
+
+
+def round_verdict(kill: str, live: bool, killed: bool) -> str:
+    """'not tested' when the kill could not be made (lmk: a foreground service is not killable with `am kill` on this
+    image), so a report can never read it as passed. Otherwise require_kill decides."""
+    if kill == 'lmk' and live and not killed:
+        return 'not tested (the image could not kill a foreground service)'
+    return 'checked'
+
+
+def not_live_state(sh, log: str, kill: str) -> dict:
+    """Why the lab never sent: its own lines, the system's, and whether the process and service exist."""
+    own = [re.sub(r'^\s*\d+\.\d+\s+\d+\s+\d+\s+', '', l)[:200] for l in log.splitlines()
+           if re.search(r'LiveLab|LiveAlert', l) and not re.search(r'op=\w+ ack=', l)][-12:]  # acks are plumbing
+    am = [re.sub(r'^\s*\d+\.\d+\s+', '', l)[:200] for l in log.splitlines()
+          if 'ActivityManager' in l and es.APP_ID in l][:12]
+    services = sh('dumpsys', 'activity', 'services', es.APP_ID)
+    return dict(live_before_kill=False, kill=kill, killed=False, app_pid=sh('pidof', es.APP_ID).strip() or None,
+                lab_lines=[redact(l) for l in own], am_lines=am,
+                live_service_running='LiveService' in services,
+                foreground='isForeground=true' in services)
+
+
+def require_kill(rounds: dict) -> list[str]:
+    """The watchdog alone must alert within ALERT_MAX_S of a SIGKILL; a tap inside the window resumes, after it
+    does not. The lmk round is reported, not required (a foreground service is usually not killable that way)."""
+    if 'skipped' in rounds:
+        return []
+    bad = []
+    for mode, r in rounds.items():
+        if mode == 'lmk':
+            continue  # reported with its verdict ('not tested' unless a kill happened); never counted as passed
+        if not r['live_before_kill']:
+            bad.append(f'{mode}: the lab never went live (pid={r.get("app_pid")}, '
+                       f'service={r.get("live_service_running")}, lab={r.get("lab_lines")}, am={r.get("am_lines")})')
+            continue
+        if not r['killed']:
+            bad.append(f'{mode}: not killed while live (killed=False)')
+            continue
+        if r.get('alert_before_kill'):
+            bad.append(f'{mode}: an interrupted alert was posted while still live, before the kill (false alarm)')
+        if r['watchdog_posted_s'] is not None and r['watchdog_posted_s'] < 0:
+            bad.append(f'{mode}: watchdog alert {r["watchdog_posted_s"]}s before the kill on the device clock')
+        if r['watchdog_posted_s'] is None or r['watchdog_posted_s'] > ALERT_MAX_S:
+            bad.append(f'{mode}: watchdog did not alert within {ALERT_MAX_S}s (after={r["watchdog_posted_s"]}, '
+                       f'sticky={r["sticky_posted_s"]})')
+        if mode == 'sigkill' and r.get('tap_resumed') is not True:
+            bad.append(f'sigkill: tap within 5 min did not go live again ({r.get("tap_video")} video units)')
+        if mode == 'late-tap' and (r.get('tap_resumed') is not False or r.get('intent_after_tap') != 'absent'):
+            bad.append('late-tap: tap after 5 min must open the preview, not go live, and clear the intent')
+        if mode == 'late-tap' and r.get('killed'):
+            bad += late_tap_problems(r)
+    return bad
+
+
+ALERT_WAIT_S = 15
+ALERT_MAX_S = 5
+
+
+
+def exit_reason(dump: str) -> str | None:
+    """The newest ApplicationExitInfo reason of the app in `dumpsys activity exit-info` (e.g. SIGNALED)."""
+    m = re.search(r'reason=\d+ \(([A-Z_]+)\)', dump)
+    return m.group(1) if m else None
+
+
+RECV_MAX_GAP_S = 3  # outside the network loss, no event may silence the receiver for longer than this
+RECV_RECOVER_S = 30  # after the network returns, media must arrive again within this
+
+
+def require_receiver(rows: list[dict]) -> list[str]:
+    """The owner's rule, judged where it matters: at the receiver. Returns the failures. The network-off window is
+    the one gap allowed; at network-on, media must be back within RECV_RECOVER_S."""
+    bad = []
+    for r in rows:
+        if r['event'] == 'network-off' or r['event'].startswith('path-dead-'):
+            continue
+        if r['event'] == 'network-on' or r['event'].startswith('path-restored-'):
+            if r['still_silent_at_end'] or r['longest_gap_s'] > RECV_RECOVER_S:
+                bad.append(f"{r['event']}: media back only after {r['longest_gap_s']}s")
+        elif r['longest_gap_s'] > RECV_MAX_GAP_S or r['still_silent_at_end']:
+            bad.append(f"{r['event']}: receiver gap {r['longest_gap_s']}s")
+    return bad
+
+
+def run_background(device, fingerprint: str, logs: Path, run_instrument=None, events=None, sleep=time.sleep,
+                   receiver_text=lambda: '', receiver=None) -> dict:
+    """Start the live service publishing, then drive the device through the events while it runs."""
+    run_instrument = run_instrument or instrument
+    events = events if events is not None else bg_events()
+    # Android 14+ refuses a camera/microphone foreground service without the runtime grants, as on a phone where the
+    # user already allowed them. The test opens the launcher first (am instrument restarts the app process, so the
+    # script cannot), so the start comes from a visible app as after the user's tap.
+    for perm in ('CAMERA', 'RECORD_AUDIO', 'POST_NOTIFICATIONS'):
+        device.raw('shell', 'pm', 'grant', es.APP_ID,
+                   'android.permission.' + perm, timeout=30)
+    result: dict = {}
+    if receiver is not None:
+        fingerprint, receiver_text = receiver.fingerprint, receiver.text
+    worker = threading.Thread(target=lambda: result.setdefault(
+        'out', run_instrument(device, 'background', fingerprint, [], receiver) if receiver is not None
+        else run_instrument(device, 'background', fingerprint, [])), daemon=True)
+    began = time.monotonic()
+    worker.start()
+    done = []
+    for at, label, cmds in events:
+        sleep(max(0.0, at - (time.monotonic() - began)))
+        clk = clock_offset(lambda: device_now(lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')))
+        started_ms = int(time.time() * 1000)
+        codes = []
+        applied_ms = None
+        for cmd in cmds:
+            if cmd[0] == '__emu__':
+                r = device.raw('emu', *cmd[1:], timeout=30)
+            elif cmd[0].startswith('__host__:'):
+                r = host_run(['sudo', '-n', cmd[0].split(':', 1)[1], *cmd[1:]])
+            elif cmd[0] == '__tasks__':
+                listing = device.raw('shell', 'am', 'stack', 'list', timeout=30).stdout.decode('utf-8', 'replace')
+                ids = app_task_ids(listing)
+                r = subprocess.CompletedProcess([], 0 if ids else 1)
+                for task in ids:
+                    # `am stack remove` takes a root task id on API 30+; `am task remove` is the per-task form.
+                    r = device.raw('shell', 'am', 'task', 'remove', task, timeout=30)
+                    if r.returncode != 0:
+                        r = device.raw('shell', 'am', 'stack', 'remove', task, timeout=30)
+            else:
+                r = device.raw('shell', *cmd, timeout=30)
+            codes.append(r.returncode)
+            if applied_ms is None:
+                applied_ms = int(time.time() * 1000)
+        # applied_ms: the first command has returned (for a path cut, the IPv4 rule is in place by then). Evidence only
+        # (run 775f24d0, path-dead-20 at 2022 ms): the rule lands somewhere between started_ms and applied_ms, so the
+        # verdict stays on started_ms, the stricter clock; ms_after_applied shows how much of it was the host.
+        done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000), started_ms=started_ms,
+                         applied_ms=applied_ms or started_ms, **clk))
+        print(f'background event t={at}s {label} exit={codes} offset_ms={clk["offset_ms"]} '
+              f'clock_error_ms={clk["clock_error_ms"]}', file=sys.stderr)
+    worker.join(timeout=bg_seconds(events) + 240)
+    leg_log(device, 'background', logs)
+    out = result.get('out', '')
+    (logs / 'background-instrumentation.log').write_text(redact(out))
+    verdict = bg_verdict(out, events, NET_LOSS_S)
+    verdict['events'] = done
+    verdict['state_change'] = state_changes(out, done)
+    verdict['path_cuts'] = path_cuts(out, done)
+    for row in verdict['path_cuts']:
+        print('path cut ' + ' '.join(f'{k}={v}' for k, v in row.items()), file=sys.stderr)
+    for row in verdict['state_change']:
+        print('state change ' + ' '.join(f'{k}={v}' for k, v in row.items()), file=sys.stderr)
+    # Receiver evidence: per-second media as received, when the receiver prints it (moq-ingest RECV-SECOND). The
+    # pinned probe does not; then the verdict above rests on sender counters only, and says so.
+    recv = receiver_seconds(receiver_text())
+    verdict['evidence'] = 'real moq-ingest receiver (RECV-SECOND)' if receiver is not None else 'probe: sender counters'
+    verdict['receiver'] = event_gaps(recv, done) if recv else 'none: receiver prints no per-second lines'
+    for row in verdict['receiver'] if recv else []:
+        w = row['worst'] or {}
+        print(f"receiver {row['event']}: longest_gap_s={row['longest_gap_s']} recovered_after_s={row['recovered_after_s']}"
+              f" video_low_s={row['video_low_s']}/{row['video_nominal']}fps audio_low_s={row['audio_low_s']}"
+              f" worst=+{w.get('at_s')}s:v{w.get('video')}/a{w.get('audio')} steady_after_s={row['steady_after_s']}"
+              f"{' STILL SILENT' if row['still_silent_at_end'] else ''}", file=sys.stderr)
+    verdict['process_kill'] = kill_and_check_resume_offer(device, fingerprint, receiver=receiver)
+    verdict['promise'] = promise_round(device, fingerprint, receiver)
+    print('foreground promise: ' + json.dumps(verdict['promise']), file=sys.stderr)
+    for mode, r in verdict['process_kill'].items():
+        print(f'process kill {mode}: ' + (' '.join(f'{k}={v}' for k, v in r.items() if k != 'am_lines')
+                                          if isinstance(r, dict) else str(r)), file=sys.stderr)
+        for line in (r.get('am_lines', []) if isinstance(r, dict) else []):
+            print(f'process kill {mode} am: {line}', file=sys.stderr)
+    if receiver is not None:
+        verdict['delivery'] = delivery(out, receiver_text(), done, NET_LOSS_S, offset_ms=median_offset(done))
+        d = verdict['delivery']
+        print('delivery (outside the network cut, received = decoded at the receiver, not heard): ' +
+              ' '.join(f'{k}={v}' for k, v in d.items()), file=sys.stderr)
+    kill_bad = require_kill(verdict['process_kill'])
+    kill_bad += promise_problems(verdict['promise'])
+    kill_bad += [p for p in (clock_problem(e) for e in done) if p]
+    kill_bad += [f"{r['event']}: " + (r['why'] if r.get('why') else f"live screen left Sending after {r['ms']} ms (max {STATE_CHANGE_MAX_MS})")
+                 for r in verdict['state_change'] if not r['ok']]
+    kill_bad += [f"{r['cut_s']} s dead path: not ridden out on the same connection ({r})"
+                 for r in verdict['path_cuts'] if r.get('same_connection') is False]
+    receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
+                                                                       if receiver is not None else [])
+    d = verdict.get('delivery')
+    if d is not None and (not d.get('judged') or not d.get('audio_ok')):
+        receiver_bad.append(f"audio delivery {d.get('audio_received')}/{d.get('audio_sent')} = {d.get('audio_ratio')} "
+                            f"(min {DELIVERY_MIN}), skipped {d.get('skipped')}, edge seconds {d.get('edge_seconds')} (max {DELIVERY_EDGE_MAX_S})"
+                            if d.get('judged') else
+                            f"audio delivery not judged: {d.get('why')}")
+    if receiver_bad:
+        raise cc.fail('background leg at the receiver: ' + '; '.join(receiver_bad))
+    if kill_bad:
+        raise cc.fail('process kill: ' + '; '.join(kill_bad))
+    if verdict['silent_seconds'] or not verdict['recovered']:
+        raise cc.fail(f'background leg: media stopped outside the network loss: {verdict["silent_seconds"][:20]} '
+                      f'recovered={verdict["recovered"]}')
+    inst = instrument_result(out, BG_METHODS['background'])
+    if inst:
+        raise cc.fail('background leg instrumentation: ' + '; '.join(inst))
+    return verdict
+
+
+def leg_log(device, name: str, logs: Path) -> list[str]:
+    """Per-leg logcat (then cleared for the next leg); never raises: a fake device in tests has no logcat."""
+    try:
+        return leg_logcat(device, name, logs)
+    except Exception as exc:
+        print(f'logcat [{name}]: {type(exc).__name__}', file=sys.stderr)
+        return []
+
+
+def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settle: float = 2.0, background=None,
+             renew_refill: Path | None = None) -> tuple:
+    """Play then publish on one booted device. Publish runs whatever play did, and both results are reported;
+    any failure fails the run. `start()` starts the probe (fresh tickets) and returns (fingerprint, tickets)."""
+    run_instrument = run_instrument or instrument
+    failures, play, publish, summary = [], None, None, None
+    fingerprint, tickets = start()
+    play_out = run_instrument(device, 'play', fingerprint, tickets[:6])
+    leg_log(device, 'play', logs)
+    (logs / 'play-instrumentation.log').write_text(redact(play_out))
+    print('play stages:', stages(play_out, 'moq_play_stage'), file=sys.stderr)
+    for line in diagnostics(play_out):
+        print(line, file=sys.stderr)
+    try:
+        play = parse_status(play_out, 'moq_play', TEST_METHODS['play'])
+    except es.Fail as exc:
+        failures.append(f'play: {exc}')
+    # Renewal: >= 3 minutes on tickets minted seconds before each acquire, with the fault windows (lead, #1070).
+    renew_out = ''
+    if renew_refill is not None:
+        with RefillForwarder(device, renew_refill):
+            renew_out = run_instrument(device, 'renew', fingerprint, [])
+        leg_log(device, 'renew', logs)
+        (logs / 'renew-instrumentation.log').write_text(redact(renew_out))
+        for line in re.findall(r'moq_renew[a-z_]*=[^\r\n]*', renew_out):
+            print('renew: ' + line, file=sys.stderr)
+        try:
+            renew = parse_status(renew_out, 'moq_renew', TEST_METHODS['renew'])
+        except es.Fail as exc:
+            renew = None
+            failures.append(f'renew: {exc}')
+    # Publish needs no ticket (`probe-publish=1`), so the same probe serves it even after a long play leg.
+    publish_out = run_instrument(device, 'publish', fingerprint, [])
+    leg_log(device, 'publish', logs)
+    (logs / 'publish-instrumentation.log').write_text(redact(publish_out))
+    print('publish stages:', stages(publish_out, 'moq_publish_stage'), file=sys.stderr)
+    try:
+        publish = parse_status(publish_out, 'moq_publish', TEST_METHODS['publish'])
+    except es.Fail as exc:
+        failures.append(f'publish: {exc}')
+    time.sleep(settle)
+    try:
+        summary = parse_summary(probe.text())
+        require_publish(summary)
+    except es.Fail as exc:
+        failures.append(f'probe: {exc}')
+    bg = None
+    if background is not None:
+        try:
+            bg = background(fingerprint)
+        except es.Fail as exc:
+            failures.append(f'background: {exc}')
+    print('results:', json.dumps(dict(play=play, publish=publish, renew=renew if renew_refill is not None else None,
+                                      probe_summary=summary, background=bg,
+                                      failures=failures)), file=sys.stderr)
+    if failures:
+        raise cc.fail('; '.join(failures))
+    return play, publish, summary
+
+
+def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None = None) -> dict:
+    sdk = Path(os.environ['ANDROID_HOME'])
+    if not all(cs.port_free(port) for port in (5037, cs.ADB_PORT, *cs.CONSOLE_PORTS)):
+        raise cc.fail('refusing to use an existing adb server or emulator')
+    h264, aac = media(work)
+    os.environ['ANDROID_AVD_HOME'] = str(work / 'avd')
+    (work / 'avd').mkdir()
+    subprocess.run([str(sdk / 'cmdline-tools/latest/bin/avdmanager'), 'create', 'avd', '-n', AVD,
+                    '-k', iso.PROFILE['image'], '-d', iso.PROFILE['device']], input='no\n', text=True, timeout=120, check=True)
+    device = cs.OwnedDevice(sdk)
+    server = emulator = None
+    probe = Probe()
+    receiver = Receiver(receiver_binary) if receiver_binary is not None else None
+    try:
+        server = cs.start_adb_server(device.adb, work / 'adb-server.log')
+        emulator = subprocess.Popen(
+            [str(sdk / 'emulator/emulator'), '-avd', AVD, '-port', str(cc.PORT), '-accel', 'on',
+             '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-no-metrics', '-gpu', 'swiftshader_indirect',
+             # The emulated back camera (a moving 3D scene): the live screen's preview and the sending
+             # screenshots show a real camera picture (run 51835974190 had none, so real=1 never sent).
+             '-camera-back', 'emulated', '-camera-front', 'none'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True, env=cs.owned_env())
+        cc.wait_for_boot(device, emulator)
+        iso.verify_device(device)
+        app = iso.debug_profile(sdk)
+        cs.install(device, cs.DEBUG_APK, app['debug_sha256'])
+        if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
+            raise cc.fail('instrumentation install failed')
+        device.shell('logcat', '-c')
+        # Lead (run 51926574209): a failed screen-open check stopped the run before any media leg, so 20 minutes gave
+        # no evidence. It is recorded, the legs run, and the run still fails at the end.
+        screens_failed = None
+        try:
+            open_every_screen(device, logs)
+        except es.Fail as exc:
+            screens_failed = exc
+            print(f'screen open check FAILED (carrying on to the media legs): {exc}', file=sys.stderr)
+        device.shell('logcat', '-c')
+        try:
+            legs = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs,
+                                          background=lambda fp: run_background_with(device, fp, logs, probe, receiver, work),
+                                          renew_refill=work / 'tickets.txt.refill')
+        except es.Fail as exc:
+            if screens_failed is not None:
+                raise cc.fail(f'{screens_failed}; {exc}') from exc
+            raise
+        if screens_failed is not None:
+            raise screens_failed
+        play, publish, summary = legs
+        dumps = sorted((work / 'dump').iterdir())
+        video = [p for p in dumps if p.suffix == '.h264']
+        audio = [p for p in dumps if p.suffix == '.aac']
+        if len(video) != 1 or len(audio) != 1:
+            raise cc.fail('expected one video and one audio dump')
+        decoded = dict(video_frames=ffprobe_frames(video[0], 'v:0'), audio_frames=ffprobe_frames(audio[0], 'a:0'))
+        if decoded['video_frames'] < 150 or decoded['audio_frames'] < 300:
+            raise cc.fail('ffprobe could not decode enough of the published media')
+        return dict(play=play, publish=publish, probe_summary=summary, ffprobe=decoded, **app,
+                    test_sha256=hashlib.sha256(cs.TEST_APK.read_bytes()).hexdigest(),
+                    image=iso.PROFILE['image'], test_class=TEST_CLASS, probe_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                    limits='API 36 x86_64 emulator to a probe on the same runner over the emulator NAT (10.0.2.2, UDP). '
+                           'Synthetic media; no camera, microphone, account, production engine, cellular or physical device.')
+    finally:
+        # Redacted diagnostics, kept whatever the outcome (uploaded by the workflow, also on failure).
+        text = probe.text()
+        if text:
+            (logs / 'probe.log').write_text(redact(text))
+            print(redact(text)[-4000:], file=sys.stderr)
+        if emulator is not None:
+            try:
+                cat = redact(device.shell('logcat', '-d', '-t', '4000', '*:W', 'TestRunner:*', 'MoqProbe:*',
+                                          'MediaCodec:*', 'CCodec:*', 'CCodecBufferChannel:*', 'Codec2Client:*',
+                                          'C2*:*', 'BufferQueueProducer:*', 'BufferQueueConsumer:*', 'ImageReader_JNI:*'))
+                (logs / 'logcat.log').write_text(cat)
+            except Exception:
+                pass
+        if receiver is not None:
+            rtext = receiver.text()
+            if rtext:
+                (logs / 'receiver.log').write_text(redact(rtext).replace(receiver.token, '<redacted>'))
+            receiver.stop()
+        cs.stop_owned(emulator, server)
+        probe.stop()
+
+
+# Combined round (lead, #1070): sending + return playing + ISO recording at once, with a 15 s network cut.
+COMBINED_S = 150
+COMBINED_CUT_AT_S, COMBINED_CUT_S = 60, 15
+
+
+# Lead (run 9e82f26c): the combined ISO had a 171 ms hole in the SOUND, yet audio_coverage_ok was true. That check
+# (inspect_iso, shared with the capture jobs) only bounds the TOTAL uncovered audio, at min(0.5 s, span / 2). A hole
+# inside the recording is judged here on its own: no internal gap over ISO_AUDIO_HOLE_MAX_US (about one AAC frame at
+# 48 kHz). The lead-in before the first sample (camera and mic start apart) is reported, not judged here.
+ISO_AUDIO_HOLE_MAX_US = 25_000
+
+
+def iso_sound_holes(iso: dict) -> list[str]:
+    """Pure: an ISO's internal sound holes over ISO_AUDIO_HOLE_MAX_US."""
+    worst, lead = iso.get('max_audio_gap_us_ceil'), iso.get('leading_audio_gap_us_ceil') or 0
+    if worst is None or iso.get('audio_gap_count') in (None, 0):
+        return []
+    # The worst gap may be the lead-in; then it says nothing about a hole inside.
+    if worst == lead:
+        return []
+    if worst > ISO_AUDIO_HOLE_MAX_US:
+        return [f'ISO sound hole {worst / 1000:.0f} ms (max {ISO_AUDIO_HOLE_MAX_US // 1000} ms; '
+                f'{iso["audio_gap_count"]} gaps, {iso.get("uncovered_audio_us")} us uncovered)']
+    return []
+
+
+def combined_events() -> list:
+    return [(COMBINED_CUT_AT_S, 'network-off', [['cmd', 'connectivity', 'airplane-mode', 'enable']]),
+            (COMBINED_CUT_AT_S + COMBINED_CUT_S, 'network-on', [['cmd', 'connectivity', 'airplane-mode', 'disable']])]
+
+
+def combined_ticks(out: str) -> list[dict]:
+    rows = []
+    for m in re.finditer(r'moq_combined_tick=([^\r\n]*)', out):
+        rows.append({k: v for k, v in (f.split('=', 1) for f in m.group(1).split(',') if '=' in f)})
+    return rows
+
+
+def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv_rows) -> dict:
+    """Pure. Return playing and ISO recording through the cut, judged from the per-second ticks around the event
+    wall clock; the ISO file must be frame-complete (no >100 ms picture gap, no regression, strict decode)."""
+    ticks = combined_ticks(out)
+    # Ticks carry the device clock; events the host's, converted with each event's measured offset.
+    off = next((dev_ms(e) for e in events if e['event'] == 'network-off'), None)
+    on = next((dev_ms(e) for e in events if e['event'] == 'network-on'), None)
+    bad = [p for p in (clock_problem(e) for e in events) if p]
+    def window(t):
+        ms = int(t.get('unix_ms', 0))
+        return 'before' if off is None or ms < off else 'cut' if on is None or ms < on else 'after'
+    by = {'before': [], 'cut': [], 'after': []}
+    for t in ticks:
+        by[window(t)].append(t)
+    after = by['after']
+    # Recovery: the first second after network-on with sent video and return audio again.
+    sent_back = next((i for i, t in enumerate(after) if int(t.get('video', 0)) > 0), None)
+    return_back = next((i for i, t in enumerate(after) if int(t.get('return_frames', 0)) > 0), None)
+    iso_on = [t.get('iso') == 'true' for t in ticks if t.get('iso') is not None]
+    if not ticks:
+        bad.append('no ticks')
+    if any(not x for x in iso_on[3:]):
+        bad.append('ISO not recording for a whole second after start')
+    if not by['before'] or not any(int(t.get('return_frames', 0)) > 0 for t in by['before']):
+        bad.append('return never played before the cut')
+    if sent_back is None:
+        bad.append('sending never resumed after the cut')
+    if return_back is None:
+        bad.append('return never resumed after the cut')
+    if iso_result is None:
+        bad.append('no ISO file')
+    else:
+        for k in ('gaps_over_100ms', 'regressions', 'repeats'):
+            if iso_result.get(k):
+                bad.append(f'ISO {k}={iso_result[k]}')
+        if iso_result.get('video_packet_order_violations'):
+            bad.append(f"ISO packet order violations={iso_result['video_packet_order_violations']}")
+        if iso_result.get('audio_coverage_ok') is False:
+            bad.append('ISO audio coverage')
+        bad += iso_sound_holes(iso_result)
+    return dict(ticks=len(ticks), cut_ticks=len(by['cut']), send_back_after_s=sent_back, return_back_after_s=return_back,
+                iso=iso_result, receiver=recv_rows, ok=not bad, failures=bad)
+
+
+def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Path, run_instrument=None,
+                 play_fingerprint: str = '') -> dict:
+    """Probe-based (the return is the probe's stream, not an engine mix-minus): the real receiver takes the send."""
+    run_instrument = run_instrument or instrument
+    for perm in ('CAMERA', 'RECORD_AUDIO', 'POST_NOTIFICATIONS'):
+        device.raw('shell', 'pm', 'grant', es.APP_ID, 'android.permission.' + perm, timeout=30)
+    result: dict = {}
+    with RefillForwarder(device, probe_port_refill):
+        worker = threading.Thread(target=lambda: result.setdefault(
+            'out', run_instrument(device, 'combined', receiver.fingerprint, [], receiver,
+                                  play_fingerprint=play_fingerprint)), daemon=True)
+        began = time.monotonic()
+        worker.start()
+        done = []
+        for at, label, cmds in combined_events():
+            time.sleep(max(0.0, at - (time.monotonic() - began)))
+            clk = clock_offset(lambda: device_now(lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')))
+            codes = [device.raw('shell', *c, timeout=30).returncode for c in cmds]
+            done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000), **clk))
+        worker.join(timeout=COMBINED_S + 240)
+    leg_log(device, 'combined', logs)
+    out = result.get('out', '')
+    (logs / 'combined-instrumentation.log').write_text(redact(out))
+    iso_result = None
+    m = re.search(r'moq_combined_iso=path=([A-Za-z0-9_./-]+\.mp4),bytes=(\d+)', out)
+    if m and '..' not in m.group(1):
+        data = device.checked('exec-out', 'run-as', es.APP_ID, 'cat', m.group(1), timeout=120)
+        clip = work / 'combined-iso.mp4'
+        clip.write_bytes(data)
+        try:
+            iso_result = inspect_iso.inspect(clip, True, require_ordered_video=True)
+        except ValueError as exc:
+            iso_result = dict(error=str(exc), gaps_over_100ms=None)
+            iso_result['regressions'] = 'strict decode failed'
+        iso_result['bytes'] = len(data)
+    pull_raw_iso(device, re.search(r'moq_combined_iso_raw=path=([A-Za-z0-9_./-]+\.mp4)', out), logs, 'combined-iso-raw.mp4')
+    recv = receiver_seconds(receiver.text())
+    rows = event_gaps(recv, [d for d in done if d['event'] == 'network-off'], window_s=60) if recv else None
+    v = combined_verdict(out, done, iso_result, rows)
+    v['return'] = (re.search(r'moq_combined_return=([^\r\n]*)', out) or [None, None])[1]
+    # Item 8 (lead): frames the camera offered the ISO vs frames its encoder refused vs samples written, last tick.
+    v['iso_frames'] = next((r['iso_frames'] for r in reversed(combined_ticks(out)) if r.get('iso_frames', 'none') != 'none'), None)
+    print('combined: ' + json.dumps({k: v[k] for k in v if k != 'iso'}), file=sys.stderr)
+    print('combined iso: ' + json.dumps(iso_result), file=sys.stderr)
+    (logs / 'combined.json').write_text(json.dumps(v, indent=1, default=str))
+    inst = instrument_result(out, BG_METHODS['combined'])
+    if not v['ok'] or inst:
+        raise cc.fail('combined round: ' + '; '.join(v['failures'] + inst))
+    return v
+
+
+def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dict:
+    """The background leg against the real receiver when one is built, else against the probe. The live-screen
+    screenshots run first and on their own (lead: one failing leg must never hide them); evidence only."""
+    if receiver is None:
+        return run_background(device, fingerprint, logs, receiver_text=probe.text)
+    receiver.start(work)
+    shots = screens_first(device, receiver, logs)
+    # The combined round runs whatever the background leg does, and both are reported.
+    failures, bg = [], None
+    if shots.get('failed'):
+        failures.append('live screens: ' + ' | '.join(shots['failed']))
+    try:
+        bg = run_background(device, fingerprint, logs, receiver=receiver)
+    except es.Fail as exc:
+        failures.append(f'background: {exc}')
+    try:
+        bg = dict(bg or {}, combined=run_combined(device, receiver, logs, work / 'tickets.txt.refill', work,
+                                                  play_fingerprint=fingerprint))
+    except es.Fail as exc:
+        failures.append(f'combined: {exc}')
+    try:
+        bg = dict(bg or {}, iso_kill=iso_kill_round(device, receiver, logs, work))
+    except es.Fail as exc:
+        failures.append(f'ISO kill: {exc}')
+    try:
+        # Lead item 3: the same take at a small size. Sound holes and iso_encode gone here, present at 720p:
+        # the software encoder starved the CPU. Reported only.
+        bg = dict(bg or {}, iso_headroom=iso_kill_round(device, receiver, logs, work, iso_size=ISO_HEADROOM_SIZE))
+    except es.Fail as exc:
+        print(f'ISO headroom (reported only): {exc}', file=sys.stderr)
+    try:
+        bg = dict(bg or {}, faults=fault_round(device, receiver, logs))
+    except es.Fail as exc:
+        failures.append(f'faults: {exc}')
+    if failures:
+        raise cc.fail('; '.join(failures))
+    return bg
+
+
+def screens_first(device, receiver, logs: Path) -> dict:
+    """The design-gate screenshots, independent of every verdict: any error is recorded, never raised."""
+    for perm in ('CAMERA', 'RECORD_AUDIO', 'POST_NOTIFICATIONS'):
+        device.raw('shell', 'pm', 'grant', es.APP_ID, 'android.permission.' + perm, timeout=30)
+    try:
+        shots = live_screens(device, receiver.fingerprint, receiver, logs / 'screens')
+    except Exception as exc:
+        shots = dict(error=type(exc).__name__)
+    print('live screens: ' + json.dumps(shots), file=sys.stderr)
+    (logs / 'screens.json').write_text(json.dumps(shots, indent=1))
+    failed = screens_failed(shots) + real_source_failed(shots)
+    for f in failed:
+        print('live screens FAILED: ' + f, file=sys.stderr)
+    shots['failed'] = failed
+    return shots
+
+
+def screens_failed(shots: dict) -> list[str]:
+    """Pure: the screenshot states that fail the run (a crash, an ANR, another app on top, a restarted process)."""
+    bad = [f"{n}: {'; '.join(v.get('why') or [])}" for n, v in shots.items()
+           if isinstance(v, dict) and v.get('state') == 'FAILED']
+    if shots.get('error'):
+        bad.append(f"screens leg raised {shots['error']}")
+    if shots.get('fatal'):
+        bad.append('FATAL EXCEPTION: ' + shots['fatal'][0])
+    if shots.get('missing_acks'):
+        bad.append('lab ops not acknowledged: ' + ', '.join(shots['missing_acks']))
+    return bad
+
+
+def run(binary: Path, out: Path, receiver_binary: Path | None = None) -> None:
+    head = os.environ.get('HEAD_SHA', '')
+    if os.environ.get('GITHUB_ACTIONS') != 'true' or not re.fullmatch('[0-9a-f]{40}', head):
+        raise cc.fail('requires GitHub Actions and an exact head')
+    logs = out / 'logs'
+    logs.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='conspect-moq-') as work:
+        result = collect(binary, Path(work), logs, receiver_binary)
+    evidence = out / 'evidence'
+    evidence.mkdir(parents=True)
+    record = dict(head_sha=head, mode='moq-probe', **result)
+    (evidence / 'provenance.json').write_text(json.dumps(record, indent=2) + '\n')
+    print(json.dumps(record))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) not in (3, 4):
+        sys.exit('usage: ci_moq_probe.py <probe-binary> <out-dir> [moq-ingest-receiver-binary]')
+    run(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) == 4 else None)

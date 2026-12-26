@@ -9,6 +9,13 @@ orgJson = "20240303"
 androidxTestExt = "1.2.1"
 androidxTestRunner = "1.6.2"
 androidxMedia = "1.7.0"
+# moq-ffi 0.4.27 / moq 0.5.3 ship Kotlin 2.4 metadata: the bundled KGP 2.2.10 cannot read it (#1070).
+kotlin = "2.4.20"
+moq = "0.5.3"
+moqFfi = "0.4.27"
+jna = "5.19.1"
+coroutines = "1.11.0"
+browser = "1.9.0"
 
 [libraries]
 media3-exoplayer = { module = "androidx.media3:media3-exoplayer", version.ref = "media3" }
@@ -19,6 +26,13 @@ androidx-media = { module = "androidx.media:media", version.ref = "androidxMedia
 media3-ui = { module = "androidx.media3:media3-ui", version.ref = "media3" }
 play-services-cast-tv = { module = "com.google.android.gms:play-services-cast-tv", version.ref = "castTv" }
 srtdroid-core = { module = "io.github.thibaultbee.srtdroid:srtdroid-core", version.ref = "srtdroid" }
+moq = { module = "dev.moq:moq-android", version.ref = "moq" }
+moq-ffi = { module = "dev.moq:moq-ffi-android", version.ref = "moqFfi" }
+jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
+kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
+androidx-browser = { module = "androidx.browser:browser", version.ref = "browser" }
+kotlin-gradle-plugin = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
 junit = { module = "junit:junit", version.ref = "junit" }
 robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
 org-json = { module = "org.json:json", version.ref = "orgJson" }

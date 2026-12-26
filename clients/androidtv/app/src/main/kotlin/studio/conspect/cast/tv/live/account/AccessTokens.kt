@@ -1,0 +1,122 @@
+package studio.conspect.cast.tv.live.account
+
+import org.json.JSONObject
+import studio.conspect.cast.tv.live.session.EngineHttp
+
+/**
+ * The account's access token for background work (#1070): a session renewal after an hour offline, an engine restart,
+ * or any SESSION hold runs with no person present, so an expired access token is refreshed here with the stored
+ * refresh token, never by asking the user.
+ *
+ * - A valid cached token is returned as is (60 s skew).
+ * - Expired: one refresh_token grant. A rotated refresh token is stored; a missing one keeps the old.
+ * - invalid_grant (400/401 with that error): [ConnectedPublish.AccessResult.RefreshRefused]. Only a notice ("Sign in
+ *   again"); the supervisor keeps retrying the engine and nothing sending stops.
+ * - Network or 5xx: Unreachable; the supervisor backs off and asks again.
+ * - Signed out (no refresh token): RefreshRefused.
+ * - Rotation: the new refresh token is written to the store BEFORE the new access token is used or returned, so a
+ *   process death right after the response cannot leave only a dead token on disk. If the write fails the token is
+ *   kept in memory and the write is retried on the next call.
+ * - A lost response (the server may have rotated, we never saw it): Unreachable, the stored token is untouched and
+ *   tried again. If the server already retired it, that retry is invalid_grant → sign in again; avoiding that needs a
+ *   reuse grace window on the auth server (noted on #1070), not something the client can repair.
+ * One refresh at a time across the screen and the service: they share [shared] (one process; the :watchdog process
+ * never refreshes). Thread-safe.
+ */
+internal class AccessTokens(
+    private val http: EngineHttp,
+    private val store: TokenStore,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val tokenUrl: String = OAuthConfig.TOKEN,
+    private val revokeUrl: String = OAuthConfig.REVOKE,
+) {
+    @Volatile private var cached: Tokens? = null
+
+    /**
+     * After an interactive sign-in: a new chain. Switch to the new tokens, store them, and only then revoke the old
+     * refresh token — best effort and exactly once, never retried: until web#882 ships, revoking an already revoked
+     * token signs the person out of the whole family. Not revoked when the new ones could not be stored (the old
+     * one may still be the only token on disk). Network: call off the main thread.
+     */
+    @Synchronized fun signedIn(t: Tokens) {
+        val old = cached?.refresh ?: store.loadRefresh()
+        cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()); unsaved = true; saveIfNeeded()
+        if (old != null && old != t.refresh && !unsaved) {
+            runCatching { http.call("POST", revokeUrl, null, revokeForm(old), "application/x-www-form-urlencoded") }
+        }
+    }
+
+    /** Days left before the server refuses this sign-in chain, for the in-app warning; null when signed out. */
+    @Synchronized fun chain(): ChainAge.Status? =
+        (cached?.firstAuthMs ?: store.loadFirstAuthMs())?.let { ChainAge.status(it, nowMs()) }
+
+    /** Tests: a session whose store write already failed. */
+    @Synchronized internal fun signedInWithoutStore(t: Tokens) { cached = t }
+
+    /** A rotated refresh token not yet on disk. */
+    private var unsaved = false
+
+    private fun saveIfNeeded() {
+        val t = cached ?: return
+        if (unsaved && runCatching { store.save(t) }.isSuccess) unsaved = false
+    }
+
+    /**
+     * The access token, refreshed only now that it is needed (no timer refreshes). [linkBad]: the network is known to
+     * be failing; a token that still works (inside the 60 s early-refresh skew but not expired) is used as is rather
+     * than risk a refresh whose reply is lost (web#882: a replayed refresh token revokes the whole family).
+     */
+    @Synchronized fun get(linkBad: Boolean = false): ConnectedPublish.AccessResult {
+        saveIfNeeded()
+        cached?.takeIf { it.accessValid(nowMs()) || (linkBad && it.accessValid(nowMs(), skewMs = 0)) }
+            ?.let { return ConnectedPublish.AccessResult.Token(it.access) }
+        val refresh = cached?.refresh ?: store.loadRefresh() ?: return ConnectedPublish.AccessResult.RefreshRefused
+        val r = runCatching {
+            http.call("POST", tokenUrl, null, refreshForm(refresh), "application/x-www-form-urlencoded")
+        }.getOrElse { return ConnectedPublish.AccessResult.Unreachable }
+        if (r.status == 200 && r.body != null) {
+            val first = cached?.firstAuthMs ?: store.loadFirstAuthMs()
+            val t = runCatching { Tokens.fromTokenResponse(r.body, nowMs(), refresh).withFirstAuth(first) }
+                .getOrElse { return ConnectedPublish.AccessResult.Unreachable }
+            cached = t
+            unsaved = t.refresh != refresh
+            saveIfNeeded()
+            return ConnectedPublish.AccessResult.Token(t.access)
+        }
+        val error = r.body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }
+        return if ((r.status == 400 || r.status == 401) && error == "invalid_grant") {
+            cached = null
+            ConnectedPublish.AccessResult.RefreshRefused
+        } else ConnectedPublish.AccessResult.Unreachable
+    }
+}
+
+/** The process's one [AccessTokens] (screen and service share it, so only one refresh runs at a time). */
+internal object AccountSession {
+    @Volatile private var instance: AccessTokens? = null
+    @Synchronized fun shared(make: () -> AccessTokens): AccessTokens = instance ?: make().also { instance = it }
+}
+
+/**
+ * The server ends a sign-in chain 30 days after its first authentication. The app warns in the last [WARN_DAYS] days
+ * and at Go live when [NEAR_DAYS] or fewer remain; it never stops a running broadcast for it (a refused refresh after
+ * that is the ordinary sign-in alert).
+ */
+internal object ChainAge {
+    const val LIMIT_DAYS = 30L; const val WARN_DAYS = 5L; const val NEAR_DAYS = 2L
+    private const val DAY = 86_400_000L
+
+    data class Status(val daysLeft: Long, val warn: Boolean, val nearForGoLive: Boolean) {
+        /** The in-app line, or null when there is nothing to say. */
+        val text: String? get() = when {
+            daysLeft <= 0 -> "Sign in again to keep connecting to the studio."
+            warn -> "Sign in again within ${daysLeft} day${if (daysLeft == 1L) "" else "s"} to keep connecting to the studio."
+            else -> null
+        }
+    }
+
+    fun status(firstAuthMs: Long, nowMs: Long): Status {
+        val left = ((firstAuthMs + LIMIT_DAYS * DAY) - nowMs).let { if (it <= 0) 0 else (it + DAY - 1) / DAY }
+        return Status(left, left <= WARN_DAYS, left <= NEAR_DAYS)
+    }
+}

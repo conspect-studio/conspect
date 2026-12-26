@@ -27,8 +27,11 @@ class OfflineEntryTest {
             Intent().putExtra("record", true).putExtra("microphone", true)).setup().get()
         val shell = shadowOf(activity)
         assertNull(shell.nextStartedActivity)
-        val entry = buttons(activity.findViewById(android.R.id.content)).single()
-        assertEquals("Record ISO offline", entry.text.toString())
+        // Exactly two entries on a phone: the offline ISO and the connected flow's sign-in (#1070). Neither starts
+        // anything until tapped (asserted above); the ISO one is checked here.
+        val all = buttons(activity.findViewById(android.R.id.content))
+        assertEquals(listOf("Sign in to go live", "Record ISO offline").sorted(), all.map { it.text.toString() }.sorted())
+        val entry = all.single { it.text.toString() == "Record ISO offline" }
         assertTrue(entry.performClick())
         val setup = requireNotNull(shell.nextStartedActivity)
         assertEquals("studio.conspect.cast.tv.iso.ui.IsoActivity", setup.component?.className)

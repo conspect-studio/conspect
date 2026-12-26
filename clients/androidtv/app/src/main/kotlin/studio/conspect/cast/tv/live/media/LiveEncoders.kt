@@ -1,0 +1,348 @@
+package studio.conspect.cast.tv.live.media
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.SystemClock
+import android.os.HandlerThread
+import android.graphics.ImageFormat
+import android.media.Image
+import studio.conspect.cast.tv.iso.camera.copyPlane
+import studio.conspect.cast.tv.iso.camera.scalePlane
+
+/**
+ * Where a picture source delivers frames (#1070 (b)): the live encoder, or the rig's fan-out to the live and ISO
+ * encoders. Same contract as [LiveVideoEncoder.offer] / [LiveVideoEncoder.offerFilled].
+ */
+internal interface FrameSink {
+    fun offer(image: Image, active: () -> Boolean): Boolean
+    fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long = 16, fill: (Array<Image.Plane>) -> Unit): Boolean
+}
+
+/** One encoded unit for the network, stamped on the session clock (µs). */
+internal class EncodedUnit(val payload: ByteArray, val ptsUs: Long, val key: Boolean)
+
+/** Encoder configuration chosen for live (not ISO). Pure data so the choice is testable. */
+internal data class LiveVideoConfig(val width: Int, val height: Int, val fps: Int, val bitrateBps: Int,
+    val iFrameIntervalS: Int = 1) {
+    init {
+        require(width in 160..1920 && height in 120..1088) { "ingest caps coded size at 1920x1088" }
+        require(fps in 1..60 && bitrateBps > 0)
+        require(iFrameIntervalS in 1..2) { "IDR at most every 2 s" }
+        require(width % 2 == 0 && height % 2 == 0)
+    }
+}
+
+/**
+ * Pick the hardware AVC encoder for live: hardware first (API 29 `isHardwareAccelerated`, else the platform's
+ * non-"OMX.google"/"c2.android" names), one that accepts the size and rate. Returns null when none can.
+ */
+internal fun pickAvcEncoder(cfg: LiveVideoConfig): String? {
+    val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
+        info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }
+    }
+    fun hardware(i: MediaCodecInfo) = if (Build.VERSION.SDK_INT >= 29) i.isHardwareAccelerated
+        else !i.name.startsWith("OMX.google.") && !i.name.startsWith("c2.android.")
+    return infos.sortedByDescending(::hardware).firstOrNull { info ->
+        runCatching {
+            val v = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+            v?.areSizeAndRateSupported(cfg.width, cfg.height, cfg.fps.toDouble()) == true
+        }.getOrDefault(false)
+    }?.name
+}
+
+/**
+ * Hardware H.264 for live (#1070 slice 2). Input is the borrowed YUV image from the dedicated, continuously drained
+ * live adapter ([studio.conspect.cast.tv.iso.camera.LocalLiveVideo] + FrameHandoff): the camera never writes into a
+ * codec or network-backed surface. [offer] never waits: with no free codec input the frame is dropped (bounded
+ * queues drop, never grow). Baseline profile (no B-frames), IDR every [LiveVideoConfig.iFrameIntervalS] s and on
+ * request, output re-packed by [AnnexBPacketizer] so every IDR carries SPS/PPS. Bitrate follows the adaptive
+ * controller through [setBitrate] without a restart.
+ *
+ * Timestamps: [stamp] maps the image's sensor time (ns) onto the session clock; null drops the frame.
+ */
+internal class LiveVideoEncoder(
+    private val cfg: LiveVideoConfig,
+    private val stamp: (Long) -> Long?,
+    private val sink: (EncodedUnit) -> Unit,
+    private val onError: (Exception) -> Unit,
+) : FrameSink {
+    private val thread = HandlerThread("live-video-enc").apply { start() }
+    /** Fault boundary: every codec callback and post runs guarded; a throw is this encoder failing (the rig rebuilds it). */
+    private val handler: Handler = GuardedHandler(thread.looper, "video-encoder") { e -> if (!released) onError(e) }
+    private val packetizer = AnnexBPacketizer()
+    private val codec: MediaCodec
+    private val freeInputs = java.util.concurrent.LinkedBlockingQueue<Int>()
+    @Volatile private var released = false
+    @Volatile var frames = 0L
+        private set
+    @Volatile var dropped = 0L
+        private set
+    /** Of [dropped]: frames refused because the encoder had no free input (it is slower than the camera). */
+    @Volatile var droppedBusy = 0L
+        private set
+    /** Queue time of each input by pts, to measure the encoder's own latency (input queued → output ready). */
+    private val queuedAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    /** Largest encode latency (ms) since the last [takeEncodeMaxMs]. */
+    private val encodeMaxMs = java.util.concurrent.atomic.AtomicLong(0)
+    fun takeEncodeMaxMs(): Long = encodeMaxMs.getAndSet(0)
+    /** The encoder chosen (for diagnostics: a software encoder on an emulator is much slower than a phone's). */
+    val encoderName: String get() = runCatching { codec.name }.getOrDefault("?")
+
+    init {
+        val name = pickAvcEncoder(cfg)
+        codec = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        android.util.Log.i("LiveCamera", "encoder ${codec.name} ${cfg.width}x${cfg.height}@${cfg.fps} software=${codecIsSoftware(codec)}")
+        fun format(strict: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, cfg.width, cfg.height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_BIT_RATE, cfg.bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, cfg.fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, cfg.iFrameIntervalS)
+            if (strict) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            }
+            if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+        }
+        codec.setCallback(guarded("video-encoder", { e -> if (!released) onError(e) }, Callback()), handler)
+        try {
+            codec.configure(format(strict = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (e: Exception) {
+            // Some encoders reject CBR or an explicit profile/level: retry with the encoder's defaults.
+            codec.reset()
+            codec.setCallback(guarded("video-encoder", { e -> if (!released) onError(e) }, Callback()), handler)
+            codec.configure(format(strict = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
+        codec.start()
+    }
+
+    /** Consumer thread. Borrow [image] only until return. False = dropped (no free input, wrong shape, stopped). */
+    override fun offer(image: Image, active: () -> Boolean): Boolean =
+        guard("video-encoder.offer", { e -> if (!released) onError(e) }) { offerImage(image, active) } ?: false
+
+    private fun offerImage(image: Image, active: () -> Boolean): Boolean {
+        // The camera runs at the session's capture size; a live step down is a smaller encoder fed by subsampling.
+        if (image.format != ImageFormat.YUV_420_888 || image.width < cfg.width || image.height < cfg.height) {
+            dropped++; return false
+        }
+        if (!rateAllows(image.timestamp)) return false
+        val src = image.planes
+        if (image.width != cfg.width || image.height != cfg.height) {
+            return offerFilled(image.timestamp, active, waitMs = 0) { dst ->
+                for (i in 0..2) {
+                    val d = if (i == 0) 1 else 2
+                    scalePlane(src[i].buffer, src[i].rowStride, src[i].pixelStride, image.width / d, image.height / d,
+                        dst[i].buffer, dst[i].rowStride, dst[i].pixelStride, cfg.width / d, cfg.height / d)
+                }
+            }
+        }
+        // Never waits: [image] is a camera buffer. Holding it could starve the capture request that also feeds the ISO
+        // recorder (Camera2 stalls a request when one of its streams has no free buffer). A busy encoder drops it.
+        return offerFilled(image.timestamp, active, waitMs = 0) { dst ->
+            for (i in 0..2) {
+                val d = if (i == 0) 1 else 2
+                copyPlane(src[i].buffer, src[i].rowStride, src[i].pixelStride,
+                    dst[i].buffer, dst[i].rowStride, dst[i].pixelStride, cfg.width / d, cfg.height / d)
+            }
+        }
+    }
+
+    /** As [offer], with the caller filling the codec's YUV planes (a synthetic source in instrumented tests). */
+    /** Frames offered by the camera (taken or refused). */
+    @Volatile var offered = 0L
+        private set
+
+    /**
+     * [waitMs]: how long the caller's thread may wait for a free encoder input before the frame is dropped. Only a
+     * caller that owns its frame (a copy, a synthetic source) may wait; the default is half a frame period. Audio has
+     * its own encoder and threads, so no wait here can delay it.
+     */
+    /** A live step at a lower frame rate than the camera's: frames closer than 80 % of the period are skipped. */
+    private var lastTakenNs = Long.MIN_VALUE
+    private fun rateAllows(ns: Long): Boolean {
+        val min = 800_000_000L / cfg.fps
+        if (lastTakenNs != Long.MIN_VALUE && ns - lastTakenNs in 0 until min) return false
+        lastTakenNs = ns
+        return true
+    }
+
+    override fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long,
+                    fill: (Array<Image.Plane>) -> Unit): Boolean =
+        guard("video-encoder.offer", { e -> if (!released) onError(e) }) { offerFilledUnguarded(timestampNs, active, waitMs, fill) } ?: false
+
+    private fun offerFilledUnguarded(timestampNs: Long, active: () -> Boolean, waitMs: Long,
+                    fill: (Array<Image.Plane>) -> Unit): Boolean {
+        if (released) return false
+        offered++
+        val pts = stamp(timestampNs) ?: run { dropped++; return false }
+        // A brief encoder stall is absorbed by waiting up to [waitMs] on the caller's own thread (never a camera
+        // buffer, see [offer]); a slower encoder still drops.
+        val st = MediaStages.frames
+        val t0 = System.nanoTime()
+        val index = freeInputs.poll() ?: (if (waitMs > 0) freeInputs.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS) else null)
+            ?: run { dropped++; droppedBusy++; st.tick("live_no_input"); return false }
+        st.add("live_wait", System.nanoTime() - t0)
+        try {
+            val t1 = System.nanoTime()
+            val target = codec.getInputImage(index) ?: run { freeInputs.add(index); dropped++; return false }
+            val t2 = System.nanoTime(); st.add("live_get", t2 - t1)
+            fill(target.planes)
+            val t3 = System.nanoTime(); st.add("live_copy", t3 - t2)
+            // Consent is checked again after the copy and before the frame enters the encoder.
+            if (!active() || released) { freeInputs.add(index); return false }
+            if (queuedAt.size < 64) queuedAt[pts] = SystemClock.elapsedRealtime()
+            codec.queueInputBuffer(index, 0, cfg.width * cfg.height * 3 / 2, pts, 0)
+            st.add("live_queue", System.nanoTime() - t3)
+            return true
+        } catch (e: IllegalStateException) {
+            if (!released) onError(e)
+            return false
+        }
+    }
+
+    fun setBitrate(bps: Int) = handler.post {
+        if (!released) runCatching { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) }) }
+    }
+
+    /** Ask for an IDR now (after a redial: the new session must start at a keyframe). */
+    fun requestKeyframe() = handler.post {
+        if (!released) runCatching { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+        packetizer.reset()
+    }
+
+    private inner class Callback : MediaCodec.Callback() {
+        override fun onInputBufferAvailable(c: MediaCodec, index: Int) { freeInputs.add(index) }
+        override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            try {
+                val buf = c.getOutputBuffer(index)
+                if (buf != null && info.size > 0) {
+                    val bytes = ByteArray(info.size)
+                    buf.position(info.offset); buf.get(bytes)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) packetizer.config(bytes)
+                    else packetizer.frame(bytes)?.let { unit ->
+                        packetizer.sent(unit)
+                        frames++
+                        sink(EncodedUnit(unit.payload, info.presentationTimeUs, unit.keyframe))
+                    }
+                }
+                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) queuedAt.remove(info.presentationTimeUs)?.let { t ->
+                    encodeMaxMs.accumulateAndGet(SystemClock.elapsedRealtime() - t, ::maxOf)
+                }
+                MediaStages.frames.drainIfOrphaned(MediaStages::orphanLine)
+                c.releaseOutputBuffer(index, false)
+            } catch (e: Throwable) { if (!released) onError(e.asException("video-encoder")) }
+        }
+        override fun onError(c: MediaCodec, e: MediaCodec.CodecException) { if (!released) onError(e) }
+        override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
+            // Some encoders report SPS/PPS here instead of in a CODEC_CONFIG buffer.
+            val sps = format.getByteBuffer("csd-0"); val pps = format.getByteBuffer("csd-1")
+            if (sps != null && pps != null) {
+                val a = ByteArray(sps.remaining()).also { sps.duplicate().get(it) }
+                val b = ByteArray(pps.remaining()).also { pps.duplicate().get(it) }
+                packetizer.config(a + b)
+            }
+        }
+    }
+
+    fun release() {
+        if (released) return
+        released = true
+        handler.post {
+            runCatching { codec.stop() }; runCatching { codec.release() }
+            thread.quitSafely()
+        }
+    }
+}
+
+/**
+ * AAC-LC 48 kHz mono for the live mic (#1070 slice 2). Opus is not used: MediaCodec has an Opus encoder only from
+ * API 29 and the ingest takes both. PCM comes in 1024-sample blocks with their session-clock stamp; output AUs are
+ * raw (no ADTS) and the AudioSpecificConfig is [asc] once the encoder reports it.
+ */
+internal class LiveAudioEncoder(
+    private val bitrateBps: Int,
+    private val sink: (EncodedUnit) -> Unit,
+    private val onConfig: (ByteArray) -> Unit,
+    private val onError: (Exception) -> Unit,
+) {
+    companion object { const val RATE = 48_000; const val BLOCK = 1024 }
+    // Audio priority, and never shared with video or UI work: a busy device must cost picture, not sound (#1070).
+    private val thread = HandlerThread("live-audio-enc", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
+    /** Fault boundary: every codec callback and post runs guarded; a throw is this encoder failing (the rig rebuilds it). */
+    private val handler: Handler = GuardedHandler(thread.looper, "audio-encoder") { e -> if (!released) onError(e) }
+    private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+    private val freeInputs = ArrayDeque<Int>()
+    private val pending = ArrayDeque<Pair<ShortArray, Long>>()
+    @Volatile private var released = false
+    @Volatile var asc: ByteArray? = null
+        private set
+
+    init {
+        val f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, 1)
+        f.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+        f.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+        f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, BLOCK * 2 * 2)
+        codec.setCallback(guarded("audio-encoder", { e -> if (!released) onError(e) }, object : MediaCodec.Callback() {
+            override fun onInputBufferAvailable(c: MediaCodec, index: Int) { freeInputs.addLast(index); feed() }
+            override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                try {
+                    val buf = c.getOutputBuffer(index)
+                    if (buf != null && info.size > 0) {
+                        val bytes = ByteArray(info.size)
+                        buf.position(info.offset); buf.get(bytes)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { asc = bytes; onConfig(bytes) }
+                        else sink(EncodedUnit(bytes, info.presentationTimeUs, false))
+                    }
+                    c.releaseOutputBuffer(index, false)
+                } catch (e: Throwable) { if (!released) onError(e.asException("audio-encoder")) }
+            }
+            override fun onError(c: MediaCodec, e: MediaCodec.CodecException) { if (!released) onError(e) }
+            override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
+                format.getByteBuffer("csd-0")?.let { b ->
+                    val bytes = ByteArray(b.remaining()).also { b.duplicate().get(it) }
+                    if (asc == null) { asc = bytes; onConfig(bytes) }
+                }
+            }
+        }), handler)
+        codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        codec.start()
+    }
+
+    /** One block of mono PCM16 stamped on the session clock. Bounded: older blocks are dropped first. */
+    fun push(pcm: ShortArray, ptsUs: Long) = handler.post {
+        if (released) return@post
+        if (pending.size >= 16) pending.removeFirst()
+        pending.addLast(pcm to ptsUs)
+        feed()
+    }
+
+    private fun feed() {
+        while (freeInputs.isNotEmpty() && pending.isNotEmpty()) {
+            val (pcm, pts) = pending.removeFirst()
+            val index = freeInputs.removeFirst()
+            try {
+                val buf = checkNotNull(codec.getInputBuffer(index))
+                buf.clear()
+                val n = minOf(pcm.size, buf.capacity() / 2)
+                buf.asShortBuffer().put(pcm, 0, n)
+                codec.queueInputBuffer(index, 0, n * 2, pts, 0)
+            } catch (e: Exception) { onError(e); return }
+        }
+    }
+
+    fun release() {
+        if (released) return
+        released = true
+        handler.post {
+            runCatching { codec.stop() }; runCatching { codec.release() }
+            thread.quitSafely()
+        }
+    }
+}

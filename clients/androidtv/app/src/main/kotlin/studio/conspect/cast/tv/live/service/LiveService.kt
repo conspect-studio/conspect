@@ -1,0 +1,594 @@
+package studio.conspect.cast.tv.live.service
+
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
+import android.app.NotificationManager
+import android.app.Service
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.wifi.WifiManager
+import android.os.Binder
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import java.io.File
+import studio.conspect.cast.tv.R
+
+/**
+ * The broadcast's owner (owner decision, #1070). Camera, mic, encoders, publisher, return and ISO live here, not in an
+ * activity: activities only attach, and a disappearing preview surface touches nothing live.
+ *
+ * - Started (startForegroundService + startForeground) only from a visible activity after the user's tap, as Android
+ *   14+ requires for camera/microphone types. Types: camera when camera is wanted, microphone when mic is wanted,
+ *   mediaPlayback when the return plays.
+ * - Keeps going on lock, Home, app switch, recents swipe ([onTaskRemoved] does nothing; stopWithTask=false), rotation,
+ *   activity death and low memory. Partial wake lock and a Wi-Fi low-latency lock while live.
+ * - Follows the default network: a change redials at once.
+ * - Only the user's stop ends it ([LiveController]); dismissing the notification counts.
+ */
+class LiveService : Service() {
+    companion object {
+        const val ACTION_START = "studio.conspect.cast.tv.live.START"
+        const val ACTION_TOGGLE_MUTE = "studio.conspect.cast.tv.live.MUTE"
+        const val ACTION_STOP_ASK = "studio.conspect.cast.tv.live.STOP_ASK"
+        const val ACTION_STOP_CANCEL = "studio.conspect.cast.tv.live.STOP_CANCEL"
+        const val ACTION_STOP_CONFIRMED = "studio.conspect.cast.tv.live.STOP"
+        const val ACTION_STOP_ISO = "studio.conspect.cast.tv.live.STOP_ISO"
+        const val ACTION_DISMISSED = "studio.conspect.cast.tv.live.DISMISSED"
+        const val ACTION_RESUME_TAP = "studio.conspect.cast.tv.live.RESUME"
+        /** A tap past the resume window, from the visible activity by plain startService: no foreground promise. */
+        const val ACTION_LATE_TAP = "studio.conspect.cast.tv.live.LATE_TAP"
+        /** Sign in (session lost, refresh refused), then straight back to live with the same destination. */
+        const val ACTION_SIGN_IN_RESUME = "studio.conspect.cast.tv.live.SIGN_IN_RESUME"
+        const val EXTRA_INTENT = "live_intent"
+
+        internal fun intentFile(context: Context) = File(context.noBackupFilesDir, "live-intent.json")
+        internal fun outcomeFile(context: Context) = File(context.noBackupFilesDir, "live-outcome.txt")
+        private const val HEARTBEAT_MS = 60_000L
+        private const val MONITOR_MS = 1_000L
+
+        /** Builds the media side for an intent. Set by the connected flow (and by the emulator background test). */
+        /** "You left the app" waits this long, so a rotation or a lab move never raises it. */
+        const val LEFT_ALERT_DELAY_MS = 2_000L
+        @Volatile internal var rigFactory: ((Context, LiveIntent, onChanged: () -> Unit) -> MediaRig)? = null
+
+        /** Called from the app's start: a persisted intent means the last process died while live. */
+        internal fun checkInterrupted(context: Context, by: String = "app-start", exitKnown: ExitKind? = null) {
+            val intent = LiveIntentStore(intentFile(context)).load() ?: return
+            val c = LiveController()
+            val exit = exitKnown ?: lastExit(context, intent.startedAtMs)
+            for (fx in c.on(LiveEvent.Restored(intent, exit))) when (fx) {
+                LiveEffect.ClearIntent -> LiveIntentStore(intentFile(context)).clear()
+                is LiveEffect.RecordOutcome -> {
+                    // Whether media went out is persisted with the intent (a start that never sent stays "Didn't go live").
+                    OutcomeStore(outcomeFile(context)).record(OutcomeRecord.afterDeath(fx.outcome, intent, System.currentTimeMillis()))
+                    android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} sent=${intent.sent} by=$by")
+                }
+                LiveEffect.PostInterrupted -> {
+                    LiveNotifications.channels(context)
+                    context.getSystemService(NotificationManager::class.java)
+                        ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(context, by))
+                    // One line per poster (no ids, no URLs): lets the emulator check tell the watchdog, the sticky
+                    // restart and the app start apart.
+                    android.util.Log.i(ALERT_TAG, "posted by=$by")
+                }
+                else -> {}
+            }
+        }
+
+        /** Log tag of the interrupted-alert posters. */
+        internal const val ALERT_TAG = "LiveAlert"
+
+        /**
+         * The recorded exit of the main (live) process since [sinceMs], or null while the system has not recorded it
+         * yet (the watchdog can learn of the death first).
+         */
+        internal fun recordedExit(context: Context, sinceMs: Long): ExitKind? {
+            if (Build.VERSION.SDK_INT < 30) return ExitKind.OTHER
+            val am = context.getSystemService(ActivityManager::class.java) ?: return ExitKind.OTHER
+            val last = runCatching {
+                am.getHistoricalProcessExitReasons(context.packageName, 0, 16)
+                    .firstOrNull { it.processName == context.packageName && it.timestamp >= sinceMs }
+            }.getOrNull() ?: return null
+            return if (last.reason == ApplicationExitInfo.REASON_USER_REQUESTED) ExitKind.USER_REQUESTED else ExitKind.OTHER
+        }
+
+        /**
+         * The user's stop arrived after the watchdog had already announced "interrupted": withdraw the alert, end the
+         * broadcast as "Stopped by you", clear the intent. Only while the intent is still there (no tap yet).
+         */
+        internal fun correctToStoppedByYou(context: Context) {
+            val store = LiveIntentStore(intentFile(context))
+            val intent = store.load() ?: return
+            store.clear()
+            OutcomeStore(outcomeFile(context)).record(OutcomeRecord.afterDeath(Outcome.STOPPED_BY_YOU, intent, System.currentTimeMillis()))
+            context.getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
+            android.util.Log.i(ALERT_TAG, "corrected to=STOPPED_BY_YOU sent=${intent.sent}")
+        }
+
+        /**
+         * Android 11+: a stop from the task manager / settings is REASON_USER_REQUESTED, the user's stop. Only the main
+         * (live) process counts, and only an exit after this broadcast started: the watchdog process's own exit, or an
+         * exit from an earlier session, never decides (either could wrongly read as "Stopped by you"). No such exit
+         * recorded yet (the watchdog can be told before the system records it): OTHER, so the user is told.
+         */
+        private fun lastExit(context: Context, sinceMs: Long): ExitKind = recordedExit(context, sinceMs) ?: ExitKind.OTHER
+    }
+
+    /** Activities bind to attach a preview and read state; binding never starts or stops anything. */
+    inner class Local : Binder() { val service: LiveService get() = this@LiveService }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val controller = LiveController()
+    private lateinit var store: LiveIntentStore
+    private var wake: PowerManager.WakeLock? = null
+    private var wifi: WifiManager.WifiLock? = null
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetwork: Network? = null
+    private val listeners = ArrayList<(LiveController) -> Unit>()
+
+    /** The media side (camera/mic/encoders/publisher/return/ISO), built by [rigFactory] at start. */
+    internal var rig: MediaRig? = null
+    private val governor = DeviceGovernor()
+    private val encoderLoad = EncoderLoad()
+    private var lastStep = DeviceStep.FULL
+    private val offScreen = OffScreenTracker()
+    /** Activities showing the broadcast (bound and resumed); zero means the user is away from the app. */
+    private var visibleScreens = 0
+    private var lastOngoing: Pair<String, String>? = null
+    /** The engine confirmed media at least once since this broadcast started: later silence is "not sending". */
+    @Volatile internal var everSent = false
+    /** The running broadcast's start (wall clock), for its outcome record. */
+    private var startedWallMs = 0L
+        private set
+
+    /** The phone's hold, for the catalog's rotation (the receiver turns the picture upright; moq-ingest). */
+    private val displays = object : android.hardware.display.DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) {}
+        override fun onDisplayRemoved(id: Int) {}
+        override fun onDisplayChanged(id: Int) { if (id == android.view.Display.DEFAULT_DISPLAY) displayRotated() }
+    }
+
+    private fun displayRotated() {
+        val d = getSystemService(android.hardware.display.DisplayManager::class.java)?.getDisplay(android.view.Display.DEFAULT_DISPLAY) ?: return
+        val r = rig as? LiveRig ?: return
+        r.displayRotated(d.rotation)
+        main.post { android.util.Log.i("LiveService", "rotation display=${d.rotation * 90} sent=${r.sentRotation}") }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        getSystemService(android.hardware.display.DisplayManager::class.java)?.registerDisplayListener(displays, main)
+        store = LiveIntentStore(intentFile(this))
+        LiveNotifications.channels(this)
+    }
+
+    override fun onBind(intent: Intent?): IBinder = Local()
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) {
+            // A sticky restart after the system killed us while live. Android 14+ does not allow camera or mic to be
+            // reopened from here, so the persisted intent becomes "Broadcast interrupted, tap to resume".
+            if (controller.mode == LiveMode.Idle) checkInterrupted(this, by = "sticky-restart")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
+            // Both come from startForegroundService: startForeground is called on EVERY path, first (lead: a stop before
+            // it is ForegroundServiceDidNotStartInTime, a process kill), and before camera/mic open.
+            ACTION_START -> intent.getStringExtra(EXTRA_INTENT)?.let(LiveIntent::parse).let { parsed ->
+                if (promise(parsed)) apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
+            }
+            ACTION_RESUME_TAP -> store.load().let { kept ->
+                // A tap past the resume window captures nothing: no capture types, no live notification (lead).
+                if (kept != null && LiveController.resumeExpired(kept, System.currentTimeMillis())) {
+                    keepPromiseAndStop(null)
+                    if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
+                    apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
+                    return@let
+                }
+                if (!promise(kept)) return@let
+                if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(checkNotNull(kept), ExitKind.OTHER))
+                apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
+            }
+            // The late tap from the visible activity (plain startService: nothing to promise): cancel and clear only.
+            ACTION_LATE_TAP -> store.load()?.let { kept ->
+                if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
+                apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
+            }
+            ACTION_TOGGLE_MUTE -> apply(controller.on(LiveEvent.ToggleMute))
+            ACTION_STOP_ASK -> { apply(controller.on(LiveEvent.StopAsk)); main.postDelayed({ apply(controller.on(LiveEvent.StopCancel)) }, 5_000) }
+            ACTION_STOP_CANCEL -> apply(controller.on(LiveEvent.StopCancel))
+            ACTION_STOP_CONFIRMED -> {
+                // A confirmed stop that reaches a fresh process (the live one died; only the persisted intent is left)
+                // ends that broadcast, as the person asked, instead of doing nothing and leaving the intent behind
+                // for a later start to misread (run 51890651300).
+                if (controller.mode == LiveMode.Idle) store.load()?.let { kept ->
+                    controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
+                    startedWallMs = kept.startedAtMs; everSent = kept.sent
+                }
+                apply(controller.on(LiveEvent.StopLiveConfirmed))
+            }
+            ACTION_STOP_ISO -> apply(controller.on(LiveEvent.StopIso))
+            ACTION_DISMISSED -> apply(controller.on(LiveEvent.NotificationDismissed))
+        }
+        if (controller.mode !is LiveMode.Running) stopSelfIfIdle()
+        // Sticky while live: after a kill the system restarts us with a null intent (handled above).
+        return if (controller.mode is LiveMode.Running) START_STICKY else START_NOT_STICKY
+    }
+
+    /** Recents swipe: nothing stops (stopWithTask=false in the manifest). */
+    override fun onTaskRemoved(rootIntent: Intent?) {}
+
+    override fun onTrimMemory(level: Int) { super.onTrimMemory(level); rig?.trimMemory() }
+
+    /** Bound to [LiveWatchdog] while live: if this process dies, the watchdog alerts at once. */
+    private val watchdogConn = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {}
+        override fun onServiceDisconnected(name: ComponentName?) { watching = false; watch(true) }
+    }
+    private var watching = false
+
+    private fun watch(on: Boolean) {
+        if (on && !watching) watching = runCatching {
+            bindService(Intent(this, LiveWatchdog::class.java), watchdogConn, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
+        }.getOrDefault(false)
+        else if (!on && watching) { watching = false; runCatching { unbindService(watchdogConn) } }
+    }
+
+    override fun onDestroy() {
+        runCatching { getSystemService(android.hardware.display.DisplayManager::class.java)?.unregisterDisplayListener(displays) }
+        // Destroyed while live only when the system kills us; the persisted intent stays for "tap to resume".
+        watch(false)
+        rig?.release()
+        releaseLocks()
+        unwatchNetwork()
+        super.onDestroy()
+    }
+
+    /** In-app hold-to-stop (live only) and Stop all. */
+    internal fun stopLive() = apply(controller.on(LiveEvent.StopLiveConfirmed))
+    internal fun stopAll() = apply(controller.on(LiveEvent.StopAll))
+    internal fun batteryFlat() = apply(controller.on(LiveEvent.BatteryFlat))
+    internal fun toggleMute() = apply(controller.on(LiveEvent.ToggleMute))
+    internal fun state(): LiveController = controller
+    internal fun observe(l: (LiveController) -> Unit) { listeners += l; l(controller) }
+    internal fun unobserve(l: (LiveController) -> Unit) { listeners -= l }
+    internal fun callStarted() = apply(controller.on(LiveEvent.CallStarted))
+    internal fun callEnded() = apply(controller.on(LiveEvent.CallEnded))
+
+    /**
+     * False when Android refuses the foreground start (a permission revoked since the readiness check, or a start
+     * that was not from a visible app). Nothing is captured then; the activity shows the readiness check again.
+     */
+    /**
+     * Keeps the startForegroundService promise for [i] (null: nothing stored, or a bad start). True: in the
+     * foreground with the broadcast's types, go on. False: the promise was kept without capture types and the service
+     * is stopping, with the reason shown to the person (ForegroundPlan). Never leaves the promise unkept.
+     */
+    private fun promise(i: LiveIntent?): Boolean {
+        val plan = ForegroundPlan.of(i, granted(android.Manifest.permission.CAMERA), granted(android.Manifest.permission.RECORD_AUDIO))
+        if (plan is ForegroundPlan.PromiseOnly) { keepPromiseAndStop(plan.why); return false }
+        return try { foregroundOrThrow(checkNotNull(i)); true } catch (e: RuntimeException) {
+            // Still refused (a type the system will not grant now): keep the promise untyped, then stop and say why.
+            android.util.Log.w("LiveService", "foreground start refused: ${e.javaClass.simpleName}")
+            keepPromiseAndStop("Android refused to start the broadcast · open Conspect and try again")
+            false
+        }
+    }
+
+    private fun granted(p: String) = checkSelfPermission(p) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /**
+     * startForeground with no capture type (mediaPlayback: declared, no runtime prerequisite on Android 14+), then
+     * straight out of the foreground, the notification removed. [why] non-null: a quiet note for the person.
+     * Nothing is captured and the live notification never stays.
+     */
+    private fun keepPromiseAndStop(why: String?) {
+        // Already live (a stray start into a running broadcast): the promise is kept by renewing the live
+        // foreground as it is; the broadcast is never taken out of the foreground by a bad start.
+        (controller.mode as? LiveMode.Running)?.let { r ->
+            runCatching { foregroundOrThrow(r.intent) }
+            android.util.Log.i("LiveService", "start ignored while live: ${why ?: "late tap"}")
+            return
+        }
+        val n = LiveNotifications.notStarted(this, why ?: "")
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(LiveNotifications.ID_EVENT, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            else startForeground(LiveNotifications.ID_EVENT, n)
+        }.onFailure { android.util.Log.w("LiveService", "promise start refused: ${it.javaClass.simpleName}") }
+        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
+        android.util.Log.i("LiveService", "not started: ${why ?: "late tap"}")
+        if (why != null) getSystemService(NotificationManager::class.java)
+            ?.notify(LiveNotifications.ID_EVENT, LiveNotifications.notStarted(this, why))
+    }
+
+    private fun foregroundOrThrow(i: LiveIntent) {
+        val n = LiveNotifications.live(this, summary(i))
+        // Camera and microphone service types exist from API 30; below that the untyped call is the contract.
+        if (Build.VERSION.SDK_INT >= 30) {
+            var types = 0
+            if (i.camera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (i.mic) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            if (i.returnOn) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            startForeground(LiveNotifications.ID_LIVE, n, types)
+        } else startForeground(LiveNotifications.ID_LIVE, n)
+    }
+
+    private fun summary(i: LiveIntent): LiveSummary {
+        val r = controller.mode as? LiveMode.Running
+        val live = r?.live ?: true
+        val now = SystemClock.elapsedRealtime()
+        val sending = when { !live -> Sending.NOTHING_LIVE; rig?.sending == true -> Sending.SENDING; else -> Sending.NOT_SENDING }
+        val facts = OffScreenFacts(sending, camera = i.camera, micOn = controller.micSending, micWanted = i.mic,
+            muted = controller.muted, inCall = controller.inCall, iso = r?.iso ?: i.iso,
+            notSendingS = offScreen.notSendingS(now), qualityLowered = lastStep != DeviceStep.FULL)
+        val since = System.currentTimeMillis() - (r?.let { now - it.sinceMs } ?: 0)
+        return LiveSummary(facts, live, i.destination, controller.confirmingStop, since)
+    }
+
+    /** An activity showing the broadcast came on screen or left it (binding alone is not "on screen"). */
+    internal fun screenVisible(on: Boolean) {
+        visibleScreens = maxOf(0, visibleScreens + if (on) 1 else -1)
+        val events = offScreen.visibility(visibleScreens > 0, controller.mode is LiveMode.Running)
+        main.removeCallbacks(leftAlert)
+        if (visibleScreens > 0) {
+            // Back on screen: an away alert is stale; withdraw it (lead, run 51873903508: it covered the live screen).
+            getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_EVENT)
+        } else if (OffScreenEvent.LEFT_WHILE_LIVE in events) {
+            // A rotation, the shade or a dialog pauses the screen for a moment: alert only if it stays away.
+            main.postDelayed(leftAlert, LEFT_ALERT_DELAY_MS)
+        }
+        post(events - OffScreenEvent.LEFT_WHILE_LIVE)
+    }
+
+    private val leftAlert = Runnable {
+        if (visibleScreens == 0 && !appOnScreen()) post(listOf(OffScreenEvent.LEFT_WHILE_LIVE))
+    }
+
+    /** Another of the app's own screens (the library, sign-in) is not "left the app". */
+    private fun appOnScreen(): Boolean = runCatching {
+        val me = android.app.ActivityManager.RunningAppProcessInfo()
+        android.app.ActivityManager.getMyMemoryState(me)
+        me.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }.getOrDefault(false)
+
+    /** "Not sending for 4 min while you were away": read once by the screen that comes back. */
+    internal fun takeAwayNoteMs(): Long? = offScreen.takeAwayNoteMs()
+
+    private fun post(events: List<OffScreenEvent>) {
+        val r = controller.mode as? LiveMode.Running ?: return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        for (e in events) {
+            // An alert can never take the broadcast down (run 51904479070: a missing string killed the process).
+            // On any failure: log the class only, and post the plain "still live" alert instead.
+            val n = try { LiveNotifications.event(this, e, summary(r.intent)) } catch (t: Throwable) {
+                if (t is VirtualMachineError) throw t
+                android.util.Log.w("LiveFault", "alert ${e.name} failed: ${t.javaClass.simpleName}")
+                runCatching { LiveNotifications.fallbackEvent(this) }.getOrNull()
+            } ?: continue
+            runCatching { nm.notify(LiveNotifications.ID_EVENT, n) }
+                .onFailure { android.util.Log.w("LiveFault", "alert ${e.name} not posted: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    private fun apply(effects: List<LiveEffect>) {
+        for (fx in effects) when (fx) {
+            is LiveEffect.Persist -> {
+                store.save(fx.intent.copy(sent = fx.intent.sent || (everSent && fx.intent.startedAtMs == startedWallMs))); watch(true)
+            }
+            // Cleared first, then unbound: the watchdog sees no intent and stays silent.
+            LiveEffect.ClearIntent -> { store.clear(); watch(false) }
+            is LiveEffect.StartMedia -> {
+                everSent = false; startedWallMs = fx.intent.startedAtMs
+                if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
+                displayRotated()
+                // Audible on screen or off: a recording that stopped reaching storage is never silent (lead).
+                (rig as? LiveRig)?.onIsoStalled = { main.post { post(listOf(OffScreenEvent.ISO_STALLED)) } }
+                rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor()
+            }
+            LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork() }
+            LiveEffect.StopIso -> rig?.stopIso()
+            is LiveEffect.RecordOutcome -> {
+                OutcomeStore(outcomeFile(this)).record(OutcomeRecord(fx.outcome,
+                    startedWallMs, System.currentTimeMillis(), everSent, if (everSent) null else rig?.failure))
+                android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} sent=$everSent by=service")
+            }
+            // Opened by the activity that handled the tap; the service has nothing to start.
+            is LiveEffect.OpenPreview -> {}
+            is LiveEffect.RecordInterrupted -> {
+                OutcomeStore(outcomeFile(this)).record(OutcomeRecord(Outcome.INTERRUPTED, fx.intent.startedAtMs,
+                    fx.intent.aliveAtMs, everSent = fx.intent.sent))
+                android.util.Log.i(ALERT_TAG, "outcome=${Outcome.INTERRUPTED} sent=${fx.intent.sent} by=late-tap")
+            }
+            is LiveEffect.MicLive -> rig?.micLive(fx.on)
+            is LiveEffect.Cue -> rig?.cue(fx.cue)
+            LiveEffect.PostInterrupted -> getSystemService(NotificationManager::class.java)
+                ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(this))
+            LiveEffect.CancelInterrupted -> getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
+            LiveEffect.Locks -> acquireLocks()
+            LiveEffect.ReleaseLocks -> releaseLocks()
+            LiveEffect.Notify -> notifyLive()
+            // Audible channel: nothing can send until they sign in. Tap: sign in, then straight back to live.
+            is LiveEffect.SignInAlert -> getSystemService(NotificationManager::class.java)?.let { nm ->
+                if (fx.on) nm.notify(LiveNotifications.ID_SIGNIN, LiveNotifications.signInNeeded(this))
+                else nm.cancel(LiveNotifications.ID_SIGNIN)
+            }
+            LiveEffect.StopService -> {
+                main.removeCallbacks(beat); main.removeCallbacks(monitorTick)
+                rig?.release(); rig = null
+                if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+        publish()
+    }
+
+    private fun publish() = listeners.toList().forEach { it(controller) }
+
+    /** The rig changed (sending, supervisor notices): the session notice goes through the controller, never a stop. */
+    private fun rigChanged() {
+        (rig as? LiveRig)?.let { r ->
+            val n = r.notices
+            val held = n.any { it is studio.conspect.cast.tv.live.session.Notice.Person } || r.sessionLost
+            val signIn = studio.conspect.cast.tv.live.session.Notice.SignInNeeded in n && r.sessionLost
+            apply(controller.on(LiveEvent.SessionNotice(held, signIn)))
+        }
+        notifyLive(); publish()
+    }
+
+    /**
+     * Calls, heat and battery, polled once a second while running (cheap; no READ_PHONE_STATE). A call is the audio
+     * mode IN_CALL or IN_COMMUNICATION set by another app (a VoIP call); our own capture never sets the mode.
+     */
+    private val monitorTick = object : Runnable {
+        override fun run() {
+            if (controller.mode !is LiveMode.Running) return
+            val am = getSystemService(android.media.AudioManager::class.java)
+            val mode = am?.mode ?: android.media.AudioManager.MODE_NORMAL
+            val call = mode == android.media.AudioManager.MODE_IN_CALL || mode == android.media.AudioManager.MODE_IN_COMMUNICATION ||
+                mode == android.media.AudioManager.MODE_RINGTONE
+            if (call != controller.inCall) { rig?.callActive(call); apply(controller.on(if (call) LiveEvent.CallStarted else LiveEvent.CallEnded)) }
+            val load = (rig as? LiveRig)?.takeVideoLoad()
+            val facts = deviceFacts().copy(encoder = load?.let { (busy, offered) -> encoderLoad.second(busy, offered, lastStep) }
+                ?: encoderLoad.floor)
+            if (facts.batteryPercent in 0..5 && !facts.charging) { apply(controller.on(LiveEvent.BatteryFlat)); return }
+            val step = governor.update(facts, SystemClock.elapsedRealtime())
+            if (step != lastStep) { lastStep = step; (rig as? LiveRig)?.deviceStep(step); notifyLive() }
+            val r = controller.mode as? LiveMode.Running
+            if (r?.live == true && rig?.sending == true && !everSent) {
+                everSent = true
+                // At once, not at the next heartbeat: a death a second later must still know this broadcast sent.
+                store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis(), sent = true))
+            }
+            val events = offScreen.tick(SystemClock.elapsedRealtime(), sending = r?.live == true && rig?.sending == true,
+                inCall = controller.inCall, lowered = lastStep != DeviceStep.FULL)
+            if (events.isNotEmpty()) post(events)
+            // Re-post only when what it says changes (sending state, the one-minute mark), not every second.
+            r?.let { val now = NotificationModel.ongoing(summary(it.intent).facts); if (now != lastOngoing) notifyLive() }
+            main.postDelayed(this, MONITOR_MS)
+        }
+    }
+
+    private fun monitor() { main.removeCallbacks(monitorTick); main.post(monitorTick) }
+
+    internal fun deviceFacts(): DeviceFacts {
+        val pm = getSystemService(PowerManager::class.java)
+        val thermal = if (Build.VERSION.SDK_INT >= 29) pm?.currentThermalStatus else null
+        val bm = getSystemService(android.os.BatteryManager::class.java)
+        val pct = bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+        val charging = if (Build.VERSION.SDK_INT >= 23) bm?.isCharging == true else false
+        return DeviceFacts(thermal, if (pct in 0..100) pct else 100, charging)
+    }
+
+    internal val currentStep: DeviceStep get() = lastStep
+
+    /** Keeps the persisted intent's wall clock fresh, so "tap to resume" knows how long ago the process died. */
+    private val beat = object : Runnable {
+        override fun run() {
+            val r = controller.mode as? LiveMode.Running ?: return
+            store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis(), sent = r.intent.sent || everSent))
+            main.postDelayed(this, HEARTBEAT_MS)
+        }
+    }
+
+    private fun heartbeat() { main.removeCallbacks(beat); main.post(beat) }
+
+    internal fun notifyLive() {
+        val live = controller.mode as? LiveMode.Running ?: return
+        val s = summary(live.intent)
+        lastOngoing = NotificationModel.ongoing(s.facts)
+        getSystemService(NotificationManager::class.java)?.notify(LiveNotifications.ID_LIVE, LiveNotifications.live(this, s))
+    }
+
+    private fun stopSelfIfIdle() {
+        if (controller.mode is LiveMode.Running) return
+        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun acquireLocks() {
+        if (wake == null) wake = getSystemService(PowerManager::class.java)
+            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "conspect:live")?.apply { setReferenceCounted(false); acquire() }
+        if (wifi == null) {
+            val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifi = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                ?.createWifiLock(mode, "conspect:live")?.apply { setReferenceCounted(false); acquire() }
+        }
+    }
+
+    private fun releaseLocks() {
+        wake?.let { if (it.isHeld) it.release() }; wake = null
+        wifi?.let { if (it.isHeld) it.release() }; wifi = null
+    }
+
+    private var networkWasLost = false
+    private var awaitingValidation = false
+
+    private fun watchNetwork() {
+        if (netCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                main.post {
+                    // A different network, or any network after none: redial now instead of waiting out the backoff.
+                    val changed = lastNetwork != network || networkWasLost
+                    val first = lastNetwork == null && !networkWasLost
+                    lastNetwork = network
+                    networkWasLost = false
+                    if (changed && !first) { awaitingValidation = true; rig?.networkChanged() }
+                }
+            }
+            override fun onCapabilitiesChanged(network: Network, caps: android.net.NetworkCapabilities) {
+                // Validated (internet confirmed) can come after onAvailable: dial again then, as the first may fail.
+                if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) main.post {
+                    if (network == lastNetwork && awaitingValidation) { awaitingValidation = false; rig?.networkChanged() }
+                }
+            }
+            override fun onLost(network: Network) {
+                // The leg is marked down at once (lead: no "Sending" while nothing can arrive); a switch to another
+                // network that is already up arrives as onAvailable and redials.
+                main.post { if (network == lastNetwork) { networkWasLost = true; rig?.networkLost() } }
+            }
+        }
+        cm.registerDefaultNetworkCallback(cb)
+        netCallback = cb
+    }
+
+    private fun unwatchNetwork() {
+        netCallback?.let { cb -> runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) } }
+        netCallback = null; lastNetwork = null
+    }
+}
+
+/**
+ * The media side the service drives. Implementations own camera, mic, encoders, publisher, return player and ISO,
+ * restart a failed part (encoder, camera, audio device) on their own, and report whether the engine says "Sending".
+ */
+internal interface MediaRig {
+    val sending: Boolean
+    fun start(intent: LiveIntent)
+    fun stopLive()
+    /** Closes the ISO file safely (moov written), keeping what was recorded. */
+    fun stopIso()
+    /** Why the camera or mic could not start, in plain words, or null (shown when a start never sent). */
+    val failure: String? get() = null
+    fun micLive(on: Boolean)
+    /** A phone call holds the mic: the ISO records silence meanwhile. */
+    fun callActive(on: Boolean) {}
+    fun cue(cue: LiveCue)
+    fun networkChanged()
+    /** The default network is gone (onLost). */
+    fun networkLost() {}
+    fun trimMemory()
+    fun release()
+}

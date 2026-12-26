@@ -1,0 +1,37 @@
+package studio.conspect.cast.tv.live.media
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LiveEdgeTest {
+    private fun inputs(n: Int, fromUs: Long = 0) = List(n) { fromUs + it * 21_333L }
+
+    @Test fun withinTheBoundNothingIsDropped() {
+        assertTrue(LiveEdge.plan(250, listOf(20L to false, 21L to false), inputs(5), 0).isEmpty)
+    }
+
+    /** Run c217e77b: 382 ms ahead, 161 ms pending behind a started head, only 1-3 trims. The head must not block. */
+    @Test fun aStartedHeadDoesNotBlockTheTrim() {
+        val pending = listOf(10L to true) + List(7) { 21L to false }   // 10 ms started + 147 ms not started
+        val p = LiveEdge.plan(382, pending, inputs(10), 0)
+        assertEquals(1, p.pendingFrom)
+        assertEquals(7, p.pendingCount)                                 // all unstarted PCM goes
+        assertEquals(4, p.inputCount)                                   // then the oldest coded frames: 85 ms of 21 ms units
+        assertTrue("lands at or just above the target: dropped ${p.droppedMs}", 382 - p.droppedMs in LiveEdge.TARGET_MS..LiveEdge.TARGET_MS + 21)
+    }
+
+    @Test fun neverBelowTheTargetAndNeverTheNewestCodedFrame() {
+        val p = LiveEdge.plan(1_000, emptyList(), inputs(10), 0)
+        assertEquals(9, p.inputCount)                                   // only 9 can go, newest stays
+        val q = LiveEdge.plan(300, List(10) { 21L to false }, emptyList(), 0)
+        assertTrue(300 - q.droppedMs >= LiveEdge.TARGET_MS)
+        assertTrue(300 - q.droppedMs < LiveEdge.TARGET_MS + 21)
+    }
+
+    @Test fun codedSpanComesFromTimestamps() {
+        // 1024-sample frames at 44.1 kHz are 23.2 ms: the gaps count, not a fixed 21 ms.
+        val p = LiveEdge.plan(400, emptyList(), List(20) { it * 23_220L }, 0)
+        assertEquals((400 - 150) / 23, p.inputCount)
+    }
+}
