@@ -3726,7 +3726,10 @@ mod tests {
         let claim = hub
             .claim("cam", Some(&format!("ticket={}", lease.ticket)))
             .unwrap();
-        assert_eq!(*claim.budget.borrow(), track_budget(Duration::from_millis(100)));
+        assert_eq!(
+            *claim.budget.borrow(),
+            track_budget(Duration::from_millis(100))
+        );
         // Removing an id never defined leaves no entry either.
         hub.remove_source("ghost");
         assert_eq!(hub.per_source_entries(), (1, 1));

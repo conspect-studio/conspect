@@ -811,8 +811,12 @@ async fn a_stall_through_the_real_path_costs_stall_minus_lead() {
         eprintln!("{protocol}: A/V with no stall {still:+.1} ms");
         let (short, _, short_placed) = real_path_stall(protocol, Duration::from_millis(250)).await;
         let (long, av, long_placed) = real_path_stall(protocol, Duration::from_millis(500)).await;
-        // The picture is on the output tick nearest to its sound: beyond the
-        // fixture's own edge, at most half a 25 fps frame (+5 ms).
+        // Two bounds. The raw A/V of the measured edges keeps its 60 ms
+        // bound (below). In addition, the placement A/V (the raw value minus
+        // the fixture's own sound edge, which the AAC frame and overlap put
+        // ~19 ms after the mark, measured by decoding the spliced fixture
+        // alone) is bounded at half a 25 fps frame + 5 ms: the picture is on
+        // the output tick nearest its sound.
         for (row, placed) in [(0, still_placed), (250, short_placed), (500, long_placed)] {
             assert!(
                 placed.abs() <= 25.0,
@@ -846,6 +850,8 @@ async fn a_phone_dialled_before_the_programme_starts_plays_at_its_lead() {
     }
     let (_, av, placed) = real_path("moq-transport-16", Duration::ZERO, true).await;
     assert!(av.abs() <= 60.0, "A/V of an early phone: {av:+.1} ms");
+    // In addition to the raw 60 ms bound: the placement A/V (raw minus the
+    // fixture's own sound edge), at half a 25 fps frame + 5 ms.
     assert!(
         placed.abs() <= 25.0,
         "placement A/V of an early phone: {placed:+.1} ms"

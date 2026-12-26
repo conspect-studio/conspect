@@ -100,6 +100,22 @@ fn lead_frames(lead: Duration) -> i64 {
 /// Microsecond media clock of the hang legacy container.
 const MICROS: i64 = 1_000_000;
 
+/// The bus frame (and its rate) where the sound of sender time `pts_us`
+/// plays, if the source has sound now.
+fn heard_at(
+    drive: &MoqDrive<'_>,
+    sound: Option<&mut AudioPath>,
+    pts_us: i64,
+) -> Option<(i64, u32)> {
+    let (path, store) = (sound?, drive.audio?);
+    // The bus may have started since the last block: cut the backlog now,
+    // so the position is the one the bus plays.
+    let _ = path.placer.follow_bus(store);
+    path.placer
+        .position_of(pts_us)
+        .map(|frame| (frame, store.format().sample_rate()))
+}
+
 /// The source's lead as the operator set it.
 fn lead_of(drive: &MoqDrive<'_>) -> Duration {
     drive
@@ -181,6 +197,19 @@ struct Session<'a> {
     audio: Option<AudioPath>,
 }
 
+/// Compressed access units held before decode, at most (2 s at 60 fps:
+/// a 1 s lead plus the ingest's reorder wait).
+const HELD_UNITS: usize = 120;
+/// Compressed bytes held before decode, at most (the ingest ring's own cap).
+const HELD_BYTES: usize = multiview_moq::ingest::RING_BYTES;
+
+/// One held access unit.
+struct Held {
+    unit: IngestUnit,
+    /// Decode it on a fresh decoder (keyframe-only shedding).
+    fresh: bool,
+}
+
 struct VideoPath {
     decoder: Option<multiview_ffmpeg::H264PacketDecoder>,
     /// avcC parameter sets as Annex-B, prepended to each `avc1` keyframe.
@@ -201,6 +230,11 @@ struct VideoPath {
     arrivals_start: Instant,
     /// Flooding: only keyframes reach the decoder (bounded decode cost).
     keyframes_only: bool,
+    /// Compressed access units waiting to be decoded (decode order).
+    held: std::collections::VecDeque<Held>,
+    held_bytes: usize,
+    /// The next held unit restarts the normalizer (deltas were skipped).
+    mark_next: bool,
     /// Decoded pictures waiting for their output tick.
     delayed: crate::live_av::PictureDelay,
     /// Where each picture goes on the output timeline (on its sound).
@@ -282,12 +316,17 @@ impl<'a> Session<'a> {
             } else {
                 Duration::ZERO
             };
+            let decode_at = self.decode_due();
             let next_due = self.video.as_mut().and_then(|video| {
                 video.delayed.set_delay(delay);
                 video
                     .delayed
                     .release(self.drive.store, self.drive.lifecycle)
             });
+            let next_due = match (next_due, decode_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let Some(unit) = ring.pop() else {
                 let idle = Duration::from_millis(5);
                 let wait = next_due.map_or(idle, |due| {
@@ -343,6 +382,7 @@ impl<'a> Session<'a> {
     /// so the tile holds the session's LAST picture, not one from ~100 ms
     /// before the end.
     fn finish(&mut self) {
+        while self.decode_next() {}
         let Some(path) = self.video.as_mut() else {
             return;
         };
@@ -359,12 +399,15 @@ impl<'a> Session<'a> {
         self.publisher.fence.fire(EndReason::Refused(refusal));
     }
 
+    /// An arriving access unit: the arrival-side gates (keyframe gate,
+    /// flood shedding, counters), then held compressed until shortly before
+    /// its picture is due ([`Self::decode_due`]), so a long lead holds
+    /// compressed bytes, not decoded pictures.
     fn video(&mut self, unit: &IngestUnit) {
         let Some(path) = self.video.as_mut() else {
             return;
         };
         if unit.discontinuity {
-            path.normalizer.mark_discontinuity();
             path.gated = true;
         }
         path.count_arrival(self.drive, self.publisher.limits.max_fps);
@@ -374,30 +417,91 @@ impl<'a> Session<'a> {
                     .status
                     .mark_degraded(Degradation::FrameRateTooHigh);
                 // Deltas skipped: the next decodable picture is a keyframe.
-                path.normalizer.mark_discontinuity();
+                path.mark_next = true;
             }
             return;
         }
-        if path.keyframes_only {
-            // Each keyframe stands alone: no stale reference state.
+        path.gated = false;
+        self.publisher.status.add_bytes(unit.data.len());
+        if unit.keyframe {
+            self.publisher.status.count_idr();
+        }
+        let mut unit = unit.clone();
+        unit.discontinuity |= std::mem::take(&mut path.mark_next);
+        path.held_bytes += unit.data.len();
+        path.held.push_back(Held {
+            unit,
+            // Shedding: each keyframe stands alone (no stale references).
+            fresh: path.keyframes_only,
+        });
+        // Bounded: past the cap the oldest is decoded now (never dropped
+        // compressed, which would break the references after it).
+        while self
+            .video
+            .as_ref()
+            .is_some_and(|p| p.held.len() > HELD_UNITS || p.held_bytes > HELD_BYTES)
+        {
+            if !self.decode_next() {
+                break;
+            }
+        }
+        self.decode_due();
+    }
+
+    /// Decode the held access units whose pictures are due within
+    /// [`DECODE_AHEAD`](crate::live_av::DECODE_AHEAD), in decode order; all of
+    /// them without a running output clock. Returns when the next is due.
+    fn decode_due(&mut self) -> Option<Instant> {
+        loop {
+            let path = self.video.as_mut()?;
+            let pts_us = i64::try_from(path.held.front()?.unit.pts_us).unwrap_or(i64::MAX);
+            let heard = heard_at(self.drive, self.audio.as_mut(), pts_us);
+            let origin = self
+                .drive
+                .output_origin
+                .and_then(|slot| slot.load().clone());
+            let due = path.placing.decode_due(
+                pts_us,
+                heard,
+                lead_of(self.drive),
+                self.drive.cadence,
+                origin.as_deref(),
+                crate::live_av::DECODE_AHEAD,
+            );
+            if let Some(due) = due.filter(|due| *due > Instant::now()) {
+                return Some(due);
+            }
+            self.decode_next();
+        }
+    }
+
+    /// Decode the oldest held access unit. `false` when none is held.
+    fn decode_next(&mut self) -> bool {
+        let Some(path) = self.video.as_mut() else {
+            return false;
+        };
+        let Some(Held { unit, fresh }) = path.held.pop_front() else {
+            return false;
+        };
+        path.held_bytes -= unit.data.len();
+        if unit.discontinuity {
+            path.normalizer.mark_discontinuity();
+        }
+        if fresh {
+            path.normalizer.mark_discontinuity();
             path.decoder = None;
         }
-        path.gated = false;
         let decoder = match path.decoder.as_mut() {
             Some(d) => d,
             None => match multiview_ffmpeg::H264PacketDecoder::new(Rational::new(1, MICROS)) {
                 Ok(d) => path.decoder.insert(d),
                 Err(err) => {
                     tracing::warn!(source = %self.drive.id, error = %err, "h264 decoder open failed");
-                    return;
+                    return true;
                 }
             },
         };
         let raw_pts = i64::try_from(unit.pts_us).ok();
-        self.publisher.status.add_bytes(unit.data.len());
-        if unit.keyframe {
-            self.publisher.status.count_idr();
-        }
         let pushed = match (&path.parameter_sets, unit.keyframe) {
             (Some(sets), true) => decoder
                 .push(sets, raw_pts)
@@ -410,11 +514,12 @@ impl<'a> Session<'a> {
                 .status
                 .mark_degraded(Degradation::DecodeError);
             path.resync();
-            return;
+            return true;
         }
         if let Some(refusal) = path.drain(self.drive, self.publisher, self.audio.as_mut()) {
             self.refuse(refusal);
         }
+        true
     }
 
     fn audio(&mut self, unit: &IngestUnit) {
@@ -507,6 +612,9 @@ impl VideoPath {
             keyframes_only: false,
             arrivals: 0,
             arrivals_start: Instant::now(),
+            held: std::collections::VecDeque::new(),
+            held_bytes: 0,
+            mark_next: false,
             delayed: crate::live_av::PictureDelay::new(),
             placing: crate::live_av::PictureClock::default(),
         }
@@ -550,17 +658,7 @@ impl VideoPath {
     ) -> Option<crate::live_av::Placement> {
         let pts_us = raw_pts?;
         let origin = drive.output_origin.and_then(|slot| slot.load().clone());
-        let heard = match (sound, drive.audio) {
-            (Some(path), Some(store)) => {
-                // The bus may have started since the last block: cut the
-                // backlog now, so the position is the one the bus plays.
-                let _ = path.placer.follow_bus(store);
-                path.placer
-                    .position_of(pts_us)
-                    .map(|frame| (frame, store.format().sample_rate()))
-            }
-            _ => None,
-        };
+        let heard = heard_at(drive, sound, pts_us);
         self.placing.place(
             pts_us,
             heard,
@@ -574,8 +672,15 @@ impl VideoPath {
     /// SPS/PPS), so a new coded size or a corrupt stretch starts clean.
     fn resync(&mut self) {
         self.decoder = None;
-        self.gated = true;
         self.normalizer.mark_discontinuity();
+        // Held deltas cannot decode without their references: drop them up
+        // to the next held keyframe (or gate arrivals if none is held).
+        while self.held.front().is_some_and(|h| !h.unit.keyframe) {
+            if let Some(h) = self.held.pop_front() {
+                self.held_bytes -= h.unit.data.len();
+            }
+        }
+        self.gated |= self.held.is_empty();
     }
 
     /// Decode what is ready and publish it. Runtime limits only ever degrade
@@ -649,6 +754,7 @@ impl VideoPath {
                 .normalize(picture.raw_pts, 0)
                 .unwrap_or(picture.meta.pts);
             let image = Arc::new(image);
+            let dropped = self.delayed.dropped();
             match self.place(drive, picture.raw_pts, sound.as_deref_mut()) {
                 Some((due, stamp)) => {
                     self.delayed
@@ -657,6 +763,11 @@ impl VideoPath {
                 None => {
                     self.delayed.push(drive.store, drive.lifecycle, image, pts);
                 }
+            }
+            if self.delayed.dropped() != dropped {
+                // The decoded line is full (decode ran ahead of the output
+                // clock, e.g. before the programme starts): counted, shown.
+                publisher.status.mark_degraded(Degradation::Overflow);
             }
             // Every decoded picture follows a keyframe (the loop gates on one).
             publisher.status.mark_video_decoded(true);

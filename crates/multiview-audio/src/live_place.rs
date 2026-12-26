@@ -887,4 +887,30 @@ mod tests {
         assert!(heard, "the bus reads the late session's audio");
         assert_eq!(placer.clock().reanchors(), 1);
     }
+
+    /// `position_of` answers with the mapping that placed the sound: after
+    /// the anchor, across a hole, after a lead change; nothing while a
+    /// runaway lead drains or for sender time far from the audio. It is a
+    /// `&self` read of plain fields: no lock, no write, so the decode thread
+    /// asking it can never hold anything the bus or the output clock takes.
+    #[test]
+    fn position_of_follows_the_placement() {
+        let mut clock = LiveAudioClock::with_lead(RATE as u32, 12_000);
+        assert_eq!(clock.position_of(0), None, "nothing placed yet");
+        let first = clock.place(48_000, 0, BLOCK, false);
+        clock.wrote(BLOCK);
+        assert_eq!(clock.position_of(0), Some(first.at));
+        assert_eq!(clock.position_of(500_000), Some(first.at + 24_000));
+        // A hole of 100 ms in the sender's audio keeps the timeline.
+        let span_us = BLOCK as i64 * 1_000_000 / RATE;
+        let b = clock.place(49_000, span_us + 100_000, BLOCK, false);
+        clock.wrote(BLOCK);
+        assert_eq!(clock.position_of(span_us + 100_000), Some(b.at));
+        // A raised lead moves the position by the difference at once.
+        let before = clock.position_of(1_000_000).unwrap();
+        clock.set_lead(12_000 + 4_800);
+        assert_eq!(clock.position_of(1_000_000), Some(before + 4_800));
+        // Sender time more than FOLLOW_US away: sound would re-anchor.
+        assert_eq!(clock.position_of(10_000_000), None);
+    }
 }

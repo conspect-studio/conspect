@@ -31,9 +31,17 @@ use multiview_core::time::MediaTime;
 use multiview_framestore::tile::SourceFrameTime;
 use multiview_framestore::TileStore;
 
-/// Pictures held back at most: the longest lead (1 s) at 60 fps is 60. A
-/// full line drops its oldest picture.
-pub const PICTURE_DELAY_CAP: usize = 64;
+/// Decoded pictures held back at most. A source that holds its compressed
+/// access units until shortly before they are due (`MoQ`: [`DECODE_AHEAD`])
+/// holds about `DECODE_AHEAD × fps` plus the decoder's reorder depth here
+/// (8 at 60 fps), whatever the lead. A full line drops its oldest picture and
+/// counts it ([`PictureDelay::dropped`]). Worst case per source: 12 tile-sized
+/// NV12 pictures (1920×1080: 37 MB; 3840×2160: 149 MB).
+pub const PICTURE_DELAY_CAP: usize = 12;
+
+/// How long before its hand-over a held compressed picture is decoded: one
+/// software 1080p decode and scale with margin.
+pub const DECODE_AHEAD: Duration = Duration::from_millis(60);
 
 /// A bounded picture delay line in front of a source's tile store.
 #[derive(Debug)]
@@ -41,6 +49,10 @@ pub struct PictureDelay {
     /// (due, picture, source pts, output stamp).
     delayed: VecDeque<(Instant, Arc<Nv12Image>, MediaTime, MediaTime)>,
     delay: Duration,
+    /// Pictures dropped because the line was full.
+    dropped: u64,
+    /// Waiting pictures superseded by an earlier one (a step back).
+    superseded: u64,
 }
 
 impl Default for PictureDelay {
@@ -56,7 +68,29 @@ impl PictureDelay {
         Self {
             delayed: VecDeque::with_capacity(PICTURE_DELAY_CAP),
             delay: Duration::ZERO,
+            dropped: 0,
+            superseded: 0,
         }
+    }
+
+    /// Pictures dropped because the line was full.
+    #[must_use]
+    pub const fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Waiting pictures superseded by an earlier-placed one: only a step
+    /// back of the source's timeline (a re-anchor, a lowered lead, the
+    /// hand-over between sound and the picture-only anchor) does this.
+    #[must_use]
+    pub const fn superseded(&self) -> u64 {
+        self.superseded
+    }
+
+    /// Pictures waiting now.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.delayed.len()
     }
 
     /// The current delay.
@@ -84,6 +118,7 @@ impl PictureDelay {
         ));
         if self.delayed.len() >= PICTURE_DELAY_CAP {
             self.delayed.pop_front();
+            self.dropped += 1;
         }
         self.delayed
             .push_back((Instant::now() + self.delay, image, pts, stamp));
@@ -91,10 +126,12 @@ impl PictureDelay {
     }
 
     /// Queue a decoded picture to be shown at `due` with the output stamp
-    /// `stamp`, then show whatever is due. A picture due before pictures
+    /// `stamp`, then show whatever is due. A picture stamped before pictures
     /// already waiting supersedes them (the source's timeline moved back: a
     /// re-anchor or a lowered lead, whose sound was skipped too), so the
-    /// line never shows media out of order.
+    /// line never shows media out of order. Only the stamp decides: the line
+    /// releases in order, so a due instant earlier than the one ahead of it
+    /// (arrival jitter) only means both are shown together.
     pub fn push_at(
         &mut self,
         store: &TileStore<Nv12Image>,
@@ -107,12 +144,14 @@ impl PictureDelay {
         while self
             .delayed
             .back()
-            .is_some_and(|(at, _, _, queued)| *at > due || *queued > stamp)
+            .is_some_and(|(_, _, _, queued)| *queued > stamp)
         {
             self.delayed.pop_back();
+            self.superseded += 1;
         }
         if self.delayed.len() >= PICTURE_DELAY_CAP {
             self.delayed.pop_front();
+            self.dropped += 1;
         }
         self.delayed.push_back((due, image, pts, stamp));
         self.release(store, lifecycle)
@@ -210,6 +249,44 @@ impl PictureClock {
         cadence: multiview_core::time::Rational,
         origin: Option<&multiview_engine::epoch::EpochAnchor>,
     ) -> Option<Placement> {
+        let (stamp, out, period) = self.stamp_for(pts_us, heard, lead, cadence, origin)?;
+        self.last = Some((pts_us, stamp));
+        Some((
+            handover(stamp, out, period, Duration::ZERO),
+            MediaTime::from_nanos(stamp),
+        ))
+    }
+
+    /// When a still-compressed picture should be decoded: `ahead` before
+    /// the hand-over [`place`](Self::place) will give it. Without sound this
+    /// commits the picture-only anchor (else an unanchored estimate would
+    /// recede with the clock and never fall due); `place` then continues
+    /// from it to the same stamp. `None` without a running output clock.
+    pub fn decode_due(
+        &mut self,
+        pts_us: i64,
+        heard: Option<(i64, u32)>,
+        lead: Duration,
+        cadence: multiview_core::time::Rational,
+        origin: Option<&multiview_engine::epoch::EpochAnchor>,
+        ahead: Duration,
+    ) -> Option<Instant> {
+        let (stamp, out, period) = self.stamp_for(pts_us, heard, lead, cadence, origin)?;
+        if heard.is_none() {
+            self.last = Some((pts_us, stamp));
+        }
+        Some(handover(stamp, out, period, ahead))
+    }
+
+    /// (stamp, output now, period) in ns.
+    fn stamp_for(
+        &self,
+        pts_us: i64,
+        heard: Option<(i64, u32)>,
+        lead: Duration,
+        cadence: multiview_core::time::Rational,
+        origin: Option<&multiview_engine::epoch::EpochAnchor>,
+    ) -> Option<(i64, i64, i64)> {
         let out = output_now(origin)?;
         let period = cadence.period_nanos();
         let lead_ns = i64::try_from(lead.as_nanos()).unwrap_or(i64::MAX);
@@ -230,11 +307,19 @@ impl PictureClock {
                 _ => out.saturating_add(lead_ns) - period / 2,
             }
         };
-        self.last = Some((pts_us, stamp));
-        let ahead = stamp.saturating_sub(out).saturating_sub(2 * period);
-        let due = Instant::now() + Duration::from_nanos(u64::try_from(ahead).unwrap_or(0));
-        Some((due, MediaTime::from_nanos(stamp)))
+        Some((stamp, out, period))
     }
+}
+
+/// The instant a picture stamped `stamp` is handed to the tile (two output
+/// ticks before it, or now if that has passed), less `ahead`.
+fn handover(stamp: i64, out: i64, period: i64, ahead: Duration) -> Instant {
+    let ahead = i64::try_from(ahead.as_nanos()).unwrap_or(i64::MAX);
+    let wait = stamp
+        .saturating_sub(out)
+        .saturating_sub(2 * period)
+        .saturating_sub(ahead);
+    Instant::now() + Duration::from_nanos(u64::try_from(wait).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -359,5 +444,133 @@ mod tests {
         assert!(due <= Instant::now());
         // Without a running output clock there is no placement.
         assert!(clock.place(0, None, LEAD, cadence, None).is_none());
+    }
+
+    fn picture() -> Arc<Nv12Image> {
+        Arc::new(
+            Nv12Image::solid(
+                16,
+                16,
+                16,
+                128,
+                128,
+                multiview_core::color::ColorInfo::default(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Steady state with arrival jitter (±15 ms) and B-frame decode order
+    /// (pictures leave the decoder in presentation order, but arrive in
+    /// bursts): placed on the sound mapping, nothing waiting is ever
+    /// superseded, and nothing is dropped.
+    #[test]
+    fn jitter_and_reordering_never_supersede_in_steady_state() {
+        let cadence = Rational::new(25, 1);
+        let (time, anchor) = origin(5_000);
+        let mut clock = PictureClock::default();
+        let store = TileStore::<Nv12Image>::with_defaults("t");
+        let mut line = PictureDelay::new();
+        // The sound of sender time t plays at bus frame anchor + t·48 (the
+        // placer's mapping: fixed anchor in steady state).
+        let anchor_frame = 5_250 * 48;
+        let mut stamps: Vec<MediaTime> = Vec::new();
+        for n in 0..500i64 {
+            // A decoder emits in presentation order; arrival jitter moves
+            // only the instant it is handed over, by up to ±15 ms.
+            let jitter = [0, 15, -15, 7, -7][usize::try_from(n % 5).unwrap()];
+            time.set(5_000 * MS + n * 40 * MS + jitter * MS);
+            let pts_us = n * 40_000;
+            let heard = Some((anchor_frame + pts_us * 48 / 1_000, 48_000));
+            let (due, stamp) = clock
+                .place(pts_us, heard, LEAD, cadence, Some(&anchor))
+                .unwrap();
+            assert!(stamps.last().is_none_or(|last| *last < stamp), "in order");
+            stamps.push(stamp);
+            line.push_at(&store, 1, picture(), stamp, due, stamp);
+        }
+        // (The output clock here is manual, so nothing falls due in real
+        // time: the line fills to its cap. Only supersession is measured.)
+        assert_eq!(line.superseded(), 0, "no step back in steady state");
+    }
+
+    /// The line is bounded by count whatever the lead: a decoder running
+    /// far ahead (before the programme starts) never holds more than
+    /// `PICTURE_DELAY_CAP` decoded pictures, and every drop is counted.
+    #[test]
+    fn the_decoded_line_is_bounded_and_counts_its_drops() {
+        let store = TileStore::<Nv12Image>::with_defaults("t");
+        let mut line = PictureDelay::new();
+        let far = Instant::now() + Duration::from_secs(60);
+        for n in 0..100 {
+            let stamp = MediaTime::from_nanos(n * 40 * MS);
+            line.push_at(&store, 1, picture(), stamp, far, stamp);
+            assert!(line.held() <= PICTURE_DELAY_CAP);
+        }
+        assert_eq!(line.held(), PICTURE_DELAY_CAP);
+        assert_eq!(
+            line.dropped(),
+            100 - u64::try_from(PICTURE_DELAY_CAP).unwrap()
+        );
+        // 1080p NV12 tiles: the worst case held per source.
+        let bytes = PICTURE_DELAY_CAP * 1920 * 1080 * 3 / 2;
+        assert!(bytes <= 40_000_000, "{bytes} bytes");
+    }
+
+    /// A re-anchor of the sound (a lead change, a long stall) moves the
+    /// pictures by the same amount from the next picture on: the stamp
+    /// follows the sound's position in the same tick.
+    #[test]
+    fn a_reanchor_moves_the_pictures_with_the_sound() {
+        let cadence = Rational::new(25, 1);
+        let (_, anchor) = origin(0);
+        let mut clock = PictureClock::default();
+        let at = |clock: &mut PictureClock, frame: i64| {
+            clock
+                .place(0, Some((frame, 48_000)), LEAD, cadence, Some(&anchor))
+                .unwrap()
+                .1
+                .as_nanos()
+        };
+        let before = at(&mut clock, 48_000);
+        // The sound's timeline moved 150 ms later (a raised lead).
+        let after = at(&mut clock, 48_000 + 150 * 48);
+        assert_eq!(after - before, 150 * MS);
+    }
+
+    /// 25 fps into 50 and 30 fps into 25: the chosen tick is the nearest,
+    /// within half an output frame; at 30 → 25 one source picture in six
+    /// never reaches a tick (it is superseded in the tile, not reordered).
+    #[test]
+    fn rate_conversion_keeps_the_nearest_tick() {
+        for (src_fps, out_fps) in [(25i64, 50i64), (30, 25), (50, 25)] {
+            let cadence = Rational::new(out_fps, 1);
+            let period = 1_000_000_000 / out_fps;
+            let (_, anchor) = origin(0);
+            let mut clock = PictureClock::default();
+            let mut worst = 0i64;
+            let mut shown = std::collections::BTreeMap::new();
+            for n in 0..(src_fps * 4) {
+                let heard_ns = 1_000_000_000 + n * 1_000_000_000 / src_fps;
+                let frame = heard_ns * 48 / 1_000_000;
+                let (_, stamp) = clock
+                    .place(0, Some((frame, 48_000)), LEAD, cadence, Some(&anchor))
+                    .unwrap();
+                let tick = (stamp.as_nanos() + period - 1).div_euclid(period);
+                shown.insert(tick, n);
+                let tick_ns = MediaTime::from_tick(tick, cadence).as_nanos();
+                worst = worst.max((tick_ns - frame * 1_000_000 / 48).abs());
+            }
+            assert!(
+                worst <= period / 2 + 1,
+                "{src_fps} -> {out_fps}: worst {worst} ns"
+            );
+            eprintln!(
+                "{src_fps} -> {out_fps} fps: worst |A/V| {} us, {} of {} pictures reach a tick",
+                worst / 1_000,
+                shown.len(),
+                src_fps * 4
+            );
+        }
     }
 }
