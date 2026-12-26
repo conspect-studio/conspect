@@ -2366,12 +2366,20 @@ def size_handoffs(log: str, fps: int = BG_FPS) -> tuple[list[dict], list[str]]:
     hand-off (break then make: one codec instance only) are not judged here; the receiver rate checks still apply."""
     rows, bad = [], []
     frame_us = 1_000_000 / fps
+    # Reported, never a pass or a failure by themselves: a step kept the working encoder (and retries), or changed
+    # only the bitrate in place. The receiver checks judge what was sent meanwhile.
+    for m in re.finditer(r'^\s*(\d+\.\d+)\s.*LiveRig: size step to (\d+x\d+) failed \(([^)]*)\); kept (\d+x\d+)', log, re.M):
+        rows.append(dict(at=float(m[1]), kept=m[4], wanted=m[2], why=m[3]))
+    for m in re.finditer(r'^\s*(\d+\.\d+)\s.*LiveRig: step (\w+) bitrate (\d+) in place', log, re.M):
+        rows.append(dict(at=float(m[1]), step=m[2], bitrate_in_place=int(m[3])))
     for m in HANDOFF_LINE.finditer(log):
         missing = max(0, round(int(m[3]) / frame_us) - 1)
         rows.append(dict(at=float(m[1]), overlap_ms=int(m[2]), gap_us=int(m[3]), frames_missing=missing,
                          forced=m[4] == 'true'))
         if missing:
-            bad.append(f'size step at {m[1]}: {missing} frame(s) missing across the hand-off (gap {m[3]} us)')
+            bad.append(f'size step at {m[1]}: {missing} frame(s) missing across the hand-off (gap {m[3]} us'
+                       f'{", forced" if m[4] == "true" else ""})')
+    rows.sort(key=lambda r: r['at'])
     return rows, bad
 
 

@@ -73,7 +73,8 @@ internal fun encoderInstances(cfg: LiveVideoConfig): Int = runCatching {
  * Timestamps: [stamp] maps the image's sensor time (ns) onto the session clock; null drops the frame.
  */
 internal class LiveVideoEncoder(
-    private val cfg: LiveVideoConfig,
+    /** Size, rate and starting bitrate this encoder was built with (a bitrate change in place does not change it). */
+    val cfg: LiveVideoConfig,
     private val stamp: (Long) -> Long?,
     private val sink: (EncodedUnit) -> Unit,
     private val onError: (Exception) -> Unit,

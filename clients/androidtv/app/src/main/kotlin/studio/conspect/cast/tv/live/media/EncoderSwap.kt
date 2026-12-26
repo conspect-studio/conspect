@@ -10,12 +10,21 @@ package studio.conspect.cast.tv.live.media
  *   released, its later units dropped).
  * One stream on the wire at any time, in media order: choice, hand-off and publish run under one lock. The camera and
  * the ISO are not touched. Pure (encoders are a type parameter; tested with fakes).
+ *
+ * The publish closures run under the lock, so they must only hand the unit on: MoqPublisher.video does a non-blocking
+ * MoqMediaProducer.writeFrame (it appends to the track's current group in memory; the network is drained elsewhere)
+ * and counters. A publish must never block, wait for the network, or call back into this swap.
+ *
+ * The old encoder stalled (no unit for [stallMs] while the next one holds its key): the hand-off finishes then, not
+ * after [maxBuffered] held units. A finished hand-off's [Handoff.gapUs] is the media time between the last old unit
+ * and the first new one; more than one frame interval is frames missing, forced or not (the probe counts both).
  */
 internal class EncoderSwap<E : Any>(
     private val release: (E) -> Unit,
     private val requestKey: (E) -> Unit,
     private val nowMs: () -> Long,
     private val maxBuffered: Int = 30,
+    private val stallMs: Long = 300,
     private val onHandoff: (Handoff) -> Unit = {},
 ) {
     /** One finished hand-off: [overlapMs] from [begin] to the swap, [gapUs] the media time from the last old unit to
@@ -29,6 +38,8 @@ internal class EncoderSwap<E : Any>(
         private set
     private var beganMs = 0L
     private var lastPts = Long.MIN_VALUE
+    /** When the current encoder last gave a unit (its stall decides a forced hand-off). */
+    private var lastCurrentMs = 0L
     private var cut: Long? = null
     private val held = ArrayList<Pair<Long, () -> Unit>>()
     @Volatile var lastHandoff: Handoff? = null
@@ -48,7 +59,7 @@ internal class EncoderSwap<E : Any>(
     fun begin(e: E) {
         val dropped = synchronized(lock) {
             if (current == null) { current = e; null }
-            else { val d = next; next = e; beganMs = nowMs(); cut = null; held.clear(); d }
+            else { val d = next; next = e; beganMs = nowMs(); lastCurrentMs = beganMs; cut = null; held.clear(); d }
         }
         dropped?.let(release)
     }
@@ -63,6 +74,7 @@ internal class EncoderSwap<E : Any>(
         val out = synchronized(lock) {
             when {
                 e === current -> {
+                    lastCurrentMs = nowMs()
                     val k = cut
                     if (k != null && ptsUs >= k) { old = finish(forced = false); false }
                     else if (ptsUs > lastPts) { publish(); lastPts = ptsUs; true }
@@ -72,11 +84,15 @@ internal class EncoderSwap<E : Any>(
                     if (cut == null) {
                         if (!key) false
                         else if (ptsUs <= lastPts) { askKey = true; false }
-                        else { cut = ptsUs; held += ptsUs to publish; true }
+                        else {
+                            cut = ptsUs; held += ptsUs to publish
+                            if (nowMs() - lastCurrentMs >= stallMs) old = finish(forced = true)
+                            true
+                        }
                     } else {
                         held += ptsUs to publish
                         // The old encoder stopped giving units (stalled): the next one goes on without it.
-                        if (held.size > maxBuffered) old = finish(forced = true)
+                        if (held.size > maxBuffered || nowMs() - lastCurrentMs >= stallMs) old = finish(forced = true)
                         true
                     }
                 }
@@ -101,18 +117,20 @@ internal class EncoderSwap<E : Any>(
     }
 
     /**
-     * The hand-off is over its time ([pendingMs]) or the next encoder failed: with a keyframe already held it is
-     * completed (forced); otherwise the next encoder is dropped and the current one goes on.
+     * The hand-off is over its time ([pendingMs]): with a keyframe already held it is completed (forced); otherwise
+     * the next encoder is dropped and the current one goes on (lead: the working encoder is never stopped before its
+     * replacement gave a usable keyframe). Returns true when the hand-off completed.
      */
-    fun settle() {
+    fun settle(): Boolean {
         var gone: E? = null
         var done = false
         synchronized(lock) {
-            val n = next ?: return
+            val n = next ?: return false
             gone = if (cut != null) finish(forced = true).also { done = true } else { next = null; held.clear(); n }
         }
         gone?.let(release)
         if (done) lastHandoff?.let(onHandoff)
+        return done
     }
 
     /** The next encoder failed: drop it, the current one goes on (nothing of it was sent). */

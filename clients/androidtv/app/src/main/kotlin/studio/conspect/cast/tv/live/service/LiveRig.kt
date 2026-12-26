@@ -184,7 +184,10 @@ internal class LiveRig(
     private val venc: LiveVideoEncoder? get() = swap.current
     private val swap = studio.conspect.cast.tv.live.media.EncoderSwap<LiveVideoEncoder>(
         release = { it.release() }, requestKey = { it.requestKeyframe() }, nowMs = { nowMs() },
-        onHandoff = { o -> android.util.Log.i("LiveRig", "size step handed over in ${o.overlapMs} ms gap_us=${o.gapUs} forced=${o.forced}") })
+        onHandoff = { o ->
+            android.util.Log.i("LiveRig", "size step handed over in ${o.overlapMs} ms gap_us=${o.gapUs} forced=${o.forced}")
+            handedOver()
+        })
     @Volatile private var aenc: LiveAudioEncoder? = null
     private val vRestart = PartRestarter()
     private val aRestart = PartRestarter()
@@ -370,7 +373,14 @@ internal class LiveRig(
                 // Pictures flow again: a camera failure from before is over (one state for the screen: lead, font 2.0).
                 if (failure?.startsWith("Camera") == true) failure = null
             }
-        }) { e -> h.post { val enc = self; if (enc != null && enc === swap.next) swap.dropNext(enc) else videoEncoderFailed(e) } }
+        }) { e -> h.post {
+            val enc = self
+            if (enc != null && enc === swap.next) {
+                // The replacement failed during a hand-off: the working encoder stays; the step is tried again later.
+                swap.dropNext(enc)
+                swap.current?.let { stepFailed(it, configFor(step), "the new encoder failed: ${e.javaClass.simpleName}") }
+            } else if (enc === swap.current) videoEncoderFailed(e)
+        } }
             .also { self = it }
     }
 
@@ -590,33 +600,88 @@ internal class LiveRig(
     override fun trimMemory() {}
 
     /**
-     * Heat, battery, a busy encoder: a new live encoder for the new step, make before break (lead, #1070 rule 4). The
-     * camera keeps running and the ISO never notices: the new encoder is fed beside the old one and takes over at its
-     * first keyframe ([swap], cut by media time). Without an ISO the camera stays at its size and the new encoder's
-     * frames are scaled (resamplePlane). AUDIO_ONLY stops live video; leaving it starts it.
-     * A codec that cannot run two instances (or a failure to make the second) falls back to break then make.
+     * Heat, battery, a busy encoder: the live encoder for the new step (lead, #1070 rule 4). The camera keeps running
+     * and the ISO never notices.
+     * - Same size (LOWER_BITRATE, and back): the bitrate changes in place; no new encoder.
+     * - Another size: make before break. The new encoder is fed beside the working one and takes over at its first
+     *   usable keyframe ([swap], cut by media time). The working encoder is never stopped before that: a new one that
+     *   throws, fails or gives no key in [HANDOVER_MAX_MS] is released, the working one keeps the wire at the bitrate
+     *   of the step, and the step is tried again after 10, 30, then 60 s ([StepRetry]). A wrong size is not an outage.
+     * - A codec that reports fewer than two instances: break then make. If the new one then cannot be made, the old
+     *   size is started again at once.
+     * Without an ISO the camera stays at the full live size and a smaller encoder takes scaled frames. AUDIO_ONLY
+     * stops live video; leaving it starts it.
      */
     fun deviceStep(s: DeviceStep) = h.post {
         if (s == step) return@post
         step = s
-        val cur = venc
-        when {
-            !liveVideoWanted() -> { swap.set(null); if (iso == null) stopCamera() }
-            cur == null || !cameraOn -> startVideo()
-            else -> handOver(configFor(s))
-        }
+        retryPending?.let { h.removeCallbacks(it) }; retryPending = null
+        stepRetry.succeeded()
+        applyStep()
         onChanged()
     }.let {}
 
-    private fun handOver(c: LiveVideoConfig) {
-        val second = if (encoderInstances(c) >= 2) runCatching { newEncoder(c) }.getOrNull() else null
-        if (second == null) { swap.set(null); startVideo(); return }
+    private val stepRetry = StepRetry()
+    private var retryPending: Runnable? = null
+
+    /** Rig thread: bring the live encoder to [step]'s config. */
+    private fun applyStep() {
+        val cur = venc
+        val c = configFor(step)
+        when {
+            !liveVideoWanted() -> { swap.set(null); if (iso == null) stopCamera() }
+            cur == null || !cameraOn -> startVideo()
+            cur.cfg.width == c.width && cur.cfg.height == c.height && cur.cfg.fps == c.fps -> {
+                cur.setBitrate(c.bitrateBps)
+                android.util.Log.i("LiveRig", "step ${step} bitrate ${c.bitrateBps} in place")
+            }
+            encoderInstances(c) < 2 -> breakThenMake(cur.cfg, c)
+            else -> handOver(cur, c)
+        }
+    }
+
+    private fun handOver(cur: LiveVideoEncoder, c: LiveVideoConfig) {
+        if (swap.next != null) return // one hand-off at a time; the step is read again when it ends
+        val second = runCatching { newEncoder(c) }.getOrNull()
+        if (second == null) { stepFailed(cur, c, "the new encoder could not be made"); return }
         swap.begin(second)
-        // The old encoder keeps the wire until the new one's first keyframe: ask for it now, and bound the overlap.
-        // No usable key within HANDOVER_MAX_MS: a held key is forced in; with none, the step still applies, by break
-        // then make (the old encoder is at the wrong size, so keeping it would ignore the step).
+        // The working encoder keeps the wire until the new one's first keyframe: ask for it now, bound the overlap.
         second.requestKeyframe()
-        h.postDelayed({ if (swap.next === second) { swap.settle(); if (swap.current !== second) swap.set(null).also { startVideo() } } }, HANDOVER_MAX_MS)
+        h.postDelayed({
+            if (swap.next !== second) return@postDelayed
+            if (!swap.settle()) swap.current?.let { stepFailed(it, c, "no keyframe in $HANDOVER_MAX_MS ms") }
+        }, HANDOVER_MAX_MS)
+    }
+
+    /** A hand-off ended (on the encoder thread): a step that changed meanwhile is applied now. */
+    private fun handedOver() = h.post {
+        if (!running) return@post
+        stepRetry.succeeded()
+        val c = configFor(step)
+        val cur = venc ?: return@post
+        if (cur.cfg.width != c.width || cur.cfg.height != c.height) applyStep()
+    }.let {}
+
+    /** The working encoder stays; its bitrate follows the step; the step is tried again later. */
+    private fun stepFailed(cur: LiveVideoEncoder, c: LiveVideoConfig, why: String) {
+        cur.setBitrate(minOf(c.bitrateBps, cur.cfg.bitrateBps))
+        val wait = stepRetry.failed()
+        android.util.Log.w("LiveRig", "size step to ${c.width}x${c.height} failed ($why); kept ${cur.cfg.width}x${cur.cfg.height}, retry in ${wait / 1000} s")
+        val r = Runnable { retryPending = null; if (running) applyStep() }
+        retryPending = r
+        h.postDelayed(r, wait)
+    }
+
+    /** One codec instance only: the old encoder goes first; if the new one cannot be made, the old size comes back. */
+    private fun breakThenMake(old: LiveVideoConfig, c: LiveVideoConfig) {
+        swap.set(null)
+        val made = runCatching { newEncoder(c) }.getOrNull()
+            ?: runCatching { newEncoder(old) }.getOrNull().also {
+                android.util.Log.w("LiveRig", "size step to ${c.width}x${c.height} failed; back to ${old.width}x${old.height}")
+            }
+        if (made == null) { h.postDelayed(::startVideo, vRestart.failed(nowMs())); return }
+        swap.set(made)
+        made.requestKeyframe()
     }
 
     private fun configFor(s: DeviceStep): LiveVideoConfig = supervisedConfig(deviceConfig(cfg, s))

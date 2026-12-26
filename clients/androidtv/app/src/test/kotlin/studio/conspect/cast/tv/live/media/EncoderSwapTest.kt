@@ -50,17 +50,32 @@ class EncoderSwapTest {
     @Test fun aStalledOldEncoderIsForcedOutAfterTheBuffer() {
         swap.begin(a); out(a, 0, key = true)
         swap.begin(b)
-        for (i in 1..6) out(b, i, key = i == 1)
+        for (i in 1..6) { now += 10; out(b, i, key = i == 1) }
         assertEquals(listOf("a"), released)
         assertTrue(handoffs.single().forced)
         assertEquals((0..6).map { it * f }, wire.map { it.second })
+    }
+
+    /** Lead: the old encoder silent 300 ms while the new one holds its key finishes the hand-off then. */
+    @Test fun anOldEncoderSilentFor300msIsForcedOutAndTheGapIsCounted() {
+        swap.begin(a); out(a, 0, key = true)
+        now = 1_000; swap.begin(b)
+        now = 1_100; out(a, 1)
+        now = 1_200; out(b, 3, key = true)   // a key past what went out; the old one should cover 2
+        assertSame(a, swap.current)
+        now = 1_400; out(b, 4)               // 300 ms since the old one's last unit
+        assertSame(b, swap.current)
+        val h = handoffs.single()
+        assertTrue(h.forced)
+        assertEquals(2 * f, h.gapUs)         // frame 2 never went out: one frame missing, forced or not
+        assertEquals(listOf(0L, f, 3 * f, 4 * f), wire.map { it.second })
     }
 
     @Test fun settleWithoutAKeyKeepsTheOldOne() {
         swap.begin(a); out(a, 0, key = true)
         swap.begin(b); out(b, 1)
         assertEquals(0L, swap.pendingMs())
-        swap.settle()
+        assertFalse(swap.settle())
         assertSame(a, swap.current); assertEquals(listOf("b"), released); assertTrue(handoffs.isEmpty())
         out(a, 1); assertEquals(2, wire.size)
     }

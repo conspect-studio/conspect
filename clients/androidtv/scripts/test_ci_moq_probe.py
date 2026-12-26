@@ -1492,8 +1492,15 @@ class SizeHandoffTest(unittest.TestCase):
         rows, bad = mp.size_handoffs(log)
         self.assertEqual([0, 2], [r['frames_missing'] for r in rows])
         self.assertEqual([False, True], [r['forced'] for r in rows])
-        self.assertEqual(['size step at 20.000: 2 frame(s) missing across the hand-off (gap 100000 us)'], bad)
+        self.assertEqual(['size step at 20.000: 2 frame(s) missing across the hand-off (gap 100000 us, forced)'], bad)
         self.assertEqual(([], []), mp.size_handoffs(''))
+
+    def test_a_kept_encoder_and_a_bitrate_in_place_are_reported_not_judged(self):
+        log = ('   5.000  1 2 I LiveRig: step LOWER_BITRATE bitrate 900000 in place\n'
+               '   9.000  1 2 W LiveRig: size step to 320x180 failed (no keyframe in 2000 ms); kept 640x360, retry in 10 s\n')
+        rows, bad = mp.size_handoffs(log)
+        self.assertEqual([], bad)
+        self.assertEqual([900000, '640x360'], [rows[0]['bitrate_in_place'], rows[1]['kept']])
 
 
 class SwitchTapsTest(unittest.TestCase):
