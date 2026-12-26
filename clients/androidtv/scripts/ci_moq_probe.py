@@ -1396,20 +1396,23 @@ def promise_round(device, fingerprint, receiver, sleep=time.sleep) -> dict:
     sleep(LIVE_WAIT_S)
     sh('input', 'keyevent', 'KEYCODE_HOME')
     sh('pm', 'revoke', es.APP_ID, 'android.permission.CAMERA')
-    sleep(ALERT_WAIT_S)
-    for name, age in (('revoked-early-tap', False), ('revoked-late-tap', True)):
-        if age:
-            op('age')
-        def tap():
-            via = tap_notification(sh, INTERRUPTED_TITLE, sleep)
-            steps.setdefault('_via', {})[name] = via
-            if via != 'notification':
-                sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)
-        r = step(name, tap, wait=6)
-        r['activity'] = resumed_activity(sh)
-        r['says'] = screen_says(device)
-        sh('input', 'keyevent', 'KEYCODE_HOME')
-    sh('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
+    try:  # the later rounds need the camera: granted again whatever happens here
+        sleep(ALERT_WAIT_S)
+        for name, age in (('revoked-early-tap', False), ('revoked-late-tap', True)):
+            if age:
+                op('age')
+
+            def tap(name=name):
+                via = tap_notification(sh, INTERRUPTED_TITLE, sleep)
+                steps.setdefault('_via', {})[name] = via
+                if via != 'notification':
+                    sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)
+            r = step(name, tap, wait=6)
+            r['activity'] = resumed_activity(sh)
+            r['says'] = screen_says(device)
+            sh('input', 'keyevent', 'KEYCODE_HOME')
+    finally:
+        sh('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
     op('stop')
     sleep(3)
     steps['missing_acks'] = acks
