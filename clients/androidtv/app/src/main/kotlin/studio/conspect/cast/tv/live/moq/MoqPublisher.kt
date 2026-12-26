@@ -116,7 +116,12 @@ internal class MoqPublisher(
         private set
     @Volatile var sentAudio = 0L
         private set
-    /** Written into a connection that was not acknowledging at the time (lead: "sent, not confirmed"). */
+    /**
+     * Written into a connection while [AckWatch] judged the peer silent (300 ms without acknowledged progress) and never
+     * confirmed afterwards (lead: "sent, not confirmed"). It can only see what the watch sees: in run 51949868154 the
+     * path-dead-2 cut was never judged silent (lone peer probes counted as replies), so units the receiver never got
+     * stayed out of it. With acknowledged progress as the evidence, the same cut now counts here.
+     */
     @Volatile var unconfirmedVideo = 0L
         private set
     @Volatile var unconfirmedAudio = 0L
@@ -389,14 +394,18 @@ internal class MoqPublisher(
             delay(AckWatch.STEP_MS)
             val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
             val now = nowMs()
-            when (StallPolicy.on(w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), now), peerSilent, peerStalled)) {
+            val verdict = w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), now,
+                rttUs = st.rttUs?.toLong(), packetsLost = st.packetsLost?.toLong())
+            when (StallPolicy.on(verdict, peerSilent, peerStalled)) {
                 StallPolicy.Action.NONE -> {}
-                StallPolicy.Action.CONFIRM -> settlePending(confirmed = true)
+                // Lead (run 51949868154, path-dead-2 missed): the steps are marked at every silence window, not only at
+                // a stall, so a missed cut shows what the watch saw.
+                StallPolicy.Action.CONFIRM -> { mark("ack-steps:${w.recent.joinToString(";")}"); settlePending(confirmed = true) }
                 StallPolicy.Action.RECOVER -> {
                     settlePending(confirmed = true)
                     peerStalled = false; stalledAt = -1; stallsRecovered++; mark("stall-recovered"); dropWarmLease(); view()
                 }
-                StallPolicy.Action.HOLD_UNCONFIRMED -> peerSilent = true
+                StallPolicy.Action.HOLD_UNCONFIRMED -> { peerSilent = true; mark("silent") }
                 StallPolicy.Action.STALL -> {
                     peerStalled = true; stalledAt = now; stalls++; mark("stalled"); mark("ack-steps:${w.recent.joinToString(";")}"); view(); warmLease()
                 }
@@ -517,9 +526,17 @@ internal object StallPolicy {
 }
 
 /**
- * Peer liveness from QUIC counters, pure. OK: the peer sent something (an ACK at least) since the last sample, or we
- * sent nothing. SILENT: we sent and nothing came back since [silentSinceMs] (over 300 ms: a normal ACK delay is
+ * Peer liveness from QUIC counters, pure. OK: the peer acknowledged progress since the last sample, or we sent
+ * nothing. SILENT: we sent and nothing was acknowledged since [silentSinceMs] (over 300 ms: a normal ACK delay is
  * 25 ms plus the round trip). DEAD: silent for [SILENT_MS] while sending.
+ *
+ * What counts as acknowledged progress (lead, run 51949868154: path-dead-2 was never noticed; the cut drops only our
+ * direction, so the receiver's own probes kept arriving and "a packet came back" restarted the clock). The stats give
+ * no acked-packet or in-flight count (moq-ffi 0.4.27 MoqSessionStats: rtt, send-rate estimate, bytes and packets
+ * sent/received/lost). An ACK that acknowledges NEW packets is what moves the smoothed RTT (a sample is taken only
+ * when the largest acknowledged packet advances) or declares losses; a peer probe or PING while it hears nothing
+ * moves neither. So, when the RTT is reported: heard = a peer packet arrived AND (the RTT changed, or losses grew, or
+ * a burst of [BURST] packets arrived in one step, which no probe sends). Without an RTT: any peer packet, as before.
  */
 internal class AckWatch {
     enum class Verdict { OK, SILENT, DEAD }
@@ -535,14 +552,24 @@ internal class AckWatch {
     /** The last samples as "sentDelta/receivedDelta" (diagnostics: what the watch saw before a stall). */
     val recent = ArrayDeque<String>()
 
-    fun sample(packetsSent: Long?, packetsReceived: Long?, nowMs: Long): Verdict {
+    private var lastRtt: Long? = null
+    private var lost = -1L
+
+    fun sample(packetsSent: Long?, packetsReceived: Long?, nowMs: Long, rttUs: Long? = null, packetsLost: Long? = null): Verdict {
         if (packetsSent == null || packetsReceived == null) return Verdict.OK
         val got = if (received >= 0) packetsReceived - received else 0
-        if (sent >= 0) { recent.addLast("${packetsSent - sent}/$got"); if (recent.size > 20) recent.removeFirst() }
-        // Diagnostics only (run 51904479070, path-dead-5 took 2163 ms on a 2 s budget): [recent] is marked at a stall,
-        // to show whether lone peer packets (probes through a path dead in our direction only) restarted the clock.
-        val heard = received >= 0 && packetsReceived > received
+        val rttMoved = rttUs != null && lastRtt != null && rttUs != lastRtt
+        val lossGrew = packetsLost != null && lost >= 0 && packetsLost > lost
+        if (sent >= 0) {
+            // "sent/received" and, with an RTT, "+" when it moved (an ACK of new packets) or "!" when it did not.
+            recent.addLast("${packetsSent - sent}/$got" + if (rttUs == null || got == 0L) "" else if (rttMoved || lossGrew) "+" else "!")
+            if (recent.size > 20) recent.removeFirst()
+        }
+        val arrived = received >= 0 && packetsReceived > received
+        val heard = arrived && (rttUs == null || rttMoved || lossGrew || got >= BURST)
         sent = packetsSent; received = packetsReceived
+        if (rttUs != null) lastRtt = rttUs
+        if (packetsLost != null) lost = packetsLost
         // A reply is owed while anything was sent since the peer was last heard. Run 51862616491 (path-dead-5,
         // 2136 ms): a dead path fills QUIC's congestion window, the sender then STOPS sending new packets, and
         // "nothing sent this step" used to restart the silence clock. Only a quiet sender with nothing outstanding
@@ -561,5 +588,9 @@ internal class AckWatch {
     /** 1.25 s of total silence while sending, measured from the last sample that heard the peer (an ACK is due
      * every couple of packets). Worst case from the cut: the last reply heard up to one RTT plus one [STEP_MS] after
      * it, then [SILENT_MS], then the view's post: about 1.25 + 0.1 + RTT + post, inside the 2 s lead asked for. */
-    companion object { const val SILENT_MS = 1_250L; const val STEP_MS = 100L }
+    companion object {
+        const val SILENT_MS = 1_250L; const val STEP_MS = 100L
+        /** Peer packets in one step that only acknowledgements explain (a PTO probe is one or two datagrams). */
+        const val BURST = 4L
+    }
 }

@@ -134,4 +134,52 @@ class AckWatchTest {
             }
         }
     }
+
+    /** Lead, run 51949868154 (path-dead-2 never noticed, the receiver got nothing for 2 s): the cut drops only our
+     *  direction, so the peer's lone probes still arrive. They acknowledge nothing new: the RTT does not move. */
+    @Test fun loneProbesThatAcknowledgeNothingDoNotHideADeadPath() {
+        val w = AckWatch()
+        var sent = 0L; var recv = 0L; var t = 0L; var rtt = 40_000L
+        for (i in 0 until 50) { sent += 10; recv += 5; rtt += if (i % 2 == 0) 37 else -29; w.sample(sent, recv, t, rtt, 0); t += 100 }
+        val cut = t
+        var dead = -1L
+        while (t < cut + 3_000 && dead < 0) {
+            sent += 3
+            if ((t - cut) % 300 == 0L) recv += 1                // a probe or PING from the peer, every 300 ms
+            if (w.sample(sent, recv, t, rtt, 0) == DEAD) dead = t // the RTT is frozen: no new packet acknowledged
+            t += 100
+        }
+        assertTrue("dead ${dead - cut} ms after the cut", dead > 0 && dead - cut <= AckWatch.SILENT_MS + AckWatch.STEP_MS)
+    }
+
+    /** ...while real acknowledgements, even a single one per step, keep it alive: the RTT moves with each. */
+    @Test fun acknowledgementsThatMoveTheRttKeepItAlive() {
+        val w = AckWatch()
+        var sent = 0L; var recv = 0L; var rtt = 40_000L
+        for (i in 0 until 200) { sent += 10; recv += 1; rtt += if (i % 2 == 0) 50 else -40
+            assertEquals(OK, w.sample(sent, recv, i * 100L, rtt, 0)) }
+    }
+
+    /** A burst of peer packets in one step is acknowledgements even with an unchanged RTT; declared losses count too. */
+    @Test fun aBurstOrNewLossesCountAsHeard() {
+        val w = AckWatch()
+        w.sample(0, 0, 0, 40_000, 0)
+        var t = 0L
+        for (i in 1..30) { t += 100; assertEquals(OK, w.sample(10L * i, 4L * i, t, 40_000, 0)) }
+        val v = AckWatch(); v.sample(0, 0, 0, 40_000, 0)
+        for (i in 1..30) assertEquals(OK, v.sample(10L * i, 1L * i, 100L * i, 40_000, i.toLong()))
+    }
+
+    /** "A 1.15 s reply gap is never dead" holds with the RTT too: each reply moves it. */
+    @Test fun aReplyGapUnderTheThresholdIsNeverDeadWithRtt() {
+        val gap = AckWatch.SILENT_MS - AckWatch.STEP_MS
+        val w = AckWatch()
+        var sent = 0L; var recv = 0L; var t = 0L; var next = 0L; var rtt = 40_000L
+        while (t < 30_000) {
+            sent += 10
+            if (t >= next) { recv += 1; rtt += 11; next = t + gap }
+            assertNotEquals("at $t", DEAD, w.sample(sent, recv, t, rtt, 0))
+            t += AckWatch.STEP_MS
+        }
+    }
 }
