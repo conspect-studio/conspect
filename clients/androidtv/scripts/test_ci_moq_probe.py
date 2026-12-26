@@ -1479,6 +1479,21 @@ class BatteryProofTest(unittest.TestCase):
         log = self.good().replace('battery=1 plugged=false thermal=0 step=LOWEST_RESOLUTION', 'battery=1 plugged=false thermal=0 step=AUDIO_ONLY')
         self.assertTrue(any('picture was taken away' in b for b in mp.battery_proof(log, self.EV)[1]))
 
+    def test_run_51983225529_shape_a_step_held_from_heat_proves_nothing(self):
+        # Lead: thermal-critical set LOWEST, the 60 s up-hold still held it when battery-12 came; the app's line
+        # said LOWEST at 12 %, which "at least half size" accepted. The step before must be FULL, and 12 % exactly half.
+        held = self.good().replace('battery=100 plugged=false thermal=0 step=FULL', 'battery=100 plugged=false thermal=0 step=LOWEST_RESOLUTION') \
+            .replace('battery=12 plugged=false thermal=0 step=LOWER_RESOLUTION', 'battery=12 plugged=false thermal=0 step=LOWEST_RESOLUTION')
+        bad = mp.battery_proof(held, self.EV)[1]
+        self.assertIn('battery-12: step before was LOWEST_RESOLUTION, FULL expected: the battery did not cause the change', bad)
+        self.assertIn('battery-12: step LOWEST_RESOLUTION, LOWER_RESOLUTION expected', bad)
+        rows = mp.battery_proof(self.good(), self.EV)[0]
+        self.assertEqual(['FULL', 'LOWER_RESOLUTION', 'LOWEST_RESOLUTION'], [r['step_before'] for r in rows[:3]])
+
+    def test_battery_12_comes_after_heats_up_hold(self):
+        ev = {label: at for at, label, _ in mp.bg_events()}
+        self.assertGreaterEqual(ev['battery-12'] - ev['thermal-reset'], 60 + 10)
+
     def test_late_or_unrun_is_a_failure(self):
         late = self.good().replace('1001.200', '1005.900')
         self.assertTrue(any(b.startswith('battery-12: the app never saw') for b in mp.battery_proof(late, self.EV)[1]))
@@ -1568,6 +1583,33 @@ class OrientationTest(unittest.TestCase):
         png, _ = self.screen(0, False)
         self.assertFalse(mp.orientation_proof(png, self.y4m(), (390, 390, 900, 900), front=False)['ok'])
         self.assertEqual(['no screen state line'], mp.says_mismatch({}, {}))
+
+
+class PaddedTagTest(unittest.TestCase):
+    def test_lines_with_logcat_s_padded_short_tags_are_read(self):
+        # Lead (run 51983225529): the step report was blind because logcat writes 'LiveRig : ' (tag padded to the
+        # column) and the patterns wanted 'LiveRig: '. Every app line here is real logcat from that run.
+        log = ('         1798308456.513 12539 12587 I LiveCamera: encoder c2.android.avc.encoder 320x180@30 software=true\n'
+               '         1798308456.691 12539 12592 I LiveRig : size step handed over in 71 ms gap_us=33333 forced=false\n'
+               '         1798308638.892 12539 12587 W LiveRig : size step to 640x360 failed (no keyframe in 2000 ms); kept 320x180, retry in 10 s\n'
+               '         1798308640.000 12539 12587 I LiveRig : step LOWER_BITRATE bitrate 1500000 in place\n')
+        rows, bad = mp.size_handoffs(log)
+        self.assertEqual([], bad)
+        self.assertEqual([1798308456.691, 1798308638.892, 1798308640.0], [r['at'] for r in rows])
+        self.assertEqual(33333, rows[0]['gap_us'])
+        enc = '         1798308268.484 12539 12587 I LiveCamera: encoder c2.android.avc.encoder 640x360@30 software=true\n'
+        steps = mp.step_report(enc + log, {})
+        self.assertEqual([33333], [r['gap_us'] for r in steps])
+        self.assertEqual(['handoff'], [r['how'] for r in steps])
+        # An encoder no line explains fails; a kept-old step and break then make are explained.
+        more = ('         1798308636.884 12539 12587 I LiveCamera: encoder c2.android.avc.encoder 640x360@30 software=true\n'
+                '         1798308638.892 12539 12587 W LiveRig : size step to 640x360 failed (no keyframe in 2000 ms); kept 320x180, retry in 10 s\n'
+                '         1798308700.000 12539 12587 I LiveRig : size step to 640x360 break then make (one encoder instance)\n'
+                '         1798308700.100 12539 12587 I LiveCamera: encoder c2.android.avc.encoder 640x360@30 software=true\n'
+                '         1798308900.000 12539 12587 I LiveCamera: encoder c2.android.avc.encoder 320x180@30 software=true\n')
+        steps = mp.step_report(enc + log + more, {})
+        self.assertEqual(['handoff', 'kept_old', 'break_then_make', None], [r['how'] for r in steps])
+        self.assertEqual(1, len(mp.step_problems(steps)))
 
 
 class SwitchTapsTest(unittest.TestCase):

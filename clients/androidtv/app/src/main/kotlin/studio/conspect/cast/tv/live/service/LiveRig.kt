@@ -694,6 +694,7 @@ internal class LiveRig(
 
     /** One codec instance only: the old encoder goes first; if the new one cannot be made, the old size comes back. */
     private fun breakThenMake(old: LiveVideoConfig, c: LiveVideoConfig) {
+        android.util.Log.i("LiveRig", "size step to ${c.width}x${c.height} break then make (one encoder instance)")
         swap.set(null)
         val made = runCatching { newEncoder(c) }.getOrNull()
             ?: runCatching { newEncoder(old) }.getOrNull().also {

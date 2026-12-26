@@ -552,6 +552,10 @@ def dev_ms(e: dict, key: str = 'unix_ms') -> int:
     return int(e[key]) + int(e.get('offset_ms') or 0)
 
 
+# The governor's up-hold (DeviceGovernor, 60 s) plus margin for the once-a-second facts and the hand-off.
+THERMAL_TO_BATTERY_S = 80
+
+
 def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[str]]]]:
     t, out = 20, []
 
@@ -577,7 +581,9 @@ def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[st
     add(10, 'doze-end', ['dumpsys', 'deviceidle', 'unforce'], ['dumpsys', 'battery', 'reset'],
         ['input', 'keyevent', 'KEYCODE_WAKEUP'])
     add(30, 'thermal-critical', ['cmd', 'thermalservice', 'override-status', '4'])
-    add(30, 'thermal-reset', ['cmd', 'thermalservice', 'reset'])
+    # Lead (run 51983225529): heat's step is held for the governor's 60 s up-hold after the reset, so battery-12 must
+    # come after the app is back at FULL, or the battery causes nothing visible. battery_proof requires FULL before.
+    add(THERMAL_TO_BATTERY_S, 'thermal-reset', ['cmd', 'thermalservice', 'reset'])
     add(20, 'battery-12', ['dumpsys', 'battery', 'unplug'], ['dumpsys', 'battery', 'set', 'level', '12'])
     # Lead (#1070): battery never ends a broadcast. 5 % and 1 % unplugged keep picture and sound at the full rate
     # (the smallest size), with a warning; the app's own 5 % end is gone.
@@ -1260,7 +1266,7 @@ def frame_stages(log: str) -> dict:
     periods = 0
     hand = []
     # The camera's rate line, or (pattern source, no camera: run 51940751639) the encoder side's own stages line.
-    for m in re.finditer(r'(?:LiveCamera: rate .*?hand_max_ms=(\d+)|LiveStages\s*: stages period_ms=\d+).*?(?: stages=(\S+))?$', log, re.M):
+    for m in re.finditer(r'(?:LiveCamera\s*: rate .*?hand_max_ms=(\d+)|LiveStages\s*: stages period_ms=\d+).*?(?: stages=(\S+))?$', log, re.M):
         periods += 1
         if m.group(1) is not None:
             hand.append(int(m.group(1)))
@@ -2315,7 +2321,7 @@ FULL_RATE_LOW_MAX_S = 2
 
 # Frames the window may lack before it counts as frames missing: arrival seconds at the window's two edges.
 FULL_RATE_MISSING_MAX = 2
-STAGES_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveStages: stages period_ms=(\d+) stages=(\S*)', re.M)
+STAGES_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveStages\s*: stages period_ms=(\d+) stages=(\S*)', re.M)
 FOREIGN_CRASH = re.compile(r'^\s*(\d+\.\d+)\s.*(?:AndroidRuntime: Process: ([\w.:]+)|Process ([\w.:]+) \(pid \d+\) has died)', re.M)
 
 
@@ -2382,38 +2388,56 @@ def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], f
     return rows, bad
 
 
-DEVICE_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveService: device battery=(\d+) plugged=(true|false) thermal=(-?\d+) '
+DEVICE_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveService\s*: device battery=(\d+) plugged=(true|false) thermal=(-?\d+) '
                          r'step=(\w+) warning=(\S+)', re.M)
 STEPS = ('FULL', 'LOWER_BITRATE', 'LOWER_RESOLUTION', 'LOWEST_RESOLUTION', 'AUDIO_ONLY')
-# Lead (run 51965818828): what the app must have seen and done after each battery event, from its own log line.
-# (level, plugged, the least step, the warning shown). 12 % crosses 15; 5 % announces only the lowest of 10 and 5.
+# Lead (runs 51965818828, 51983225529): what the app must have seen and done after each battery event, from its own
+# log line: (level, plugged, the step it must be at before, the exact step after, the warning shown). The step
+# before proves the battery itself caused the change (heat's step held for 60 s had hidden it): 12 % is half size
+# (DeviceGovernor: <= 15 %), 5 % the lowest (<= 10 %). 5 % announces only the lowest of 10 and 5.
 BATTERY_EXPECT = {
-    'battery-12': (12, False, 'LOWER_RESOLUTION', '12'),
-    'battery-5': (5, False, 'LOWEST_RESOLUTION', '5'),
-    'battery-1': (1, False, 'LOWEST_RESOLUTION', '1'),
-    'battery-reset': (None, True, None, '-'),
+    'battery-12': (12, False, 'FULL', 'LOWER_RESOLUTION', '12'),
+    'battery-5': (5, False, 'LOWER_RESOLUTION', 'LOWEST_RESOLUTION', '5'),
+    'battery-1': (1, False, 'LOWEST_RESOLUTION', 'LOWEST_RESOLUTION', '1'),
+    'battery-reset': (None, True, None, None, '-'),
 }
 BATTERY_SEEN_S = 4  # the service reads the device facts once a second
 SAVER_EVENTS = ('saver-on',)
-# SystemUI on the google_apis image offers battery saver at the trigger level and crashes on a missing Google
-# provider (run 51965818828, 'flipendo'). The leg turns the offer off and restores it; the level the app reads is
-# unchanged (battery_proof must still pass).
-TRIGGER_SETTING = ('global', 'low_power_trigger_level')
 
 
 def step_report(log: str, seconds: dict[int, tuple[int, int]], fps: int = BG_FPS) -> list[dict]:
     """Pure (lead): every live encoder built after the first (a size step or a rebuild), with the receiver's frames
     missing from 1 s before to 3 s after it, and the hand-off's gap_us when it was make before break (None: break then
     make). Reported for every step; frames missing in the leg fail through require_full_rate and size_handoffs."""
-    enc = [(float(m[1]), m[2]) for m in re.finditer(r'^\s*(\d+\.\d+)\s.*LiveCamera: encoder \S+ (\d+x\d+)@\d+', log, re.M)]
+    enc = [(float(m[1]), m[2]) for m in re.finditer(r'^\s*(\d+\.\d+)\s.*LiveCamera\s*: encoder \S+ (\d+x\d+)@\d+', log, re.M)]
     hand = [(float(m[1]), int(m[3])) for m in HANDOFF_LINE.finditer(log)]
+    times = lambda pat: [float(m[1]) for m in re.finditer(r'^\s*(\d+\.\d+)\s.*' + pat, log, re.M)]
+    failed, btm = times(r'LiveRig\s*: size step to \d+x\d+ failed'), times(r'LiveRig\s*: size step to \d+x\d+ break then make')
+    rebuilt = times(r'LiveRig\s*: (?:video encoder failed|lab restart encoder)')
     rows = []
     for at, size in enc[1:]:
         a = int(at) - 1
         got = [seconds[k][0] for k in range(a, a + 5) if k in seconds]
         gap = next((g for t, g in hand if at <= t <= at + 3), None)
-        rows.append(dict(at=at, size=size, gap_us=gap, receiver_frames_missing=max(0, fps * 5 - sum(got)) if got else None))
+        # What this encoder was (lead: fail when an expected step has no line): a hand-off, a step that kept the
+        # working encoder, break then make, or the rebuild after a failure (within the restart backoff).
+        how = ('handoff' if gap is not None else
+               'kept_old' if any(at <= t <= at + 3 for t in failed) else
+               'break_then_make' if any(at - 1 <= t <= at for t in btm) else
+               'rebuild' if any(at - REBUILD_WINDOW_S <= t <= at for t in rebuilt) else None)
+        rows.append(dict(at=at, size=size, how=how, gap_us=gap,
+                         receiver_frames_missing=max(0, fps * 5 - sum(got)) if got else None))
     return rows
+
+
+# The rig's longest restart backoff before an encoder is built again (PartRestarter).
+REBUILD_WINDOW_S = 70
+
+
+def step_problems(rows: list[dict]) -> list[str]:
+    """Pure: every encoder after the first must be explained by the app's own line (step_report's [how])."""
+    return [f"encoder {r['size']} at {r['at']}: no hand-off, kept-old, break-then-make or rebuild line explains it"
+            for r in rows if r['how'] is None]
 
 
 def battery_proof(log: str, events: list[dict]) -> tuple[list[dict], list[str]]:
@@ -2422,7 +2446,7 @@ def battery_proof(log: str, events: list[dict]) -> tuple[list[dict], list[str]]:
     showed must match [BATTERY_EXPECT]; a missing line is a failure (the battery logic was not proven)."""
     lines = [(float(m[1]), int(m[2]), m[3] == 'true', int(m[4]), m[5], m[6]) for m in DEVICE_LINE.finditer(log)]
     rows, bad = [], []
-    for name, (level, plugged, least, warning) in BATTERY_EXPECT.items():
+    for name, (level, plugged, before, after, warning) in BATTERY_EXPECT.items():
         ev = next((e for e in events if e['event'] == name and e.get('unix_ms')), None)
         if ev is None:
             bad.append(f'{name}: not run, the battery logic was not checked')
@@ -2435,10 +2459,15 @@ def battery_proof(log: str, events: list[dict]) -> tuple[list[dict], list[str]]:
                        f'within {BATTERY_SEEN_S} s')
             rows.append(dict(event=name, seen=None))
             continue
-        row = dict(event=name, after_s=round(hit[0] - at, 2), battery=hit[1], plugged=hit[2], step=hit[4], warning=hit[5])
+        prior = next((l for l in reversed(lines) if l[0] < at - 0.5), None)
+        row = dict(event=name, after_s=round(hit[0] - at, 2), battery=hit[1], plugged=hit[2],
+                   step_before=prior[4] if prior else None, step=hit[4], warning=hit[5])
         rows.append(row)
-        if least is not None and STEPS.index(hit[4]) < STEPS.index(least):
-            bad.append(f'{name}: step {hit[4]}, at least {least} expected')
+        if before is not None and (prior is None or prior[4] != before):
+            bad.append(f'{name}: step before was {prior[4] if prior else "unknown"}, {before} expected: the battery '
+                       f'did not cause the change')
+        if after is not None and hit[4] != after:
+            bad.append(f'{name}: step {hit[4]}, {after} expected')
         if hit[4] == 'AUDIO_ONLY':
             bad.append(f'{name}: the picture was taken away (AUDIO_ONLY); battery never does that')
         if hit[5] != warning:
@@ -2446,7 +2475,7 @@ def battery_proof(log: str, events: list[dict]) -> tuple[list[dict], list[str]]:
     return rows, bad
 
 
-HANDOFF_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveRig: size step handed over in (\d+) ms gap_us=(-?\d+) forced=(true|false)', re.M)
+HANDOFF_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveRig\s*: size step handed over in (\d+) ms gap_us=(-?\d+) forced=(true|false)', re.M)
 
 
 def size_handoffs(log: str, fps: int = BG_FPS) -> tuple[list[dict], list[str]]:
@@ -2458,9 +2487,9 @@ def size_handoffs(log: str, fps: int = BG_FPS) -> tuple[list[dict], list[str]]:
     frame_us = 1_000_000 / fps
     # Reported, never a pass or a failure by themselves: a step kept the working encoder (and retries), or changed
     # only the bitrate in place. The receiver checks judge what was sent meanwhile.
-    for m in re.finditer(r'^\s*(\d+\.\d+)\s.*LiveRig: size step to (\d+x\d+) failed \(([^)]*)\); kept (\d+x\d+)', log, re.M):
+    for m in re.finditer(r'^\s*(\d+\.\d+)\s.*LiveRig\s*: size step to (\d+x\d+) failed \(([^)]*)\); kept (\d+x\d+)', log, re.M):
         rows.append(dict(at=float(m[1]), kept=m[4], wanted=m[2], why=m[3]))
-    for m in re.finditer(r'^\s*(\d+\.\d+)\s.*LiveRig: step (\w+) bitrate (\d+) in place', log, re.M):
+    for m in re.finditer(r'^\s*(\d+\.\d+)\s.*LiveRig\s*: step (\w+) bitrate (\d+) in place', log, re.M):
         rows.append(dict(at=float(m[1]), step=m[2], bitrate_in_place=int(m[3])))
     for m in HANDOFF_LINE.finditer(log):
         missing = max(0, round(int(m[3]) / frame_us) - 1)
@@ -2485,11 +2514,6 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         device.raw('shell', 'pm', 'grant', es.APP_ID,
                    'android.permission.' + perm, timeout=30)
     result: dict = {}
-    try:
-        trigger = device.raw('shell', 'settings', 'get', *TRIGGER_SETTING, timeout=30).stdout.decode('utf-8', 'replace').strip()
-        device.raw('shell', 'settings', 'put', *TRIGGER_SETTING, '0', timeout=30)
-    except Exception:
-        trigger = None
     if receiver is not None:
         fingerprint, receiver_text = receiver.fingerprint, receiver.text
     worker = threading.Thread(target=lambda: result.setdefault(
@@ -2531,14 +2555,6 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         print(f'background event t={at}s {label} exit={codes} offset_ms={clk["offset_ms"]} '
               f'clock_error_ms={clk["clock_error_ms"]}', file=sys.stderr)
     worker.join(timeout=bg_seconds(events) + 240)
-    try:
-        if trigger is not None:
-            if trigger in ('', 'null'):
-                device.raw('shell', 'settings', 'delete', *TRIGGER_SETTING, timeout=30)
-            else:
-                device.raw('shell', 'settings', 'put', *TRIGGER_SETTING, trigger, timeout=30)
-    except Exception:
-        pass
     leg_log(device, 'background', logs)
     out = result.get('out', '')
     (logs / 'background-instrumentation.log').write_text(redact(out))
@@ -2599,6 +2615,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         verdict['steps'] = step_report(app_log, recv)
         for row in verdict['steps']:
             print('step ' + ' '.join(f'{k}={v}' for k, v in row.items()), file=sys.stderr)
+        kill_bad += step_problems(verdict['steps'])
         print('full rate under heat and battery steps: ' + json.dumps(verdict['full_rate']), file=sys.stderr)
         receiver_bad += rate_bad
     d = verdict.get('delivery')
