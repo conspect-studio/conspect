@@ -1249,3 +1249,43 @@ class IsoPcmTest(unittest.TestCase):
         self.assertIsNone(mp.iso_pcm('nothing here\n'))
         # An older build without the mic counters: the fields are None, never a guess.
         self.assertIsNone(mp.iso_pcm('I LiveRig : iso stats in:1;dropped:0\n')['pcm_dropped'])
+
+
+class InstrumentResultTest(unittest.TestCase):
+    """Run 51940751639: the background leg named the whole class and ended "OK (2 tests)" with nothing wrong. Each
+    leg now names its one method, and the result is judged on three separate conditions."""
+    M = 'keepsPublishingThroughDeviceEvents'
+
+    @staticmethod
+    def block(test, code):
+        return (f'INSTRUMENTATION_STATUS: class={mp.BG_CLASS}\nINSTRUMENTATION_STATUS: numtests=1\n'
+                f'INSTRUMENTATION_STATUS: test={test}\nINSTRUMENTATION_STATUS_CODE: {code}\n')
+
+    def run_of(self, *ends, ok='OK (1 test)'):
+        out = ''.join(self.block(t, 1) + self.block(t, 2) + self.block(t, c) for t, c in ends)
+        return out + f'\nTime: 90\n\n{ok}\n\nINSTRUMENTATION_CODE: -1\n'
+
+    def test_exactly_the_one_method_passing(self):
+        self.assertEqual([], mp.instrument_result(self.run_of((self.M, 0)), self.M))
+
+    def test_each_condition_has_its_own_message(self):
+        # The 714f593c shape: the skipped combined test (-4) counted too.
+        two = mp.instrument_result(self.run_of(('sendsPlaysAndRecordsThroughACut', -4), (self.M, 0), ok='OK (2 tests)'), self.M)
+        self.assertEqual(["the instrumentation counted 2 tests, not the leg's 1",
+                          'other tests ran in this leg: sendsPlaysAndRecordsThroughACut'], two)
+        failed = mp.instrument_result(self.run_of((self.M, -2), ok='FAILURES!!!\nTests run: 1,  Failures: 1'), self.M)
+        self.assertEqual(['the instrumentation did not end OK (FAILURES!!!)', f'{self.M} finished with status -2, not 0'], failed)
+        skipped = mp.instrument_result(self.run_of((self.M, -4)), self.M)
+        self.assertEqual([f'{self.M} finished with status -4, not 0'], skipped)
+        self.assertEqual([f'{self.M} never finished'], mp.instrument_result('OK (1 test)\n', self.M))
+
+    def test_every_leg_names_one_method(self):
+        for mode in ('background', 'combined', 'play', 'publish', 'renew'):
+            args = mp.instrument_args(mode, 'f' * 64, ['ticket=a'] if mode == 'play' else [])
+            self.assertRegex(args[args.index('class') + 1], r'#\w+$')
+        self.assertEqual(mp.BG_CLASS + '#keepsPublishingThroughDeviceEvents', mp.leg_test('background'))
+
+    def test_the_714f593c_log_shape_with_the_real_markers(self):
+        # Status code 2 is a progress report inside the test, never an end.
+        out = self.block(self.M, 1) + self.block(self.M, 2) * 3 + self.block(self.M, 0) + '\nOK (1 test)\n'
+        self.assertEqual([], mp.instrument_result(out, self.M))

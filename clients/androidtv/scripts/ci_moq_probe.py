@@ -65,12 +65,13 @@ def diagnostics(output: str) -> list[str]:
     return [redact(f'{k}: {v}') for k, v in lines]
 
 
-def parse_status(output: str, key: str) -> dict:
+def parse_status(output: str, key: str, method: str) -> dict:
     records = re.findall(rf'^INSTRUMENTATION_STATUS: {key}=([^\r\n]*)', output, re.M)
-    if len(records) != 1 or 'OK (1 test)' not in output:
+    if len(records) != 1 or instrument_result(output, method):
         # The failure text (stack and message) never carries a ticket from the app; redact anyway.
         print(redact(output)[-6000:], file=sys.stderr)
-        raise cc.fail(f'instrumentation {key} failed')
+        raise cc.fail(f'instrumentation {key} failed: ' + '; '.join(
+            (['want 1 status record, got ' + str(len(records))] if len(records) != 1 else []) + instrument_result(output, method)))
     return dict(kv.split('=', 1) for kv in records[0].split(','))
 
 
@@ -125,6 +126,45 @@ def start_probe(binary: Path, work: Path, h264: Path, aac: Path) -> tuple[subpro
 BG_CLASS = 'studio.conspect.cast.tv.live.LiveServiceBackgroundTest'
 BG_MODES = ('background', 'combined')
 TEST_METHODS = {'play': 'playsProbeOutput', 'publish': 'publishesToProbe', 'renew': 'renewsPlaybackLeasesWithoutGaps'}
+BG_METHODS = {'background': 'keepsPublishingThroughDeviceEvents', 'combined': 'sendsPlaysAndRecordsThroughACut'}
+
+
+def leg_test(mode: str) -> str:
+    """`Class#method` of a leg's one test."""
+    return BG_CLASS + '#' + BG_METHODS[mode] if mode in BG_MODES else TEST_CLASS + '#' + TEST_METHODS[mode]
+
+
+def instrument_result(output: str, method: str) -> list[str]:
+    """Pure: why a leg's `am instrument -r` output is not exactly its one test passing; [] when it is. Three separate
+    conditions (lead): the run's own count line is "OK (1 test)"; the run ran exactly one test; and that test is
+    [method] and finished with status 0 (not -1 failure, -2 error, -3 ignored, -4 assumption failure)."""
+    bad = []
+    ok = re.findall(r'^OK \((\d+) tests?\)\s*$', output, re.M)
+    if not ok:
+        bad.append('the instrumentation did not end OK' + (' (FAILURES!!!)' if 'FAILURES!!!' in output else ''))
+    elif ok[-1] != '1':
+        bad.append(f'the instrumentation counted {ok[-1]} tests, not the leg\'s 1')
+    # Status blocks: the keys before each INSTRUMENTATION_STATUS_CODE line.
+    ends, block = [], {}
+    for line in output.splitlines():
+        m = re.match(r'^INSTRUMENTATION_STATUS: (class|test)=(\S+)', line)
+        if m:
+            block[m[1]] = m[2]
+            continue
+        m = re.match(r'^INSTRUMENTATION_STATUS_CODE: (-?\d+)', line)
+        if m:
+            if m[1] != '1' and m[1] != '2':  # 1 = started, 2 = in-progress report; anything else ends a test
+                ends.append((block.get('test'), int(m[1])))
+            block = {}
+    mine = [code for test, code in ends if test == method]
+    if not mine:
+        bad.append(f'{method} never finished')
+    elif mine[-1] != 0:
+        bad.append(f'{method} finished with status {mine[-1]}, not 0')
+    others = sorted({t for t, _ in ends if t != method})
+    if others:
+        bad.append('other tests ran in this leg: ' + ', '.join(str(t) for t in others))
+    return bad
 # The probe mints one fresh ticket this often (scripts/patches/moq-interop-refill.patch), for the renewal leg: a ticket
 # is at most ~10 s old when taken (8 s + forwarding), and about 8 stay admitted at once (the runtime cap is 16).
 REFILL_S = 8
@@ -564,8 +604,9 @@ def instrument_args(mode: str, fingerprint: str, tickets: list[str], receiver: '
     an empty `-e moqTickets ''` loses its value and shifts the component name (the publish run printed am usage)."""
     # One method per run, so "OK (1 test)" is that leg's own result (run bb9a7505: the play leg passed, but the class
     # run also counted the skipped publish test as "OK (2 tests)").
-    test = (BG_CLASS + '#sendsPlaysAndRecordsThroughACut' if mode == 'combined' else BG_CLASS) if mode in BG_MODES \
-        else TEST_CLASS + '#' + TEST_METHODS[mode]
+    # Run 51940751639: the background leg named the whole class, so the combined test (assumption-skipped) also
+    # counted and the leg ended "OK (2 tests)" with nothing wrong. Every leg names its one method.
+    test = leg_test(mode)
     args = ['am', 'instrument', '-w', '-r', '-e', 'class', test,
             '-e', 'moqProbe', 'ci-avd',
             '-e', 'moqMode', mode, '-e', 'moqPort', str(PORT), '-e', 'moqFingerprint', fingerprint]
@@ -1917,9 +1958,12 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         raise cc.fail('background leg at the receiver: ' + '; '.join(receiver_bad))
     if kill_bad:
         raise cc.fail('process kill: ' + '; '.join(kill_bad))
-    if verdict['silent_seconds'] or not verdict['recovered'] or 'OK (1 test)' not in out:
+    if verdict['silent_seconds'] or not verdict['recovered']:
         raise cc.fail(f'background leg: media stopped outside the network loss: {verdict["silent_seconds"][:20]} '
                       f'recovered={verdict["recovered"]}')
+    inst = instrument_result(out, BG_METHODS['background'])
+    if inst:
+        raise cc.fail('background leg instrumentation: ' + '; '.join(inst))
     return verdict
 
 
@@ -1946,7 +1990,7 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
     for line in diagnostics(play_out):
         print(line, file=sys.stderr)
     try:
-        play = parse_status(play_out, 'moq_play')
+        play = parse_status(play_out, 'moq_play', TEST_METHODS['play'])
     except es.Fail as exc:
         failures.append(f'play: {exc}')
     # Renewal: >= 3 minutes on tickets minted seconds before each acquire, with the fault windows (lead, #1070).
@@ -1959,7 +2003,7 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
         for line in re.findall(r'moq_renew[a-z_]*=[^\r\n]*', renew_out):
             print('renew: ' + line, file=sys.stderr)
         try:
-            renew = parse_status(renew_out, 'moq_renew')
+            renew = parse_status(renew_out, 'moq_renew', TEST_METHODS['renew'])
         except es.Fail as exc:
             renew = None
             failures.append(f'renew: {exc}')
@@ -1969,7 +2013,7 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
     (logs / 'publish-instrumentation.log').write_text(redact(publish_out))
     print('publish stages:', stages(publish_out, 'moq_publish_stage'), file=sys.stderr)
     try:
-        publish = parse_status(publish_out, 'moq_publish')
+        publish = parse_status(publish_out, 'moq_publish', TEST_METHODS['publish'])
     except es.Fail as exc:
         failures.append(f'publish: {exc}')
     time.sleep(settle)
@@ -2204,8 +2248,9 @@ def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Pa
     print('combined: ' + json.dumps({k: v[k] for k in v if k != 'iso'}), file=sys.stderr)
     print('combined iso: ' + json.dumps(iso_result), file=sys.stderr)
     (logs / 'combined.json').write_text(json.dumps(v, indent=1, default=str))
-    if not v['ok'] or 'OK (1 test)' not in out:
-        raise cc.fail('combined round: ' + '; '.join(v['failures'] or ['instrumentation did not pass']))
+    inst = instrument_result(out, BG_METHODS['combined'])
+    if not v['ok'] or inst:
+        raise cc.fail('combined round: ' + '; '.join(v['failures'] + inst))
     return v
 
 
