@@ -44,45 +44,49 @@ internal object LiveNotifications {
             NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
     }
 
-    /** Model key to resource. Keys in [NotificationModel.NAMES_ENGINE] also have a `_public` twin. */
-    internal fun res(key: String, public: Boolean): Int = when (key) {
-        "live_title_sending_camera_mic" -> if (public) R.string.live_title_sending_camera_mic_public else R.string.live_title_sending_camera_mic
-        "live_title_sending_camera" -> if (public) R.string.live_title_sending_camera_public else R.string.live_title_sending_camera
-        "live_title_sending_mic" -> if (public) R.string.live_title_sending_mic_public else R.string.live_title_sending_mic
-        "live_alert_left_text" -> if (public) R.string.live_alert_left_text_public else R.string.live_alert_left_text
-        "live_alert_operator_ended" -> if (public) R.string.live_alert_operator_ended_public else R.string.live_alert_operator_ended
-        "live_alert_taken_over" -> if (public) R.string.live_alert_taken_over_public else R.string.live_alert_taken_over
-        "live_title_not_sending" -> R.string.live_title_not_sending
-        "live_title_recording_only" -> R.string.live_title_recording_only
-        "live_title_stopping" -> R.string.live_title_stopping
-        "live_text_not_sending_for" -> R.string.live_text_not_sending_for
-        "live_text_still_trying" -> R.string.live_text_still_trying
-        "live_text_mic_in_call" -> R.string.live_text_mic_in_call
-        "live_text_mic_muted" -> R.string.live_text_mic_muted
-        "live_text_quality_lowered" -> R.string.live_text_quality_lowered
-        "live_text_and_recording" -> R.string.live_text_and_recording
-        "live_text_only_stop_ends" -> R.string.live_text_only_stop_ends
-        "live_alert_on_air_again" -> R.string.live_alert_on_air_again
-        "live_alert_on_air_camera_mic" -> R.string.live_alert_on_air_camera_mic
-        "live_alert_on_air_camera" -> R.string.live_alert_on_air_camera
-        "live_alert_on_air_mic" -> R.string.live_alert_on_air_mic
-        "live_alert_mic_taken" -> R.string.live_alert_mic_taken
-        "live_alert_picture_still_sent" -> R.string.live_alert_picture_still_sent
-        "live_alert_mic_back" -> R.string.live_alert_mic_back
-        "live_alert_mic_back_text" -> R.string.live_alert_mic_back_text
-        "live_alert_camera_back" -> R.string.live_alert_camera_back
-        "live_alert_camera_back_text" -> R.string.live_alert_camera_back_text
-        "live_alert_open_to_go_live" -> R.string.live_alert_open_to_go_live
-        "live_alert_storage_full" -> R.string.live_alert_storage_full
-        "live_alert_storage_full_text" -> R.string.live_alert_storage_full_text
-        "live_alert_quality_lowered" -> R.string.live_alert_quality_lowered
-        "live_alert_quality_lowered_text" -> R.string.live_alert_quality_lowered_text
-        else -> throw IllegalArgumentException("no string for $key")
+    /** Text to resource: exhaustive, so a [Text] with no string cannot compile. Engine-naming texts have a `_public` twin. */
+    internal fun res(t: Text, public: Boolean): Int = when (t) {
+        Text.LIVE_TITLE_SENDING_CAMERA_MIC -> if (public) R.string.live_title_sending_camera_mic_public else R.string.live_title_sending_camera_mic
+        Text.LIVE_TITLE_SENDING_CAMERA -> if (public) R.string.live_title_sending_camera_public else R.string.live_title_sending_camera
+        Text.LIVE_TITLE_SENDING_MIC -> if (public) R.string.live_title_sending_mic_public else R.string.live_title_sending_mic
+        Text.LIVE_ALERT_LEFT_TEXT -> if (public) R.string.live_alert_left_text_public else R.string.live_alert_left_text
+        Text.LIVE_ALERT_OPERATOR_ENDED -> if (public) R.string.live_alert_operator_ended_public else R.string.live_alert_operator_ended
+        Text.LIVE_ALERT_TAKEN_OVER -> if (public) R.string.live_alert_taken_over_public else R.string.live_alert_taken_over
+        Text.LIVE_TITLE_NOT_SENDING -> R.string.live_title_not_sending
+        Text.LIVE_TITLE_RECORDING_ONLY -> R.string.live_title_recording_only
+        Text.LIVE_TITLE_STOPPING -> R.string.live_title_stopping
+        Text.LIVE_TEXT_NOT_SENDING_FOR -> R.string.live_text_not_sending_for
+        Text.LIVE_TEXT_STILL_TRYING -> R.string.live_text_still_trying
+        Text.LIVE_TEXT_MIC_IN_CALL -> R.string.live_text_mic_in_call
+        Text.LIVE_TEXT_MIC_MUTED -> R.string.live_text_mic_muted
+        Text.LIVE_TEXT_QUALITY_LOWERED -> R.string.live_text_quality_lowered
+        Text.LIVE_TEXT_AND_RECORDING -> R.string.live_text_and_recording
+        Text.LIVE_TEXT_ONLY_STOP_ENDS -> R.string.live_text_only_stop_ends
+        Text.LIVE_ALERT_ON_AIR_AGAIN -> R.string.live_alert_on_air_again
+        Text.LIVE_ALERT_ON_AIR_CAMERA_MIC -> R.string.live_alert_on_air_camera_mic
+        Text.LIVE_ALERT_ON_AIR_CAMERA -> R.string.live_alert_on_air_camera
+        Text.LIVE_ALERT_ON_AIR_MIC -> R.string.live_alert_on_air_mic
+        Text.LIVE_ALERT_MIC_TAKEN -> R.string.live_alert_mic_taken
+        Text.LIVE_ALERT_PICTURE_STILL_SENT -> R.string.live_alert_picture_still_sent
+        Text.LIVE_ALERT_MIC_BACK -> R.string.live_alert_mic_back
+        Text.LIVE_ALERT_MIC_BACK_TEXT -> R.string.live_alert_mic_back_text
+        Text.LIVE_ALERT_CAMERA_BACK -> R.string.live_alert_camera_back
+        Text.LIVE_ALERT_CAMERA_BACK_TEXT -> R.string.live_alert_camera_back_text
+        Text.LIVE_ALERT_OPEN_TO_GO_LIVE -> R.string.live_alert_open_to_go_live
+        Text.LIVE_ALERT_STORAGE_FULL -> R.string.live_alert_storage_full
+        Text.LIVE_ALERT_STORAGE_FULL_TEXT -> R.string.live_alert_storage_full_text
+        Text.LIVE_ALERT_QUALITY_LOWERED -> R.string.live_alert_quality_lowered
+        Text.LIVE_ALERT_QUALITY_LOWERED_TEXT -> R.string.live_alert_quality_lowered_text
+        Text.LIVE_ALERT_ISO_STALLED -> R.string.live_alert_iso_stalled
+        Text.LIVE_ALERT_ISO_STALLED_TEXT -> R.string.live_alert_iso_stalled_text
     }
 
-    private fun text(context: Context, key: String, public: Boolean, destination: String?): String =
-        if (key in NotificationModel.NAMES_ENGINE && !public && destination != null) context.getString(res(key, false), destination)
-        else context.getString(res(key, key in NotificationModel.NAMES_ENGINE))
+    /** Model key (a [Text] name) to resource; an unknown key throws (only tests pass keys). */
+    internal fun res(key: String, public: Boolean): Int = res(Text.valueOf(key.uppercase()), public)
+
+    private fun text(context: Context, t: Text, public: Boolean, destination: String?): String =
+        if (t.namesEngine && !public && destination != null) context.getString(res(t, false), destination)
+        else context.getString(res(t, t.namesEngine))
 
     private fun builder(context: Context, channel: String): Notification.Builder =
         if (Build.VERSION.SDK_INT >= 26) Notification.Builder(context, channel)
@@ -108,7 +112,7 @@ internal object LiveNotifications {
         .setPublicVersion(liveVersion(context, s, public = true).build()).build()
 
     private fun liveVersion(context: Context, s: LiveSummary, public: Boolean): Notification.Builder {
-        val (titleKey, textKey) = NotificationModel.ongoing(s.facts)
+        val (titleKey, textKey) = NotificationModel.ongoingText(s.facts)
         val title = if (s.confirmingStop) context.getString(R.string.live_stop_ask_title) else text(context, titleKey, public, s.destination)
         val body = if (s.confirmingStop) context.getString(if (s.facts.iso) R.string.live_stop_ask_text_iso else R.string.live_stop_ask_text)
             else text(context, textKey, public, s.destination)
@@ -143,9 +147,9 @@ internal object LiveNotifications {
         fun version(public: Boolean): Notification.Builder {
             // The channel carries the cue on Android 8+: sound + haptic, haptic only, or nothing.
             val channel = when (line.cue) { Cue.SOUND_AND_HAPTIC -> CHANNEL_ALERT; Cue.HAPTIC -> CHANNEL_HAPTIC; Cue.NONE -> CHANNEL_QUIET }
-            val body = text(context, line.text, public, s.destination)
+            val body = text(context, line.bodyText, public, s.destination)
             val b = builder(context, channel).setSmallIcon(R.drawable.ic_cast_inline)
-                .setContentTitle(text(context, line.title, public, s.destination)).setContentText(body)
+                .setContentTitle(text(context, line.titleText, public, s.destination)).setContentText(body)
                 .setStyle(Notification.BigTextStyle().bigText(body))
                 .setContentIntent(open(context, resume = false)).setAutoCancel(true)
                 .setVisibility(if (public) Notification.VISIBILITY_PUBLIC else Notification.VISIBILITY_PRIVATE)
@@ -161,6 +165,12 @@ internal object LiveNotifications {
         }
         return version(false).setPublicVersion(version(true).build()).build()
     }
+
+    /** The alert posted when building [event] failed: the generic "still live, open the app" line, no names. */
+    fun fallbackEvent(context: Context): Notification = builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
+        .setContentTitle(context.getString(R.string.app_name)).setContentText(context.getString(R.string.live_keeps_broadcasting))
+        .setContentIntent(open(context, resume = false)).setAutoCancel(true)
+        .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_STATUS).build()
 
     /** [by] names the poster in the notification extras (diagnostics: watchdog, sticky-restart, app-start). */
     fun interrupted(context: Context, by: String = "app-start"): Notification = alert(context,

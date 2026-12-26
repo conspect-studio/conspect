@@ -31,6 +31,13 @@ class NotificationStringsTest {
         return out
     }
 
+    /** Every typed text, reachable or not, names a string that exists (and engine texts a public twin). */
+    @Test fun everyTextEntryHasAString() {
+        val missing = Text.entries.map { it.key }.filter { it !in strings } +
+            Text.entries.filter { it.namesEngine }.map { it.key + "_public" }.filter { it !in strings }
+        assertTrue("missing strings: $missing", missing.isEmpty())
+    }
+
     @Test fun everyModelKeyHasAString() {
         val missing = keys().filter { it !in strings }
         assertTrue("missing strings: $missing", missing.isEmpty())

@@ -1,0 +1,53 @@
+package studio.conspect.cast.tv.live.service
+
+import android.app.Application
+import android.app.Notification
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+/**
+ * Run 51904479070: the ISO_STALLED alert had no string mapping and killed the live process. Every alert and every
+ * ongoing state is built here with the real resources, private and public, so a missing mapping fails in CI.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class LiveNotificationsBuildTest {
+    private val ctx get() = RuntimeEnvironment.getApplication()
+
+    private fun allFacts(): List<OffScreenFacts> {
+        val out = ArrayList<OffScreenFacts>()
+        for (s in Sending.entries) for (cam in listOf(true, false)) for (mic in listOf(true, false)) for (muted in listOf(true, false))
+            for (call in listOf(true, false)) for (iso in listOf(true, false)) for (gap in listOf(0L, 240L)) for (low in listOf(true, false))
+                out += OffScreenFacts(s, cam, mic, true, muted, call, iso, gap, low)
+        return out
+    }
+
+    private fun texts(n: Notification) = listOf(n.extras.getCharSequence(Notification.EXTRA_TITLE), n.extras.getCharSequence(Notification.EXTRA_TEXT))
+
+    @Test fun everyAlertAndEveryOngoingStateBuildsWithItsStrings() {
+        for (f in allFacts()) for (dest in listOf("Studio A", null)) {
+            val s = LiveSummary(f, live = true, destination = dest, confirmingStop = false, sinceWallMs = 0)
+            for (e in OffScreenEvent.entries) {
+                val n = LiveNotifications.event(ctx, e, s)
+                for (t in texts(n) + texts(n.publicVersion)) assertFalse("$e $f", t.isNullOrBlank())
+                for (t in texts(n.publicVersion)) assertFalse("$e public names the engine", t.toString().contains("Studio A"))
+            }
+            val n = LiveNotifications.live(ctx, s)
+            for (t in texts(n) + texts(n.publicVersion)) assertFalse("ongoing $f", t.isNullOrBlank())
+        }
+    }
+
+    @Test fun everyTextHasAResourceThatResolves() {
+        for (t in Text.entries) for (public in listOf(true, false))
+            assertTrue(t.name, ctx.getString(LiveNotifications.res(t, public)).isNotBlank())
+    }
+
+    @Test fun theFallbackAlertBuilds() {
+        assertFalse(texts(LiveNotifications.fallbackEvent(ctx)).any { it.isNullOrBlank() })
+    }
+}

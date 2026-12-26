@@ -33,50 +33,99 @@ internal enum class OffScreenEvent {
 internal enum class Priority { LOW, DEFAULT, HIGH }
 internal enum class Cue { NONE, HAPTIC, SOUND_AND_HAPTIC }
 
-/** Text keys map one to one to string resources; [engine] fills `%1$s` only in the private version. */
-internal data class Line(val title: String, val text: String, val priority: Priority, val cue: Cue)
+/**
+ * Every notification text. Each entry is one string resource ([key]); [LiveNotifications.res] maps them with an
+ * exhaustive `when`, so a text with no resource cannot compile (run 51904479070: ISO_STALLED had a key but no mapping
+ * and the alert killed the live process). [namesEngine] texts take `%1$s` in the private version and have a
+ * `_public` twin.
+ */
+internal enum class Text(val namesEngine: Boolean = false) {
+    LIVE_ALERT_CAMERA_BACK,
+    LIVE_ALERT_CAMERA_BACK_TEXT,
+    LIVE_ALERT_ISO_STALLED,
+    LIVE_ALERT_ISO_STALLED_TEXT,
+    LIVE_ALERT_LEFT_TEXT(namesEngine = true),
+    LIVE_ALERT_MIC_BACK,
+    LIVE_ALERT_MIC_BACK_TEXT,
+    LIVE_ALERT_MIC_TAKEN,
+    LIVE_ALERT_ON_AIR_AGAIN,
+    LIVE_ALERT_ON_AIR_CAMERA,
+    LIVE_ALERT_ON_AIR_CAMERA_MIC,
+    LIVE_ALERT_ON_AIR_MIC,
+    LIVE_ALERT_OPEN_TO_GO_LIVE,
+    LIVE_ALERT_OPERATOR_ENDED(namesEngine = true),
+    LIVE_ALERT_PICTURE_STILL_SENT,
+    LIVE_ALERT_QUALITY_LOWERED,
+    LIVE_ALERT_QUALITY_LOWERED_TEXT,
+    LIVE_ALERT_STORAGE_FULL,
+    LIVE_ALERT_STORAGE_FULL_TEXT,
+    LIVE_ALERT_TAKEN_OVER(namesEngine = true),
+    LIVE_TEXT_AND_RECORDING,
+    LIVE_TEXT_MIC_IN_CALL,
+    LIVE_TEXT_MIC_MUTED,
+    LIVE_TEXT_NOT_SENDING_FOR,
+    LIVE_TEXT_ONLY_STOP_ENDS,
+    LIVE_TEXT_QUALITY_LOWERED,
+    LIVE_TEXT_STILL_TRYING,
+    LIVE_TITLE_NOT_SENDING,
+    LIVE_TITLE_RECORDING_ONLY,
+    LIVE_TITLE_SENDING_CAMERA(namesEngine = true),
+    LIVE_TITLE_SENDING_CAMERA_MIC(namesEngine = true),
+    LIVE_TITLE_SENDING_MIC(namesEngine = true),
+    LIVE_TITLE_STOPPING;
+
+    val key: String get() = name.lowercase()
+}
+
+/** One alert: typed texts ([Text]); [title] and [text] are their resource names. */
+internal data class Line(val titleText: Text, val bodyText: Text, val priority: Priority, val cue: Cue) {
+    val title: String get() = titleText.key
+    val text: String get() = bodyText.key
+}
 
 internal object NotificationModel {
+    /** The ongoing notification's title and text, as resource names. */
+    fun ongoing(f: OffScreenFacts): Pair<String, String> = ongoingText(f).let { (t, x) -> t.key to x.key }
+
     /** The ongoing notification's title and text. */
-    fun ongoing(f: OffScreenFacts): Pair<String, String> {
+    fun ongoingText(f: OffScreenFacts): Pair<Text, Text> {
         val title = when (f.sending) {
             Sending.SENDING -> when {
-                f.camera && f.micOn -> "live_title_sending_camera_mic"
-                f.camera -> "live_title_sending_camera"
-                else -> "live_title_sending_mic"
+                f.camera && f.micOn -> Text.LIVE_TITLE_SENDING_CAMERA_MIC
+                f.camera -> Text.LIVE_TITLE_SENDING_CAMERA
+                else -> Text.LIVE_TITLE_SENDING_MIC
             }
-            Sending.NOT_SENDING -> "live_title_not_sending"
-            Sending.NOTHING_LIVE -> if (f.iso) "live_title_recording_only" else "live_title_stopping"
+            Sending.NOT_SENDING -> Text.LIVE_TITLE_NOT_SENDING
+            Sending.NOTHING_LIVE -> if (f.iso) Text.LIVE_TITLE_RECORDING_ONLY else Text.LIVE_TITLE_STOPPING
         }
         val text = when {
-            f.sending == Sending.NOT_SENDING && f.notSendingS >= 60 -> "live_text_not_sending_for"
-            f.sending == Sending.NOT_SENDING -> "live_text_still_trying"
-            f.inCall -> "live_text_mic_in_call"
-            f.micWanted && f.muted -> "live_text_mic_muted"
-            f.qualityLowered -> "live_text_quality_lowered"
-            f.iso -> "live_text_and_recording"
-            else -> "live_text_only_stop_ends"
+            f.sending == Sending.NOT_SENDING && f.notSendingS >= 60 -> Text.LIVE_TEXT_NOT_SENDING_FOR
+            f.sending == Sending.NOT_SENDING -> Text.LIVE_TEXT_STILL_TRYING
+            f.inCall -> Text.LIVE_TEXT_MIC_IN_CALL
+            f.micWanted && f.muted -> Text.LIVE_TEXT_MIC_MUTED
+            f.qualityLowered -> Text.LIVE_TEXT_QUALITY_LOWERED
+            f.iso -> Text.LIVE_TEXT_AND_RECORDING
+            else -> Text.LIVE_TEXT_ONLY_STOP_ENDS
         }
         return title to text
     }
 
     fun alert(e: OffScreenEvent, f: OffScreenFacts): Line = when (e) {
-        OffScreenEvent.LEFT_WHILE_LIVE -> Line(ongoing(f).first, "live_alert_left_text", Priority.DEFAULT, Cue.HAPTIC)
-        OffScreenEvent.NOT_SENDING -> Line("live_title_not_sending", "live_text_still_trying", Priority.HIGH, Cue.SOUND_AND_HAPTIC)
-        OffScreenEvent.RESTORED -> Line("live_alert_on_air_again",
-            if (f.camera && f.micOn) "live_alert_on_air_camera_mic" else if (f.camera) "live_alert_on_air_camera" else "live_alert_on_air_mic",
+        OffScreenEvent.LEFT_WHILE_LIVE -> Line(ongoingText(f).first, Text.LIVE_ALERT_LEFT_TEXT, Priority.DEFAULT, Cue.HAPTIC)
+        OffScreenEvent.NOT_SENDING -> Line(Text.LIVE_TITLE_NOT_SENDING, Text.LIVE_TEXT_STILL_TRYING, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.RESTORED -> Line(Text.LIVE_ALERT_ON_AIR_AGAIN,
+            if (f.camera && f.micOn) Text.LIVE_ALERT_ON_AIR_CAMERA_MIC else if (f.camera) Text.LIVE_ALERT_ON_AIR_CAMERA else Text.LIVE_ALERT_ON_AIR_MIC,
             Priority.HIGH, Cue.SOUND_AND_HAPTIC)
-        OffScreenEvent.MIC_TAKEN -> Line("live_alert_mic_taken", "live_alert_picture_still_sent", Priority.HIGH, Cue.HAPTIC)
-        OffScreenEvent.MIC_BACK -> Line("live_alert_mic_back", "live_alert_mic_back_text", Priority.HIGH, Cue.SOUND_AND_HAPTIC)
-        OffScreenEvent.CAMERA_BACK -> Line("live_alert_camera_back", "live_alert_camera_back_text", Priority.DEFAULT, Cue.HAPTIC)
-        OffScreenEvent.OPERATOR_ENDED -> Line("live_alert_operator_ended", "live_alert_open_to_go_live", Priority.HIGH, Cue.SOUND_AND_HAPTIC)
-        OffScreenEvent.TAKEN_OVER -> Line("live_alert_taken_over", "live_alert_open_to_go_live", Priority.HIGH, Cue.SOUND_AND_HAPTIC)
-        OffScreenEvent.STORAGE_FULL -> Line("live_alert_storage_full", "live_alert_storage_full_text", Priority.HIGH, Cue.HAPTIC)
-        OffScreenEvent.ISO_STALLED -> Line("live_alert_iso_stalled", "live_alert_iso_stalled_text", Priority.HIGH, Cue.SOUND_AND_HAPTIC)
-        OffScreenEvent.QUALITY_LOWERED -> Line("live_alert_quality_lowered", "live_alert_quality_lowered_text", Priority.LOW, Cue.NONE)
+        OffScreenEvent.MIC_TAKEN -> Line(Text.LIVE_ALERT_MIC_TAKEN, Text.LIVE_ALERT_PICTURE_STILL_SENT, Priority.HIGH, Cue.HAPTIC)
+        OffScreenEvent.MIC_BACK -> Line(Text.LIVE_ALERT_MIC_BACK, Text.LIVE_ALERT_MIC_BACK_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.CAMERA_BACK -> Line(Text.LIVE_ALERT_CAMERA_BACK, Text.LIVE_ALERT_CAMERA_BACK_TEXT, Priority.DEFAULT, Cue.HAPTIC)
+        OffScreenEvent.OPERATOR_ENDED -> Line(Text.LIVE_ALERT_OPERATOR_ENDED, Text.LIVE_ALERT_OPEN_TO_GO_LIVE, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.TAKEN_OVER -> Line(Text.LIVE_ALERT_TAKEN_OVER, Text.LIVE_ALERT_OPEN_TO_GO_LIVE, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.STORAGE_FULL -> Line(Text.LIVE_ALERT_STORAGE_FULL, Text.LIVE_ALERT_STORAGE_FULL_TEXT, Priority.HIGH, Cue.HAPTIC)
+        OffScreenEvent.ISO_STALLED -> Line(Text.LIVE_ALERT_ISO_STALLED, Text.LIVE_ALERT_ISO_STALLED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.QUALITY_LOWERED -> Line(Text.LIVE_ALERT_QUALITY_LOWERED, Text.LIVE_ALERT_QUALITY_LOWERED_TEXT, Priority.LOW, Cue.NONE)
     }
 
     /** Keys whose text names the engine: only these take `%1$s`, and only in the private version. */
-    val NAMES_ENGINE = setOf("live_title_sending_camera_mic", "live_title_sending_camera", "live_title_sending_mic",
-        "live_alert_left_text", "live_alert_operator_ended", "live_alert_taken_over")
+    val NAMES_ENGINE: Set<String> = Text.entries.filter { it.namesEngine }.map { it.key }.toSet()
 }

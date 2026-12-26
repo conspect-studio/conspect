@@ -315,7 +315,17 @@ class LiveService : Service() {
     private fun post(events: List<OffScreenEvent>) {
         val r = controller.mode as? LiveMode.Running ?: return
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        for (e in events) nm.notify(LiveNotifications.ID_EVENT, LiveNotifications.event(this, e, summary(r.intent)))
+        for (e in events) {
+            // An alert can never take the broadcast down (run 51904479070: a missing string killed the process).
+            // On any failure: log the class only, and post the plain "still live" alert instead.
+            val n = try { LiveNotifications.event(this, e, summary(r.intent)) } catch (t: Throwable) {
+                if (t is VirtualMachineError) throw t
+                android.util.Log.w("LiveFault", "alert ${e.name} failed: ${t.javaClass.simpleName}")
+                runCatching { LiveNotifications.fallbackEvent(this) }.getOrNull()
+            } ?: continue
+            runCatching { nm.notify(LiveNotifications.ID_EVENT, n) }
+                .onFailure { android.util.Log.w("LiveFault", "alert ${e.name} not posted: ${it.javaClass.simpleName}") }
+        }
     }
 
     private fun apply(effects: List<LiveEffect>) {
