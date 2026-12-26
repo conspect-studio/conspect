@@ -2183,11 +2183,41 @@ FULL_RATE_SETTLE_S = 3
 FULL_RATE_LOW_MAX_S = 2
 
 
+# Frames the window may lack before it counts as frames missing: arrival seconds at the window's two edges.
+FULL_RATE_MISSING_MAX = 2
+STAGES_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveStages: stages period_ms=(\d+) stages=(\S*)', re.M)
+FOREIGN_CRASH = re.compile(r'^\s*(\d+\.\d+)\s.*(?:AndroidRuntime: Process: ([\w.:]+)|Process ([\w.:]+) \(pid \d+\) has died)', re.M)
+
+
+def rate_causes(app_log: str, start_s: float, end_s: float) -> list[str]:
+    """Pure (lead): what the app's own log says about a window with frames missing. Every camera period overlapping
+    it adds its live_no_input (the encoder had no free input: the frame was refused), and another process crashing
+    or dying in it is named. A cause explains a failure; it never turns one into a pass."""
+    no_input = 0
+    for m in STAGES_LINE.finditer(app_log):
+        end = float(m[1]); begin = end - int(m[2]) / 1000
+        if end >= start_s and begin < end_s:
+            n = re.search(r'(?:^|;)live_no_input=(\d+)', m[3])
+            no_input += int(n[1]) if n else 0
+    out = [f'the encoder had no free input {no_input}x (frames refused)'] if no_input else []
+    seen = set()
+    for m in FOREIGN_CRASH.finditer(app_log):
+        proc = m[2] or m[3]
+        if start_s - 3 <= float(m[1]) < end_s and proc.split(':')[0] != es.APP_ID and proc not in seen:
+            seen.add(proc)
+            out.append(f'{proc} crashed or died at {float(m[1]) - start_s:+.1f} s (not ours)')
+    return out
+
+
 def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], fps: int = BG_FPS,
-                      names=FULL_RATE_EVENTS) -> tuple[list[dict], list[str]]:
+                      names=FULL_RATE_EVENTS, app_log: str = '') -> tuple[list[dict], list[str]]:
     """Receiver video frames a second within each named event's window (to the next event), after the settle: the
     median must be at least fps - 1 and at most FULL_RATE_LOW_MAX_S seconds may fall below 80 % of fps. Returns
-    (rows, failures). A named event that was not run, or a window with no receiver seconds, is a failure."""
+    (rows, failures). A named event that was not run, or a window with no receiver seconds, is a failure.
+    Beside those limits (lead, run 51965818828): frames missing = fps x seconds - frames received over the window;
+    more than FULL_RATE_MISSING_MAX fails, with its cause from [app_log] (rate_causes). uneven_s = seconds under 80 %
+    whose deficit the next or previous second makes up (late, not lost); reported. Arrival seconds cannot tell more:
+    the receiver's media-time line (RECV-MEDIA) will."""
     rows, bad = [], []
     for name in names:
         i = next((k for k, e in enumerate(events) if e['event'] == name and e.get('unix_ms')), None)
@@ -2204,11 +2234,18 @@ def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], f
         low = sum(1 for v in video if v < 0.8 * fps)
         audio = [seconds[sec][1] for sec in range(start, end) if sec in seconds]
         audio_median = sorted(audio)[len(audio) // 2]
+        missing = max(0, fps * (end - start) - sum(video))
+        uneven = sum(1 for k, v in enumerate(video) if v < 0.8 * fps and any(
+            0 <= j < len(video) and v + video[j] >= 2 * fps - 1 for j in (k - 1, k + 1)))
+        causes = rate_causes(app_log, start, end) if missing > FULL_RATE_MISSING_MAX or low else []
         rows.append(dict(event=name, seconds=len(video), median_fps=median, low_s=low, min_fps=min(video),
-                         audio_median=audio_median))
+                         audio_median=audio_median, frames_missing=missing, uneven_s=uneven, causes=causes))
+        why = f" (cause: {'; '.join(causes)})" if causes else ''
         if median < fps - 1 or low > FULL_RATE_LOW_MAX_S:
             bad.append(f'{name}: video at {median} fps (median), {low} s below {int(0.8 * fps)} fps; '
-                       f'the rate must stay {fps} (#1156)')
+                       f'the rate must stay {fps} (#1156){why}')
+        if missing > FULL_RATE_MISSING_MAX:
+            bad.append(f'{name}: {missing} frames missing of {fps * (end - start)} over {end - start} s{why}')
         if audio_median < FULL_RATE_AUDIO_MIN:
             bad.append(f'{name}: sound at {audio_median} frames/s (median), under {FULL_RATE_AUDIO_MIN}: the broadcast '
                        f'must keep its sound')
@@ -2387,7 +2424,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     print('size steps (make before break): ' + json.dumps(verdict['size_handoffs']), file=sys.stderr)
     kill_bad += handoff_bad
     if recv:
-        verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS)
+        verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS, app_log=app_log)
         print('full rate under heat and battery steps: ' + json.dumps(verdict['full_rate']), file=sys.stderr)
         receiver_bad += rate_bad
     d = verdict.get('delivery')

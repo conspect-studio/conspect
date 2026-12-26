@@ -1595,6 +1595,42 @@ class FullRateTest(unittest.TestCase):
         self.assertIn('battery-1: sound at 0 frames/s', bad[0])
         self.assertEqual(('thermal-critical', 'battery-12', 'battery-5', 'battery-1'), mp.BG_FULL_RATE_EVENTS)
 
+    def test_run_51965818828_battery_12_names_frames_missing_and_the_cause(self):
+        # The real seconds after battery-12's settle and the app's own lines from that window.
+        b = 1798300000
+        vid = [30, 18, 33, 19, 35, 22, 32, 29, 29, 30, 25, 34, 18, 36, 19, 37, 30]
+        secs = {b + 313 + k: (v, 47) for k, v in enumerate(vid)}
+        ev = [dict(event='battery-12', unix_ms=(b + 310) * 1000 + 850), dict(event='battery-5', unix_ms=(b + 330) * 1000 + 850)]
+        log = ('         1798300310.872  1035  1188 E AndroidRuntime: Process: com.android.systemui, PID: 1035\n'
+               '         1798300313.622 11243 16905 I LiveStages: stages period_ms=5551 stages=live_copy=165/0.1/6.4;live_no_input=1;live_queue=165/5.4/157.6\n'
+               '         1798300319.176 11243 16905 I LiveStages: stages period_ms=5554 stages=live_copy=139/1.2/65.9;live_no_input=20;live_queue=139/13.4/131.3\n'
+               '         1798300324.704 11243 16905 I LiveStages: stages period_ms=5527 stages=live_copy=169/0.4/21.8;live_no_input=5\n'
+               '         1798300330.200 11243 16905 I LiveStages: stages period_ms=5500 stages=live_copy=165/0.1/0.3\n')
+        rows, bad = mp.require_full_rate(secs, ev, names=('battery-12',), app_log=log)
+        self.assertEqual(34, rows[0]['frames_missing'])
+        self.assertEqual(5, rows[0]['low_s'])
+        # No low second is made up by a neighbour (18 + 33 < 59): these frames were lost, not late.
+        self.assertEqual(0, rows[0]['uneven_s'])
+        self.assertEqual(['the encoder had no free input 26x (frames refused)',
+                          'com.android.systemui crashed or died at -2.1 s (not ours)'], rows[0]['causes'])
+        self.assertEqual(2, len(bad))
+        self.assertIn('battery-12: 34 frames missing of 510 over 17 s (cause: the encoder had no free input 26x', bad[1])
+
+    def test_late_frames_are_uneven_not_missing(self):
+        secs = {self.base + t: (30, 47) for t in range(0, 90)}
+        secs.update({self.base + 65: (12, 47), self.base + 66: (48, 47)})
+        rows, bad = mp.require_full_rate(secs, self.events())
+        self.assertEqual((0, 1, 1), (rows[1]['frames_missing'], rows[1]['uneven_s'], rows[1]['low_s']))
+        self.assertEqual([], bad)
+
+    def test_even_arrival_with_frames_missing_still_fails_and_a_cause_never_passes(self):
+        secs = {self.base + t: (30, 47) for t in range(0, 90)}
+        for t in range(63, 70):
+            secs[self.base + t] = (28, 47)  # never under 80 %, never uneven: 14 frames lost all the same
+        rows, bad = mp.require_full_rate(secs, self.events(), app_log='')
+        self.assertEqual([0, 14], [r['frames_missing'] for r in rows])
+        self.assertEqual(['battery-12: 14 frames missing of 510 over 17 s'], bad)
+
     def test_unrun_or_unseen_events_are_failures(self):
         rows, bad = mp.require_full_rate({}, self.events()[:2])
         self.assertEqual(['thermal-critical: no receiver seconds, the frame rate was not checked',
