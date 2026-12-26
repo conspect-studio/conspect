@@ -1474,7 +1474,7 @@ class BatteryProofTest(unittest.TestCase):
         log = self.good().replace('battery=12 plugged=false thermal=0 step=LOWER_RESOLUTION warning=12',
                                   'battery=12 plugged=false thermal=0 step=LOWER_BITRATE warning=-')
         bad = mp.battery_proof(log, self.EV)[1]
-        self.assertIn('battery-12: step LOWER_BITRATE, at least LOWER_RESOLUTION expected', bad)
+        self.assertIn('battery-12: step LOWER_BITRATE, LOWER_RESOLUTION expected', bad)
         self.assertIn("battery-12: warning '-', '12' expected", bad)
         log = self.good().replace('battery=1 plugged=false thermal=0 step=LOWEST_RESOLUTION', 'battery=1 plugged=false thermal=0 step=AUDIO_ONLY')
         self.assertTrue(any('picture was taken away' in b for b in mp.battery_proof(log, self.EV)[1]))
