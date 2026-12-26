@@ -1459,6 +1459,17 @@ class BatteryProofTest(unittest.TestCase):
         self.assertIn('battery-reset: not run, the battery logic was not checked', mp.battery_proof(self.good(), self.EV[:3])[1])
 
 
+class SizeHandoffTest(unittest.TestCase):
+    def test_one_frame_interval_is_none_missing_and_more_fails(self):
+        log = ('   10.000  1 2 I LiveRig: size step handed over in 420 ms gap_us=33333 forced=false\n'
+               '   20.000  1 2 I LiveRig: size step handed over in 2000 ms gap_us=100000 forced=true\n')
+        rows, bad = mp.size_handoffs(log)
+        self.assertEqual([0, 2], [r['frames_missing'] for r in rows])
+        self.assertEqual([False, True], [r['forced'] for r in rows])
+        self.assertEqual(['size step at 20.000: 2 frame(s) missing across the hand-off (gap 100000 us)'], bad)
+        self.assertEqual(([], []), mp.size_handoffs(''))
+
+
 class SwitchProofTest(unittest.TestCase):
     """Lead (#1070): Switch through the real button, live: the picture changed, back within 1 s, sound never stops,
     the sent size kept, and the app says which side and turn."""

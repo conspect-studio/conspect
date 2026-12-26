@@ -55,6 +55,13 @@ internal fun pickAvcEncoder(cfg: LiveVideoConfig): String? {
     }?.name
 }
 
+/** How many instances of the encoder [pickAvcEncoder] chooses for [cfg] can run at once (1 when unknown). */
+internal fun encoderInstances(cfg: LiveVideoConfig): Int = runCatching {
+    val name = pickAvcEncoder(cfg) ?: return 1
+    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.first { it.name == name }
+        .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).maxSupportedInstances
+}.getOrDefault(1)
+
 /**
  * Hardware H.264 for live (#1070 slice 2). Input is the borrowed YUV image from the dedicated, continuously drained
  * live adapter ([studio.conspect.cast.tv.iso.camera.LocalLiveVideo] + FrameHandoff): the camera never writes into a

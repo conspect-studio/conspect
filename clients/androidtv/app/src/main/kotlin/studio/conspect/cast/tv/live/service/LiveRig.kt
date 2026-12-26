@@ -8,6 +8,7 @@ import studio.conspect.cast.tv.live.media.LiveAudioEncoder
 import studio.conspect.cast.tv.live.media.LiveVideoConfig
 import studio.conspect.cast.tv.live.media.LiveVideoEncoder
 import studio.conspect.cast.tv.live.media.PublishClock
+import studio.conspect.cast.tv.live.media.encoderInstances
 import studio.conspect.cast.tv.live.moq.MoqPublisher
 import studio.conspect.cast.tv.live.moq.PublishView
 import studio.conspect.cast.tv.live.session.Encoding
@@ -177,7 +178,11 @@ internal class LiveRig(
     /** Fault boundary: a throw in one rig step drops that step (logged); the rig thread and every source keep running. */
     private val h: Handler = studio.conspect.cast.tv.live.media.GuardedHandler(thread.looper, "rig")
     private var publisher: MoqPublisher? = null
-    @Volatile private var venc: LiveVideoEncoder? = null
+    /** The live video encoder going out; during a size step a second one is fed beside it ([swap]). */
+    private val venc: LiveVideoEncoder? get() = swap.current
+    private val swap = studio.conspect.cast.tv.live.media.EncoderSwap<LiveVideoEncoder>(
+        release = { it.release() }, requestKey = { it.requestKeyframe() }, nowMs = { nowMs() },
+        onHandoff = { o -> android.util.Log.i("LiveRig", "size step handed over in ${o.overlapMs} ms gap_us=${o.gapUs} forced=${o.forced}") })
     @Volatile private var aenc: LiveAudioEncoder? = null
     private val vRestart = PartRestarter()
     private val aRestart = PartRestarter()
@@ -308,11 +313,15 @@ internal class LiveRig(
     private val fanOut = object : studio.conspect.cast.tv.live.media.FrameSink {
         override fun offer(image: android.media.Image, active: () -> Boolean): Boolean {
             iso?.frame(image)
-            return venc?.offer(image, active) ?: false
+            var took = false
+            for (e in swap.targets()) took = e.offer(image, active) or took
+            return took
         }
         override fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long, fill: (Array<android.media.Image.Plane>) -> Unit): Boolean {
             iso?.frameFilled(timestampNs, fill)
-            return venc?.offerFilled(timestampNs, active, waitMs, fill) ?: false
+            var took = false
+            for (e in swap.targets()) took = e.offerFilled(timestampNs, active, waitMs, fill) or took
+            return took
         }
     }
 
@@ -322,23 +331,36 @@ internal class LiveRig(
     private fun startVideo() {
         if (!running || video == null) return
         if (liveVideoWanted()) {
-            val c = configFor(step)
-            val clk = checkNotNull(clock)
-            val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
-            val v = video
-            // The clock of the camera in use, read per frame: a switch may bring a camera with another clock.
-            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, v.domain)) }, { u: EncodedUnit ->
-                publisher?.video(u); lastVideoMs = nowMs()
-                // Pictures flow again: a camera failure from before is over (one state for the screen: lead, font 2.0).
-                if (failure?.startsWith("Camera") == true) failure = null
-            }) { e -> h.post { videoEncoderFailed(e) } }
+            if (venc == null) swap.set(newEncoder(configFor(step)))
         }
         if ((venc != null || iso != null) && !cameraOn) {
             cameraOn = true
-            // Without an ISO the camera runs at the live encoder's own size (a step down saves the camera's power too).
-            video.start(fanOut, if (iso != null) isoCfg else configFor(step)) { e -> h.post { videoFailed(e) } }
+            // Without an ISO the camera runs at the full live size: a device step then changes only the encoder
+            // (make before break, no camera restart); a smaller encoder takes scaled frames.
+            video.start(fanOut, if (iso != null) isoCfg else configFor(DeviceStep.FULL)) { e -> h.post { videoFailed(e) } }
             vRestart.started(nowMs())
         }
+    }
+
+    /**
+     * One live video encoder at [c]. Its units go out through [swap] (only the encoder in use reaches the wire). A
+     * failure of the one being handed over to drops it; the one in use is rebuilt.
+     */
+    private fun newEncoder(c: LiveVideoConfig): LiveVideoEncoder {
+        val clk = checkNotNull(clock)
+        val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
+        val v = checkNotNull(video)
+        var self: LiveVideoEncoder? = null
+        // The clock of the camera in use, read per frame: a switch may bring a camera with another clock.
+        return LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, v.domain)) }, { u: EncodedUnit ->
+            val e = self ?: return@LiveVideoEncoder
+            swap.output(e, u.ptsUs, u.key) {
+                publisher?.video(u); lastVideoMs = nowMs()
+                // Pictures flow again: a camera failure from before is over (one state for the screen: lead, font 2.0).
+                if (failure?.startsWith("Camera") == true) failure = null
+            }
+        }) { e -> h.post { val enc = self; if (enc != null && enc === swap.next) swap.dropNext(enc) else videoEncoderFailed(e) } }
+            .also { self = it }
     }
 
     /** When a picture / a sound unit was last handed to the connection (rig clock), or null before the first one. */
@@ -368,14 +390,14 @@ internal class LiveRig(
     private fun videoFailed(e: Exception) {
         failure = SourceFailure.camera(e)
         stopCamera()
-        venc?.release(); venc = null
+        swap.set(null)
         h.postDelayed(::startVideo, vRestart.failed(nowMs()))
     }
 
     /** The live video encoder failed: only it is rebuilt; the camera (and the ISO it feeds) keeps running. */
     private fun videoEncoderFailed(e: Exception) {
         android.util.Log.w("LiveRig", "video encoder failed: ${e.javaClass.simpleName}")
-        venc?.release(); venc = null
+        swap.set(null)
         h.postDelayed(::startVideo, vRestart.failed(nowMs()))
     }
 
@@ -387,7 +409,7 @@ internal class LiveRig(
     internal fun labRestart(part: String) = h.post {
         if (!running) return@post
         when (part) {
-            "encoder" -> { venc?.release(); venc = null; startVideo() }
+            "encoder" -> { swap.set(null); startVideo() }
             "camera" -> { stopCamera(); startVideo() }
             // A quick front/back switch: the next start opens the other camera (lab only; see CameraVideoSource).
             "switch" -> { (video as? CameraVideoSource)?.labOtherCamera(); stopCamera(); startVideo(); publisher?.rotate(sentRotation) }
@@ -428,7 +450,7 @@ internal class LiveRig(
     /** Live video only: the camera stays on while the ISO records. */
     private fun stopVideo() {
         if (iso == null) stopCamera()
-        venc?.release(); venc = null
+        swap.set(null)
     }
 
     private fun stopCamera() {
@@ -526,13 +548,33 @@ internal class LiveRig(
 
     override fun trimMemory() {}
 
-    /** Heat and battery: rebuild the video encoder for the new step; AUDIO_ONLY stops video, live continues. */
+    /**
+     * Heat, battery, a busy encoder: a new live encoder for the new step, make before break (lead, #1070 rule 4). The
+     * camera keeps running and the ISO never notices: the new encoder is fed beside the old one and takes over at its
+     * first keyframe ([swap], cut by media time). Without an ISO the camera stays at its size and the new encoder's
+     * frames are scaled (resamplePlane). AUDIO_ONLY stops live video; leaving it starts it.
+     * A codec that cannot run two instances (or a failure to make the second) falls back to break then make.
+     */
     fun deviceStep(s: DeviceStep) = h.post {
         if (s == step) return@post
         step = s
-        if (venc != null || s != DeviceStep.AUDIO_ONLY) { stopVideo(); startVideo() }
+        val cur = venc
+        when {
+            !liveVideoWanted() -> { swap.set(null); if (iso == null) stopCamera() }
+            cur == null || !cameraOn -> startVideo()
+            else -> handOver(configFor(s))
+        }
         onChanged()
     }.let {}
+
+    private fun handOver(c: LiveVideoConfig) {
+        val second = if (encoderInstances(c) >= 2) runCatching { newEncoder(c) }.getOrNull() else null
+        if (second == null) { swap.set(null); startVideo(); return }
+        swap.begin(second)
+        // The old encoder keeps the wire until the new one's first keyframe: ask for it now, and bound the overlap.
+        second.requestKeyframe()
+        h.postDelayed({ if (swap.next === second) { swap.settle(); if (swap.current !== second) swap.set(null).also { startVideo() } } }, HANDOVER_MAX_MS)
+    }
 
     private fun configFor(s: DeviceStep): LiveVideoConfig = supervisedConfig(deviceConfig(cfg, s))
 
@@ -553,6 +595,8 @@ internal class LiveRig(
     internal companion object {
         /** The smallest picture any step sends: 320x180 (or 180x320 held upright), at the full rate. */
         const val LOWEST_SHORT = 180
+        /** A size step's overlap: the new encoder's first keyframe is due within one GOP (1 s) at most. */
+        const val HANDOVER_MAX_MS = 2_000L
 
         /**
          * Pure: the live config for a device step (owner rule, #1156: the frame rate is always [cfg]'s). Bitrate first,
@@ -598,7 +642,7 @@ internal class LiveRig(
     override fun stopLive() = h.post {
         publisher?.stop(); publisher = null
         returnLeg?.stop(); returnLeg = null
-        venc?.release(); venc = null
+        swap.set(null)
         view = null
         if (iso == null) stopAll() else { lastIntent = lastIntent?.copy(camera = false, mic = false); aenc?.release(); aenc = null }
     }.let {}

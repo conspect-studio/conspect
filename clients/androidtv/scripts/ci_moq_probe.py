@@ -2234,6 +2234,25 @@ def battery_proof(log: str, events: list[dict]) -> tuple[list[dict], list[str]]:
     return rows, bad
 
 
+HANDOFF_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveRig: size step handed over in (\d+) ms gap_us=(-?\d+) forced=(true|false)', re.M)
+
+
+def size_handoffs(log: str, fps: int = BG_FPS) -> tuple[list[dict], list[str]]:
+    """Pure (lead, #1070 rule 4): each make-before-break size step from the app's line. frames_missing is the media
+    time from the old encoder's last unit to the new one's first, in frame intervals, less one; zero is the goal and
+    anything more fails. A forced hand-off (the old encoder stalled) is reported. Device steps that never logged a
+    hand-off (break then make: one codec instance only) are not judged here; the receiver rate checks still apply."""
+    rows, bad = [], []
+    frame_us = 1_000_000 / fps
+    for m in HANDOFF_LINE.finditer(log):
+        missing = max(0, round(int(m[3]) / frame_us) - 1)
+        rows.append(dict(at=float(m[1]), overlap_ms=int(m[2]), gap_us=int(m[3]), frames_missing=missing,
+                         forced=m[4] == 'true'))
+        if missing:
+            bad.append(f'size step at {m[1]}: {missing} frame(s) missing across the hand-off (gap {m[3]} us)')
+    return rows, bad
+
+
 def run_background(device, fingerprint: str, logs: Path, run_instrument=None, events=None, sleep=time.sleep,
                    receiver_text=lambda: '', receiver=None) -> dict:
     """Start the live service publishing, then drive the device through the events while it runs."""
@@ -2339,6 +2358,9 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     verdict['battery'], battery_bad = battery_proof(app_log, done)
     print('battery as the app saw it: ' + json.dumps(verdict['battery']), file=sys.stderr)
     kill_bad += battery_bad
+    verdict['size_handoffs'], handoff_bad = size_handoffs(app_log)
+    print('size steps (make before break): ' + json.dumps(verdict['size_handoffs']), file=sys.stderr)
+    kill_bad += handoff_bad
     if recv:
         verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS)
         print('full rate under heat and battery steps: ' + json.dumps(verdict['full_rate']), file=sys.stderr)
