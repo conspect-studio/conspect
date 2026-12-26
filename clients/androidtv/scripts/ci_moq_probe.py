@@ -602,32 +602,64 @@ def screen_state(sh, expect: str | None, pid_at_launch: str | None) -> dict:
     focus = sh('dumpsys', 'window') + '\n' + sh('dumpsys', 'window', 'windows')
     focused = next((l.strip() for l in focus.splitlines() if 'mCurrentFocus' in l), '')
     raw = ''
-    for _ in range(2):  # one retry: a window busy for a moment answers "could not get idle state"
-        try:
-            raw = sh('uiautomator', 'dump', '/dev/tty')
-        except Exception as exc:  # noqa: BLE001 - recorded: a missing tree is "no UI dump", never a pass
-            raw = f'ERROR: {type(exc).__name__}'
+    for _ in range(2):  # one retry, should a window busy for a moment answer "could not get idle state" (never seen yet)
+        raw = ui_dump(sh)
         if ui_tree(raw):
             break
     ui = ui_tree(raw)
     resumed = resumed_activity(sh)
     pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
     why = []
-    # Lead (run 775f24d0): the same dump feeds the crash check, so without a tree the dialog's words go unseen.
+    # Lead (run 51926574209): the same dump feeds the crash check, so without a tree the dialog's words go unseen.
     if not ui:
-        why.append('no UI dump: ' + (raw.strip().splitlines() or ['empty'])[-1][:120])
+        why.append('no UI dump: ' + ui_dump_failure(raw))
     if crash_on_screen(focused, ui):
         why.append('crash or ANR dialog has focus')
     if expect and resumed != expect:
         why.append(f'resumed activity is {resumed or "none"}, not {expect}')
     if pid_at_launch and pid != pid_at_launch:
         why.append(f'app pid changed ({pid_at_launch} -> {pid or "none"})')
-    return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:], ui_raw=raw)
+    return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:],
+                ui_nodes=ui_nodes(ui), ui_raw=raw)
+
+
+UI_DUMP_PATH = '/data/local/tmp/conspect-moq-probe-ui.xml'
+
+
+def ui_dump(sh) -> str:
+    """The current UI tree as uiautomator wrote it, or the failure text. Lead (run 51926574209): `uiautomator dump
+    /dev/tty` wrote the XML to a terminal our adb shell does not have; every dump held only "UI hierchary dumped to:
+    /dev/tty", so the crash check never saw a tree in any run. As ci_capture does: dump to a file and read it back.
+    The file (unique to this harness) is removed first, so a failed dump can never return the previous screen's
+    tree. Never raises."""
+    try:
+        sh('rm', '-f', UI_DUMP_PATH)
+        said = sh('uiautomator', 'dump', UI_DUMP_PATH)
+        xml = sh('cat', UI_DUMP_PATH)
+    except Exception as exc:  # noqa: BLE001 - recorded as the failure text
+        return f'ERROR: {type(exc).__name__}'
+    if ui_tree(xml):
+        return xml
+    return f'uiautomator said: {said.strip()[:160]!r}; file: ' + (repr(xml.strip()[:80]) if xml.strip() else 'empty')
+
+
+def ui_dump_failure(raw: str) -> str:
+    """Pure: why [raw] holds no tree, in words: the window never went idle, an empty file, or what came back."""
+    if 'could not get idle state' in raw:
+        return 'could not get idle state (the window kept changing)'
+    if raw.endswith('file: empty') or not raw.strip():
+        return 'the dump file was empty'
+    return raw.strip().splitlines()[-1][:200] if raw.strip() else 'empty'
+
+
+def ui_nodes(ui: str) -> int:
+    """Pure: the number of nodes in a tree (evidence that a dump really held the screen)."""
+    return ui.count('<node ')
 
 
 def ui_tree(raw: str) -> str:
-    """Pure: the <hierarchy> XML in a `uiautomator dump /dev/tty` output, or '' when there is none ("ERROR: could not
-    get idle state.", an exception, or nothing)."""
+    """Pure: the <hierarchy> XML in a dump's text, or '' when there is none ("ERROR: could not get idle state.", the
+    tty-only "UI hierchary dumped to: ..." line, an exception, or nothing)."""
     m = re.search(r'<\?xml.*?</hierarchy>|<hierarchy.*?</hierarchy>', raw, re.S)
     return m.group(0) if m else ''
 
@@ -647,8 +679,8 @@ LABEL_FLOOR_DP = 13.0
 
 
 def controls_line(log: str) -> str:
-    """The live screen's last `LiveScreen: controls ...` line (debug builds), or ''. Run 775f24d0: uiautomator found
-    no node at all on the live screen, so the app logs its own boxes."""
+    """The live screen's last `LiveScreen: controls ...` line (debug builds), or ''. The app logs its own boxes and
+    whether a label is cut off, which a UI dump cannot say."""
     lines = [l.split('controls ', 1)[1] for l in log.splitlines() if 'LiveScreen' in l and 'controls ' in l]
     return lines[-1].strip() if lines else ''
 
@@ -849,7 +881,8 @@ def open_every_screen(device, logs: Path, sleep=time.sleep) -> dict:
         if not acked:
             row['why'].append('lab op not acknowledged'); row['state'] = 'FAILED'
         rows[name] = row
-        print(f"screen open {name}: {row['state']} {' '.join(row['why'])}", file=sys.stderr)
+        # One real dump per screen, shown (lead): the node count proves the tree held the screen.
+        print(f"screen open {name}: {row['state']} ui_nodes={row.get('ui_nodes')} {' '.join(row['why'])}", file=sys.stderr)
     sh('am', 'force-stop', es.APP_ID)
     fatal = leg_logcat(device, 'screens-open', logs)
     bad = [f"{n}: {'; '.join(r['why'])}" for n, r in rows.items() if r['state'] != 'OK']
@@ -1754,11 +1787,26 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
         if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
             raise cc.fail('instrumentation install failed')
         device.shell('logcat', '-c')
-        open_every_screen(device, logs)
+        # Lead (run 51926574209): a failed screen-open check stopped the run before any media leg, so 20 minutes gave
+        # no evidence. It is recorded, the legs run, and the run still fails at the end.
+        screens_failed = None
+        try:
+            open_every_screen(device, logs)
+        except es.Fail as exc:
+            screens_failed = exc
+            print(f'screen open check FAILED (carrying on to the media legs): {exc}', file=sys.stderr)
         device.shell('logcat', '-c')
-        play, publish, summary = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs,
+        try:
+            legs = run_legs(device, probe, lambda: probe.start(binary, work, h264, aac), logs,
                                           background=lambda fp: run_background_with(device, fp, logs, probe, receiver, work),
                                           renew_refill=work / 'tickets.txt.refill')
+        except es.Fail as exc:
+            if screens_failed is not None:
+                raise cc.fail(f'{screens_failed}; {exc}') from exc
+            raise
+        if screens_failed is not None:
+            raise screens_failed
+        play, publish, summary = legs
         dumps = sorted((work / 'dump').iterdir())
         video = [p for p in dumps if p.suffix == '.h264']
         audio = [p for p in dumps if p.suffix == '.aac']

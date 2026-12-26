@@ -2,8 +2,8 @@ package studio.conspect.cast.tv.live.ui
 
 /**
  * The mic level as spoken (TalkBack), in three coarse words. The drawn meter has [steps] bars and repaints at 10 Hz;
- * the spoken text changes only when the word changes (run 775f24d0: a description that changed every 100 ms kept the
- * window from ever going idle). Pure.
+ * the spoken text changes only when the word changes (a description that changed every 100 ms made TalkBack
+ * re-announce the level without end). Pure.
  */
 internal object MicLevelWords {
     fun coarse(level: Int, steps: Int): String = when {

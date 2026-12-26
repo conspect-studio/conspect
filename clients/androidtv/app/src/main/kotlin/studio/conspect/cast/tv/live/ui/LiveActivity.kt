@@ -446,9 +446,10 @@ class LiveActivity : Activity() {
         if (!::micRow.isInitialized) return
         val lvl = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.micLevel ?: 0
         val n = studio.conspect.cast.tv.live.service.MicLevel.STEPS
-        // Run 775f24d0: setText and a new description 10 times a second each fire an accessibility content change,
-        // so the window never went idle (uiautomator gave no tree) and TalkBack heard the level re-read without end.
-        // The text changes only with the label; the spoken level moves in coarse steps.
+        // setText and a new description 10 times a second each fired an accessibility content change, so TalkBack
+        // would re-announce the level without end. The text changes only with the label; the spoken level moves in
+        // coarse steps. (The empty uiautomator dumps of runs 775f24d0/72c500b8 were the harness's /dev/tty, not this:
+        // no run ever logged "could not get idle state".)
         if (micRow.text?.toString() != micLabel) micRow.text = micLabel
         meter.level = lvl
         val said = "$micLabel, level ${MicLevelWords.coarse(lvl, n)}"
@@ -603,8 +604,8 @@ class LiveActivity : Activity() {
     private var lastControls: String? = null
 
     /**
-     * Debug builds: each control's box on screen (px) and whether its label is cut off, for the CI layout check (run
-     * 775f24d0: uiautomator found no node on the live screen; the app knows its own layout). No ids, tokens or URLs.
+     * Debug builds: each control's box on screen (px) and whether its label is cut off, for the CI layout check (the
+     * app knows its own layout, including whether a label is cut off, which a UI dump cannot say). No ids, tokens or URLs.
      */
     private fun controlsLine() {
         val at = IntArray(2)
