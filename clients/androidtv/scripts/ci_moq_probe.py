@@ -1441,6 +1441,7 @@ def iso_kill_verdict(recovered: list[dict], iso: dict | None, recorded_s: float)
         for k in ('gaps_over_100ms', 'regressions', 'repeats', 'video_packet_order_violations'):
             if iso.get(k):
                 bad.append(f'ISO {k}={iso[k]}')
+        bad += iso_sound_holes(iso)
         span = (iso.get('picture_span_us_floor') or 0) / 1e6
         if recorded_s - span > ISO_KILL_MAX_LOSS_S:
             bad.append(f'kept {span:.1f} s of about {recorded_s:.1f} s recorded (max loss {ISO_KILL_MAX_LOSS_S} s)')
@@ -1961,6 +1962,27 @@ COMBINED_S = 150
 COMBINED_CUT_AT_S, COMBINED_CUT_S = 60, 15
 
 
+# Lead (run 9e82f26c): the combined ISO had a 171 ms hole in the SOUND, yet audio_coverage_ok was true. That check
+# (inspect_iso, shared with the capture jobs) only bounds the TOTAL uncovered audio, at min(0.5 s, span / 2). A hole
+# inside the recording is judged here on its own: no internal gap over ISO_AUDIO_HOLE_MAX_US (about one AAC frame at
+# 48 kHz). The lead-in before the first sample (camera and mic start apart) is reported, not judged here.
+ISO_AUDIO_HOLE_MAX_US = 25_000
+
+
+def iso_sound_holes(iso: dict) -> list[str]:
+    """Pure: an ISO's internal sound holes over ISO_AUDIO_HOLE_MAX_US."""
+    worst, lead = iso.get('max_audio_gap_us_ceil'), iso.get('leading_audio_gap_us_ceil') or 0
+    if worst is None or iso.get('audio_gap_count') in (None, 0):
+        return []
+    # The worst gap may be the lead-in; then it says nothing about a hole inside.
+    if worst == lead:
+        return []
+    if worst > ISO_AUDIO_HOLE_MAX_US:
+        return [f'ISO sound hole {worst / 1000:.0f} ms (max {ISO_AUDIO_HOLE_MAX_US // 1000} ms; '
+                f'{iso["audio_gap_count"]} gaps, {iso.get("uncovered_audio_us")} us uncovered)']
+    return []
+
+
 def combined_events() -> list:
     return [(COMBINED_CUT_AT_S, 'network-off', [['cmd', 'connectivity', 'airplane-mode', 'enable']]),
             (COMBINED_CUT_AT_S + COMBINED_CUT_S, 'network-on', [['cmd', 'connectivity', 'airplane-mode', 'disable']])]
@@ -2012,6 +2034,7 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
             bad.append(f"ISO packet order violations={iso_result['video_packet_order_violations']}")
         if iso_result.get('audio_coverage_ok') is False:
             bad.append('ISO audio coverage')
+        bad += iso_sound_holes(iso_result)
     return dict(ticks=len(ticks), cut_ticks=len(by['cut']), send_back_after_s=sent_back, return_back_after_s=return_back,
                 iso=iso_result, receiver=recv_rows, ok=not bad, failures=bad)
 

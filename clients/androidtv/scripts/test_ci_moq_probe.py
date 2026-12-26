@@ -1187,3 +1187,19 @@ class NotificationTapTest(unittest.TestCase):
         bad = mp.late_tap_problems(dict(tap_via=via, tap_activity=mp.LIVE_ACTIVITY,
                                         tap_says=dict(chip='Not live', banner='Broadcast ended 6 min ago')))
         self.assertEqual(1, len(bad)); self.assertIn('tapped through the shell action instead', bad[0])
+
+
+class IsoSoundHoleTest(unittest.TestCase):
+    """Lead (run 9e82f26c): a 171 ms hole in the ISO sound passed because audio_coverage_ok bounds only the total."""
+
+    def test_the_9e82f26c_combined_hole_fails(self):
+        iso = dict(uncovered_audio_us=189459, audio_coverage_ok=True, audio_gap_count=2, max_audio_gap_us_ceil=170667,
+                   leading_audio_gap_us_ceil=18792)
+        self.assertEqual(1, len(mp.iso_sound_holes(iso)))
+        v = mp.combined_verdict('', [], dict(gaps_over_100ms=0, regressions=0, repeats=0, **iso), None)
+        self.assertTrue(any('ISO sound hole 171 ms' in f for f in v['failures']), v['failures'])
+
+    def test_a_lead_in_only_or_no_mic_is_not_a_hole(self):
+        self.assertEqual([], mp.iso_sound_holes(dict(audio_gap_count=1, max_audio_gap_us_ceil=6917, leading_audio_gap_us_ceil=6917)))
+        self.assertEqual([], mp.iso_sound_holes(dict(audio_gap_count=None, max_audio_gap_us_ceil=None)))
+        self.assertEqual([], mp.iso_sound_holes(dict(audio_gap_count=2, max_audio_gap_us_ceil=21333, leading_audio_gap_us_ceil=0)))
