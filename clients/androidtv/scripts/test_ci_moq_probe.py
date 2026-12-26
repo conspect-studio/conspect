@@ -7,6 +7,11 @@ from pathlib import Path
 import ci_moq_probe as mp
 
 
+
+# A device's minimal `uiautomator dump /dev/tty` answer (the fakes used to return nothing, which a device never does
+# when the window is idle; run 775f24d0 made an empty dump a failure).
+TREE = '<?xml version=\'1.0\' ?><hierarchy rotation="0"><node text="" content-desc="" bounds="[0,0][1080,2400]"/></hierarchy>'
+
 class SummaryTest(unittest.TestCase):
     LINE = ('PUBLISH-SUMMARY result=PASS video_frames=240 idr=8 idr_with_sps=8 audio_frames=375 aac_frames=375 '
             'opus_frames=0 empty_frames=7 monotonic=true tracks=video,audio\n')
@@ -675,6 +680,8 @@ class ScreenStateTest(unittest.TestCase):
                 return f'  topResumedActivity=ActivityRecord{{2 u0 {resumed} t9}}\n' if resumed else ''
             if a[0] == 'pidof':
                 return pid
+            if a[0] == 'uiautomator':
+                return TREE
             return ''
         return run
 
@@ -705,7 +712,7 @@ class ScreenStateTest(unittest.TestCase):
 
         def run(*a, t=30):
             if a[0] == 'uiautomator':
-                return '<node text="Conspect keeps stopping" class="android.widget.TextView"/>'
+                return '<hierarchy><node text="Conspect keeps stopping" class="android.widget.TextView"/></hierarchy>'
             return base(*a, t=t)
         r = mp.screen_state(run, self.LIVE, '4242')
         self.assertEqual(['crash or ANR dialog has focus'], r['why'])
@@ -796,6 +803,8 @@ class OpenEveryScreenTest(unittest.TestCase):
                     out = '' if state['screen'] == crash_on else f'topResumedActivity=ActivityRecord{{1 u0 {act} t1}}\n'
                 elif a[:4] == ('shell', 'dumpsys', 'window', 'windows'):
                     out = 'mCurrentFocus=Window{1 u0 Application Error: x}\n' if state['screen'] == crash_on else 'mCurrentFocus=Window{1 u0 app}\n'
+                elif a[:2] == ('shell', 'uiautomator'):
+                    out = TREE
                 elif 'logcat' in a and '-d' in a and crash_on:
                     out = 'E AndroidRuntime: FATAL EXCEPTION: main\n'
                 return subprocess.CompletedProcess(a, 0, out.encode(), b'')
