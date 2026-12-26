@@ -18,7 +18,8 @@ import java.util.concurrent.TimeUnit
  * [IsoController] (its single disk worker and store, the same validator as standalone takes), recorded by
  * [RigIsoRecorder]. The file is private to the app, like every ISO take; nothing of it is sent.
  */
-internal class RigIso(private val context: Context, private val cameraId: String) : LiveRig.IsoTakeFactory {
+internal class RigIso(private val context: Context, private val cameraOf: () -> String) : LiveRig.IsoTakeFactory {
+    constructor(context: Context, cameraId: String) : this(context, { cameraId })
     private val main = Handler(Looper.getMainLooper())
 
     override fun open(microphone: Boolean, cfg: LiveVideoConfig, stamp: (Long) -> Long?, ready: (LiveRig.IsoTake?) -> Unit,
@@ -46,7 +47,7 @@ internal class RigIso(private val context: Context, private val cameraId: String
 
     /** Clockwise hint for an unmirrored file: the camera's sensor orientation for the display's rotation now. */
     private fun rotation(): Int = runCatching {
-        val info = context.getSystemService(CameraManager::class.java).getCameraCharacteristics(cameraId)
+        val info = context.getSystemService(CameraManager::class.java).getCameraCharacteristics(cameraOf())
         val sensor = info[CameraCharacteristics.SENSOR_ORIENTATION] ?: 0
         val front = info[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_FRONT
         @Suppress("DEPRECATION")

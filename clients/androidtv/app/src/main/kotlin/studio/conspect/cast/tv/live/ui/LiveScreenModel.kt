@@ -60,6 +60,8 @@ internal data class ScreenFacts(
     val personHold: studio.conspect.cast.tv.live.session.PersonReason? = null,
     /** Another device holds the source; this one keeps trying. */
     val otherDevice: Boolean = false,
+    /** The device's cameras: with one, no Switch is offered (lead, #1070). */
+    val cameraCount: Int = 2,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -98,6 +100,9 @@ internal data class Screen(
 
 internal object LiveScreenModel {
     /** #1156: the full frame rate is kept; this phone drops frames even at the lowest size. */
+    /** The Switch button's own reason when it is off (its label: a disabled control says why). */
+    const val NOT_DURING_ISO = "Switch after ISO"
+    const val ONE_CAMERA = "One camera"
     const val OVERLOADED = "Phone too slow · smallest picture, full rate, some frames dropped"
     /**
      * The dismissible note about the past. "While you were away" belongs to the running broadcast; the last
@@ -179,7 +184,13 @@ internal object LiveScreenModel {
             // Lead (run 51904479070): "Return off" while live hid that this broadcast has no return at all.
             if (f.returnAvailable == false) Button(Slot.RETURN, "No return", enabled = false, icon = Icon.HEADPHONES)
             else Button(Slot.RETURN, if (f.returnOn) "Return on" else "Return off", icon = Icon.HEADPHONES, active = f.returnOn),
-            Button(Slot.SWITCH, "Switch", enabled = cameraOk && (!live || f.camera), icon = Icon.SWITCH),
+            // Lead (#1070): with one camera nothing to switch to; during an ISO take the file keeps one camera's
+            // orientation and size, so the switch waits and the button says why.
+            when {
+                f.cameraCount < 2 -> Button(Slot.SWITCH, ONE_CAMERA, enabled = false, icon = Icon.SWITCH)
+                f.iso -> Button(Slot.SWITCH, NOT_DURING_ISO, enabled = false, icon = Icon.SWITCH)
+                else -> Button(Slot.SWITCH, "Switch", enabled = cameraOk && (!live || f.camera), icon = Icon.SWITCH)
+            },
         )
         val idle = f.phase == LivePhase.IDLE
         val n2 = n

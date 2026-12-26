@@ -50,7 +50,19 @@ internal fun scalePlane(
     source: ByteBuffer, sourceRow: Int, sourcePixel: Int, sourceWidth: Int, sourceHeight: Int,
     target: ByteBuffer, targetRow: Int, targetPixel: Int, width: Int, height: Int,
 ) {
-    require(width in 1..sourceWidth && height in 1..sourceHeight && !target.isReadOnly)
+    require(width in 1..sourceWidth && height in 1..sourceHeight)
+    resamplePlane(source, sourceRow, sourcePixel, sourceWidth, sourceHeight, target, targetRow, targetPixel, width, height)
+}
+
+/**
+ * As [scalePlane], in either direction: a camera that cannot give the sent size (another camera after a switch)
+ * feeds the same encoder size, nearest-neighbour (lead, #1070: keep the sent size).
+ */
+internal fun resamplePlane(
+    source: ByteBuffer, sourceRow: Int, sourcePixel: Int, sourceWidth: Int, sourceHeight: Int,
+    target: ByteBuffer, targetRow: Int, targetPixel: Int, width: Int, height: Int,
+) {
+    require(width >= 1 && height >= 1 && sourceWidth >= 1 && sourceHeight >= 1 && !target.isReadOnly)
     require((sourceHeight - 1L) * sourceRow + (sourceWidth - 1L) * sourcePixel < source.remaining())
     require((height - 1L) * targetRow + (width - 1L) * targetPixel < target.remaining())
     // Row-bulk (lead, run 51904479070: hand_max_ms ~600 at 1.9-4.4 fps on the emulator). One absolute get/put per

@@ -27,6 +27,8 @@ internal class PreviewCamera(private val context: Context, private val changed: 
     private var holding = false
     @Volatile var problem: String? = null
         private set
+    /** The camera the screen chose (Switch before live); null: the back camera. Applies at the next [attach]. */
+    var cameraId: String? = null
 
     private val onPreview: () -> Unit = { if (LivePreview.liveCameraOpen) detach() }
 
@@ -36,10 +38,9 @@ internal class PreviewCamera(private val context: Context, private val changed: 
         val surface = LivePreview.surface?.takeIf { it.isValid } ?: return
         if (context.checkSelfPermission(CAMERA) != PERMISSION_GRANTED) { fail("Camera permission off"); return }
         val m = context.getSystemService(CameraManager::class.java) ?: return
-        val id = runCatching {
-            m.cameraIdList.firstOrNull { m.getCameraCharacteristics(it)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_BACK }
-                ?: m.cameraIdList.firstOrNull()
-        }.getOrNull() ?: run { fail("No camera on this device"); return }
+        val cams = studio.conspect.cast.tv.live.service.cameraList(m)
+        val id = cameraId?.takeIf { c -> cams.any { it.id == c } } ?: studio.conspect.cast.tv.live.service.CameraChoice.initial(cams)
+            ?: run { fail("No camera on this device"); return }
         if (!cameraGate.acquire(token)) { fail("Camera in use by the ISO recording"); return }
         holding = true
         LivePreview.listen(onPreview)

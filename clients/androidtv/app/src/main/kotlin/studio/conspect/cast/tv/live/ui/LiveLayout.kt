@@ -41,7 +41,22 @@ internal object LiveLayout {
      * GLConsumer::computeTransformMatrix gives m0,m1,m4,m5 of (1,0,0,-1) for none, (0,-1,-1,0) for 90, (-1,0,0,1) for
      * 180 and (0,1,1,0) for 270, times any crop scale. Mirroring is not expected (un-mirrored back camera).
      */
-    fun textureTurn(m: FloatArray): Int = if (kotlin.math.abs(m[0]) >= kotlin.math.abs(m[1])) {
+    fun textureTurn(m: FloatArray): Int = if (textureMirrored(m)) plainTurn(floatArrayOf(-m[0], m[1], 0f, 0f, -m[4], m[5]))
+        else plainTurn(m)
+
+    /**
+     * The texture is shown mirrored (a front camera's buffers usually carry FLIP_H): every un-mirrored turn above
+     * has a determinant m0*m5 - m1*m4 of -1 (GL's flipped t axis); one flip more makes it +1.
+     */
+    fun textureMirrored(m: FloatArray): Boolean = m[0] * m[5] - m[1] * m[4] > 0f
+
+    /**
+     * Lead (#1070): the front camera's preview is a mirror, like a selfie; the back camera's never is. The extra
+     * horizontal flip the view needs, from what the texture already does. The sent picture is never mirrored.
+     */
+    fun flipPreview(front: Boolean, textureMirrored: Boolean): Boolean = front != textureMirrored
+
+    private fun plainTurn(m: FloatArray): Int = if (kotlin.math.abs(m[0]) >= kotlin.math.abs(m[1])) {
         if (m[0] > 0) 0 else 180
     } else if (m[1] < 0) 90 else 270
 
@@ -196,6 +211,7 @@ internal object LiveLayout {
         "Mic in call" -> "In call"
         "Return off" -> "Ret. off"
         "Return on" -> "Ret. on"
+        LiveScreenModel.NOT_DURING_ISO -> "After ISO"
         else -> null
     }
 

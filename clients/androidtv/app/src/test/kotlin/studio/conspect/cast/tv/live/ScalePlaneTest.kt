@@ -35,6 +35,14 @@ class ScalePlaneTest {
         scalePlane(ByteBuffer.allocate(4), 2, 1, 2, 2, ByteBuffer.allocate(16), 4, 1, 4, 4)
     }
 
+    /** Lead (#1070): a camera smaller than the sent size (after a switch) is resampled up, the sent size kept. */
+    @Test fun resampleGrowsASmallerPlaneByNearestNeighbour() {
+        val src = ByteBuffer.wrap(byteArrayOf(1, 2, 3, 4))   // 2x2
+        val dst = ByteBuffer.allocate(16)
+        studio.conspect.cast.tv.iso.camera.resamplePlane(src, 2, 1, 2, 2, dst, 4, 1, 4, 4)
+        assertEquals(listOf<Byte>(1, 1, 2, 2, 1, 1, 2, 2, 3, 3, 4, 4, 3, 3, 4, 4), dst.array().toList())
+    }
+
     /** The row-bulk path (run 51904479070) writes only this plane's samples into an interleaved target: U written
      *  after V (sharing storage, offset by one) leaves every V byte as it was. */
     @Test fun interleavedTargetsKeepTheOtherPlanesBytes() {

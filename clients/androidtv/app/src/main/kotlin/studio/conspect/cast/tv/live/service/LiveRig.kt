@@ -28,6 +28,11 @@ internal interface VideoSource {
     /** The camera's SENSOR_ORIENTATION and facing, or null for a source that is upright already (a test pattern). */
     val sensorDeg: Int? get() = null
     val front: Boolean get() = false
+    /** The camera in use and the device's cameras (none for a pattern: no switch). */
+    val cameraId: String? get() = null
+    val cameras: List<Cam> get() = emptyList()
+    /** Choose the camera the next [start] opens; called only while stopped. */
+    fun select(id: String) {}
     /** Start delivering frames into [encoder]; [failed] restarts this source only. */
     fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit)
     fun stop()
@@ -320,8 +325,9 @@ internal class LiveRig(
             val c = configFor(step)
             val clk = checkNotNull(clock)
             val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
-            val domain = video.domain
-            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, domain)) }, { u: EncodedUnit ->
+            val v = video
+            // The clock of the camera in use, read per frame: a switch may bring a camera with another clock.
+            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, v.domain)) }, { u: EncodedUnit ->
                 publisher?.video(u); lastVideoMs = nowMs()
                 // Pictures flow again: a camera failure from before is over (one state for the screen: lead, font 2.0).
                 if (failure?.startsWith("Camera") == true) failure = null
@@ -384,7 +390,7 @@ internal class LiveRig(
             "encoder" -> { venc?.release(); venc = null; startVideo() }
             "camera" -> { stopCamera(); startVideo() }
             // A quick front/back switch: the next start opens the other camera (lab only; see CameraVideoSource).
-            "switch" -> { (video as? CameraVideoSource)?.labOtherCamera(); stopCamera(); startVideo() }
+            "switch" -> { (video as? CameraVideoSource)?.labOtherCamera(); stopCamera(); startVideo(); publisher?.rotate(sentRotation) }
             "iso" -> iso?.let { t ->
                 iso = null; growth = null
                 Thread({ t.close(clean = true) }, "rig-iso-close").start()
@@ -393,6 +399,31 @@ internal class LiveRig(
         }
         android.util.Log.i("LiveRig", "lab restart $part")
     }
+
+    /** The camera in use (null without one) and whether a switch is possible now (two cameras, no ISO take). */
+    val cameraId: String? get() = video?.cameraId
+    val canSwitch: Boolean get() = video != null && CameraChoice.switchable(video.cameras) && iso == null
+
+    /**
+     * The person's camera switch while live (lead, #1070): only the camera restarts, on the other side. The live
+     * encoder, its size and rate, the publisher and the mic carry on: sound is never interrupted and the encoder
+     * resamples a camera that cannot give the sent size. The catalog's turn follows the new sensor. Refused while an
+     * ISO take records: its file has one orientation and size (the button says so). Rig thread.
+     */
+    fun switchCamera() = h.post {
+        val v = video ?: return@post
+        if (!running || iso != null || !CameraChoice.switchable(v.cameras)) return@post
+        val next = CameraChoice.next(v.cameras, v.cameraId) ?: return@post
+        val t0 = nowMs()
+        stopCamera()
+        v.select(next)
+        lastIntent = lastIntent?.copy(cameraId = next)
+        startVideo()
+        publisher?.rotate(sentRotation)
+        venc?.requestKeyframe()
+        android.util.Log.i("LiveRig", "camera switched front=${v.front} rotation=$sentRotation in ${nowMs() - t0} ms")
+        onChanged()
+    }.let {}
 
     /** Live video only: the camera stays on while the ISO records. */
     private fun stopVideo() {

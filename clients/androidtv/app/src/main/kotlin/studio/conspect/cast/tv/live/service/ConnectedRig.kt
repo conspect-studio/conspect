@@ -51,7 +51,8 @@ internal object ConnectedRig {
         // The base URL is read at each call: a renewal may land on the engine's new address.
         val leases = EnginePublishLeases(HttpsEngineHttp(null), destination.engineBaseUrl, destination.sourceId,
             destination.sessionToken, System::currentTimeMillis)
-        val cameraId = backCamera(context)
+        val cams = cameraList(context.getSystemService(CameraManager::class.java))
+        val cameraId = intent.cameraId?.takeIf { id -> cams.any { it.id == id } } ?: CameraChoice.initial(cams)
         val camera = if (intent.camera || intent.iso) cameraId?.let { CameraVideoSource(context, it) } else null
         val mic = if (intent.mic) MicAudioSource(context) else null
         LiveRig(camera, mic, cfg, { v, a, asc, key, onView, spec ->
@@ -63,14 +64,8 @@ internal object ConnectedRig {
         } }, returnFor = destination.returnOutputId?.let { out -> { changed2 ->
             MoqReturnLeg(context, EnginePlayLeases(HttpsEngineHttp(null), destination.engineBaseUrl(), out, destination.sessionToken,
                 System::currentTimeMillis), destination.tls, changed2)
-        } }, isoFor = cameraId?.let { RigIso(context, it) }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
+        } }, isoFor = cameraId?.let { id -> RigIso(context) { camera?.cameraId ?: id } }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
-
-    private fun backCamera(context: Context): String? = runCatching {
-        val m = context.getSystemService(CameraManager::class.java)
-        m.cameraIdList.firstOrNull { m.getCameraCharacteristics(it)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_BACK }
-            ?: m.cameraIdList.firstOrNull()
-    }.getOrNull()
 }
 
 /**

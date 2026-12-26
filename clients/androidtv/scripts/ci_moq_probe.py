@@ -293,6 +293,69 @@ def y4m_to_png(data: bytes) -> bytes:
             + chunk(b'IDAT', zlib.compress(bytes(rows), 6)) + chunk(b'IEND', b''))
 
 
+def y4m_luma(data: bytes) -> tuple[int, int, bytes]:
+    """Pure: (width, height, luma plane) of the first frame of a Y4M. ValueError on anything else."""
+    nl = data.find(b'\n')
+    if not data.startswith(b'YUV4MPEG2 ') or nl < 0:
+        raise ValueError('not a Y4M stream')
+    params = {t[:1]: t[1:] for t in data[10:nl].split(b' ') if t}
+    try:
+        w, h = int(params[b'W']), int(params[b'H'])
+    except (KeyError, ValueError):
+        raise ValueError('no frame size') from None
+    f = data.find(b'\n', nl + 1)
+    if not data[nl + 1:].startswith(b'FRAME') or f < 0 or len(data) < f + 1 + w * h:
+        raise ValueError('no frame')
+    return w, h, data[f + 1:f + 1 + w * h]
+
+
+SWITCH_LINE = re.compile(r'camera switched front=(true|false) rotation=(\d+) in (\d+) ms')
+
+
+def switch_proof(before: bytes | None, after: bytes | None, seconds: dict[int, tuple[int, int]], tap_s: int,
+                 app_log: str, window_s: int = 10) -> dict:
+    """Pure (lead, #1070: Switch through the real button, live): the receiver's pictures before and after the tap.
+    The sent size is kept, the picture changed, the picture is back within 1 s (no run of more than one second
+    without video), the sound never stops (every second has audio), and the app says which side it switched to and
+    the turn it sent. Upright and un-mirrored are judged by eye from the two PNGs (the emulated scene has no marker)."""
+    problems = []
+    out = dict(by_eye='screens/live-switch-before-receiver.png, screens/live-switch-after-receiver.png')
+    try:
+        bw, bh, by = y4m_luma(before or b'')
+        aw, ah, ay = y4m_luma(after or b'')
+        out['size_before'], out['size_after'] = f'{bw}x{bh}', f'{aw}x{ah}'
+        if (bw, bh) != (aw, ah):
+            problems.append(f'sent size changed {bw}x{bh} -> {aw}x{ah}')
+        else:
+            diff = sum(abs(x - y) for x, y in zip(by[::7], ay[::7])) / max(1, len(by[::7]))
+            out['luma_diff'] = round(diff, 1)
+            if diff < 6:
+                problems.append(f'the picture did not change (mean luma difference {diff:.1f})')
+    except ValueError as exc:
+        problems.append(f'no receiver pictures to compare: {exc}')
+    longest = run = 0
+    silent = []
+    for sec in range(tap_s, tap_s + window_s):
+        v, a = seconds.get(sec, (0, 0))
+        run = run + 1 if v == 0 else 0
+        longest = max(longest, run)
+        if a == 0:
+            silent.append(sec - tap_s)
+    out['longest_video_gap_s'] = longest
+    if longest > 1:
+        problems.append(f'no picture for {longest} s after the switch (lead: back within 1 s)')
+    if silent:
+        problems.append(f'sound stopped at +{silent[:5]} s after the switch')
+    m = SWITCH_LINE.search(app_log)
+    if m:
+        out.update(front=m[1] == 'true', sent_rotation=int(m[2]), switch_ms=int(m[3]))
+    else:
+        problems.append('the app logged no camera switch')
+    out['ok'] = not problems
+    out['problems'] = problems
+    return out
+
+
 class Receiver:
     """moq-ingest's real receiver (examples/moq_ingest_receiver): the lease API over HTTPS and MoQ ingest on QUIC,
     both with one self-signed certificate the test pins. The app's own lease client mints every ticket."""
@@ -1257,6 +1320,14 @@ def real_source_failed(shots: dict) -> list[str]:
     return [] if (rs or {}).get('ok') else [f"real camera + mic not proven at the receiver: {rs or 'the camera round never sent'}"]
 
 
+def switch_failed(shots: dict) -> list[str]:
+    """Lead (#1070): the live camera switch must be proven through the real button whenever the screens leg ran."""
+    if 'skipped' in shots or 'error' in shots:
+        return []
+    sw = shots.get('live-switch')
+    return [] if (sw or {}).get('ok') else [f"camera switch not proven: {(sw or {}).get('problems') or sw or 'never tried'}"]
+
+
 def lab_logs(device) -> str:
     return device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveAlert:I', 'LiveLab:I', 'ActivityManager:I',
                       timeout=30).stdout.decode('utf-8', 'replace')
@@ -1460,6 +1531,35 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
     sending = dict(chip='^Sending')
     screen(5)
     shot('live-sending', says=sending)
+    def switched():
+        # Lead (#1070): the real Switch button while live, the receiver's picture before and after.
+        if not (source or '').startswith('camera'):
+            shots['live-switch'] = dict(ok=False, problems=[f'not the camera ({source}): nothing to switch'])
+            return
+        receiver_frame(receiver, out, 'live-switch-before')
+        ui = ui_tree(ui_dump(sh))
+        at = node_center(ui, '^Switch$') if ui else None
+        if at is None:
+            shots['live-switch'] = dict(ok=False, problems=['no enabled Switch control on the live screen'])
+            return
+        sh('logcat', '-c')
+        tap_s = int(time.time())  # the receiver's RECV-SECOND clock (this host)
+        sh('input', 'tap', str(at[0]), str(at[1]))
+        sleep(4)
+        receiver_frame(receiver, out, 'live-switch-after')
+        shot('live-switched', says=sending)
+        sleep(7)
+        log = device.raw('shell', 'logcat', '-d', '-s', 'LiveRig:I', timeout=30).stdout.decode('utf-8', 'replace')
+        read = lambda n: (out / f'{n}-receiver.y4m').read_bytes() if (out / f'{n}-receiver.y4m').exists() else None
+        shots['live-switch'] = switch_proof(read('live-switch-before'), read('live-switch-after'),
+                                            receiver_seconds(receiver.text()), tap_s, log)
+        # Back to the back camera for the later shots (the same button).
+        ui = ui_tree(ui_dump(sh))
+        at = node_center(ui, '^Switch$') if ui else None
+        if at:
+            sh('input', 'tap', str(at[0]), str(at[1]))
+            sleep(3)
+    step('live-switch', switched)
     op('mute')
     sleep(3)
     shot('live-sending-muted', says=dict(chip='^Sending', pill='MUTED'))
@@ -2299,8 +2399,9 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
             [str(sdk / 'emulator/emulator'), '-avd', AVD, '-port', str(cc.PORT), '-accel', 'on',
              '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-no-metrics', '-gpu', 'swiftshader_indirect',
              # The emulated back camera (a moving 3D scene): the live screen's preview and the sending
-             # screenshots show a real camera picture (run 51835974190 had none, so real=1 never sent).
-             '-camera-back', 'emulated', '-camera-front', 'none'],
+             # screenshots show a real camera picture (run 51835974190 had none, so real=1 never sent). A front
+             # camera too: the Switch button is proven live (lead, #1070).
+             '-camera-back', 'emulated', '-camera-front', 'emulated'],
             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True, env=cs.owned_env())
         cc.wait_for_boot(device, emulator)
         iso.verify_device(device)
@@ -2547,7 +2648,7 @@ def screens_first(device, receiver, logs: Path) -> dict:
         shots = dict(error=type(exc).__name__)
     print('live screens: ' + json.dumps(shots), file=sys.stderr)
     (logs / 'screens.json').write_text(json.dumps(shots, indent=1))
-    failed = screens_failed(shots) + real_source_failed(shots)
+    failed = screens_failed(shots) + real_source_failed(shots) + switch_failed(shots)
     for f in failed:
         print('live screens FAILED: ' + f, file=sys.stderr)
     shots['failed'] = failed

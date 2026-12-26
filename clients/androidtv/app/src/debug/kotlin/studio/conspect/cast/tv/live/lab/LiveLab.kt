@@ -213,7 +213,8 @@ class LiveLabInstaller : ContentProvider() {
                 var publisher: MoqPublisher? = null
                 // real=1 (screenshots): the emulator's camera and mic, so the live screen shows what a phone shows.
                 val real = cfg.optBoolean("real")
-                val camId = if (real) runCatching { context.getSystemService(android.hardware.camera2.CameraManager::class.java).cameraIdList.firstOrNull() }.getOrNull() else null
+                val camId = if (real) studio.conspect.cast.tv.live.service.CameraChoice.initial(studio.conspect.cast.tv.live.service.cameraList(
+                    context.getSystemService(android.hardware.camera2.CameraManager::class.java))) else null
                 val video: VideoSource = camId?.let { studio.conspect.cast.tv.live.service.CameraVideoSource(context, it) } ?: Pattern()
                 val audio: AudioSource = if (real) studio.conspect.cast.tv.live.service.MicAudioSource(context) else Tone()
                 // Which source this round really uses (lead: always say it). real=1 without a camera falls to the pattern.
@@ -222,7 +223,7 @@ class LiveLabInstaller : ContentProvider() {
                     MoqPublisher(leases, MoqTls(listOf(pin)), wantVideo = v, wantAudio = a, videoHint = 640 to 360, videoFormat = spec.format, videoConfig = spec.videoConfig,
                         audioConfig = asc, quality = null, requestKeyframe = key, applyQuality = {}, onView = onView)
                         .also { publisher = it }
-                }, changed, isoFor = if (cfg.optBoolean("iso")) studio.conspect.cast.tv.live.service.RigIso(context, camId ?: "0") else null,
+                }, changed, isoFor = if (cfg.optBoolean("iso")) studio.conspect.cast.tv.live.service.RigIso(context) { video.cameraId ?: camId ?: "0" } else null,
                     // Lead item 3: a small ISO ("WxH") proves or refutes CPU starvation of the software encoder.
                     isoConfig = Regex("""(\d{3,4})x(\d{3,4})""").matchEntire(cfg.optString("iso_size"))?.let {
                         LiveVideoConfig(it.groupValues[1].toInt(), it.groupValues[2].toInt(), 30, 1_000_000)

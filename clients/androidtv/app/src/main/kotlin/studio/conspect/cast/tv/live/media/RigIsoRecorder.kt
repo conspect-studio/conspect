@@ -154,7 +154,7 @@ internal class RigIsoRecorder(
     fun offerImage(image: Image): Boolean = guard("iso.offer", ::fail) { offerImageUnguarded(image) } ?: false
 
     private fun offerImageUnguarded(image: Image): Boolean {
-        if (image.format != ImageFormat.YUV_420_888 || image.width < width || image.height < height) {
+        if (image.format != ImageFormat.YUV_420_888 || image.width < 2 || image.height < 2) {
             framesDropped++; return false
         }
         val src = image.planes
@@ -164,7 +164,7 @@ internal class RigIsoRecorder(
                 val d = if (i == 0) 1 else 2
                 if (same) copyPlane(src[i].buffer, src[i].rowStride, src[i].pixelStride, dst[i].buffer, dst[i].rowStride, dst[i].pixelStride,
                     width / d, height / d)
-                else studio.conspect.cast.tv.iso.camera.scalePlane(src[i].buffer, src[i].rowStride, src[i].pixelStride,
+                else studio.conspect.cast.tv.iso.camera.resamplePlane(src[i].buffer, src[i].rowStride, src[i].pixelStride,
                     image.width / d, image.height / d, dst[i].buffer, dst[i].rowStride, dst[i].pixelStride, width / d, height / d)
             }
         }

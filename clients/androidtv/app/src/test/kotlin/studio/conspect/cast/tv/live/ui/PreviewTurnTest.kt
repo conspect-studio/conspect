@@ -20,6 +20,32 @@ class PreviewTurnTest {
         assertEquals(90, LiveLayout.textureTurn(m(0f, -0.98f, -0.99f, 0f)))
     }
 
+    /** Lead (#1070): a front camera's texture may come mirrored (FLIP_H); the turn is read through it. */
+    @Test fun aMirroredTextureIsSeenAndItsTurnStillRead() {
+        for ((plain, turn) in listOf(m(1f, 0f, 0f, -1f) to 0, m(0f, -1f, -1f, 0f) to 90, m(-1f, 0f, 0f, 1f) to 180, m(0f, 1f, 1f, 0f) to 270)) {
+            assertEquals(false, LiveLayout.textureMirrored(plain))
+            val flipped = plain.copyOf().also { it[0] = -it[0]; it[4] = -it[4] }
+            assertEquals("turn $turn", true, LiveLayout.textureMirrored(flipped))
+            assertEquals("turn $turn", turn, LiveLayout.textureTurn(flipped))
+        }
+    }
+
+    /** The preview of the front camera is a mirror; the back camera's never; whatever the texture did already. */
+    @Test fun theFrontPreviewIsMirroredAndTheBackNever() {
+        assertEquals(true, LiveLayout.flipPreview(front = true, textureMirrored = false))
+        assertEquals(false, LiveLayout.flipPreview(front = true, textureMirrored = true))
+        assertEquals(false, LiveLayout.flipPreview(front = false, textureMirrored = false))
+        assertEquals(true, LiveLayout.flipPreview(front = false, textureMirrored = true))
+    }
+
+    /** The sent picture's turn for a front sensor (270) follows the display the other way (never mirrored). */
+    @Test fun theFrontSensorTurnsTheOtherWay() {
+        assertEquals(270, recordingRotation(270, 0, true))
+        assertEquals(0, recordingRotation(270, 1, true))
+        assertEquals(90, recordingRotation(90, 0, false))
+        assertEquals(0, recordingRotation(90, 1, false))
+    }
+
     @Test fun portraitWithTheSensorTurnAppliedNeedsNoMore() {
         val f = LiveLayout.previewFitFor(1080, 2000, 1280, 720, 90, recordingRotation(90, 0, false))
         assertEquals(0f, f.rotateDeg, 0f)

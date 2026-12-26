@@ -991,6 +991,11 @@ class RealSourceTest(unittest.TestCase):
         self.assertTrue(mp.real_source_failed({'live': True}))
         self.assertEqual([], mp.real_source_failed({'real_source': dict(ok=True)}))
         self.assertEqual([], mp.real_source_failed({'skipped': 'no receiver'}))
+        # Lead (#1070): the camera switch, proven or the leg fails.
+        self.assertTrue(mp.switch_failed({'live': True}))
+        self.assertTrue(mp.switch_failed({'live-switch': dict(ok=False, problems=['x'])}))
+        self.assertEqual([], mp.switch_failed({'live-switch': dict(ok=True)}))
+        self.assertEqual([], mp.switch_failed({'skipped': 'no receiver'}))
 
 
 class FaultRoundTest(unittest.TestCase):
@@ -1411,6 +1416,51 @@ class ReceiverSnapshotTest(unittest.TestCase):
             class Outside(R):
                 def text(self): return f'RECV-SNAPSHOT unix_ms={10 ** 13} source=phone session=1 file=/etc/passwd\n'
             self.assertIn('none', mp.receiver_frame(Outside(), out, 'x', wait=lambda s: None)['receiver_frame'])
+
+
+class SwitchProofTest(unittest.TestCase):
+    """Lead (#1070): Switch through the real button, live: the picture changed, back within 1 s, sound never stops,
+    the sent size kept, and the app says which side and turn."""
+
+    @staticmethod
+    def y4m(w, h, luma):
+        return f'YUV4MPEG2 W{w} H{h} F30:1 C420jpeg\n'.encode() + b'FRAME\n' + bytes([luma]) * (w * h) + bytes(w * h // 2)
+
+    LOG = 'I LiveRig: camera switched front=true rotation=270 in 412 ms\n'
+    FLOW = {s: (30, 47) for s in range(100, 112)}
+
+    def test_a_good_switch(self):
+        r = mp.switch_proof(self.y4m(8, 4, 40), self.y4m(8, 4, 160), self.FLOW, 100, self.LOG)
+        self.assertTrue(r['ok'], r)
+        self.assertEqual((True, 270, 412), (r['front'], r['sent_rotation'], r['switch_ms']))
+        self.assertEqual(0, r['longest_video_gap_s'])
+
+    def test_a_one_second_gap_is_allowed_two_are_not(self):
+        flow = dict(self.FLOW); flow[101] = (0, 47)
+        self.assertTrue(mp.switch_proof(self.y4m(8, 4, 40), self.y4m(8, 4, 160), flow, 100, self.LOG)['ok'])
+        flow[102] = (0, 47)
+        r = mp.switch_proof(self.y4m(8, 4, 40), self.y4m(8, 4, 160), flow, 100, self.LOG)
+        self.assertFalse(r['ok']); self.assertIn('no picture for 2 s', ' '.join(r['problems']))
+
+    def test_sound_must_never_stop(self):
+        flow = dict(self.FLOW); flow[103] = (30, 0)
+        r = mp.switch_proof(self.y4m(8, 4, 40), self.y4m(8, 4, 160), flow, 100, self.LOG)
+        self.assertFalse(r['ok']); self.assertIn('sound stopped at +[3]', ' '.join(r['problems']))
+
+    def test_same_picture_other_size_or_no_log_fail(self):
+        same = mp.switch_proof(self.y4m(8, 4, 40), self.y4m(8, 4, 42), self.FLOW, 100, self.LOG)
+        self.assertIn('did not change', ' '.join(same['problems']))
+        size = mp.switch_proof(self.y4m(8, 4, 40), self.y4m(4, 4, 160), self.FLOW, 100, self.LOG)
+        self.assertIn('sent size changed', ' '.join(size['problems']))
+        quiet = mp.switch_proof(self.y4m(8, 4, 40), self.y4m(8, 4, 160), self.FLOW, 100, '')
+        self.assertIn('no camera switch', ' '.join(quiet['problems']))
+        none = mp.switch_proof(None, self.y4m(8, 4, 160), self.FLOW, 100, self.LOG)
+        self.assertFalse(none['ok']); self.assertIn('no receiver pictures', ' '.join(none['problems']))
+
+    def test_the_probe_emulator_has_a_front_camera(self):
+        import inspect
+        src = inspect.getsource(mp)
+        self.assertIn("'-camera-back', 'emulated', '-camera-front', 'emulated'", src)
 
 
 class Y4mToPngTest(unittest.TestCase):

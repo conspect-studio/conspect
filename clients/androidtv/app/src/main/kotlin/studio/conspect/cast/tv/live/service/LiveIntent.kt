@@ -31,6 +31,8 @@ internal data class LiveIntent(
     /** Battery level at the last save (heartbeat, and each level change at 15 % or less), -1 unknown. */
     val batteryPercent: Int = -1,
     val charging: Boolean = false,
+    /** The camera chosen on the live screen before going live (null: the back camera). */
+    val cameraId: String? = null,
 ) {
     init { require(camera || mic) { "nothing to send" } }
 
@@ -40,7 +42,7 @@ internal data class LiveIntent(
     fun toJson(): String = JSONObject().put("v", 1).put("engine", engineId).put("object", objectId)
         .put("camera", camera).put("mic", mic).put("iso", iso).put("return", returnOn).put("started", startedAtMs)
         .put("alive", aliveAtMs).put("sending", sending).put("sent", sent).put("battery", batteryPercent).put("charging", charging)
-        .also { o -> destination?.let { o.put("destination", it) } }.toString()
+        .also { o -> destination?.let { o.put("destination", it) }; cameraId?.let { o.put("camera_id", it) } }.toString()
 
     companion object {
         /** A level at which a phone that then rebooted is taken to have died of its battery. */
@@ -52,7 +54,7 @@ internal data class LiveIntent(
             LiveIntent(o.getString("engine"), o.getString("object"), o.getBoolean("camera"), o.getBoolean("mic"),
                 o.getBoolean("iso"), o.getBoolean("return"), o.getLong("started"), o.optLong("alive", o.getLong("started")),
                 o.optBoolean("sending", true), o.optString("destination").takeIf { it.isNotEmpty() }, o.optBoolean("sent", true),
-                o.optInt("battery", -1), o.optBoolean("charging", false))
+                o.optInt("battery", -1), o.optBoolean("charging", false), o.optString("camera_id").takeIf { it.isNotEmpty() })
         }.getOrNull()
     }
 }

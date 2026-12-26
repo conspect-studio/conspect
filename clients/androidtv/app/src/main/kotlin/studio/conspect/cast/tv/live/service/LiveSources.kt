@@ -147,20 +147,26 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
  * shared camera gate, so it never fights the ISO recorder. Un-mirrored pixels, as agreed with the receiver.
  * A failure (disconnect, error, gate taken) goes to `failed`, and the rig restarts this source only.
  */
-internal class CameraVideoSource(private val context: Context, private val cameraId: String) : VideoSource {
+internal class CameraVideoSource(private val context: Context, initialId: String) : VideoSource {
+    /** The camera the next [start] opens (a switch changes it between a stop and a start: lead, #1070). */
+    @Volatile override var cameraId: String = initialId
+        private set
     /** What limits the frame rate (lead, run 51873903508: 10 fps at the receiver): every 5 s, frames delivered by the
      *  camera, taken by the encoder, the slowest hand-off (copy + queue) and the camera's own frame spacing. */
     private val rate = CameraRate { line -> android.util.Log.i("LiveCamera", line) }
-    private val facts by lazy {
-        runCatching { context.getSystemService(CameraManager::class.java).getCameraCharacteristics(cameraId) }.getOrNull()
-    }
-    override val sensorDeg: Int get() = facts?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-    override val front: Boolean get() = facts?.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
     private val manager = context.getSystemService(CameraManager::class.java)
-    override val domain: PublishClock.Domain = runCatching {
-        if (manager.getCameraCharacteristics(cameraId)[CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE] ==
+    private val factsById = java.util.concurrent.ConcurrentHashMap<String, CameraCharacteristics>()
+    private fun facts(id: String = cameraId): CameraCharacteristics? = factsById[id]
+        ?: runCatching { manager.getCameraCharacteristics(id) }.getOrNull()?.also { factsById[id] = it }
+    override val sensorDeg: Int get() = facts()?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+    override val front: Boolean get() = facts()?.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+    /** The current camera's clock (each camera says its own: a switch may change it, so it is read per frame). */
+    override val domain: PublishClock.Domain get() =
+        if (facts()?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
             CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME) PublishClock.Domain.BOOTTIME else PublishClock.Domain.MONOTONIC
-    }.getOrDefault(PublishClock.Domain.MONOTONIC)
+    override val cameras: List<Cam> get() = cameraList(manager)
+    /** Only between a [stop] and a [start] (the rig's thread). */
+    override fun select(id: String) { if (cameras.any { it.id == id }) cameraId = id }
 
     private var thread: HandlerThread? = null
     private var device: CameraDevice? = null
@@ -169,15 +175,8 @@ internal class CameraVideoSource(private val context: Context, private val camer
     private val active = AtomicBoolean()
     /** Bumped by each [stop]: a callback of an earlier start (a device closing late) can never fail the current one. */
     @Volatile private var run = 0
-    /** Debug lab stress only: the camera the next [start] opens instead of [cameraId] (front/back switches). The
-     *  orientation and clock domain stay [cameraId]'s; the lab's stress checks lifetimes, not the picture. */
-    @Volatile private var labOpenId: String? = null
-
-    internal fun labOtherCamera() {
-        val ids = runCatching { manager.cameraIdList.toList() }.getOrDefault(emptyList())
-        val now = labOpenId ?: cameraId
-        labOpenId = ids.firstOrNull { it != now } ?: now
-    }
+    /** Debug lab stress only: the next [start] opens the other camera (the same path as the person's switch). */
+    internal fun labOtherCamera() { CameraChoice.next(cameras, cameraId)?.let { cameraId = it } }
 
     @SuppressLint("MissingPermission") // checked just below; a revoked grant fails the open, which goes to failed
     override fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
@@ -195,12 +194,17 @@ internal class CameraVideoSource(private val context: Context, private val camer
         val h: Handler = GuardedHandler(t.looper, "camera", fail)
         // Only a size the camera lists for YUV output configures a session (run 51856589238: 640x360 on the emulator
         // camera sent no frame in 20 s). The encoder scales the larger frame down to its own size.
-        val openId = labOpenId ?: cameraId
-        val sizes = runCatching {
-            manager.getCameraCharacteristics(openId)[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
-                ?.getOutputSizes(ImageFormat.YUV_420_888)?.map { it.width to it.height }
-        }.getOrNull().orEmpty()
+        val openId = cameraId
+        val info = facts(openId)
+        val map = info?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val listed = runCatching { map?.getOutputSizes(ImageFormat.YUV_420_888)?.map { it.width to it.height } }.getOrNull().orEmpty()
+        // Only sizes this camera gives at the configured rate (lead: the rate is kept after a switch; a smaller
+        // camera feeds the same sent size, which the encoders resample to).
+        val sizes = CameraChoice.atRate(listed, { (w, h) ->
+            runCatching { map?.getOutputMinFrameDuration(ImageFormat.YUV_420_888, android.util.Size(w, h)) }.getOrNull() ?: 0L }, cfg.fps)
         val (cw, ch) = captureSize(sizes, cfg.width, cfg.height)
+        fpsRange = info?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.let { r -> CameraChoice.fpsRange(r.map { it.lower to it.upper }, cfg.fps) } ?: (cfg.fps to cfg.fps)
         android.util.Log.i("LiveCamera", "capture ${cw}x$ch for ${cfg.width}x${cfg.height} (${sizes.size} sizes listed)")
         val r = ImageReader.newInstance(cw, ch, ImageFormat.YUV_420_888, 3); reader = r
         r.setOnImageAvailableListener({ rd -> guard("camera", fail) {
@@ -230,6 +234,7 @@ internal class CameraVideoSource(private val context: Context, private val camer
 
     private var handler: Handler? = null
     private var fps = 30
+    private var fpsRange: Pair<Int, Int> = 30 to 30
     private var onFail: (Exception) -> Unit = {}
     private var session: CameraCaptureSession? = null
     private var previewInSession: android.view.Surface? = null
@@ -265,7 +270,7 @@ internal class CameraVideoSource(private val context: Context, private val camer
                     runCatching {
                         val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                             targets.forEach { addTarget(it) }
-                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fpsRange.first, fpsRange.second))
                         }.build()
                         s.setRepeatingRequest(req, null, h)
                     }.onFailure { onFail(it as? Exception ?: RuntimeException(it)) }
@@ -315,6 +320,11 @@ internal class CameraVideoSource(private val context: Context, private val camer
 
     private companion object { const val STOP_WAIT_MS = 1_500L }
 }
+
+/** The device's cameras, facing included (none on failure). */
+internal fun cameraList(m: CameraManager?): List<Cam> = runCatching {
+    m!!.cameraIdList.map { Cam(it, m.getCameraCharacteristics(it)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_FRONT) }
+}.getOrDefault(emptyList())
 
 /**
  * The phone microphone for the live rig: AudioRecord (VOICE_COMMUNICATION, so echo cancellation sees the return)

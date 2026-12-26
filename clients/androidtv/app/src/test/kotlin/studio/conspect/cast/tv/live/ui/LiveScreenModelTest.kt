@@ -167,4 +167,16 @@ class LiveScreenModelTest {
         assertEquals("Android may stop your broadcast. Turn off battery optimisation",
             LiveScreenModel.screen(idle.copy(readiness = one)).readinessTitle)
     }
+
+    /** Lead (#1070): no enabled Switch with one camera; during an ISO take the switch waits, and the button says why. */
+    @Test fun switchIsOffWithOneCameraAndDuringAnIsoAndSaysWhy() {
+        assertTrue(slot(LiveScreenModel.screen(idle), Slot.SWITCH).enabled)
+        val one = slot(LiveScreenModel.screen(idle.copy(cameraCount = 1)), Slot.SWITCH)
+        assertFalse(one.enabled); assertEquals(LiveScreenModel.ONE_CAMERA, one.label)
+        val live = idle.copy(phase = LivePhase.SENDING)
+        assertTrue(slot(LiveScreenModel.screen(live), Slot.SWITCH).enabled)
+        val iso = slot(LiveScreenModel.screen(live.copy(iso = true)), Slot.SWITCH)
+        assertFalse(iso.enabled); assertEquals(LiveScreenModel.NOT_DURING_ISO, iso.label)
+        assertEquals("After ISO", LiveLayout.shortLabel(iso.label))
+    }
 }

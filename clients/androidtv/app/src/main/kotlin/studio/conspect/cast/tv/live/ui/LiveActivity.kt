@@ -155,21 +155,47 @@ class LiveActivity : Activity() {
         }
         // The turn the texture really applies (its transform matrix), not an assumed one: on the run's emulator the
         // landscape preview lay on its side because the texture had turned it already (lead, run 51873903508).
-        val upright = studio.conspect.cast.tv.iso.camera.recordingRotation(sensor, display / 90, false)
+        val upright = studio.conspect.cast.tv.iso.camera.recordingRotation(sensor, display / 90, previewFront())
         val f = LiveLayout.previewFitFor(v.width, v.height, 1280, 720, textureDeg ?: sensor, upright)
         val cx = v.width / 2f; val cy = v.height / 2f
-        v.setTransform(android.graphics.Matrix().apply { setScale(f.sx, f.sy, cx, cy); postRotate(f.rotateDeg, cx, cy) })
+        val flip = LiveLayout.flipPreview(previewFront(), textureMirror)
+        v.setTransform(android.graphics.Matrix().apply {
+            setScale(f.sx, f.sy, cx, cy); postRotate(f.rotateDeg, cx, cy); if (flip) postScale(-1f, 1f, cx, cy)
+        })
     }
 
     /** The clockwise turn in the preview texture's own transform, once a frame has arrived. */
     private var textureDeg: Int? = null
+    private var textureMirror = false
     private val textureMatrix = FloatArray(16)
+
+    /** The camera the preview shows: the live rig's while live, else the screen's choice (the back camera first). */
+    private fun previewCameraId(): String? = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.cameraId
+        ?: chosenCamera ?: studio.conspect.cast.tv.live.service.CameraChoice.initial(cameras)
 
     private fun previewSensorDeg(): Int = runCatching {
         val m = getSystemService(android.hardware.camera2.CameraManager::class.java)
-        val id = m.cameraIdList.firstOrNull() ?: return 90
+        val id = previewCameraId() ?: return 90
         m.getCameraCharacteristics(id)[android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION] ?: 90
     }.getOrDefault(90)
+
+    private fun previewFront(): Boolean = cameras.firstOrNull { it.id == previewCameraId() }?.front == true
+
+    /** The device's cameras (read once) and the one chosen with Switch before going live. */
+    private val cameras by lazy { studio.conspect.cast.tv.live.service.cameraList(getSystemService(android.hardware.camera2.CameraManager::class.java)) }
+    private var chosenCamera: String? = null
+
+    /** Switch: while live, the rig changes camera (sending and sound go on); before live, the preview does. */
+    private fun switchCamera() {
+        val rig = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
+        if (service?.state()?.mode is LiveMode.Running && rig != null) { rig.switchCamera(); textureDeg = null; return }
+        val next = studio.conspect.cast.tv.live.service.CameraChoice.next(cameras, previewCameraId()) ?: return
+        chosenCamera = next
+        previewCamera.cameraId = next
+        previewCamera.detach(); textureDeg = null
+        previewCamera.attach()
+        render()
+    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
@@ -289,8 +315,9 @@ class LiveActivity : Activity() {
                 override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {
                     t.getTransformMatrix(textureMatrix)
                     val turn = LiveLayout.textureTurn(textureMatrix)
-                    if (turn != textureDeg) {
-                        textureDeg = turn
+                    val mirror = LiveLayout.textureMirrored(textureMatrix)
+                    if (turn != textureDeg || mirror != textureMirror) {
+                        textureDeg = turn; textureMirror = mirror
                         if (studio.conspect.cast.tv.BuildConfig.DEBUG) android.util.Log.i("LiveScreen", "texture turn=$turn sensor=${previewSensorDeg()}")
                         fitPreview(previewView)
                     }
@@ -487,7 +514,7 @@ class LiveActivity : Activity() {
             overloaded = r != null && service?.encoderOverloaded == true,
             batteryWarning = if (r != null) service?.batteryWarning else null,
             personHold = if (r != null) rig?.personHold else null,
-            otherDevice = r != null && rig?.otherDevice == true,
+            otherDevice = r != null && rig?.otherDevice == true, cameraCount = cameras.size,
             refusal = if (r != null) rig?.notices?.filterIsInstance<studio.conspect.cast.tv.live.session.Notice.Refused>()
                 ?.firstOrNull()?.let(studio.conspect.cast.tv.live.session.RefusalWords::line) else null)
     }
@@ -763,7 +790,9 @@ class LiveActivity : Activity() {
                 (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.returnOn(returnOn)
                 render()
             }
-            Slot.SWITCH, Slot.GOING_LIVE, Slot.STOP_LIVE, Slot.STOP_ISO -> {}
+            Slot.SWITCH -> switchCamera()
+            // Hold buttons act on the hold (or the accessible confirm); Going live is the tap already taken.
+            Slot.GOING_LIVE, Slot.STOP_LIVE, Slot.STOP_ISO -> {}
         }
     }
 
@@ -823,7 +852,7 @@ class LiveActivity : Activity() {
             return
         }
         val i = LiveIntent(engine, obj, camera = true, mic = wantMic, iso = wantIso, returnOn = returnOn,
-            startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION))
+            startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION), cameraId = chosenCamera)
         // The preview camera hands the device (and the camera gate) to the live camera, which shows on the same surface.
         previewCamera.detach()
         val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START).putExtra(LiveService.EXTRA_INTENT, i.toJson())

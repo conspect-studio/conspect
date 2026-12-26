@@ -12,7 +12,7 @@ import android.os.HandlerThread
 import android.graphics.ImageFormat
 import android.media.Image
 import studio.conspect.cast.tv.iso.camera.copyPlane
-import studio.conspect.cast.tv.iso.camera.scalePlane
+import studio.conspect.cast.tv.iso.camera.resamplePlane
 
 /**
  * Where a picture source delivers frames (#1070 (b)): the live encoder, or the rig's fan-out to the live and ISO
@@ -132,7 +132,9 @@ internal class LiveVideoEncoder(
 
     private fun offerImage(image: Image, active: () -> Boolean): Boolean {
         // The camera runs at the session's capture size; a live step down is a smaller encoder fed by subsampling.
-        if (image.format != ImageFormat.YUV_420_888 || image.width < cfg.width || image.height < cfg.height) {
+        // A camera that cannot give the sent size (the other camera after a switch) is resampled up: the sent size
+        // and the encoder stay (lead, #1070).
+        if (image.format != ImageFormat.YUV_420_888 || image.width < 2 || image.height < 2) {
             dropped++; return false
         }
         if (!rateAllows(image.timestamp)) return false
@@ -141,7 +143,7 @@ internal class LiveVideoEncoder(
             return offerFilled(image.timestamp, active, waitMs = 0) { dst ->
                 for (i in 0..2) {
                     val d = if (i == 0) 1 else 2
-                    scalePlane(src[i].buffer, src[i].rowStride, src[i].pixelStride, image.width / d, image.height / d,
+                    resamplePlane(src[i].buffer, src[i].rowStride, src[i].pixelStride, image.width / d, image.height / d,
                         dst[i].buffer, dst[i].rowStride, dst[i].pixelStride, cfg.width / d, cfg.height / d)
                 }
             }
