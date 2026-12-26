@@ -39,7 +39,30 @@ internal object ReadinessProbe {
             charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL,
             freeBytes = free,
             makerDone = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(MAKER_DONE, false),
+            notificationsShown = notificationsShown(context),
         )
+    }
+
+    /** The app's notifications on, and on 26+ none of our alert channels turned off (they exist once created). */
+    private fun notificationsShown(context: Context): Boolean? = runCatching {
+        val nm = context.getSystemService(android.app.NotificationManager::class.java) ?: return null
+        if (!nm.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= 26) {
+            LiveNotifications.channels(context)
+            listOf(LiveNotifications.CHANNEL_ALERT, LiveNotifications.CHANNEL_HAPTIC).none { id ->
+                nm.getNotificationChannel(id)?.importance == android.app.NotificationManager.IMPORTANCE_NONE
+            }
+        } else true
+    }.getOrNull()
+
+    /** Lead (#1070): whether a permission was ever requested (Android cannot tell "never asked" from "denied for good"). */
+    fun askedBefore(context: Context, permission: String): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("asked_$permission", false)
+
+    fun markAsked(context: Context, permissions: Array<out String>) {
+        val e = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        permissions.forEach { e.putBoolean("asked_$it", true) }
+        e.apply()
     }
 
     /** "Mark as done" on the maker-battery row: Android cannot read the OEM setting, so the user's word is kept. */

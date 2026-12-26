@@ -30,7 +30,28 @@ internal data class Facts(
     val freeBytes: Long,
     /** The user marked the maker's battery steps as done (persisted; Android cannot read the OEM setting). */
     val makerDone: Boolean = false,
+    /**
+     * Lead (#1070): alerts can really show: the app's notifications are on (areNotificationsEnabled, every API) and
+     * our alert channels are not turned off. Null when unknown. Every "interrupted", "not sending" and battery alert
+     * depends on it; a warning, never a block on going live.
+     */
+    val notificationsShown: Boolean? = null,
 )
+
+/**
+ * Lead (#1070): what an "Allow" tap does. Android answers "no rationale" both before the first request and after a
+ * permanent denial, so whether we asked before is remembered: never asked, or denied once (rationale), the prompt;
+ * denied for good, the app's settings (the prompt would not show and the button would be dead).
+ */
+internal enum class Ask { PROMPT, SETTINGS }
+
+internal object PermissionAsk {
+    fun of(granted: Boolean, askedBefore: Boolean, rationale: Boolean): Ask? = when {
+        granted -> null
+        !askedBefore || rationale -> Ask.PROMPT
+        else -> Ask.SETTINGS
+    }
+}
 
 internal object Readiness {
     private val AGGRESSIVE = setOf("xiaomi", "redmi", "poco", "huawei", "honor", "oppo", "realme", "oneplus", "vivo",
@@ -39,11 +60,18 @@ internal object Readiness {
     const val LOW_STORAGE_BYTES = 2L * 1024 * 1024 * 1024
     /** A warning only under a real threshold, never merely because the phone is not charging. */
     const val LOW_BATTERY = 20
+    /** [CheckRow.detail] of a notifications row whose grant is fine but whose alerts are off in settings. */
+    const val SETTINGS_OFF = "settings"
 
     fun rows(f: Facts): List<CheckRow> = buildList {
         if (f.wantCamera) add(CheckRow(Check.CAMERA, if (f.camera) CheckState.OK else CheckState.MISSING))
         if (f.wantMic) add(CheckRow(Check.MICROPHONE, if (f.mic) CheckState.OK else CheckState.MISSING))
-        f.notifications?.let { add(CheckRow(Check.NOTIFICATIONS, if (it) CheckState.OK else CheckState.MISSING)) }
+        when {
+            f.notifications == false -> add(CheckRow(Check.NOTIFICATIONS, CheckState.MISSING))
+            // Granted (or no grant below 13) but turned off in settings: the alerts never show either.
+            f.notificationsShown == false -> add(CheckRow(Check.NOTIFICATIONS, CheckState.MISSING, SETTINGS_OFF))
+            f.notifications != null || f.notificationsShown != null -> add(CheckRow(Check.NOTIFICATIONS, CheckState.OK))
+        }
         add(CheckRow(Check.BATTERY_EXEMPTION, if (f.batteryExempt) CheckState.OK else CheckState.MISSING))
         add(CheckRow(Check.BACKGROUND_DATA,
             if (f.dataSaverBlocks || f.backgroundDataOff == true) CheckState.MISSING else CheckState.OK))

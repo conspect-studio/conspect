@@ -31,6 +31,8 @@ import studio.conspect.cast.tv.live.service.OutcomeNote
 import studio.conspect.cast.tv.live.service.OutcomeStore
 import studio.conspect.cast.tv.live.service.Readiness
 import studio.conspect.cast.tv.live.service.ReadinessProbe
+import studio.conspect.cast.tv.live.service.Ask
+import studio.conspect.cast.tv.live.service.PermissionAsk
 import studio.conspect.cast.tv.live.service.LiveController
 import kotlin.math.roundToInt
 import studio.conspect.cast.tv.R
@@ -53,6 +55,10 @@ class LiveActivity : Activity() {
         const val EXTRA_OBJECT = "object"
         const val EXTRA_DESTINATION = "destination"
         private const val REQ_PERMS = 7
+        /** A readiness row's Allow: the list opens again with the answer read. */
+        private const val REQ_FIX = 44
+        /** Where the settings are when no settings page opens (lead, #1070). */
+        const val SETTINGS_PATH = "Open Settings > Apps > Conspect to change this."
         private const val BG = 0xff0a0c10.toInt()
         private const val PANEL = 0xff1b2230.toInt()
         private const val SCRIM = 0xcc0a0c10.toInt()
@@ -233,6 +239,7 @@ class LiveActivity : Activity() {
         if (service?.state()?.mode !is LiveMode.Running) previewCamera.attach()
         render()
         root.post(meterTick)
+        if (backFromSettings) { backFromSettings = false; readiness() }
     }
 
     override fun onPause() {
@@ -825,10 +832,12 @@ class LiveActivity : Activity() {
         }
         if (missing.any { it != Manifest.permission.POST_NOTIFICATIONS }) {
             // Camera and mic are asked at the tap; the tap still counts once they are granted.
+            ReadinessProbe.markAsked(this, missing.toTypedArray())
             requestPermissions(missing.toTypedArray(), REQ_PERMS); return
         }
         if (missing.isNotEmpty() && !notificationsAnswered) {
             // Asked at the tap, before going live: the interrupted alert and the shade's Stop depend on it.
+            ReadinessProbe.markAsked(this, missing.toTypedArray())
             requestPermissions(missing.toTypedArray(), REQ_NOTIF); return
         }
         val chain = studio.conspect.cast.tv.live.service.LiveConnection.chain()
@@ -869,6 +878,7 @@ class LiveActivity : Activity() {
                 notificationsAnswered = true; goLive()
             } else notificationsRefused()
         }
+        else if (code == REQ_FIX) { render(); readiness() }
         else render()
     }
 
@@ -921,22 +931,51 @@ class LiveActivity : Activity() {
         dialog.show()
     }
 
+    /**
+     * Lead (#1070): "Allow" is never a dead tap. Not asked yet, or denied once, gets Android's prompt; denied for
+     * good (Android shows no prompt then) gets the app's settings page. What we asked is remembered: Android says
+     * "no rationale" both before the first request and after a permanent denial.
+     */
+    private fun ask(permission: String) {
+        val granted = checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        when (PermissionAsk.of(granted, ReadinessProbe.askedBefore(this, permission), shouldShowRequestPermissionRationale(permission))) {
+            Ask.PROMPT -> { ReadinessProbe.markAsked(this, arrayOf(permission)); requestPermissions(arrayOf(permission), REQ_FIX) }
+            Ask.SETTINGS -> settings(appDetails())
+            null -> render()
+        }
+    }
+
+    private fun appDetails() = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+
+    private fun notificationSettings() = settings(
+        if (Build.VERSION.SDK_INT >= 26) Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        else appDetails())
+
+    /** Back from settings, the readiness list opens again with the rows read anew (lead: updated at once). */
+    private var backFromSettings = false
+
+    /** A settings page, else the app's details page, else one line saying where it is: never a silent tap. */
+    private fun settings(i: Intent) {
+        for (intent in listOf(i, appDetails())) {
+            if (runCatching { startActivity(intent) }.isSuccess) { backFromSettings = true; return }
+        }
+        AlertDialog.Builder(this).setMessage(SETTINGS_PATH).setPositiveButton("OK", null).show()
+    }
+
     private fun fix(f: Fix) {
         when (f) {
-            Fix.GRANT_CAMERA -> requestPermissions(arrayOf(Manifest.permission.CAMERA), 0)
-            Fix.GRANT_MIC -> requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 0)
-            Fix.GRANT_NOTIFICATIONS -> if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
-            Fix.ALLOW_BACKGROUND -> if (Build.VERSION.SDK_INT >= 23) runCatching {
+            Fix.GRANT_CAMERA -> ask(Manifest.permission.CAMERA)
+            Fix.GRANT_MIC -> ask(Manifest.permission.RECORD_AUDIO)
+            Fix.GRANT_NOTIFICATIONS -> if (Build.VERSION.SDK_INT >= 33) ask(Manifest.permission.POST_NOTIFICATIONS) else notificationSettings()
+            Fix.NOTIFICATION_SETTINGS -> notificationSettings()
+            Fix.ALLOW_BACKGROUND -> if (Build.VERSION.SDK_INT >= 23) {
                 @android.annotation.SuppressLint("BatteryLife")
                 val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
-                startActivity(i)
+                settings(i)
             }
-            Fix.DATA_SAVER -> if (Build.VERSION.SDK_INT >= 24) runCatching {
-                startActivity(Intent(Settings.ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS, Uri.parse("package:$packageName")))
-            }
-            Fix.OPEN_GUIDE -> runCatching {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://dontkillmyapp.com/" + Build.MANUFACTURER.lowercase())))
-            }
+            Fix.DATA_SAVER -> if (Build.VERSION.SDK_INT >= 24)
+                settings(Intent(Settings.ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS, Uri.parse("package:$packageName")))
+            Fix.OPEN_GUIDE -> settings(Intent(Intent.ACTION_VIEW, Uri.parse("https://dontkillmyapp.com/" + Build.MANUFACTURER.lowercase())))
             Fix.MARK_DONE -> ReadinessProbe.markMakerDone(this)
             Fix.NONE -> {}
         }

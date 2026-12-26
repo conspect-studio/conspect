@@ -5,7 +5,7 @@ import studio.conspect.cast.tv.live.service.CheckRow
 import studio.conspect.cast.tv.live.service.CheckState
 
 /** The readiness list opened from the chip (board r4-27): plain words, what it could interrupt, one fix each. */
-internal enum class Fix { GRANT_CAMERA, GRANT_MIC, GRANT_NOTIFICATIONS, ALLOW_BACKGROUND, DATA_SAVER, OPEN_GUIDE, MARK_DONE, NONE }
+internal enum class Fix { GRANT_CAMERA, GRANT_MIC, GRANT_NOTIFICATIONS, NOTIFICATION_SETTINGS, ALLOW_BACKGROUND, DATA_SAVER, OPEN_GUIDE, MARK_DONE, NONE }
 
 internal data class ReadinessItem(val check: Check, val title: String, val state: String?, val why: String?,
     val fixes: List<Pair<Fix, String>>, val ok: Boolean,
@@ -28,7 +28,11 @@ internal object ReadinessList {
                 if (ok) null else "The picture cannot be sent.", if (ok) emptyList() else listOf(Fix.GRANT_CAMERA to "Allow"), ok)
             Check.MICROPHONE -> ReadinessItem(r.check, "Microphone", if (ok) "Allowed" else "Not allowed",
                 if (ok) null else "Sound cannot be sent.", if (ok) emptyList() else listOf(Fix.GRANT_MIC to "Allow"), ok)
-            Check.NOTIFICATIONS -> ReadinessItem(r.check, "Notifications", if (ok) "Allowed" else "Off",
+            Check.NOTIFICATIONS -> if (!ok && r.detail == studio.conspect.cast.tv.live.service.Readiness.SETTINGS_OFF)
+                ReadinessItem(r.check, "Notifications", "Off in Settings",
+                    "You would not see that sending stopped or that the battery is low, and Stop is not in the shade.",
+                    listOf(Fix.NOTIFICATION_SETTINGS to "Open settings"), ok)
+            else ReadinessItem(r.check, "Notifications", if (ok) "Allowed" else "Off",
                 if (ok) null else "You would not see that sending stopped, and Stop is not in the shade.",
                 if (ok) emptyList() else listOf(Fix.GRANT_NOTIFICATIONS to "Allow"), ok)
             Check.BATTERY_EXEMPTION -> ReadinessItem(r.check, "Battery optimisation", if (ok) "Off for Conspect" else "On",
