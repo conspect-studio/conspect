@@ -43,7 +43,17 @@ internal class RigIsoRecorder(
     private val audioBits: Int = IsoCapacity.AUDIO_BITS,
     /** Session wall-clock start of the capture, stored in the file for alignment with the live recording. */
     private val captureStartUnixMs: Long = System.currentTimeMillis(),
+    /**
+     * GL path (lead, #1070 GL outline): pictures come through [inputSurface], drawn by the fan-out's paced ISO
+     * stream at the pacer's slot times (camera clock, ns), and are stamped onto the session clock as they come out.
+     * Off by default: the YUV path stays the fallback until the GL path passes the emulator legs.
+     */
+    surfaceInput: Boolean = false,
 ) {
+    /** The encoder's input Surface in GL mode (null in YUV mode). */
+    val inputSurface: android.view.Surface?
+    /** The ISO encoder's worst stall: longest draw into it or longest gap between its outputs (the trial's measure). */
+    val stalls = StallMeter()
     private val thread = HandlerThread("rig-iso").apply { start() }
     /** Fault boundary: a throw on an ISO thread fails the take (closed as incomplete), never live or the process. */
     private val handler: Handler = GuardedHandler(thread.looper, "iso") { e -> fail(e) }
@@ -123,7 +133,13 @@ internal class RigIsoRecorder(
         // Which encoder (lead: is the emulator's ISO encoder software?). A codec name, no ids.
         android.util.Log.i("LiveIso", "encoder ${video.name} ${width}x$height@$fps software=${codecIsSoftware(video)}")
         fun videoFormat(cbr: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, if (surfaceInput) MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            if (surfaceInput && android.os.Build.VERSION.SDK_INT >= 24) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
             setInteger(MediaFormat.KEY_BIT_RATE, videoBits)
             // Run 51890651300: without a mode the emulator's encoder wrote ~32 Mb/s for a 5 Mb/s take, and the
             // free-time line (budgeted at 5 Mb/s) would promise six times too much. CBR where the encoder takes it.
@@ -146,6 +162,7 @@ internal class RigIsoRecorder(
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, LiveAudioEncoder.BLOCK * 2 * 2)
             }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } else null
+        inputSurface = if (surfaceInput) video.createInputSurface() else null
         video.start()
         audio?.start()
     }
@@ -181,7 +198,7 @@ internal class RigIsoRecorder(
         inputUsers.use(false) { offerFilledInside(timestampNs, waitMs, fill) }
 
     private fun offerFilledInside(timestampNs: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit): Boolean {
-        if (!accepting || failed) return false
+        if (!accepting || failed || inputSurface != null) return false
         framesIn++
         val pts = stamp(timestampNs) ?: run { framesDropped++; return false }
         val st = MediaStages.frames
@@ -245,6 +262,13 @@ internal class RigIsoRecorder(
         try {
             val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
             val buf = c.getOutputBuffer(index)
+            // GL mode: the encoder's pts is the slot time on the camera clock (µs of ns); onto the session clock here.
+            if (isVideo && inputSurface != null && info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                stalls.output(System.nanoTime())
+                val us = stamp(info.presentationTimeUs * 1000)
+                if (us == null) { framesDropped++; c.releaseOutputBuffer(index, false); if (eos) videoDone.countDown(); return@synchronized }
+                info.presentationTimeUs = us
+            }
             if (buf != null && info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                 // AAC PTS must not go backwards in the file: a repeated stamp is nudged by 1 µs.
                 if (!isVideo) { if (info.presentationTimeUs <= lastAudioUs) info.presentationTimeUs = lastAudioUs + 1; lastAudioUs = info.presentationTimeUs }
@@ -388,13 +412,15 @@ internal class RigIsoRecorder(
      */
     fun finish(timeoutMs: Long = 3_000): Boolean {
         accepting = false
-        handler.post { freeVideo.poll()?.let { endVideo(it) } }
+        if (inputSurface != null) handler.post { if (!videoEnded) { videoEnded = true
+            runCatching { video.signalEndOfInputStream() }.onFailure { videoDone.countDown() } } }
+        else handler.post { freeVideo.poll()?.let { endVideo(it) } }
         audioHandler.post { freeAudio.removeFirstOrNull()?.let { endAudio(it) } }
         val drained = videoDone.await(timeoutMs, TimeUnit.MILLISECONDS) and audioDone.await(timeoutMs, TimeUnit.MILLISECONDS)
         val stopped = CountDownLatch(1)
         val audioStopped = CountDownLatch(1)
         // After the last camera-thread copy has left (no input image is written after the codec's memory goes).
-        inputUsers.close { handler.post { runCatching { video.stop() }; runCatching { video.release() }; stopped.countDown() } }
+        inputUsers.close { handler.post { runCatching { video.stop() }; runCatching { video.release() }; runCatching { inputSurface?.release() }; stopped.countDown() } }
         audioHandler.post { runCatching { audio?.stop() }; runCatching { audio?.release() }; audioStopped.countDown() }
         stopped.await(timeoutMs, TimeUnit.MILLISECONDS)
         audioStopped.await(timeoutMs, TimeUnit.MILLISECONDS)

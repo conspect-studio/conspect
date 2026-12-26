@@ -36,6 +36,15 @@ internal interface VideoSource {
     val deliveredFps: Double? get() = null
     /** Choose the camera the next [start] opens; called only while stopped. */
     fun select(id: String) {}
+    /**
+     * GL path (lead, #1070 GL outline): the camera writes into [surface] (the fan-out's ingest SurfaceTexture) instead
+     * of YUV images, and only it: the preview is the fan-out's stream then. [sized] gets the capture size chosen, so
+     * the ingest buffers match it. False: this source has no surface mode (a pattern), and the rig keeps YUV.
+     */
+    fun startToSurface(surface: android.view.Surface, cfg: LiveVideoConfig, sized: (Int, Int) -> Unit,
+                       failed: (Exception) -> Unit): Boolean = false
+    /** GL mode: each frame's sensor time, as ingest saw it (the source's rate line counts these). */
+    fun glFrame(timestampNs: Long) {}
     /** Start delivering frames into [encoder]; [failed] restarts this source only. */
     fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit)
     fun stop()
@@ -373,14 +382,14 @@ internal class LiveRig(
                 // Pictures flow again: a camera failure from before is over (one state for the screen: lead, font 2.0).
                 if (failure?.startsWith("Camera") == true) failure = null
             }
-        }) { e -> h.post {
+        }, onError = { e -> h.post {
             val enc = self
             if (enc != null && enc === swap.next) {
                 // The replacement failed during a hand-off: the working encoder stays; the step is tried again later.
                 swap.dropNext(enc)
                 swap.current?.let { stepFailed(it, configFor(step), "the new encoder failed: ${e.javaClass.simpleName}") }
             } else if (enc === swap.current) videoEncoderFailed(e)
-        } }
+        } })
             .also { self = it }
     }
 

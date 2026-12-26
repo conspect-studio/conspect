@@ -181,8 +181,26 @@ internal class CameraVideoSource(private val context: Context, initialId: String
     /** Debug lab stress only: the next [start] opens the other camera (the same path as the person's switch). */
     internal fun labOtherCamera() { CameraChoice.next(cameras, cameraId)?.let { cameraId = it } }
 
-    @SuppressLint("MissingPermission") // checked just below; a revoked grant fails the open, which goes to failed
+    /** GL mode: the fan-out's ingest Surface is the only target; it takes no preview (the fan-out draws it). */
+    private var glTarget: android.view.Surface? = null
+
+    override fun startToSurface(surface: android.view.Surface, cfg: LiveVideoConfig, sized: (Int, Int) -> Unit,
+                                failed: (Exception) -> Unit): Boolean {
+        glTarget = surface
+        start(null, cfg, failed, sized)
+        return true
+    }
+
+    override fun glFrame(timestampNs: Long) { diagnostic("rate") { rate.frame(true, 0, timestampNs) } }
+
     override fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {
+        glTarget = null
+        start(encoder, cfg, failed) { _, _ -> }
+    }
+
+    @SuppressLint("MissingPermission") // checked just below; a revoked grant fails the open, which goes to failed
+    private fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink?, cfg: LiveVideoConfig, failed: (Exception) -> Unit,
+                      sized: (Int, Int) -> Unit) {
         if (context.checkSelfPermission(CAMERA) != PERMISSION_GRANTED) { failed(SecurityException("camera")); return }
         if (!cameraGate.acquire(token)) { failed(IllegalStateException("camera busy")); return }
         active.set(true)
@@ -217,18 +235,20 @@ internal class CameraVideoSource(private val context: Context, initialId: String
         deliveredFps = null
         android.util.Log.i("LiveCamera", "rate range ${plan.range.first}-${plan.range.second} for ${cfg.fps} fps")
         android.util.Log.i("LiveCamera", "capture ${cw}x$ch for ${cfg.width}x${cfg.height} (${sizes.size} sizes listed)")
-        val r = ImageReader.newInstance(cw, ch, ImageFormat.YUV_420_888, 3); reader = r
-        r.setOnImageAvailableListener({ rd -> guard("camera", fail) {
+        sized(cw, ch)
+        val r = if (encoder != null) ImageReader.newInstance(cw, ch, ImageFormat.YUV_420_888, 3) else null
+        reader = r
+        if (encoder != null) r?.setOnImageAvailableListener({ rd -> guard("camera", fail) {
             val img = runCatching { rd.acquireLatestImage() }.getOrNull() ?: return@guard
             // Everything read from [img] is read before close (run 51890651300: the timestamp read after close threw
             // on the camera thread and took the process down).
             val ts = img.timestamp
             val t0 = System.nanoTime()
-            val took = try { active.get() && encoder.offer(img) { active.get() } } finally { img.close() }
+            val took = try { active.get() && encoder?.offer(img) { active.get() } == true } finally { img.close() }
             diagnostic("rate") { rate.frame(took, System.nanoTime() - t0, ts) }
         } }, h)
         handler = h; fps = cfg.fps; onFail = fail
-        LivePreview.listen(previewChanged)
+        if (encoder != null) LivePreview.listen(previewChanged)
         LivePreview.liveCameraOpen = true
         try {
             manager.openCamera(openId, object : CameraDevice.StateCallback() {
@@ -261,8 +281,9 @@ internal class CameraVideoSource(private val context: Context, initialId: String
     private var generation = 0
 
     private fun session() {
-        val d = device ?: return; val r = reader ?: return; val h = handler ?: return
-        val preview = LivePreview.surface?.takeIf { it.isValid }
+        val d = device ?: return; val h = handler ?: return
+        val r = reader?.surface ?: glTarget ?: return
+        val preview = if (glTarget != null) null else LivePreview.surface?.takeIf { it.isValid }
         previewInSession = preview
         val gen = ++generation
         val current = { gen == generation }
@@ -271,7 +292,7 @@ internal class CameraVideoSource(private val context: Context, initialId: String
             if (current()) this.onFail(e)
             else { android.util.Log.i("LiveCamera", "old session ended: ${e.javaClass.simpleName}") }
         }
-        val targets = listOfNotNull(r.surface, preview)
+        val targets = listOfNotNull(r, preview)
         try {
             @Suppress("DEPRECATION")
             d.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {

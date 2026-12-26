@@ -78,8 +78,19 @@ internal class LiveVideoEncoder(
     private val stamp: (Long) -> Long?,
     private val sink: (EncodedUnit) -> Unit,
     private val onError: (Exception) -> Unit,
+    /**
+     * GL path (lead, #1070 GL outline): the encoder takes frames from its own input Surface, drawn by the fan-out's
+     * paced render thread, instead of YUV images. The encoder converts RGB to YUV itself by its KEY_COLOR_* tags
+     * (BT.709 limited for live), so no range step is made in the shader. Off by default: the YUV path stays the
+     * fallback until the GL path passes the emulator legs.
+     */
+    surfaceInput: Boolean = false,
 ) : FrameSink {
     private val thread = HandlerThread("live-video-enc").apply { start() }
+    /** The encoder's input Surface in GL mode (null in YUV mode). */
+    val inputSurface: android.view.Surface?
+    /** The worst stall of this encoder: longest draw into it, or longest gap between its outputs (the trial's measure). */
+    val stalls = StallMeter()
     /** Fault boundary: every codec callback and post runs guarded; a throw is this encoder failing (the rig rebuilds it). */
     private val handler: Handler = GuardedHandler(thread.looper, "video-encoder") { e -> if (!released) onError(e) }
     private val packetizer = AnnexBPacketizer()
@@ -109,7 +120,13 @@ internal class LiveVideoEncoder(
         codec = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         android.util.Log.i("LiveCamera", "encoder ${codec.name} ${cfg.width}x${cfg.height}@${cfg.fps} software=${codecIsSoftware(codec)}")
         fun format(strict: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, cfg.width, cfg.height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, if (surfaceInput) MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            if (surfaceInput && Build.VERSION.SDK_INT >= 24) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
             setInteger(MediaFormat.KEY_BIT_RATE, cfg.bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, cfg.fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, cfg.iFrameIntervalS)
@@ -131,6 +148,7 @@ internal class LiveVideoEncoder(
             codec.setCallback(guarded("video-encoder", { e -> if (!released) onError(e) }, Callback()), handler)
             codec.configure(format(strict = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
+        inputSurface = if (surfaceInput) codec.createInputSurface() else null
         codec.start()
     }
 
@@ -199,7 +217,7 @@ internal class LiveVideoEncoder(
 
     private fun offerFilledInside(timestampNs: Long, active: () -> Boolean, waitMs: Long,
                     fill: (Array<Image.Plane>) -> Unit): Boolean {
-        if (released) return false
+        if (released || inputSurface != null) return false   // GL mode: frames come through the input Surface
         offered++
         val pts = stamp(timestampNs) ?: run { dropped++; return false }
         // A brief encoder stall is absorbed by waiting up to [waitMs] on the caller's own thread (never a camera
@@ -250,7 +268,11 @@ internal class LiveVideoEncoder(
                         if (avcC == null) avcC = packetizer.avcC()
                         packetizer.sent(unit)
                         frames++
-                        sink(EncodedUnit(unit.payload, info.presentationTimeUs, unit.keyframe))
+                        stalls.output(System.nanoTime())
+                        // GL mode: the picture time is the pacer's slot time on the camera clock (ns, set with
+                        // eglPresentationTimeANDROID); it goes onto the session clock here, as offer() does in YUV mode.
+                        val pts = if (inputSurface == null) info.presentationTimeUs else stamp(info.presentationTimeUs * 1000)
+                        if (pts != null) sink(EncodedUnit(unit.payload, pts, unit.keyframe)) else dropped++
                     }
                 }
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) queuedAt.remove(info.presentationTimeUs)?.let { t ->
@@ -283,6 +305,7 @@ internal class LiveVideoEncoder(
         inputUsers.close {
             handler.post {
                 runCatching { codec.stop() }; runCatching { codec.release() }
+                runCatching { inputSurface?.release() }
                 thread.quitSafely()
             }
         }

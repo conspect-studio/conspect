@@ -17,8 +17,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * The GL side of the camera fan-out (lead, #1070 GL outline A, corrections 1, 4, 7, 8). It is not wired into
- * LiveRig yet: the rig keeps its present path until the device runs prove this one.
+ * The GL side of the camera fan-out (lead, #1070 GL outline A, corrections 1, 4, 7, 8). LiveRig uses it only when
+ * asked (glPath); the YUV path stays the default until this one passes the emulator legs.
  *
  * - Ingest thread (the share root): the camera writes into one SurfaceTexture (OES). Per frame, ingest waits on
  *   the slot's read fences (glWaitSync, GPU side), draws the OES frame with its transform into the slot's RGBA
@@ -63,6 +63,12 @@ class GlFanOut private constructor(
     private val texMatrix = FloatArray(16)
     private var frameNo = 0L
     @Volatile private var released = false
+
+    /** Ingest thread, per camera frame (the rig ends a camera switch on the first one). */
+    @Volatile var onFrame: (() -> Unit)? = null
+
+    /** A camera (after a switch) delivers at another size: the ingest buffers follow; the pools stay. */
+    fun cameraSize(w: Int, h: Int) = handler.post { surfaceTexture?.setDefaultBufferSize(w, h) }
 
     /** The camera's output Surface (the ingest SurfaceTexture), made on the ingest thread. */
     var cameraSurface: Surface? = null
@@ -209,7 +215,7 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
      * size ([width] x [height]): a larger ISO than the session's camera size needs the session reconfigured first.
      */
     fun addPool(pool: SlotPool, done: (Boolean) -> Unit) {
-        if (pool.name in pools || pool.w > width || pool.h > height) { done(false); return }
+        if (pool.name in pools) { done(false); return }
         Thread({
             val p = Pool(pool)
             val ctx = EGL14.eglCreateContext(display, config, root, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
@@ -245,13 +251,17 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
         if (released) return
         st.updateTexImage()
         st.getTransformMatrix(texMatrix)
+        // The buffer as the ImageReader gave it: crop and V flip only, never the turn or a front camera's mirror
+        // (the turn goes in the catalog; the sent picture is never mirrored).
+        val tm = CameraTransform.raw(texMatrix)
         val ns = st.timestamp
+        onFrame?.invoke()
         fan.frame(frameNo++, ns, { pool, slot, readFences ->
             val p = pools.getValue(pool)
             readFences.forEach(::waitOn)                          // correction 1: no rewrite while a reader reads
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, p.fbos[slot])
             GLES20.glViewport(0, 0, p.spec.w, p.spec.h)
-            quad(ingestProg, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex, texMatrix)
+            quad(ingestProg, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex, tm)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             readFences.forEach { (it as? Long)?.let(GLES30::glDeleteSync) }
             if (p.writeFences[slot] != 0L) GLES30.glDeleteSync(p.writeFences[slot])
