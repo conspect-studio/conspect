@@ -124,4 +124,37 @@ class FramePacerTest {
             checkRate(r, "camera $fps", fps)
         }
     }
+
+    /**
+     * Lead: the lock never follows a camera slowing down in dim light. 30 -> 29.7 -> 25 -> 30, 20 s each, ±10 ms
+     * jitter: the output stays at 30 (repeats start once the camera leaves the 0.6 % band), no slot is missing, and
+     * every camera frame is shown.
+     */
+    @Test fun aCameraSlowingInDimLightGetsRepeatsAndNoSlotIsMissing() {
+        val rnd = java.util.Random(3)
+        val cam = ArrayList<Long>()
+        var t = 1_000_000_000.0
+        for ((fps, secs) in listOf(30.0 to 20, 29.7 to 20, 25.0 to 20, 30.0 to 20)) {
+            val end = t + secs * 1e9
+            while (t < end) { cam += t.toLong() + (rnd.nextInt(20_001) - 10_000) * 1000L; t += 1e9 / fps }
+        }
+        cam.sort()
+        val p = FramePacer(30)
+        val outs = ArrayList<FramePacer.Out>()
+        var next = 0
+        var now = cam.first()
+        while (now < cam.last() + 50_000_000L) {
+            while (next < cam.size && cam[next] + 40_000_000L <= now) { outs += p.onFrame(next.toLong(), cam[next], now); next++ }
+            outs += p.tick(now); now += 4_000_000L
+        }
+        val pts = outs.map { it.ptsNs }
+        val gaps = pts.zipWithNext { a, b -> b - a }
+        assertTrue("no missing slot: largest spacing ${gaps.max()}", gaps.all { it < 1e9 / 30 * 1.03 })
+        assertTrue("no doubled slot: smallest spacing ${gaps.min()}", gaps.all { it > 1e9 / 30 * 0.97 })
+        val rate = (pts.size - 1) / ((pts.last() - pts.first()) / 1e9)
+        assertTrue("rate $rate", abs(rate - 30) < 0.05)
+        assertEquals(0L, p.superseded)
+        assertEquals(cam.size.toLong(), p.shown)
+        assertTrue("repeats ${p.repeats}", p.repeats in 90L..110L)   // 29.7 for 20 s: ~6; 25 for 20 s: 100
+    }
 }

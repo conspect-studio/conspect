@@ -73,7 +73,11 @@ class FramePacer(val fps: Int) {
         if (emptyRun >= 3) { pullIn = PULL_IN; captures[0] = captureNs; captureCount = 1 }
         emptyRun = 0
         val near = cameraNearRate()
-        val slew = (if (pullIn > 0) PULL_IN_SLEW else if (near) SLEW else FAR_SLEW) * periodNs
+        // A frame more than half a period before its slot: the slot clock lags a camera that came back up to rate
+        // (lead: 25 -> 30 after dim light). It catches up at the pull-in slew. A slow camera never gives this: after
+        // a repeat the error is above -0.25 P.
+        val catchUp = e < -0.5 * periodNs
+        val slew = (if (pullIn > 0 || catchUp) PULL_IN_SLEW else if (near) SLEW else FAR_SLEW) * periodNs
         if (pullIn > 0) pullIn--
         slotT += periodNs + (GAIN * e).coerceIn(-slew, slew)
         return out

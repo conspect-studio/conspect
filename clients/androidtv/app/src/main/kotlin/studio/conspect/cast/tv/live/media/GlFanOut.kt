@@ -42,7 +42,10 @@ class GlFanOut private constructor(
     private val pbuffer: EGLSurface,
     private val thread: HandlerThread,
     private val handler: Handler,
-    private val spec: List<SlotPool>,
+    /** The camera's output size for this session (the ingest SurfaceTexture's buffers). */
+    val width: Int,
+    val height: Int,
+    spec: List<SlotPool>,
 ) {
     private class Pool(val spec: SlotPool) {
         val queues = FrameQueues(spec.slots)
@@ -52,11 +55,8 @@ class GlFanOut private constructor(
         val writeFences = LongArray(spec.slots)
     }
 
-    private val pools = spec.associate { it.name to Pool(it) }
+    private val pools = java.util.concurrent.ConcurrentHashMap(spec.associate { it.name to Pool(it) })
     private val fan = FanOut(pools.mapValues { it.value.queues })
-    /** The camera buffer size: the largest pool's. */
-    val width: Int = spec.maxOf { it.w }
-    val height: Int = spec.maxOf { it.h }
     private var oesTex = 0
     private var ingestProg = 0
     private var surfaceTexture: SurfaceTexture? = null
@@ -72,8 +72,12 @@ class GlFanOut private constructor(
         private const val EGL_RECORDABLE_ANDROID = 0x3142
 
         /** Null when any part of the shared EGL setup fails: the present path stays (correction 7). */
-        /** The pools of an [IsoPlan] (or one live-size pool without an ISO). */
-        fun start(pools: List<SlotPool>, onError: (String) -> Unit = {}): GlFanOut? {
+        /**
+         * At the camera's session size [cameraW] x [cameraH], with the pools needed before any frame (the live-size
+         * pool, or an ISO plan's pools when the take starts with the broadcast). Their slots are allocated and
+         * touched on the ingest thread before the first frame. An ISO started later comes in with [addPool].
+         */
+        fun start(cameraW: Int, cameraH: Int, pools: List<SlotPool>, onError: (String) -> Unit = {}): GlFanOut? {
             val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
             val v = IntArray(2)
             if (display == EGL14.EGL_NO_DISPLAY || !EGL14.eglInitialize(display, v, 0, v, 1)) { onError("no EGL display"); return null }
@@ -92,7 +96,7 @@ class GlFanOut private constructor(
             val pbuffer = EGL14.eglCreatePbufferSurface(display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
             if (pbuffer == EGL14.EGL_NO_SURFACE) { EGL14.eglDestroyContext(display, root); onError("no pbuffer"); return null }
             val thread = HandlerThread("fanout-ingest").apply { start() }
-            val g = GlFanOut(display, config, root, pbuffer, thread, Handler(thread.looper), pools)
+            val g = GlFanOut(display, config, root, pbuffer, thread, Handler(thread.looper), cameraW, cameraH, pools)
             val ok = java.util.concurrent.CountDownLatch(1); var good = false
             g.handler.post { good = runCatching { g.setUp() }.isSuccess; ok.countDown() }
             if (!ok.await(2, java.util.concurrent.TimeUnit.SECONDS) || !good) { g.release(); onError("ingest GL setup failed"); return null }
@@ -154,10 +158,9 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        for (p in pools.values) allocate(p)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        for (p in pools.values) { allocateTextures(p); attach(p) }
         // Lead: every slot is touched once (cleared) and the GPU waits for it, so the memory is really backed now,
-        // before the take, and a failure shows here rather than later.
+        // before the first frame, and a failure shows here rather than later.
         GLES20.glFinish()
         check(GLES20.glGetError() == GLES20.GL_NO_ERROR) { "slot memory" }
         ingestProg = program(VS, FS_OES)
@@ -167,21 +170,73 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
         cameraSurface = Surface(st)
     }
 
-    private fun allocate(p: Pool) {
-        val textures = p.textures; val fbos = p.fbos; val w = p.spec.w; val h = p.spec.h
+    /** Textures for [p] in the current context, each cleared once through a temporary framebuffer. */
+    private fun allocateTextures(p: Pool) {
+        val textures = p.textures; val w = p.spec.w; val h = p.spec.h
         GLES20.glGenTextures(textures.size, textures, 0)
-        GLES20.glGenFramebuffers(fbos.size, fbos, 0)
+        val tmp = IntArray(1); GLES20.glGenFramebuffers(1, tmp, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, tmp[0])
         for (i in textures.indices) {
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[i])
             GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbos[i])
             GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, textures[i], 0)
             check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) { "fbo" }
             GLES20.glViewport(0, 0, w, h)
             GLES20.glClearColor(0f, 0f, 0f, 1f); GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glDeleteFramebuffers(1, tmp, 0)
+    }
+
+    /** Ingest's own framebuffers for [p]'s textures (framebuffers are not shared between contexts). Cheap. */
+    private fun attach(p: Pool) {
+        GLES20.glGenFramebuffers(p.fbos.size, p.fbos, 0)
+        for (i in p.fbos.indices) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, p.fbos[i])
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, p.textures[i], 0)
+            check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) { "fbo" }
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+    }
+
+    /**
+     * Lead: an ISO started while live is on the air. Its pool is allocated and touched on a separate thread with its
+     * own shared context (clear + glFinish there), never on ingest or a render thread, so live does not stall. Then
+     * ingest only makes its framebuffers for it and starts filling it. [done] gets false when the memory could not
+     * be had; the take then steps down and live is untouched. The camera must already deliver at least the pool's
+     * size ([width] x [height]): a larger ISO than the session's camera size needs the session reconfigured first.
+     */
+    fun addPool(pool: SlotPool, done: (Boolean) -> Unit) {
+        if (pool.name in pools || pool.w > width || pool.h > height) { done(false); return }
+        Thread({
+            val p = Pool(pool)
+            val ctx = EGL14.eglCreateContext(display, config, root, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
+            val pb = EGL14.eglCreatePbufferSurface(display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
+            val ok = ctx != EGL14.EGL_NO_CONTEXT && pb != EGL14.EGL_NO_SURFACE && EGL14.eglMakeCurrent(display, pb, pb, ctx) &&
+                runCatching { allocateTextures(p); GLES20.glFinish(); GLES20.glGetError() == GLES20.GL_NO_ERROR }.getOrDefault(false)
+            if (!ok && p.textures[0] != 0) GLES20.glDeleteTextures(p.textures.size, p.textures, 0)
+            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            if (pb != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, pb)
+            if (ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, ctx)
+            EGL14.eglReleaseThread()
+            if (!ok || released) { done(false); return@Thread }
+            handler.post {
+                val attached = runCatching { attach(p) }.isSuccess && fan.addPool(pool.name, p.queues)
+                if (attached) pools[pool.name] = p
+                done(attached)
+            }
+        }, "fanout-alloc").apply { isDaemon = true; start() }
+    }
+
+    /** After its streams are removed: ingest stops filling it, and its framebuffers and textures go. */
+    fun removePool(name: String) = handler.post {
+        val p = pools.remove(name) ?: return@post
+        fan.removePool(name)
+        GLES20.glDeleteFramebuffers(p.fbos.size, p.fbos, 0)
+        GLES20.glDeleteTextures(p.textures.size, p.textures, 0)
+        p.writeFences.filter { it != 0L }.forEach(GLES30::glDeleteSync)
     }
 
     /** The camera delivered a frame (on the ingest thread). Never waits on a consumer. */

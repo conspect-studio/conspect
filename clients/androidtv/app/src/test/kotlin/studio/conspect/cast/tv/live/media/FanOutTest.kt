@@ -74,4 +74,39 @@ class FanOutTest {
         assertEquals(iso.slots, iso.freeSlots())
         assertTrue("measured stall $stall ms", stall >= 390)
     }
+
+    /** Lead: an ISO started during live gets its pool added while frames flow; live loses nothing. */
+    @Test fun anIsoPoolAddedWhileLiveRunsCostsLiveNothing() {
+        val small = FrameQueues(FrameQueues.needed(listOf(1, 1)))
+        val fan = FanOut(mapOf("live" to small))
+        val liveDrawn = Collections.synchronizedList(ArrayList<Long>())
+        val isoDrawn = Collections.synchronizedList(ArrayList<Long>())
+        assertTrue(fan.add("live", 1, { e -> liveDrawn += e.frame; null }, pool = "live"))
+        assertTrue(fan.add("preview", 1, { _ -> null }, pool = "live"))
+        // The allocation runs elsewhere (300 ms, as a big pool's clear and glFinish might); frames keep coming.
+        val allocated = Thread { Thread.sleep(300); val iso = FrameQueues(FrameQueues.needed(listOf(4)))
+            assertTrue(fan.addPool("iso", iso)); assertTrue(fan.add("iso", 4, { e -> isoDrawn += e.frame; null }, pool = "iso")) }
+        assertTrue(!fan.add("iso", 4, { _ -> null }, pool = "iso"))       // no pool yet
+        allocated.start()
+        for (f in 0L until 30) { fan.frame(f, f, { _, _, _ -> null }); Thread.sleep(33) }
+        allocated.join()
+        Thread.sleep(100)
+        fan.stopAll()
+        assertEquals((0L until 30).toList(), liveDrawn.toList())
+        assertTrue("iso began after its pool: ${isoDrawn.firstOrNull()}", isoDrawn.isNotEmpty() && isoDrawn.first() >= 5)
+    }
+}
+
+class StallMeterTest {
+    @Test fun theLargerOfABlockedDrawAndAnOutputGap() {
+        val m = StallMeter()
+        m.drew(5_000_000); m.output(0); m.output(33_000_000)
+        assertEquals(33L, m.worstMs())
+        m.output(433_000_000)                       // took frames, gave nothing for 400 ms
+        assertEquals(400L, m.worstMs())
+        m.drew(500_000_000)
+        assertEquals(500L, m.worstMs())
+        m.idle(); m.output(10_000_000_000)          // a pause is not a stall
+        assertEquals(500L, m.worstMs())
+    }
 }

@@ -18,8 +18,19 @@ import java.util.concurrent.TimeUnit
  * - Each stream's longest single draw is kept ([maxDrawMs]): the encoder's own stall, whatever its queue depth. A
  *   trial with a queue shorter than the stall it measures still measures the stall (lead's item 5).
  */
-class FanOut(private val pools: Map<String, FrameQueues>) {
+class FanOut(initial: Map<String, FrameQueues>) {
     constructor(queues: FrameQueues) : this(mapOf(MAIN to queues))
+
+    /**
+     * Pools can come and go while frames flow (lead: an ISO started during a live broadcast). The ISO pool is
+     * allocated and touched off the ingest thread, then added here; the frames before that go to the live pool only.
+     */
+    private val pools = java.util.concurrent.ConcurrentHashMap(initial)
+
+    fun addPool(name: String, queues: FrameQueues): Boolean = pools.putIfAbsent(name, queues) == null
+
+    /** Its streams must be removed first. */
+    fun removePool(name: String) { pools.remove(name) }
 
     companion object { const val MAIN = "main" }
 
@@ -40,7 +51,7 @@ class FanOut(private val pools: Map<String, FrameQueues>) {
 
     /** Starts a stream and its render thread; false when the pool cannot cover it (the caller keeps the present path). */
     fun add(name: String, depth: Int, draw: Draw, onThreadEnd: () -> Unit = {}, pool: String = MAIN): Boolean {
-        val queues = pools.getValue(pool)
+        val queues = pools[pool] ?: return false
         if (!queues.addStream(name, depth)) return false
         val w = Worker(name, queues, draw)
         w.thread = Thread({
@@ -95,3 +106,26 @@ class FanOut(private val pools: Map<String, FrameQueues>) {
     fun stopAll() { for (n in workers.keys.toList()) remove(n) }
 }
 
+
+/**
+ * An encoder's worst stall (lead, on 84e37842): the longest single draw into its input (a blocked swap), or the
+ * longest gap between its outputs while it had input (an encoder that takes frames and gives none). The larger.
+ */
+class StallMeter {
+    private var maxDrawNs = 0L
+    private var maxOutGapNs = 0L
+    private var lastOutNs = Long.MIN_VALUE
+
+    @Synchronized fun drew(ns: Long) { if (ns > maxDrawNs) maxDrawNs = ns }
+
+    /** An encoded unit came out at [nowNs]. */
+    @Synchronized fun output(nowNs: Long) {
+        if (lastOutNs != Long.MIN_VALUE && nowNs - lastOutNs > maxOutGapNs) maxOutGapNs = nowNs - lastOutNs
+        lastOutNs = nowNs
+    }
+
+    /** The input stopped on purpose (pause, end): the next output gap is not a stall. */
+    @Synchronized fun idle() { lastOutNs = Long.MIN_VALUE }
+
+    @Synchronized fun worstMs(): Long = maxOf(maxDrawNs, maxOutGapNs) / 1_000_000
+}
