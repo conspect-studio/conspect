@@ -199,6 +199,8 @@ internal class CameraVideoSource(private val context: Context, initialId: String
         return true
     }
 
+    override val surfaceCapable: Boolean get() = true
+
     override fun glFrame(timestampNs: Long) { diagnostic("rate") { rate.frame(true, 0, timestampNs) } }
 
     override fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit) {

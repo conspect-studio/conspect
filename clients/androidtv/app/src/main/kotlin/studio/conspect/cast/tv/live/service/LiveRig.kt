@@ -45,6 +45,8 @@ internal interface VideoSource {
      */
     fun startToSurface(surface: android.view.Surface, cfg: LiveVideoConfig, sized: (Int, Int) -> Unit,
                        failed: (Exception) -> Unit): Boolean = false
+    /** This source can write into a Surface ([startToSurface]); a pattern cannot, and the rig keeps YUV for it. */
+    val surfaceCapable: Boolean get() = false
     /** GL mode: each frame's sensor time, as ingest saw it (the source's rate line counts these). */
     fun glFrame(timestampNs: Long) {}
     /** Start delivering frames into [encoder]; [failed] restarts this source only. */
@@ -99,13 +101,23 @@ internal class LiveRig(
     private val isoFor: IsoTakeFactory? = null,
     /** The ISO take's size; null: 1280x720 at the live rate (a lab override proves encoder headroom, lead item 3). */
     isoConfig: LiveVideoConfig? = null,
+    /**
+     * glPath (lead, on 4e4a68f1): the GL fan-out for the camera, or null (the default) for the YUV path. Only the lab
+     * passes one until the GL path has passed the emulator legs.
+     */
+    glFans: studio.conspect.cast.tv.live.media.GlFanFactory<android.view.Surface>? = null,
+    /** MemoryInfo for the GL pools' budget (null: in doubt). */
+    glMemory: () -> studio.conspect.cast.tv.live.media.GlPlan.Memory? = { null },
 ) : MediaRig {
     /** Opens the store reservation and the recorder for one take; [IsoTake.close] publishes it. */
     internal fun interface IsoTakeFactory {
         /** Called on the rig thread; [ready] gets the take (or null, with the reason in [failed]) on any thread. */
-        fun open(microphone: Boolean, cfg: LiveVideoConfig, stamp: (Long) -> Long?, ready: (IsoTake?) -> Unit, failed: (String) -> Unit)
+        fun open(microphone: Boolean, cfg: LiveVideoConfig, stamp: (Long) -> Long?, ready: (IsoTake?) -> Unit, failed: (String) -> Unit,
+                 surfaceInput: Boolean)
     }
     internal interface IsoTake {
+        /** GL path: the ISO encoder's input Surface, drawn by the fan-out (null: YUV frames through [frame]). */
+        val inputSurface: android.view.Surface? get() = null
         fun frame(image: android.media.Image)
         fun frameFilled(ns: Long, fill: (Array<android.media.Image.Plane>) -> Unit)
         fun pcm(block: ShortArray, us: Long)
@@ -141,7 +153,9 @@ internal class LiveRig(
             onIsoStalled?.invoke(); onChanged()
         } else if (!g.stalled && isoProblem == "The ISO is not writing to storage") { isoProblem = null; onChanged() }
         // Every 5 s: the take's counters, for the emulator rounds that have no instrumentation (iso-kill, headroom).
-        if (++isoTicks % 5 == 0) android.util.Log.i("LiveRig", "iso stats ${take.stats}")
+        // GL: the take's counters include the fan's (ISO stream drops, ingest skips; repeats and superseded of live).
+        if (++isoTicks % 5 == 0) android.util.Log.i("LiveRig", "iso stats ${take.stats}" +
+            (gl?.takeIf { it.fan != null }?.let { g -> " gl ${g.stats { e -> e.stalls.worstMs() }}" } ?: ""))
         if (take.soundLost && isoProblem == null) {
             isoProblem = "ISO sound has gaps · the take is kept, marked incomplete"
             android.util.Log.w("LiveRig", "iso sound lost ${take.stats}")
@@ -193,8 +207,18 @@ internal class LiveRig(
     private var publisher: MoqPublisher? = null
     /** The live video encoder going out; during a size step a second one is fed beside it ([swap]). */
     private val venc: LiveVideoEncoder? get() = swap.current
+    /** Off unless [glFans] was given; also off after its EGL setup failed or for a source without a Surface mode. */
+    private val gl = glFans?.let { f ->
+        val releaser = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "rig-gl-release") }
+        studio.conspect.cast.tv.live.media.GlRigPath<LiveVideoEncoder, android.view.Surface>(f, releaser, { it.release() }, glMemory) { line ->
+            android.util.Log.i("LiveRig", line)
+        }
+    }
+    /** The GL path is used for this video: asked for, usable, and the source can write into a Surface. */
+    private val glOn: Boolean get() = gl?.usable == true && video?.surfaceCapable == true
     private val swap = studio.conspect.cast.tv.live.media.EncoderSwap<LiveVideoEncoder>(
-        release = { it.release() }, requestKey = { it.requestKeyframe() }, nowMs = { nowMs() },
+        // GL: the encoder's stream ends first (its EGL surface goes on its own thread), then the codec.
+        release = { e -> gl?.releaseEncoder(e) ?: e.release() }, requestKey = { it.requestKeyframe() }, nowMs = { nowMs() },
         onHandoff = { o ->
             android.util.Log.i("LiveRig", "size step handed over in ${o.overlapMs} ms gap_us=${o.gapUs} forced=${o.forced}")
             handedOver()
@@ -238,7 +262,12 @@ internal class LiveRig(
         lastIntent = intent
         startPublisher(wantVideo, wantAudio)
         // With the ISO on, the camera starts once the take is open, whether or not live sends video.
-        if (intent.iso && video != null && isoFor != null) startIso(intent.mic && audio != null) { startVideo() }
+        if (intent.iso && video != null && isoFor != null) {
+            // GL: the fan (with the ISO's pool) first, so a failed EGL setup opens the take in YUV mode, never a
+            // surface-mode take with nothing drawing into it.
+            if (glOn) startGl(isoPlanned = true)
+            startIso(intent.mic && audio != null) { startVideo() }
+        }
         else if (wantVideo) startVideo()
         if (wantAudio) startAudio()
         if (intent.returnOn) startReturn()
@@ -343,6 +372,9 @@ internal class LiveRig(
         }
     }
 
+    /** GL ingest thread: the camera's frame went into the fan-out (the rate line and a switch's end count it). */
+    private fun glFrameArrived(ns: Long) { video?.glFrame(ns); frameArrived() }
+
     /** Camera thread: the first frame after a switch opened a camera ends the switch on the rig thread. */
     private fun frameArrived() {
         if (!awaitingFrame) return
@@ -355,23 +387,93 @@ internal class LiveRig(
 
     private fun startVideo() {
         if (!running || video == null) return
+        // GL: the pools are allocated before the first frame (with the ISO's when the take is open now).
+        val fan = if (glOn && (liveVideoWanted() || iso != null)) startGl(isoPlanned = iso != null) else null
         if (liveVideoWanted()) {
-            if (venc == null) swap.set(newEncoder(configFor(step)))
+            if (venc == null) newEncoderOrNull(configFor(step))?.let { swap.set(it) }
         }
         if ((venc != null || iso != null) && !cameraOn) {
             cameraOn = true
             // Without an ISO the camera runs at the full live size: a device step then changes only the encoder
             // (make before break, no camera restart); a smaller encoder takes scaled frames.
-            video.start(fanOut, if (iso != null) isoCfg else configFor(DeviceStep.FULL)) { e -> h.post { videoFailed(e) } }
+            val camCfg = if (iso != null) isoCfg else configFor(DeviceStep.FULL)
+            val failed: (Exception) -> Unit = { e -> h.post { videoFailed(e) } }
+            val surface = fan?.cameraSurface
+            if (surface == null || !video.startToSurface(surface, camCfg, { w, hh -> fan.cameraSize(w, hh) }, failed))
+                video.start(fanOut, camCfg, failed)
             vRestart.started(nowMs())
         }
+    }
+
+    /** GL: the fan for this video (pools first), its ISO stream when a take is open; null keeps the YUV path. */
+    private fun startGl(isoPlanned: Boolean): studio.conspect.cast.tv.live.media.GlFan<android.view.Surface>? {
+        val g = gl ?: return null
+        val had = g.fan
+        val live = configFor(DeviceStep.FULL)
+        val take = iso
+        val isoAt = if (isoPlanned) Triple(isoCfg.width, isoCfg.height, isoCfg.fps) else null
+        val fan = g.start(Triple(live.width, live.height, live.fps), isoAt) { ns ->
+            glFrameArrived(ns)
+        } ?: return null
+        if (had == null) {
+            LivePreview.listen(glPreview); glPreview()
+            h.postDelayed(::logGl, GL_STATS_MS)
+            // A surface-mode take already open (the fan had gone and comes back): its stream now.
+            take?.takeIf { it.inputSurface != null }?.let(::attachIsoGl)
+        }
+        return fan
+    }
+
+    /** The preview is the fan's stream: it comes and goes with the screen's surface; ingest and encoders go on. */
+    private val glPreview: () -> Unit = { val s = LivePreview.surface?.takeIf { it.isValid }; glRelease.execute { gl?.preview(s) } }
+    private val glRelease = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "rig-gl-preview") }
+
+    /** GL: the ISO's stream (unpaced: each frame at its own sensor time, so the file has the real timestamps). */
+    private fun attachIsoGl(take: IsoTake) {
+        val s = take.inputSurface ?: return
+        gl?.attachIso(s, Triple(isoCfg.width, isoCfg.height, isoCfg.fps)) { ok ->
+            if (!ok) h.post { if (iso === take) { isoProblem = "ISO could not start"; onChanged() } }
+        }
+    }
+
+    /** Every [GL_STATS_MS] while the GL path runs: shown, repeats, superseded, queue drops and stall per stream. */
+    private fun logGl() {
+        val g = gl ?: return
+        if (g.fan == null) return
+        android.util.Log.i("LiveRig", "gl stats ${g.stats { it.stalls.worstMs() }}")
+        h.postDelayed(::logGl, GL_STATS_MS)
+    }
+
+    /** GL: the fan goes when no video is left (no live encoder, no ISO). */
+    private fun stopGl() {
+        val g = gl ?: return
+        if (g.fan == null) return
+        LivePreview.unlisten(glPreview)
+        g.release()
+    }
+
+    /** Closing blocks for the encoders to drain: off the rig thread. GL: the ISO's stream ends before its input does. */
+    private fun closeIso(take: IsoTake, clean: Boolean, then: () -> Unit = {}) {
+        // The fan as it is now, on the rig thread: a stopGl right after must not let the close skip the detach.
+        val fan = gl?.fan
+        Thread({
+            if (take.inputSurface != null) gl?.detachIso(fan)
+            take.close(clean); then()
+        }, "rig-iso-close").start()
     }
 
     /**
      * One live video encoder at [c]. Its units go out through [swap] (only the encoder in use reaches the wire). A
      * failure of the one being handed over to drops it; the one in use is rebuilt.
      */
+    /** [newEncoder], or null after its failure was handled (logged; the restart backoff runs). */
+    private fun newEncoderOrNull(c: LiveVideoConfig): LiveVideoEncoder? = runCatching { newEncoder(c) }.getOrElse { e ->
+        android.util.Log.w("LiveRig", "video encoder could not be made: ${e.javaClass.simpleName}")
+        h.postDelayed(::startVideo, vRestart.failed(nowMs())); null
+    }
+
     private fun newEncoder(c: LiveVideoConfig): LiveVideoEncoder {
+        val glNow = gl?.fan != null && glOn
         val clk = checkNotNull(clock)
         val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
         val v = checkNotNull(video)
@@ -391,8 +493,14 @@ internal class LiveRig(
                 swap.dropNext(enc)
                 swap.current?.let { stepFailed(it, configFor(step), "the new encoder failed: ${e.javaClass.simpleName}") }
             } else if (enc === swap.current) videoEncoderFailed(e)
-        } })
+        } }, surfaceInput = glNow)
             .also { self = it }
+            .also { e ->
+                // GL: a paced stream at the encoder's rate draws into its input Surface.
+                if (glNow && gl?.attachEncoder(e, e.inputSurface, c.width, c.height, c.fps) != true) {
+                    e.release(); throw IllegalStateException("gl stream")
+                }
+            }
     }
 
     /** When a picture / a sound unit was last handed to the connection (rig clock), or null before the first one. */
@@ -449,7 +557,7 @@ internal class LiveRig(
             "switch" -> { (video as? CameraVideoSource)?.labOtherCamera(); stopCamera(); startVideo(); publisher?.rotate(sentRotation) }
             "iso" -> iso?.let { t ->
                 iso = null; growth = null
-                Thread({ t.close(clean = true) }, "rig-iso-close").start()
+                closeIso(t, clean = true)
                 startIso(lastIntent?.mic == true) {}
             }
         }
@@ -517,6 +625,7 @@ internal class LiveRig(
     private fun stopVideo() {
         if (iso == null) stopCamera()
         swap.set(null)
+        if (iso == null) stopGl()
     }
 
     private fun stopCamera() {
@@ -584,11 +693,14 @@ internal class LiveRig(
                 if (take != null && running) {
                     iso = take; isoProblem = null; growth = IsoGrowth(nowMs()); h.postDelayed(::watchIso, 1_000)
                     take.onFault = { h.post { isoFaulted(take, microphone) } }
+                    // GL with the fan running: the start pool when the take was planned with it, else (a new take
+                    // during live) its own pool, allocated off ingest.
+                    if (take.inputSurface != null && gl?.fan != null) attachIsoGl(take)
                 }
-                else take?.let { t -> Thread { t.close(clean = false) }.start() }
+                else take?.let { t -> closeIso(t, clean = false) }
                 then(); onChanged()
             }
-        }) { why -> h.post { isoProblem = why; then(); onChanged() } }
+        }, { why -> h.post { isoProblem = why; then(); onChanged() } }, surfaceInput = glOn)
     }
 
     /**
@@ -599,7 +711,7 @@ internal class LiveRig(
         if (iso !== take || !running) return
         iso = null; growth = null
         android.util.Log.w("LiveRig", "iso take faulted; opening a new take")
-        Thread({ take.close(clean = false) }, "rig-iso-close").start()
+        closeIso(take, clean = false)
         h.postDelayed({ if (running && iso == null && cameraOn) startIso(microphone) {} }, isoRestart.failed(nowMs()))
         onChanged()
     }
@@ -742,6 +854,8 @@ internal class LiveRig(
         const val HANDOVER_MAX_MS = 2_000L
         /** While a hand-off has no usable keyframe, the new encoder is asked again this often. */
         const val KEY_ASK_MS = 500L
+        /** The GL path's counters line. */
+        const val GL_STATS_MS = 5_000L
 
         /**
          * Pure: the live config for a device step (owner rule, #1156: the frame rate is always [cfg]'s). Bitrate first,
@@ -797,6 +911,8 @@ internal class LiveRig(
         running = false
         h.removeCallbacksAndMessages(null)
         stopCamera()
+        swap.set(null)
+        stopGl()
         runCatching { audio?.stop() }; aenc?.release(); aenc = null
     }
 
@@ -805,9 +921,9 @@ internal class LiveRig(
         val take = iso ?: return@post
         iso = null
         // Closing blocks for the encoders to drain: never on the rig or camera thread.
-        Thread({ take.close(clean = true); h.post { onChanged() } }, "rig-iso-close").start()
+        closeIso(take, clean = true) { h.post { onChanged() } }
         if (publisher == null) stopAll()
-        else if (venc == null) stopCamera()
+        else if (venc == null) { stopCamera(); stopGl() }
         else if (cameraOn) { stopCamera(); startVideo() } // back to the live size
         onChanged()
     }.let {}
@@ -815,7 +931,10 @@ internal class LiveRig(
     override fun release() {
         stopLive()
         // A release while recording (the service is going away) closes the file as interrupted, never abandoned open.
-        h.post { iso?.let { t -> iso = null; t.close(clean = false) }; stopAll(); thread.quitSafely() }
+        h.post {
+            iso?.let { t -> iso = null; if (t.inputSurface != null) gl?.detachIso(); t.close(clean = false) }
+            stopAll(); thread.quitSafely()
+        }
     }
 }
 

@@ -127,11 +127,12 @@ class FanOut(initial: Map<String, FrameQueues>, private val clockNs: () -> Long 
      * still stuck in a draw after [joinMs] has its frame returned without a read fence: the GL layer must not
      * release that codec's surface until the thread has ended.
      */
-    fun remove(name: String, joinMs: Long = 2_000) {
-        val w = workers.remove(name) ?: return
+    fun remove(name: String, joinMs: Long = 2_000): Boolean {
+        val w = workers.remove(name) ?: return false
         w.stop = true; w.wake.release()
         if (Thread.currentThread() !== w.thread) w.thread?.join(joinMs)
         w.pool.removeStream(name)
+        return true
     }
 
     /** Shown, repeated and superseded frames of a paced stream (lead: superseded is 0 at 30 fps on air). */

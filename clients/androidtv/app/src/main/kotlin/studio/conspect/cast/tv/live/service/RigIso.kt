@@ -23,7 +23,7 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
     private val main = Handler(Looper.getMainLooper())
 
     override fun open(microphone: Boolean, cfg: LiveVideoConfig, stamp: (Long) -> Long?, ready: (LiveRig.IsoTake?) -> Unit,
-                      failed: (String) -> Unit) {
+                      failed: (String) -> Unit, surfaceInput: Boolean) {
         main.post {
             val controller = IsoController.get(context)
             controller.reserveForRig(microphone) { reserved ->
@@ -34,7 +34,7 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
                         onError = { e ->
                             android.util.Log.w("RigIso", "ISO encoder fault: ${e.javaClass.simpleName}")
                             take?.onFault?.invoke()
-                        })
+                        }, surfaceInput = surfaceInput)
                 }.getOrElse {
                     // Nothing written: publish turns the empty reservation into an incomplete entry, never a clip.
                     controller.publishForRig(r.id, clean = false) {}
@@ -56,6 +56,7 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
     }.getOrDefault(0)
 
     private inner class Take(private val controller: IsoController, private val id: String, private val rec: RigIsoRecorder) : LiveRig.IsoTake {
+        override val inputSurface: android.view.Surface? get() = rec.inputSurface
         override fun frame(image: Image) { rec.offerImage(image) }
         override fun frameFilled(ns: Long, fill: (Array<Image.Plane>) -> Unit) { rec.offerFilled(ns, fill = fill) }
         override fun pcm(block: ShortArray, us: Long) = rec.pushPcm(block, us)

@@ -227,7 +227,13 @@ class LiveLabInstaller : ContentProvider() {
                     // Lead item 3: a small ISO ("WxH") proves or refutes CPU starvation of the software encoder.
                     isoConfig = Regex("""(\d{3,4})x(\d{3,4})""").matchEntire(cfg.optString("iso_size"))?.let {
                         LiveVideoConfig(it.groupValues[1].toInt(), it.groupValues[2].toInt(), 30, 1_000_000)
-                    })
+                    },
+                    // gl=1: the GL fan-out path (lead: off everywhere else until it passes the emulator legs).
+                    glFans = if (cfg.optBoolean("gl")) studio.conspect.cast.tv.live.media.GlFanFactory { w, hh, pools, onError ->
+                        studio.conspect.cast.tv.live.media.GlFanOut.start(w, hh, pools, onError)
+                    } else null,
+                    glMemory = { studio.conspect.cast.tv.live.media.GlPlan.memoryOf(context) })
+                Log.i(LiveLabActivity.TAG, "rig video path=${if (cfg.optBoolean("gl")) "gl" else "yuv"}")
                 // One line every 2 s while sending: the emulator check's app-side evidence (no ids, no URLs).
                 val h = Handler(Looper.getMainLooper())
                 val started = SystemClock.elapsedRealtime()

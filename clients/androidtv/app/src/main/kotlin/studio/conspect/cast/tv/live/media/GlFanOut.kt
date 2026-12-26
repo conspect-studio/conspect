@@ -46,7 +46,7 @@ internal class GlFanOut private constructor(
     val width: Int,
     val height: Int,
     spec: List<SlotPool>,
-) {
+) : GlFan<Surface> {
     private class Pool(val spec: SlotPool) {
         val queues = FrameQueues(spec.slots)
         val textures = IntArray(spec.slots)
@@ -64,14 +64,14 @@ internal class GlFanOut private constructor(
     private var frameNo = 0L
     @Volatile private var released = false
 
-    /** Ingest thread, per camera frame (the rig ends a camera switch on the first one). */
-    @Volatile var onFrame: (() -> Unit)? = null
+    /** Ingest thread, per camera frame with its sensor time (the rig ends a camera switch on the first one). */
+    @Volatile override var onFrame: ((Long) -> Unit)? = null
 
     /** A camera (after a switch) delivers at another size: the ingest buffers follow; the pools stay. */
-    fun cameraSize(w: Int, h: Int) = handler.post { surfaceTexture?.setDefaultBufferSize(w, h) }
+    override fun cameraSize(w: Int, h: Int) { handler.post { surfaceTexture?.setDefaultBufferSize(w, h) } }
 
     /** The camera's output Surface (the ingest SurfaceTexture), made on the ingest thread. */
-    var cameraSurface: Surface? = null
+    override var cameraSurface: Surface? = null
         private set
 
     companion object {
@@ -214,7 +214,7 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
      * be had; the take then steps down and live is untouched. The camera must already deliver at least the pool's
      * size ([width] x [height]): a larger ISO than the session's camera size needs the session reconfigured first.
      */
-    fun addPool(pool: SlotPool, done: (Boolean) -> Unit) {
+    override fun addPool(pool: SlotPool, done: (Boolean) -> Unit) {
         if (pools.containsKey(pool.name)) { done(false); return }
         Thread({
             val p = Pool(pool)
@@ -237,13 +237,13 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
     }
 
     /** After its streams are removed: ingest stops filling it, and its framebuffers and textures go. */
-    fun removePool(name: String) = handler.post {
+    override fun removePool(name: String) { handler.post {
         val p = pools.remove(name) ?: return@post
         fan.removePool(name)
         GLES20.glDeleteFramebuffers(p.fbos.size, p.fbos, 0)
         GLES20.glDeleteTextures(p.textures.size, p.textures, 0)
         p.writeFences.filter { it != 0L }.forEach(GLES30::glDeleteSync)
-    }
+    } }
 
     /** The camera delivered a frame (on the ingest thread). Never waits on a consumer. */
     private fun ingest() {
@@ -255,7 +255,7 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
         // (the turn goes in the catalog; the sent picture is never mirrored).
         val tm = CameraTransform.raw(texMatrix)
         val ns = st.timestamp
-        onFrame?.invoke()
+        onFrame?.invoke(ns)
         fan.frame(frameNo++, ns, { pool, slot, readFences ->
             val p = pools.getValue(pool)
             readFences.forEach(::waitOn)                          // correction 1: no rewrite while a reader reads
@@ -274,8 +274,8 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
      * destroyed its EGL surface; only then may the caller release the codec. False when the pool cannot cover it or
      * its EGL surface cannot be made: the caller keeps the present path for it.
      */
-    fun addStream(name: String, pool: String, depth: Int, surface: Surface, w: Int, h: Int, fps: Int? = null,
-                  onReleased: () -> Unit = {}): Boolean {
+    override fun addStream(name: String, pool: String, depth: Int, surface: Surface, w: Int, h: Int, fps: Int?,
+                           onReleased: () -> Unit): Boolean {
         val textures = pools[pool]?.textures ?: return false
         var ctx: EGLContext = EGL14.EGL_NO_CONTEXT
         var egl: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -312,15 +312,15 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
     }
 
     /** The preview surface went, or an encoder is being replaced: its thread ends; the others go on. */
-    fun removeStream(name: String) = fan.remove(name)
+    override fun removeStream(name: String): Boolean = fan.remove(name)
 
-    fun ingestSkips(pool: String): Long? = pools[pool]?.queues?.ingestSkips()
-    fun counts(name: String): FrameQueues.Counts? = pools.values.firstNotNullOfOrNull { it.queues.counts(name) }
-    fun maxDrawMs(name: String): Long? = fan.maxDrawMs(name)
-    fun paceCounts(name: String): Triple<Long, Long, Long>? = fan.paceCounts(name)
+    override fun ingestSkips(pool: String): Long? = pools[pool]?.queues?.ingestSkips()
+    override fun counts(name: String): FrameQueues.Counts? = pools.values.firstNotNullOfOrNull { it.queues.counts(name) }
+    override fun maxDrawMs(name: String): Long? = fan.maxDrawMs(name)
+    override fun paceCounts(name: String): Triple<Long, Long, Long>? = fan.paceCounts(name)
 
     /** Streams first (each tears down on its own thread), then ingest, then the root context. */
-    fun release() {
+    override fun release() {
         if (released) return
         released = true
         fan.stopAll()
