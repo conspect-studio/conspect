@@ -100,6 +100,12 @@ class MoqProbeInstrumentedTest {
             val switches = ArrayList<String>()
             var lastSilent = player.audioSilentMs; var lastGaps = player.audioSilentGaps
             fun window(renewal: Int, faults: List<String>, expectGap: Boolean) {
+                // Silence between the previous window's end and this one's start is not this renewal's: run
+                // 51873903508 charged the recovery after window 3's deliberate failure (3 redials, re-priming during
+                // the wait for Live) to window 4 (267 ms in 11 gaps, splice 0, stall 0: all before m0). Reported
+                // apart, and only allowed right after the failure window.
+                val betweenMs = player.audioSilentMs - lastSilent; val betweenGaps = player.audioSilentGaps - lastGaps
+                lastSilent = player.audioSilentMs; lastGaps = player.audioSilentGaps
                 leases.faults.clear(); leases.faults.addAll(faults)
                 val target = player.renewalCount + 1
                 val failures0 = player.renewalFailures
@@ -113,11 +119,13 @@ class MoqProbeInstrumentedTest {
                 lastSilent = player.audioSilentMs; lastGaps = player.audioSilentGaps
                 val line = "n=$renewal,faults=${faults.joinToString("+").ifEmpty { "none" }},renewed=${player.renewalCount >= target}," +
                     "failed=${player.renewalFailures > failures0},silent_ms=$silent,silent_gaps=$gaps," +
-                    "redials=${states.count { it.startsWith("Reconnecting") } - reconnects0}," +
+                    "redials=${states.count { it.startsWith("Reconnecting") } - reconnects0},before_window_ms=$betweenMs,before_window_gaps=$betweenGaps," +
                     studio.conspect.cast.tv.live.media.splitGaps(player.audioRecentGaps(), player.switchTimes.toList(), m0, System.nanoTime() / 1_000_000)
                         .let { (sm, sn, tm, tn) -> "splice_gap_ms=$sm,splice_gaps=$sn,stall_gap_ms=$tm,stall_gaps=$tn," } +
                     player.renewalReport()
                 switches += line; report("moq_renew_switch", line)
+                // Only the recovery from window 3's forced failure may be heard between windows.
+                check(betweenGaps == 0 || renewal == 4) { "audible gap between renewal windows: $line" }
                 if (expectGap) {
                     check(player.renewalFailures > failures0) { "renewal failure not counted: $line" }
                 } else {
