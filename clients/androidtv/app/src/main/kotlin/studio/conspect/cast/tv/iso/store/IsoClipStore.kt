@@ -198,6 +198,18 @@ class IsoClipStore(
     fun export(id: String, destination: OutputStream): Long =
         playbackFile(id).inputStream().use { it.copyTo(destination) }
 
+    /**
+     * The bytes of a take that failed our own check ("needs repair"), never lost (lead, run 51873903508): its size,
+     * or null when there is none. Kept under its quarantine name; never offered for playback in the app.
+     */
+    fun needsRepairBytes(id: String): Long? = File(directory(id), INCOMPLETE).takeIf { it.regular() }?.length()
+
+    /** Copies a "needs repair" take exactly as recorded, for a repair tool elsewhere. The caller closes [destination]. */
+    fun exportNeedsRepair(id: String, destination: OutputStream): Long {
+        val file = File(directory(id), INCOMPLETE).takeIf { it.regular() && it.length() > 0 } ?: throw IOException("No raw take")
+        return file.inputStream().use { it.copyTo(destination) }
+    }
+
     /** Never delete a pending recorder output. */
     fun delete(id: String): Boolean {
         val dir = directory(id)

@@ -256,5 +256,9 @@ class LiveServiceBackgroundTest {
         val clip = takes.filter { it.name.endsWith("-complete.mp4") }.maxByOrNull { it.lastModified() }
         report("moq_combined_iso", clip?.let { "path=no_backup/iso-clips/${it.parentFile?.name}/${it.name},bytes=${it.length()}" }
             ?: "none:${takes.joinToString("+") { it.name }}")
+        // A take that failed the check is kept as recorded: the host pulls it as evidence (lead, run 51873903508).
+        takes.filter { it.name == "incomplete.mp4" && it.length() > 0 }.maxByOrNull { it.lastModified() }?.let {
+            report("moq_combined_iso_raw", "path=no_backup/iso-clips/${it.parentFile?.name}/${it.name},bytes=${it.length()}")
+        }
     }
 }

@@ -27,7 +27,7 @@ internal data class OffScreenFacts(
 /** Transitions that get their own alert. */
 internal enum class OffScreenEvent {
     LEFT_WHILE_LIVE, NOT_SENDING, RESTORED, MIC_TAKEN, MIC_BACK, CAMERA_BACK,
-    OPERATOR_ENDED, TAKEN_OVER, STORAGE_FULL, QUALITY_LOWERED,
+    OPERATOR_ENDED, TAKEN_OVER, STORAGE_FULL, QUALITY_LOWERED, ISO_STALLED,
 }
 
 internal enum class Priority { LOW, DEFAULT, HIGH }
@@ -72,6 +72,7 @@ internal object NotificationModel {
         OffScreenEvent.OPERATOR_ENDED -> Line("live_alert_operator_ended", "live_alert_open_to_go_live", Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.TAKEN_OVER -> Line("live_alert_taken_over", "live_alert_open_to_go_live", Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.STORAGE_FULL -> Line("live_alert_storage_full", "live_alert_storage_full_text", Priority.HIGH, Cue.HAPTIC)
+        OffScreenEvent.ISO_STALLED -> Line("live_alert_iso_stalled", "live_alert_iso_stalled_text", Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.QUALITY_LOWERED -> Line("live_alert_quality_lowered", "live_alert_quality_lowered_text", Priority.LOW, Cue.NONE)
     }
 

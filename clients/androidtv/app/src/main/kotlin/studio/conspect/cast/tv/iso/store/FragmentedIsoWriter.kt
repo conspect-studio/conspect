@@ -104,6 +104,8 @@ internal class FragmentedIsoWriter(
     fun close() {
         if (closed) return
         try { writeFragment(nextUs = { null }) } finally { closed = true; out.close() }
+        // The real span into mvhd/tkhd/mdhd/mehd: Android's MediaExtractor gives no duration without it.
+        IsoFragments.patchDurations(file)
     }
 
     /** Abandon (disk full, fault): what is already fsynced stays; the open fragment is dropped. */
@@ -199,7 +201,10 @@ internal class FragmentedIsoWriter(
             writeInt(tracks.size + 1)
         })
         tracks.forEachIndexed { i, t -> write(trak(i + 1, t)) }
-        write(box(fourcc("mvex")) { tracks.indices.forEach { i ->
+        write(box(fourcc("mvex")) {
+            // mehd: the whole span, patched in place at close / recovery (IsoFragments.patchDurations).
+            write(full(fourcc("mehd"), 1, 0) { writeLong(0) })
+            tracks.indices.forEach { i ->
             write(full(fourcc("trex"), 0, 0) { writeInt(i + 1); writeInt(1); writeInt(0); writeInt(0); writeInt(0) })
         } })
         // Capture start on the session clock: lines the ISO up with the live recording at the studio.

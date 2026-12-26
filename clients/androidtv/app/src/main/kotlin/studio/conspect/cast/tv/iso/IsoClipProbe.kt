@@ -44,6 +44,34 @@ internal fun completeIsoContainer(channel: FileChannel): Boolean {
     return hasIndex && hasMedia
 }
 
+/**
+ * What MediaExtractor will report as each track's duration, read from the file's own headers (pure, JVM-testable).
+ * Run 51873903508: the fragmented live ISO was written with "unknown" (0) durations, MediaExtractor reported 0,
+ * [assessIso] rejected every take, and the store quarantined it. A fragmented movie must carry real spans in mdhd.
+ * Null when the file is not a fragmented movie (plain MP4 is judged by MediaExtractor alone).
+ */
+internal fun fragmentedHeaderSpansUs(channel: FileChannel): Map<Int, Long>? {
+    val layout = studio.conspect.cast.tv.iso.store.IsoFragments.scan(channel)
+    if (!layout.fragmented) return null
+    val d = studio.conspect.cast.tv.iso.store.IsoFragments.durations(channel, layout) ?: return null
+    val ts = d.tracks.associate { it.id to it.timescale }
+    return d.tracks.associate { t ->
+        val b = java.nio.ByteBuffer.allocate(if (t.mdhdV1) 8 else 4)
+        var at = t.mdhdDurationAt
+        while (b.hasRemaining()) { if (channel.read(b, at) <= 0) break; at = t.mdhdDurationAt + b.position() }
+        b.flip()
+        val ticks = if (t.mdhdV1) b.long else (b.int.toLong() and 0xffffffffL)
+        t.id to ticks * 1_000_000L / (ts[t.id] ?: 1L)
+    }
+}
+
+/** A fragmented take is publishable only when every track has a real span in its header and in its fragments. */
+internal fun fragmentedSpansOk(channel: FileChannel): Boolean {
+    val header = fragmentedHeaderSpansUs(channel) ?: return true
+    val frags = studio.conspect.cast.tv.iso.store.IsoFragments.durations(channel)?.trackUs() ?: return false
+    return header.isNotEmpty() && header.all { (id, us) -> us > 0 && (frags[id] ?: 0) > 0 }
+}
+
 internal data class IsoTrack(
     val mime: String,
     val durationUs: Long,
@@ -76,7 +104,8 @@ internal object IsoClipProbe {
     fun inspectForPublication(file: File, microphone: Boolean): IsoClipInfo? {
         return try {
             file.inputStream().use { input ->
-                if (!completeIsoContainer(input.channel)) return null
+                if (!completeIsoContainer(input.channel)) return reject("boxes")
+                if (!fragmentedSpansOk(input.channel)) return reject("spans")
                 val extractor = MediaExtractor()
                 try {
                     // Only a local descriptor is accepted. Never interpret a filename as a URL.
@@ -84,9 +113,9 @@ internal object IsoClipProbe {
                         extractor.setDataSource(input.fd)
                     } catch (_: IOException) {
                         // MediaExtractor also reports unsupported or malformed containers this way.
-                        return null
+                        return reject("extractor_open")
                     }
-                    if (extractor.trackCount != (if (microphone) 2 else 1)) return null
+                    if (extractor.trackCount != (if (microphone) 2 else 1)) return reject("tracks=${extractor.trackCount}")
                     val sample = ByteBuffer.allocateDirect(4 * 1024 * 1024)
                     val tracks = List(extractor.trackCount) { index ->
                         val format = extractor.getTrackFormat(index)
@@ -104,14 +133,21 @@ internal object IsoClipProbe {
                             if (video) format.getInteger(MediaFormat.KEY_WIDTH) else 0,
                             if (video) format.getInteger(MediaFormat.KEY_HEIGHT) else 0)
                     }
-                    assessIso(tracks, microphone)
+                    assessIso(tracks, microphone) ?: reject("assess " + tracks.joinToString(";") {
+                        "${it.mime},dur=${it.durationUs},sample=${it.hasSample},${it.width}x${it.height}" })
                 } finally {
                     extractor.release()
                 }
             }
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
             // An interrupted take can have missing metadata or corrupt samples. Never publish it as ready.
-            null
+            reject("runtime ${e.javaClass.simpleName}")
         }
+    }
+
+    /** Why a take was quarantined, for the logs (no paths, no ids). */
+    private fun reject(why: String): IsoClipInfo? {
+        runCatching { android.util.Log.w("IsoClipProbe", "reject reason=$why") }
+        return null
     }
 }

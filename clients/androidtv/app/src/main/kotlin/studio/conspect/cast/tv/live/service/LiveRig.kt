@@ -89,10 +89,25 @@ internal class LiveRig(
         fun close(clean: Boolean)
         val framesDropped: Long
         val bytes: Long
+        /** The take's size on disk now (what [isoRecording] is judged by). */
+        val fileBytes: Long get() = bytes
     }
     @Volatile private var iso: IsoTake? = null
     /** The ISO is recording now (REC on the screen). */
-    val isoRecording: Boolean get() = iso != null
+    val isoRecording: Boolean get() = iso != null && growth?.stalled != true
+    private var growth: IsoGrowth? = null
+    /** Called on the rig thread once when the ISO stops growing on disk; the service alerts audibly. */
+    @Volatile var onIsoStalled: (() -> Unit)? = null
+    private fun watchIso() {
+        val take = iso ?: return
+        val g = growth ?: return
+        if (g.sample(nowMs(), take.fileBytes)) {
+            isoProblem = "The ISO is not writing to storage"
+            android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes}")
+            onIsoStalled?.invoke(); onChanged()
+        } else if (!g.stalled && isoProblem == "The ISO is not writing to storage") { isoProblem = null; onChanged() }
+        h.postDelayed(::watchIso, 1_000)
+    }
     /** Why the ISO could not start or stopped early, in plain words, or null. */
     @Volatile var isoProblem: String? = null
         private set
@@ -342,7 +357,7 @@ internal class LiveRig(
         val stamp: (Long) -> Long? = { ns -> track.stamp(clk.toUs(ns, domain)) }
         factory.open(microphone, isoCfg, stamp, { take ->
             h.post {
-                if (take != null && running) { iso = take; isoProblem = null }
+                if (take != null && running) { iso = take; isoProblem = null; growth = IsoGrowth(nowMs()); h.postDelayed(::watchIso, 1_000) }
                 else take?.let { t -> Thread { t.close(clean = false) }.start() }
                 then(); onChanged()
             }

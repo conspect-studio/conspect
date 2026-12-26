@@ -56,6 +56,7 @@ internal class RigIso(private val context: Context, private val cameraId: String
         override fun pcm(block: ShortArray, us: Long) = rec.pushPcm(block, us)
         override val framesDropped: Long get() = rec.framesDropped
         override val bytes: Long get() = rec.bytes
+        override val fileBytes: Long get() = rec.fileBytes
         override fun close(clean: Boolean) {
             val ok = rec.finish()
             val done = CountDownLatch(1)

@@ -601,7 +601,7 @@ def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
 def leg_logcat(device, name: str, logs: Path) -> list[str]:
     """This leg's logcat since its own `logcat -c`: crashes, activity manager and our tags. Returns FATAL lines."""
     text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', 'AndroidRuntime:E', 'ActivityManager:I', 'ActivityTaskManager:I',
-                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveScreen:I', 'TestRunner:I', '*:S',
+                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveScreen:I', 'TestRunner:I', '*:S',
                       timeout=60).stdout.decode('utf-8', 'replace')
     (logs / f'logcat-{name}.log').write_text(redact(text))
     foreign: list[str] = []
@@ -1018,6 +1018,21 @@ def iso_kill_verdict(recovered: list[dict], iso: dict | None, recorded_s: float)
     return bad
 
 
+def pull_raw_iso(device, match, logs: Path, name: str):
+    """A take that failed the app's check is kept as recorded: copy it into the uploaded logs (lead: upload the raw
+    ISO on failure) so the cause can be read from the bytes. Evidence only; never fails the round by itself."""
+    if not match or '..' in match.group(1):
+        return None
+    try:
+        data = device.checked('exec-out', 'run-as', es.APP_ID, 'cat', match.group(1), timeout=120)
+    except Exception as exc:  # noqa: BLE001 - evidence only
+        print(f'raw ISO pull failed: {type(exc).__name__}', file=sys.stderr)
+        return None
+    (logs / name).write_bytes(data)
+    print(f'raw ISO kept: {name} bytes={len(data)}', file=sys.stderr)
+    return len(data)
+
+
 def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -> dict:
     """#1070 (lead): an abrupt end may lose a few seconds of the ISO, never the take. Live with the rig ISO from the
     lab (a normal app process: an instrumented one is force-stopped on death), SIGKILL about ISO_KILL_AFTER_S into
@@ -1056,6 +1071,8 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -
     recovered = [dict(status=m[1], bytes=int(m[2]), path=m[3]) for m in
                  re.finditer(r'op=recover clip status=(\w+) bytes=(\d+) path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log)]
     op('stop')
+    pull_raw_iso(device, re.search(r'op=recover needs_repair bytes=\d+ path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log), logs,
+                 'iso-kill-raw.mp4')
     iso = None
     if recovered and '..' not in recovered[0]['path']:
         data = device.checked('exec-out', 'run-as', es.APP_ID, 'cat', recovered[0]['path'], timeout=120)
@@ -1492,6 +1509,7 @@ def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Pa
             iso_result = dict(error=str(exc), gaps_over_100ms=None)
             iso_result['regressions'] = 'strict decode failed'
         iso_result['bytes'] = len(data)
+    pull_raw_iso(device, re.search(r'moq_combined_iso_raw=path=([A-Za-z0-9_./-]+\.mp4)', out), logs, 'combined-iso-raw.mp4')
     recv = receiver_seconds(receiver.text())
     rows = event_gaps(recv, [d for d in done if d['event'] == 'network-off'], window_s=60) if recv else None
     v = combined_verdict(out, done, iso_result, rows)

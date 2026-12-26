@@ -281,6 +281,8 @@ class LiveService : Service() {
             is LiveEffect.StartMedia -> {
                 everSent = false; startedWallMs = fx.intent.startedAtMs
                 if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
+                // Audible on screen or off: a recording that stopped reaching storage is never silent (lead).
+                (rig as? LiveRig)?.onIsoStalled = { main.post { post(listOf(OffScreenEvent.ISO_STALLED)) } }
                 rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor()
             }
             LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork() }

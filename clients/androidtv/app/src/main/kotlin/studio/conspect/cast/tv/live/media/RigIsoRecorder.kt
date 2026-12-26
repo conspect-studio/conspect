@@ -84,6 +84,8 @@ internal class RigIsoRecorder(
     /** Samples dropped because the file thread fell more than [MAX_QUEUED] bytes behind (a stalled disk). */
     @Volatile var fileDrops = 0L
         private set
+    /** The file's length on disk (grows by one fragment a second while recording). */
+    val fileBytes: Long get() = file.length()
     /** Fragments written and fsynced. */
     @Volatile var fragments = 0
         private set

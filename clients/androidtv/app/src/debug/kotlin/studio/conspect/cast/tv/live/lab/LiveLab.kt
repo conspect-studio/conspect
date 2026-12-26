@@ -121,10 +121,14 @@ class LiveLabActivity : Activity() {
             // The ISO kill round (#1070, lead: an abrupt end loses seconds, not the take): after a SIGKILL mid-take, the
             // library's first use runs recovery; report each take by status name and size (no ids beyond the path).
             "recover" -> studio.conspect.cast.tv.iso.IsoController.get(this).library({ st ->
-                st.list().map { c -> c to runCatching { st.playbackFile(c.id) }.getOrNull() }
+                st.list().map { c -> c to runCatching { st.playbackFile(c.id) }.getOrNull() } to
+                    st.incompleteIds().map { id -> id to st.needsRepairBytes(id) }
             }) { r ->
-                val clips = r.getOrNull().orEmpty()
+                val clips = r.getOrNull()?.first.orEmpty()
                 val root = noBackupFilesDir.canonicalPath
+                // Takes that failed the check: kept, and the harness pulls them as evidence (lead).
+                for ((id, bytes) in r.getOrNull()?.second.orEmpty())
+                    Log.i(TAG, "op=recover needs_repair bytes=$bytes path=no_backup/iso-clips/$id/incomplete.mp4")
                 for ((c, f) in clips) {
                     val rel = f?.canonicalPath?.takeIf { it.startsWith("$root/") }?.removePrefix("$root/")
                     Log.i(TAG, "op=recover clip status=${c.status} bytes=${c.bytes} path=no_backup/$rel")
