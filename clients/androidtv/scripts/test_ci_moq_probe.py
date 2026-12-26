@@ -1203,3 +1203,34 @@ class IsoSoundHoleTest(unittest.TestCase):
         self.assertEqual([], mp.iso_sound_holes(dict(audio_gap_count=1, max_audio_gap_us_ceil=6917, leading_audio_gap_us_ceil=6917)))
         self.assertEqual([], mp.iso_sound_holes(dict(audio_gap_count=None, max_audio_gap_us_ceil=None)))
         self.assertEqual([], mp.iso_sound_holes(dict(audio_gap_count=2, max_audio_gap_us_ceil=21333, leading_audio_gap_us_ceil=0)))
+
+
+class PromiseTest(unittest.TestCase):
+    """Lead: every startForegroundService start keeps the promise; nothing captured; the screen says what is missing."""
+    LIVE_NOTE = f'  NotificationRecord(0x1: pkg={mp.es.APP_ID} user=UserHandle{{0}} id=1070 tag=null importance=2'
+
+    def test_a_broken_promise_is_a_crash(self):
+        log = ('E AndroidRuntime: android.app.RemoteServiceException$ForegroundServiceDidNotStartInTimeException: '
+               'Context.startForegroundService() did not then call Service.startForeground()\n')
+        r = mp.promise_check(None, log, '')
+        self.assertEqual(1, len(r['crash']))
+        self.assertTrue(mp.promise_check(None, '', self.LIVE_NOTE)['live_notification'])
+        self.assertFalse(mp.promise_check(None, '', self.LIVE_NOTE.replace('id=1070', 'id=1072'))['live_notification'])
+
+    def ok(self, **kw):
+        base = dict(crash=[], live_notification=False, captured=False)
+        return dict(base, **kw)
+
+    def test_a_clean_round_passes_and_each_fault_is_named(self):
+        r = {'bad-start': self.ok(), 'resume-empty': self.ok(),
+             'revoked-early-tap': self.ok(activity=mp.LIVE_ACTIVITY, says=dict(chip='Not live', picture='Camera permission off', banner='-')),
+             'revoked-late-tap': self.ok(activity=mp.LIVE_ACTIVITY, says=dict(chip='Not live', banner='Broadcast ended 6 min ago')),
+             'missing_acks': []}
+        self.assertEqual([], mp.promise_problems(r))
+        r['resume-empty'] = self.ok(crash=['ForegroundServiceDidNotStartInTimeException'], live_notification=True)
+        r['revoked-early-tap'] = dict(r['revoked-early-tap'], captured=True, says={})
+        bad = ' | '.join(mp.promise_problems(r))
+        for want in ('resume-empty: crash', 'resume-empty: a live notification', 'revoked-early-tap: camera or mic opened',
+                     'revoked-early-tap: the screen does not say'):
+            self.assertIn(want, bad)
+        self.assertEqual([], mp.promise_problems({'skipped': 'x'}))

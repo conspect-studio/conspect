@@ -147,6 +147,7 @@
     <string name="live_stop_ask_title">Stop live now?</string>
     <string name="live_stop_ask_text_iso">Recording continues.</string>
     <string name="live_stop_ask_text">Nothing more is sent.</string>
+    <string name="live_not_started_title">Not live · nothing was sent</string>
     <string name="live_interrupted_late_title">Broadcast interrupted %1$d min ago</string>
     <string name="live_interrupted_late_text">Tap to open the preview. Go live is one tap from there.</string>
     <string name="live_keeps_broadcasting">Conspect keeps broadcasting when you leave the app or lock the phone. Only Stop ends it.</string>

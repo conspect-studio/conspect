@@ -75,36 +75,47 @@ open class ShellActivity : Activity() {
         }
         if (i?.action != studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP) return
         i.action = null
-        // No rig in this process (the kill took the connected session with it): resuming would show a broadcast that
-        // cannot send. Open the live screen for the same studio instead; it asks to connect again. The persisted
-        // intent stays, so the window still counts from the original time.
         val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
             studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load()
-        val svc = Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
-            .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP)
+        fun openLive() = startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept?.engineId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept?.objectId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept?.destination))
+        // Nothing stored (already stopped, or cleared): nothing to resume and no service to start (lead: a
+        // startForegroundService the service then cannot keep is a process kill).
+        if (kept == null) return
         // Too late to resume (run 9e82f26c, late-tap: the service decided "open the preview" but only an activity can,
-        // and none did; the lab's screen stayed on top). This visible activity opens the live screen itself, with
-        // the ending recorded first so the screen says the broadcast ENDED; the service still gets the tap to
-        // cancel the alert and clear the intent.
-        if (kept != null && studio.conspect.cast.tv.live.service.LiveController.resumeExpired(kept, System.currentTimeMillis())) {
+        // and none did). This visible activity opens the live screen itself, with the ending recorded first so the
+        // screen says the broadcast ENDED. Nothing is captured, so no foreground service (lead: no camera/mic
+        // indicator, no live notification): a plain start only cancels the alert and clears the intent.
+        if (studio.conspect.cast.tv.live.service.LiveController.resumeExpired(kept, System.currentTimeMillis())) {
             studio.conspect.cast.tv.live.service.OutcomeStore(studio.conspect.cast.tv.live.service.LiveService.outcomeFile(this))
                 .record(studio.conspect.cast.tv.live.service.OutcomeRecord(studio.conspect.cast.tv.live.service.Outcome.INTERRUPTED,
                     kept.startedAtMs, kept.aliveAtMs, everSent = kept.sent))
-            startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
-                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
-                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
-                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination))
-            runCatching { if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc) }
+            openLive()
+            runCatching { startService(Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
+                .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_LATE_TAP)) }
             return
         }
-        if (kept != null && studio.conspect.cast.tv.live.service.LiveService.rigFactory == null &&
+        // A permission turned off since the broadcast (revoking kills the process; then the alert, then this tap):
+        // the live screen says what is missing and offers the fix; no foreground start that would be refused.
+        val camOk = !kept.camera || checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val micOk = !kept.mic || checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!camOk || !micOk) {
+            android.util.Log.i("LiveService", "resume not started: ${if (!camOk) "camera" else "microphone"} permission off")
+            openLive()
+            return
+        }
+        // No rig in this process (the kill took the connected session with it): resuming would show a broadcast that
+        // cannot send. Open the live screen for the same studio instead; it asks to connect again. The persisted
+        // intent stays, so the window still counts from the original time.
+        if (studio.conspect.cast.tv.live.service.LiveService.rigFactory == null &&
             !studio.conspect.cast.tv.live.service.LiveConnection.installFor(kept.engineId, kept.objectId)) {
-            startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
-                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
-                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
-                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination))
+            openLive()
             return
         }
+        val svc = Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
+            .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP)
         runCatching { if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc) }
     }
 

@@ -142,6 +142,19 @@ class LiveLabActivity : Activity() {
                 }
                 Log.i(TAG, "op=recover clips=${clips.size} ok=${r.isSuccess}")
             }
+            // Lead (foreground promise): starts the service can no longer keep with capture types. Each must keep the
+            // promise and stop: no crash, nothing captured, no live notification.
+            "bad-start" -> {
+                val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START).putExtra(LiveService.EXTRA_INTENT, "{bad")
+                if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+                Log.i(TAG, "op=bad-start")
+            }
+            "resume-empty" -> {
+                LiveIntentStore(LiveService.intentFile(this)).clear()
+                val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_RESUME_TAP)
+                if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+                Log.i(TAG, "op=resume-empty")
+            }
             "status" -> Log.i(TAG, "op=status intent=${if (LiveIntentStore(LiveService.intentFile(this)).load() != null) "present" else "absent"}")
             "stop" -> {
                 startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_STOP_CONFIRMED))

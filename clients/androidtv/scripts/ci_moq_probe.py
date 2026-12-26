@@ -1335,6 +1335,99 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
     return shots
 
 
+PROMISE_CRASH = re.compile(r'ForegroundServiceDidNotStartInTime|did not then call Service\.startForeground|'
+                           r'FATAL EXCEPTION|ANR in ' + re.escape(es.APP_ID))
+
+
+def promise_check(sh, log: str, notifications: str) -> dict:
+    """Pure over a step's logcat and `dumpsys notification` of the app: crashed (the foreground promise broken, or
+    any fatal), whether a live (ongoing, id 1070) notification is up, and whether camera or mic was opened."""
+    crash = [l.strip()[:200] for l in log.splitlines() if PROMISE_CRASH.search(l)]
+    live_up = bool(re.search(r'NotificationRecord\([^)]*pkg=' + re.escape(es.APP_ID) + r'[^)]*id=1070\b', notifications))
+    captured = bool(re.search(r'rig source video=|LiveCamera\s*: (?:capture |encoder |rate )', log))
+    return dict(crash=crash, live_notification=live_up, captured=captured,
+                not_started=(re.search(r'LiveService\s*: (?:not started|resume not started): ([^\r\n]*)', log) or [None, None])[1])
+
+
+def promise_round(device, fingerprint, receiver, sleep=time.sleep) -> dict:
+    """Lead (foreground promise, by source reading): every startForegroundService start must reach startForeground,
+    or Android kills the process. Steps: a bad start extra; a resume tap with nothing stored; camera revoked after a
+    broadcast then the early tap; then the late tap. Per step: no crash, nothing captured, no live notification; the
+    revoked-camera taps must show the live screen saying the camera permission is off."""
+    if receiver is None:
+        return {'skipped': 'needs the real receiver (the lab publishes through engine leases)'}
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    logs = lambda: device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveService:I', 'LiveLab:I', 'LiveCamera:I',
+                              'AndroidRuntime:E', 'ActivityManager:W', timeout=30).stdout.decode('utf-8', 'replace')
+    notes = lambda: sh('dumpsys', 'notification', '--noredact')
+    acks: list[str] = []
+    op = lambda name, *extra: lab_op(device, name, *extra, sleep=sleep) or acks.append(name)
+    steps = {}
+
+    def step(name, act, wait=8):
+        sh('logcat', '-c')
+        act()
+        sleep(wait)
+        r = promise_check(sh, logs(), notes())
+        r['pid_after'] = bool(sh('pidof', es.APP_ID).strip())
+        steps[name] = r
+        return r
+    sh('am', 'force-stop', es.APP_ID); sh('cmd', 'notification', 'cancel_all', es.APP_ID)
+    step('bad-start', lambda: op('bad-start'))
+    step('resume-empty', lambda: op('resume-empty'))
+    # A broadcast, then the camera revoked (Android kills the process), the watchdog alert, then the taps.
+    op('start', '--es', 'receiver', receiver.base(), '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token,
+       '--es', 'pin', fingerprint)
+    sleep(LIVE_WAIT_S)
+    sh('input', 'keyevent', 'KEYCODE_HOME')
+    sh('pm', 'revoke', es.APP_ID, 'android.permission.CAMERA')
+    sleep(ALERT_WAIT_S)
+    for name, age in (('revoked-early-tap', False), ('revoked-late-tap', True)):
+        if age:
+            op('age')
+        def tap():
+            via = tap_notification(sh, INTERRUPTED_TITLE, sleep)
+            steps.setdefault('_via', {})[name] = via
+            if via != 'notification':
+                sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)
+        r = step(name, tap, wait=6)
+        r['activity'] = resumed_activity(sh)
+        r['says'] = screen_says(device)
+        sh('input', 'keyevent', 'KEYCODE_HOME')
+    sh('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
+    op('stop')
+    sleep(3)
+    steps['missing_acks'] = acks
+    return steps
+
+
+def promise_problems(r: dict) -> list[str]:
+    """Pure: what the promise round found wrong."""
+    if not isinstance(r, dict) or 'skipped' in r:
+        return []
+    bad = []
+    for name in ('bad-start', 'resume-empty', 'revoked-early-tap', 'revoked-late-tap'):
+        s = r.get(name)
+        if not isinstance(s, dict):
+            bad.append(f'promise {name}: not run'); continue
+        if s.get('crash'):
+            bad.append(f"promise {name}: crash: {s['crash'][0]}")
+        if s.get('live_notification'):
+            bad.append(f'promise {name}: a live notification is up although nothing is live')
+        if s.get('captured'):
+            bad.append(f'promise {name}: camera or mic opened although nothing should start')
+    for name, want in (('revoked-early-tap', r'[Cc]amera permission off'), ('revoked-late-tap', r'[Ee]nded')):
+        s = r.get(name) or {}
+        if s.get('activity') != LIVE_ACTIVITY:
+            bad.append(f"promise {name}: resumed activity is {s.get('activity') or 'none'}, not the live screen")
+        says = s.get('says') or {}
+        if not re.search(want, says.get('banner', '') + ' ' + says.get('chip', '') + ' ' + says.get('picture', '')):
+            bad.append(f'promise {name}: the screen does not say /{want}/ ({says})')
+    if r.get('missing_acks'):
+        bad.append('promise: lab ops not acknowledged: ' + ', '.join(r['missing_acks']))
+    return bad
+
+
 def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
     sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
     sh('am', 'force-stop', es.APP_ID)
@@ -1770,6 +1863,8 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
               f" worst=+{w.get('at_s')}s:v{w.get('video')}/a{w.get('audio')} steady_after_s={row['steady_after_s']}"
               f"{' STILL SILENT' if row['still_silent_at_end'] else ''}", file=sys.stderr)
     verdict['process_kill'] = kill_and_check_resume_offer(device, fingerprint, receiver=receiver)
+    verdict['promise'] = promise_round(device, fingerprint, receiver)
+    print('foreground promise: ' + json.dumps(verdict['promise']), file=sys.stderr)
     for mode, r in verdict['process_kill'].items():
         print(f'process kill {mode}: ' + (' '.join(f'{k}={v}' for k, v in r.items() if k != 'am_lines')
                                           if isinstance(r, dict) else str(r)), file=sys.stderr)
@@ -1781,6 +1876,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         print('delivery (outside the network cut, received = decoded at the receiver, not heard): ' +
               ' '.join(f'{k}={v}' for k, v in d.items()), file=sys.stderr)
     kill_bad = require_kill(verdict['process_kill'])
+    kill_bad += promise_problems(verdict['promise'])
     kill_bad += [p for p in (clock_problem(e) for e in done) if p]
     kill_bad += [f"{r['event']}: " + (r['why'] if r.get('why') else f"live screen left Sending after {r['ms']} ms (max {STATE_CHANGE_MAX_MS})")
                  for r in verdict['state_change'] if not r['ok']]

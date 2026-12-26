@@ -44,6 +44,8 @@ class LiveService : Service() {
         const val ACTION_STOP_ISO = "studio.conspect.cast.tv.live.STOP_ISO"
         const val ACTION_DISMISSED = "studio.conspect.cast.tv.live.DISMISSED"
         const val ACTION_RESUME_TAP = "studio.conspect.cast.tv.live.RESUME"
+        /** A tap past the resume window, from the visible activity by plain startService: no foreground promise. */
+        const val ACTION_LATE_TAP = "studio.conspect.cast.tv.live.LATE_TAP"
         /** Sign in (session lost, refresh refused), then straight back to live with the same destination. */
         const val ACTION_SIGN_IN_RESUME = "studio.conspect.cast.tv.live.SIGN_IN_RESUME"
         const val EXTRA_INTENT = "live_intent"
@@ -180,13 +182,26 @@ class LiveService : Service() {
             return START_NOT_STICKY
         }
         when (intent.action) {
-            ACTION_START -> intent.getStringExtra(EXTRA_INTENT)?.let(LiveIntent::parse)?.let {
-                // startForeground first: within 5 s of startForegroundService, and before camera/mic open.
-                if (foreground(it)) apply(controller.on(LiveEvent.UserStart(it, SystemClock.elapsedRealtime())))
+            // Both come from startForegroundService: startForeground is called on EVERY path, first (lead: a stop before
+            // it is ForegroundServiceDidNotStartInTime, a process kill), and before camera/mic open.
+            ACTION_START -> intent.getStringExtra(EXTRA_INTENT)?.let(LiveIntent::parse).let { parsed ->
+                if (promise(parsed)) apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
             }
-            ACTION_RESUME_TAP -> store.load()?.let {
-                if (!foreground(it)) return@let
-                if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(it, ExitKind.OTHER))
+            ACTION_RESUME_TAP -> store.load().let { kept ->
+                // A tap past the resume window captures nothing: no capture types, no live notification (lead).
+                if (kept != null && LiveController.resumeExpired(kept, System.currentTimeMillis())) {
+                    keepPromiseAndStop(null)
+                    if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
+                    apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
+                    return@let
+                }
+                if (!promise(kept)) return@let
+                if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(checkNotNull(kept), ExitKind.OTHER))
+                apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
+            }
+            // The late tap from the visible activity (plain startService: nothing to promise): cancel and clear only.
+            ACTION_LATE_TAP -> store.load()?.let { kept ->
+                if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
                 apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
             }
             ACTION_TOGGLE_MUTE -> apply(controller.on(LiveEvent.ToggleMute))
@@ -254,9 +269,46 @@ class LiveService : Service() {
      * False when Android refuses the foreground start (a permission revoked since the readiness check, or a start
      * that was not from a visible app). Nothing is captured then; the activity shows the readiness check again.
      */
-    private fun foreground(i: LiveIntent): Boolean = try { foregroundOrThrow(i); true } catch (e: RuntimeException) {
-        android.util.Log.w("LiveService", "foreground start refused: ${e.javaClass.simpleName}")
-        false
+    /**
+     * Keeps the startForegroundService promise for [i] (null: nothing stored, or a bad start). True: in the
+     * foreground with the broadcast's types, go on. False: the promise was kept without capture types and the service
+     * is stopping, with the reason shown to the person (ForegroundPlan). Never leaves the promise unkept.
+     */
+    private fun promise(i: LiveIntent?): Boolean {
+        val plan = ForegroundPlan.of(i, granted(android.Manifest.permission.CAMERA), granted(android.Manifest.permission.RECORD_AUDIO))
+        if (plan is ForegroundPlan.PromiseOnly) { keepPromiseAndStop(plan.why); return false }
+        return try { foregroundOrThrow(checkNotNull(i)); true } catch (e: RuntimeException) {
+            // Still refused (a type the system will not grant now): keep the promise untyped, then stop and say why.
+            android.util.Log.w("LiveService", "foreground start refused: ${e.javaClass.simpleName}")
+            keepPromiseAndStop("Android refused to start the broadcast · open Conspect and try again")
+            false
+        }
+    }
+
+    private fun granted(p: String) = checkSelfPermission(p) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /**
+     * startForeground with no capture type (mediaPlayback: declared, no runtime prerequisite on Android 14+), then
+     * straight out of the foreground, the notification removed. [why] non-null: a quiet note for the person.
+     * Nothing is captured and the live notification never stays.
+     */
+    private fun keepPromiseAndStop(why: String?) {
+        // Already live (a stray start into a running broadcast): the promise is kept by renewing the live
+        // foreground as it is; the broadcast is never taken out of the foreground by a bad start.
+        (controller.mode as? LiveMode.Running)?.let { r ->
+            runCatching { foregroundOrThrow(r.intent) }
+            android.util.Log.i("LiveService", "start ignored while live: ${why ?: "late tap"}")
+            return
+        }
+        val n = LiveNotifications.notStarted(this, why ?: "")
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(LiveNotifications.ID_EVENT, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            else startForeground(LiveNotifications.ID_EVENT, n)
+        }.onFailure { android.util.Log.w("LiveService", "promise start refused: ${it.javaClass.simpleName}") }
+        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
+        android.util.Log.i("LiveService", "not started: ${why ?: "late tap"}")
+        if (why != null) getSystemService(NotificationManager::class.java)
+            ?.notify(LiveNotifications.ID_EVENT, LiveNotifications.notStarted(this, why))
     }
 
     private fun foregroundOrThrow(i: LiveIntent) {

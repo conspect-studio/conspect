@@ -187,6 +187,14 @@ internal object LiveNotifications {
         return alert(context, context.getString(R.string.live_signin_lost_title), context.getString(R.string.live_signin_lost_text), tap)
     }
 
+    /** Why a start or resume did not happen (a permission off, nothing to resume): opens the app, names nothing. */
+    fun notStarted(context: Context, why: String): Notification =
+        builder(context, CHANNEL_QUIET).setSmallIcon(R.drawable.ic_cast_inline)
+            .setContentTitle(context.getString(R.string.live_not_started_title)).setContentText(why)
+            .setContentIntent(open(context, resume = false)).setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .build()
+
     private fun alert(context: Context, title: String, text: String, tap: PendingIntent, by: String? = null): Notification =
         builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
             .setOnlyAlertOnce(true) // a second poster (sticky restart, app start) updates silently
