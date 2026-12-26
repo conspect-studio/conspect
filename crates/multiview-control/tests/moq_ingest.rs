@@ -1169,12 +1169,15 @@ async fn an_ungranted_audio_track_is_refused() {
     assert_eq!(tracks.unwrap_err(), Refusal::UngrantedTrack);
 }
 
-/// The ticket never reaches a log line: every tracing event during a lease,
-/// a CONNECT, a reused-ticket refusal and a revoke is captured and searched.
-/// (`current_thread`: the capture subscriber is thread-local.)
-#[tokio::test(flavor = "current_thread")]
-async fn the_ticket_is_never_logged() {
-    #[derive(Clone, Default)]
+/// Every log line this test binary emits from the moment [`captured`] is
+/// first called: a process-wide subscriber, so events on every thread (the
+/// endpoint's, the hub's, other tests') are captured. A thread-local
+/// `set_default` is not enough: with tests running in parallel, a callsite
+/// first hit on a thread without a subscriber can stay cached as never
+/// interested, and a mutation that logs the ticket went unnoticed in 6 of
+/// 8 full-suite runs.
+fn captured() -> &'static Arc<Mutex<Vec<u8>>> {
+    #[derive(Clone)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -1185,18 +1188,29 @@ async fn the_ticket_is_never_logged() {
             Ok(())
         }
     }
-    let sink = Sink::default();
-    let writer = sink.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    // Tests on other threads (no subscriber) may have registered these
-    // callsites first as "never interested"; a scoped subscriber does not
-    // revisit that cache on its own, so this one would capture nothing.
-    tracing::callsite::rebuild_interest_cache();
+    static SINK: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+    SINK.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = Sink(Arc::clone(&buf));
+        // DEBUG, not TRACE: the transport's per-packet TRACE lines from
+        // every parallel test would grow this buffer by hundreds of MB.
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
+        tracing::callsite::rebuild_interest_cache();
+        buf
+    })
+}
+
+/// The ticket never reaches a log line: every tracing event during a lease,
+/// a CONNECT, a reused-ticket refusal and a revoke is captured and searched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ticket_is_never_logged() {
+    let sink = captured();
+    let from = sink.lock().unwrap().len();
 
     let door = door(DEFAULT_LIMITS).await;
     let body = lease(&door).await;
@@ -1213,8 +1227,11 @@ async fn the_ticket_is_never_logged() {
     );
     let _ = closed_code(&p).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
-    assert!(!logs.is_empty(), "events were captured");
+    let logs = String::from_utf8_lossy(&sink.lock().unwrap()[from..]).into_owned();
+    assert!(
+        logs.contains("moq ingest session up"),
+        "this test's own session events were captured"
+    );
     assert!(!logs.contains(&ticket), "ticket leaked into logs");
     assert!(!logs.contains(TOKEN), "source token leaked into logs");
 }
