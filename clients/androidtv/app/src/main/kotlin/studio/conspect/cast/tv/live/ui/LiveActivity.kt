@@ -140,7 +140,8 @@ class LiveActivity : Activity() {
     private val side: Boolean get() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     private fun sideWidthDp(): Int {
         val c = resources.configuration
-        return LiveLayout.sideWidthDp(c.screenWidthDp, c.screenHeightDp, (200 * c.fontScale.coerceAtMost(1.5f)).roundToInt())
+        // Large text needs a wider panel for whole labels (run 775f24d0, font 2.0); sideWidthDp caps it at 42 %.
+        return LiveLayout.sideWidthDp(c.screenWidthDp, c.screenHeightDp, (200 * c.fontScale.coerceAtMost(2f)).roundToInt())
     }
 
     /** The preview keeps the sent frame's aspect and is upright at every view size and display rotation. */
@@ -568,19 +569,22 @@ class LiveActivity : Activity() {
             val density = resources.displayMetrics.density
             val availH = if (slots.height > 0) (slots.height / density).toInt()
                 else resources.configuration.screenHeightDp - 140
-            val plan = LiveLayout.sidePlan(availH, sideWidthDp() - 16, s.buttons.size)
-            // Two columns: the label goes under its control on ONE line (a beside label would get ~20 dp). Run 775f24d0,
-            // font 2.0: two-line labels under 48 dp boxes were cut off and ran into the next row. The label's line
-            // height comes off the row first, and its text is shrunk to what is left.
-            val two = plan.cols == 2
-            val labelDp = if (two) (13f * resources.configuration.fontScale.coerceAtMost(2f) * 1.25f).toInt() else 0
-            val box = if (two) (plan.rowDp - labelDp - 8).coerceIn(LiveLayout.MIN_TARGET_DP, plan.boxDp) else plan.boxDp
-            val labelMaxPx = if (two) dp(plan.rowDp - box - 8).toFloat() / 1.25f else Float.MAX_VALUE
-            val sizes = LiveLayout.SlotSizes(box, box)
+            // One label line at the person's font (13 sp label): its real line height from the paint, in dp.
+            val lineDp = run {
+                val p = android.graphics.Paint().apply { textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics); isFakeBoldText = true }
+                kotlin.math.ceil(p.fontMetrics.let { it.descent - it.ascent } / density).toInt()
+            }
+            val plan = LiveLayout.sidePlan(availH, sideWidthDp() - 16, s.buttons.size, labelLineDp = lineDp)
+            // More than one column: the label goes under its box on ONE line (a beside label would get ~20 dp). Run
+            // 775f24d0, font 2.0: two-line labels under 48 dp boxes were cut in half, Stop's included. The plan keeps
+            // the label's line height in each row; if less is left, the label's text shrinks to fit it.
+            val two = plan.cols > 1
+            val labelHpx = if (two) dp(plan.labelHdp).toFloat() else Float.MAX_VALUE
+            val sizes = LiveLayout.SlotSizes(plan.boxDp, plan.boxDp)
             for (row in LiveLayout.sideRows(s.buttons.size, plan.cols)) {
                 val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
                 for (i in row) line.addView(slot(s.buttons[i], sizes, plan.cellWdp, beside = !two,
-                    labelLines = if (two) 1 else 3, labelMaxPx = labelMaxPx), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                    labelLines = if (two) 2 else 3, labelHpx = labelHpx), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 if (row.size < plan.cols) line.addView(View(this), LinearLayout.LayoutParams(0, 1, (plan.cols - row.size).toFloat()))
                 slots.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             }
@@ -658,7 +662,7 @@ class LiveActivity : Activity() {
      */
     /** [beside]: the label stands beside the control (one landscape column); otherwise under it. */
     private fun slot(b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int, beside: Boolean = side,
-                     labelLines: Int = 3, labelMaxPx: Float = Float.MAX_VALUE): View {
+                     labelLines: Int = 3, labelHpx: Float = Float.MAX_VALUE): View {
         val cell = LinearLayout(this).apply {
             orientation = if (beside) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = if (beside) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
@@ -709,15 +713,21 @@ class LiveActivity : Activity() {
             // whole label must fit [room] in at most 3 lines, words unbroken, so no line can spill into a neighbour.
             val room = dp(if (beside) slotDp - maxOf(sizes.primary, sizes.control) - 8 else slotDp - 10).toFloat()
             val probe = android.graphics.Paint(paint)
-            val px = LiveLayout.labelFitSize(b.label, room, minOf(textSize, labelMaxPx), minOf(textSize, labelMaxPx) * 0.5f,
-                maxLines = labelLines) { w, sz -> probe.textSize = sz; probe.measureText(w) }
+            val px = if (labelHpx == Float.MAX_VALUE)
+                LiveLayout.labelFitSize(b.label, room, textSize, textSize * 0.5f, maxLines = labelLines) { w, sz -> probe.textSize = sz; probe.measureText(w) }
+            else {
+                // Under its box in a side grid: width AND the row's height left for it (run 775f24d0, font 2.0).
+                val factor = probe.fontMetrics.let { (it.descent - it.ascent) / probe.textSize }
+                LiveLayout.labelPlan(b.label, room, labelHpx, textSize, textSize * 0.4f, labelLines, factor) { w, sz ->
+                    probe.textSize = sz; probe.measureText(w) }.px.also { includeFontPadding = false }
+            }
             setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
             maxLines = labelLines
-            if (labelLines == 1) { setSingleLine(true); includeFontPadding = false }
             shownLabels += b.label to this
             if (!beside) setPadding(dp(3), 0, dp(3), 0)
         }, (if (beside) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) }
-            else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply { if (!beside) topMargin = dp(6) })
+            else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply {
+                if (!beside) topMargin = dp(if (labelHpx == Float.MAX_VALUE) 6 else LiveLayout.LABEL_GAP_DP) })
         return cell
     }
 

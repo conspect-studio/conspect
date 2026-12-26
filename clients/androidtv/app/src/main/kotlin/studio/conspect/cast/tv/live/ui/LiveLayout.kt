@@ -70,21 +70,38 @@ internal object LiveLayout {
      * under 48 dp; [cellWdp] the width of one cell (control plus its label beside it). Lead, run 51904479070: five
      * 64 dp boxes in a ~250 dp column were drawn on top of each other, Stop included.
      */
-    data class SidePlan(val cols: Int, val rows: Int, val rowDp: Int, val boxDp: Int, val cellWdp: Int)
+    data class SidePlan(val cols: Int, val rows: Int, val rowDp: Int, val boxDp: Int, val cellWdp: Int,
+                        /** Height left for the one-line label under each box (0 with labels beside, one column). */
+                        val labelHdp: Int = 0)
 
     const val MIN_TARGET_DP = 48
+    /** Gap between a box and its label, and below the label. */
+    const val LABEL_GAP_DP = 4
 
-    fun sidePlan(availHdp: Int, panelWdp: Int, n: Int): SidePlan {
+    /**
+     * [labelLineDp]: the height of one label line at the person's font scale. With more than one column the label
+     * sits under its box on one line, so a row must hold a 48 dp box AND that line (run 775f24d0, font 2.0: every
+     * label, Stop's included, was cut in half). Two columns when three rows fit that, else three columns in two rows
+     * (Stop in the middle of the first). The label's text is shrunk to [SidePlan.labelHdp] by the caller.
+     */
+    fun sidePlan(availHdp: Int, panelWdp: Int, n: Int, labelLineDp: Int = 20): SidePlan {
         val one = availHdp / maxOf(1, n)
         if (one >= 56) return SidePlan(1, n, minOf(one, 76), (one - 4).coerceIn(MIN_TARGET_DP, 64), panelWdp)
-        val rows = sideRows(n, 2).size
-        val r = availHdp / maxOf(1, rows)
-        return SidePlan(2, rows, minOf(r, 84), (r - 4).coerceIn(MIN_TARGET_DP, 64), panelWdp / 2)
+        val need = MIN_TARGET_DP + labelLineDp + 2 * LABEL_GAP_DP
+        val cols = if (availHdp / maxOf(1, sideRows(n, 2).size) >= need) 2 else 3
+        val rows = sideRows(n, cols).size
+        val r = minOf(availHdp / maxOf(1, rows), 96)
+        val box = (r - labelLineDp - 2 * LABEL_GAP_DP).coerceIn(MIN_TARGET_DP, 64)
+        return SidePlan(cols, rows, r, box, panelWdp / cols, labelHdp = maxOf(0, r - box - 2 * LABEL_GAP_DP))
     }
 
-    /** Indices per row for [sidePlan]: one per row, or pairs with the middle one alone (Stop stays central). */
+    /**
+     * Indices per row for [sidePlan]: one per row; pairs with the middle one alone (Stop stays central); or, with
+     * three columns, ISO, Stop, Mic on the first row (Stop in the middle) and Return, Switch on the second.
+     */
     fun sideRows(n: Int, cols: Int): List<List<Int>> {
         if (cols == 1) return (0 until n).map { listOf(it) }
+        if (cols >= 3) return if (n == 5) listOf(listOf(0, 2, 1), listOf(3, 4)) else (0 until n).chunked(3)
         val mid = n / 2
         val before = (0 until mid).chunked(2)
         val after = (mid + 1 until n).chunked(2)
@@ -131,6 +148,36 @@ internal object LiveLayout {
         var size = wantedPx
         while (size > minPx && (lines(size) ?: Int.MAX_VALUE) > maxLines) size = maxOf(minPx, size - 0.5f)
         return size
+    }
+
+    /** A label's text size and line count. [fits] is false only when even [minPx] cannot hold it (then: cut off). */
+    data class LabelPlan(val px: Float, val lines: Int, val fits: Boolean)
+
+    /**
+     * The largest size from [wantedPx] down to [minPx] at which [text] fits [widthPx] x [heightPx] in at most
+     * [maxLines] lines (words unbroken; a line is [lineFactor] x the size tall). Run 775f24d0, font 2.0 landscape: one
+     * line of "Hold to stop live" could not fit a narrow cell at any size, and two lines did not fit the row's
+     * height; the label was cut in half. Pure.
+     */
+    fun labelPlan(text: String, widthPx: Float, heightPx: Float, wantedPx: Float, minPx: Float, maxLines: Int,
+                  lineFactor: Float, measure: (String, Float) -> Float): LabelPlan {
+        val words = text.split(' ').filter { it.isNotEmpty() }
+        fun lines(size: Float): Int? {
+            if (words.any { measure(it, size) > widthPx }) return null
+            var n = 1; var line = ""
+            for (w in words) {
+                val next = if (line.isEmpty()) w else "$line $w"
+                if (line.isNotEmpty() && measure(next, size) > widthPx) { n++; line = w } else line = next
+            }
+            return n
+        }
+        var size = wantedPx
+        while (size >= minPx) {
+            val n = lines(size)
+            if (n != null && n <= maxLines && n * size * lineFactor <= heightPx) return LabelPlan(size, n, true)
+            size -= 0.5f
+        }
+        return LabelPlan(minPx, minOf(maxLines, lines(minPx) ?: maxLines), false)
     }
 
     fun wordFitSize(text: String, widthPx: Float, wantedPx: Float, minPx: Float, measure: (String, Float) -> Float): Float {

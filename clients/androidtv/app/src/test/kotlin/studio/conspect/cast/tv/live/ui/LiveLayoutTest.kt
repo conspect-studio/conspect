@@ -82,6 +82,34 @@ class LiveLayoutTest {
         assertEquals(listOf(listOf(0, 1), listOf(2), listOf(3, 4)), LiveLayout.sideRows(5, 2))
     }
 
+    /** Run 775f24d0, font 2.0 landscape: labels cut in half. A row holds the 48 dp box and its label line, or the
+     *  controls go to three columns; Stop (index 2) is always in the middle of a row. */
+    @Test fun largeTextLandscapeReservesTheLabelLineOrGoesToThreeColumns() {
+        for (avail in 120..400 step 7) for (line in listOf(16, 20, 26, 33)) {
+            val p = LiveLayout.sidePlan(availHdp = avail, panelWdp = 300, n = 5, labelLineDp = line)
+            val rows = LiveLayout.sideRows(5, p.cols)
+            assertEquals(p.rows, rows.size)
+            assertTrue(p.boxDp >= 48)
+            val stopRow = rows.first { 2 in it }
+            assertEquals("Stop central in $rows", stopRow.size / 2, stopRow.indexOf(2))
+            if (p.cols > 1 && avail / p.rows >= 48 + line + 8) assertTrue("label fits at avail=$avail line=$line", p.labelHdp >= line)
+        }
+        assertEquals(3, LiveLayout.sidePlan(availHdp = 200, panelWdp = 300, n = 5, labelLineDp = 33).cols)
+        assertEquals(listOf(listOf(0, 2, 1), listOf(3, 4)), LiveLayout.sideRows(5, 3))
+    }
+
+    /** Run 775f24d0: "Hold to stop live" in a ~122 dp cell with a ~31 dp label line (font 2.0): two smaller lines. */
+    @Test fun aLongLabelTakesTwoSmallerLinesRatherThanBeingCut() {
+        val measure = { s: String, px: Float -> s.length * px * 0.55f }   // a plain sans: ~0.55 em per character
+        val p = LiveLayout.labelPlan("Hold to stop live", widthPx = 122f * 2.625f, heightPx = 31f * 2.625f,
+            wantedPx = 26f * 2.625f, minPx = 9f * 2.625f, maxLines = 2, lineFactor = 1.17f, measure = measure)
+        assertTrue(p.fits); assertEquals(2, p.lines)
+        assertTrue(p.lines * p.px * 1.17f <= 31f * 2.625f)
+        val short = LiveLayout.labelPlan("Switch", 122f * 2.625f, 31f * 2.625f, 26f * 2.625f, 9f * 2.625f, 2, 1.17f, measure)
+        assertEquals(1, short.lines); assertEquals(26f * 2.625f, short.px, 0.01f)
+        org.junit.Assert.assertFalse(LiveLayout.labelPlan("Hold to stop live", 20f, 10f, 30f, 9f, 2, 1.17f, measure).fits)
+    }
+
     @Test fun aTallSidePanelKeepsOneColumn() {
         val p = LiveLayout.sidePlan(availHdp = 600, panelWdp = 300, n = 5)
         assertEquals(1, p.cols); assertEquals(5, p.rows)
