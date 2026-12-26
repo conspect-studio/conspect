@@ -43,3 +43,21 @@ class FanOutTest {
         assertEquals(q.slots, q.freeSlots())
     }
 }
+
+/** Lead's correction 3: the repeat interval adds none for ordinary jitter, holds a slow camera's rate, stays monotonic. */
+class RepeatAfterTest {
+    private val after = repeatPreviousFrameAfterUs(30)
+
+    @Test fun jitterOfTenMsAddsNoRepeats() {
+        val rnd = java.util.Random(7)
+        val cam = (0 until 300).map { it * 33_333L + rnd.nextInt(20_001) - 10_000 }.sorted()
+        assertEquals(0, repeatModel(cam, after).count { it.second })
+    }
+
+    @Test fun aFifteenFpsCameraComesOutAtAboutThirtyAndTimesOnlyRise() {
+        val cam = (0 until 150).map { it * 66_667L }                                  // 10 s at 15 fps
+        val out = repeatModel(cam, after)
+        assertTrue("got ${out.size}", out.size in 280..300)
+        assertTrue(out.zipWithNext().all { (a, b) -> b.first > a.first })               // a late real frame after a repeat
+    }
+}

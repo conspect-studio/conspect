@@ -73,3 +73,24 @@ class FanOut(private val queues: FrameQueues) {
 
     fun stopAll() { for (n in workers.keys.toList()) remove(n) }
 }
+
+/**
+ * Correction 3: KEY_REPEAT_PREVIOUS_FRAME_AFTER for the encoder surfaces. 1.5 frame intervals is too tight for
+ * ±10 ms jitter: two frames 10 ms early then 10 ms late are 53.3 ms apart at 30 fps, past 50 ms. 1.75 intervals
+ * (58.3 ms) adds no repeats for that, and a 15 fps camera still comes out at 30 (repeat at +58.3 ms, the real frame
+ * at +66.7 ms). Not set yet: it goes in with the fan-out wiring.
+ */
+internal fun repeatPreviousFrameAfterUs(fps: Int): Long = 1_750_000L / fps
+
+/**
+ * The encoder's repeat rule as a model, for the tests: given the camera's frame times (us), the times of the output
+ * frames (real ones, plus a repeat whenever no frame came for [afterUs] since the last output).
+ */
+internal fun repeatModel(cameraUs: List<Long>, afterUs: Long): List<Pair<Long, Boolean>> {
+    val out = ArrayList<Pair<Long, Boolean>>()
+    for (t in cameraUs) {
+        while (out.isNotEmpty() && t - out.last().first > afterUs) out += (out.last().first + afterUs) to true
+        out += t to false
+    }
+    return out
+}
