@@ -4,7 +4,7 @@
 //! `moq-ffi` 0.4.x library the Android app ships.
 //!
 //! * `/moq/?ticket=…` — subscribe: an admitted lease publishing H.264 (avc1,
-//!   length-prefixed, hang legacy container) exactly as the engine's MoQ output.
+//!   length-prefixed, hang legacy container) exactly as the engine's `MoQ` output.
 //! * `/moq/?probe-publish=1` — publish: the session is accepted with a
 //!   subscriber origin; every announced broadcast, its `catalog.json` and the
 //!   first frames of each catalog track are printed. This is NOT the ingest
@@ -18,7 +18,16 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::print_stdout,
-    clippy::print_stderr
+    clippy::print_stderr,
+    // reason: a dev-only wire probe parsing fixed test fixtures; a panic or
+    // exit on malformed input is its report, and its byte maths is bounded
+    // by the fixture (never shipped, never on the engine's data plane).
+    clippy::indexing_slicing,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::exit,
+    clippy::format_collect,
+    clippy::too_many_lines
 )]
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -544,11 +553,13 @@ fn annexb_to_avcc(data: &[u8]) -> (Vec<u8>, Vec<(Vec<u8>, bool)>) {
     let find = |ty: u8, name: &str| {
         nals.iter()
             .find(|n| n.first().is_some_and(|b| b & 0x1f == ty))
-            .map(|n| n.to_vec())
-            .unwrap_or_else(|| {
-                eprintln!("probe input: no {name} NAL; encode with SPS/PPS in band (x264 repeat-headers=1)");
-                std::process::exit(2)
-            })
+            .map_or_else(
+                || {
+                    eprintln!("probe input: no {name} NAL; encode with SPS/PPS in band (x264 repeat-headers=1)");
+                    std::process::exit(2)
+                },
+                |n| n.to_vec(),
+            )
     };
     let sps = find(7, "SPS");
     let pps = find(8, "PPS");
@@ -722,7 +733,11 @@ async fn main() {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 30));
         let mut audio_index = 0u64;
-        for index in 0u64.. {
+        // A probe that publishes until the process ends.
+        let mut next_index = 0u64;
+        loop {
+            let index = next_index;
+            next_index += 1;
             tick.tick().await;
             let (payload, key) = aus[index as usize % aus.len()].clone();
             let payload = bytes::Bytes::from(payload);
