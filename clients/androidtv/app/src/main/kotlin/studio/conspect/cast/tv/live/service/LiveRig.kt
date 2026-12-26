@@ -94,6 +94,8 @@ internal class LiveRig(
         val bytes: Long
         /** The take's size on disk now (what [isoRecording] is judged by). */
         val fileBytes: Long get() = bytes
+        /** Frames offered by the camera, frames the ISO encoder refused (no free input), samples written (item 8). */
+        val stats: String get() = ""
         /** Set by the rig: the recorder faulted (any thread). The rig closes this take and opens a new one. */
         var onFault: (() -> Unit)?
             get() = null
@@ -115,6 +117,8 @@ internal class LiveRig(
         } else if (!g.stalled && isoProblem == "The ISO is not writing to storage") { isoProblem = null; onChanged() }
         h.postDelayed(::watchIso, 1_000)
     }
+    /** The ISO take's frame counters (diagnostics): offered by the camera vs refused by the encoder vs written. */
+    val isoStats: String get() = iso?.stats ?: "none"
     /** Why the ISO could not start or stopped early, in plain words, or null. */
     @Volatile var isoProblem: String? = null
         private set

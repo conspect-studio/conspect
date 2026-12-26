@@ -72,6 +72,13 @@ internal class FragmentedIsoWriter(
     }
 
     private val lastWrittenUs = LongArray(tracks.size) { Long.MIN_VALUE }
+    /**
+     * Audio that arrived before the first video keyframe (run 51890651300: sound began 392 / 585 ms after the
+     * picture). The mic reaches the writer sooner than the camera's picture does through its encoder, so audio
+     * captured after the keyframe can arrive first; it is kept here and written from the keyframe's time on.
+     */
+    private val beforeStart = ArrayDeque<Triple<Int, ByteArray, Long>>()
+    private val beforeStartMax = 512
 
     /**
      * One encoded sample of [track], on the writer thread. A video keyframe at least [fragmentUs] after the open
@@ -85,8 +92,22 @@ internal class FragmentedIsoWriter(
         if (last != Long.MIN_VALUE && ptsUs <= last) { regressions++; return false }
         if (startUs == Long.MIN_VALUE) {
             // Time zero is the first video keyframe (or the first sample of an audio-only take).
-            if (video >= 0 && (track != video || !key)) return false
+            if (video >= 0 && track != video) {
+                if (beforeStart.size >= beforeStartMax) beforeStart.removeFirst()
+                beforeStart.addLast(Triple(track, data, ptsUs))
+                return true
+            }
+            if (video >= 0 && !key) return false
             startUs = ptsUs
+            if (openSinceUs == Long.MIN_VALUE) openSinceUs = ptsUs
+            p.samples += Sample(data, ptsUs, key)
+            // Kept audio from the keyframe's time on (earlier audio has no picture to go with).
+            for ((t, d, us) in beforeStart) if (us >= startUs) {
+                val q = pending[t]; val l = q.samples.lastOrNull()?.ptsUs ?: Long.MIN_VALUE
+                if (us > l) q.samples += Sample(d, us, true)
+            }
+            beforeStart.clear()
+            return true
         }
         if (ptsUs < startUs) { regressions++; return false }
         if (openSinceUs == Long.MIN_VALUE) openSinceUs = ptsUs

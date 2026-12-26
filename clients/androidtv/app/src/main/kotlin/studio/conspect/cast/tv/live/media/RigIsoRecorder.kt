@@ -97,12 +97,22 @@ internal class RigIsoRecorder(
         val name = pickAvcEncoder(cfg)
         video = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         video.setCallback(guarded("iso", ::fail, VideoCallback()), handler)
-        video.configure(MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+        fun videoFormat(cbr: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, videoBits)
+            // Run 51890651300: without a mode the emulator's encoder wrote ~32 Mb/s for a 5 Mb/s take, and the
+            // free-time line (budgeted at 5 Mb/s) would promise six times too much. CBR where the encoder takes it.
+            if (cbr) setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
+        try { video.configure(videoFormat(cbr = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) }
+        catch (e: Exception) {
+            // An encoder that rejects CBR: its default mode (the rate is then reported, never assumed).
+            video.reset()
+            video.setCallback(guarded("iso", ::fail, VideoCallback()), handler)
+            video.configure(videoFormat(cbr = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
         audio = if (microphone) MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also { a ->
             a.setCallback(guarded("iso", ::fail, AudioCallback()), handler)
             a.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, LiveAudioEncoder.RATE, 1).apply {

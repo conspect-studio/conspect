@@ -239,7 +239,7 @@ class LiveServiceBackgroundTest {
             val played = pl?.audioPlayedFrames ?: 0
             report("moq_combined_tick", "unix_ms=${System.currentTimeMillis()},video=${v - lastV},audio=${a - lastA}," +
                 "sending=${rig?.sending},return_playing=${rig?.returnPlaying},return_frames=${played - lastFrames}," +
-                "iso=${rig?.isoRecording},iso_problem=${rig?.isoProblem?.replace(' ', '_')}")
+                "iso=${rig?.isoRecording},iso_problem=${rig?.isoProblem?.replace(' ', '_')},iso_frames=${rig?.isoStats}")
             lastV = v; lastA = a; lastFrames = played
         }
         report("moq_combined_return", (ret?.player_?.let { "silent_ms=${it.audioSilentMs},${it.renewalReport()}" } ?: "none") +

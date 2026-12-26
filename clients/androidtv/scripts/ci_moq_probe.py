@@ -1679,6 +1679,8 @@ def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Pa
     rows = event_gaps(recv, [d for d in done if d['event'] == 'network-off'], window_s=60) if recv else None
     v = combined_verdict(out, done, iso_result, rows)
     v['return'] = (re.search(r'moq_combined_return=([^\r\n]*)', out) or [None, None])[1]
+    # Item 8 (lead): frames the camera offered the ISO vs frames its encoder refused vs samples written, last tick.
+    v['iso_frames'] = next((r['iso_frames'] for r in reversed(combined_ticks(out)) if r.get('iso_frames', 'none') != 'none'), None)
     print('combined: ' + json.dumps({k: v[k] for k in v if k != 'iso'}), file=sys.stderr)
     print('combined iso: ' + json.dumps(iso_result), file=sys.stderr)
     (logs / 'combined.json').write_text(json.dumps(v, indent=1, default=str))

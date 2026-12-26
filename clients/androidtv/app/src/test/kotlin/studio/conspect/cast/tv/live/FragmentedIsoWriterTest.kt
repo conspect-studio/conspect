@@ -111,6 +111,36 @@ class FragmentedIsoWriterTest {
     private fun videoPts(file: File): List<Double> = run(ffprobe!!.path, "-v", "error", "-select_streams", "v:0",
         "-show_entries", "frame=pts_time", "-of", "csv=p=0", file.path).lines().mapNotNull { it.trim().toDoubleOrNull() }
 
+    /**
+     * Run 51890651300: sound began 392 / 585 ms after the picture. The mic's encoded audio reaches the writer before
+     * the camera's first keyframe does; audio from the keyframe's time on must be kept, not refused.
+     */
+    @Test fun audioThatArrivesBeforeTheFirstKeyframeIsKeptFromTheKeyframeOn() {
+        assumeTrue(ffmpeg != null && ffprobe != null)
+        val dir = Files.createTempDirectory("fiso").toFile()
+        try {
+            val m = media(dir, 3)
+            val f = File(dir, "early.mp4")
+            val w = FragmentedIsoWriter(f, listOf(
+                TrackSpec(Codec.Avc(FragmentedIsoWriter.avcC(m.sps, m.pps)), 90_000, 320, 180),
+                TrackSpec(Codec.Aac(m.asc, 48_000, 1, 128_000), 48_000)), captureStartUnixMs = 1_766_700_000_000)
+            val aUs = { i: Int -> 4_800_000 + i * 1024L * 1_000_000 / 48_000 }
+            // 400 ms of audio first: 200 ms before the keyframe (5.0 s) and 200 ms after it, then the picture.
+            var ai = 0
+            while (aUs(ai) < 5_200_000) { assertTrue(w.add(1, m.aacFrames[ai], aUs(ai), true)); ai++ }
+            for ((vi, fr) in m.frames.withIndex()) {
+                w.add(0, fr.first, 5_000_000 + vi * 1_000_000L / 30, fr.second)
+                while (ai < m.aacFrames.size && aUs(ai) <= 5_000_000 + vi * 1_000_000L / 30) { w.add(1, m.aacFrames[ai], aUs(ai), true); ai++ }
+            }
+            w.close()
+            strictDecode(f)
+            val first = run(ffprobe!!.path, "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time",
+                "-of", "csv=p=0", f.path).lines().mapNotNull { it.trim().toDoubleOrNull() }.first()
+            // The first audio packet sits within one AAC frame (21.3 ms) of the picture's start.
+            assertTrue("audio starts at $first s", first in 0.0..0.0214)
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun aCleanTakeIsCompleteFrameExactAndDecodesStrictly() {
         assumeTrue(ffmpeg != null && ffprobe != null)
         val dir = Files.createTempDirectory("fiso").toFile()
