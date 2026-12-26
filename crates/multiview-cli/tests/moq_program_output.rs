@@ -500,13 +500,30 @@ async fn a_late_phone_reaches_programme_pixels_and_tone() {
 /// the source's lead at 250 ms, returns (heard dropout in ms, the A/V offset
 /// in ms of an edge marked on both 1.5 s after the stall: sound minus
 /// picture).
-async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64, f64) {
+async fn real_path_stall(protocol: &'static str, stall: Duration) -> Measured {
     real_path(protocol, stall, false).await
 }
 
 /// [`real_path_stall`]; `early` dials before the programme starts (the
 /// engine still building), as a phone left connected over a restart does.
-async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64, f64, f64) {
+/// One real-path run, measured (all in ms).
+#[allow(clippy::struct_field_names)] // reason: every field is a duration in ms.
+struct Measured {
+    /// Silence heard between the first tone and the edge (ms).
+    dropout_ms: f64,
+    /// Raw A/V of the marked edge (ms, + = sound after picture).
+    av_ms: f64,
+    /// `av_ms` minus the fixture's own sound edge (ms).
+    placed_ms: f64,
+    /// The longest gap between two audio writes as the publisher sent them
+    /// (ms): the stall as injected, not as nominal.
+    sent_gap_ms: f64,
+    /// The engine's audio cushion (the placer's own gauge) when the stall
+    /// began (ms); for no stall, at the same sender time.
+    cushion_ms: f64,
+}
+
+async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> Measured {
     use multiview_h3::{EndpointParts, H3Endpoint, H3Limits, WtHandler};
     const STALL_AT: Duration = Duration::from_secs(2);
     // The black/silent edge (sender time; an IDR: keyint 25).
@@ -601,6 +618,7 @@ async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64
     );
 
     let running = dir.path().join("out/program.ts");
+    let gauge_hub = std::sync::Arc::clone(&hub);
     let publisher = tokio::spawn(async move {
         // A phone joins a programme that is already running (the bus reads
         // its cursor): the lead is then measured from a moving cursor. A
@@ -679,8 +697,17 @@ async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64
         let mut group: Option<moq_net::group::Producer> = None;
         let stall_from = stall_at;
         let stall_to = stall_at + stall;
+        let mut last_audio_write: Option<Duration> = None;
+        let mut sent_gap = Duration::ZERO;
+        let mut cushion_ms: Option<u64> = None;
         while start.elapsed() < run {
             let now = start.elapsed();
+            if now >= stall_from && cushion_ms.is_none() {
+                // The cushion the engine holds as the radio goes.
+                cushion_ms = gauge_hub
+                    .live("phone")
+                    .map(|(_, _, status)| status.counters().audio_buffered_ms);
+            }
             if now >= stall_from && now < stall_to {
                 // The radio is gone: nothing leaves the phone.
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -719,11 +746,20 @@ async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64
                 let (ts, wire) = frame(pts, au);
                 g.write_frame(ts, wire).unwrap();
                 g.finish().unwrap();
+                let wall = start.elapsed();
+                if let Some(prev) = last_audio_write {
+                    sent_gap = sent_gap.max(wall.saturating_sub(prev));
+                }
+                last_audio_write = Some(wall);
                 a += 1;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         drop(connection);
+        (
+            sent_gap,
+            cushion_ms.expect("the session was live when the stall began"),
+        )
     });
     if early {
         // The phone is live and sending for 5 s before the engine's
@@ -733,7 +769,7 @@ async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64
     let run_started = Instant::now();
     let report = pipeline.run_for(20 * FPS).await.expect("bounded run");
     eprintln!("programme ran {:?}", run_started.elapsed());
-    publisher.await.unwrap();
+    let (sent_gap, cushion_ms) = publisher.await.unwrap();
     if let Some(status) = hub.status("phone", &lease.lease_id) {
         eprintln!(
             "{protocol} stall {} ms: hub lead {} ms, audio_late_discarded {} ms, audio_reanchors {}, dropped_units {}",
@@ -794,23 +830,76 @@ async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64
         "{protocol} stall {} ms, lead 250 ms: heard dropout {dropout_ms} ms; edge: picture {picture_edge_ms:.1} ms, sound {sound_edge_ms:.1} ms, A/V {av_ms:+.1} ms (+: sound after picture)",
         stall.as_millis()
     );
-    (dropout_ms, av_ms, av_ms - content_ms)
+    let sent_gap_ms = sent_gap.as_secs_f64() * 1000.0;
+    eprintln!(
+        "{protocol} stall {} ms: sent gap {sent_gap_ms:.1} ms, cushion at the stall {cushion_ms} ms, heard dropout {dropout_ms} ms",
+        stall.as_millis()
+    );
+    Measured {
+        dropout_ms,
+        av_ms,
+        placed_ms: av_ms - content_ms,
+        sent_gap_ms,
+        cushion_ms: cushion_ms as f64,
+    }
 }
 
 /// The cushion table's 250 and 500 ms rows through the real path, on both
-/// wire versions: with a 250 ms lead a 250 ms stall is not heard and a
-/// 500 ms one costs about 250 ms, and the tone returns on its timeline.
+/// wire versions: a stall costs what the cushion held at that moment could
+/// not cover, the cushion stays within its bound, and the tone returns on
+/// its timeline.
+///
+/// The heard dropout is the stall as sent minus the cushion held when it
+/// began. A fixed 250 +- 60 ms for the 500 ms row assumed a fixed cushion;
+/// the cushion legitimately varies inside its allowance (below), so both are
+/// measured: the dropout against the measured gap and cushion, and the
+/// cushion against its fixed range.
+///
+/// The cushion's range at a lead L: L .. L + 102 ms. The gauge is real
+/// audio written ahead of the bus cursor right after a block: the target L,
+/// plus the block just written (<= 21.3 ms, one AAC frame), plus the
+/// cursor's granularity (one 25 fps bus read, 40 ms: the cursor steps once
+/// per tick), plus one more bus read for a tick running late (the bus
+/// catches up on the next ticks).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stall_through_the_real_path_costs_stall_minus_lead() {
+    const LEAD_MS: f64 = 250.0;
+    const CUSHION_ALLOWANCE_MS: f64 = 21.3 + 40.0 + 40.0;
     if !tool("ffmpeg") {
         missing("ffmpeg CLI unavailable");
         return;
     }
     for protocol in ["moq-transport-16", "moq-transport-18"] {
-        let (_, still, still_placed) = real_path_stall(protocol, Duration::ZERO).await;
-        eprintln!("{protocol}: A/V with no stall {still:+.1} ms");
-        let (short, _, short_placed) = real_path_stall(protocol, Duration::from_millis(250)).await;
-        let (long, av, long_placed) = real_path_stall(protocol, Duration::from_millis(500)).await;
+        let still = real_path_stall(protocol, Duration::ZERO).await;
+        eprintln!("{protocol}: A/V with no stall {:+.1} ms", still.av_ms);
+        let short = real_path_stall(protocol, Duration::from_millis(250)).await;
+        let long = real_path_stall(protocol, Duration::from_millis(500)).await;
+        for (row, run) in [(0, &still), (250, &short), (500, &long)] {
+            assert!(
+                (LEAD_MS..=LEAD_MS + CUSHION_ALLOWANCE_MS + 1.0).contains(&run.cushion_ms),
+                "{protocol}: {row} ms stall: cushion {} ms outside {LEAD_MS}..{} ms",
+                run.cushion_ms,
+                LEAD_MS + CUSHION_ALLOWANCE_MS
+            );
+        }
+        // The stall as injected must be a stall of that row (a loaded host
+        // may stretch it a little; never shorten it).
+        assert!(short.sent_gap_ms >= 250.0 && long.sent_gap_ms >= 500.0);
+        for (row, run) in [(250, &short), (500, &long)] {
+            // Heard: what the cushion held at the stall could not cover,
+            // within one audio block (20 ms) and the 10 ms analysis window.
+            let expected = (run.sent_gap_ms - run.cushion_ms).max(0.0);
+            assert!(
+                (run.dropout_ms - expected).abs() <= 30.0,
+                "{protocol}: {row} ms stall: {} ms heard, expected {expected:.0} ms (sent gap {:.0} ms - cushion {} ms)",
+                run.dropout_ms,
+                run.sent_gap_ms,
+                run.cushion_ms
+            );
+        }
+        let (still_placed, short_placed, long_placed) =
+            (still.placed_ms, short.placed_ms, long.placed_ms);
+        let av = long.av_ms;
         // Two bounds. The raw A/V of the measured edges keeps its 60 ms
         // bound (below). In addition, the placement A/V (the raw value minus
         // the fixture's own sound edge, which the AAC frame and overlap put
@@ -823,14 +912,6 @@ async fn a_stall_through_the_real_path_costs_stall_minus_lead() {
                 "{protocol}: {row} ms stall: placement A/V {placed:+.1} ms"
             );
         }
-        assert!(
-            short <= 40.0,
-            "{protocol}: 250 ms stall under a 250 ms lead: {short} ms heard"
-        );
-        assert!(
-            (long - 250.0).abs() <= 60.0,
-            "{protocol}: 500 ms stall under a 250 ms lead: {long} ms heard"
-        );
         // A/V after the stall within one frame + 20 ms.
         assert!(
             av.abs() <= 60.0,
@@ -848,7 +929,11 @@ async fn a_phone_dialled_before_the_programme_starts_plays_at_its_lead() {
         missing("ffmpeg CLI unavailable");
         return;
     }
-    let (_, av, placed) = real_path("moq-transport-16", Duration::ZERO, true).await;
+    let Measured {
+        av_ms: av,
+        placed_ms: placed,
+        ..
+    } = real_path("moq-transport-16", Duration::ZERO, true).await;
     assert!(av.abs() <= 60.0, "A/V of an early phone: {av:+.1} ms");
     // In addition to the raw 60 ms bound: the placement A/V (raw minus the
     // fixture's own sound edge), at half a 25 fps frame + 5 ms.
