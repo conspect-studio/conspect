@@ -810,7 +810,12 @@ async fn start_moq_listener(
         let (provider, wt) = match ingest {
             Some((hub, tokens)) => {
                 let started = multiview_control::moq_startup::start_h3_with_ingest(
-                    &endpoint, &protocol, factory, hub, tokens, None,
+                    &endpoint,
+                    &protocol,
+                    factory,
+                    hub,
+                    tokens,
+                    Some(multiview_cli::moq_ingest::account_seam()),
                 )
                 .map_err(|_| anyhow::anyhow!("MoQ startup on the front door failed"))?;
                 multiview_cli::moq_ingest::install(Some(started.wiring));

@@ -376,10 +376,23 @@ impl multiview_h3::WtHandler for MoqWt {
             // An account session's revoke must end the live transport: bind
             // the closer now, before the 200. A refused bind ends the claim.
             if let Some(grant_id) = claim.grant_id() {
-                let bound = self
-                    .grants
-                    .as_ref()
-                    .is_some_and(|g| g.bind_session(grant_id, claim.reasoned_closer()));
+                // The leg is named by its lease and probed through the hub:
+                // a leg that ended on its own is dropped by the account
+                // sweep once, without firing.
+                let probe: crate::moq_publish::LegProbe = {
+                    let (hub, source, lease) = (
+                        Arc::clone(hub),
+                        claim.source_id().to_owned(),
+                        claim.lease_id().to_owned(),
+                    );
+                    Arc::new(move || {
+                        hub.status(&source, &lease)
+                            .is_some_and(|s| s.state != multiview_moq::ingest::LeaseState::Ended)
+                    })
+                };
+                let bound = self.grants.as_ref().is_some_and(|g| {
+                    g.bind_leg(grant_id, claim.lease_id(), probe, claim.reasoned_closer())
+                });
                 if !bound {
                     claim.refuse();
                     return Err(axum::http::StatusCode::FORBIDDEN);

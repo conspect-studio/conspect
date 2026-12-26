@@ -665,6 +665,11 @@ where
     {
         state = next;
     }
+    // The account sessions also admit and end `MoQ` ingest legs: the front
+    // door (started earlier) binds through this seam. A disabled store
+    // refuses every session credential, as for WHIP.
+    #[cfg(feature = "moq-output")]
+    crate::moq_ingest::install_account_grants(state.account_grants.clone());
 
     // IPTV-ORG source browser (ADR-M015): catalogue sync, link tracker and the
     // bounded deep probe, all on the control plane (invariants #1/#10). Wired only

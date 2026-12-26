@@ -65,18 +65,9 @@ fn credential_problem(source_id: &str, reject: CredentialReject) -> Response {
                 .into_response(),
             5,
         ),
-        CredentialReject::MemberRemoved => Problem::new(
-            403,
-            "member-removed",
-            "Account member removed",
-        )
-        .with_detail(
-            "the account member behind this session was removed; a person must re-invite it",
-        )
-        .with_instance(base(source_id))
-        .into_response(),
-        CredentialReject::EngineUnlinked => Problem::new(403, "engine-unlinked", "Engine unlinked")
-            .with_detail("this engine was unlinked from the account; a person must link it again")
+        // The account session ended: the slug says why, exactly as WHIP
+        // and WHEP answer it (`member-removed`, `engine-unlinked`, …).
+        CredentialReject::Ended(slug) => Problem::new(410, slug, "Account session ended")
             .with_instance(base(source_id))
             .into_response(),
         CredentialReject::TokenChanged => {
@@ -302,12 +293,22 @@ pub(crate) async fn close(
     Query(query): Query<GenerationQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let (ingest, _) = match admit(&state, &headers, &source_id) {
+    let (ingest, credential) = match admit(&state, &headers, &source_id) {
         Ok(v) => v,
         Err(response) => return response,
     };
     if !ingest.hub.release(&source_id, &lease_id, query.generation) {
         return not_found(&source_id);
+    }
+    // An account session's own stop drops exactly this leg (keyed by the
+    // caller's session, so it can never detach another session's leg); the
+    // session lives on in its redial grace.
+    if let (moq_publish::Credential::Request(request), Some(grants)) =
+        (&credential, state.publish_grants.as_ref())
+    {
+        if let Some(grant_id) = request.grant_id.as_deref() {
+            grants.leg_gone(grant_id, &lease_id);
+        }
     }
     (
         [(header::CACHE_CONTROL, "no-store")],

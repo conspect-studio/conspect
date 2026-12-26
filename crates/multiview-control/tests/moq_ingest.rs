@@ -399,6 +399,8 @@ async fn closed_code(publisher: &Publisher) -> Option<u16> {
                 close_code::TAKEN_OVER,
                 close_code::REFUSED,
                 close_code::SOURCE_REMOVED,
+                close_code::MEMBER_REMOVED,
+                close_code::ENGINE_UNLINKED,
             ]
             .into_iter()
             .find(|c| text.contains(&format!("App({c})")))

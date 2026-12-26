@@ -1597,3 +1597,82 @@ impl crate::source_tally::ContributorAuthority for AccountGrants {
             })
     }
 }
+
+/// The account sessions are the `MoQ` ingest's account seam, as they are
+/// source tally's: a `ces1.` session leases only the object it publishes,
+/// each `MoQ` leg is bound by its lease id with a liveness probe, the
+/// session's end closes the leg with its own close code, and a later lease
+/// with the same token is answered `410` with the exact slug.
+#[cfg(feature = "moq-transport")]
+impl crate::moq_publish::PublishGrants for AccountGrants {
+    fn is_grant(&self, bearer: &str) -> bool {
+        Self::is_session_token(bearer)
+    }
+
+    fn authorize_publish(
+        &self,
+        bearer: &str,
+        object_id: &str,
+        now: SystemTime,
+    ) -> Result<crate::moq_publish::GrantAdmission, crate::moq_publish::GrantReject> {
+        use crate::moq_publish::GrantReject;
+        Self::authorize_publish(self, bearer, object_id, now)
+            .map(|a| crate::moq_publish::GrantAdmission {
+                grant_id: a.grant_id,
+                installation: a.installation,
+                camera: a.camera,
+                mic: a.mic,
+                expires_at: a.expires_at,
+            })
+            .map_err(|reject| match reject {
+                AccountReject::Unauthorized => GrantReject::Unauthorized,
+                AccountReject::Forbidden => GrantReject::Forbidden,
+                AccountReject::Ended(reason) => GrantReject::Ended(reason.slug()),
+                AccountReject::Unavailable => GrantReject::Unavailable,
+            })
+    }
+
+    fn bind_leg(
+        &self,
+        grant_id: &str,
+        lease_id: &str,
+        alive: crate::moq_publish::LegProbe,
+        closer: crate::moq_publish::SessionCloser,
+    ) -> bool {
+        Self::bind_leg(
+            self,
+            grant_id,
+            SessionTransport::Moq,
+            lease_id,
+            alive,
+            Box::new(move |reason| closer(moq_end(reason))),
+        )
+    }
+
+    fn leg_gone(&self, grant_id: &str, lease_id: &str) {
+        Self::leg_gone(self, grant_id, lease_id);
+    }
+}
+
+/// The `MoQ` session end (and its close code) for an account end reason.
+#[cfg(feature = "moq-transport")]
+const fn moq_end(reason: EndReason) -> multiview_moq::ingest::EndReason {
+    use multiview_moq::ingest::EndReason as Moq;
+    match reason {
+        EndReason::MemberRemoved => Moq::MemberRemoved,
+        EndReason::EngineUnlinked => Moq::EngineUnlinked,
+        EndReason::OperatorEnded => Moq::OperatorEnded,
+        EndReason::TakenOver => Moq::TakenOver,
+        EndReason::UserStopped => Moq::Stopped,
+        // A newer leg of the same session (its own redial or the other
+        // transport): closed silently, nothing for the app to act on.
+        EndReason::LegReplaced => Moq::Superseded,
+        // The leg was already gone for the whole grace.
+        EndReason::GraceElapsed => Moq::Closed,
+        EndReason::Revoked
+        | EndReason::OrganisationEnded
+        | EndReason::AccountEnded
+        | EndReason::ReturnWouldEcho
+        | EndReason::Ended => Moq::Revoked,
+    }
+}

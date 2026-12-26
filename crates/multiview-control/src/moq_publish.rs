@@ -49,21 +49,21 @@ pub struct GrantAdmission {
 pub enum GrantReject {
     /// Malformed, unknown, or unverifiable (401).
     Unauthorized,
-    /// Valid but not for this object or operation, revoked, or expired (403).
+    /// Valid but not for this object or operation (403).
     Forbidden,
     /// The account engine cannot decide right now (503).
     Unavailable,
-    /// The account member behind the session was removed (403
-    /// `member-removed`: waits for a person).
-    MemberRemoved,
-    /// The engine was unlinked from the account (403 `engine-unlinked`:
-    /// waits for a person).
-    EngineUnlinked,
+    /// The session has ended; `410` with this exact problem slug
+    /// (`member-removed`, `engine-unlinked`, `user-stopped`, …), as WHIP
+    /// answers it, so the app knows whether to wait for a person.
+    Ended(&'static str),
 }
 
-/// The account engine seam (implemented in `account_grant.rs` by its owner).
+/// The account engine seam: the engine's account sessions
+/// ([`AccountGrants`](crate::account_grant::AccountGrants) implements it).
 pub trait PublishGrants: Send + Sync {
-    /// Whether `bearer` is an account credential (cheap prefix check, no crypto).
+    /// Whether `bearer` is an account session credential (cheap prefix
+    /// check, no crypto).
     fn is_grant(&self, bearer: &str) -> bool;
     /// Verify `bearer` for publishing to `object_id` at `now`. Not single use:
     /// it may be called for every redial while the engine session lives.
@@ -76,24 +76,99 @@ pub trait PublishGrants: Send + Sync {
         object_id: &str,
         now: SystemTime,
     ) -> Result<GrantAdmission, GrantReject>;
-    /// Bind the live transport's `closer` to `grant_id`. Fire it with the
-    /// reason when the account decides the publish must end:
-    /// [`EndReason::MemberRemoved`](multiview_moq::ingest::EndReason::MemberRemoved),
-    /// [`EndReason::EngineUnlinked`](multiview_moq::ingest::EndReason::EngineUnlinked),
-    /// or [`EndReason::Revoked`](multiview_moq::ingest::EndReason::Revoked)
-    /// for anything else. **Expiry must not fire it** (owner decision: only
-    /// a person's stop ends a broadcast). Binding a new closer for the same
-    /// id replaces the previous one **without firing it** (the same
-    /// installation's redial supersedes its old session itself). `false`
-    /// means the session is gone: refuse.
-    fn bind_session(&self, grant_id: &str, closer: SessionCloser) -> bool;
+    /// Bind one live `MoQ` leg (`lease_id`) to the session `grant_id`.
+    /// `alive` reports whether the leg is still up (probed by the account
+    /// sweep, never under its lock); a leg found gone is dropped once
+    /// without firing. `closer` is fired with the reason when the account
+    /// ends the session (a person's decision; **expiry never fires it**) or
+    /// another transport's leg replaces this one. `false` means the session
+    /// is gone: refuse the leg.
+    fn bind_leg(
+        &self,
+        grant_id: &str,
+        lease_id: &str,
+        alive: LegProbe,
+        closer: SessionCloser,
+    ) -> bool;
+    /// The publisher's own stop of exactly this leg: drop it without firing
+    /// (the session lives on in its redial grace).
+    fn leg_gone(&self, grant_id: &str, lease_id: &str);
 }
 
-/// Ends one live publish with a reason (see [`PublishGrants::bind_session`]).
+/// Ends one live publish with a reason (see [`PublishGrants::bind_leg`]).
 pub type SessionCloser = Box<dyn FnOnce(multiview_moq::ingest::EndReason) + Send>;
+
+/// Whether a bound leg is still live (cheap, non-blocking).
+pub type LegProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Shared account seam.
 pub type SharedPublishGrants = Arc<dyn PublishGrants>;
+
+/// An account seam installed later: the `MoQ` front door starts before the
+/// control plane opens the account store. Until [`Self::set`], no bearer is
+/// an account credential and no leg binds (refused, never admitted
+/// unbound).
+#[derive(Default)]
+pub struct DeferredPublishGrants(std::sync::RwLock<Option<SharedPublishGrants>>);
+
+impl std::fmt::Debug for DeferredPublishGrants {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredPublishGrants")
+            .field("installed", &self.get().is_some())
+            .finish()
+    }
+}
+
+impl DeferredPublishGrants {
+    /// Install the account seam.
+    pub fn set(&self, grants: SharedPublishGrants) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grants);
+    }
+
+    fn get(&self) -> Option<SharedPublishGrants> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl PublishGrants for DeferredPublishGrants {
+    fn is_grant(&self, bearer: &str) -> bool {
+        self.get().is_some_and(|g| g.is_grant(bearer))
+    }
+
+    fn authorize_publish(
+        &self,
+        bearer: &str,
+        object_id: &str,
+        now: SystemTime,
+    ) -> Result<GrantAdmission, GrantReject> {
+        self.get()
+            .ok_or(GrantReject::Unavailable)?
+            .authorize_publish(bearer, object_id, now)
+    }
+
+    fn bind_leg(
+        &self,
+        grant_id: &str,
+        lease_id: &str,
+        alive: LegProbe,
+        closer: SessionCloser,
+    ) -> bool {
+        self.get()
+            .is_some_and(|g| g.bind_leg(grant_id, lease_id, alive, closer))
+    }
+
+    fn leg_gone(&self, grant_id: &str, lease_id: &str) {
+        if let Some(g) = self.get() {
+            g.leg_gone(grant_id, lease_id);
+        }
+    }
+}
 
 /// Each `moq` source's static publish token, by source id (boot seed; the
 /// hub holds the live definition, see [`IngestHub::set_source`]).
@@ -158,10 +233,8 @@ pub enum CredentialReject {
     Forbidden,
     /// The account engine is unavailable.
     Unavailable,
-    /// The account member was removed (a person's decision).
-    MemberRemoved,
-    /// The engine was unlinked from the account (a person's decision).
-    EngineUnlinked,
+    /// The account session ended (`410` with this exact slug).
+    Ended(&'static str),
     /// The source's static token was changed or removed by the operator:
     /// the publisher needs the new one from a person (not a retry).
     TokenChanged,
@@ -250,8 +323,7 @@ pub fn resolve(
                     GrantReject::Unauthorized => CredentialReject::Unauthorized,
                     GrantReject::Forbidden => CredentialReject::Forbidden,
                     GrantReject::Unavailable => CredentialReject::Unavailable,
-                    GrantReject::MemberRemoved => CredentialReject::MemberRemoved,
-                    GrantReject::EngineUnlinked => CredentialReject::EngineUnlinked,
+                    GrantReject::Ended(slug) => CredentialReject::Ended(slug),
                 })?;
             return Ok(Credential::Request(LeaseRequest {
                 identity: format!("installation:{}", admission.installation),

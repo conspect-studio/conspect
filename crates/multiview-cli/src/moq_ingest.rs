@@ -51,6 +51,21 @@ pub fn install(wiring: Option<multiview_control::moq_publish::MoqIngest>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = wiring;
 }
 
+/// The account seam the `MoQ` front door binds legs through. The door
+/// starts before the control plane opens the account store; the control
+/// plane installs the store here ([`install_account_grants`]).
+#[must_use]
+pub fn account_seam() -> Arc<multiview_control::moq_publish::DeferredPublishGrants> {
+    static SEAM: std::sync::OnceLock<Arc<multiview_control::moq_publish::DeferredPublishGrants>> =
+        std::sync::OnceLock::new();
+    Arc::clone(SEAM.get_or_init(Arc::default))
+}
+
+/// Install the engine's account sessions as the ingest's account seam.
+pub fn install_account_grants(grants: multiview_control::moq_publish::SharedPublishGrants) {
+    account_seam().set(grants);
+}
+
 /// The installed ingest wiring, if any.
 #[must_use]
 pub fn installed_wiring() -> Option<multiview_control::moq_publish::MoqIngest> {

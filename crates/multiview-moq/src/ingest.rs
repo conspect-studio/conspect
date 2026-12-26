@@ -2643,6 +2643,12 @@ impl IngestClaim {
     pub fn source_id(&self) -> &str {
         &self.source_id
     }
+
+    /// The lease this session claimed (the account leg key).
+    #[must_use]
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
 }
 
 /// Resolve the broadcast and follow its catalog, pumping the accepted tracks

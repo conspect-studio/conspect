@@ -2022,6 +2022,13 @@ impl AppState {
         // Its sessions are also the source-tally contributor authority.
         let authority: Arc<dyn crate::source_tally::ContributorAuthority> = grants.clone();
         self.contributor_authority = Some(authority);
+        // ...and the MoQ ingest's account seam (the lease route; the
+        // CONNECT side gets the same store through `MoqWt::with_ingest`).
+        #[cfg(feature = "moq-transport")]
+        {
+            let publish: crate::moq_publish::SharedPublishGrants = grants.clone();
+            self.publish_grants = Some(publish);
+        }
         self.account_grants = grants;
         self
     }
