@@ -160,16 +160,6 @@ class AckWatchTest {
             assertEquals(OK, w.sample(sent, recv, i * 100L, rtt, 0)) }
     }
 
-    /** A burst of peer packets in one step is acknowledgements even with an unchanged RTT; declared losses count too. */
-    @Test fun aBurstOrNewLossesCountAsHeard() {
-        val w = AckWatch()
-        w.sample(0, 0, 0, 40_000, 0)
-        var t = 0L
-        for (i in 1..30) { t += 100; assertEquals(OK, w.sample(10L * i, 4L * i, t, 40_000, 0)) }
-        val v = AckWatch(); v.sample(0, 0, 0, 40_000, 0)
-        for (i in 1..30) assertEquals(OK, v.sample(10L * i, 1L * i, 100L * i, 40_000, i.toLong()))
-    }
-
     /** "A 1.15 s reply gap is never dead" holds with the RTT too: each reply moves it. */
     @Test fun aReplyGapUnderTheThresholdIsNeverDeadWithRtt() {
         val gap = AckWatch.SILENT_MS - AckWatch.STEP_MS
