@@ -125,9 +125,12 @@ class IsoLibraryUiTest {
         withPage(LibraryPage(listOf(row), 0, emptyMap())) { _, root ->
             root.tree().single { it.tag == row.id }.performClick()
             assertTrue(root.tree().single { it.tag == row.id }.isSelected)
-            assertTrue(root.tree().filterIsInstance<TextView>().any { it.text == "Unplayable" })
+            assertTrue(root.tree().filterIsInstance<TextView>().any { it.text == "Needs repair" })
             assertFalse(root.tree().any { it is androidx.media3.ui.PlayerView })
-            assertFalse(root.tree().filterIsInstance<Button>().any { it.text.startsWith("Play") || it.text.startsWith("Export") })
+            // Still no playback or verified-copy export; only the bytes as recorded may leave the phone (lead).
+            val buttons = root.tree().filterIsInstance<Button>().map { it.text.toString() }
+            assertFalse(buttons.any { it.startsWith("Play") || it == "Export a copy…" })
+            assertTrue(buttons.contains("Export the file as recorded…"))
             val back = root.findFocus() as Button
             assertEquals("Back to list", back.text.toString())
             back.performClick()
