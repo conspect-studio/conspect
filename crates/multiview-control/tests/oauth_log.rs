@@ -14,27 +14,29 @@
 mod fixture;
 mod support;
 
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
 use fixture::{authorize, fixture, submit, Tokens, STATE, VERIFIER};
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Everything logged at TRACE through a sign-in, a refresh, a replay and a
 /// wrong key holds no key, code, token, verifier or state.
 #[tokio::test]
 async fn nothing_secret_is_logged_at_any_level() {
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-    impl Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -88,8 +90,8 @@ async fn nothing_secret_is_logged_at_any_level() {
             Some("https://my.home-assistant.io/redirect/oauth"),
         ),
     ];
-    let id = f.open(&mine).await;
-    let (_, registered) = f.send(submit(&id, &[])).await.sent_to();
+    let request = f.open(&mine).await;
+    let (_, registered) = f.send(submit(&request, &[])).await.sent_to();
     let wrong = [mine[0], mine[1], ("client_secret", Some("WRONGSECRET"))];
     f.exchange(&registered["code"], &wrong).await;
     let right = [mine[0], mine[1], ("client_secret", Some(secret))];
@@ -121,6 +123,7 @@ async fn nothing_secret_is_logged_at_any_level() {
         &third.access,
         &third.refresh,
         &id,
+        &request,
         &query["code"],
         &first.access,
         &first.refresh,
