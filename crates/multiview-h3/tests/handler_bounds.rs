@@ -389,35 +389,40 @@ async fn a_close_code_is_readable_before_its_streams_are_reset() {
     session.close(422, "refused");
     drop(uni);
     drop(session);
-    // Capsule held unread: nothing on any stream may end before the peer
-    // acted on the close (it never does here, so the whole first linger).
-    let mut buf = [0u8; 64];
-    let held = Instant::now();
-    let reset = tokio::time::timeout(Duration::from_millis(900), async {
+    // Watch, in order, for the first thing that ends either stream: our
+    // reset of the server's stream, and the server's stop of ours.
+    let reset = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
         loop {
             match recv.read(&mut buf).await {
                 Ok(Some(_)) => {}
-                Ok(None) => return "fin",
-                Err(_) => return "reset",
+                Ok(None) | Err(_) => return Instant::now(),
             }
         }
-    })
-    .await;
-    assert!(
-        reset.is_err(),
-        "the stream ended ({reset:?}) after {:?}, before the peer read the close",
-        held.elapsed()
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(1), peer_uni.stopped())
-            .await
-            .is_err(),
-        "the peer's stream was stopped before it read the close"
-    );
+    });
+    let stopped = tokio::spawn(async move {
+        let _ = peer_uni.stopped().await;
+        Instant::now()
+    });
+    // The capsule must be in hand before either ends. This peer never
+    // closes the connection, so both end only after the linger; no bound
+    // other than TIMEOUT, so a stalled host cannot fail this.
     assert_eq!(
         recv_close(&mut stream).await,
         Some((422, "refused".to_owned()))
     );
+    let capsule = Instant::now();
+    for (what, task) in [("reset", reset), ("stop", stopped)] {
+        if !task.is_finished() {
+            continue;
+        }
+        let ended = task.await.unwrap();
+        assert!(
+            ended >= capsule,
+            "the {what} reached the peer {:?} before the close code",
+            capsule - ended
+        );
+    }
 }
 
 /// A WebTransport uni stream header for the first session (the CONNECT on
@@ -462,7 +467,7 @@ async fn after_close_returns_nothing_more_is_sent_or_read() {
     assert_eq!(accepted.read(&mut first).await.unwrap(), Some(1));
 
     session.close(9, "revoked");
-    let now = Duration::from_millis(50);
+    let now = TIMEOUT;
     for (what, res) in [
         (
             "write",
@@ -624,15 +629,18 @@ fn closed_resolves_when_the_runtime_shuts_down() {
 }
 
 /// Pushes 6 × 256 KiB on separate WebTransport streams the server never
-/// reads; returns the bytes that got through (its connection window).
-async fn pushed(client: &Client) -> usize {
+/// reads; returns the bytes that got through (its connection window),
+/// waiting up to `wait` for each chunk. A slow host can only under-count,
+/// so `wait` is TIMEOUT where every chunk must pass and short only where
+/// the count is an upper bound.
+async fn pushed(client: &Client, wait: Duration) -> usize {
     let chunk = vec![0u8; 256 * 1024];
     let mut total = 0;
     let mut streams = Vec::new();
     for _ in 0..6 {
         let mut s = client.conn.open_uni().await.unwrap();
         // The header too: once the window is used up nothing moves.
-        let sent = tokio::time::timeout(Duration::from_millis(500), async {
+        let sent = tokio::time::timeout(wait, async {
             s.write_all(&[0x40, 0x54, 0x00]).await?;
             s.write_all(&chunk).await
         })
@@ -667,9 +675,11 @@ async fn a_receive_window_set_on_one_session_leaves_other_connections_alone() {
         .await
         .unwrap()
         .unwrap();
-    raised.set_receive_window(4 * CONFIGURED);
-    let raised_total = pushed(&a).await;
-    let other_total = pushed(&b).await;
+    raised.set_receive_window(std::num::NonZeroU32::new(4 * CONFIGURED).unwrap());
+    // Must all pass: TIMEOUT per chunk (1.5 MiB within the 2 MiB window).
+    let raised_total = pushed(&a, TIMEOUT).await;
+    // An upper bound: a short wait can only under-count, never fail it.
+    let other_total = pushed(&b, Duration::from_millis(500)).await;
     assert_eq!(raised_total, 6 * 256 * 1024, "the raise did not apply");
     assert!(
         other_total <= 2 * 256 * 1024,

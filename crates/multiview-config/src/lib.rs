@@ -1886,13 +1886,12 @@ impl MultiviewConfig {
             let Some(set) = declared.exclusion_set() else {
                 continue;
             };
-            // Review F5: only an output whose programme audio is the encoded
-            // programme slot can carry a return. `webrtc` / `whip_push` carry
-            // no audio stream yet; NDI, AES67 and a display head read the
-            // programme PCM directly. Refused rather than silently ignored.
+            // Review F5: only an output that encodes its own programme
+            // audio can carry a return: the muxed kinds (their programme
+            // slot) and `webrtc` / `whip_push` (their Opus egress, #1070
+            // follow-up 2). NDI, AES67 and a display head read the programme
+            // PCM directly. Refused rather than silently ignored.
             let unsupported = match output {
-                Output::Webrtc { .. } => Some("webrtc"),
-                Output::WhipPush { .. } => Some("whip_push"),
                 Output::Ndi { .. } => Some("ndi"),
                 Output::Aes67 { .. } => Some("aes67"),
                 Output::Display { .. } => Some("display"),
@@ -1901,8 +1900,8 @@ impl MultiviewConfig {
             if let Some(kind) = unsupported {
                 return Err(ConfigError::Validation(format!(
                     "output {:?}: a {kind} output cannot carry a mix-minus return (`exclude`); \
-                     use an hls, ll_hls, srt, rist, rtmp, rtsp_server or cast output and \
-                     its MoQ or WHEP preview (/api/v1/preview/outputs/{{id}}/moq, .../whep)",
+                     use an hls, ll_hls, srt, rist, rtmp, rtsp_server, cast, webrtc or \
+                     whip_push output, or a MoQ or WHEP preview (/api/v1/preview/outputs/{{id}}/moq, .../whep)",
                     output.label()
                 )));
             }

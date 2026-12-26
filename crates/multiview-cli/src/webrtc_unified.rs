@@ -202,7 +202,7 @@ pub fn spawn_unified_webrtc(
         else {
             continue;
         };
-        builder = builder.with_push(spec.feed, spec.audio, signaller);
+        builder = builder.with_push(spec.feed, signaller);
         tracing::info!(output = %spec.id, url = %spec.url, "whip_push lane on the shared socket");
     }
 

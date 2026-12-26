@@ -159,12 +159,6 @@ pub struct WhepNegotiated {
     pub answer_sdp: String,
 }
 
-/// Whether the offer carries an Opus audio m-line — a lightweight scan so the
-/// server only negotiates audio when the viewer offered it.
-fn offer_has_audio(offer: &str) -> bool {
-    offer.lines().any(|l| l.trim_start().starts_with("m=audio"))
-}
-
 /// The WHEP-serve viewer lane the [`UnifiedEndpoint`](crate::transport::UnifiedEndpoint)
 /// owns: the registered viewers plus the command receiver + shared negotiation
 /// state. The unified driver steps it on the single shared socket (ADR-0048 §4).
@@ -237,9 +231,21 @@ impl WhepServeHandle {
         generation
     }
 
+    /// Whether `output_id`'s producer really sends audio now (its feed's
+    /// [`EgressFeed::produces_audio`]); `false` for an unknown output.
+    #[must_use]
+    pub fn produces_audio(&self, output_id: &str) -> bool {
+        self.inner.outputs.lock().is_ok_and(|outputs| {
+            outputs
+                .get(output_id)
+                .is_some_and(|r| r.feed.produces_audio())
+        })
+    }
+
     /// Negotiate a WHEP viewer session for `output_id` from the player's SDP
-    /// `offer`. `want_audio` is whether this output carries audio (the offer must
-    /// also advertise it). Returns the answer SDP + minted session id.
+    /// `offer`. `want_audio` is whether this output really produces audio:
+    /// when `false`, an audio m-line in the offer is answered `inactive`.
+    /// Returns the answer SDP + minted session id.
     ///
     /// # Errors
     ///
@@ -312,7 +318,6 @@ impl WhepServeHandle {
         }
 
         let now = Instant::now();
-        let audio = want_audio && offer_has_audio(offer);
         let config = if gate.is_some() {
             SessionConfig::cast()
         } else {
@@ -350,8 +355,14 @@ impl WhepServeHandle {
                 "no reachable ICE candidate: set webrtc.advertised_addresses".to_owned(),
             ));
         }
-        let _ = audio; // audio is negotiated by str0m from the offer's m-lines.
-        let answer_sdp = session.accept_offer(offer)?;
+        // An output that produces no audio answers the viewer's audio
+        // m-line inactive (mid and BUNDLE kept): never live audio it will
+        // not send (#1070 review finding A).
+        let answer_sdp = if want_audio {
+            session.accept_offer(offer)?
+        } else {
+            session.accept_offer(&crate::sdp::deactivate_audio(offer))?
+        };
 
         // Admit against the endpoint-global viewer pool (OutputViewer counts).
         let session_id = {
@@ -781,22 +792,5 @@ impl WhepServeEndpoint {
             }
             false
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-    use super::offer_has_audio;
-
-    #[test]
-    fn offer_audio_detection() {
-        assert!(offer_has_audio(
-            "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
-        ));
-        assert!(!offer_has_audio(
-            "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
-        ));
     }
 }

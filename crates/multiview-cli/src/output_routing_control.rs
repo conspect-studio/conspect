@@ -961,7 +961,13 @@ impl OutputRoutingAdapter {
                             }
                         }),
                         pending_audio: view.pending.as_ref().and_then(|p| p.audio.clone()),
+                        audio_outgoing: if run_output.program_audio {
+                            view.audio_outgoing.clone()
+                        } else {
+                            Vec::new()
+                        },
                         private_audio: view.private_audio,
+                        audio_silenced: view.audio_silenced.clone(),
                     },
                 );
             }
@@ -1155,6 +1161,7 @@ mod tests {
             formatted: crate::output_routing::FormattedTap::default(),
             work_slot: crate::output_routing::WorkSlot::default(),
             audio_settled: true,
+            audio_outgoing: Vec::new(),
             settled_track_input: None,
             bus: bus.to_owned(),
             key: String::new(),
@@ -1164,6 +1171,7 @@ mod tests {
             audio: audio.to_owned(),
             audio_choice: choice.to_owned(),
             private_audio: private,
+            audio_silenced: None,
             path: None,
             passthrough: None,
             reset: None,

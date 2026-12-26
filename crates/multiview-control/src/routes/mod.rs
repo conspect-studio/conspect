@@ -1441,6 +1441,7 @@ fn resource_router() -> Router<AppState> {
         .route("/sources", get(sources::list_sources))
         .route("/sources/status", get(sources::list_source_status))
         .route("/sources/{id}/status", get(sources::get_source_status))
+        .route("/sources/{id}/tally", get(crate::source_tally::stream_tally))
         .route("/sources/{id}/start", post(sources::start_source))
         .route("/sources/{id}/stop", post(sources::stop_source))
         .route("/sources/import/m3u", post(iptv::import_m3u))

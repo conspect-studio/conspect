@@ -883,6 +883,8 @@ async fn readback_carries_live_state_and_redacts_unreadable_pending_feeds() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
+            audio_silenced: None,
         },
     );
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
@@ -1350,6 +1352,8 @@ async fn readback_reports_the_live_bus_and_the_configured_feed_separately() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
+            audio_silenced: None,
         },
     );
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
@@ -1803,6 +1807,8 @@ async fn readback_redacts_live_and_configured_video_independently() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
+            audio_silenced: None,
         },
     );
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
@@ -2353,6 +2359,8 @@ async fn cell_only_refresh_does_not_depend_on_wall_opacity_or_canvas() {
         audio: None,
         pending_audio: None,
         private_audio: false,
+        audio_outgoing: Vec::new(),
+        audio_silenced: None,
     };
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
         outputs: HashMap::from([(OUT_B_CONFIG_ID.to_owned(), output)]),
@@ -2414,6 +2422,8 @@ async fn a_live_or_pending_cell_protects_its_output_during_layout_edits() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
+            audio_silenced: None,
         };
         rig.fake.state.lock().unwrap().live = Some(RoutingLive {
             outputs: HashMap::from([(OUT_B_CONFIG_ID.to_owned(), output)]),
@@ -2541,6 +2551,8 @@ async fn layout_audio_and_live_edits_of_a_routed_layout() {
                 audio: None,
                 pending_audio: None,
                 private_audio: false,
+                audio_outgoing: Vec::new(),
+                audio_silenced: None,
             },
         );
         s.live = Some(RoutingLive {

@@ -429,6 +429,10 @@ pub mod cast_webrtc;
 /// reqwest WHIP signaller).
 #[cfg(feature = "webrtc-native")]
 pub mod webrtc_outputs;
+/// Mix-minus return audio on a `webrtc` / `whip_push` output (#1070
+/// follow-up 2): a per-output Opus pump onto the output's egress feed.
+#[cfg(feature = "webrtc-native")]
+pub mod webrtc_return_audio;
 
 /// The network front door (ADR-0107 slice 1): one dual-stack UDP socket for
 /// MoQ and WebRTC, on its own runtime, when `[network]` is configured.
