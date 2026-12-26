@@ -8,7 +8,10 @@ import studio.conspect.cast.tv.live.service.CheckState
 internal enum class Fix { GRANT_CAMERA, GRANT_MIC, GRANT_NOTIFICATIONS, ALLOW_BACKGROUND, DATA_SAVER, OPEN_GUIDE, MARK_DONE, NONE }
 
 internal data class ReadinessItem(val check: Check, val title: String, val state: String?, val why: String?,
-    val fixes: List<Pair<Fix, String>>, val ok: Boolean)
+    val fixes: List<Pair<Fix, String>>, val ok: Boolean,
+    /** What is wrong and what to do, for the chip when it is the only item (lead: "Allow running in background:
+     *  Battery optimised" read as a contradiction). Null: "title: state" already says it. */
+    val headline: String? = null)
 
 internal object ReadinessList {
     const val SHOWN_ONCE = "Conspect keeps broadcasting when you leave the app or lock the phone. Only Stop ends it."
@@ -28,9 +31,10 @@ internal object ReadinessList {
             Check.NOTIFICATIONS -> ReadinessItem(r.check, "Notifications", if (ok) "Allowed" else "Off",
                 if (ok) null else "You would not see that sending stopped, and Stop is not in the shade.",
                 if (ok) emptyList() else listOf(Fix.GRANT_NOTIFICATIONS to "Allow"), ok)
-            Check.BATTERY_EXEMPTION -> ReadinessItem(r.check, "Allow running in background", if (ok) "Allowed" else "Battery optimised",
-                if (ok) null else "Android may pause sending when the screen is off.",
-                if (ok) emptyList() else listOf(Fix.ALLOW_BACKGROUND to "Allow"), ok)
+            Check.BATTERY_EXEMPTION -> ReadinessItem(r.check, "Battery optimisation", if (ok) "Off for Conspect" else "On",
+                if (ok) null else "Android may stop your broadcast when the screen is off.",
+                if (ok) emptyList() else listOf(Fix.ALLOW_BACKGROUND to "Turn off battery optimisation"), ok,
+                headline = if (ok) null else "Android may stop your broadcast. Turn off battery optimisation")
             Check.BACKGROUND_DATA -> ReadinessItem(r.check, "Background data", if (ok) "On" else "Data saver on",
                 if (ok) null else "Sending may stop on mobile data when you leave the app.",
                 if (ok) emptyList() else listOf(Fix.DATA_SAVER to "Fix"), ok)

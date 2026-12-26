@@ -108,4 +108,11 @@ class LiveScreenModelTest {
         assertEquals("3 to check", LiveScreenModel.screen(idle).readinessTitle)
         assertNull(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING)).readinessTitle)
     }
+
+    /** Lead: the battery item says what is wrong and what to do, never "Allow running in background: Battery optimised". */
+    @Test fun theBatteryItemSaysWhatIsWrongAndWhatToDo() {
+        val one = listOf(CheckRow(Check.BATTERY_EXEMPTION, CheckState.MISSING), CheckRow(Check.CAMERA, CheckState.OK))
+        assertEquals("Android may stop your broadcast. Turn off battery optimisation",
+            LiveScreenModel.screen(idle.copy(readiness = one)).readinessTitle)
+    }
 }

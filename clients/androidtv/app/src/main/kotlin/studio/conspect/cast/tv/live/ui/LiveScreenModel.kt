@@ -151,7 +151,7 @@ internal object LiveScreenModel {
             else -> null
         }
         val title = if (!idle || n2 == 0) null
-            else if (n2 == 1) ReadinessList.items(f.readiness).first.firstOrNull()?.let { "${it.title}: ${it.state}" } ?: "1 to check"
+            else if (n2 == 1) ReadinessList.items(f.readiness).first.firstOrNull()?.let { it.headline ?: "${it.title}: ${it.state}" } ?: "1 to check"
             else "$n2 to check"
         return Screen(chip, if (title != null) readiness else null, banner, buttons, meterInRow = f.fontScale < FOLD_SCALE,
             micLabel = micLabel, info = info, tally = tally, rec = rec, noPicture = noPicture, readinessTitle = title)

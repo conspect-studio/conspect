@@ -118,6 +118,31 @@ class LiveActivity : Activity() {
         override fun run() { if (resumed) { paintMeter(); root.postDelayed(this, 100) } }
     }
     private lateinit var slots: LinearLayout
+    private lateinit var previewView: android.view.TextureView
+    private lateinit var meterLine: LinearLayout
+    /** Landscape on a phone-sized height: controls at the side (board r4-07). */
+    private val side: Boolean get() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    private fun sideWidthDp() = (176 * resources.configuration.fontScale.coerceAtMost(1.3f)).roundToInt()
+
+    /** The preview keeps the sent frame's aspect and is upright at every view size and display rotation. */
+    private fun fitPreview(v: android.view.TextureView) {
+        if (v.width == 0 || v.height == 0) return
+        val sensor = previewSensorDeg()
+        @Suppress("DEPRECATION")
+        val display = when (windowManager.defaultDisplay.rotation) {
+            android.view.Surface.ROTATION_90 -> 90; android.view.Surface.ROTATION_180 -> 180
+            android.view.Surface.ROTATION_270 -> 270; else -> 0
+        }
+        val f = LiveLayout.previewFit(v.width, v.height, 1280, 720, sensor, display)
+        val cx = v.width / 2f; val cy = v.height / 2f
+        v.setTransform(android.graphics.Matrix().apply { setScale(f.sx, f.sy, cx, cy); postRotate(f.rotateDeg, cx, cy) })
+    }
+
+    private fun previewSensorDeg(): Int = runCatching {
+        val m = getSystemService(android.hardware.camera2.CameraManager::class.java)
+        val id = m.cameraIdList.firstOrNull() ?: return 90
+        m.getCameraCharacteristics(id)[android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION] ?: 90
+    }.getOrDefault(90)
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
@@ -215,6 +240,9 @@ class LiveActivity : Activity() {
         column.addView(picture, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         val preview = android.view.TextureView(this).apply {
             contentDescription = "Camera preview"
+            // Aspect kept at every size and rotation, upright, with bars (lead, run 51862616491: square in portrait,
+            // 7:1 in landscape): the stretch is undone and the display's turn taken back (LiveLayout.previewFit).
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> fitPreview(v as android.view.TextureView) }
             surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) {
                     t.setDefaultBufferSize(1280, 720)
@@ -222,7 +250,7 @@ class LiveActivity : Activity() {
                     studio.conspect.cast.tv.live.service.LivePreview.set(previewSurface)
                     previewCamera.attach()
                 }
-                override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) { fitPreview(previewView) }
                 override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean {
                     previewCamera.detach()
                     // Detach from the camera first; the texture is released by the view after this returns.
@@ -236,6 +264,7 @@ class LiveActivity : Activity() {
                 }
             }
         }
+        previewView = preview
         picture.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         noPicture = status(17f, bold = false).apply {
             gravity = Gravity.CENTER; setTextColor(MUTED); compoundDrawablePadding = dp(12)
@@ -278,7 +307,9 @@ class LiveActivity : Activity() {
         top.addView(rec, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(10) })
         // The one tappable thing up here: reads as a link (underlined text, chevron), opens the list in one tap.
         readinessChip = label(15f, AMBER, true).apply {
-            setPadding(dp(4), dp(8), dp(4), dp(8)); minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL
+            // Its own scrim: amber straight on a bright picture is unreadable (lead, run 51862616491).
+            background = outline(0xe60a0c10.toInt(), 0xe60a0c10.toInt(), 14, 0)
+            setPadding(dp(12), dp(8), dp(12), dp(8)); minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL
             compoundDrawablePadding = dp(8); paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
             setOnClickListener { readiness() }
         }
@@ -335,14 +366,28 @@ class LiveActivity : Activity() {
         micRow = status(15f, bold = false)
         meter = MeterView(this, studio.conspect.cast.tv.live.service.MicLevel.STEPS)
         isoOnly = status(13f).apply { setTextColor(AMBER); background = outline(0, AMBER, 10); setPadding(dp(8), dp(2), dp(8), dp(2)); text = "ISO only" }
-        infoRight = status(15f, bold = false).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        infoRight = status(15f, bold = false).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
         micLine.addView(micRow, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         micLine.addView(meter, LinearLayout.LayoutParams(dp(96), dp(22)).apply { marginStart = dp(12) })
         micLine.addView(isoOnly, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
-        micLine.addView(infoRight, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
+        // The check (or signal) stays beside its words at every width: a spacer takes the slack, not the text.
+        micLine.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        micLine.addView(infoRight, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(12) })
         bottom.addView(micLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        slots = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        // Font scale >= 1.75: the meter leaves the row and gets its own line (never dropped; lead, font-2 shot).
+        meterLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bottom.addView(meterLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+        slots = LinearLayout(this).apply {
+            orientation = if (side) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+        }
+        if (side) {
+            // Board r4-07 (landscape): the picture keeps the height, the controls stand in a column at the side.
+            column.orientation = LinearLayout.HORIZONTAL
+            (picture.layoutParams as LinearLayout.LayoutParams).apply { width = 0; height = MATCH_PARENT; weight = 1f }
+            bottom.layoutParams = LinearLayout.LayoutParams(dp(sideWidthDp()), MATCH_PARENT)
+            bottom.setPadding(dp(8), dp(8), dp(8), dp(8))
+            bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
+        } else bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         setContentView(root)
     }
 
@@ -441,7 +486,15 @@ class LiveActivity : Activity() {
             val micInk = if (info.micIcon == Icon.MIC_OFF && f.muted) AMBER else WHITE
             micRow.setCompoundDrawablesRelative(icon(res(info.micIcon), 22, micInk), null, null, null)
             meter.dim = info.meterDim
-            meter.visibility = if (s.meterInRow) View.VISIBLE else View.GONE
+            // Never dropped: in the row at normal sizes, on its own line at large font scales.
+            val host = if (s.meterInRow) micRow.parent as LinearLayout else meterLine
+            if (meter.parent !== host) {
+                (meter.parent as? LinearLayout)?.removeView(meter)
+                if (host === meterLine) host.addView(meter, LinearLayout.LayoutParams(dp(160), dp(22)).apply { marginStart = dp(34) })
+                else host.addView(meter, 1, LinearLayout.LayoutParams(dp(96), dp(22)).apply { marginStart = dp(12) })
+            }
+            meter.visibility = View.VISIBLE
+            meterLine.visibility = if (s.meterInRow) View.GONE else View.VISIBLE
             isoOnly.visibility = if (info.isoOnly) View.VISIBLE else View.GONE
             infoRight.text = info.right
             infoRight.setTextColor(if (info.rightWarn) AMBER else WHITE)
@@ -452,7 +505,11 @@ class LiveActivity : Activity() {
         pipFrame.visibility = if (rigNow?.returnPlaying == true) View.VISIBLE else View.INVISIBLE
         paintMeter()
         slots.removeAllViews()
-        for (b in s.buttons) slots.addView(slot(b), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val widthDp = if (side) sideWidthDp() - 16 else ((resources.displayMetrics.widthPixels / resources.displayMetrics.density) - 24) / s.buttons.size
+        val sizes = LiveLayout.slotSizes(widthDp.toInt(), side)
+        for (b in s.buttons) slots.addView(slot(b, sizes, widthDp.toInt()),
+            if (side) LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f) else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        if (::previewView.isInitialized) fitPreview(previewView)
         stateLine(s, why, note)
     }
 
@@ -489,9 +546,12 @@ class LiveActivity : Activity() {
      * label inside under the arrow. States: enabled (outlined), active (ring brighter), disabled (dim, says why in the
      * label), pressed (a ripple-like fill), amber (muted / in call).
      */
-    private fun slot(b: studio.conspect.cast.tv.live.ui.Button): View {
-        val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
-        val size = dp(if (b.primary) 84 else 62)
+    private fun slot(b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int): View {
+        val cell = LinearLayout(this).apply {
+            orientation = if (side) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = if (side) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
+        }
+        val size = dp(if (b.primary) sizes.primary else sizes.control)
         val ink = when { !b.enabled -> DIM; b.amber -> AMBER; else -> WHITE }
         val control: View = if (b.hold) HoldButton(this, if (b.slot == Slot.STOP_LIVE) RED else WHITE,
             onHeld = { held(b.slot) }, onAccessibleClick = { confirm(b.slot) }).apply {
@@ -524,9 +584,16 @@ class LiveActivity : Activity() {
         }
         cell.addView(control, LinearLayout.LayoutParams(size, size))
         // Labels under every control (the hold cue under both stops, at all times); Go live has it inside.
+        // The label wraps between words only (lead: "Rec/ord/ISO" at font scale 2.0): shrunk until each word fits.
         if (!b.primary || b.hold) cell.addView(label(13f, ink, true).apply {
-            text = b.label; gravity = Gravity.CENTER; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+            text = b.label; gravity = if (side) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            val room = dp(if (side) slotDp - (if (b.primary) sizes.primary else sizes.control) - 8 else slotDp - 4).toFloat()
+            val probe = android.graphics.Paint(paint)
+            val px = LiveLayout.wordFitSize(b.label, room, textSize, textSize * 0.6f) { w, sz -> probe.textSize = sz; probe.measureText(w) }
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
+        }, (if (side) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) }
+            else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply { if (!side) topMargin = dp(6) })
         return cell
     }
 
