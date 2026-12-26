@@ -183,9 +183,12 @@ internal class CameraVideoSource(private val context: Context, private val camer
         val r = ImageReader.newInstance(cw, ch, ImageFormat.YUV_420_888, 3); reader = r
         r.setOnImageAvailableListener({ rd ->
             val img = runCatching { rd.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            // Everything read from [img] is read before close (run 51890651300: the timestamp read after close threw
+            // on the camera thread and took the process down).
+            val ts = img.timestamp
             val t0 = System.nanoTime()
             val took = try { active.get() && encoder.offer(img) { active.get() } } finally { img.close() }
-            rate.frame(took, System.nanoTime() - t0, img.timestamp)
+            diagnostic("rate") { rate.frame(took, System.nanoTime() - t0, ts) }
         }, h)
         val fail = { e: Exception ->
             // The reason in logcat (no URLs or tokens here): the CI per-leg logcat is the only place a camera fault shows.
@@ -370,5 +373,18 @@ internal class CameraRate(private val periodNs: Long = 5_000_000_000L, private v
                 "camera_gap_max_ms=${maxGapNs / 1_000_000}")
             since = timestampNs; arrived = 0; taken = 0; maxHandNs = 0; maxGapNs = 0
         }
+    }
+}
+
+/** A diagnostic never takes a source down: any throwable from [block] is logged once per [what] and dropped. */
+internal inline fun diagnostic(what: String, block: () -> Unit) {
+    try { block() } catch (t: Throwable) { DiagnosticFaults.report(what, t) }
+}
+
+internal object DiagnosticFaults {
+    private val seen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    @Volatile var sink: (String) -> Unit = { line -> runCatching { android.util.Log.w("LiveDiag", line) } }
+    fun report(what: String, t: Throwable) {
+        if (seen.add(what)) sink("diagnostic $what failed: ${t.javaClass.simpleName}")
     }
 }
