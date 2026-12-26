@@ -71,4 +71,28 @@ class LiveLayoutTest {
         val long = LiveLayout.labelFitSize("Microphone", 60f, 20f, 8f, 3, m)
         assertTrue("Microphone".length * long / 2 <= 60f)
     }
+
+    /** Lead, run 51904479070: a 1080x2400 phone in landscape (~411 dp tall) piled the five controls up. */
+    @Test fun landscapePhoneControlsAreFullTargetsInTwoColumnsWithStopAloneInTheMiddle() {
+        val p = LiveLayout.sidePlan(availHdp = 260, panelWdp = 300, n = 5)
+        assertEquals(2, p.cols); assertEquals(3, p.rows)
+        assertTrue(p.boxDp >= 48)
+        assertTrue("rows fit the height", p.rows * p.rowDp <= 260)
+        assertTrue("a box fits its row", p.boxDp <= p.rowDp)
+        assertEquals(listOf(listOf(0, 1), listOf(2), listOf(3, 4)), LiveLayout.sideRows(5, 2))
+    }
+
+    @Test fun aTallSidePanelKeepsOneColumn() {
+        val p = LiveLayout.sidePlan(availHdp = 600, panelWdp = 300, n = 5)
+        assertEquals(1, p.cols); assertEquals(5, p.rows)
+        assertTrue(p.boxDp in 48..64 && p.rows * p.rowDp <= 600)
+        assertEquals((0 until 5).map { listOf(it) }, LiveLayout.sideRows(5, 1))
+    }
+
+    @Test fun theSidePanelTakesWhatTheSixteenByNinePictureLeaves() {
+        // 2400x1080 at 420 dpi: 914x411 dp. The picture at full height is 730 dp wide; the panel gets the rest.
+        assertEquals(184.coerceAtLeast(200), LiveLayout.sideWidthDp(914, 411, 200))
+        assertEquals(1280 * 42 / 100, LiveLayout.sideWidthDp(1280, 300, 200))
+        assertTrue(LiveLayout.sideWidthDp(1280, 800, 200) >= 200)
+    }
 }

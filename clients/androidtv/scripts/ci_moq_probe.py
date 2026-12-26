@@ -616,6 +616,53 @@ def screen_state(sh, expect: str | None, pid_at_launch: str | None) -> dict:
     return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:])
 
 
+BOUNDS = re.compile(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]')
+
+
+def controls_layout(ui: str, labels: list[str], density: int) -> dict:
+    """Pure, from a uiautomator dump: the live screen's controls (nodes whose content-desc starts with a button
+    label from the screen's own state line) must each be at least 48 dp both ways, inside the window, and overlap no
+    other control (lead, run 51904479070: in landscape all five were drawn on top of each other, Stop included,
+    and the screenshot passed). Returns the boxes found and the problems."""
+    nodes = re.findall(r'<node [^>]*>', ui)
+    win = None
+    boxes = {}
+    for n in nodes:
+        b = re.search(r'bounds="([^"]+)"', n)
+        if not b or not BOUNDS.match(b.group(1)):
+            continue
+        x0, y0, x1, y1 = map(int, BOUNDS.match(b.group(1)).groups())
+        if win is None:
+            win = (x0, y0, x1, y1)
+        desc = (re.search(r'content-desc="([^"]*)"', n) or [None, ''])[1]
+        for label in labels:
+            if label and desc.startswith(label) and label not in boxes:
+                boxes[label] = (x0, y0, x1, y1)
+    bad = []
+    min_px = 48 * density / 160
+    for label in labels:
+        if label not in boxes:
+            bad.append(f'control {label!r} not on screen')
+    for label, (x0, y0, x1, y1) in boxes.items():
+        if x1 - x0 + 1 < min_px or y1 - y0 + 1 < min_px:
+            bad.append(f'control {label!r} is {x1 - x0}x{y1 - y0} px, under 48 dp ({min_px:.0f} px)')
+        if win and (x0 < win[0] or y0 < win[1] or x1 > win[2] or y1 > win[3]):
+            bad.append(f'control {label!r} is outside the window')
+    items = list(boxes.items())
+    for i, (a, (ax0, ay0, ax1, ay1)) in enumerate(items):
+        for b, (bx0, by0, bx1, by1) in items[i + 1:]:
+            if min(ax1, bx1) > max(ax0, bx0) and min(ay1, by1) > max(ay0, by0):
+                bad.append(f'controls {a!r} and {b!r} overlap')
+    return dict(boxes={k: list(v) for k, v in boxes.items()}, problems=bad)
+
+
+def device_density(sh) -> int:
+    """The density in effect (an override from `wm density` wins)."""
+    out = sh('wm', 'density')
+    m = re.search(r'Override density: (\d+)', out) or re.search(r'Physical density: (\d+)', out)
+    return int(m.group(1)) if m else 160
+
+
 def crash_on_screen(focused: str, ui: str) -> bool:
     """Pure: a crash or ANR dialog is up, from the focused window line or the visible UI text ("keeps stopping",
     "isn't responding")."""
@@ -839,6 +886,17 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             if bad:
                 state['state'] = 'FAILED'
                 state.setdefault('why', []).extend(bad)
+            # Every control reachable: full 48 dp targets, inside the window, none over another (lead, landscape).
+            labels = [l for l in told.get('buttons', '').split('/') if l]
+            if labels:
+                try:
+                    lay = controls_layout(sh('uiautomator', 'dump', '/dev/tty'), labels, device_density(sh))
+                except Exception as exc:  # noqa: BLE001 - recorded as a failure: an unchecked layout is not a pass
+                    lay = dict(boxes={}, problems=[f'layout check {type(exc).__name__}'])
+                state['controls'] = lay['boxes']
+                if lay['problems']:
+                    state['state'] = 'FAILED'
+                    state.setdefault('why', []).extend(lay['problems'])
         try:
             data = cc.screencap(device)
             (out / f'{name}.png').write_bytes(data)
@@ -956,18 +1014,30 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         sh('svc', 'wifi', 'enable'); sh('svc', 'data', 'enable')
         sleep(10)
     step('live-reconnecting', reconnecting)
-    def landscape():
-        sh('settings', 'put', 'system', 'accelerometer_rotation', '0')
-        sh('settings', 'put', 'system', 'user_rotation', '1')
+    def turned(name):
+        # Lead (run 51904479070): the landscape preview was sideways. `user_rotation` turns only the display: the
+        # emulated camera's scene stays fixed to the un-turned device, so a correctly compensated preview LOOKS
+        # sideways. A person turns the phone: `emu rotate` turns the emulated device (sensors and camera scene) and
+        # the display follows with auto-rotate on. Four quarter turns bring it back.
+        sh('settings', 'put', 'system', 'accelerometer_rotation', '1')
+        device.raw('emu', 'rotate', timeout=30)
         sleep(4)
-        shot('live-landscape', says=sending)
+        shot(name, says=sending)
+        for _ in range(3):
+            device.raw('emu', 'rotate', timeout=30)
+        sleep(1)
+        sh('settings', 'put', 'system', 'accelerometer_rotation', '0')
         sh('settings', 'put', 'system', 'user_rotation', '0')
         sleep(3)
+
+    def landscape():
+        turned('live-landscape')
     step('live-landscape', landscape)
     def tablet():
         sh('wm', 'size', '1600x2560'); sh('wm', 'density', '320')
         sleep(5)
         shot('live-tablet', says=sending)
+        turned('live-tablet-landscape')
         sh('wm', 'size', 'reset'); sh('wm', 'density', 'reset')
         sleep(4)
     step('live-tablet', tablet)
@@ -975,6 +1045,7 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         sh('settings', 'put', 'system', 'font_scale', '2.0')
         sleep(5)
         shot('live-font-2', says=sending)
+        turned('live-font-2-landscape')
         sh('settings', 'put', 'system', 'font_scale', '1.0')
         sleep(3)
     step('live-font-2', font2)

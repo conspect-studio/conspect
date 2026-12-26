@@ -375,7 +375,7 @@ class LiveScreensTest(unittest.TestCase):
         self.assertTrue(r['live'])
         self.assertEqual({'live-preview', 'live-camera-off', 'live-connecting', 'live-after-failed-start', 'live-sending',
                           'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-tablet', 'live-font-2',
-                          'live-interrupted', 'live-recording-sending', 'live', 'source', 'fatal', 'missing_acks', 'real_source',
+                          'live-tablet-landscape', 'live-font-2-landscape', 'live-interrupted', 'live-recording-sending', 'live', 'source', 'fatal', 'missing_acks', 'real_source',
                           'failed-start-outcome'}, set(r))
         self.assertEqual([], r['fatal'])
         self.assertIn('skipped', r['live-recording-sending'])
@@ -881,3 +881,38 @@ class FaultRoundTest(unittest.TestCase):
     def test_sent_series_reads_lab_lines(self):
         log = '         1798257940.117  6821  6821 I LiveLab : sent video=1 audio=67 t=7\n'
         self.assertEqual([(1798257940.117, 1, 67)], mp.sent_series(log))
+
+
+class ControlsLayoutTest(unittest.TestCase):
+    """Lead (run 51904479070): landscape drew the five controls over each other and the screenshot passed."""
+    LABELS = ['Record ISO', 'Mic on', 'Hold to stop live', 'Return off', 'Switch']
+
+    def dump(self, boxes, win=(0, 0, 2400, 1080)):
+        nodes = [f'<node text="" content-desc="" bounds="[{win[0]},{win[1]}][{win[2]},{win[3]}]">']
+        nodes += [f'<node text="" content-desc="{d}" bounds="[{a},{b}][{c},{e}]">' for d, (a, b, c, e) in boxes]
+        return '<hierarchy>' + ''.join(nodes) + '</hierarchy>'
+
+    def test_a_clean_row_of_full_targets_passes(self):
+        boxes = [(l, (100 + i * 300, 900, 268 + i * 300, 1068)) for i, l in enumerate(self.LABELS)]
+        r = mp.controls_layout(self.dump(boxes), self.LABELS, 420)
+        self.assertEqual([], r['problems'])
+
+    def test_the_landscape_pile_up_fails_with_overlap_and_size(self):
+        # The run's shot: all five squashed into one small box at the bottom right.
+        boxes = [(l, (1960, 860 + i * 20, 2120, 1000 + i * 20)) for i, l in enumerate(self.LABELS)]
+        r = mp.controls_layout(self.dump(boxes), self.LABELS, 420)
+        self.assertTrue(any('overlap' in p for p in r['problems']))
+        self.assertTrue(any("'Hold to stop live'" in p for p in r['problems']))
+
+    def test_a_small_or_missing_or_offscreen_control_fails(self):
+        boxes = [('Record ISO', (0, 0, 100, 100)), ('Mic on', (300, 300, 420, 420)), ('Switch', (2350, 900, 2600, 1068)),
+                 ('Return off', (700, 300, 900, 500))]
+        r = mp.controls_layout(self.dump(boxes), self.LABELS, 420)
+        txt = ' | '.join(r['problems'])
+        self.assertIn("'Record ISO' is", txt)            # 100 px at 420 dpi is under 48 dp (126 px)
+        self.assertIn("'Hold to stop live' not on screen", txt)
+        self.assertIn("'Switch' is outside the window", txt)
+
+    def test_density_override_wins(self):
+        self.assertEqual(320, mp.device_density(lambda *a: 'Physical density: 420\nOverride density: 320\n'))
+        self.assertEqual(420, mp.device_density(lambda *a: 'Physical density: 420\n'))

@@ -138,7 +138,10 @@ class LiveActivity : Activity() {
     private lateinit var meterLine: LinearLayout
     /** Landscape on a phone-sized height: controls at the side (board r4-07). */
     private val side: Boolean get() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-    private fun sideWidthDp() = (176 * resources.configuration.fontScale.coerceAtMost(1.3f)).roundToInt()
+    private fun sideWidthDp(): Int {
+        val c = resources.configuration
+        return LiveLayout.sideWidthDp(c.screenWidthDp, c.screenHeightDp, (200 * c.fontScale.coerceAtMost(1.5f)).roundToInt())
+    }
 
     /** The preview keeps the sent frame's aspect and is upright at every view size and display rotation. */
     private fun fitPreview(v: android.view.TextureView) {
@@ -415,12 +418,20 @@ class LiveActivity : Activity() {
             isBaselineAligned = false
         }
         if (side) {
-            // Board r4-07 (landscape): the picture keeps the height, the controls stand in a column at the side.
+            // Board r4-07 (landscape): the picture keeps the height, the controls stand at the side. Lead, run
+            // 51904479070: in a 176 dp panel the round-trip text got no width, wrapped a letter per line and took the
+            // panel's height, and the five controls were drawn over each other at the bottom. Here the info row
+            // stacks (mic and meter, then the right-hand text), and the controls get the rest (sidePlan).
             column.orientation = LinearLayout.HORIZONTAL
             (picture.layoutParams as LinearLayout.LayoutParams).apply { width = 0; height = MATCH_PARENT; weight = 1f }
             bottom.layoutParams = LinearLayout.LayoutParams(dp(sideWidthDp()), MATCH_PARENT)
             bottom.setPadding(dp(8), dp(8), dp(8), dp(8))
+            micLine.removeView(infoRight)
+            (meter.layoutParams as LinearLayout.LayoutParams).width = dp(64)
+            infoRight.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            bottom.addView(infoRight, 1, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
+            slots.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) root.post { render() } }
         } else bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         setContentView(root)
     }
@@ -544,10 +555,23 @@ class LiveActivity : Activity() {
         pipFrame.visibility = if (rigNow?.returnPlaying == true) View.VISIBLE else View.INVISIBLE
         paintMeter()
         slots.removeAllViews()
-        val widthDp = if (side) sideWidthDp() - 16 else ((resources.displayMetrics.widthPixels / resources.displayMetrics.density) - 24) / s.buttons.size
-        val sizes = LiveLayout.slotSizes(widthDp.toInt(), side)
-        for (b in s.buttons) slots.addView(slot(b, sizes, widthDp.toInt()),
-            if (side) LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f) else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        if (side) {
+            val density = resources.displayMetrics.density
+            val availH = if (slots.height > 0) (slots.height / density).toInt()
+                else resources.configuration.screenHeightDp - 140
+            val plan = LiveLayout.sidePlan(availH, sideWidthDp() - 16, s.buttons.size)
+            val sizes = LiveLayout.SlotSizes(plan.boxDp, plan.boxDp)
+            for (row in LiveLayout.sideRows(s.buttons.size, plan.cols)) {
+                val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                for (i in row) line.addView(slot(s.buttons[i], sizes, plan.cellWdp), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                if (row.size < plan.cols) line.addView(View(this), LinearLayout.LayoutParams(0, 1, (plan.cols - row.size).toFloat()))
+                slots.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            }
+        } else {
+            val widthDp = ((resources.displayMetrics.widthPixels / resources.displayMetrics.density) - 24) / s.buttons.size
+            val sizes = LiveLayout.slotSizes(widthDp.toInt(), side)
+            for (b in s.buttons) slots.addView(slot(b, sizes, widthDp.toInt()), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
         if (::previewView.isInitialized) fitPreview(previewView)
         stateLine(s, why, note)
     }
@@ -625,7 +649,7 @@ class LiveActivity : Activity() {
         val box = FrameLayout(this)
         box.addView(control, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
         val boxSide = dp(maxOf(sizes.primary, sizes.control))
-        cell.addView(box, if (side) LinearLayout.LayoutParams(boxSide, boxSide) else LinearLayout.LayoutParams(MATCH_PARENT, boxSide))
+        cell.addView(box, if (side) LinearLayout.LayoutParams(boxSide, boxSide).apply { marginStart = dp(2) } else LinearLayout.LayoutParams(MATCH_PARENT, boxSide))
         // Labels under every control (the hold cue under both stops, at all times); Go live has it inside.
         // The label wraps between words only (lead: "Rec/ord/ISO" at font scale 2.0): shrunk until each word fits.
         if (!b.primary || b.hold) cell.addView(label(13f, ink, true).apply {

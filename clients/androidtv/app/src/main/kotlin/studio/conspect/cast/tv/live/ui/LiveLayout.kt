@@ -64,6 +64,39 @@ internal object LiveLayout {
     /** Sizes of one control slot (dp): the round control and Go live, fitted into the slot's width, never cut. */
     data class SlotSizes(val control: Int, val primary: Int)
 
+    /**
+     * Landscape (board r4-07): the controls beside the picture. [cols] 1 is a column of [n] rows; 2 puts the middle
+     * control (Stop) alone on the middle row with pairs above and below. [boxDp] is each control's touch box, never
+     * under 48 dp; [cellWdp] the width of one cell (control plus its label beside it). Lead, run 51904479070: five
+     * 64 dp boxes in a ~250 dp column were drawn on top of each other, Stop included.
+     */
+    data class SidePlan(val cols: Int, val rows: Int, val rowDp: Int, val boxDp: Int, val cellWdp: Int)
+
+    const val MIN_TARGET_DP = 48
+
+    fun sidePlan(availHdp: Int, panelWdp: Int, n: Int): SidePlan {
+        val one = availHdp / maxOf(1, n)
+        if (one >= 56) return SidePlan(1, n, minOf(one, 76), (one - 4).coerceIn(MIN_TARGET_DP, 64), panelWdp)
+        val rows = sideRows(n, 2).size
+        val r = availHdp / maxOf(1, rows)
+        return SidePlan(2, rows, minOf(r, 84), (r - 4).coerceIn(MIN_TARGET_DP, 64), panelWdp / 2)
+    }
+
+    /** Indices per row for [sidePlan]: one per row, or pairs with the middle one alone (Stop stays central). */
+    fun sideRows(n: Int, cols: Int): List<List<Int>> {
+        if (cols == 1) return (0 until n).map { listOf(it) }
+        val mid = n / 2
+        val before = (0 until mid).chunked(2)
+        val after = (mid + 1 until n).chunked(2)
+        return before + listOf(listOf(mid)) + after
+    }
+
+    /** The side panel's width: what the picture (16:9 at full height) leaves, at least [minDp], at most 42 %. */
+    fun sideWidthDp(screenWdp: Int, screenHdp: Int, minDp: Int): Int {
+        val left = screenWdp - screenHdp * 16 / 9
+        return maxOf(minDp, minOf(left, screenWdp * 42 / 100))
+    }
+
     fun slotSizes(slotWidthDp: Int, side: Boolean): SlotSizes {
         val maxPrimary = if (side) 64 else 84
         val maxControl = if (side) 52 else 62
