@@ -497,15 +497,19 @@ internal class AckWatch {
     /** The last sample at which the peer had been heard: silence is measured from there, not from the first silent
      * sample a step later (run 51856589238: 2593 ms to leave Sending on a 2 s budget). */
     private var lastHeardMs = -1L
+    /** Packets sent as of the last time the peer was heard: anything beyond is owed a reply. */
+    private var sentAtHeard = -1L
 
     fun sample(packetsSent: Long?, packetsReceived: Long?, nowMs: Long): Verdict {
         if (packetsSent == null || packetsReceived == null) return Verdict.OK
-        val sentMore = sent >= 0 && packetsSent > sent
         val heard = received >= 0 && packetsReceived > received
         sent = packetsSent; received = packetsReceived
-        // Nothing sent since the last sample: no reply is owed, so the quiet time before it is not silence.
-        if (heard || !sentMore || lastHeardMs < 0) lastHeardMs = nowMs
-        if (heard || !sentMore) { if (heard) silentSinceMs = -1; return Verdict.OK }
+        // A reply is owed while anything was sent since the peer was last heard. Run 51862616491 (path-dead-5,
+        // 2136 ms): a dead path fills QUIC's congestion window, the sender then STOPS sending new packets, and
+        // "nothing sent this step" used to restart the silence clock. Only a quiet sender with nothing outstanding
+        // since the last reply owes no reply.
+        val owed = sentAtHeard >= 0 && packetsSent > sentAtHeard
+        if (heard || !owed || lastHeardMs < 0) { lastHeardMs = nowMs; sentAtHeard = packetsSent; silentSinceMs = -1; return Verdict.OK }
         if (silentSinceMs < 0) silentSinceMs = lastHeardMs
         val silent = nowMs - silentSinceMs
         return when {

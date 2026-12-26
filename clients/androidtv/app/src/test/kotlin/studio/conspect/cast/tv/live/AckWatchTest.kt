@@ -37,6 +37,19 @@ class AckWatchTest {
         assertEquals(SILENT, w.sample(150, 51, 7_000))
     }
 
+    /** Run 51862616491 (path-dead-5 left Sending after 2136 ms): with the congestion window full of unacknowledged
+     *  packets the sender stops sending; that is still silence owed a reply, not a quiet sender. */
+    @Test fun aSenderBlockedByUnackedPacketsIsStillSilent() {
+        val w = AckWatch()
+        assertEquals(OK, w.sample(100, 50, 0))       // last heard
+        assertEquals(OK, w.sample(120, 50, 250))
+        assertEquals(SILENT, w.sample(130, 50, 500)) // window full from here: no new packets
+        assertEquals(SILENT, w.sample(130, 50, 750))
+        assertEquals(SILENT, w.sample(130, 50, 1_000))
+        assertEquals(DEAD, w.sample(131, 50, 1_250)) // a probe; still 1.25 s from the last reply
+        assertEquals(DEAD, w.sample(131, 50, 1_500))
+    }
+
     @Test fun missingCountersNeverDeclareDeath() {
         val w = AckWatch()
         assertEquals(OK, w.sample(null, null, 0))
