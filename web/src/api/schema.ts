@@ -369,7 +369,8 @@ export interface paths {
          * `POST /api/v1/cast/streams` — mint a cast stream token (role: write; no
          *     `Idempotency-Key`). `output` uses that cast output as it is (the caller
          *     must be authorized for the output on both axes AND for the feed it
-         *     shows); `feed` picks an output already showing it, else takes a free one
+         *     shows); `feed` picks the best size for the feed (never enlarged when that
+         *     can be avoided), then an output already showing it, else takes a free one
          *     to it (operation `cast:<uuid>`, never persisted); neither = Program.
          */
         post: operations["create_cast_stream"];
