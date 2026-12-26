@@ -1573,17 +1573,24 @@ class FullRateTest(unittest.TestCase):
         secs = {self.base + t: (15 if t >= 2 else 30, 47) for t in range(0, 90)}
         rows, bad = mp.require_full_rate(secs, self.events())
         self.assertEqual([15, 15], [r['median_fps'] for r in rows])
-        self.assertEqual(2, len(bad))
+        # Each event now fails twice: the old rate limit, and the frames missing beside it.
+        self.assertEqual(4, len(bad))
         self.assertIn('thermal-critical: video at 15 fps', bad[0])
-        self.assertIn('battery-12', bad[1])
+        self.assertIn('thermal-critical: 405 frames missing', bad[1])
+        self.assertIn('battery-12: video at 15 fps', bad[2])
+        self.assertIn('battery-12: 255 frames missing', bad[3])
 
     def test_full_rate_with_a_dip_at_the_rebuild_passes(self):
+        # A dip inside the settle (the rebuild) passes; after the settle, 10 frames lost fail as frames missing,
+        # though the old arrival limits alone would pass them (lead, run 51965818828).
         secs = {self.base + t: (30, 47) for t in range(0, 90)}
         secs.update({self.base: (4, 47), self.base + 1: (12, 47), self.base + 60: (0, 47), self.base + 64: (20, 47)})
         rows, bad = mp.require_full_rate(secs, self.events())
-        self.assertEqual([], bad)
+        self.assertEqual(['battery-12: 10 frames missing of 510 over 17 s'], bad)
         self.assertEqual([30, 30], [r['median_fps'] for r in rows])
         self.assertEqual(1, rows[1]['low_s'])
+        secs[self.base + 64] = (30, 47)
+        self.assertEqual([], mp.require_full_rate(secs, self.events())[1])
 
     def test_the_nearly_empty_levels_need_picture_and_sound(self):
         ev = [dict(event='battery-5', unix_ms=self.base * 1000), dict(event='battery-1', unix_ms=(self.base + 20) * 1000),
