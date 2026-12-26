@@ -1019,7 +1019,8 @@ class RealSourceTest(unittest.TestCase):
         # Lead (#1070): the camera switch, proven or the leg fails.
         self.assertTrue(mp.switch_failed({'live': True}))
         self.assertTrue(mp.switch_failed({'live-switch': dict(ok=False, problems=['x'])}))
-        self.assertEqual([], mp.switch_failed({'live-switch': dict(ok=True)}))
+        # The five fast taps (lead) are part of the proof: a switch alone no longer passes.
+        self.assertEqual([], mp.switch_failed({'live-switch': dict(ok=True), 'live-switch-taps': dict(ok=True)}))
         self.assertEqual([], mp.switch_failed({'skipped': 'no receiver'}))
 
 
