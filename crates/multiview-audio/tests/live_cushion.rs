@@ -176,3 +176,103 @@ fn a_stall_costs_one_clean_dropout_no_repeats_and_keeps_sync() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// Change a running session's lead from `from_ms` to `to_ms` at 2 s, with
+/// steady real-time arrival. Returns (silence heard after audio began, ms;
+/// sender audio never heard, ms; repeated frames; order breaks; frames
+/// sent after the change whose offset from the NEW anchor exceeds one
+/// frame).
+fn change(from_ms: i64, to_ms: i64) -> (i64, i64, usize, usize, usize) {
+    let format = AudioFormat::new(48_000, ChannelLayout::Mono);
+    let store = AudioStore::new(format, 96_000);
+    for _ in 0..25 {
+        let _ = store.read(TICK as usize);
+    }
+    let mut placer = LiveAudioPlacer::with_lead(format, from_ms * 48);
+    let total = 6 * RATE / FRAME;
+    let mut heard = Vec::<(i64, f32)>::new();
+    let (mut now, mut next) = (0i64, 0i64);
+    let mut anchor = None;
+    let mut changed = false;
+    while now < 8 * RATE {
+        if !changed && now >= 2 * RATE {
+            let delta = placer.set_lead(to_ms * 48);
+            anchor = anchor.map(|a: i64| a + delta);
+            changed = true;
+        }
+        while next < total && (next + 1) * FRAME <= now {
+            let samples = vec![BASE + next as f32 * STEP; FRAME as usize];
+            let block = AudioBlock::from_interleaved(format, samples).unwrap();
+            let placed = placer.place(&store, next * 20_000, &block, false).unwrap();
+            if anchor.is_none() {
+                anchor = Some(placed.at - store.read_cursor() + now - next * FRAME);
+            }
+            next += 1;
+        }
+        let read = store.read(TICK as usize);
+        for (i, s) in read.interleaved().iter().enumerate() {
+            heard.push((now + i as i64, *s));
+        }
+        now += TICK;
+    }
+    let anchor = anchor.unwrap();
+    let first = heard.iter().position(|(_, v)| *v != 0.0).unwrap();
+    let last = heard.iter().rposition(|(_, v)| *v != 0.0).unwrap();
+    let silence = heard[first..=last]
+        .iter()
+        .filter(|(_, v)| *v == 0.0)
+        .count() as i64
+        * 1000
+        / RATE;
+    let mut counts = std::collections::BTreeMap::<i64, i64>::new();
+    let mut breaks = 0;
+    let mut off = 0;
+    let mut prev = -1;
+    for (t, v) in &heard {
+        if *v < BASE {
+            continue;
+        }
+        let n = ((v - BASE) / STEP).round() as i64;
+        if n < prev {
+            breaks += 1;
+        }
+        prev = n;
+        let c = counts.entry(n).or_default();
+        // Audio sent after the change plays on the new anchor (audio
+        // already placed plays out where it was, as queued pictures do).
+        if *c == 0 && n * FRAME >= 2 * RATE && (t - anchor - n * FRAME).abs() > FRAME {
+            off += 1;
+        }
+        *c += 1;
+    }
+    let repeats = counts.values().filter(|c| **c > FRAME + FRAME / 2).count();
+    let lost = (total - counts.len() as i64) * 20;
+    (silence, lost, repeats, breaks, off)
+}
+
+#[test]
+fn a_live_lead_change_never_repeats_and_moves_sound_with_pictures() {
+    for (from, to) in [(100i64, 250i64), (250, 100), (100, 1000), (500, 40)] {
+        let (silence, lost, repeats, breaks, off) = change(from, to);
+        eprintln!(
+            "lead {from} -> {to} ms: heard silence {silence} ms, skipped {lost} ms, repeats {repeats}, order breaks {breaks}, off-anchor {off}"
+        );
+        assert_eq!((repeats, breaks, off), (0, 0, 0), "{from} -> {to}");
+        if to > from {
+            // Raising: one marked hole of the difference (+ fades), nothing lost.
+            assert!(
+                silence >= to - from - 5 && silence <= to - from + 10,
+                "{from} -> {to}: {silence}"
+            );
+            assert_eq!(lost, 0, "{from} -> {to}");
+        } else {
+            // Lowering: the difference of unheard audio is skipped, no hole
+            // longer than the splice fades.
+            assert!(silence <= 10, "{from} -> {to}: {silence}");
+            assert!(
+                (lost - (from - to)).abs() <= 20,
+                "{from} -> {to}: skipped {lost}"
+            );
+        }
+    }
+}
