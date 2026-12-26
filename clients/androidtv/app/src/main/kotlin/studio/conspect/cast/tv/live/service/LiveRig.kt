@@ -613,6 +613,8 @@ internal class LiveRig(
         if (second == null) { swap.set(null); startVideo(); return }
         swap.begin(second)
         // The old encoder keeps the wire until the new one's first keyframe: ask for it now, and bound the overlap.
+        // No usable key within HANDOVER_MAX_MS: a held key is forced in; with none, the step still applies, by break
+        // then make (the old encoder is at the wrong size, so keeping it would ignore the step).
         second.requestKeyframe()
         h.postDelayed({ if (swap.next === second) { swap.settle(); if (swap.current !== second) swap.set(null).also { startVideo() } } }, HANDOVER_MAX_MS)
     }
