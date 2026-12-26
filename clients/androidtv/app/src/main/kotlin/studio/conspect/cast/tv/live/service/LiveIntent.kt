@@ -22,12 +22,18 @@ internal data class LiveIntent(
     val sending: Boolean = true,
     /** The studio's display name for the private notification ("Studio A"); never a host, URL or id. */
     val destination: String? = null,
+    /**
+     * Media of this broadcast reached the studio at least once. Persisted so an ending recorded after the process died
+     * (the next app start, the watchdog) never says "You stopped live" about a start that never sent (lead, run
+     * 51890651300). Files written before this field read as sent (the old assumption).
+     */
+    val sent: Boolean = false,
 ) {
     init { require(camera || mic) { "nothing to send" } }
 
     fun toJson(): String = JSONObject().put("v", 1).put("engine", engineId).put("object", objectId)
         .put("camera", camera).put("mic", mic).put("iso", iso).put("return", returnOn).put("started", startedAtMs)
-        .put("alive", aliveAtMs).put("sending", sending)
+        .put("alive", aliveAtMs).put("sending", sending).put("sent", sent)
         .also { o -> destination?.let { o.put("destination", it) } }.toString()
 
     companion object {
@@ -36,7 +42,7 @@ internal data class LiveIntent(
             require(o.getInt("v") == 1)
             LiveIntent(o.getString("engine"), o.getString("object"), o.getBoolean("camera"), o.getBoolean("mic"),
                 o.getBoolean("iso"), o.getBoolean("return"), o.getLong("started"), o.optLong("alive", o.getLong("started")),
-                o.optBoolean("sending", true), o.optString("destination").takeIf { it.isNotEmpty() })
+                o.optBoolean("sending", true), o.optString("destination").takeIf { it.isNotEmpty() }, o.optBoolean("sent", true))
         }.getOrNull()
     }
 }
@@ -60,7 +66,13 @@ internal class LiveIntentStore(private val file: File) {
  * recent ([OutcomeNote]); a broadcast that never sent is never "Stopped by you" but "Didn't go live", with the failure.
  */
 internal data class OutcomeRecord(val outcome: Outcome, val broadcastStartedAtMs: Long, val endedAtMs: Long,
-    val everSent: Boolean, val failure: String? = null)
+    val everSent: Boolean, val failure: String? = null) {
+    companion object {
+        /** An ending recorded from the persisted intent alone (the live process is gone): whether it sent is persisted. */
+        fun afterDeath(outcome: Outcome, intent: LiveIntent, nowMs: Long) =
+            OutcomeRecord(outcome, intent.startedAtMs, nowMs, everSent = intent.sent)
+    }
+}
 
 internal class OutcomeStore(private val file: File) {
     @Synchronized fun record(r: OutcomeRecord) {

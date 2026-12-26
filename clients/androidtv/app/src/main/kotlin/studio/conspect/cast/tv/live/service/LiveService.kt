@@ -66,10 +66,9 @@ class LiveService : Service() {
             for (fx in c.on(LiveEvent.Restored(intent, exit))) when (fx) {
                 LiveEffect.ClearIntent -> LiveIntentStore(intentFile(context)).clear()
                 is LiveEffect.RecordOutcome -> {
-                    // After a death the app cannot know whether media went out; it was live when it died: sent.
-                    OutcomeStore(outcomeFile(context)).record(OutcomeRecord(fx.outcome, intent.startedAtMs,
-                        System.currentTimeMillis(), everSent = true))
-                    android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} by=$by")
+                    // Whether media went out is persisted with the intent (a start that never sent stays "Didn't go live").
+                    OutcomeStore(outcomeFile(context)).record(OutcomeRecord.afterDeath(fx.outcome, intent, System.currentTimeMillis()))
+                    android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} sent=${intent.sent} by=$by")
                 }
                 LiveEffect.PostInterrupted -> {
                     LiveNotifications.channels(context)
@@ -108,10 +107,9 @@ class LiveService : Service() {
             val store = LiveIntentStore(intentFile(context))
             val intent = store.load() ?: return
             store.clear()
-            OutcomeStore(outcomeFile(context)).record(OutcomeRecord(Outcome.STOPPED_BY_YOU, intent.startedAtMs,
-                System.currentTimeMillis(), everSent = true))
+            OutcomeStore(outcomeFile(context)).record(OutcomeRecord.afterDeath(Outcome.STOPPED_BY_YOU, intent, System.currentTimeMillis()))
             context.getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
-            android.util.Log.i(ALERT_TAG, "corrected to=STOPPED_BY_YOU")
+            android.util.Log.i(ALERT_TAG, "corrected to=STOPPED_BY_YOU sent=${intent.sent}")
         }
 
         /**
@@ -194,7 +192,16 @@ class LiveService : Service() {
             ACTION_TOGGLE_MUTE -> apply(controller.on(LiveEvent.ToggleMute))
             ACTION_STOP_ASK -> { apply(controller.on(LiveEvent.StopAsk)); main.postDelayed({ apply(controller.on(LiveEvent.StopCancel)) }, 5_000) }
             ACTION_STOP_CANCEL -> apply(controller.on(LiveEvent.StopCancel))
-            ACTION_STOP_CONFIRMED -> apply(controller.on(LiveEvent.StopLiveConfirmed))
+            ACTION_STOP_CONFIRMED -> {
+                // A confirmed stop that reaches a fresh process (the live one died; only the persisted intent is left)
+                // ends that broadcast, as the person asked, instead of doing nothing and leaving the intent behind
+                // for a later start to misread (run 51890651300).
+                if (controller.mode == LiveMode.Idle) store.load()?.let { kept ->
+                    controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
+                    startedWallMs = kept.startedAtMs; everSent = kept.sent
+                }
+                apply(controller.on(LiveEvent.StopLiveConfirmed))
+            }
             ACTION_STOP_ISO -> apply(controller.on(LiveEvent.StopIso))
             ACTION_DISMISSED -> apply(controller.on(LiveEvent.NotificationDismissed))
         }
@@ -313,7 +320,9 @@ class LiveService : Service() {
 
     private fun apply(effects: List<LiveEffect>) {
         for (fx in effects) when (fx) {
-            is LiveEffect.Persist -> { store.save(fx.intent); watch(true) }
+            is LiveEffect.Persist -> {
+                store.save(fx.intent.copy(sent = fx.intent.sent || (everSent && fx.intent.startedAtMs == startedWallMs))); watch(true)
+            }
             // Cleared first, then unbound: the watchdog sees no intent and stays silent.
             LiveEffect.ClearIntent -> { store.clear(); watch(false) }
             is LiveEffect.StartMedia -> {
@@ -326,8 +335,11 @@ class LiveService : Service() {
             }
             LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork() }
             LiveEffect.StopIso -> rig?.stopIso()
-            is LiveEffect.RecordOutcome -> OutcomeStore(outcomeFile(this)).record(OutcomeRecord(fx.outcome,
-                startedWallMs, System.currentTimeMillis(), everSent, if (everSent) null else rig?.failure))
+            is LiveEffect.RecordOutcome -> {
+                OutcomeStore(outcomeFile(this)).record(OutcomeRecord(fx.outcome,
+                    startedWallMs, System.currentTimeMillis(), everSent, if (everSent) null else rig?.failure))
+                android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} sent=$everSent by=service")
+            }
             // Opened by the activity that handled the tap; the service has nothing to start.
             is LiveEffect.OpenPreview -> {}
             is LiveEffect.MicLive -> rig?.micLive(fx.on)
@@ -385,7 +397,11 @@ class LiveService : Service() {
             val step = governor.update(facts, SystemClock.elapsedRealtime())
             if (step != lastStep) { lastStep = step; (rig as? LiveRig)?.deviceStep(step); notifyLive() }
             val r = controller.mode as? LiveMode.Running
-            if (r?.live == true && rig?.sending == true) everSent = true
+            if (r?.live == true && rig?.sending == true && !everSent) {
+                everSent = true
+                // At once, not at the next heartbeat: a death a second later must still know this broadcast sent.
+                store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis(), sent = true))
+            }
             val events = offScreen.tick(SystemClock.elapsedRealtime(), sending = r?.live == true && rig?.sending == true,
                 inCall = controller.inCall, lowered = lastStep != DeviceStep.FULL)
             if (events.isNotEmpty()) post(events)
@@ -412,7 +428,7 @@ class LiveService : Service() {
     private val beat = object : Runnable {
         override fun run() {
             val r = controller.mode as? LiveMode.Running ?: return
-            store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis()))
+            store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis(), sent = r.intent.sent || everSent))
             main.postDelayed(this, HEARTBEAT_MS)
         }
     }

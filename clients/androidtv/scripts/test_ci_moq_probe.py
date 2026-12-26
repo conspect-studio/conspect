@@ -375,7 +375,8 @@ class LiveScreensTest(unittest.TestCase):
         self.assertTrue(r['live'])
         self.assertEqual({'live-preview', 'live-camera-off', 'live-connecting', 'live-after-failed-start', 'live-sending',
                           'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-tablet', 'live-font-2',
-                          'live-interrupted', 'live-recording-sending', 'live', 'source', 'fatal', 'missing_acks', 'real_source'}, set(r))
+                          'live-interrupted', 'live-recording-sending', 'live', 'source', 'fatal', 'missing_acks', 'real_source',
+                          'failed-start-outcome'}, set(r))
         self.assertEqual([], r['fatal'])
         self.assertIn('skipped', r['live-recording-sending'])
         # Every changed setting is put back.

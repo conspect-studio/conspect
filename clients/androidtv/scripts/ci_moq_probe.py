@@ -896,6 +896,9 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         sh('am', 'force-stop', es.APP_ID)
         screen(4, keep_outcome=True)
         shot('live-after-failed-start', says=dict(chip='^Not live', banner="^Didn't go live"))
+        # Who recorded the outcome (the service's stop, or the next app start after the force-stop), and with what.
+        shots['failed-start-outcome'] = [redact(l)[-120:] for l in lab_logs(device).splitlines()
+                                         if re.search(r'LiveAlert.*(outcome=|corrected)|op=stop', l)][-6:]
     step('live-connecting', connecting)
     live, source = False, None
     # The emulator's own camera and mic first (what a phone shows); if that never sends, the lab pattern, so the

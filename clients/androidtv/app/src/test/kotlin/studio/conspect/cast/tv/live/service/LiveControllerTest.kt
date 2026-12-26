@@ -102,6 +102,22 @@ class LiveControllerTest {
         assertNull(LiveIntent.parse("{\"v\":2}"))
     }
 
+    /**
+     * Lead, run 51890651300: a start that never sent, stopped and then force-stopped, read "You stopped live after
+     * under a minute" because the ending recorded at the next app start assumed it had sent.
+     */
+    @Test fun anEndingAfterADeathKnowsWhetherTheBroadcastSent() {
+        val never = intent.copy(sent = false)
+        assertEquals(never, LiveIntent.parse(never.toJson()))
+        val r = OutcomeRecord.afterDeath(Outcome.STOPPED_BY_YOU, never, never.startedAtMs + 5_000)
+        assertEquals("Didn't go live · nothing was sent", OutcomeNote.text(r, never.startedAtMs + 6_000))
+        val sent = OutcomeRecord.afterDeath(Outcome.STOPPED_BY_YOU, intent.copy(sent = true), intent.startedAtMs + 5_000)
+        assertEquals("You stopped live after under a minute", OutcomeNote.text(sent, intent.startedAtMs + 6_000))
+        // An intent written before the field existed keeps the old reading (it was live when it died).
+        val old = org.json.JSONObject(never.toJson()).apply { remove("sent") }.toString()
+        assertTrue(checkNotNull(LiveIntent.parse(old)).sent)
+    }
+
     @Test fun deviceGovernorDegradesAtOnceAndRecoversSlowly() {
         val g = DeviceGovernor(upHoldMs = 60_000)
         assertEquals(DeviceStep.FULL, g.update(DeviceFacts(1, 80, false), 0))
