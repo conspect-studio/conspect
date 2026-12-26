@@ -43,12 +43,14 @@ class FramePacerTest {
         return Run(outs, p, cam, end)
     }
 
-    private fun checkRate(r: Run, label: String) {
+    /** The configured 30, or the camera's own rate where the lock follows it (within 0.5 %). */
+    private fun checkRate(r: Run, label: String, cameraFps: Double = 30.0) {
+        val want = if (abs(cameraFps - 30) <= 30 * FramePacer.SLEW) cameraFps else 30.0
         val pts = r.outs.map { it.ptsNs }
         assertTrue("$label: output times only rise", pts.zipWithNext().all { (a, b) -> b > a })
         val span = (pts.last() - pts.first()) / 1e9
         val rate = (pts.size - 1) / span
-        assertTrue("$label: rate $rate", abs(rate - 30) <= 30 * 300e-6 + 1.0 / span)
+        assertTrue("$label: rate $rate", abs(rate - want) <= 30 * 300e-6 + 1.0 / span)
         val gaps = pts.zipWithNext { a, b -> b - a }
         assertTrue("$label: spacing ${gaps.min()}..${gaps.max()}", gaps.all { abs(it - 1e9 / 30) <= 1e9 / 30 * 0.021 + 1 })
         for (s in r.outs.filterIsInstance<FramePacer.Show>()) assertTrue("$label: pts near capture", abs(s.ptsNs - s.captureNs) <= 0.75e9 / 30 + 1)
@@ -57,7 +59,7 @@ class FramePacerTest {
     @Test fun everyCameraRateComesOutAtThirty() {
         for (fps in listOf(30.0, 29.97, 25.0, 24.0, 20.0, 17.0, 15.0, 10.0)) {
             val r = run(fps, seconds = 60)
-            checkRate(r, "camera $fps")
+            checkRate(r, "camera $fps", fps)
             if (fps <= 25.0) assertTrue("camera $fps repeats", r.pacer.repeats > 0)
         }
     }
@@ -77,7 +79,7 @@ class FramePacerTest {
             val r = run(30.0, seconds = 600, drift = drift)
             assertEquals("drift $drift repeats", 0L, r.pacer.repeats)
             assertEquals("drift $drift superseded", 0L, r.pacer.superseded)
-            checkRate(r, "drift $drift")
+            checkRate(r, "drift $drift", 30.0 / drift)
         }
     }
 
@@ -101,5 +103,25 @@ class FramePacerTest {
         val r = run(60.0, seconds = 30, jitterMs = 2)
         checkRate(r, "camera 60")
         assertTrue(r.pacer.superseded > 800)
+    }
+
+    /** Lead: the pull-in after the start (and after a switch) must hold A/V too: every picture within 40 ms. */
+    @Test fun theLargestOffsetDuringPullInIsWithinTheAvLimit() {
+        var worst = 0.0
+        for (fps in listOf(30.0, 29.97, 25.0, 20.0, 15.0)) for (seed in 1L..5) {
+            val shows = run(fps, seconds = 5, seed = seed).outs.filterIsInstance<FramePacer.Show>().take(40)
+            worst = maxOf(worst, shows.maxOf { abs(it.ptsNs - it.captureNs).toDouble() })
+        }
+        assertTrue("worst offset during pull-in ${worst / 1e6} ms", worst <= 25e6 + 1)
+    }
+
+    /** Lead: phones that report 30 deliver 29.9 to 30.1; the lock follows them with no repeat and no loss. */
+    @Test fun aCameraBetween29point9And30point1IsFollowedNotRepeated() {
+        for (fps in listOf(29.9, 29.95, 30.05, 30.1)) {
+            val r = run(fps, seconds = 300)
+            assertEquals("camera $fps repeats", 0L, r.pacer.repeats)
+            assertEquals("camera $fps superseded", 0L, r.pacer.superseded)
+            checkRate(r, "camera $fps", fps)
+        }
     }
 }

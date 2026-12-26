@@ -14,9 +14,12 @@ package studio.conspect.cast.tv.live.media
  * - Exactly one picture per slot, so the output has the configured rate.
  * Output times are the slots' times, evenly spaced. The slot clock follows the camera's phase so that the pictures
  * stay close to their capture times (A/V). Each slot may move by at most [SLEW] of P against the even spacing:
- * 200 ppm (6.7 us at 30 fps) once locked. That is enough to follow clock drift with no repeat and no loss at 30.
- * A 29.97 camera gives a repeat about every 40 s instead: the rate stays within 200 ppm of 30. While pulling in
- * (the first [PULL_IN] slots, and after a gap of 3 or more repeats) the limit is 2 % of P.
+ * 0.6 % (200 us at 30 fps) once locked, while the camera's measured period is within 0.6 % of P. Lead: phones
+ * that report 30 deliver 29.9 to 30.1, and the lock follows them with no repeat and no loss; the output rate is
+ * then the camera's, within 0.6 % of the configured one, so 29.97 is followed too. A camera further off (25, 60)
+ * leaves the slots at the configured rate, moving 200 ppm at most: repeats or superseded frames, counted. While pulling in (the first
+ * [PULL_IN] slots, and after a gap of 3 or more repeats) the limit is 2 % of P; the largest picture offset then is
+ * still within 0.75 P (25 ms at 30 fps), tested.
  * Stated limits: a shown picture's output time is within 0.75 P of its capture time (25 ms at 30 fps), and the
  * mean offset goes to 0 as the slot clock locks.
  */
@@ -34,13 +37,21 @@ class FramePacer(val fps: Int) {
     private var emptyRun = 0
     private var latencyNs = 0.0
     private var shownAny = false
+    private val captures = LongArray(PERIOD_WINDOW)
+    private var captureCount = 0L
 
     var shown = 0L; private set
     var repeats = 0L; private set
+    /** Camera frames not shown because a newer one took the slot: expected for a faster camera, 0 at 30 on air. */
     var superseded = 0L; private set
 
     companion object {
-        const val SLEW = 200e-6
+        const val SLEW = 0.006
+        const val FAR_SLEW = 200e-6
+        /** Capture times kept for the camera's period: 256 frames, about 8.5 s at 30. */
+        const val PERIOD_WINDOW = 256
+        /** The period estimate's error bound comes from up to ±10 ms capture jitter at each end of the window. */
+        const val JITTER_NS = 20_000_000.0
         const val PULL_IN_SLEW = 0.02
         const val PULL_IN = 30
         const val GAIN = 0.1
@@ -53,14 +64,16 @@ class FramePacer(val fps: Int) {
         latencyNs = maxOf((arrivalNs - captureNs).toDouble(), latencyNs * LATENCY_DECAY)
         val out = ArrayList<Out>(1)
         val ts = captureNs.toDouble()
+        captures[(captureCount % PERIOD_WINDOW).toInt()] = captureNs; captureCount++
         if (slotT.isNaN()) slotT = ts
         while (ts - slotT > window) out += repeat()
         if (ts - slotT < -window) { superseded++; return out }
         val e = ts - slotT
         out += Show(slotT.toLong(), id, captureNs); shown++; shownAny = true
-        if (emptyRun >= 3) pullIn = PULL_IN
+        if (emptyRun >= 3) { pullIn = PULL_IN; captures[0] = captureNs; captureCount = 1 }
         emptyRun = 0
-        val slew = (if (pullIn > 0) PULL_IN_SLEW else SLEW) * periodNs
+        val near = cameraNearRate()
+        val slew = (if (pullIn > 0) PULL_IN_SLEW else if (near) SLEW else FAR_SLEW) * periodNs
         if (pullIn > 0) pullIn--
         slotT += periodNs + (GAIN * e).coerceIn(-slew, slew)
         return out
@@ -76,6 +89,19 @@ class FramePacer(val fps: Int) {
 
     /** When the next [tick] could close a slot: the render thread may sleep until then. */
     fun nextDueNs(): Long? = if (slotT.isNaN() || !shownAny) null else (slotT + window + latencyNs + MARGIN_NS).toLong() + 1
+
+    /**
+     * The camera runs within [SLEW] of the configured rate (29.82 to 30.18 at 30), measured over up to the last
+     * [PERIOD_WINDOW] frames, allowing the estimate's jitter error. Gaps reset the measurement (pull-in again).
+     */
+    private fun cameraNearRate(): Boolean {
+        val n = minOf(captureCount, PERIOD_WINDOW.toLong()).toInt() - 1
+        if (n < 8) return false
+        val newest = captures[((captureCount - 1) % PERIOD_WINDOW).toInt()]
+        val oldest = captures[((captureCount - 1 - n) % PERIOD_WINDOW).toInt()]
+        val est = (newest - oldest).toDouble() / n
+        return kotlin.math.abs(est - periodNs) <= SLEW * periodNs + JITTER_NS / n
+    }
 
     private fun repeat(): Repeat {
         val r = Repeat(slotT.toLong()); repeats++; emptyRun++
