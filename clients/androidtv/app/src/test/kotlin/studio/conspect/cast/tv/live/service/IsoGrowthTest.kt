@@ -18,10 +18,9 @@ class IsoGrowthTest {
         assertEquals(1, starts)
     }
 
-    @Test fun aTakeThatNeverWritesStallsToo() {
+    @Test fun aTakeThatNeverWritesStallsAfterTheStartGrace() {
         val g = IsoGrowth(0)
-        assertFalse(g.sample(1_000, 0))
-        assertFalse(g.sample(2_000, 0))
-        assertTrue(g.sample(3_000, 0))
+        for (t in 1..9) assertFalse(g.sample(t * 1_000L, 0))
+        assertTrue(g.sample(10_000, 0))
     }
 }
