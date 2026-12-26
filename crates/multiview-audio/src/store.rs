@@ -1692,6 +1692,8 @@ pub struct DecodedQueue {
     pub decoded_frames: u64,
     /// Frames dropped because the queue was full (telemetry).
     pub overflow_frames: u64,
+    /// The raw time of a picture that waits for its audio (set by the placer).
+    wanted_ns: Option<i64>,
 }
 
 impl DecodedQueue {
@@ -1729,6 +1731,20 @@ impl DecodedQueue {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.units.is_empty()
+    }
+
+    /// Whether a picture waits for audio that is not queued: no queued span holds
+    /// its raw time. That audio is still to come, so a full queue must not stop the
+    /// decoder (#734).
+    fn lacks_wanted(&self) -> bool {
+        let (Some(raw_ns), Some(front)) = (self.wanted_ns, self.units.front()) else {
+            return false;
+        };
+        !self
+            .epochs
+            .epochs
+            .iter()
+            .any(|e| e.id >= front.epoch && e.holds(raw_ns))
     }
 }
 
@@ -1995,6 +2011,16 @@ impl Placer {
         })
     }
 
+    /// The raw time of the newest picture while it waits for its audio and nothing
+    /// queued can be placed.
+    fn waiting_picture(&self) -> Option<i64> {
+        self.held_since?;
+        match self.map.anchors.back() {
+            Some((anchor, Placing::Waiting)) => Some(anchor.raw_pts0_ns),
+            _ => None,
+        }
+    }
+
     /// Account for an unmappable old head superseded by a video-locked epoch.
     fn discard_unmapped_head(&mut self, queue: &mut DecodedQueue) {
         if let Some(unit) = queue.units.pop_front() {
@@ -2216,6 +2242,7 @@ pub fn anchored_publish_loop_with_stall(
                     }
                     let now = Instant::now();
                     placer.step(store, &mut q, anchor(), store.read_cursor(), now);
+                    q.wanted_ns = placer.waiting_picture();
                     let ended = producer_done.load(Ordering::Acquire);
                     if ended && placer.held_for(now) >= ENDED_HOLD {
                         // Placed audio stays: its picture is on the way.
@@ -2248,7 +2275,13 @@ pub fn anchored_publish_loop_with_stall(
             // (evicting the front threw away the audio due NOW). This waits on
             // the audio decode thread only; the output clock never waits, and
             // libav's per-read timeout is armed only inside a read.
-            if lock(&queue).frames >= max_queued_frames {
+            // The exception is a picture whose audio is not queued: waiting would
+            // keep it out (#734), so the oldest goes until it is here.
+            let wait = {
+                let q = lock(&queue);
+                q.frames >= max_queued_frames && !q.lacks_wanted()
+            };
+            if wait {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -4515,6 +4548,72 @@ mod resync_tests {
             std::time::Duration::from_millis(400),
         );
         assert!(start.elapsed() >= std::time::Duration::from_millis(1500));
+    }
+
+    /// #734, production on 25 December at 21:57: the queue was full of audio from
+    /// before the picture moved, so the audio of the new picture was never decoded.
+    #[test]
+    fn a_full_queue_makes_room_for_the_audio_of_the_picture_that_is_there() {
+        use std::sync::atomic::AtomicBool;
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let stop = AtomicBool::new(false);
+        let mut n: i64 = 0;
+        anchored_publish_loop_with_stall(
+            || {
+                // 3 s of the programme, then 0.5 s of an ad on another clock.
+                let (level, raw) = match n {
+                    0..=29 => (0.25, 7_000 * SEC + n * SEC / 10),
+                    30..=34 => (0.5, 10 * SEC + (n - 30) * SEC / 10),
+                    _ => return Ok(None),
+                };
+                n += 1;
+                let block = AudioBlock::from_interleaved(format, vec![level; 9_600])?;
+                Ok(Some((
+                    block,
+                    multiview_core::time::MediaTime::from_nanos(raw),
+                )))
+            },
+            &store,
+            &stop,
+            &|| Some(anchor(1, 0, 10 * SEC)),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(1),
+            None,
+            "test",
+            true,
+            std::time::Duration::from_secs(3),
+        );
+        assert_eq!(raw_at(&store, 0), 0.5);
+    }
+
+    /// Audio is dropped only for a picture whose own audio is not queued. Without a
+    /// picture, or when its raw time is queued but not matched yet, a full queue
+    /// waits.
+    #[test]
+    fn a_full_queue_drops_only_for_audio_it_does_not_have() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let mut queue = DecodedQueue::default();
+        let block = || AudioBlock::from_interleaved(format, vec![0.5; 9_600]).unwrap();
+        queue.push(block(), 7_000 * SEC, 48_000, DECODED_QUEUE_CAP);
+        let mut placer =
+            Placer::new(48_000, 144_000, std::time::Duration::from_secs(15)).require_video_anchor();
+        let now = std::time::Instant::now();
+        let mut step = |queue: &mut DecodedQueue, latest| {
+            placer.step(&store, queue, latest, 0, now);
+            queue.wanted_ns = placer.waiting_picture();
+            queue.lacks_wanted()
+        };
+        assert!(!step(&mut queue, None));
+        // A picture 60 s later than its audio is not matched, but that is queued.
+        assert!(!step(&mut queue, Some(anchor(1, 60 * SEC, 7_000 * SEC))));
+        assert_eq!(queue.wanted_ns, Some(7_000 * SEC));
+        // An ad on another clock: its audio is still to come.
+        assert!(step(&mut queue, Some(anchor(2, 60 * SEC, 10 * SEC))));
+        // The first block that has its raw time ends that, before any placing.
+        queue.push(block(), 10 * SEC, 48_000, DECODED_QUEUE_CAP);
+        assert!(!queue.lacks_wanted());
     }
 
     /// A finite stream still drains audio that already has a video mapping.
