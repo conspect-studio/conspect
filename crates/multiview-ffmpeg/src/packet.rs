@@ -96,6 +96,26 @@ impl EncodedPacket {
         Self { packet, kind }
     }
 
+    /// Wrap a packet that still belongs to its reader, sharing its coded bytes.
+    /// Nobody may write into them afterwards; a reader that goes on to its next
+    /// packet does not.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::FfmpegError::Mux`] on `av_packet_ref` allocation failure.
+    #[allow(unsafe_code)]
+    pub fn shared_from(packet: &codec::packet::Packet) -> crate::error::Result<Self> {
+        use ffmpeg::codec::packet::{Mut, Ref};
+        let mut owned = codec::packet::Packet::empty();
+        // SAFETY: as in `to_owned_packet_shared_ref`: both headers stay owned by
+        // their Rust values, and `av_packet_ref` gives the empty one its own metadata
+        // and a counted reference to the same payload.
+        let result = unsafe { ffmpeg::ffi::av_packet_ref(owned.as_mut_ptr(), packet.as_ptr()) };
+        if result < 0 {
+            return Err(crate::error::FfmpegError::Mux(ffmpeg::Error::from(result)));
+        }
+        Ok(Self::from_packet(owned))
+    }
+
     /// Which elementary stream this packet belongs to (video or audio).
     #[must_use]
     pub const fn kind(&self) -> StreamKind {
@@ -331,6 +351,24 @@ impl StreamCodecParameters {
             parameters: parameters.clone(),
             configured_bit_rate: None,
             video_dimensions,
+        }
+    }
+
+    /// Demuxed stream parameters for another container. The codec tag names the
+    /// codec in the container it came from, and another muxer can refuse it.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn for_remux(parameters: &codec::Parameters) -> Self {
+        let mut parameters = parameters.clone();
+        // SAFETY: `parameters` is our own fresh copy and not null; `codec_tag` is a
+        // plain integer field.
+        unsafe {
+            (*parameters.as_mut_ptr()).codec_tag = 0;
+        }
+        Self {
+            parameters,
+            configured_bit_rate: None,
+            video_dimensions: None,
         }
     }
 

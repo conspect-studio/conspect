@@ -3429,6 +3429,62 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sources/{id}/recording": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the recording of a source (role: read; per-object authz). */
+        get: operations["get_recording"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sources/{id}/recording/arm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Arm the recording of a source (role: write; per-object authz; audited).
+         * @description Uses the source's own recording settings. A source that is idle is started for as
+         *     long as the recording is armed. The body is the state right after the request,
+         *     normally `waiting`: a file begins at the next key frame.
+         */
+        post: operations["arm_recording"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sources/{id}/recording/disarm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** End the recording of a source (role: write; per-object authz; audited). */
+        post: operations["disarm_recording"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sources/{id}/start": {
         parameters: {
             query?: never;
@@ -9426,6 +9482,11 @@ export interface components {
              */
             max_ms: number;
         };
+        /**
+         * @description What the recording of a source is doing.
+         * @enum {string}
+         */
+        RecordingState: "idle" | "waiting" | "recording" | "disk_full" | "failing" | "stuck" | "refused";
         /** @description Owner-scoped recording metadata. No path, credentials or owner identity. */
         RecordingView: {
             /** @description Immutable recording identity. */
@@ -10711,6 +10772,36 @@ export interface components {
             cell: string;
             /** @description The managed source id to bind into the cell. */
             input_id: string;
+        };
+        /** @description The recording of one source. */
+        SourceRecordingView: {
+            /**
+             * Format: int32
+             * @description Sound tracks in the current recording; absent before the source has sent
+             *     anything. 0 when the source has its sound in a connection of its own.
+             */
+            audio_tracks?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes in those files.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Finished files since it was armed.
+             */
+            files: number;
+            /** @description The source id. */
+            id: string;
+            /** @description The last error. Never a path or an address. */
+            last_error?: string | null;
+            /**
+             * Format: int64
+             * @description Packets that were not recorded because the disk was too slow.
+             */
+            lost_packets: number;
+            /** @description What it is doing. */
+            state: components["schemas"]["RecordingState"];
         };
         /** @description The request envelope for `POST`/`PUT /api/v1/sources/{id}` (`name` + body). */
         SourceResourceInputDoc: {
@@ -23027,6 +23118,174 @@ export interface operations {
             };
             /** @description The probe queue is full. */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_recording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the recording is doing. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceRecordingView"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authorized to read this source. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such source. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    arm_recording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Armed; the body is what the recording is doing. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceRecordingView"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authorized to operate this source. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such source. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It cannot be recorded; the detail says why. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disarm_recording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The recording ends; the body is what it is doing. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceRecordingView"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authorized to operate this source. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such source. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This run cannot record sources. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

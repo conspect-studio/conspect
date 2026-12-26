@@ -23098,6 +23098,13 @@ fn open_and_stream(
     // writer per connection, fed on the demux thread. Without a consumer it
     // costs one atomic load per video packet; it never blocks this thread.
     let mut tap_writer = tap_writer_for(plan, &input, stream_index, declared_fps);
+    // ISO recording (#95) takes every packet of this connection, before the choice
+    // below. One atomic load without a recording, and never a wait.
+    let mut iso = crate::iso_recorder::Connection::new(
+        crate::iso_recorder::tap(&plan.id),
+        &input,
+        Some(stream_index),
+    );
     let mut managed = if plan.live {
         live_playout::Worker::selected(&plan.id, hls_fetcher.as_ref(), declared_fps)
     } else {
@@ -23111,7 +23118,11 @@ fn open_and_stream(
         READ_AHEAD_PACKETS,
         move || {
             let mut packet = ffmpeg::codec::packet::Packet::empty();
-            match packet.read(&mut input) {
+            let read = packet.read(&mut input);
+            if read.is_ok() {
+                iso.offer(&packet);
+            }
+            match read {
                 Err(ffmpeg::Error::Other { errno })
                     if is_device && errno == ffmpeg::util::error::EAGAIN =>
                 {

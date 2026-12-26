@@ -297,6 +297,12 @@ mod binding_delivery;
 pub mod cast_output;
 /// Bounded process exit after a fatal fault or a stop signal (#309).
 pub mod exit_watchdog;
+/// ISO recording: one source on its own, as received (#95).
+#[cfg(feature = "ffmpeg")]
+pub mod iso_recorder;
+/// Which sources are being recorded, for the control API (#95).
+#[cfg(feature = "ffmpeg")]
+pub mod iso_recording;
 /// Existing encoded output conversion and authorized MoQ family adapter.
 #[cfg(feature = "moq-output")]
 pub mod moq_outputs;

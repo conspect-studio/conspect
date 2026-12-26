@@ -13382,6 +13382,213 @@
         }
       }
     },
+    "/api/v1/sources/{id}/recording": {
+      "get": {
+        "tags": [
+          "sources"
+        ],
+        "summary": "Read the recording of a source (role: read; per-object authz).",
+        "operationId": "get_recording",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Source id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What the recording is doing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceRecordingView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not authorized to read this source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sources/{id}/recording/arm": {
+      "post": {
+        "tags": [
+          "sources"
+        ],
+        "summary": "Arm the recording of a source (role: write; per-object authz; audited).",
+        "description": "Uses the source's own recording settings. A source that is idle is started for as\nlong as the recording is armed. The body is the state right after the request,\nnormally `waiting`: a file begins at the next key frame.",
+        "operationId": "arm_recording",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Source id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Armed; the body is what the recording is doing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceRecordingView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not authorized to operate this source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It cannot be recorded; the detail says why.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sources/{id}/recording/disarm": {
+      "post": {
+        "tags": [
+          "sources"
+        ],
+        "summary": "End the recording of a source (role: write; per-object authz; audited).",
+        "operationId": "disarm_recording",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Source id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The recording ends; the body is what it is doing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceRecordingView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not authorized to operate this source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "This run cannot record sources.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/sources/{id}/start": {
       "post": {
         "tags": [
@@ -27121,6 +27328,19 @@
           }
         }
       },
+      "RecordingState": {
+        "type": "string",
+        "description": "What the recording of a source is doing.",
+        "enum": [
+          "idle",
+          "waiting",
+          "recording",
+          "disk_full",
+          "failing",
+          "stuck",
+          "refused"
+        ]
+      },
       "RecordingView": {
         "type": "object",
         "description": "Owner-scoped recording metadata. No path, credentials or owner identity.",
@@ -30068,6 +30288,61 @@
           "input_id": {
             "type": "string",
             "description": "The managed source id to bind into the cell."
+          }
+        }
+      },
+      "SourceRecordingView": {
+        "type": "object",
+        "description": "The recording of one source.",
+        "required": [
+          "id",
+          "state",
+          "files",
+          "bytes",
+          "lost_packets"
+        ],
+        "properties": {
+          "audio_tracks": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Sound tracks in the current recording; absent before the source has sent\nanything. 0 when the source has its sound in a connection of its own.",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes in those files.",
+            "minimum": 0
+          },
+          "files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Finished files since it was armed.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The source id."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last error. Never a path or an address."
+          },
+          "lost_packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets that were not recorded because the disk was too slow.",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/RecordingState",
+            "description": "What it is doing."
           }
         }
       },

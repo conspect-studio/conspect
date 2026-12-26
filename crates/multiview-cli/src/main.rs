@@ -1341,6 +1341,8 @@ async fn run_pipeline_until_ctrl_c(
         multiview_cli::source_demand::install_control_demand(Some(Arc::new(
             multiview_cli::source_demand::ControlDemand::new(demand, pipeline.catalogue()),
         )));
+        // Recording sources (#95): needs the demand provider, which keeps them running.
+        begin_recordings(config);
         // The declared first-slice M/E is attached HERE, after the demand
         // provider is installed, so its boot lease warms the configured PVW
         // source through the manager this run actually serves. A durable
@@ -1659,6 +1661,9 @@ async fn run_pipeline_until_ctrl_c(
         config_watch.as_ref(),
         running_persist.as_ref().map(|p| &p.state),
     );
+    if config.control.is_none() {
+        begin_recordings(config);
+    }
     let report =
         drive_main_program_in_set(pipeline, cadence, &stop, &publisher, &preview_slot, drain).await;
     // #367: the drive loop returned (a stop, a fatal fault, or an error): the
@@ -1666,6 +1671,7 @@ async fn run_pipeline_until_ctrl_c(
     // from here on, whatever made it return. The settle (bounded) lets a
     // rename decided before the freeze finish before the teardown.
     exit_freeze.freeze_and_settle_async().await;
+    end_recordings().await;
     let report = report?;
     let tenants_start = std::time::Instant::now();
 
@@ -1725,6 +1731,26 @@ fn spawn_last_good_recorder(
         move || publisher.state.sequence(),
         stop.clone(),
     ))
+}
+
+/// Start the recordings the configuration arms (#95) and offer them to the control API.
+#[cfg(feature = "ffmpeg")]
+fn begin_recordings(config: &MultiviewConfig) {
+    let recordings = multiview_cli::iso_recording::Recordings::from_environment();
+    recordings.start_armed(&config.sources);
+    multiview_cli::iso_recording::install(Some(recordings));
+}
+
+/// End every recording. Waits a bounded time for the last files.
+#[cfg(feature = "ffmpeg")]
+async fn end_recordings() {
+    if let Some(recordings) = multiview_cli::iso_recording::installed() {
+        multiview_cli::iso_recording::install(None);
+        let ended = tokio::task::spawn_blocking(move || recordings.stop_all()).await;
+        if ended.is_err() {
+            tracing::warn!("iso recording: the recordings did not end cleanly");
+        }
+    }
 }
 
 /// Drive the single legacy `"main"` program through an engine

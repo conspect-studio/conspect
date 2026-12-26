@@ -476,6 +476,10 @@ where
         state = state.with_source_demand(demand);
     }
     #[cfg(feature = "ffmpeg")]
+    if let Some(recordings) = crate::iso_recording::installed() {
+        state = state.with_source_recorder(recordings);
+    }
+    #[cfg(feature = "ffmpeg")]
     {
         state.player_load = crate::player::runtime_provider();
     }
