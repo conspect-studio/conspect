@@ -661,12 +661,12 @@ jobs:
           mkdir -p "$PEBBLE_WORK/test/certs/localhost"
           cd "$PEBBLE_WORK"
           base="https://github.com/letsencrypt/pebble/releases/download/$PEBBLE_VERSION"
-          curl -fsSLO "$base/pebble-linux-amd64.tar.gz"
-          curl -fsSLO "$base/pebble-challtestsrv-linux-amd64.tar.gz"
+          curl -fsSLO --retry 5 --retry-delay 5 --retry-all-errors "$base/pebble-linux-amd64.tar.gz"
+          curl -fsSLO --retry 5 --retry-delay 5 --retry-all-errors "$base/pebble-challtestsrv-linux-amd64.tar.gz"
           raw="https://raw.githubusercontent.com/letsencrypt/pebble/$PEBBLE_VERSION"
-          curl -fsSL -o test/certs/pebble.minica.pem "$raw/test/certs/pebble.minica.pem"
-          curl -fsSL -o test/certs/localhost/cert.pem "$raw/test/certs/localhost/cert.pem"
-          curl -fsSL -o test/certs/localhost/key.pem "$raw/test/certs/localhost/key.pem"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o test/certs/pebble.minica.pem "$raw/test/certs/pebble.minica.pem"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o test/certs/localhost/cert.pem "$raw/test/certs/localhost/cert.pem"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o test/certs/localhost/key.pem "$raw/test/certs/localhost/key.pem"
           cat > SHA256SUMS <<'SUMS'
           7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2  pebble-linux-amd64.tar.gz
           00b2c5ef525cd8ad56cda898a7cac6169a10b0fd3f2a7456fe0cec92e7b36cb6  pebble-challtestsrv-linux-amd64.tar.gz
