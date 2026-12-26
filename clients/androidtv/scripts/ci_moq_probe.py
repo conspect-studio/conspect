@@ -15,11 +15,13 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import threading
 import sys
 import tempfile
 import time
+import zlib
 
 import ci_capture as cc
 import ci_capture_shell as cs
@@ -247,9 +249,48 @@ def receiver_frame(receiver, out: Path, name: str, wait=time.sleep) -> dict:
     # The raw snapshot too (one 640x360 frame, ~346 KB): the receiver deletes all but its newest 30.
     shutil.copyfile(src, out / f'{name}-receiver.y4m')
     png = out / f'{name}-receiver.png'
-    r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(src), '-frames:v', '1', str(png)], capture_output=True, timeout=60)
-    return dict(receiver_frame=f'screens/{png.name}' if r.returncode == 0 and png.exists() else f'ffmpeg exit {r.returncode}',
-                receiver_snapshot=f'screens/{name}-receiver.y4m')
+    try:
+        png.write_bytes(y4m_to_png(src.read_bytes()))
+    except ValueError as exc:  # a recorded problem, never an exception that ends the leg
+        return dict(receiver_frame=f'unreadable snapshot: {exc}', receiver_snapshot=f'screens/{name}-receiver.y4m')
+    return dict(receiver_frame=f'screens/{png.name}', receiver_snapshot=f'screens/{name}-receiver.y4m')
+
+
+def y4m_to_png(data: bytes) -> bytes:
+    """Pure (lead, run 51949167076: no ffmpeg at the script tests): the first frame of a 4:2:0 Y4M as an RGB PNG,
+    BT.601 limited range (the receiver's snapshot). ValueError on anything else."""
+    nl = data.find(b'\n')
+    if not data.startswith(b'YUV4MPEG2 ') or nl < 0:
+        raise ValueError('not a Y4M stream')
+    params = {t[:1]: t[1:] for t in data[10:nl].split(b' ') if t}
+    try:
+        w, h = int(params[b'W']), int(params[b'H'])
+    except (KeyError, ValueError):
+        raise ValueError('no frame size') from None
+    if not params.get(b'C', b'420').startswith(b'420') or w <= 0 or h <= 0 or w % 2 or h % 2:
+        raise ValueError('only even-sized 4:2:0')
+    f = data.find(b'\n', nl + 1)
+    if not data[nl + 1:].startswith(b'FRAME') or f < 0:
+        raise ValueError('no frame')
+    y0, cw = f + 1, w // 2
+    u0 = y0 + w * h
+    v0 = u0 + cw * (h // 2)
+    if len(data) < v0 + cw * (h // 2):
+        raise ValueError('frame truncated')
+    clip = lambda x: 0 if x < 0 else 255 if x > 255 else x
+    rows = bytearray()
+    for j in range(h):
+        rows.append(0)  # filter: none
+        yr, cr = y0 + j * w, (j // 2) * cw
+        for i in range(w):
+            c = 298 * (data[yr + i] - 16)
+            d, e = data[u0 + cr + i // 2] - 128, data[v0 + cr + i // 2] - 128
+            rows += bytes((clip((c + 409 * e + 128) >> 8), clip((c - 100 * d - 208 * e + 128) >> 8), clip((c + 516 * d + 128) >> 8)))
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body) & 0xFFFFFFFF)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(bytes(rows), 6)) + chunk(b'IEND', b''))
 
 
 class Receiver:

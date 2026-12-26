@@ -1363,7 +1363,32 @@ class ReceiverSnapshotTest(unittest.TestCase):
             r = mp.receiver_frame(R(), out, 'live-sending', wait=lambda s: None)
             self.assertEqual('screens/live-sending-receiver.y4m', r['receiver_snapshot'])
             self.assertTrue((out / 'live-sending-receiver.y4m').exists())
+            self.assertEqual('screens/live-sending-receiver.png', r['receiver_frame'])
+            self.assertEqual((2, 2), mp.cc.png_stats((out / 'live-sending-receiver.png').read_bytes())[:2])
+            # A torn snapshot is a recorded problem, never an exception that ends the leg.
+            f.write_bytes(b'YUV4MPEG2 W2 H2 C420jpeg\nFRAME\n' + bytes(2))
+            self.assertIn('unreadable snapshot', mp.receiver_frame(R(), out, 'torn', wait=lambda s: None)['receiver_frame'])
 
             class Outside(R):
                 def text(self): return f'RECV-SNAPSHOT unix_ms={10 ** 13} source=phone session=1 file=/etc/passwd\n'
             self.assertIn('none', mp.receiver_frame(Outside(), out, 'x', wait=lambda s: None)['receiver_frame'])
+
+
+class Y4mToPngTest(unittest.TestCase):
+    """Lead, run 51949167076: the snapshot PNG is made in Python (no ffmpeg at the script tests)."""
+
+    def test_colours_and_size(self):
+        import zlib
+        # 4x2, 4:2:0: left half white (Y 235, neutral chroma), right half black (Y 16).
+        y = bytes([235, 235, 16, 16] * 2)
+        png = mp.y4m_to_png(b'YUV4MPEG2 W4 H2 F30:1 Ip A1:1 C420jpeg\nFRAME\n' + y + bytes([128, 128]) + bytes([128, 128]))
+        self.assertEqual((4, 2), mp.cc.png_stats(png)[:2])
+        idat = png[png.index(b'IDAT') + 4:]
+        raw = zlib.decompressobj().decompress(idat)
+        self.assertEqual(bytes([0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0]), raw[:13])
+
+    def test_refuses_what_it_cannot_read(self):
+        for bad in (b'nope', b'YUV4MPEG2 W4 H2 C444\nFRAME\n' + bytes(24), b'YUV4MPEG2 W3 H2\nFRAME\n' + bytes(9),
+                    b'YUV4MPEG2 W4 H2\nFRAME\n' + bytes(5)):
+            with self.assertRaises(ValueError):
+                mp.y4m_to_png(bad)
