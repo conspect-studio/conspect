@@ -308,12 +308,19 @@ export function SecretStep({
             </li>
           </>
         )}
-        {server !== null && (
-          <li>
-            <Trans>Enter this server address.</Trans>
-            {server}
-          </li>
-        )}
+        <li>
+          {server === null ? (
+            <Trans>
+              Enter the Conspect server address. Conspect could not show it here.
+              Ask the person who manages the server.
+            </Trans>
+          ) : (
+            <>
+              <Trans>Enter this server address.</Trans>
+              {server}
+            </>
+          )}
+        </li>
         {homeAssistant ? (
           <>
             <li>

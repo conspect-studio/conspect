@@ -132,7 +132,12 @@ export function AddAppDialog({
     setErrors(found);
     const first = (["name", "address", "returns"] as const).find((f) => found[f] !== undefined);
     if (first !== undefined) {
-      fields.current[first]?.focus();
+      const node = fields.current[first];
+      node?.focus();
+      // Show the first line of a list of addresses, not where typing ended.
+      if (node) {
+        node.scrollTop = 0;
+      }
     }
     return first !== undefined;
   };
@@ -273,7 +278,7 @@ export function AddAppDialog({
           </p>
         )}
         {kindOf === "area" ? (
-          <textarea {...shared} rows={3} />
+          <textarea {...shared} rows={4} />
         ) : (
           <input {...shared} type={kindOf} />
         )}

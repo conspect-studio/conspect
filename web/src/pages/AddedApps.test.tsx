@@ -588,3 +588,166 @@ describe("remove an app", () => {
     expect(removeButton("Rundown tool")).toHaveFocus();
   });
 });
+
+describe("blocked for now: no row contradicts the alert", () => {
+  const fail = (path: string, type: string): void => {
+    server.use(http.delete(path, () => problem(503, type)));
+  };
+  const addedRow = (): HTMLElement =>
+    within(screen.getByRole("table", { name: "Added apps" })).getByRole("row", { name: /Home Assistant/ });
+  const signedRows = (): HTMLElement[] =>
+    within(screen.getByRole("table", { name: "Signed-in apps" })).getAllByRole("row", { name: /Home Assistant/ });
+
+  async function failRemove(user: UserEvent): Promise<void> {
+    await screen.findByRole("table", { name: "Signed-in apps" });
+    await user.click(removeButton("Home Assistant"));
+    await user.click(within(removeDialog()).getByRole("button", { name: /^(Remove|Try again)$/ }));
+    await within(removeDialog()).findByRole("button", { name: "Try again" });
+    await user.click(within(removeDialog()).getByRole("button", { name: "Cancel" }));
+  }
+  async function failDisconnect(user: UserEvent, name: RegExp): Promise<void> {
+    await user.click(await screen.findByRole("button", { name }));
+    const confirmation = screen.getByRole("alertdialog", { name: "Disconnect this app?" });
+    await user.click(within(confirmation).getByRole("button", { name: "Disconnect" }));
+    await within(confirmation).findByRole("button", { name: "Try again" });
+    await user.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+  }
+
+  it("marks the app and its signed-in rows after a Remove that could not be saved", async () => {
+    grants = [GRANT, { ...GRANT, id: "g2", access: "view" }];
+    fail("*/api/v1/registered-apps/:id", STORAGE);
+    const user = userEvent.setup();
+    renderSection();
+    await failRemove(user);
+    expect(addedRow()).toHaveTextContent("Blocked for now");
+    expect(addedRow()).not.toHaveTextContent(/Connected|Not connected/);
+    expect(signedRows()).toHaveLength(2);
+    for (const row of signedRows()) {
+      expect(row).toHaveTextContent("Blocked for now");
+    }
+  });
+
+  it("keeps saying so while the removal is tried again", async () => {
+    fail("*/api/v1/registered-apps/:id", STORAGE);
+    const user = userEvent.setup();
+    renderSection();
+    await failRemove(user);
+    server.use(http.delete("*/api/v1/registered-apps/:id", () => new Promise<never>(() => undefined)));
+    await user.click(removeButton("Home Assistant"));
+    await user.click(within(removeDialog()).getByRole("button", { name: "Try again" }));
+    await user.keyboard("{Escape}");
+    expect(addedRow()).toHaveTextContent("Blocked for now");
+    expect(signedRows()[0]).toHaveTextContent("Blocked for now");
+  });
+
+  it("claims no block after another kind of failure", async () => {
+    fail("*/api/v1/registered-apps/:id", "/problems/overloaded");
+    const user = userEvent.setup();
+    renderSection();
+    await failRemove(user);
+    expect(addedRow()).toHaveTextContent("Connected");
+    expect(screen.queryByText("Blocked for now")).toBeNull();
+  });
+
+  it("marks the app when its only connection could not be disconnected for good", async () => {
+    fail("*/api/v1/connected-apps/:id", STORAGE);
+    const user = userEvent.setup();
+    renderSection();
+    await failDisconnect(user, /^Disconnect Home Assistant, key admin/);
+    expect(addedRow()).toHaveTextContent("Blocked for now");
+    expect(signedRows()[0]).toHaveTextContent("Not saved");
+  });
+
+  it("still says Connected while another connection of the app works", async () => {
+    grants = [GRANT, { ...GRANT, id: "g2", parent_key_id: "second" }];
+    fail("*/api/v1/connected-apps/:id", STORAGE);
+    const user = userEvent.setup();
+    renderSection();
+    await failDisconnect(user, /^Disconnect Home Assistant, key admin/);
+    expect(addedRow()).toHaveTextContent("Connected");
+    expect(addedRow()).not.toHaveTextContent("Blocked for now");
+  });
+});
+
+describe("add an app: the secret, without a server address", () => {
+  const MISSING =
+    "Enter the Conspect server address. Conspect could not show it here. Ask the person who manages the server.";
+
+  it("keeps the step when the signed-in list could not be loaded", async () => {
+    server.use(http.get("*/api/v1/connected-apps", () => problem(500, "/problems/repository")));
+    const user = userEvent.setup();
+    renderSection();
+    await addHomeAssistant(user);
+    const step = within(dialog()).getByText(MISSING);
+    expect(step.closest("li")).not.toBeNull();
+    expect(within(dialog()).queryByRole("textbox", { name: "Server address" })).toBeNull();
+    expect(dialog()).not.toHaveTextContent("Enter this server address.");
+  });
+
+  it("uses the address it already had when a later load fails", async () => {
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("table", { name: "Signed-in apps" });
+    server.use(http.get("*/api/v1/connected-apps", () => problem(500, "/problems/repository")));
+    await client.invalidateQueries({ queryKey: ["connected-apps"] });
+    await addHomeAssistant(user);
+    expect(field("Server address")).toHaveValue(SIGN_IN);
+    expect(within(dialog()).queryByText(MISSING)).toBeNull();
+  });
+});
+
+describe("keyboard focus in a short dialog", () => {
+  it("brings each control that takes focus into view, but not the text area", async () => {
+    const user = userEvent.setup();
+    renderSection();
+    await openAdd(user);
+    const scrolled: Element[] = [];
+    vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+      scrolled.push(this);
+    });
+    // The trap wraps without scrolling, both ways.
+    for (const shift of [false, true]) {
+      for (let step = 0; step < 6; step += 1) {
+        scrolled.length = 0;
+        await user.tab({ shift });
+        expect(scrolled).toContain(document.activeElement);
+      }
+    }
+    scrolled.length = 0;
+    dialog().querySelector<HTMLElement>(".ca-scroll")?.focus();
+    expect(scrolled).toEqual([]);
+  });
+
+  it("does so in the Disconnect dialog too", async () => {
+    const user = userEvent.setup();
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /^Disconnect Home Assistant/ }));
+    const spy = vi.spyOn(Element.prototype, "scrollIntoView");
+    await user.tab();
+    expect(spy.mock.contexts).toContain(document.activeElement);
+  });
+
+  it("names a registered app first when disconnecting it", async () => {
+    const user = userEvent.setup();
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /^Disconnect Home Assistant/ }));
+    const terms = within(screen.getByRole("alertdialog")).getAllByRole("term");
+    expect(terms.slice(0, 2).map((term) => term.textContent)).toEqual(["Name", "Returns to"]);
+  });
+});
+
+describe("focus after a signed-in app is gone", () => {
+  it("falls back to the Signed-in apps heading", async () => {
+    server.use(http.delete("*/api/v1/connected-apps/:id", () => {
+      grants = [];
+      return new HttpResponse(null, { status: 204 });
+    }));
+    const user = userEvent.setup();
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /^Disconnect Home Assistant/ }));
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Disconnect" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Signed-in apps" })).toHaveFocus();
+    });
+  });
+});

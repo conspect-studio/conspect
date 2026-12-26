@@ -189,3 +189,13 @@ section.connected-apps { container-type: inline-size; min-width: 0; padding: 24p
   .connected-apps .ca-choice { padding-inline: 8px; gap: 8px; }
   .connected-apps.ca-fixed-foot .ca-foot { padding: 12px 16px 16px; }
 }
+/* The text area takes focus by script only on the secret step: no ring there. */
+.connected-apps .ca-scroll[tabindex="-1"]:focus-visible { outline: none; }
+.connected-apps .ca-foot, .connected-apps .ca-ask { gap: 12px; }
+/* A wrapping column left an empty second column under the last button. */
+@media (max-width: 639px) {
+  .connected-apps .ca-foot, .connected-apps.ca-fixed-foot .ca-foot, .connected-apps .ca-ask { flex-wrap: nowrap; }
+}
+/* The Disconnect dialog's buttons get the same line above them. */
+.connected-apps .ca-scroll > .ca-foot { border-top: 1px solid var(--border); padding-top: 16px; margin-inline: -24px; padding-inline: 24px; }
+@media (max-width: 359px) { .connected-apps .ca-scroll > .ca-foot { margin-inline: -16px; padding-inline: 16px; } }

@@ -2436,6 +2436,11 @@ msgstr ""
 msgid "Blocked by guard"
 msgstr ""
 
+#: src/pages/AddedApps.tsx
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Blocked for now"
+msgstr ""
+
 #: src/pages/SupportPage.tsx
 msgid "Blocking"
 msgstr ""
@@ -4362,10 +4367,6 @@ msgstr ""
 msgid "Could not load capabilities."
 msgstr ""
 
-#: src/pages/ConnectedAppsSection.tsx
-msgid "Could not load connected apps"
-msgstr ""
-
 #: src/pages/DeviceDetailPage.tsx
 msgid "Could not load device:"
 msgstr ""
@@ -4418,6 +4419,10 @@ msgstr ""
 
 #: src/pages/SalvosPage.tsx
 msgid "Could not load salvos:"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Could not load signed-in apps"
 msgstr ""
 
 #: src/pages/SourcesPage.tsx
@@ -6236,6 +6241,10 @@ msgstr ""
 
 #: src/resources/FormControls.tsx
 msgid "Enter an exact rational rate like 60000/1001, or a whole number like 50 — never a decimal."
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "Enter the Conspect server address. Conspect could not show it here. Ask the person who manages the server."
 msgstr ""
 
 #: src/pages/CastPage.tsx

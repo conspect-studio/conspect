@@ -156,17 +156,17 @@ describe("connected apps: load states", () => {
     );
     const user = userEvent.setup();
     renderSection();
-    const title = await screen.findByText("Could not load connected apps");
+    const title = await screen.findByText("Could not load signed-in apps");
     const retry = screen.getByRole("button", { name: "Try again" });
     await user.click(retry);
     await waitFor(() => {
-      expect(screen.getByText("Could not load connected apps")).not.toBe(title);
+      expect(screen.getByText("Could not load signed-in apps")).not.toBe(title);
     });
     expect(retry).toHaveFocus();
     fail = false;
     await user.click(retry);
     await screen.findByRole("table");
-    expect(screen.getByRole("heading", { name: "Connected apps" })).toHaveFocus();
+    expect(screen.getByRole("heading", { name: "Signed-in apps" })).toHaveFocus();
   });
 
   it("gives the server's sign-in address when no app has signed in", async () => {
@@ -304,7 +304,7 @@ describe("connected apps: disconnect", () => {
     held.answer(404);
     expect(await screen.findByText(/was disconnected\./)).toBeInTheDocument();
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "Connected apps" })).toHaveFocus();
+      expect(screen.getByRole("heading", { name: "Signed-in apps" })).toHaveFocus();
     });
     expect(screen.getByText("No apps have signed in")).toBeInTheDocument();
   });
@@ -431,7 +431,7 @@ describe("connected apps: disconnect", () => {
     expect(done.closest('[role="status"]')).not.toBeNull();
     expect(screen.queryByRole("button", { name: /Older from/ })).toBeNull();
     // Older was the last row, and held focus.
-    expect(screen.getByRole("heading", { name: "Connected apps" })).toHaveFocus();
+    expect(screen.getByRole("heading", { name: "Signed-in apps" })).toHaveFocus();
   });
 
   it("announces a failure on the page after closing, again on each repeat", async () => {

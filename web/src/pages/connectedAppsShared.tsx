@@ -11,6 +11,7 @@ import {
   DialogPortal,
   DialogTitle,
 } from "../components/ui/dialog";
+import { scrollFocusedIntoView } from "./scrollFocusedIntoView";
 
 /** A host name that may break after its dots, but not before the last label. */
 export function Host({ name }: { readonly name: string }): JSX.Element {
@@ -105,6 +106,7 @@ export function SectionDialog({
               event.preventDefault();
               onEscape();
             }}
+            onFocus={scrollFocusedIntoView}
             onInteractOutside={(event): void => {
               event.preventDefault();
             }}

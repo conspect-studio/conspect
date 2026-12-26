@@ -68,10 +68,18 @@ function ReturnHosts({ app }: { readonly app: RegisteredApp }): JSX.Element {
 export function AddedApps({
   serverAddress,
   connections,
+  disconnectedUnsaved,
+  blocked,
+  onBlocked,
 }: {
   readonly serverAddress: string | null;
   /** Live connections per registered app; undefined while that is not known. */
   readonly connections: ReadonlyMap<string, number> | undefined;
+  /** Per registered app, its connections that are blocked but not saved. */
+  readonly disconnectedUnsaved: ReadonlyMap<string, number>;
+  /** Apps whose removal could not be saved: refused until a restart. */
+  readonly blocked: ReadonlySet<string>;
+  readonly onBlocked: (clientId: string, blocked: boolean) => void;
 }): JSX.Element {
   const { t } = useLingui();
   const locale = useActiveLocale();
@@ -154,6 +162,7 @@ export function AddedApps({
       });
       attemptCount.current += 1;
       setDone({ name: app.name, ended, n: attemptCount.current });
+      onBlocked(id, false);
       void queryClient.invalidateQueries({ queryKey: registeredAppsKey });
       void queryClient.invalidateQueries({ queryKey: connectedAppsKey });
     },
@@ -170,6 +179,8 @@ export function AddedApps({
           error.problemType === STORAGE_PROBLEM,
       };
       setAttempts((current) => new Map(current).set(app.client_id, entry));
+      // Kept while a retry runs, so that no row says "Connected" meanwhile.
+      onBlocked(app.client_id, entry.unsaved === true);
       void queryClient.invalidateQueries({ queryKey: registeredAppsKey });
     },
   });
@@ -317,6 +328,9 @@ export function AddedApps({
               const mark =
                 attempt?.state === "failed" ? `${ids}-${app.client_id}` : undefined;
               const count = connections?.get(app.client_id) ?? 0;
+              const refused =
+                blocked.has(app.client_id) ||
+                (count > 0 && disconnectedUnsaved.get(app.client_id) === count);
               return (
                 <tr role="row" key={app.client_id}>
                   <th scope="row" role="rowheader">
@@ -340,7 +354,9 @@ export function AddedApps({
                   </td>
                   <td role="cell" data-label={t`Status`}>
                     <span>
-                      {connections === undefined ? (
+                      {refused ? (
+                        <Trans>Blocked for now</Trans>
+                      ) : connections === undefined ? (
                         <Trans>Unknown</Trans>
                       ) : count > 0 ? (
                         <Trans>Connected</Trans>
