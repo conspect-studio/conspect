@@ -148,8 +148,23 @@ class LiveService : Service() {
     private var startedWallMs = 0L
         private set
 
+    /** The phone's hold, for the catalog's rotation (the receiver turns the picture upright; moq-ingest). */
+    private val displays = object : android.hardware.display.DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) {}
+        override fun onDisplayRemoved(id: Int) {}
+        override fun onDisplayChanged(id: Int) { if (id == android.view.Display.DEFAULT_DISPLAY) displayRotated() }
+    }
+
+    private fun displayRotated() {
+        val d = getSystemService(android.hardware.display.DisplayManager::class.java)?.getDisplay(android.view.Display.DEFAULT_DISPLAY) ?: return
+        val r = rig as? LiveRig ?: return
+        r.displayRotated(d.rotation)
+        main.post { android.util.Log.i("LiveService", "rotation display=${d.rotation * 90} sent=${r.sentRotation}") }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        getSystemService(android.hardware.display.DisplayManager::class.java)?.registerDisplayListener(displays, main)
         store = LiveIntentStore(intentFile(this))
         LiveNotifications.channels(this)
     }
@@ -206,6 +221,7 @@ class LiveService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { getSystemService(android.hardware.display.DisplayManager::class.java)?.unregisterDisplayListener(displays) }
         // Destroyed while live only when the system kills us; the persisted intent stays for "tap to resume".
         watch(false)
         rig?.release()
@@ -281,6 +297,7 @@ class LiveService : Service() {
             is LiveEffect.StartMedia -> {
                 everSent = false; startedWallMs = fx.intent.startedAtMs
                 if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
+                displayRotated()
                 // Audible on screen or off: a recording that stopped reaching storage is never silent (lead).
                 (rig as? LiveRig)?.onIsoStalled = { main.post { post(listOf(OffScreenEvent.ISO_STALLED)) } }
                 rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor()

@@ -28,6 +28,7 @@ import studio.conspect.cast.tv.live.session.TransportPolicy
 import uniffi.moq.MoqAudioFormat
 import uniffi.moq.MoqAudioInit
 import uniffi.moq.MoqBroadcastProducer
+import uniffi.moq.MoqVideoProperties
 import uniffi.moq.MoqDimensions
 import uniffi.moq.MoqFrame
 import uniffi.moq.MoqMediaProducer
@@ -141,6 +142,29 @@ internal class MoqPublisher(
     }
 
     fun start() = post(LegEvent.Start)
+
+    /**
+     * The clockwise turn (0/90/180/270) the receiver applies to make the sent pixels upright (hang catalog
+     * `video.rotation`, moq-ingest: applied live on a catalog update, before the tile fit). The camera's buffers are
+     * sent unrotated and un-mirrored; the phone's hold decides the turn (lead, run 51873903508: sideways house).
+     */
+    @Volatile var videoRotation: Int = 0
+        private set
+
+    fun rotate(degrees: Int) {
+        val d = ((degrees % 360) + 360) % 360
+        require(d % 90 == 0)
+        if (d == videoRotation) return
+        videoRotation = d
+        synchronized(lock) { leg }?.let { applyRotation(it) }
+    }
+
+    private fun applyRotation(l: Leg) {
+        if (!l.video) return
+        runCatching { l.broadcast.setVideoProperties(MoqVideoProperties(rotation = videoRotation.toDouble())) }
+            .onFailure { mark("rotation-refused ${it.javaClass.simpleName}") }
+            .onSuccess { mark("rotation=$videoRotation") }
+    }
 
     /** A held leg (auth, session ended, codec, takeover) was resolved by the owner: dial again. */
     fun resume() = post(LegEvent.Resume)
@@ -280,6 +304,7 @@ internal class MoqPublisher(
             // change it. 30 s is above anything the engine asks for (up to ~1.5 s), so the app leaves it.
             val a = if (audio) broadcast.publishAudio(MoqAudioInit(MoqAudioFormat.AAC, checkNotNull(asc))) else null
             reached("tracks")
+            if (video) runCatching { broadcast.setVideoProperties(MoqVideoProperties(rotation = videoRotation.toDouble())) }
             broadcast.announce(MoqRoute())
             reached("announced"); mark("announced")
             val l = Leg(lease, moq, broadcast)

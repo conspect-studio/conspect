@@ -16,6 +16,35 @@ internal object LiveLayout {
      */
     data class PreviewFit(val sx: Float, val sy: Float, val rotateDeg: Float, val shownW: Float, val shownH: Float)
 
+    /**
+     * The general form (lead, run 51873903508: the landscape preview lay on its side). [textureDeg] is the clockwise
+     * turn the SurfaceTexture already applies to the buffer (read from its transform matrix with [textureTurn]: the
+     * sensor orientation on most devices, but some Android versions fold the display rotation in); [uprightDeg] is the
+     * clockwise turn that makes the buffer upright in the view as it is now. The rest is turned here.
+     */
+    fun previewFitFor(viewW: Int, viewH: Int, bufW: Int, bufH: Int, textureDeg: Int, uprightDeg: Int): PreviewFit {
+        val t = ((textureDeg % 360) + 360) % 360
+        val u = ((uprightDeg % 360) + 360) % 360
+        val quarter = u % 180 == 90
+        val aspect = if (quarter) bufH.toFloat() / bufW else bufW.toFloat() / bufH
+        val vw = viewW.toFloat(); val vh = viewH.toFloat()
+        val (shownW, shownH) = if (vw / vh > aspect) vh * aspect to vh else vw to vw / aspect
+        val r = ((u - t) % 360 + 360) % 360
+        val sideways = r == 90 || r == 270
+        val preW = if (sideways) shownH else shownW
+        val preH = if (sideways) shownW else shownH
+        return PreviewFit(preW / vw, preH / vh, r.toFloat(), shownW, shownH)
+    }
+
+    /**
+     * The clockwise quarter turn in a SurfaceTexture transform matrix (column-major 4x4 from getTransformMatrix):
+     * GLConsumer::computeTransformMatrix gives m0,m1,m4,m5 of (1,0,0,-1) for none, (0,-1,-1,0) for 90, (-1,0,0,1) for
+     * 180 and (0,1,1,0) for 270, times any crop scale. Mirroring is not expected (un-mirrored back camera).
+     */
+    fun textureTurn(m: FloatArray): Int = if (kotlin.math.abs(m[0]) >= kotlin.math.abs(m[1])) {
+        if (m[0] > 0) 0 else 180
+    } else if (m[1] < 0) 90 else 270
+
     fun previewFit(viewW: Int, viewH: Int, bufW: Int, bufH: Int, sensorDeg: Int, displayDeg: Int): PreviewFit {
         val d = ((displayDeg % 360) + 360) % 360
         // The picture as the person sees it on screen: landscape when the sensor and display turns cancel.

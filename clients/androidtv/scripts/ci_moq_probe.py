@@ -175,12 +175,24 @@ RECEIVER_HTTPS = 4446
 RECEIVER_SOURCE = 'phone'
 
 
+def receiver_frame(receiver, out: Path, name: str) -> dict:
+    """The receiver's picture now (lead item 5: what the studio gets must be upright, not only the preview): its
+    snapshot y4m as a PNG next to the phone's screenshot. Evidence for a human eye; never fails a shot itself."""
+    snap = getattr(receiver, 'snapshots', None)
+    src = snap / f'{RECEIVER_SOURCE}.y4m' if snap else None
+    if not src or not src.exists():
+        return dict(receiver_frame='none (receiver has no snapshot)')
+    png = out / f'{name}-receiver.png'
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(src), '-frames:v', '1', str(png)], capture_output=True, timeout=60)
+    return dict(receiver_frame=f'screens/{png.name}' if r.returncode == 0 and png.exists() else f'ffmpeg exit {r.returncode}')
+
+
 class Receiver:
     """moq-ingest's real receiver (examples/moq_ingest_receiver): the lease API over HTTPS and MoQ ingest on QUIC,
     both with one self-signed certificate the test pins. The app's own lease client mints every ticket."""
 
     def __init__(self, binary: Path | None) -> None:
-        self.binary, self.proc, self.log = binary, None, None
+        self.binary, self.proc, self.log, self.snapshots = binary, None, None, None
         self.token = secrets.token_urlsafe(24)
         self.fingerprint = ''
 
@@ -189,6 +201,11 @@ class Receiver:
         env = dict(os.environ, MOQ_RECEIVER_BIND=f'[::]:{PORT + 10}', MOQ_RECEIVER_HTTP='[::1]:4445',
                    MOQ_RECEIVER_HTTPS=f'[::]:{RECEIVER_HTTPS}', MOQ_RECEIVER_HOST='10.0.2.2',
                    MOQ_RECEIVER_SOURCES=RECEIVER_SOURCE, MOQ_RECEIVER_TOKEN=self.token, MOQ_RECEIVER_SECS='3600')
+        # The receiver's own decoded tile, about once a second, as the programme shows it (moq-ingest: upright,
+        # fitted with bars). Receivers that predate it ignore the variable.
+        self.snapshots = work / 'snapshots'
+        self.snapshots.mkdir(exist_ok=True)
+        env['MOQ_RECEIVER_SNAPSHOT_DIR'] = str(self.snapshots)
         if os.environ.get('MOQ_RECEIVER_LD_LIBRARY_PATH'):
             env['LD_LIBRARY_PATH'] = os.environ['MOQ_RECEIVER_LD_LIBRARY_PATH']
         self.proc = subprocess.Popen([str(self.binary)], stdout=self.log.open('w'), stderr=subprocess.STDOUT, env=env,
@@ -775,6 +792,8 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             (out / f'{name}.png').write_bytes(data)
             w, h, _ = cc.png_stats(data)
             shots[name] = dict(file=f'screens/{name}.png', width=w, height=h, **state)
+            if name in ('live-sending', 'live-landscape'):
+                shots[name].update(receiver_frame(receiver, out, name))
         except Exception as exc:  # the capture itself failed: record why, and the state
             shots[name] = dict(error=type(exc).__name__, **state)
 

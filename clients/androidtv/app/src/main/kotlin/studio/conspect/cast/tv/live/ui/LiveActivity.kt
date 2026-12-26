@@ -136,10 +136,17 @@ class LiveActivity : Activity() {
             android.view.Surface.ROTATION_90 -> 90; android.view.Surface.ROTATION_180 -> 180
             android.view.Surface.ROTATION_270 -> 270; else -> 0
         }
-        val f = LiveLayout.previewFit(v.width, v.height, 1280, 720, sensor, display)
+        // The turn the texture really applies (its transform matrix), not an assumed one: on the run's emulator the
+        // landscape preview lay on its side because the texture had turned it already (lead, run 51873903508).
+        val upright = studio.conspect.cast.tv.iso.camera.recordingRotation(sensor, display / 90, false)
+        val f = LiveLayout.previewFitFor(v.width, v.height, 1280, 720, textureDeg ?: sensor, upright)
         val cx = v.width / 2f; val cy = v.height / 2f
         v.setTransform(android.graphics.Matrix().apply { setScale(f.sx, f.sy, cx, cy); postRotate(f.rotateDeg, cx, cy) })
     }
+
+    /** The clockwise turn in the preview texture's own transform, once a frame has arrived. */
+    private var textureDeg: Int? = null
+    private val textureMatrix = FloatArray(16)
 
     private fun previewSensorDeg(): Int = runCatching {
         val m = getSystemService(android.hardware.camera2.CameraManager::class.java)
@@ -263,6 +270,13 @@ class LiveActivity : Activity() {
                     return true
                 }
                 override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {
+                    t.getTransformMatrix(textureMatrix)
+                    val turn = LiveLayout.textureTurn(textureMatrix)
+                    if (turn != textureDeg) {
+                        textureDeg = turn
+                        if (studio.conspect.cast.tv.BuildConfig.DEBUG) android.util.Log.i("LiveScreen", "texture turn=$turn sensor=${previewSensorDeg()}")
+                        fitPreview(previewView)
+                    }
                     if (!pictureSeen) { pictureSeen = true; runOnUiThread { render() } }
                 }
             }

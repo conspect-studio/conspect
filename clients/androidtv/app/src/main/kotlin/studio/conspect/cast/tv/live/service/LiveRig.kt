@@ -25,6 +25,9 @@ import studio.conspect.cast.tv.live.session.VideoStep
 internal interface VideoSource {
     /** Clock of the frame timestamps (camera SENSOR_INFO_TIMESTAMP_SOURCE: REALTIME is BOOTTIME). */
     val domain: PublishClock.Domain
+    /** The camera's SENSOR_ORIENTATION and facing, or null for a source that is upright already (a test pattern). */
+    val sensorDeg: Int? get() = null
+    val front: Boolean get() = false
     /** Start delivering frames into [encoder]; [failed] restarts this source only. */
     fun start(encoder: studio.conspect.cast.tv.live.media.FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit)
     fun stop()
@@ -199,13 +202,23 @@ internal class LiveRig(
         onChanged()
     }.let {}
 
+    /** The display's rotation (0..3) now: the turn the receiver needs follows how the phone is held. */
+    @Volatile private var displayQuarter = 0
+    /** The clockwise turn sent in the catalog (hang video.rotation), so the receiver's picture is upright. */
+    val sentRotation: Int get() = video?.sensorDeg?.let {
+        studio.conspect.cast.tv.iso.camera.recordingRotation(it, displayQuarter, video.front) } ?: 0
+    fun displayRotated(quarter: Int) = h.post {
+        displayQuarter = ((quarter % 4) + 4) % 4
+        publisher?.rotate(sentRotation)
+    }.let {}
+
     private fun startPublisher(wantVideo: Boolean, wantAudio: Boolean) {
         publisher = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }) { v ->
             val was = view?.sending
             view = v
             h.post { legChanged(v.leg) }
             if (was != v.sending) onChanged()
-        }.also { it.start() }
+        }.also { it.rotate(sentRotation); it.start() }
     }
 
     /** Rig thread. The publish leg's state into the supervisor; its effects back onto the rig. */

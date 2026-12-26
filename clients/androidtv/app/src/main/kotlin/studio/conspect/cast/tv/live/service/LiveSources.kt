@@ -145,6 +145,11 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
  * A failure (disconnect, error, gate taken) goes to `failed`, and the rig restarts this source only.
  */
 internal class CameraVideoSource(private val context: Context, private val cameraId: String) : VideoSource {
+    private val facts by lazy {
+        runCatching { context.getSystemService(CameraManager::class.java).getCameraCharacteristics(cameraId) }.getOrNull()
+    }
+    override val sensorDeg: Int get() = facts?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+    override val front: Boolean get() = facts?.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
     private val manager = context.getSystemService(CameraManager::class.java)
     override val domain: PublishClock.Domain = runCatching {
         if (manager.getCameraCharacteristics(cameraId)[CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE] ==
