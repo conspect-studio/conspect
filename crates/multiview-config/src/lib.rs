@@ -2700,7 +2700,15 @@ impl Source {
                     )));
                 }
             }
-            SourceKind::Moq { token, .. } => {
+            SourceKind::Moq { token, lead_ms, .. } => {
+                if !schema::MOQ_LEAD_MS_RANGE.contains(lead_ms) {
+                    return Err(ConfigError::Validation(format!(
+                        "source {:?}: moq lead_ms {lead_ms} is outside {}..={} ms",
+                        self.id,
+                        schema::MOQ_LEAD_MS_RANGE.start(),
+                        schema::MOQ_LEAD_MS_RANGE.end()
+                    )));
+                }
                 // The ingest URL is derived from the source id and leased per
                 // publish; only the optional bearer needs a structural check.
                 if matches!(token.as_deref(), Some("")) {
