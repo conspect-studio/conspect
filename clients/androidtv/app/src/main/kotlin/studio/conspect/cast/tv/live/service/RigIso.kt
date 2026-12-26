@@ -64,11 +64,17 @@ internal class RigIso(private val context: Context, private val cameraId: String
         override val written: Long get() = rec.written
         @Volatile override var onFault: (() -> Unit)? = null
         override val stats: String get() = "in:${rec.framesIn};dropped:${rec.framesDropped};video_out:${rec.videoSamples};" +
-            "audio_out:${rec.audioSamples};file_drops:${rec.fileDrops}"
+            "audio_out:${rec.audioSamples};file_drops:${rec.fileDrops};pcm_in:${rec.pcmIn};pcm_dropped:${rec.pcmDropped};" +
+            "pcm_gap_max_ms:${rec.pcmGapMaxUs / 1000}"
+        override val soundLost: Boolean get() = rec.pcmDropped > 0
         override fun close(clean: Boolean) {
             val ok = rec.finish()
+            // Lead (run 9e82f26c): a dropped sound block is reported in the take's status, never only counted. The
+            // take is kept, published as incomplete (INTERRUPTED: "parts may be missing"), like a standalone take
+            // without mic coverage.
+            if (rec.pcmDropped > 0) android.util.Log.w("RigIso", "ISO sound blocks dropped=${rec.pcmDropped} of ${rec.pcmIn}")
             val done = CountDownLatch(1)
-            main.post { controller.publishForRig(id, clean && ok) { done.countDown() } }
+            main.post { controller.publishForRig(id, clean && ok && rec.pcmDropped == 0L) { done.countDown() } }
             done.await(10, TimeUnit.SECONDS)
         }
     }

@@ -96,6 +96,8 @@ internal class LiveRig(
         val fileBytes: Long get() = bytes
         /** Samples the file thread has taken into the take (progress between fragments). */
         val written: Long get() = fileBytes
+        /** Sound was lost from the take (a mic block dropped): shown at once, and the take is published incomplete. */
+        val soundLost: Boolean get() = false
         /** Frames offered by the camera, frames the ISO encoder refused (no free input), samples written (item 8). */
         val stats: String get() = ""
         /** Set by the rig: the recorder faulted (any thread). The rig closes this take and opens a new one. */
@@ -117,6 +119,11 @@ internal class LiveRig(
             android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes} written=${take.written} ${take.stats}")
             onIsoStalled?.invoke(); onChanged()
         } else if (!g.stalled && isoProblem == "The ISO is not writing to storage") { isoProblem = null; onChanged() }
+        if (take.soundLost && isoProblem == null) {
+            isoProblem = "ISO sound has gaps · the take is kept, marked incomplete"
+            android.util.Log.w("LiveRig", "iso sound lost ${take.stats}")
+            onChanged()
+        }
         h.postDelayed(::watchIso, 1_000)
     }
     /** The ISO take's frame counters (diagnostics): offered by the camera vs refused by the encoder vs written. */

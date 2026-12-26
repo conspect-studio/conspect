@@ -49,6 +49,12 @@ internal class RigIsoRecorder(
     private val handler: Handler = GuardedHandler(thread.looper, "iso") { e -> fail(e) }
     private val video: MediaCodec
     private val audio: MediaCodec?
+    /** The ISO's sound on its own thread at audio priority (lead, run 9e82f26c: a 171 ms hole in the ISO sound while
+     *  the software video encoder took up to 949 ms; picture work must never starve the mic's queue). */
+    private val audioThread = HandlerThread("rig-iso-audio", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
+    private val audioHandler: Handler = GuardedHandler(audioThread.looper, "iso-audio") { e -> fail(e) }
+    /** Output side shared by both encoders' threads: the file's open state, the early queue, the counters. */
+    private val mux = Any()
     private val fileThread = HandlerThread("rig-iso-file").apply { start() }
     private val fileHandler: Handler = GuardedHandler(fileThread.looper, "iso-file") { e -> handler.post { fail(e) } }
     /** File thread only. */
@@ -82,6 +88,15 @@ internal class RigIsoRecorder(
         private set
     @Volatile var audioSamples = 0L
         private set
+    /** Mic blocks offered, dropped from the ISO's own queue (full: the AAC encoder had no free input), and the
+     *  largest gap between consecutive blocks' stamps beyond one block (a hole before the ISO: the mic itself). */
+    @Volatile var pcmIn = 0L
+        private set
+    @Volatile var pcmDropped = 0L
+        private set
+    @Volatile var pcmGapMaxUs = 0L
+        private set
+    private var lastPcmEndUs = Long.MIN_VALUE
     @Volatile var bytes = 0L
         private set
     /** Samples dropped because the file thread fell more than [MAX_QUEUED] bytes behind (a stalled disk). */
@@ -124,7 +139,7 @@ internal class RigIsoRecorder(
             video.configure(videoFormat(cbr = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
         audio = if (microphone) MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also { a ->
-            a.setCallback(guarded("iso", ::fail, AudioCallback()), handler)
+            a.setCallback(guarded("iso", ::fail, AudioCallback()), audioHandler)
             a.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, LiveAudioEncoder.RATE, 1).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 setInteger(MediaFormat.KEY_BIT_RATE, audioBits)
@@ -188,9 +203,13 @@ internal class RigIsoRecorder(
 
     private fun pushPcmUnguarded(pcm: ShortArray, ptsUs: Long) {
         if (audio == null || !accepting) return
-        handler.post {
+        // Mic thread: where a hole starts is told apart here. A stamp gap is upstream (the mic); a queue drop is ours.
+        pcmIn++
+        if (lastPcmEndUs != Long.MIN_VALUE) pcmGapMaxUs = maxOf(pcmGapMaxUs, ptsUs - lastPcmEndUs)
+        lastPcmEndUs = ptsUs + pcm.size * 1_000_000L / LiveAudioEncoder.RATE
+        audioHandler.post {
             if (!accepting) return@post
-            if (pendingPcm.size >= 32) pendingPcm.removeFirst()
+            if (pendingPcm.size >= 32) { pendingPcm.removeFirst(); pcmDropped++ }
             pendingPcm.addLast(pcm to ptsUs)
             feedAudio()
         }
@@ -211,13 +230,12 @@ internal class RigIsoRecorder(
     }
 
     private fun fail(e: Exception) {
-        if (failed) return
-        failed = true
+        synchronized(this) { if (failed) return; failed = true }
         videoDone.countDown(); audioDone.countDown()
         onError(e)
     }
 
-    private fun write(isVideo: Boolean, c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+    private fun write(isVideo: Boolean, c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) = synchronized(mux) {
         try {
             val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
             val buf = c.getOutputBuffer(index)
@@ -287,7 +305,7 @@ internal class RigIsoRecorder(
 
     private fun main(work: () -> Unit) = handler.post(work)
 
-    private fun formatReady(isVideo: Boolean, format: MediaFormat) {
+    private fun formatReady(isVideo: Boolean, format: MediaFormat) = synchronized(mux) {
         try {
             if (isVideo) { videoFormat = format; videoTrack = 0 } else { audioFormat = format; audioTrack = 1 }
             if (videoTrack >= 0 && (audio == null || audioTrack >= 0) && !muxing) {
@@ -364,19 +382,17 @@ internal class RigIsoRecorder(
      */
     fun finish(timeoutMs: Long = 3_000): Boolean {
         accepting = false
-        handler.post {
-            freeVideo.poll()?.let { endVideo(it) }
-            freeAudio.removeFirstOrNull()?.let { endAudio(it) }
-        }
+        handler.post { freeVideo.poll()?.let { endVideo(it) } }
+        audioHandler.post { freeAudio.removeFirstOrNull()?.let { endAudio(it) } }
         val drained = videoDone.await(timeoutMs, TimeUnit.MILLISECONDS) and audioDone.await(timeoutMs, TimeUnit.MILLISECONDS)
         val stopped = CountDownLatch(1)
-        handler.post {
-            runCatching { video.stop() }; runCatching { video.release() }
-            runCatching { audio?.stop() }; runCatching { audio?.release() }
-            stopped.countDown()
-        }
+        val audioStopped = CountDownLatch(1)
+        handler.post { runCatching { video.stop() }; runCatching { video.release() }; stopped.countDown() }
+        audioHandler.post { runCatching { audio?.stop() }; runCatching { audio?.release() }; audioStopped.countDown() }
         stopped.await(timeoutMs, TimeUnit.MILLISECONDS)
+        audioStopped.await(timeoutMs, TimeUnit.MILLISECONDS)
         thread.quitSafely()
+        audioThread.quitSafely()
         // The file thread runs after every queued sample: the last fragment, fsynced.
         val closed = CountDownLatch(1)
         var ok = false
