@@ -1571,6 +1571,15 @@ class OrientationTest(unittest.TestCase):
 
 
 class SwitchTapsTest(unittest.TestCase):
+    def test_no_logcat_call_names_a_tag_twice(self):
+        # Lead (run 51983225529): '-s LiveRig:I LiveRig:W' keeps only the last spec (W), so the I-level
+        # "camera switched" line of the five taps was filtered out and the taps read as "0 switches".
+        import re as _re
+        src = (Path(__file__).parent / 'ci_moq_probe.py').read_text()
+        for call in _re.findall(r"'logcat',[^)]*", src):
+            tags = _re.findall(r"'([A-Za-z0-9_.]+):[VDIWEF*]'", call)
+            self.assertEqual(len(tags), len(set(tags)), call)
+
     def test_five_fast_taps_must_give_one_switch(self):
         one = 'I LiveRig: camera switched front=false rotation=90 in 380 ms\n'
         self.assertTrue(mp.taps_proof(one, 5)['ok'])

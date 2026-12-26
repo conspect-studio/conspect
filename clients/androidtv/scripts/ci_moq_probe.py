@@ -1710,7 +1710,7 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             taps = 5
             device.raw('shell', ' ; '.join([f'input tap {at[0]} {at[1]}'] * taps), timeout=30)
             sleep(4)
-            log = device.raw('shell', 'logcat', '-d', '-s', 'LiveRig:I', 'LiveRig:W', timeout=30).stdout.decode('utf-8', 'replace')
+            log = device.raw('shell', 'logcat', '-d', '-s', 'LiveRig:I', timeout=30).stdout.decode('utf-8', 'replace')
             shots['live-switch-taps'] = taps_proof(log, taps)
         else:
             shots['live-switch-taps'] = dict(ok=False, problems=['no enabled Switch after the first switch'])
