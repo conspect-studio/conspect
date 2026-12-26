@@ -141,6 +141,8 @@ pub mod whip;
 pub mod event_journal;
 pub mod source_demand;
 pub mod source_events;
+/// Recording one source on its own (ISO, #95).
+pub mod source_recording;
 pub mod source_tally;
 #[cfg(feature = "embed-web")]
 pub mod spa;

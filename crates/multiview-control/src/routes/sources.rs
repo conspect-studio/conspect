@@ -27,7 +27,7 @@ use crate::typed_resources::{validated_body, with_apply, ApplyMode, TypedCollect
 /// Parse a stored (already ADR-W015-validated) source body back into the
 /// canonical config type, or `None` for a legacy/foreign document that does
 /// not parse (then no live apply is attempted — restart semantics).
-fn parse_stored_source(body: &serde_json::Value) -> Option<multiview_config::Source> {
+pub(crate) fn parse_stored_source(body: &serde_json::Value) -> Option<multiview_config::Source> {
     serde_json::from_value(body.clone()).ok()
 }
 
@@ -563,7 +563,7 @@ pub(crate) fn accepted_source_exists(state: &AppState, id: &str) -> bool {
     accepted_source(state, id).is_ok()
 }
 
-fn accepted_source(state: &AppState, id: &str) -> ControlResult<VersionedResource> {
+pub(crate) fn accepted_source(state: &AppState, id: &str) -> ControlResult<VersionedResource> {
     accepted_sources(state)?
         .into_iter()
         .find(|entry| entry.resource.id == id)
@@ -994,6 +994,9 @@ pub(crate) async fn delete_source(
         &id,
         None,
     );
+    if let Some(recorder) = &state.source_recorder {
+        crate::source_recording::end(recorder, &id).await;
+    }
     let mode = live_apply_remove(&state, &id);
     Ok(with_apply(mode, StatusCode::NO_CONTENT.into_response()))
 }

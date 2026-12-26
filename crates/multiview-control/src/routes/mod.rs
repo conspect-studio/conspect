@@ -1443,6 +1443,18 @@ fn resource_router() -> Router<AppState> {
         .route("/sources/{id}/tally", get(crate::source_tally::stream_tally))
         .route("/sources/{id}/start", post(sources::start_source))
         .route("/sources/{id}/stop", post(sources::stop_source))
+        .route(
+            "/sources/{id}/recording",
+            get(crate::source_recording::get_recording),
+        )
+        .route(
+            "/sources/{id}/recording/arm",
+            post(crate::source_recording::arm_recording),
+        )
+        .route(
+            "/sources/{id}/recording/disarm",
+            post(crate::source_recording::disarm_recording),
+        )
         .route("/sources/import/m3u", post(iptv::import_m3u))
         .route("/iptv", get(iptv::get_iptv).put(iptv::put_iptv))
         .route(

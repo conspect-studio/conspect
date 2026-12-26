@@ -1033,6 +1033,8 @@ pub struct AppState {
     /// Source demand status and preview leases. `None` on run paths with no
     /// demand manager: every source then reports as running at boot did.
     pub source_demand: Option<crate::source_demand::SharedSourceDemand>,
+    /// Records sources (#95). `None` on run paths that cannot.
+    pub source_recorder: Option<crate::source_recording::SharedSourceRecorder>,
     /// Optional raw marker journal reader; absent until wired by the binary.
     pub event_journal: Option<crate::event_journal::JournalReader>,
     /// Optional operator test-injection adapter (ADR-0183 item 5); absent
@@ -1381,6 +1383,7 @@ impl AppState {
             speech: None,
             source_events: None,
             source_demand: None,
+            source_recorder: None,
             event_journal: None,
             source_event_test_injector: None,
             automation: None,
@@ -1753,6 +1756,16 @@ impl AppState {
         provider: crate::source_events::SharedSourceEvents,
     ) -> Self {
         self.source_events = Some(provider);
+        self
+    }
+
+    /// Attach what records sources.
+    #[must_use]
+    pub fn with_source_recorder(
+        mut self,
+        recorder: crate::source_recording::SharedSourceRecorder,
+    ) -> Self {
+        self.source_recorder = Some(recorder);
         self
     }
 
