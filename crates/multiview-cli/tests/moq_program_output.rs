@@ -100,6 +100,44 @@ fn adts_frames(stream: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+/// The tone's own edge (ms after `mark_us`) in the spliced fixture audio
+/// alone, decoded with each AAC frame at its sender time: the AAC frame and
+/// its overlap smear the cut, so a perfect chain measures this, not 0.
+fn fixture_sound_edge_ms(dir: &Path, mark_us: u64) -> f64 {
+    let raw = |tone: bool| {
+        let stream = std::fs::read(dir.join(format!("a-{tone}.aac"))).unwrap();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 7 <= stream.len() {
+            let len = (usize::from(stream[i + 3] & 3) << 11)
+                | (usize::from(stream[i + 4]) << 3)
+                | usize::from(stream[i + 5] >> 5);
+            if len < 7 || i + len > stream.len() {
+                break;
+            }
+            out.push(stream[i..i + len].to_vec());
+            i += len;
+        }
+        out
+    };
+    let (tone, silent) = (raw(true), raw(false));
+    let spliced: Vec<u8> = (0..tone.len().min(silent.len()))
+        .flat_map(|a| {
+            let pts = (a as u64) * 1_024_000_000 / 48_000;
+            if pts >= mark_us {
+                silent[a].clone()
+            } else {
+                tone[a].clone()
+            }
+        })
+        .collect();
+    let path = dir.join("spliced.aac");
+    std::fs::write(&path, spliced).unwrap();
+    let pcm = program_audio(&path);
+    let last = pcm.iter().rposition(|s| s.abs() > 0.05).expect("tone") + 1;
+    last as f64 / 48.0 - mark_us as f64 / 1000.0
+}
+
 struct Fixture {
     video: Vec<Vec<u8>>,
     audio: Vec<Vec<u8>>,
@@ -462,13 +500,13 @@ async fn a_late_phone_reaches_programme_pixels_and_tone() {
 /// the source's lead at 250 ms, returns (heard dropout in ms, the A/V offset
 /// in ms of an edge marked on both 1.5 s after the stall: sound minus
 /// picture).
-async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) {
+async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64, f64) {
     real_path(protocol, stall, false).await
 }
 
 /// [`real_path_stall`]; `early` dials before the programme starts (the
 /// engine still building), as a phone left connected over a restart does.
-async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64, f64) {
+async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64, f64, f64) {
     use multiview_h3::{EndpointParts, H3Endpoint, H3Limits, WtHandler};
     const STALL_AT: Duration = Duration::from_secs(2);
     // The black/silent edge (sender time; an IDR: keyint 25).
@@ -746,11 +784,17 @@ async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64
         video_start * 1000.0
     );
     let av_ms = sound_edge_ms - picture_edge_ms;
+    let content_ms = fixture_sound_edge_ms(dir.path(), mark_us);
+    eprintln!(
+        "{protocol} stall {} ms: placement A/V {:+.1} ms (fixture's own sound edge {content_ms:+.1} ms)",
+        stall.as_millis(),
+        av_ms - content_ms
+    );
     eprintln!(
         "{protocol} stall {} ms, lead 250 ms: heard dropout {dropout_ms} ms; edge: picture {picture_edge_ms:.1} ms, sound {sound_edge_ms:.1} ms, A/V {av_ms:+.1} ms (+: sound after picture)",
         stall.as_millis()
     );
-    (dropout_ms, av_ms)
+    (dropout_ms, av_ms, av_ms - content_ms)
 }
 
 /// The cushion table's 250 and 500 ms rows through the real path, on both
@@ -763,10 +807,18 @@ async fn a_stall_through_the_real_path_costs_stall_minus_lead() {
         return;
     }
     for protocol in ["moq-transport-16", "moq-transport-18"] {
-        let (_, still) = real_path_stall(protocol, Duration::ZERO).await;
+        let (_, still, still_placed) = real_path_stall(protocol, Duration::ZERO).await;
         eprintln!("{protocol}: A/V with no stall {still:+.1} ms");
-        let (short, _) = real_path_stall(protocol, Duration::from_millis(250)).await;
-        let (long, av) = real_path_stall(protocol, Duration::from_millis(500)).await;
+        let (short, _, short_placed) = real_path_stall(protocol, Duration::from_millis(250)).await;
+        let (long, av, long_placed) = real_path_stall(protocol, Duration::from_millis(500)).await;
+        // The picture is on the output tick nearest to its sound: beyond the
+        // fixture's own edge, at most half a 25 fps frame (+5 ms).
+        for (row, placed) in [(0, still_placed), (250, short_placed), (500, long_placed)] {
+            assert!(
+                placed.abs() <= 25.0,
+                "{protocol}: {row} ms stall: placement A/V {placed:+.1} ms"
+            );
+        }
         assert!(
             short <= 40.0,
             "{protocol}: 250 ms stall under a 250 ms lead: {short} ms heard"
@@ -792,6 +844,10 @@ async fn a_phone_dialled_before_the_programme_starts_plays_at_its_lead() {
         missing("ffmpeg CLI unavailable");
         return;
     }
-    let (_, av) = real_path("moq-transport-16", Duration::ZERO, true).await;
+    let (_, av, placed) = real_path("moq-transport-16", Duration::ZERO, true).await;
     assert!(av.abs() <= 60.0, "A/V of an early phone: {av:+.1} ms");
+    assert!(
+        placed.abs() <= 25.0,
+        "placement A/V of an early phone: {placed:+.1} ms"
+    );
 }
