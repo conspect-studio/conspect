@@ -15,7 +15,7 @@
 //!      `fresh - 5 <= dropped <= fresh - 1`;
 //!    - inactive sender: zero sends and zero drops;
 //!    - the clock-side cost of the aux duty in the real run, measured per fresh
-//!      tick around `WithAuxTick::after_compose`: max below half a tick
+//!      tick around `WithAuxTick::before_compose`: max below half a tick
 //!      (16.7 ms at 30000/1001, the design's Program protection bound). A real
 //!      run has only ~90 samples, so its p99 is its max and measures runner
 //!      preemption, not the code; the code's own cost is part 3.
@@ -80,11 +80,11 @@ struct RunResult {
     ticks: u64,
     repeated: u64,
     contiguous: bool,
-    /// Wall time of each fresh tick's `after_compose` (the aux duty), sorted.
+    /// Wall time of each fresh tick's `before_compose` (the aux duty), sorted.
     offer_ns: Vec<u64>,
 }
 
-/// Times the wrapped control's `after_compose` per fresh tick.
+/// Times the wrapped control's `before_compose` per fresh tick.
 struct Timed<C> {
     inner: C,
     ns: Arc<Mutex<Vec<u64>>>,
@@ -92,14 +92,14 @@ struct Timed<C> {
 
 impl<C: FrameControl> FrameControl for Timed<C> {
     fn before_compose(&mut self, drive: &mut CompositorDrive<Nv12Image>, tick: Tick) {
-        self.inner.before_compose(drive, tick);
-    }
-    fn after_compose(&mut self, frame: &CompositedFrame) {
         let started = Instant::now();
-        self.inner.after_compose(frame);
+        self.inner.before_compose(drive, tick);
         let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         // Test bookkeeping only, outside the measured span.
         self.ns.lock().unwrap().push(ns);
+    }
+    fn after_compose(&mut self, frame: &CompositedFrame) {
+        self.inner.after_compose(frame);
     }
     fn on_repeat(&mut self, drive: &mut CompositorDrive<Nv12Image>, tick: Tick) {
         self.inner.on_repeat(drive, tick);
@@ -356,4 +356,57 @@ fn an_offer_to_a_wedged_or_dead_aux_thread_is_microseconds() {
         u64::try_from(OFFERS).unwrap()
     );
     check("dead", &dead);
+}
+
+/// #1156: a picture that Program misses costs the routed layouts nothing. With a GPU that
+/// is too late for every tick they still get every tick Program tried, once and in order.
+#[test]
+fn the_aux_thread_gets_the_ticks_whose_program_picture_is_missed() {
+    use multiview_compositor::backend::RunBackend;
+    const RUN: u64 = 45;
+    for late in [16, 40] {
+        let cadence = Rational::FPS_29_97;
+        let (backend, _gpu) = RunBackend::simulated_gpu(Duration::from_millis(late)).unwrap();
+        let time: Arc<dyn TimeSource> = Arc::new(MonotonicTimeSource::new());
+        let mut runtime = EngineRuntime::new(
+            OutputClock::new(cadence).unwrap(),
+            drive(cadence).with_backend(backend),
+            time,
+            RealtimePacer,
+        );
+        let missed = runtime.compose_deadline_misses_counter();
+        let repeated = runtime.frames_repeated_counter();
+        let (tx, rx) = aux_tick_channel();
+        tx.active_flag().store(true, Ordering::Release);
+        let (sent, dropped) = (tx.sent_counter(), tx.dropped_counter());
+        let reader = std::thread::spawn(move || rx.iter().map(|t| t.index).collect::<Vec<_>>());
+        let publisher: EnginePublisher<u64, u64> = EnginePublisher::new(8);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(runtime.run_for_with_frame_control(
+            &publisher,
+            &StopSignal::new(),
+            RUN,
+            |f| f.tick.index,
+            |_| None,
+            WithAuxTick {
+                inner: ClosureControl(|_: &mut CompositorDrive<Nv12Image>| {}),
+                aux: tx,
+            },
+        ))
+        .unwrap();
+        let got = reader.join().unwrap();
+        let missed = missed.load(Ordering::Acquire);
+        // The rest of the repeats are ticks of a burst on a host that fell behind.
+        let burst = repeated.load(Ordering::Acquire) - missed;
+        assert!(missed > RUN / 3, "{late} ms: only {missed} missed");
+        assert_eq!(
+            sent.load(Ordering::Relaxed) + dropped.load(Ordering::Relaxed),
+            RUN - burst,
+            "{late} ms: one offer for every tick Program tried"
+        );
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
+    }
 }

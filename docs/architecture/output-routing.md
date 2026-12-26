@@ -192,8 +192,8 @@ use the real compositor.
    output clock │ compose T          │ publish canvas T into            │
    (tokio task) ▼                    │ TileStore "layout:<id>" (§3)     │
    ┌────────────────────────┐        │                    ┌─────────────┴──────────────┐
-   │ Program canvas T       │        │                    │ routing-aux OS thread      │
-   │ after_compose:         │─try_send(Tick T)──────────► │ for each ACTIVE aux canvas:│
+   │ before_compose:        │        │                    │ routing-aux OS thread      │
+   │   Tick T, then compose │─try_send(Tick T)──────────► │ for each ACTIVE aux canvas:│
    │   1 bounded try_send   │   (cap 4, drop on full)     │   compose(T)               │
    └──────────┬─────────────┘                             │ adopt takes at T (gate)    │
               │ hot queue (existing)                      │ publish to picture buses   │
@@ -207,10 +207,23 @@ use the real compositor.
 ```
 
 In slices 1-2, the clock's only new duty is one `try_send` of a `Tick` (16 bytes) into a capacity-4
-channel, in `after_compose`. Slices 3-4 add one more: the existing O(1) frame-boundary
+channel, in `before_compose`. Slices 3-4 add one more: the existing O(1) frame-boundary
 `insert_store`/`remove_store` (`crates/multiview-engine/src/drive.rs:431,454`) for a `layout:` or `bus:` store, once when such a
 store is activated or retired. That send never blocks. A full channel drops the tick and increments a counter
 (§4.4 handles the gap).
+
+**The tick goes out before Program is composed (#1156).** It went out after it until then, and only when
+Program had a new picture. So a picture that Program missed cost every routed layout one too, and the time
+Program waited for the GPU was taken from the layouts. What follows from the change:
+
+- Both read the sources at `T.pts`. A source picture that arrives after the tick is shown one tick later,
+  in the layouts as in Program. Before, a layout could still get it while Program was composed.
+- The Preview selection for T is what the ticks before T committed. A take on T shows in a routed Preview
+  from T + 1, always, and a take that T rolls back never shows.
+- An early read moves the prune mark of a store only to the picture of T, so Program still finds it.
+- A stored layout that is an M/E source has to be stamped for T + 1. Otherwise a fast pass could finish
+  before Program reads its store, and Program would show sometimes this and sometimes the last one.
+- Ticks that the clock catches up in a burst have no compose and are still not offered.
 
 ### 2.3 How many canvases, and on which device
 
@@ -930,7 +943,7 @@ The spike ran in scratch and is deleted (§10). It used:
 
 - the real `EngineRuntime` with `RealtimePacer` at 30000/1001 for 900 ticks;
 - a Program one-cell 1280x720 canvas encoded with libx264;
-- an off-clock aux thread driven by one `try_send(Tick)` from `after_compose`;
+- an off-clock aux thread driven by one `try_send(Tick)` from `before_compose` (since #1156, §2.2);
 - from the **same** six `TileStore`s: a 6-cell layout canvas and a one-cell source canvas, each into
   its own libx264;
 - output B taking b, then dead (never publishes), then c, then the layout, then d, under a flood of
@@ -1610,7 +1623,7 @@ The plan shows the arithmetic. A refused take returns 409 `capacity` with
 
 **Never degrade Program.**
 
-- Program is composed on the clock task, before the aux thread is even woken (`after_compose`).
+- Program is composed on the clock thread and never waits for the aux thread. Since #1156 the aux thread is woken before that compose (`before_compose`).
 - The aux thread runs at lower OS priority.
 - On the GPU, aux work is submitted only after Program's tick has been submitted.
 - If the aux thread falls behind, it composes the newest waiting tick and skips the older ones, and ticks
@@ -2103,7 +2116,7 @@ border, the clock, and optional safe-area markers.
 - **Network front door (ADR-0107).** No interaction: routing changes what an output carries, not
   how sockets are bound. WHEP and MoQ output viewers see the cut as in §4.2.
 - **Output clock on its own thread** (planned). The only clock-side code this design adds is one
-  `try_send` in `after_compose`. It moves with the clock unchanged. The aux thread is already an OS
+  `try_send` in `before_compose`. It moves with the clock unchanged. The aux thread is already an OS
   thread.
 - **Not resolved:**
   - Issue #795 marker-based validation is still required: compare tick, key, caption, meter and PCM impulse markers across Program, Clean, preview, NDI, display, routed and Cast outputs during take, bake stall and reconnect. Record content, per-tap A/V skew, duplicate subtitle burn, clock waits, and paired resource/continuity measurements against the same fixture and host. No such measurements are claimed by this matrix.
