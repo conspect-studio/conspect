@@ -326,10 +326,15 @@ fn stream_start(ts: &Path, stream: &str) -> f64 {
         .arg(ts)
         .output()
         .expect("ffprobe");
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .expect("start_time")
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find_map(|l| l.trim().trim_end_matches(',').parse().ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "start_time of {stream}: {text:?} {:?}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
 }
 
 fn rms(samples: &[f32]) -> f64 {
@@ -458,16 +463,27 @@ async fn a_late_phone_reaches_programme_pixels_and_tone() {
 /// in ms of an edge marked on both 1.5 s after the stall: sound minus
 /// picture).
 async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) {
+    real_path(protocol, stall, false).await
+}
+
+/// [`real_path_stall`]; `early` dials before the programme starts (the
+/// engine still building), as a phone left connected over a restart does.
+async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> (f64, f64) {
     use multiview_h3::{EndpointParts, H3Endpoint, H3Limits, WtHandler};
     const STALL_AT: Duration = Duration::from_secs(2);
-    /// Sender time of the black/silent edge (an IDR: keyint 25).
-    const MARK_US: u64 = 4_000_000;
-    const RUN: Duration = Duration::from_secs(5);
+    // The black/silent edge (sender time; an IDR: keyint 25).
+    // An early phone sends 5 s before the programme starts: its edge and
+    // its stall come after that.
+    let (mark_us, run, stall_at): (u64, Duration, Duration) = if early {
+        (10_000_000, Duration::from_secs(12), Duration::from_secs(8))
+    } else {
+        (4_000_000, Duration::from_secs(5), STALL_AT)
+    };
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let fixture = fixture(dir.path(), RUN.as_secs() + 1).expect("fixture");
+    let fixture = fixture(dir.path(), run.as_secs() + 1).expect("fixture");
     // From sender time MARK on, the picture is black and the sound silent:
     // one edge on both, whose programme times give the A/V offset.
-    let after = fixture_of(dir.path(), RUN.as_secs() + 1, "black", false).expect("fixture");
+    let after = fixture_of(dir.path(), run.as_secs() + 1, "black", false).expect("fixture");
     let playlist = dir.path().join("out/index.m3u8");
     let text = config_text(&playlist).replace(
         "token = \"test-token-0123456789abcdef0123456789\"",
@@ -553,14 +569,16 @@ async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) 
         // phone that dials an engine still starting gets the lead plus the
         // start-up wait (drained at 500 ppm); not what this row measures.
         let waited = Instant::now();
-        while std::fs::metadata(&running).map_or(true, |m| m.len() == 0) {
+        while !early && std::fs::metadata(&running).map_or(true, |m| m.len() == 0) {
             assert!(
                 waited.elapsed() < Duration::from_secs(20),
                 "programme starts"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !early {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         eprintln!("publisher dials after {:?}", waited.elapsed());
         let origin = moq_tokio::origin::spawn();
         let producer = origin.create_broadcast("phone").unwrap();
@@ -621,9 +639,9 @@ async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) 
         let start = Instant::now();
         let (mut v, mut a) = (0usize, 0usize);
         let mut group: Option<moq_net::group::Producer> = None;
-        let stall_from = STALL_AT;
-        let stall_to = STALL_AT + stall;
-        while start.elapsed() < RUN {
+        let stall_from = stall_at;
+        let stall_to = stall_at + stall;
+        while start.elapsed() < run {
             let now = start.elapsed();
             if now >= stall_from && now < stall_to {
                 // The radio is gone: nothing leaves the phone.
@@ -633,7 +651,7 @@ async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) 
             let now_us = now.as_micros() as u64;
             while v < fixture.video.len() && (v as u64) * 40_000 <= now_us {
                 let pts = v as u64 * 40_000;
-                let au = if pts >= MARK_US {
+                let au = if pts >= mark_us {
                     &after.video[v]
                 } else {
                     &fixture.video[v]
@@ -655,7 +673,7 @@ async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) 
             while a < fixture.audio.len() && (a as u64) * 1_024_000_000 / 48_000 <= now_us {
                 let pts = (a as u64) * 1_024_000_000 / 48_000;
                 let mut g = audio.append_group().unwrap();
-                let au = if pts >= MARK_US {
+                let au = if pts >= mark_us {
                     &after.audio[a]
                 } else {
                     &fixture.audio[a]
@@ -669,6 +687,11 @@ async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) 
         }
         drop(connection);
     });
+    if early {
+        // The phone is live and sending for 5 s before the engine's
+        // programme starts (its decode loop and the bus idle meanwhile).
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
     let run_started = Instant::now();
     let report = pipeline.run_for(20 * FPS).await.expect("bounded run");
     eprintln!("programme ran {:?}", run_started.elapsed());
@@ -758,4 +781,17 @@ async fn a_stall_through_the_real_path_costs_stall_minus_lead() {
             "{protocol}: A/V after the stall: {av:+} ms"
         );
     }
+}
+
+/// A phone that dials while the engine is still starting plays at its
+/// configured lead from the programme's first ticks, not late by the
+/// start-up wait (lead review point 1): its sound and picture meet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_dialled_before_the_programme_starts_plays_at_its_lead() {
+    if !tool("ffmpeg") {
+        missing("ffmpeg CLI unavailable");
+        return;
+    }
+    let (_, av) = real_path("moq-transport-16", Duration::ZERO, true).await;
+    assert!(av.abs() <= 60.0, "A/V of an early phone: {av:+.1} ms");
 }

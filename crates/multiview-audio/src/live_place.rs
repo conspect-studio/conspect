@@ -221,6 +221,27 @@ impl LiveAudioClock {
         self.lead.saturating_mul(4)
     }
 
+    /// End of the real audio written so far (`None` before the first write).
+    #[must_use]
+    pub const fn written(&self) -> Option<i64> {
+        if self.written == i64::MIN {
+            None
+        } else {
+            Some(self.written)
+        }
+    }
+
+    /// Continue the timeline at `at` (the start cut: audio written while the
+    /// bus was not reading was replaced up to `at`).
+    fn cut_to(&mut self, at: i64) {
+        self.next = Some(at);
+        self.written = at;
+        self.error = 0.0;
+        self.low = None;
+        self.anchor = Anchor::Steady;
+        self.splice = false;
+    }
+
     /// Anchor the next write at the cursor plus the lead, after anything
     /// already buffered (and its fade tail).
     fn anchor_at(&mut self, cursor: i64) -> i64 {
@@ -391,7 +412,16 @@ impl LiveAudioClock {
 pub struct LiveAudioPlacer {
     clock: LiveAudioClock,
     stretch: AdaptiveResampler,
+    /// The bus cursor when this session anchored, until the bus is seen
+    /// reading (the start cut, see `start_cut`).
+    anchored_at: Option<i64>,
+    /// The next written block starts after a cut: fade it in.
+    fade_next: bool,
 }
+
+/// One 25 fps bus read: the start cut never rewrites what the bus may be
+/// reading now.
+const CUT_GUARD: i64 = 1_920;
 
 impl LiveAudioPlacer {
     /// A placer for blocks in the store's `format`.
@@ -407,6 +437,8 @@ impl LiveAudioPlacer {
         Self {
             clock: LiveAudioClock::with_lead(format.sample_rate(), lead),
             stretch: AdaptiveResampler::new(format),
+            anchored_at: None,
+            fade_next: false,
         }
     }
 
@@ -433,14 +465,14 @@ impl LiveAudioPlacer {
         block: &AudioBlock,
         discontinuity: bool,
     ) -> crate::error::Result<Placement> {
-        let placement = self.clock.place(
-            store.read_cursor(),
-            pts_us,
-            block.frame_count(),
-            discontinuity,
-        );
+        let cursor = store.read_cursor();
+        self.start_cut(store, cursor, block.format())?;
+        let mut placement = self
+            .clock
+            .place(cursor, pts_us, block.frame_count(), discontinuity);
         if placement.reanchored {
             self.stretch = AdaptiveResampler::new(block.format());
+            self.anchored_at = Some(cursor);
         }
         if placement.discard {
             return Ok(placement);
@@ -454,6 +486,9 @@ impl LiveAudioPlacer {
             .unwrap_or_default()
             .to_vec();
         let frames = samples.len() / channels.max(1);
+        if std::mem::take(&mut self.fade_next) {
+            placement.fade_in = true;
+        }
         if placement.fade_in {
             fade_in(&mut samples, channels);
         }
@@ -470,6 +505,49 @@ impl LiveAudioPlacer {
         store.publish_at(placement.at, &out)?;
         self.clock.wrote(frames);
         Ok(placement)
+    }
+
+    /// The bus started reading after this session anchored (the phone
+    /// dialled before the programme ran): everything written while it stood
+    /// still would now play late by the whole wait, and the 500 ppm
+    /// correction would take ~2000 s per second to remove it. None of it has
+    /// been heard, so it is cut: from one bus read past the cursor to the
+    /// end of what was written becomes silence (the old audio faded out),
+    /// and the timeline continues at `cursor + lead` with a fade-in. A lead
+    /// within one bus read of the target is left alone.
+    fn start_cut(
+        &mut self,
+        store: &AudioStore,
+        cursor: i64,
+        format: AudioFormat,
+    ) -> crate::error::Result<()> {
+        match self.anchored_at {
+            Some(at) if at != cursor => self.anchored_at = None,
+            _ => return Ok(()),
+        }
+        let Some(written) = self.clock.written() else {
+            return Ok(());
+        };
+        let target = cursor.saturating_add(self.clock.lead());
+        if written.saturating_sub(target) <= CUT_GUARD {
+            return Ok(());
+        }
+        let from = cursor.saturating_add(CUT_GUARD);
+        let channels = format.channel_count().max(1);
+        // The written span plus its provisional fade tail.
+        let frames = usize::try_from(written.saturating_sub(from)).unwrap_or(0) + FADE_FRAMES;
+        let mut silence = store.peek(from, FADE_FRAMES).interleaved().to_vec();
+        for (n, frame) in silence.chunks_mut(channels).enumerate() {
+            let g = gain(FADE_FRAMES - 1 - n);
+            for s in frame {
+                *s *= g;
+            }
+        }
+        silence.resize(frames.saturating_mul(channels), 0.0);
+        store.publish_at(from, &AudioBlock::from_interleaved(format, silence)?)?;
+        self.clock.cut_to(target);
+        self.fade_next = true;
+        Ok(())
     }
 }
 
@@ -705,6 +783,52 @@ mod tests {
         assert!(!b.reanchored);
         assert_eq!(b.at, a.at + RATE + BLOCK as i64);
         assert!(b.fade_in);
+    }
+
+    /// A phone that dialled before the programme ran: while the bus stood
+    /// still the placer wrote up to `4 × lead` ahead. At the bus's first
+    /// read the unheard excess is cut: the next block lands at the cursor
+    /// plus the lead (not at the end of the backlog), and nothing the bus
+    /// may be reading now is rewritten.
+    #[test]
+    fn a_session_anchored_before_the_bus_runs_plays_at_its_lead() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::new(format, 96_000);
+        let lead = 12_000;
+        let mut placer = LiveAudioPlacer::with_lead(format, lead);
+        let block = AudioBlock::from_interleaved(format, vec![0.5; 2 * BLOCK]).unwrap();
+        let mut pts = 0;
+        // Two seconds of sender audio before the bus reads at all.
+        for _ in 0..94 {
+            placer.place(&store, pts, &block, false).unwrap();
+            pts += 21_333;
+        }
+        assert!(
+            placer.clock().written().unwrap() > 2 * lead,
+            "a backlog built up"
+        );
+        // The bus starts: one tick read.
+        let _ = store.read(TICK as usize);
+        let next = placer.place(&store, pts, &block, false).unwrap();
+        assert_eq!(
+            next.at,
+            TICK + lead,
+            "at the configured lead from the bus's first read"
+        );
+        assert!(next.fade_in);
+        // The unheard backlog between the guard tick and the new lead is cut.
+        let cut = store.peek(2 * TICK + FADE, (lead - TICK - FADE) as usize);
+        assert!(
+            cut.interleaved().iter().all(|s| *s == 0.0),
+            "the unheard backlog is gone"
+        );
+        // A later bus start with a lead already at target is left alone.
+        let mut steady = LiveAudioPlacer::with_lead(format, lead);
+        let store2 = AudioStore::new(format, 96_000);
+        steady.place(&store2, 0, &block, false).unwrap();
+        let _ = store2.read(TICK as usize);
+        let after = steady.place(&store2, 21_333, &block, false).unwrap();
+        assert_eq!(after.at, lead + BLOCK as i64, "contiguous: no cut");
     }
 
     #[test]
