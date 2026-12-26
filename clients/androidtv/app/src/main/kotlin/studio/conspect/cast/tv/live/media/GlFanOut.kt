@@ -264,13 +264,16 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
      * destroyed its EGL surface; only then may the caller release the codec. False when the pool cannot cover it or
      * its EGL surface cannot be made: the caller keeps the present path for it.
      */
-    fun addStream(name: String, pool: String, depth: Int, surface: Surface, w: Int, h: Int, onReleased: () -> Unit = {}): Boolean {
+    fun addStream(name: String, pool: String, depth: Int, surface: Surface, w: Int, h: Int, fps: Int? = null,
+                  onReleased: () -> Unit = {}): Boolean {
         val textures = pools[pool]?.textures ?: return false
         var ctx: EGLContext = EGL14.EGL_NO_CONTEXT
         var egl: EGLSurface = EGL14.EGL_NO_SURFACE
         var prog = 0
         var ready = false
-        val added = fan.add(name, depth, { e ->
+        var lastRead = 0L
+        var lastFrame: FrameQueues.Entry? = null
+        val added = fan.add(name, depth, { e, ptsNs ->
             if (!ready) {
                 ctx = EGL14.eglCreateContext(display, config, root, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
                 egl = EGL14.eglCreateWindowSurface(display, config, surface, intArrayOf(EGL14.EGL_NONE), 0)
@@ -280,8 +283,12 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
             waitOn(e.written)
             GLES20.glViewport(0, 0, w, h)
             quad(prog, GLES20.GL_TEXTURE_2D, textures[e.slot], IDENTITY)
-            EGLExt.eglPresentationTimeANDROID(display, egl, e.sensorNs)
-            val read = fence()
+            EGLExt.eglPresentationTimeANDROID(display, egl, ptsNs)
+            // A repeat redraws the held frame: its newer read fence replaces the older one, which was never handed
+            // on, so it goes here. A new frame's fence is never deleted here: the old one went to the pool with its
+            // slot, and ingest deletes it after waiting on it.
+            if (lastFrame === e && lastRead != 0L) GLES30.glDeleteSync(lastRead)
+            val read = fence(); lastRead = read; lastFrame = e
             EGL14.eglSwapBuffers(display, egl)
             read
         }, onThreadEnd = {
@@ -290,7 +297,7 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
             if (ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, ctx)
             EGL14.eglReleaseThread()
             onReleased()
-        }, pool = pool)
+        }, pool = pool, pacer = fps?.let { FramePacer(it) })
         return added
     }
 
@@ -300,6 +307,7 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
     fun ingestSkips(pool: String): Long? = pools[pool]?.queues?.ingestSkips()
     fun counts(name: String): FrameQueues.Counts? = pools.values.firstNotNullOfOrNull { it.queues.counts(name) }
     fun maxDrawMs(name: String): Long? = fan.maxDrawMs(name)
+    fun paceCounts(name: String): Triple<Long, Long, Long>? = fan.paceCounts(name)
 
     /** Streams first (each tears down on its own thread), then ingest, then the root context. */
     fun release() {

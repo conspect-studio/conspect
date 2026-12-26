@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
  * - Each stream's longest single draw is kept ([maxDrawMs]): the encoder's own stall, whatever its queue depth. A
  *   trial with a queue shorter than the stall it measures still measures the stall (lead's item 5).
  */
-class FanOut(initial: Map<String, FrameQueues>) {
+class FanOut(initial: Map<String, FrameQueues>, private val clockNs: () -> Long = System::nanoTime) {
     constructor(queues: FrameQueues) : this(mapOf(MAIN to queues))
 
     /**
@@ -37,12 +37,18 @@ class FanOut(initial: Map<String, FrameQueues>) {
     /** Ingest's GL step for one pool: wait on [readFences] (GPU side), write the frame into [slot], return its write fence. */
     fun interface Ingest { fun write(pool: String, slot: Int, readFences: List<Any>): Any? }
 
-    /** A stream's GL step on its own thread: draw [e] (waiting on e.written, GPU side), and return the read fence. */
-    fun interface Draw { fun draw(e: FrameQueues.Entry): Any? }
+    /**
+     * A stream's GL step on its own thread: draw [e] (waiting on e.written, GPU side) stamped [ptsNs], and return
+     * the read fence. A paced stream calls it again with the same [e] for a repeat.
+     */
+    fun interface Draw { fun draw(e: FrameQueues.Entry, ptsNs: Long): Any? }
 
-    private class Worker(val name: String, val pool: FrameQueues, val draw: Draw) {
+    private class Worker(val name: String, val pool: FrameQueues, val draw: Draw, val pacer: FramePacer?) {
         val wake = Semaphore(0)
         @Volatile var maxDrawNs = 0L
+        /** A paced stream keeps the last frame it showed, for repeats, until the next one is shown. */
+        var held: FrameQueues.Entry? = null
+        var heldFence: Any? = null
         @Volatile var stop = false
         var thread: Thread? = null
     }
@@ -50,26 +56,69 @@ class FanOut(initial: Map<String, FrameQueues>) {
     private val workers = java.util.concurrent.ConcurrentHashMap<String, Worker>()
 
     /** Starts a stream and its render thread; false when the pool cannot cover it (the caller keeps the present path). */
-    fun add(name: String, depth: Int, draw: Draw, onThreadEnd: () -> Unit = {}, pool: String = MAIN): Boolean {
+    /**
+     * [pacer]: an encoder stream is paced (lead, #1156): exactly one picture per output slot at its rate, a repeat of
+     * the last picture when the camera gave none in time (a dim camera, a camera switch's gap). The preview is not.
+     */
+    fun add(name: String, depth: Int, draw: Draw, onThreadEnd: () -> Unit = {}, pool: String = MAIN, pacer: FramePacer? = null): Boolean {
         val queues = pools[pool] ?: return false
         if (!queues.addStream(name, depth)) return false
-        val w = Worker(name, queues, draw)
+        val w = Worker(name, queues, draw, pacer)
         w.thread = Thread({
             try {
                 while (!w.stop) {
-                    w.wake.tryAcquire(100, TimeUnit.MILLISECONDS)
-                    while (!w.stop) {
-                        val e = queues.take(name) ?: break
-                        val t0 = System.nanoTime()
-                        val fence = runCatching { w.draw.draw(e) }.getOrNull()
-                        w.maxDrawNs = maxOf(w.maxDrawNs, System.nanoTime() - t0)
-                        queues.release(name, e.slot, fence)
-                    }
+                    val due = pacer?.nextDueNs()
+                    val waitMs = if (due == null) 100L else ((due - clockNs()) / 1_000_000).coerceIn(0, 100)
+                    w.wake.tryAcquire(waitMs, TimeUnit.MILLISECONDS)
+                    if (pacer == null) {
+                        while (!w.stop) {
+                            val e = queues.take(name) ?: break
+                            queues.release(name, e.slot, timed(w) { w.draw.draw(e, e.sensorNs) })
+                        }
+                    } else paced(w, queues, pacer)
                 }
-            } finally { onThreadEnd() }
+            } finally {
+                w.held?.let { queues.release(name, it.slot, w.heldFence) }; w.held = null
+                onThreadEnd()
+            }
         }, "fanout-$name").apply { isDaemon = true; start() }
         workers[name] = w
         return true
+    }
+
+    private fun timed(w: Worker, block: () -> Any?): Any? {
+        val t0 = System.nanoTime()
+        val fence = runCatching(block).getOrNull()
+        w.maxDrawNs = maxOf(w.maxDrawNs, System.nanoTime() - t0)
+        return fence
+    }
+
+    /**
+     * One pass of a paced stream. Each queued frame goes through the pacer: a repeat it asks for redraws the held
+     * frame; a shown frame replaces the held one (released first with its last read fence, so a stream never holds
+     * two: the pool's reservation counts one drawn); a superseded one goes back unread. Then the clock: a slot
+     * nobody filled is a repeat of the held frame. A Draw for a repeat returns the newer fence for the same slot;
+     * the GL layer deletes the older one itself.
+     */
+    private fun paced(w: Worker, queues: FrameQueues, pacer: FramePacer) {
+        while (!w.stop) {
+            val e = queues.peek(w.name) ?: break
+            val outs = pacer.onFrame(e.frame, e.sensorNs, clockNs())
+            for (o in outs) if (o is FramePacer.Repeat) repeatHeld(w, o.ptsNs)
+            val show = outs.lastOrNull() as? FramePacer.Show
+            if (show == null) { queues.skip(w.name); continue }
+            w.held?.let { queues.release(w.name, it.slot, w.heldFence) }
+            w.held = null; w.heldFence = null
+            val taken = queues.take(w.name) ?: break
+            w.held = taken
+            w.heldFence = timed(w) { w.draw.draw(taken, show.ptsNs) }
+        }
+        for (o in pacer.tick(clockNs())) repeatHeld(w, o.ptsNs)
+    }
+
+    private fun repeatHeld(w: Worker, ptsNs: Long) {
+        val h = w.held ?: return
+        w.heldFence = timed(w) { w.draw.draw(h, ptsNs) }
     }
 
     /**
@@ -84,6 +133,9 @@ class FanOut(initial: Map<String, FrameQueues>) {
         if (Thread.currentThread() !== w.thread) w.thread?.join(joinMs)
         w.pool.removeStream(name)
     }
+
+    /** Shown, repeated and superseded frames of a paced stream (lead: superseded is 0 at 30 fps on air). */
+    fun paceCounts(name: String): Triple<Long, Long, Long>? = workers[name]?.pacer?.let { Triple(it.shown, it.repeats, it.superseded) }
 
     /** The longest single draw of [name] so far, in ms: the encoder's stall as its own thread saw it. */
     fun maxDrawMs(name: String): Long? = workers[name]?.let { it.maxDrawNs / 1_000_000 }

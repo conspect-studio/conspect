@@ -116,6 +116,16 @@ class FrameQueues(val slots: Int) {
         s.taken++; s.drawing += e.slot; e
     }
 
+    /** The next frame [stream] would take, without taking it (the pacer decides first), or null. */
+    fun peek(stream: String): Entry? = synchronized(lock) { streams[stream]?.q?.firstOrNull() }
+
+    /** A paced stream passes over its next frame (superseded by a newer one): back to the pool, never drawn. */
+    fun skip(stream: String): Boolean = synchronized(lock) {
+        val s = streams[stream] ?: return false
+        val e = s.q.removeFirstOrNull() ?: return false
+        s.taken++; unref(e.slot, null); true
+    }
+
     /** The consumer has drawn [slot]; [readFence] is signalled when the GPU has finished reading it. */
     fun release(stream: String, slot: Int, readFence: Any?) = synchronized(lock) {
         val s = streams[stream] ?: return@synchronized
