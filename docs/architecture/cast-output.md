@@ -110,12 +110,15 @@ being taken to) a feed that the cast API put there. A take by someone else stays
 
 **Size of a new cast.** Without a named output, the engine decides the size first. It uses only the display's limit
 (1280x720 for a Nest Hub, else none) and the feed's own size: a layout's canvas, a source's probed size, or the
-running canvas when the size is not known. Casts that already play have no part in it. The best size is the largest
-cast output that does not enlarge the picture. If each one enlarges it, the smallest is the best. Inside that size, an
+running canvas when the size is not known. Casts that already play have no part in it. The picture is fitted
+whole into the output, so the scale decides: the best size is the one with the largest picture that is not enlarged,
+else the one that enlarges it least. A 1440x1080 source gets a 1920x1080 output (1:1, with bars at the sides). Inside
+that size, an
 output that already casts the feed is shared, then a free output is used. A different size is used only when no output
 of the best size can be used: each one casts another feed, no encoder is free, or the feed gives no picture there in
-time. The log then has one line, `cast: not the best size`, with `wanted`, `given` and `reason`. After a take got no
-picture, only an output that already shows the feed is tried, so there is no second long wait. A sharper picture next
+time. The log then has one line, `cast: not the best size`, with `wanted`, `given` and `reason`. After each
+refusal the engine chooses again from the state at that moment. When only the take was the problem (for example no
+picture in time), it tries only outputs that already show the feed, so there is no second long wait. A sharper picture next
 to a smaller one of the same feed costs a second encoder. Sessions that play are never moved.
 
 **Slow feeds.** The router refuses each take whose feed has no fresh picture after 50 ticks. A stream creation

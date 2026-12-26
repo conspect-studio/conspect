@@ -442,72 +442,100 @@ pub(super) fn model_requires_720p(row: &crate::devices::discovery::DiscoveredSer
 /// A picture size, `(width, height)`.
 type Size = (u32, u32);
 
-/// The places a new stream may go, best first, and the size it should get.
-struct Options {
-    list: Vec<Choice>,
-    /// The best size for this display and feed.
-    wanted: Size,
-}
-
-impl Choice {
-    fn candidate(&self) -> &Candidate {
-        match self {
-            Self::Shows(c) | Self::Take(c) => c,
-        }
-    }
-
-    fn size(&self) -> Size {
-        let (status, _) = self.candidate();
-        (status.width, status.height)
-    }
-}
+/// A feed whose size is not known: larger than any output, so the largest
+/// output wins. It is never guessed low.
+const UNKNOWN_SIZE: Size = (16 << 16, 9 << 16);
 
 /// The feed's own picture size: a layout's canvas, a source's probed size
-/// (its largest video), else the running canvas (`None`: unknown as well).
-/// An unknown size is never guessed low.
+/// (its largest video), else the running canvas. A side of zero means "not
+/// known"; so does a probe in which any video has no size yet.
 fn feed_size(
     state: &AppState,
     feed: &RoutedFeed,
     layout: Option<&crate::output_routing::LayoutBody>,
-) -> Option<Size> {
+) -> Size {
+    let known = |(w, h): &Size| *w > 0 && *h > 0;
     let probed = || {
         let RoutedFeed::Source(id) = feed else {
             return None;
         };
         let latest = state.engine.state.latest()?;
         let streams = crate::routes::inputs::inventory_from_snapshot(&latest.to_json(), id).ok()?;
-        streams
+        let sizes: Vec<Size> = streams
             .video()
             .filter_map(|v| v.detail.video_geometry())
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .max_by_key(|(w, h)| u64::from(*w) * u64::from(*h))
+            .collect();
+        let largest = sizes.iter().max_by_key(|size| area(**size)).copied();
+        largest.filter(|_| sizes.iter().all(known))
     };
     layout
         .map(|body| (body.0.layout.canvas.width, body.0.layout.canvas.height))
+        .filter(known)
         .or_else(probed)
-        .or_else(|| state.running_canvas.as_ref().map(|c| (c.width, c.height)))
+        .or_else(|| {
+            let canvas = state.running_canvas.as_ref();
+            canvas.map(|c| (c.width, c.height)).filter(known)
+        })
+        .unwrap_or(UNKNOWN_SIZE)
 }
 
-/// Order cast output sizes for a feed of `feed` pixels: the largest that does
-/// not enlarge the picture first, then the ones that do, smallest first.
-fn size_rank((width, height): Size, feed: Option<Size>) -> (bool, u64) {
-    let enlarges = feed.is_some_and(|(w, h)| width > w && height > h);
-    let area = u64::from(width) * u64::from(height);
-    (enlarges, if enlarges { area } else { u64::MAX - area })
+fn area((width, height): Size) -> u64 {
+    u64::from(width) * u64::from(height)
 }
 
-/// The output choice of design §3. The size comes first, from the display's
-/// limit and the feed's own size only: casts that already play have no part in
-/// it. Inside one size: an output that shows the feed and has streams, a free
-/// one that shows it, a free one to take. Other sizes follow, for when no
-/// output of the best size can be used; none at all is `cast-capacity`.
+/// Compare two output sizes for a feed that is fitted into them whole: the
+/// better one is `Less`. By the scale of the picture: not enlarged and as
+/// large as possible, else enlarged as little as possible. At one scale the
+/// smaller output is better (the rest would be bars).
+fn compare_sizes(a: Size, b: Size, feed: Size) -> std::cmp::Ordering {
+    // min(W / w, H / h) as a fraction. Outputs are far below 2^16 a side.
+    let scale = |(width, height): Size| {
+        let (w, h) = (u64::from(feed.0), u64::from(feed.1));
+        let (width, height) = (u64::from(width), u64::from(height));
+        if width * h <= height * w {
+            (width, w)
+        } else {
+            (height, h)
+        }
+    };
+    let (sa, sb) = (scale(a), scale(b));
+    let enlarges = |(num, den): (u64, u64)| num > den;
+    let by_scale = (sa.0 * sb.1).cmp(&(sb.0 * sa.1));
+    enlarges(sa)
+        .cmp(&enlarges(sb))
+        .then(if enlarges(sa) {
+            by_scale
+        } else {
+            by_scale.reverse()
+        })
+        .then(area(a).cmp(&area(b)))
+}
+
+/// What the refusals of one start rule out for its next choice.
+#[derive(Default)]
+struct RuledOut {
+    /// Outputs (config ids) already tried.
+    tried: Vec<String>,
+    /// Sizes for which no take can get an encoder.
+    sizes: Vec<Size>,
+    /// No take at all: only an output that shows the feed.
+    takes: bool,
+}
+
+/// The output choice of design §3, from the state now, and the best size. The
+/// size comes first, from the display's limit and the feed's own size only:
+/// casts that already play have no part in it. Inside one size: an output that
+/// shows the feed and has streams, a free one that shows it, a free one to
+/// take. Another size is chosen when no output of the best size can be used;
+/// with none at all the answer is `cast-capacity`.
 fn choose(
     state: &AppState,
     principal: &Principal,
     feed: &RoutedFeed,
-    feed_size: Option<Size>,
+    feed_size: Size,
     limit_to_720p: bool,
-) -> Result<Options, Box<Response>> {
+    ruled_out: &RuledOut,
+) -> Result<(Choice, Size), Box<Response>> {
     let mut usable: Vec<Candidate> = candidates(state, principal)
         .into_iter()
         .filter(|(s, _)| s.last_error.is_none())
@@ -520,12 +548,15 @@ fn choose(
     let all = usable.clone();
     if limit_to_720p {
         usable.retain(|(s, _)| (1..=1280).contains(&s.width) && (1..=720).contains(&s.height));
-        if usable.is_empty() {
-            return Err(Box::new(unavailable(
-                "This display requires a Cast output at 1280x720 or below",
-            )));
-        }
     }
+    let size = |c: &Candidate| (c.0.width, c.0.height);
+    usable
+        .sort_by(|a, b| compare_sizes(size(a), size(b), feed_size).then(a.0.width.cmp(&b.0.width)));
+    let Some(best) = usable.first().map(size) else {
+        return Err(Box::new(unavailable(
+            "This display requires a Cast output at 1280x720 or below",
+        )));
+    };
     let slots = state.cast_streams.slots();
     let free = |s: &crate::cast_engine::CastOutputStatus| {
         slots
@@ -533,43 +564,44 @@ fn choose(
             .all(|slot| slot.config_id != s.id || slot.streams == 0)
     };
     // How an output can be used now, if at all: the lower, the better.
-    let used = |s: &crate::cast_engine::CastOutputStatus| {
+    let used = |c: &Candidate| {
+        let s = &c.0;
+        if ruled_out.tried.contains(&s.id) {
+            return None;
+        }
         let shows = crate::cast_streams::lifecycle::live_feed(state, &s.id).as_ref() == Some(feed);
         let casts = slots
             .iter()
             .any(|slot| slot.config_id == s.id && slot.streams > 0 && slot.feed == *feed);
         match (shows, free(s)) {
-            (true, false) if casts => Some(0),
+            (true, false) if casts => Some(0_u8),
             (true, true) => Some(1),
-            (false, true) => Some(2),
+            (false, true) if !ruled_out.takes && !ruled_out.sizes.contains(&size(c)) => Some(2),
             _ => None,
         }
     };
-    let rank = |s: &crate::cast_engine::CastOutputStatus| size_rank((s.width, s.height), feed_size);
-    let best = usable.iter().map(|(s, _)| s).min_by_key(|s| rank(s));
-    // With no output as small as the feed, the feed's own size is the wish.
-    let wanted = match (best, feed_size) {
-        (Some(best), Some(feed)) if rank(best).0 => feed,
-        (Some(best), _) => (best.width, best.height),
-        (None, _) => (0, 0),
-    };
-    let mut options: Vec<(_, u8, Candidate)> = usable
-        .into_iter()
-        .filter_map(|c| Some(((rank(&c.0), c.0.width), used(&c.0)?, c)))
-        .collect();
-    options.sort_by_key(|(size, used, _)| (*size, *used));
-    if !options.is_empty() {
-        let list = options
-            .into_iter()
-            .map(|(_, used, c)| {
-                if used < 2 {
-                    Choice::Shows(c)
-                } else {
-                    Choice::Take(c)
-                }
-            })
-            .collect();
-        return Ok(Options { list, wanted });
+    let mut chosen: Option<(u8, Candidate)> = None;
+    for candidate in usable {
+        // Sorted by size: a worse size never replaces a better one.
+        if chosen
+            .as_ref()
+            .is_some_and(|(_, c)| size(c) != size(&candidate))
+        {
+            break;
+        }
+        if let Some(way) = used(&candidate) {
+            if chosen.as_ref().is_none_or(|(best, _)| way < *best) {
+                chosen = Some((way, candidate));
+            }
+        }
+    }
+    if let Some((way, candidate)) = chosen {
+        let choice = if way < 2 {
+            Choice::Shows(candidate)
+        } else {
+            Choice::Take(candidate)
+        };
+        return Ok((choice, best));
     }
     // A free output that this display cannot play is not "in use".
     Err(Box::new(cast_problem(
@@ -584,16 +616,16 @@ fn choose(
     )))
 }
 
-/// What a refused place says about the ones after it.
+/// What a refusal says about the other outputs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Next {
-    /// The refusal is final (a grant, someone else's take, the feed itself).
+    /// Final: no output may be used.
     Stop,
     /// Only this output is the problem.
     Any,
     /// Another take at this size needs the same encoder.
     OtherSize,
-    /// No other take can do better: only an output that shows the feed.
+    /// Only the take is the problem: an output that shows the feed needs none.
     ShowsOnly,
 }
 
@@ -605,54 +637,62 @@ fn refusal_reason(response: &Response) -> &str {
         .map_or("unknown", |kind| kind.0.trim_start_matches("/problems/"))
 }
 
+/// The class of every reason `POST /cast/streams` documents.
 fn after_refusal(reason: &str) -> Next {
     match reason {
-        "cast-capacity" | "cast-unavailable" | "output-kind-unroutable" => Next::Any,
+        // A missing or lost grant, or a feed that does not exist.
+        "forbidden"
+        | "not-found"
+        | "unknown-feed"
+        | "layout-not-admissible"
+        | "validation"
+        | "too-many-requests" => Next::Stop,
+        // This output's own error, claim, feed or kind.
+        "cast-unavailable" | "cast-capacity" | "cast-feed-changed" | "output-kind-unroutable" => {
+            Next::Any
+        }
+        // The encoder of this size.
         "cast-no-encoder"
         | "refused-capacity"
         | "refused-encoder-not-ready"
         | "refused-format-mismatch" => Next::OtherSize,
-        "refused-feed-not-fresh" | "aux-capacity" | "engine-busy" => Next::ShowsOnly,
-        _ => Next::Stop,
+        // `switcher-required`, `clean-unavailable-with-dsk`, `aux-capacity`,
+        // `routing-unavailable`, `refused-feed-not-fresh`, `refused-unroutable`,
+        // `superseded` and `engine-busy`; and whatever a take may answer later.
+        _ => Next::ShowsOnly,
     }
 }
 
-/// Open the stream at the first of `options` that can be used. The first
-/// refusal is the answer when none can.
+/// Open the stream on the best output that can be used. After a refusal it
+/// chooses again from the state at that moment. The first refusal is the
+/// answer when no output can be used.
 async fn open_best(
     state: &AppState,
     principal: &Principal,
     origin: crate::cast_streams::AuthOrigin,
-    options: Options,
     feed: RoutedFeed,
     layout: Option<crate::output_routing::LayoutBody>,
     start: &mut Start<'_>,
 ) -> ControlResult<Result<Minted, Response>> {
-    use crate::cast_streams::lifecycle::{live_feed, LAST_TAKE_GRACE, TAKE_WAIT};
+    use crate::cast_streams::lifecycle::{LAST_TAKE_GRACE, TAKE_WAIT};
     let started = std::time::Instant::now();
     // A second take must fit in the time one start may use.
     let budget = (start.feed_wait + LAST_TAKE_GRACE).max(TAKE_WAIT * 2);
-    let wanted = options.wanted;
+    let feed_size = feed_size(state, &feed, layout.as_ref());
+    let mut ruled_out = RuledOut::default();
     let mut refused: Option<Response> = None;
-    let mut last: Option<(Next, Size)> = None;
-    for choice in options.list {
-        let size = choice.size();
-        let (status, output) = choice.candidate();
-        let take = matches!(choice, Choice::Take(_));
-        if let Some((next, refused_size)) = last {
-            let skip = if take {
-                next == Next::ShowsOnly
-                    || (next == Next::OtherSize && size == refused_size)
-                    || started.elapsed() + TAKE_WAIT > budget
-            } else {
-                // The wait for the refused one took time: still the feed?
-                live_feed(state, &status.id).as_ref() != Some(&feed)
-            };
-            if skip {
-                continue;
-            }
-        }
-        let output = output.clone();
+    loop {
+        ruled_out.takes |= started.elapsed() + TAKE_WAIT > budget;
+        // Nothing is awaited from here to the claim: a take is only sent to an
+        // output that is free now.
+        let limit = start.limit_to_720p;
+        let (choice, wanted) = match choose(state, principal, &feed, feed_size, limit, &ruled_out) {
+            Ok(found) => found,
+            Err(none) => return Ok(Err(refused.unwrap_or(*none))),
+        };
+        let (Choice::Shows((status, output)) | Choice::Take((status, output))) = &choice;
+        let (id, output) = (status.id.clone(), output.clone());
+        let given = (status.width, status.height);
         start.output.get_or_insert_with(|| output.clone());
         let opened = open_stream(
             state,
@@ -666,13 +706,13 @@ async fn open_best(
         .await?;
         let response = match opened {
             Ok(minted) => {
-                if size != wanted {
+                if given != wanted {
                     let reason = refused.as_ref().map_or("busy", refusal_reason);
                     tracing::info!(
                         output = %output,
                         feed = %feed.bus_name(),
                         wanted = %format_args!("{}x{}", wanted.0, wanted.1),
-                        given = %format_args!("{}x{}", size.0, size.1),
+                        given = %format_args!("{}x{}", given.0, given.1),
                         reason,
                         "cast: not the best size"
                     );
@@ -681,24 +721,15 @@ async fn open_best(
             }
             Err(response) => response,
         };
-        let next = after_refusal(refusal_reason(&response));
-        // What an earlier refusal ruled out stays ruled out.
-        last = Some(match last {
-            Some((Next::ShowsOnly, at)) if next != Next::Stop => (Next::ShowsOnly, at),
-            _ => (next, size),
-        });
-        refused.get_or_insert(response);
-        if next == Next::Stop {
-            break;
+        match after_refusal(refusal_reason(&response)) {
+            Next::Stop => return Ok(Err(response)),
+            Next::Any => {}
+            Next::OtherSize => ruled_out.sizes.push(given),
+            Next::ShowsOnly => ruled_out.takes = true,
         }
+        ruled_out.tried.push(id);
+        refused.get_or_insert(response);
     }
-    Ok(Err(refused.unwrap_or_else(|| {
-        cast_problem(
-            409,
-            "cast-capacity",
-            "Every cast output is in use: add a cast output or stop a cast",
-        )
-    })))
 }
 
 /// The take-time admission of a cast take (the take route's plan gate, with
@@ -931,12 +962,7 @@ async fn mint(
             };
             start.feed = Some(routed.bus_name());
             make_room(&state, &principal, start.display).await;
-            let size = feed_size(&state, &routed, body.as_ref());
-            let options = match choose(&state, &principal, &routed, size, start.limit_to_720p) {
-                Ok(options) => options,
-                Err(response) => return Ok(Err(*response)),
-            };
-            return open_best(&state, &principal, origin, options, routed, body, start).await;
+            return open_best(&state, &principal, origin, routed, body, start).await;
         }
     };
     open_stream(
@@ -1240,4 +1266,31 @@ async fn open_stream(
         return Ok(Err(unavailable("The cast stream ended before it started")));
     };
     Ok(Ok(Minted { view, token }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compare_sizes, Size, UNKNOWN_SIZE};
+
+    /// The picture is fitted whole: the scale decides, then the smaller frame.
+    #[test]
+    fn the_best_size_is_the_largest_that_does_not_enlarge() {
+        const HD: Size = (1280, 720);
+        const FULL: Size = (1920, 1080);
+        const TALL: Size = (1920, 1200);
+        for (feed, order) in [
+            (FULL, [FULL, TALL, HD]),
+            // Shown 1:1 with bars at the sides, not enlarged; the taller
+            // output would enlarge it.
+            ((1440, 1080), [FULL, HD, TALL]),
+            (HD, [HD, FULL, TALL]),
+            ((720, 576), [HD, FULL, TALL]),
+            ((3840, 2160), [FULL, TALL, HD]),
+            (UNKNOWN_SIZE, [FULL, TALL, HD]),
+        ] {
+            let mut sizes = [HD, TALL, FULL];
+            sizes.sort_by(|a, b| compare_sizes(*a, *b, feed));
+            assert_eq!(sizes, order, "{feed:?}");
+        }
+    }
 }
