@@ -111,9 +111,23 @@ The lead is the only term the operator sets. On a 40 ms uplink with the default 
 **Changing the lead live.** Sound and pictures move by the difference at once, together (the placer's timeline and the picture delay line). A rate change is not used: 500 ppm would take minutes to move 100 ms. What is heard:
 
 - **Raise:** one marked gap of the difference (a fade-out, silence, then a fade-in), with nothing lost and nothing repeated. Pictures hold the last frame for that time.
-- **Lower:** the difference of not-yet-heard audio is skipped at one faded splice. Nothing repeats. Pictures already waiting keep their old due time; new pictures use the new delay.
+- **Lower:** the difference of not-yet-heard audio is skipped at one faded splice. Nothing repeats. Waiting pictures that would now show after the next picture are dropped with that audio, so pictures never repeat or reorder either.
 
 Tested both ways under tone (`a_live_lead_change_never_repeats_and_moves_sound_with_pictures`).
+
+**Pictures ride the sound's mapping** (`live_av::PictureClock`). The placer's mapping from sender time to bus frame (`LiveAudioClock::position_of`: anchor, lead, gaps, start cut, re-anchors and the drift stretch) also places every picture: the phone's audio store is a timeline store, so a bus frame is an output-timeline frame, and a picture with sender time *t* is stamped at the output time where the sound of *t* plays, minus half an output frame. The tile selects the latest picture at or before each tick, so the picture shows on the tick nearest its sound, whatever its arrival jitter. Pictures are handed to the tile two output ticks before their tick (at once if that has passed: a slow decoder never queues a picture behind its own tick). Because one mapping places both, a re-anchor, a lead change or the servo moves sound and picture in the same tick range. Nothing here locks: `position_of` is plain arithmetic on the decode thread's own state.
+
+A/V that placement leaves (sound minus picture, sender A/V in step), steady state:
+
+| Source → output | Bound | Notes |
+|---|---|---|
+| 25 → 25, 50 → 50, 30 → 30 fps | within ±half an output frame (±20, ±10, ±16.7 ms), constant per session | the phase of the sender's frames against the ticks; the default bus read and placement are sample-exact |
+| 25 → 50 fps | ±10 ms | every source picture covers two ticks; the nearest is chosen |
+| 30 → 25 fps | ±20 ms per picture | one picture in six never reaches a tick (the output cannot show it); the offset walks through −20…+20 ms over each 200 ms cycle |
+
+A source with no sound (camera only, mic refused, or sound not yet arrived or away for over 2 s) has its own anchor with the same lead: the first picture at output now + lead, later ones by sender time, re-anchored when a picture would be over a lead late or four leads early. A hand-over between the two continues from the last placement, so it moves the pictures once, by the difference of the two anchors (bus read-ahead + one tick, plus the sender's own A/V skew; tens of ms in practice): forward, one picture is held longer; back, the waiting pictures it overtakes are dropped. Nothing is shown twice or out of order. Before the programme's clock starts, pictures wait the lead by wall time (they cannot be selected then anyway).
+
+WHIP still uses the wall-time delay line (`PictureDelay::push`) and so keeps the up-to-a-frame floor effect; moving it onto its placer's mapping is a follow-up.
 
 **Re-anchors** (counted per session):
 
