@@ -1897,6 +1897,7 @@ pub(crate) fn audio_ingest_loop(
     // (an expired master answers 403) resolves afresh next time, so a stopped
     // video rail can never pin the audio rail to a dead URL.
     let mut youtube_cache_failed = false;
+    let mut no_audio = NoAudio::default();
     loop {
         if stop.load(Ordering::Acquire)
             || (plan.lifecycle != 0 && crate::pipeline::live_lifecycle(&plan.id) != plan.lifecycle)
@@ -1922,6 +1923,7 @@ pub(crate) fn audio_ingest_loop(
         let shared = if plan.live
             && is_hls
             && !plan.audio_only
+            && !no_audio.copy_lacks_it
             && std::env::var_os(crate::hls_fetch::DISABLE_ENV).is_none()
         {
             // Review R3-02: a non-allocating, lifecycle-checked lookup. A
@@ -2051,6 +2053,7 @@ pub(crate) fn audio_ingest_loop(
         // Times THIS connection's decode only (not the shared-fetch wait), so
         // an expired cached YouTube master that 403s at once is recognised.
         let decode_started = Instant::now();
+        let mut ended = multiview_audio::store::LiveEnd::Other;
         if skip_connection {
             // No master for this `YouTube` connection: back off and retry below.
         } else
@@ -2070,7 +2073,7 @@ pub(crate) fn audio_ingest_loop(
             if let Some(slot) =
                 crate::pipeline::live_anchor_slot_for_lifecycle(&plan.id, plan.lifecycle)
             {
-                multiview_audio::store::audio_decode_loop_anchored(
+                ended = multiview_audio::store::audio_decode_loop_anchored(
                     location,
                     ChannelLayout::Stereo,
                     store,
@@ -2091,7 +2094,7 @@ pub(crate) fn audio_ingest_loop(
                 );
             }
         } else if plan.live {
-            multiview_audio::store::audio_decode_loop_live(
+            ended = multiview_audio::store::audio_decode_loop_live(
                 location,
                 ChannelLayout::Stereo,
                 store,
@@ -2118,6 +2121,17 @@ pub(crate) fn audio_ingest_loop(
             // past EOF forever); a stop was requested. Either way, this ends.
             return;
         }
+        if no_audio.after(ended, shared_fetch) {
+            if no_audio.openings == NO_AUDIO_CHECKS {
+                tracing::info!(source = %plan.id, "live audio: the source has no audio stream; it stays silent and is checked again now and then");
+            }
+            wait_for_new_input(NO_AUDIO_MIN_WAIT, NO_AUDIO_MAX_WAIT, stop, || {
+                crate::pipeline::live_anchor_slot_for_lifecycle(&plan.id, plan.lifecycle)
+                    .and_then(|slot| slot.load())
+                    .map(|anchor| anchor.generation)
+            });
+            continue;
+        }
         // Live source: escalate from THIS connection's health, then wait the
         // resulting backoff (checking `stop` in slices so teardown stays prompt)
         // and reconnect — the same policy the video ingest uses.
@@ -2131,6 +2145,58 @@ pub(crate) fn audio_ingest_loop(
             "reconnecting live source audio after backoff"
         );
         sleep_interruptible(nap, stop);
+    }
+}
+
+/// Connections in a row without an audio stream before the source counts as one
+/// that has none (#1135). A stream can be without audio for a moment, as in an ad.
+const NO_AUDIO_CHECKS: u32 = 3;
+
+/// What a live audio rail knows about a missing audio stream.
+#[derive(Debug, Default)]
+struct NoAudio {
+    /// The picture's fetched copy has no audio stream. It is one video variant, and
+    /// the audio can be in a playlist of its own, so the origin is opened instead.
+    copy_lacks_it: bool,
+    /// Openings of the origin in a row that had no audio stream.
+    openings: u32,
+}
+
+impl NoAudio {
+    /// Note how a connection ended, on the picture's fetched copy (`shared`) or on
+    /// the origin. Returns whether the source counts as one without audio.
+    fn after(&mut self, ended: multiview_audio::store::LiveEnd, shared: bool) -> bool {
+        if ended != multiview_audio::store::LiveEnd::NoAudioStream {
+            *self = Self::default();
+        } else if shared {
+            self.copy_lacks_it = true;
+        } else {
+            self.openings = self.openings.saturating_add(1);
+        }
+        self.openings >= NO_AUDIO_CHECKS
+    }
+}
+
+/// The least and the longest wait before such a source is checked again.
+const NO_AUDIO_MIN_WAIT: Duration = Duration::from_secs(30);
+const NO_AUDIO_MAX_WAIT: Duration = Duration::from_secs(300);
+
+/// Wait until the input can have changed: `picture`, the generation of its picture,
+/// is another than now, but not before `least`; or `longest` has passed. A stop
+/// ends the wait.
+fn wait_for_new_input(
+    least: Duration,
+    longest: Duration,
+    stop: &AtomicBool,
+    picture: impl Fn() -> Option<u64>,
+) {
+    let (started, before) = (Instant::now(), picture());
+    while !stop.load(Ordering::Acquire) {
+        let waited = started.elapsed();
+        if waited >= longest || (waited >= least && picture() != before) {
+            return;
+        }
+        crate::pipeline::sleep_interruptible(Duration::from_millis(200), stop);
     }
 }
 
@@ -3416,5 +3482,56 @@ mod youtube_audio_helper_tests {
         ));
         // The video rail's shared fetch is never "a master we opened".
         assert!(!youtube_cached_master_failed(false, false, quick));
+    }
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod no_audio_tests {
+    use super::{wait_for_new_input, NoAudio, NO_AUDIO_CHECKS};
+    use multiview_audio::store::LiveEnd::{NoAudioStream, Other};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// #1135: the picture's fetched copy is one video variant and can lack audio
+    /// that the source has. Only the origin says that the source has none.
+    #[test]
+    fn only_the_origin_can_say_that_a_source_has_no_audio() {
+        let mut no_audio = NoAudio::default();
+        assert!(!no_audio.after(NoAudioStream, true));
+        assert!(no_audio.copy_lacks_it, "the origin is next");
+        for opening in 1..=NO_AUDIO_CHECKS {
+            assert_eq!(
+                no_audio.after(NoAudioStream, false),
+                opening == NO_AUDIO_CHECKS
+            );
+        }
+        // Any other end starts anew: a fault, or audio that was there.
+        assert!(!no_audio.after(Other, false));
+        assert!(!no_audio.copy_lacks_it);
+        assert_eq!(no_audio.openings, 0);
+    }
+
+    /// #1135: a source without audio is checked again when its picture starts
+    /// anew, but not at once, and otherwise only after the longest wait.
+    #[test]
+    fn a_source_without_audio_is_checked_again_when_its_picture_changes() {
+        let (stop, never) = (AtomicBool::new(false), Duration::from_secs(600));
+        let least = Duration::from_millis(500);
+        let reads = AtomicU64::new(0);
+        let started = Instant::now();
+        // The picture changes right after the wait began.
+        wait_for_new_input(least, never, &stop, || {
+            Some(reads.fetch_add(1, Ordering::Relaxed).min(1))
+        });
+        assert!(started.elapsed() >= least);
+
+        let started = Instant::now();
+        wait_for_new_input(Duration::ZERO, least, &stop, || Some(7));
+        assert!(started.elapsed() >= least, "the picture did not change");
+
+        stop.store(true, Ordering::Release);
+        let started = Instant::now();
+        wait_for_new_input(never, never, &stop, || None);
+        assert!(started.elapsed() < Duration::from_secs(5), "a stop ends it");
     }
 }

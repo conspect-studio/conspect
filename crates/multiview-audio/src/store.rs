@@ -910,6 +910,16 @@ pub fn audio_decode_loop_with_headers(
     );
 }
 
+/// Why one connection of a live audio rail ended.
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveEnd {
+    /// The input opened and has no audio stream.
+    NoAudioStream,
+    /// A stop, a fault, or the end of the input.
+    Other,
+}
+
 /// [`audio_decode_loop`] for a LIVE source with no video to lock to, opened with
 /// the operator's HTTP `headers`. A stalled open or read aborts instead of
 /// hanging this thread, so a stop stays prompt.
@@ -920,9 +930,9 @@ pub fn audio_decode_loop_live(
     store: &AudioStore,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     headers: &multiview_ffmpeg::HttpHeaders,
-) {
+) -> LiveEnd {
     if stop.load(Ordering::Acquire) {
-        return;
+        return LiveEnd::Other;
     }
     let mut decoder = match crate::decode::AudioFileDecoder::open_live_stoppable(
         path.as_ref(),
@@ -932,10 +942,12 @@ pub fn audio_decode_loop_live(
     ) {
         Ok(decoder) => decoder,
         // A stop aborted the open: not a fault of the source.
-        Err(_) if stop.load(Ordering::Acquire) => return,
+        Err(_) if stop.load(Ordering::Acquire) => return LiveEnd::Other,
+        // The caller says so once, not on every connection.
+        Err(AudioError::NoAudioStream) => return LiveEnd::NoAudioStream,
         Err(error) => {
             tracing::warn!(%error, "audio decode loop: open failed; source rides silence");
-            return;
+            return LiveEnd::Other;
         }
     };
     paced_publish_loop(
@@ -949,6 +961,7 @@ pub fn audio_decode_loop_live(
         PUBLISH_LEAD,
         MAX_QUEUED_AUDIO,
     );
+    LiveEnd::Other
 }
 
 /// One 33-bit MPEG-TS PTS wrap period (2^33 ticks at 90 kHz) in ns.
@@ -1067,9 +1080,9 @@ pub fn audio_decode_loop_anchored(
     log: Option<std::sync::Arc<crate::sync_log::SyncLog>>,
     source: &str,
     headers: &multiview_ffmpeg::HttpHeaders,
-) {
+) -> LiveEnd {
     if stop.load(Ordering::Acquire) {
-        return;
+        return LiveEnd::Other;
     }
     let mut decoder = match crate::decode::AudioFileDecoder::open_live_stoppable(
         path.as_ref(),
@@ -1079,10 +1092,12 @@ pub fn audio_decode_loop_anchored(
     ) {
         Ok(decoder) => decoder,
         // A stop aborted the open: not a fault of the source.
-        Err(_) if stop.load(Ordering::Acquire) => return,
+        Err(_) if stop.load(Ordering::Acquire) => return LiveEnd::Other,
+        // The caller says so once, not on every connection.
+        Err(AudioError::NoAudioStream) => return LiveEnd::NoAudioStream,
         Err(error) => {
             tracing::warn!(%error, "audio decode loop: open failed; source rides silence");
-            return;
+            return LiveEnd::Other;
         }
     };
     anchored_publish_loop(
@@ -1100,6 +1115,7 @@ pub fn audio_decode_loop_anchored(
         source,
         true,
     );
+    LiveEnd::Other
 }
 
 /// A raw-PTS jump larger than this is a splice (the video `PtsNormalizer`
