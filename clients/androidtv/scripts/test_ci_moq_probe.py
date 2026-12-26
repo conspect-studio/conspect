@@ -641,6 +641,29 @@ class ScreenStateTest(unittest.TestCase):
         self.assertIn('UnsupportedOperationException', lines[1])
 
 
+class FatalAttributionTest(unittest.TestCase):
+    def test_another_process_is_reported_not_counted(self):
+        log = ('1.0 E AndroidRuntime: FATAL EXCEPTION: SystemUIBg-1\n1.0 E AndroidRuntime: Process: com.android.systemui, PID: 1012\n'
+               '1.0 E AndroidRuntime: java.lang.IllegalArgumentException: Unknown authority com.google.android.flipendo.api\n'
+               '2.0 E AndroidRuntime: FATAL EXCEPTION: main\n2.0 E AndroidRuntime: Process: studio.conspect.cast.tv, PID: 77\n'
+               '2.0 E AndroidRuntime: java.lang.IllegalStateException: ours\n')
+        foreign = []
+        ours = mp.fatal_lines(log, foreign)
+        self.assertTrue(any('ours' in l for l in ours))
+        self.assertFalse(any('flipendo' in l for l in ours))
+        self.assertEqual(1, len(foreign))
+        self.assertIn('com.android.systemui', foreign[0])
+
+
+class ScreenSaysTest(unittest.TestCase):
+    def test_a_shot_must_say_the_state_its_name_claims(self):
+        says = dict(chip='Not live · nothing sent', pill='-', picture='shown')
+        self.assertEqual([], mp.says_mismatch(says, dict(chip='^Not live')))
+        self.assertTrue(mp.says_mismatch(says, dict(chip='^Sending')))
+        self.assertEqual(['no screen state line'], mp.says_mismatch({}, dict(chip='^Sending')))
+        self.assertTrue(mp.says_mismatch(dict(chip='Sending camera + mic', pill='-'), dict(chip='^Sending', pill='MUTED')))
+
+
 class OpenEveryScreenTest(unittest.TestCase):
     def dev(self, crash_on=None):
         state = {'screen': None, 'pid': '100'}

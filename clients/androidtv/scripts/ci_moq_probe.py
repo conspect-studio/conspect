@@ -574,13 +574,21 @@ def screen_state(sh, expect: str | None, pid_at_launch: str | None) -> dict:
     return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:])
 
 
-def fatal_lines(log: str) -> list[str]:
-    """FATAL EXCEPTION blocks (first lines) and ANRs from a logcat dump, redacted and bounded."""
+def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
+    """FATAL EXCEPTION blocks (first lines) and ANRs from a logcat dump, redacted and bounded. Attributed by process
+    (lead, run 51862616491: SystemUI's own flipendo crash is Google's): a block whose "Process:" line names another
+    package goes to [foreign] (reported, never failing); ours, or one without a Process line, is returned."""
     out = []
     lines = log.splitlines()
     for i, l in enumerate(lines):
         if 'FATAL EXCEPTION' in l or 'ANR in ' + es.APP_ID in l:
-            out += [redact(x)[-240:] for x in lines[i:i + 6]]
+            block = [redact(x)[-240:] for x in lines[i:i + 6]]
+            proc = next((re.search(r'Process: ([\w.:]+)', x)[1] for x in lines[i:i + 3] if re.search(r'Process: ([\w.:]+)', x)), None)
+            if proc and proc.split(':')[0] != es.APP_ID:
+                if foreign is not None:
+                    foreign.append(f'{proc}: ' + (block[2] if len(block) > 2 else block[0]))
+                continue
+            out += block
     return out[:60]
 
 
@@ -590,9 +598,12 @@ def leg_logcat(device, name: str, logs: Path) -> list[str]:
                       'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'TestRunner:I', '*:S',
                       timeout=60).stdout.decode('utf-8', 'replace')
     (logs / f'logcat-{name}.log').write_text(redact(text))
-    fatal = fatal_lines(text)
+    foreign: list[str] = []
+    fatal = fatal_lines(text, foreign)
     for line in fatal:
         print(f'FATAL [{name}]: {line}', file=sys.stderr)
+    for line in foreign[:6]:
+        print(f'FATAL [{name}] in another process (not ours, reported only): {line}', file=sys.stderr)
     return fatal
 
 
@@ -636,6 +647,39 @@ def open_every_screen(device, logs: Path, sleep=time.sleep) -> dict:
     return rows
 
 
+_SEQ = [0]
+
+
+def lab_op(device, op: str, *extra: str, wait_s: float = 15, sleep=time.sleep) -> bool:
+    """One lab op through its own task (it cannot be swallowed by the screen it opened), then wait for the lab's own
+    "op=<op> ack=<seq>" line. Returns False when the ack never came; the caller records it."""
+    _SEQ[0] += 1
+    seq = str(_SEQ[0])
+    device.raw('shell', 'am', 'start', '-W', '-n', LAB, '--es', 'op', op, '--es', 'seq', seq, *extra, timeout=60)
+    for _ in range(int(wait_s * 2)):
+        log = device.raw('shell', 'logcat', '-d', '-s', 'LiveLab:I', timeout=30).stdout.decode('utf-8', 'replace')
+        if re.search(rf'op={re.escape(op)} ack={seq}\b', log):
+            return True
+        sleep(0.5)
+    return False
+
+
+def screen_says(device) -> dict:
+    """The live screen's last debug state line (LiveScreen: state chip=...|pill=...|...), parsed; {} when none."""
+    log = device.raw('shell', 'logcat', '-d', '-s', 'LiveScreen:I', timeout=30).stdout.decode('utf-8', 'replace')
+    lines = [l.split('state ', 1)[1] for l in log.splitlines() if 'LiveScreen' in l and 'state ' in l]
+    if not lines:
+        return {}
+    return dict(kv.split('=', 1) for kv in lines[-1].split('|') if '=' in kv)
+
+
+def says_mismatch(says: dict, want: dict) -> list[str]:
+    """What the screen says against what a shot's name claims. A value in [want] is a regex on that field."""
+    if not says:
+        return ['no screen state line']
+    return [f"{k} is {says.get(k)!r}, not /{v}/" for k, v in want.items() if not re.search(v, says.get(k, ''))]
+
+
 def lab_logs(device) -> str:
     return device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveAlert:I', 'LiveLab:I', 'ActivityManager:I',
                       timeout=30).stdout.decode('utf-8', 'replace')
@@ -677,13 +721,21 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
     shots = {}
     launched = {'pid': None}
 
-    def shot(name, expect=LIVE_ACTIVITY):
+    def shot(name, expect=LIVE_ACTIVITY, says=None, pid_check=True):
         # Judged before the picture is kept (lead: a crash dialog was reported as a fine screenshot): the live screen
-        # must be the resumed activity, with no crash or ANR dialog and the pid it was opened with.
+        # must be the resumed activity, with no crash or ANR dialog and the pid it was opened with; and (lead, run
+        # 51862616491) it must SAY the state the name claims, from its own debug state line.
         try:
-            state = screen_state(sh, expect, launched['pid'])
+            state = screen_state(sh, expect, launched['pid'] if pid_check else None)
         except Exception as exc:
             state = dict(state='FAILED', why=[f'state check {type(exc).__name__}'])
+        if says is not None:
+            told = screen_says(device)
+            state['says'] = told
+            bad = says_mismatch(told, says)
+            if bad:
+                state['state'] = 'FAILED'
+                state.setdefault('why', []).extend(bad)
         try:
             data = cc.screencap(device)
             (out / f'{name}.png').write_bytes(data)
@@ -696,20 +748,25 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         # Each state shot starts without an earlier round's outcome note; the note itself has its own shot.
         device.raw('shell', 'run-as', es.APP_ID, 'rm', '-f', 'no_backup/live-outcome.txt', timeout=30)
 
+    acks = shots.setdefault('missing_acks', [])
+
+    def op(name, *extra):
+        if not lab_op(device, name, *extra, sleep=sleep):
+            acks.append(name)
+
     def screen(wait=4, keep_outcome=False):
         if not keep_outcome:
             clear_outcome()
-        sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
+        op('screen')
         sleep(wait)
         launched['pid'] = (sh('pidof', es.APP_ID).strip().split() or [None])[0]
 
     def start(base, real):
-        sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', base,
-           '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', fingerprint,
-           '--es', 'real', real, t=60)
+        op('start', '--es', 'receiver', base, '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token,
+           '--es', 'pin', fingerprint, '--es', 'real', real)
 
     def stop():
-        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+        op('stop')
         sleep(2)
 
     def step(name, fn):
@@ -723,24 +780,24 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
     sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
     # Preview ready: the emulated camera's moving scene before Go live.
     screen(6)
-    shot('live-preview')
+    shot('live-preview', says=dict(chip='^Not live', picture='^shown$'))
     # Camera off: the permission revoked (Android kills the app for that); the panel must say why.
     def camera_off():
         sh('pm', 'revoke', es.APP_ID, 'android.permission.CAMERA')
         screen()
-        shot('live-camera-off')
+        shot('live-camera-off', says=dict(chip='^Not live', picture='[Cc]amera'))
         sh('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
     step('live-camera-off', camera_off)
     # Connecting: a receiver address nothing answers, so the engine never confirms.
     def connecting():
         start('https://[::1]:9', '1')
         screen(3)
-        shot('live-connecting')
+        shot('live-connecting', says=dict(chip='^Connecting'))
         stop()
         # The start never sent: the next screen must say so, never "Stopped by you" (lead, gate 2 item 1).
         sh('am', 'force-stop', es.APP_ID)
         screen(4, keep_outcome=True)
-        shot('live-after-failed-start')
+        shot('live-after-failed-start', says=dict(chip='^Not live', banner="^Didn't go live"))
     step('live-connecting', connecting)
     live, source = False, None
     # The emulator's own camera and mic first (what a phone shows); if that never sends, the lab pattern, so the
@@ -753,7 +810,10 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             sleep(2)
             log = lab_logs(device)
             if sent_video(log) > 0:
-                live, source = True, 'camera+mic' if real == '1' else 'pattern+tone'
+                live = True
+                # The rig's own line says what it used (real=1 on a device without a camera is the pattern).
+                m = re.search(r'rig source video=(\w+) audio=(\w+)', log)
+                source = f'{m[1]}+{m[2]}' if m else 'unknown'
                 break
         if live:
             break
@@ -764,18 +824,19 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         stop()
     shots['live'] = live
     shots['source'] = source
+    sending = dict(chip='^Sending')
     screen(5)
-    shot('live-sending')
-    sh('am', 'start', '-n', LAB, '--es', 'op', 'mute')
+    shot('live-sending', says=sending)
+    op('mute')
     sleep(3)
-    shot('live-sending-muted')
-    sh('am', 'start', '-n', LAB, '--es', 'op', 'mute')
+    shot('live-sending-muted', says=dict(chip='^Sending', pill='MUTED'))
+    op('mute')
     sleep(2)
     # Reconnecting: the network cut while sending ("Not sending · still trying").
     def reconnecting():
         sh('svc', 'wifi', 'disable'); sh('svc', 'data', 'disable')
         sleep(8)
-        shot('live-reconnecting')
+        shot('live-reconnecting', says=dict(chip='^Not sending'))
         sh('svc', 'wifi', 'enable'); sh('svc', 'data', 'enable')
         sleep(10)
     step('live-reconnecting', reconnecting)
@@ -783,21 +844,21 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         sh('settings', 'put', 'system', 'accelerometer_rotation', '0')
         sh('settings', 'put', 'system', 'user_rotation', '1')
         sleep(4)
-        shot('live-landscape')
+        shot('live-landscape', says=sending)
         sh('settings', 'put', 'system', 'user_rotation', '0')
         sleep(3)
     step('live-landscape', landscape)
     def tablet():
         sh('wm', 'size', '1600x2560'); sh('wm', 'density', '320')
         sleep(5)
-        shot('live-tablet')
+        shot('live-tablet', says=sending)
         sh('wm', 'size', 'reset'); sh('wm', 'density', 'reset')
         sleep(4)
     step('live-tablet', tablet)
     def font2():
         sh('settings', 'put', 'system', 'font_scale', '2.0')
         sleep(5)
-        shot('live-font-2')
+        shot('live-font-2', says=sending)
         sh('settings', 'put', 'system', 'font_scale', '1.0')
         sleep(3)
     step('live-font-2', font2)
@@ -811,7 +872,8 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         sleep(6)
         sh('cmd', 'statusbar', 'expand-notifications')
         sleep(2)
-        shot('live-interrupted', expect=None)  # the shade over the launcher; the app was killed on purpose
+        # The shade over the launcher; the app was killed on purpose, so no activity or pid check (by design).
+        shot('live-interrupted', expect=None, pid_check=False)
         launched['pid'] = None
         sh('cmd', 'statusbar', 'collapse')
     step('live-interrupted', interrupted)
@@ -1457,6 +1519,8 @@ def screens_failed(shots: dict) -> list[str]:
         bad.append(f"screens leg raised {shots['error']}")
     if shots.get('fatal'):
         bad.append('FATAL EXCEPTION: ' + shots['fatal'][0])
+    if shots.get('missing_acks'):
+        bad.append('lab ops not acknowledged: ' + ', '.join(shots['missing_acks']))
     return bad
 
 

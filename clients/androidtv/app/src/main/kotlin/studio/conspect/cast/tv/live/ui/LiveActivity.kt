@@ -453,6 +453,23 @@ class LiveActivity : Activity() {
         paintMeter()
         slots.removeAllViews()
         for (b in s.buttons) slots.addView(slot(b), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        stateLine(s, why, note)
+    }
+
+    private var lastState: String? = null
+
+    /**
+     * Debug builds only: one line per change of what the screen says, so the emulator script can check that a
+     * screenshot shows the state its name claims (lead, run 51862616491: five "sending" shots said Not live). Only
+     * the screen's own words; no ids, tokens or addresses.
+     */
+    private fun stateLine(s: Screen, noPictureWhy: String?, note: String?) {
+        if (!studio.conspect.cast.tv.BuildConfig.DEBUG) return
+        val line = "chip=${s.chip.text}|pill=${s.chip.pill ?: "-"}|rec=${s.rec ?: "-"}|picture=${if (noPictureWhy == null) "shown" else noPictureWhy}" +
+            "|banner=${note ?: "-"}|buttons=${s.buttons.joinToString("/") { it.label }}"
+        if (line == lastState) return
+        lastState = line
+        android.util.Log.i("LiveScreen", "state $line")
     }
 
     /** "ISO 1080p30 · 5 Mb/s" and the time left on this phone's free space (IsoCapacity's estimate). */

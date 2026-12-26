@@ -13,6 +13,9 @@
         <activity
             android:name=".live.lab.LiveLabActivity"
             android:exported="true"
+            android:taskAffinity="studio.conspect.cast.tv.lab"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <provider
             android:name=".live.lab.LiveLabInstaller"

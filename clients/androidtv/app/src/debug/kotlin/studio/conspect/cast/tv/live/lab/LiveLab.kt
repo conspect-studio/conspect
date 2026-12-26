@@ -55,16 +55,31 @@ import kotlin.math.sin
 class LiveLabActivity : Activity() {
     private var done = false
 
+    /**
+     * Run 51862616491: every `am start` after the first returned result code=3 (delivered to the task's top, which was
+     * the live screen opened from here) and no op ran. The lab now has its own task (manifest: taskAffinity,
+     * singleTask, excluded from recents) and takes a new intent here too; every op logs "op=<name> ack=<seq>"
+     * so the script waits for its own acknowledgement instead of a fixed sleep.
+     */
+    override fun onNewIntent(i: Intent) {
+        super.onNewIntent(i)
+        setIntent(i)
+        done = false
+    }
+
     // onResume: the activity is visible, so Android 14+ allows the camera and microphone foreground service types.
     override fun onResume() {
         super.onResume()
         if (done) return
         done = true
         val i = intent
+        Log.i(TAG, "op=${i.getStringExtra("op")} ack=${i.getStringExtra("seq") ?: "-"}")
         when (i.getStringExtra("op")) {
             // Design gate 2: the real live screen for the lab broadcast (LiveActivity is not exported).
             "screen" -> {
+                // In the app's own task (never the lab's), so the lab's later intents always reach the lab.
                 startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, "lab")
                     .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, "android-lab")
                     .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, "Lab studio"))
@@ -80,7 +95,7 @@ class LiveLabActivity : Activity() {
                     "shell" -> ".link.ShellActivity"
                     else -> null
                 }
-                target?.let { startActivity(Intent().setClassName(this, "studio.conspect.cast.tv$it")) }
+                target?.let { startActivity(Intent().setClassName(this, "studio.conspect.cast.tv$it").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                 Log.i(TAG, "op=open screen=${i.getStringExtra("screen")} started=${target != null}")
             }
             "mute" -> { startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_TOGGLE_MUTE)); Log.i(TAG, "op=mute") }
@@ -122,7 +137,8 @@ class LiveLabActivity : Activity() {
                 Log.i(TAG, "op=stop")
             }
         }
-        Handler(Looper.getMainLooper()).postDelayed({ finish() }, 1_500)
+        // Leave for the next op: the lab's task goes to the back so the screen it opened is the one shown.
+        Handler(Looper.getMainLooper()).postDelayed({ moveTaskToBack(true) }, 1_500)
     }
 
     companion object {
@@ -153,6 +169,8 @@ class LiveLabInstaller : ContentProvider() {
                 val camId = if (real) runCatching { context.getSystemService(android.hardware.camera2.CameraManager::class.java).cameraIdList.firstOrNull() }.getOrNull() else null
                 val video: VideoSource = camId?.let { studio.conspect.cast.tv.live.service.CameraVideoSource(context, it) } ?: Pattern()
                 val audio: AudioSource = if (real) studio.conspect.cast.tv.live.service.MicAudioSource(context) else Tone()
+                // Which source this round really uses (lead: always say it). real=1 without a camera falls to the pattern.
+                Log.i(LiveLabActivity.TAG, "rig source video=${if (camId != null) "camera" else "pattern"} audio=${if (real) "mic" else "tone"} iso=${cfg.optBoolean("iso")}")
                 val rig = LiveRig(video, audio, LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
                     MoqPublisher(leases, MoqTls(listOf(pin)), wantVideo = v, wantAudio = a, videoHint = 640 to 360,
                         audioConfig = asc, quality = null, requestKeyframe = key, applyQuality = {}, onView = onView)
