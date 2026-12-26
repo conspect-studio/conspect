@@ -3065,6 +3065,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/registered-apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/registered-apps` — registered apps (role: admin). */
+        get: operations["list_registered_apps"];
+        put?: never;
+        /** `POST /api/v1/registered-apps` — register an app (role: admin). */
+        post: operations["add_registered_app"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/registered-apps/{client_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/v1/registered-apps/{client_id}` — remove an app and disconnect
+         *     it (role: admin).
+         */
+        delete: operations["remove_registered_app"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/routing": {
         parameters: {
             query?: never;
@@ -4452,6 +4490,14 @@ export interface components {
          * @enum {string}
          */
         ActivationMode: "activate_immediate" | "activate_scheduled_absolute" | "activate_scheduled_relative";
+        /** @description The new app, with its secret. */
+        AddedApp: components["schemas"]["RegisteredApp"] & {
+            /**
+             * @description The OAuth client secret. It is shown only here. To get another one,
+             *     remove the app and add it again.
+             */
+            client_secret: string;
+        };
         /**
          * @description `OpenAPI` mirror of [`multiview_core::alarm::AlarmKind`] (probe/fault taxonomy).
          *
@@ -5489,11 +5535,20 @@ export interface components {
         ConnectedApp: {
             /** @description What the operator allowed. The app never exceeds its key's current role. */
             access: components["schemas"]["Access"];
-            /** @description The name the app claims. Any app can claim any name. */
+            /**
+             * @description The name the app claims; any app can claim any name. For a registered
+             *     app: the name an administrator gave it.
+             */
             claimed_name: string;
-            /** @description The host of that address. This is the verified identity. */
+            /**
+             * @description The host of that address, which is the verified identity. For a
+             *     registered app: the host its sign-in returned to, which nothing verified.
+             */
             client_host: string;
-            /** @description The app's client id: the web address of its description. */
+            /**
+             * @description The app's client id: the web address of its description, or the id of a
+             *     registered app.
+             */
             client_id: string;
             /**
              * Format: int64
@@ -5514,6 +5569,8 @@ export interface components {
             last_used_at?: number | null;
             /** @description The Conspect key the operator signed in with. */
             parent_key_id: string;
+            /** @description Only for a registered app: its client id in `/api/v1/registered-apps`. */
+            registered_app_id?: string | null;
         };
         /** @description The connected apps, and where to connect another. */
         ConnectedApps: {
@@ -7802,6 +7859,29 @@ export interface components {
              */
             udp443_steering: components["schemas"]["Udp443Steering"];
         };
+        /** @description The app to add. */
+        NewRegisteredApp: {
+            /**
+             * @description Leave out to return through My Home Assistant, as Home Assistant
+             *     does by default. Without My Home Assistant: the start of the address
+             *     that opens Home Assistant, for example `https://home.example.com`.
+             */
+            address?: string | null;
+            /** @enum {string} */
+            app: "home_assistant";
+            /** @description The name to show, at most 80 characters. Default: Home Assistant. */
+            name?: string | null;
+        } | {
+            /** @enum {string} */
+            app: "other";
+            /** @description The name to show, at most 80 characters. */
+            name: string;
+            /**
+             * @description 1 to 8 addresses that a sign-in may return to. Each is HTTPS with a
+             *     host name, or HTTP to `localhost`, `127.0.0.1` or `[::1]` (any port).
+             */
+            redirect_uris: string[];
+        };
         /**
          * @description [`NetworkCapability::nft_floor`] (design note, "Slice 3 as built, part B").
          * @enum {string}
@@ -9532,6 +9612,30 @@ export interface components {
             start_now?: boolean;
             /** @description Landing intent of each scheduled load (default resume). */
             then?: components["schemas"]["LoadThen"];
+        };
+        /** @description One registered app. Its client secret is not stored and cannot be shown. */
+        RegisteredApp: {
+            /**
+             * Format: int64
+             * @description When it was added, Unix seconds.
+             */
+            added_at: number;
+            /** @description The OAuth client ID. */
+            client_id: string;
+            /** @description The name an administrator gave it. */
+            name: string;
+            /** @description Where a sign-in may return to. */
+            redirect_uris: string[];
+        };
+        /** @description Every registered app. */
+        RegisteredApps: {
+            /** @description The apps, oldest first. */
+            apps: components["schemas"]["RegisteredApp"][];
+            /**
+             * @description Whether apps can be added. `false` when browser sign-in is off, or when
+             *     the stored list cannot be used.
+             */
+            available: boolean;
         };
         /**
          * @description An IS-04 **registration request**: the `{type, data}` body posted to a
@@ -21561,6 +21665,170 @@ export interface operations {
             };
             /** @description If-Match precondition failed. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_registered_apps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every registered app, without its secret. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegisteredApps"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator with a Conspect key. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_registered_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewRegisteredApp"];
+            };
+        };
+        responses: {
+            /** @description Added. The only answer that has the client secret. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddedApp"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator with a Conspect key. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `registered-apps-full`: 64 apps are registered. Also `config_locked`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name or an address cannot be used. The detail starts with the field. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `connected-app-storage`: the app could not be saved and was not added; try again. `registered-apps-unavailable`: browser sign-in is off, or the stored list cannot be used. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_registered_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The app's client ID. */
+                client_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed, with all its connections. Its secret and tokens are refused from now on, also after a restart. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator with a Conspect key. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app is registered. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `connected-app-storage`: the change could not be saved. The app is refused now but may be able to connect again after a restart. Try again. `registered-apps-unavailable`: browser sign-in is off, or the stored list cannot be used; no registered app has access. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
