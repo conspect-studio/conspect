@@ -44,7 +44,10 @@ const SIGN_IN = "https://public.example.org/mcp";
 let apps: ConnectedApp[] = [];
 let signInUrl: string | null = SIGN_IN;
 const list = (): Response => HttpResponse.json({ sign_in_url: signInUrl, apps });
-const server = setupServer(http.get("*/api/v1/connected-apps", list));
+const server = setupServer(
+  http.get("*/api/v1/connected-apps", list),
+  http.get("*/api/v1/registered-apps", () => HttpResponse.json({ available: true, apps: [] })),
+);
 
 beforeAll(() => {
   server.listen();
@@ -140,7 +143,7 @@ describe("connected apps: load states", () => {
     expect(
       await screen.findByText("Only an administrator can see or disconnect connected apps."),
     ).toBeInTheDocument();
-    expect(screen.queryByText(/Disconnect any app/)).toBeNull();
+    expect(screen.queryByText(/Disconnect or remove/)).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
   });
 
@@ -179,7 +182,7 @@ describe("connected apps: load states", () => {
     signInUrl = null;
     renderSection();
     expect(
-      await screen.findByRole("heading", { name: "App sign-in is not available" }),
+      await screen.findByText("App sign-in is not available"),
     ).toBeInTheDocument();
     expect(screen.getByText("Ask the person who manages the server.")).toBeInTheDocument();
     expect(screen.queryByText("No apps have signed in")).toBeNull();
@@ -207,7 +210,7 @@ describe("connected apps: list", () => {
     apps = [app({ id: "a" }), app({ id: "b" })];
     renderSection();
     await screen.findByRole("table");
-    const names = screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"));
+    const names = screen.getAllByRole("button", { name: /^Disconnect/ }).map((b) => b.getAttribute("aria-label"));
     expect(new Set(names).size).toBe(2);
     expect(names[0]).toMatch(/\(1 of 2\)$/);
     expect(names[1]).toMatch(/\(2 of 2\)$/);
@@ -334,7 +337,7 @@ describe("connected apps: disconnect", () => {
     await waitFor(() => {
       expect(rowButton("Older")).toHaveFocus();
     });
-    expect(screen.getByRole("alert").textContent).toBe(`⚠ ${unsavedPage("Older", connected(OLDER))}`);
+    expect(screen.getByTestId("disconnect-failures").textContent).toBe(`⚠ ${unsavedPage("Older", connected(OLDER))}`);
     expect(screen.getByRole("rowheader", { name: /Older/ })).toHaveTextContent("Not saved");
     expect(screen.queryByText("Not disconnected")).toBeNull();
   });
@@ -357,7 +360,7 @@ describe("connected apps: disconnect", () => {
     const first = await failOnce(1);
     const second = await failOnce(2);
     expect(second).not.toBe(first);
-    expect(screen.getByRole("alert")).toContainElement(second);
+    expect(screen.getByTestId("disconnect-failures")).toContainElement(second);
   });
 
   it("reserves the width of the busy label on both buttons", async () => {
@@ -436,7 +439,7 @@ describe("connected apps: disconnect", () => {
     const user = userEvent.setup();
     renderSection();
     await screen.findByRole("table");
-    const region = screen.getByRole("alert");
+    const region = screen.getByTestId("disconnect-failures");
     expect(region).toBeEmptyDOMElement();
     const failOnce = async (call: number): Promise<HTMLElement> => {
       await openFor(user, "Older");
@@ -485,7 +488,7 @@ describe("connected apps: disconnect", () => {
     expect(within(dialog()).getByRole("alert").textContent).toBe(`⚠ ${failedDialog("Older")}`);
     await user.keyboard("{Escape}");
     await waitFor(() => {
-      expect(screen.getByRole("alert").textContent).toBe(`⚠ ${failedPage("Older", connected(OLDER))}`);
+      expect(screen.getByTestId("disconnect-failures").textContent).toBe(`⚠ ${failedPage("Older", connected(OLDER))}`);
     });
     expect(screen.getByRole("rowheader", { name: /Older/ })).toHaveTextContent("Not disconnected");
     expect(screen.queryByText("Not saved")).toBeNull();

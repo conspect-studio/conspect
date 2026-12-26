@@ -5,7 +5,7 @@
 // is held here even when a refetch no longer lists it: on a 503 the server has
 // already dropped the app from the list although the change was not saved, and
 // the operator still has to be able to repeat the request.
-import { Fragment, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { JSX, ReactNode } from "react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -31,6 +31,8 @@ import {
 } from "../components/ui/dialog";
 import { useActiveLocale } from "../i18n/I18nProvider";
 import { formatDateTime } from "../i18n/format";
+import { AddedApps } from "./AddedApps";
+import { Host } from "./connectedAppsShared";
 import "./connected-apps.css";
 
 /** A disconnect that is running or has failed. `attempt` re-announces repeats. */
@@ -51,24 +53,6 @@ function ordered(apps: readonly ConnectedApp[]): ConnectedApp[] {
   const recent = (app: ConnectedApp): number => app.last_used_at ?? app.connected_at;
   return [...apps].sort(
     (a, b) => rank(b) - rank(a) || recent(b) - recent(a) || a.id.localeCompare(b.id),
-  );
-}
-
-/** A host name that may break after its dots, but not before the last label. */
-function Host({ name }: { readonly name: string }): JSX.Element {
-  return (
-    <>
-      {name.split(".").map((label, index, labels) => (
-        <Fragment key={index}>
-          {index > 0 && (
-            <>
-              .{index < labels.length - 1 && <wbr />}
-            </>
-          )}
-          {label}
-        </Fragment>
-      ))}
-    </>
   );
 }
 
@@ -112,6 +96,12 @@ export function ConnectedAppsSection(): JSX.Element {
     }
   }
   const apps = ordered([...listed.values()]);
+  const connections = query.data === undefined ? undefined : new Map<string, number>();
+  for (const app of query.data?.apps ?? []) {
+    if (app.registered_app_id != null) {
+      connections?.set(app.registered_app_id, (connections.get(app.registered_app_id) ?? 0) + 1);
+    }
+  }
 
   useEffect(() => {
     rows.current = apps;
@@ -218,6 +208,11 @@ export function ConnectedAppsSection(): JSX.Element {
     const host = app.client_host;
     const key = app.parent_key_id;
     const time = connectedAt(app);
+    if (app.registered_app_id != null) {
+      return attempts.get(app.id)?.state === "busy"
+        ? t`Disconnecting ${name}, key ${key}, connected ${time}`
+        : t`Disconnect ${name}, key ${key}, connected ${time}`;
+    }
     return attempts.get(app.id)?.state === "busy"
       ? t`Disconnecting ${name} from ${host}, key ${key}, connected ${time}`
       : t`Disconnect ${name} from ${host}, key ${key}, connected ${time}`;
@@ -288,23 +283,30 @@ export function ConnectedAppsSection(): JSX.Element {
       <div className="ca-state ca-empty">
         {signInUrl === null ? (
           <>
-            <h3>
+            <p>
+              <strong>
               <Trans>App sign-in is not available</Trans>
-            </h3>
+              </strong>
+            </p>
             <p className="ca-muted">
               <Trans>Ask the person who manages the server.</Trans>
             </p>
           </>
         ) : (
           <>
-            <h3>
+            <p>
+              <strong>
               <Trans>No apps have signed in</Trans>
-            </h3>
+              </strong>
+            </p>
             <p className="ca-muted">
               <Trans>To connect one, add this address in the app:</Trans>
             </p>
             <p>
               <code>{signInUrl}</code>
+            </p>
+            <p className="ca-muted">
+              <Trans>If the app asks for a client ID, use Add an app first.</Trans>
             </p>
           </>
         )}
@@ -316,7 +318,7 @@ export function ConnectedAppsSection(): JSX.Element {
     /* eslint-disable jsx-a11y/no-redundant-roles, jsx-a11y/no-interactive-element-to-noninteractive-role */
     body = (
       <div className="ca-table-wrap">
-        <table role="table" aria-labelledby="connected-apps-title">
+        <table role="table" aria-labelledby="connected-apps-signed-in">
           <thead role="rowgroup">
             <tr role="row">
               <th scope="col" role="columnheader"><Trans>App</Trans></th>
@@ -339,10 +341,21 @@ export function ConnectedAppsSection(): JSX.Element {
               return (
                 <tr role="row" key={app.id}>
                   <th scope="row" role="rowheader">
-                    <b><Host name={app.client_host} /></b>
-                    <span>
-                      <Trans>Calls itself “<bdi>{name}</bdi>”</Trans>
-                    </span>
+                    {app.registered_app_id != null ? (
+                      <>
+                        <b><bdi>{name}</bdi></b>
+                        <span>
+                          <Trans>Added by an administrator</Trans>
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <b><Host name={app.client_host} /></b>
+                        <span>
+                          <Trans>Calls itself “<bdi>{name}</bdi>”</Trans>
+                        </span>
+                      </>
+                    )}
                     {mark !== undefined && (
                       <strong className="ca-mark" id={mark}>
                         <span aria-hidden="true">⚠ </span>
@@ -426,12 +439,27 @@ export function ConnectedAppsSection(): JSX.Element {
           </Trans>
         ) : (
           <Trans>
-            Apps that signed in to this server. Disconnect any app you no longer
-            use or do not recognise. Apps that use a Conspect key directly are
-            not listed here.
+            Apps that can sign in to this server. Disconnect or remove any you no
+            longer use or do not recognise. Apps that use a Conspect key
+            directly are not listed here.
           </Trans>
         )}
       </p>
+
+      {!forbidden && (
+        <>
+          <AddedApps
+            serverAddress={query.data?.sign_in_url ?? null}
+            connections={connections}
+          />
+          <h3 className="ca-sub" id="connected-apps-signed-in" tabIndex={-1}>
+            <Trans>Signed-in apps</Trans>
+          </h3>
+          <p className="ca-line">
+            <Trans>Apps that have access now.</Trans>
+          </p>
+        </>
+      )}
 
       {/* Both live regions stay mounted so that a change of text is announced. */}
       <div role="status" aria-live="polite">
@@ -450,7 +478,7 @@ export function ConnectedAppsSection(): JSX.Element {
           </p>
         )}
       </div>
-      <div role="alert" aria-live="assertive" aria-atomic="false">
+      <div role="alert" aria-live="assertive" aria-atomic="false" data-testid="disconnect-failures">
         {!forbidden &&
           failures.map(({ app, attempt, unsaved }) => (
             <p className="ca-error ca-page-error" key={`${app.id}:${String(attempt)}`}>
@@ -514,11 +542,23 @@ export function ConnectedAppsSection(): JSX.Element {
                   <div id="connected-apps-dialog-text">
                     <dl>
                       <div>
-                        <dt><Trans>App web address</Trans></dt>
+                        <dt>
+                          {dialog.app.registered_app_id != null ? (
+                            <Trans>Returns to</Trans>
+                          ) : (
+                            <Trans>App web address</Trans>
+                          )}
+                        </dt>
                         <dd><Host name={dialog.app.client_host} /></dd>
                       </div>
                       <div>
-                        <dt><Trans>Calls itself</Trans></dt>
+                        <dt>
+                          {dialog.app.registered_app_id != null ? (
+                            <Trans>Name</Trans>
+                          ) : (
+                            <Trans>Calls itself</Trans>
+                          )}
+                        </dt>
                         <dd><bdi>{dialog.app.claimed_name}</bdi></dd>
                       </div>
                       <div>
