@@ -276,3 +276,160 @@ fn a_live_lead_change_never_repeats_and_moves_sound_with_pictures() {
         }
     }
 }
+
+/// AAC block (`MoQ` ingest): 1024 frames, 21.3 ms.
+const BLOCK: i64 = 1_024;
+/// The store's fade length (frames): a seam's provisional tail and fade-in.
+const FADE: i64 = multiview_audio::live_place::FADE_FRAMES as i64;
+
+/// One phase of the sweep, measured.
+#[derive(Debug)]
+struct Phase {
+    /// Zero samples heard between the first and last audio (frames).
+    silent: i64,
+    /// Exact expectation from the phases: the bus cursor when the backlog
+    /// was placed minus the end of the audio written before the stall,
+    /// less the fade tail that is heard (frames, ≥ 0).
+    expected: i64,
+    /// Arrival of the first block after the stall minus the last before
+    /// it (frames): the stall as the publisher sent it.
+    gap: i64,
+    /// The smoothed cushion the placer reported when the stall began.
+    cushion: i64,
+    repeats: usize,
+    order_breaks: usize,
+}
+
+/// A 1024-frame sender (AAC), bus reads of one 25 fps tick; the stall
+/// starts `phase` frames after 5 s (the cushion's 4 s smoothing has
+/// settled) and lasts `stall` frames; synthetic time only.
+fn sweep_run(lead: i64, stall: i64, phase: i64) -> Phase {
+    let format = AudioFormat::new(48_000, ChannelLayout::Mono);
+    let store = AudioStore::new(format, 4 * 48_000);
+    for _ in 0..25 {
+        let _ = store.read(TICK as usize);
+    }
+    let mut placer = LiveAudioPlacer::with_lead(format, lead);
+    let stall_from = 5 * RATE + phase;
+    let end = stall_from + stall + RATE + RATE / 4;
+    let arrival = |n: i64| -> i64 {
+        let captured = (n + 1) * BLOCK;
+        if captured > stall_from && captured <= stall_from + stall {
+            stall_from + stall
+        } else {
+            captured
+        }
+    };
+    let total = end / BLOCK;
+    let (mut now, mut next) = (0i64, 0i64);
+    let mut heard = Vec::<f32>::new();
+    let mut seam: Option<(i64, i64, i64, i64)> = None; // (cursor, written, gap, cushion)
+    let mut last_arrival = 0i64;
+    while now < end {
+        while next < total && arrival(next) <= now {
+            let a = arrival(next);
+            if stall > 0 && seam.is_none() && a - last_arrival > BLOCK {
+                seam = Some((
+                    store.read_cursor(),
+                    placer.clock().written().unwrap(),
+                    a - last_arrival,
+                    placer.clock().cushion().unwrap(),
+                ));
+            }
+            last_arrival = a;
+            let block = AudioBlock::from_interleaved(
+                format,
+                vec![BASE + next as f32 * STEP; BLOCK as usize],
+            )
+            .unwrap();
+            placer
+                .place(&store, next * BLOCK * 1_000_000 / RATE, &block, false)
+                .unwrap();
+            next += 1;
+        }
+        heard.extend_from_slice(store.read(TICK as usize).interleaved());
+        now += TICK;
+    }
+    let first = heard.iter().position(|v| *v != 0.0).unwrap();
+    let last = heard.iter().rposition(|v| *v != 0.0).unwrap();
+    let silent = heard[first..=last].iter().filter(|v| **v == 0.0).count() as i64;
+    let (mut counts, mut prev, mut order_breaks) = (std::collections::BTreeMap::new(), -1i64, 0);
+    for v in &heard {
+        if *v < BASE {
+            continue;
+        }
+        let n = ((v - BASE) / STEP).round() as i64;
+        if n < prev {
+            order_breaks += 1;
+        }
+        prev = n;
+        *counts.entry(n).or_insert(0i64) += 1;
+    }
+    let repeats = counts.values().filter(|c| **c > BLOCK + BLOCK / 2).count();
+    let (expected, gap, cushion) = seam.map_or((0, 0, 0), |(cursor, written, gap, cushion)| {
+        ((cursor - written - FADE).max(0), gap, cushion)
+    });
+    Phase {
+        silent,
+        expected,
+        gap,
+        cushion,
+        repeats,
+        order_breaks,
+    }
+}
+
+/// The precision the real-time stall test cannot hold: across every phase
+/// of the 40 ms bus read and the 21.3 ms block, at stalls of 0, 250, 500 and
+/// 1000 ms and leads of 40, 250 and 1000 ms, the silence heard is exactly
+/// what the phases predict (bus cursor at the backlog − end of the audio
+/// before the stall − the fade tail), within one fade (2.5 ms). One extra
+/// lost bus read (40 ms) fails it. Nothing repeats or plays out of order.
+///
+/// It also reports the largest error of the operator's prediction, stall
+/// as sent − the smoothed cushion: the real-time test's tolerance.
+#[test]
+fn a_stall_costs_exactly_what_its_phases_predict() {
+    let mut worst_exact = 0i64;
+    let mut worst_predicted = 0i64;
+    let mut failures = Vec::new();
+    for lead_ms in [40i64, 250, 1_000] {
+        for stall_ms in [0i64, 250, 500, 1_000] {
+            let mut row_worst = 0i64;
+            // 128 frames is gcd(1024, 1920): every reachable pair of block
+            // and read phases, over their common period (15 360 frames).
+            for phase in (0..15_360).step_by(128) {
+                let p = sweep_run(lead_ms * 48, stall_ms * 48, phase);
+                if p.repeats != 0 || p.order_breaks != 0 {
+                    failures.push(format!("{lead_ms}/{stall_ms}/{phase}: repeats {p:?}"));
+                }
+                let exact = (p.silent - p.expected).abs();
+                worst_exact = worst_exact.max(exact);
+                if exact > FADE {
+                    failures.push(format!("{lead_ms}/{stall_ms}/{phase}: {p:?}"));
+                }
+                if stall_ms > 0 {
+                    let predicted = (p.gap - p.cushion).max(0);
+                    let err = (p.silent - predicted).abs();
+                    row_worst = row_worst.max(err);
+                    worst_predicted = worst_predicted.max(err);
+                }
+            }
+            eprintln!(
+                "lead {lead_ms:>4} ms stall {stall_ms:>4} ms: worst |heard - (gap - cushion)| {:.1} ms",
+                row_worst as f64 / 48.0
+            );
+        }
+    }
+    eprintln!(
+        "worst |heard - exact| {:.2} ms; worst |heard - (gap - smoothed cushion)| {:.1} ms",
+        worst_exact as f64 / 48.0,
+        worst_predicted as f64 / 48.0
+    );
+    assert!(
+        failures.is_empty(),
+        "{} failures: {:#?}",
+        failures.len(),
+        &failures[..failures.len().min(8)]
+    );
+}

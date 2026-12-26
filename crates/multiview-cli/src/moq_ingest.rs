@@ -583,7 +583,7 @@ impl<'a> Session<'a> {
             path.placer.clock().reanchors().saturating_sub(reanchors),
             path.placer.clock().late_frames().saturating_sub(late),
         );
-        if let Some(buffered) = path.placer.clock().buffered() {
+        if let Some(buffered) = path.placer.clock().cushion() {
             // The store runs at the canonical 48 kHz, as the gauge.
             self.publisher
                 .status

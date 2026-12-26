@@ -539,9 +539,11 @@ pub struct IngestCounters {
     /// Audio that arrived behind the programme (a stall longer than the
     /// lead) and was discarded, in ms.
     pub audio_late_discarded_ms: u64,
-    /// The audio cushion held at the last placed block: real audio written
-    /// ahead of the programme bus, in ms (0 before the first). What a stall
-    /// is absorbed by, and the delay a listener hears on top of the bus.
+    /// The audio cushion the placer holds, smoothed over 4 s: real audio
+    /// ahead of the programme bus, in ms (0 before the first block). What a
+    /// stall is absorbed by, and the delay a listener hears on top of the
+    /// bus. It lags a change by seconds (joining, a stall, a lead change):
+    /// read it in steady state.
     pub audio_buffered_ms: u64,
 }
 

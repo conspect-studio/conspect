@@ -236,6 +236,20 @@ impl LiveAudioClock {
         }
     }
 
+    /// The cushion as the clock steers it: the target lead plus the
+    /// smoothed lead error (frames; `None` before the first write). Free of
+    /// the bus-read phase that [`buffered`](Self::buffered) sees (one 40 ms
+    /// read), but it follows a change over [`SMOOTHING_S`] (4 s): read
+    /// within seconds of joining, a re-anchor or a stall, it lags.
+    #[must_use]
+    pub fn cushion(&self) -> Option<i64> {
+        self.buffered()?;
+        #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
+        // reason: the error is clamped to the lead band (|e| <= 48 000 frames), exact in i64.
+        let error = self.error.clamp(-48_000.0, 48_000.0).round() as i64;
+        Some(self.lead.saturating_add(error))
+    }
+
     /// End of the real audio written so far (`None` before the first write).
     #[must_use]
     pub const fn written(&self) -> Option<i64> {
