@@ -62,10 +62,11 @@ class SummaryTest(unittest.TestCase):
             mp.parse_summary('READY port=4443')
 
     def test_status_requires_one_record_and_pass(self):
-        ok = 'INSTRUMENTATION_STATUS: moq_play=rendered=90,rate3s=88\nOK (1 test)\n'
-        self.assertEqual(mp.parse_status(ok, 'moq_play')['rate3s'], '88')
+        ok = 'INSTRUMENTATION_STATUS: moq_play=rendered=90,rate3s=88\n' + ended('playsProbeOutput') + 'OK (1 test)\n'
+        self.assertEqual(mp.parse_status(ok, 'moq_play', 'playsProbeOutput')['rate3s'], '88')
         with self.assertRaises(Exception):
-            mp.parse_status(ok.replace('OK (1 test)', 'FAILURES!!!'), 'moq_play')
+            with contextlib.redirect_stderr(io.StringIO()):
+                mp.parse_status(ok.replace('OK (1 test)', 'FAILURES!!!'), 'moq_play', 'playsProbeOutput')
 
 
 class StagesTest(unittest.TestCase):
@@ -83,9 +84,16 @@ class FixtureTest(unittest.TestCase):
             mp.require_aud(b'\x00\x00\x00\x01\x65\x88' * 30)
 
 
+def ended(method: str, code: int = 0) -> str:
+    """The `am instrument -r` status block that ends [method] (0 passed); every real run prints it."""
+    return f'INSTRUMENTATION_STATUS: test={method}\nINSTRUMENTATION_STATUS_CODE: {code}\n'
+
+
 class LegsTest(unittest.TestCase):
-    PLAY_OK = 'INSTRUMENTATION_STATUS: moq_play_stage=lease\nINSTRUMENTATION_STATUS: moq_play=rendered=90,rate3s=88\nOK (1 test)\n'
-    PUBLISH_OK = 'INSTRUMENTATION_STATUS: moq_publish=video_sent=200,audio_sent=400\nOK (1 test)\n'
+    PLAY_OK = ('INSTRUMENTATION_STATUS: moq_play_stage=lease\nINSTRUMENTATION_STATUS: moq_play=rendered=90,rate3s=88\n'
+               + ended('playsProbeOutput') + 'OK (1 test)\n')
+    PUBLISH_OK = ('INSTRUMENTATION_STATUS: moq_publish=video_sent=200,audio_sent=400\n' + ended('publishesToProbe')
+                  + 'OK (1 test)\n')
     PLAY_401 = ('INSTRUMENTATION_STATUS: moq_play_stage=lease\nINSTRUMENTATION_STATUS: stack=java.lang.IllegalStateException: '
                 'no video ticket=secret123\nFAILURES!!!\n')
     SUMMARY_OK = ('PUBLISH-SUMMARY result=PASS video_frames=200 idr=7 idr_with_sps=7 audio_frames=400 aac_frames=400 '
@@ -157,15 +165,15 @@ class InstrumentArgsTest(unittest.TestCase):
         self.assertEqual(args[-1], mp.es.TEST_APP_ID + '/androidx.test.runner.AndroidJUnitRunner')
 
     def test_parse_status_needs_exactly_the_one_selected_test(self):
-        ok = 'INSTRUMENTATION_STATUS: moq_play=rendered=90,rate3s=88\n\nOK (1 test)\n'
-        self.assertEqual(mp.parse_status(ok, 'moq_play')['rate3s'], '88')
+        ok = 'INSTRUMENTATION_STATUS: moq_play=rendered=90,rate3s=88\n' + ended('playsProbeOutput') + '\nOK (1 test)\n'
+        self.assertEqual(mp.parse_status(ok, 'moq_play', 'playsProbeOutput')['rate3s'], '88')
         # A class run that also counted a skipped test, a failure, or a missing record never passes.
         for bad in (ok.replace('OK (1 test)', 'OK (2 tests)'),
                     ok.replace('OK (1 test)', 'FAILURES!!!\nTests run: 1,  Failures: 1'),
                     'OK (1 test)\n', ok + ok):
             with self.assertRaises(Exception):
                 with contextlib.redirect_stderr(io.StringIO()):
-                    mp.parse_status(bad, 'moq_play')
+                    mp.parse_status(bad, 'moq_play', 'playsProbeOutput')
 
     def test_each_leg_runs_only_its_own_method(self):
         play = mp.instrument_args('play', 'f' * 64, ['ticket=a'])
@@ -174,7 +182,7 @@ class InstrumentArgsTest(unittest.TestCase):
         self.assertEqual(publish[publish.index('class') + 1], mp.TEST_CLASS + '#publishesToProbe')
         for mode in ('background',):
             bg = mp.instrument_args(mode, 'f' * 64, [])
-            self.assertEqual(bg[bg.index('class') + 1], mp.BG_CLASS)
+            self.assertEqual(bg[bg.index('class') + 1], mp.BG_CLASS + '#keepsPublishingThroughDeviceEvents')
 
     def test_refuses_an_argument_the_shell_would_split(self):
         with self.assertRaises(mp.es.Fail):
@@ -223,7 +231,7 @@ class BackgroundTest(unittest.TestCase):
 
     def test_background_args_carry_class_and_seconds(self):
         args = mp.instrument_args('background', 'f' * 64, [])
-        self.assertEqual(args[args.index('class') + 1], mp.BG_CLASS)
+        self.assertEqual(args[args.index('class') + 1], mp.BG_CLASS + '#keepsPublishingThroughDeviceEvents')
         self.assertEqual(int(args[args.index('moqSeconds') + 1]), mp.bg_seconds(mp.bg_events()))
         self.assertNotIn('moqTickets', args)
 
