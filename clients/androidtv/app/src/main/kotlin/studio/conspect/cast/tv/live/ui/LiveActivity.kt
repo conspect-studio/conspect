@@ -385,7 +385,7 @@ class LiveActivity : Activity() {
         isoOnly = status(13f).apply { setTextColor(AMBER); background = outline(0, AMBER, 10); setPadding(dp(8), dp(2), dp(8), dp(2)); text = "ISO only" }
         // Wraps onto more lines rather than being cut (lead, run 51873903508: "Round trip 20 m" at font 2.0 and
         // "Mic only: camera perm…" at normal size): it takes the row's slack and never more than the row.
-        infoRight = status(15f, bold = false).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; ellipsize = null; isSingleLine = false }
+        infoRight = status(15f, bold = false).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; ellipsize = null; setSingleLine(false) }
         micLine.addView(micRow, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         micLine.addView(meter, LinearLayout.LayoutParams(dp(96), dp(22)).apply { marginStart = dp(12) })
         micLine.addView(isoOnly, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
