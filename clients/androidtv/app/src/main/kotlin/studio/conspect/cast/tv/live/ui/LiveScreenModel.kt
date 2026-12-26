@@ -39,6 +39,12 @@ internal data class ScreenFacts(
     val nowMs: Long = 0,
     /** The engine's tally wire value (on_programme, on_preview, not_used, unknown). */
     val tally: String = "unknown",
+    /**
+     * While sending: why the camera / the mic stopped reaching the connection (nothing new handed over for 2 s), or
+     * null while it flows. The chip follows what is really sent (lead, run 51890651300).
+     */
+    val cameraStopped: String? = null,
+    val micStopped: String? = null,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -99,18 +105,33 @@ internal object LiveScreenModel {
             LivePhase.IDLE -> Chip("Not live · nothing sent", ChipStyle.OUTLINED, icon = Icon.MINUS_CIRCLE)
             LivePhase.CONNECTING -> Chip("Connecting…", ChipStyle.OUTLINED, icon = Icon.SPINNER)
             LivePhase.NOT_SENDING -> Chip("Not sending · still trying", ChipStyle.WARNING, micPill, Icon.WARNING)
-            LivePhase.SENDING -> Chip(when {
-                f.camera && micOnAir -> "Sending camera + mic"
-                f.camera -> "Sending camera"
-                else -> "Sending mic"
-            }, ChipStyle.FILLED, micPill, Icon.ARROW_UP)
+            LivePhase.SENDING -> {
+                val cam = f.camera && f.cameraStopped == null
+                val mic = micOnAir && f.micStopped == null
+                val stopped = listOfNotNull("camera".takeIf { f.camera && f.cameraStopped != null },
+                    "mic".takeIf { micOnAir && f.micStopped != null })
+                val tail = if (stopped.isEmpty()) "" else " · " + stopped.joinToString(" and ") + " stopped"
+                when {
+                    cam && mic -> Chip("Sending camera + mic", ChipStyle.FILLED, micPill, Icon.ARROW_UP)
+                    cam -> Chip("Sending camera$tail", ChipStyle.FILLED, micPill, Icon.ARROW_UP)
+                    mic -> Chip("Sending mic$tail", ChipStyle.FILLED, micPill, Icon.ARROW_UP)
+                    // Nothing the person asked for goes out: never a filled "Sending".
+                    else -> Chip("Not sending$tail", ChipStyle.WARNING, micPill, Icon.WARNING)
+                }
+            }
         }
+        val cameraStopNote = if (f.phase == LivePhase.SENDING && f.camera && f.cameraStopped != null)
+            "Camera stopped: " + f.cameraStopped.replaceFirstChar { it.lowercase() } +
+                (if (f.iso) " · the ISO needs the camera" else "") else null
+        val micStopNote = if (f.phase == LivePhase.SENDING && micOnAir && f.micStopped != null)
+            "Mic stopped: " + f.micStopped.replaceFirstChar { it.lowercase() } else null
         val n = toCheck(f.readiness)
         val readiness = if (f.phase == LivePhase.IDLE && n > 0) "$n to check" else null
         val banner = when {
             f.phase == LivePhase.IDLE && f.ended == EndReason.OPERATOR -> "Live ended: the studio ended your session. Go live is one tap again."
             f.phase == LivePhase.IDLE && f.ended == EndReason.TAKEN_OVER -> "Live ended: another device took over this source. Go live is one tap again."
             f.phase == LivePhase.IDLE && f.ended == EndReason.BATTERY -> "Ended: battery"
+            cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
             f.inCall && f.phase != LivePhase.IDLE -> "Mic in call · the picture is still being sent"
             f.muted && f.iso && f.phase != LivePhase.IDLE -> "Muted for live · still recording to ISO"
             else -> null

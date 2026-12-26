@@ -297,7 +297,7 @@ internal class LiveRig(
             val clk = checkNotNull(clock)
             val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
             val domain = video.domain
-            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, domain)) }, { u: EncodedUnit -> publisher?.video(u) }) { e -> h.post { videoEncoderFailed(e) } }
+            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, domain)) }, { u: EncodedUnit -> publisher?.video(u); lastVideoMs = nowMs() }) { e -> h.post { videoEncoderFailed(e) } }
         }
         if ((venc != null || iso != null) && !cameraOn) {
             cameraOn = true
@@ -305,6 +305,26 @@ internal class LiveRig(
             video.start(fanOut, if (iso != null) isoCfg else configFor(step)) { e -> h.post { videoFailed(e) } }
             vRestart.started(nowMs())
         }
+    }
+
+    /** When a picture / a sound unit was last handed to the connection (rig clock), or null before the first one. */
+    @Volatile private var lastVideoMs: Long? = null
+    @Volatile private var lastAudioMs: Long? = null
+
+    /**
+     * Lead (run 51890651300: "Sending camera + mic" for 30 s with the camera dead): per medium the person asked for,
+     * null while it is handed to the connection, else why it stopped. A medium stops once nothing new went out for
+     * [MediaFlow.STALE_MS]; before its first unit nothing is claimed (the screen says Connecting then).
+     */
+    fun stopped(): MediaFlow.Stopped {
+        val i = lastIntent ?: return MediaFlow.Stopped(null, null)
+        val now = nowMs()
+        // Only what should go out now: a heat step to audio only, or a supervisor step without video, is no stop.
+        val camera = MediaFlow.reason(liveVideoWanted(), lastVideoMs, now,
+            failure?.takeIf { it.startsWith("Camera") } ?: "no picture from the camera")
+        val mic = MediaFlow.reason(running && i.mic && audio != null && encoding?.audio != false, lastAudioMs, now,
+            failure?.takeIf { it.startsWith("Microphone") } ?: "no sound from the microphone")
+        return MediaFlow.Stopped(camera, mic)
     }
 
     /** The last camera or mic failure, in plain words ([SourceFailure]). Cleared when media is sent. */
@@ -353,7 +373,7 @@ internal class LiveRig(
     }
 
     private fun audioEncoder(clk: PublishClock) = LiveAudioEncoder(64_000, { u ->
-        publisher?.audio(u)
+        publisher?.audio(u); lastAudioMs = nowMs()
         val lag = (clk.toUs(System.nanoTime(), PublishClock.Domain.MONOTONIC) - u.ptsUs) / 1000
         audioLagMs.accumulateAndGet(lag, ::maxOf)
     }, {}) { e -> h.post { audioEncoderFailed(e) } }
@@ -506,4 +526,13 @@ internal object SourceFailure {
         e.message == "mic busy" -> "Microphone in use by the ISO recording"
         else -> "Microphone could not start"
     }
+}
+
+/** What each medium really sends (lead, run 51890651300). Pure. */
+internal object MediaFlow {
+    const val STALE_MS = 2_000L
+    data class Stopped(val camera: String?, val mic: String?)
+    /** Null while [wanted] media flows (or before its first unit); else [why]. */
+    fun reason(wanted: Boolean, lastMs: Long?, nowMs: Long, why: String): String? =
+        if (!wanted || lastMs == null || nowMs - lastMs <= STALE_MS) null else why
 }

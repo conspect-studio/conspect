@@ -117,8 +117,21 @@ class LiveActivity : Activity() {
     private lateinit var tally: TextView
     private var previewSurface: android.view.Surface? = null
     /** The meter repaints at 10 Hz while the screen is shown (the level is a volatile read, no binder call). */
+    private var lastFlow: studio.conspect.cast.tv.live.service.MediaFlow.Stopped? = null
     private val meterTick = object : Runnable {
-        override fun run() { if (resumed) { paintMeter(); root.postDelayed(this, 100) } }
+        private var n = 0
+        override fun run() {
+            if (!resumed) return
+            paintMeter()
+            // Once a second: what each medium really sends changes without any event (a source that went quiet).
+            // Re-rendered only when that changes: a rebuild of the slots would cut a hold-to-stop in progress.
+            if (++n % 10 == 0) {
+                val flow = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)
+                    ?.takeIf { service?.state()?.mode is LiveMode.Running }?.stopped()
+                if (flow != lastFlow) { lastFlow = flow; render() }
+            }
+            root.postDelayed(this, 100)
+        }
     }
     private lateinit var slots: LinearLayout
     private lateinit var previewView: android.view.TextureView
@@ -437,6 +450,7 @@ class LiveActivity : Activity() {
         }
         val rows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = true, wantMic = wantMic, wantIso = wantIso))
         val rig = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
+        val flow = if (phase == LivePhase.SENDING) rig?.stopped() else null
         val problem = when {
             checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED -> "Camera permission off"
             r != null -> rig?.failure?.takeIf { it.startsWith("Camera") }
@@ -447,7 +461,8 @@ class LiveActivity : Activity() {
             muted = c?.muted == true, inCall = c?.inCall == true, iso = (r?.iso ?: false) && (rig?.isoRecording ?: true),
             returnOn = r?.intent?.returnOn ?: returnOn, readiness = rows, ended = if (r == null) ended else null,
             fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
-            sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown")
+            sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown",
+            cameraStopped = flow?.camera, micStopped = flow?.mic)
     }
 
     private fun render() {
