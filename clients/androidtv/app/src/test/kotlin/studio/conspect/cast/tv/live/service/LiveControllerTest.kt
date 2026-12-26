@@ -51,10 +51,12 @@ class LiveControllerTest {
         assertTrue(LiveEffect.StopService in d.on(LiveEvent.StopLiveConfirmed))
     }
 
-    @Test fun flatBatteryClosesTheIsoSafelyAndSaysSoNextTime() {
+    /** Lead (#1070): the app never ends a broadcast for battery; only the phone switching off does. A seen shutdown
+     *  closes the ISO before the service stops and records the battery outcome; live and the ISO both stop. */
+    @Test fun aSeenShutdownClosesTheIsoSafelyAndSaysSoNextTime() {
         val c = LiveController()
         c.on(LiveEvent.UserStart(intent, 0))
-        val fx = c.on(LiveEvent.BatteryFlat)
+        val fx = c.on(LiveEvent.PhoneShutdown(batteryLow = true))
         assertTrue(fx.indexOf(LiveEffect.StopIso) < fx.indexOf(LiveEffect.StopService))
         assertTrue(LiveEffect.RecordOutcome(Outcome.ENDED_BATTERY) in fx)
         assertEquals(LiveMode.Ended(Outcome.ENDED_BATTERY), c.mode)
@@ -140,8 +142,8 @@ class LiveControllerTest {
         assertEquals(DeviceStep.LOWER_RESOLUTION, g.update(DeviceFacts(0, 80, false), 90_000))
         assertEquals(DeviceStep.LOWER_RESOLUTION, g.update(DeviceFacts(0, 80, false), 149_999))
         assertEquals(DeviceStep.FULL, g.update(DeviceFacts(0, 80, false), 150_000))
-        // Low battery on its own degrades; a charger lifts it.
-        assertEquals(DeviceStep.AUDIO_ONLY, DeviceGovernor().update(DeviceFacts(null, 4, false), 0))
+        // Low battery on its own degrades, never below the lowest picture (lead: no sound-only for battery); a charger lifts it.
+        assertEquals(DeviceStep.LOWEST_RESOLUTION, DeviceGovernor().update(DeviceFacts(null, 4, false), 0))
         assertEquals(DeviceStep.FULL, DeviceGovernor().update(DeviceFacts(null, 4, true), 0))
     }
 
