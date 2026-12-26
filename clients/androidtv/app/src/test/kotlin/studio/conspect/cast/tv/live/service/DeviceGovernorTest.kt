@@ -15,22 +15,22 @@ class DeviceGovernorTest {
             seen[t] = g.update(f, t * 1_000L)
         }
         assertEquals(DeviceStep.FULL, seen[189])
-        assertEquals(DeviceStep.LOWER_RESOLUTION, seen[190])
-        assertEquals(DeviceStep.LOWER_RESOLUTION, seen[279])
+        assertEquals(DeviceStep.LOWEST_RESOLUTION, seen[190])
+        assertEquals(DeviceStep.LOWEST_RESOLUTION, seen[279])
         // Heat cleared at 220: 60 s later only the battery level (cleared at 270) still holds.
-        assertEquals(DeviceStep.LOWER_FRAME_RATE, seen[280])
-        assertEquals(DeviceStep.LOWER_FRAME_RATE, seen[329])
+        assertEquals(DeviceStep.LOWER_RESOLUTION, seen[280])
+        assertEquals(DeviceStep.LOWER_RESOLUTION, seen[329])
         assertEquals(DeviceStep.FULL, seen[330])
         assertEquals(DeviceStep.FULL, seen[420])
     }
 
     @Test fun downAtOnceAndFlappingDoesNotClimb() {
         val g = DeviceGovernor(60_000)
-        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(facts(thermal = 3), 0))
-        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(facts(), 30_000))
-        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(facts(thermal = 3), 50_000)) // back before the hold ran out
-        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(facts(), 60_000))
-        assertEquals(DeviceStep.LOWER_FRAME_RATE, g.update(facts(), 119_000))
+        assertEquals(DeviceStep.LOWER_RESOLUTION, g.update(facts(thermal = 3), 0))
+        assertEquals(DeviceStep.LOWER_RESOLUTION, g.update(facts(), 30_000))
+        assertEquals(DeviceStep.LOWER_RESOLUTION, g.update(facts(thermal = 3), 50_000)) // back before the hold ran out
+        assertEquals(DeviceStep.LOWER_RESOLUTION, g.update(facts(), 60_000))
+        assertEquals(DeviceStep.LOWER_RESOLUTION, g.update(facts(), 119_000))
         assertEquals(DeviceStep.FULL, g.update(facts(), 120_000))
         assertEquals(DeviceStep.AUDIO_ONLY, g.update(facts(thermal = 5), 121_000))
     }

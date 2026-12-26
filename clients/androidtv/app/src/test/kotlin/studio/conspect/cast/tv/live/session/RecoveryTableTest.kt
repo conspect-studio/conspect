@@ -109,7 +109,8 @@ class RecoveryTableTest {
         assertTrue(Notice.AudioOnly in w.sup.notices)
         w0 = 600_000
         w.run(30 * 60_000L)
-        assertEquals(VideoStep(854, 480, 30).height, w.sup.encoding.video?.height)
+        // Video comes back at the ladder's lowest rung, now 320x180 at the full rate (#1156: smaller, never slower).
+        assertEquals(VideoStep(320, 180, 30), w.sup.encoding.video)
         assertTrue(w.legs.getValue(LegId.PUBLISH).state is LegState.Live)
         assertTrue(w.reconfigures >= 4)
     }
@@ -327,9 +328,9 @@ class RecoveryTableTest {
     }
 
     @Test fun ladderKeepsOrientationAndNeverGrows() {
-        assertEquals(listOf(VideoStep(1920, 1080, 30), VideoStep(1280, 720, 30), VideoStep(854, 480, 30), VideoStep(854, 480, 15)),
+        assertEquals(listOf(VideoStep(1920, 1080, 30), VideoStep(1280, 720, 30), VideoStep(854, 480, 30), VideoStep(320, 180, 30)),
             LiveSupervisor.ladder(VideoStep(1920, 1080, 30)))
-        assertEquals(listOf(VideoStep(720, 1280, 30), VideoStep(480, 854, 30), VideoStep(480, 854, 15)),
+        assertEquals(listOf(VideoStep(720, 1280, 30), VideoStep(480, 854, 30), VideoStep(180, 320, 30)),
             LiveSupervisor.ladder(VideoStep(720, 1280, 30)))
     }
 }

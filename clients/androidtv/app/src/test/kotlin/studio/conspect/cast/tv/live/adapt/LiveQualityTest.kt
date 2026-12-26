@@ -16,11 +16,14 @@ class LiveQualityTest {
         return LinkSample(rate, rttMs * 1000, sent, lost)
     }
 
-    @Test fun ladderDropsFrameRateBeforeResolutionAtTheTopAndKeepsMotionBelow() {
-        assertEquals(listOf("1080p30", "720p30", "540p30", "540p15", "360p15"), policy.rungs.map(Rung::toString))
-        assertEquals(listOf("1080p60", "1080p30", "720p30", "540p30", "540p15", "360p15"),
+    @Test fun ladderNeverDropsTheFrameRate() {
+        assertEquals(listOf("1080p30", "720p30", "540p30", "360p30", "180p30"), policy.rungs.map(Rung::toString))
+        // A 60 fps top steps to 30 only when the programme rate is known to be 30 or lower (#1156); unknown: no step.
+        assertEquals(listOf("1080p60", "1080p30", "720p30", "540p30", "360p30", "180p30"),
+            QualityPolicy.ladder(Rung(1920, 1080, 60), programmeFps = 30).map(Rung::toString))
+        assertEquals(listOf("1080p60", "720p60", "540p60", "360p60", "180p60"),
             QualityPolicy.ladder(Rung(1920, 1080, 60)).map(Rung::toString))
-        assertEquals(listOf("720p30", "540p30", "540p15", "360p15"),
+        assertEquals(listOf("720p30", "540p30", "360p30", "180p30"),
             QualityPolicy.ladder(Rung(1280, 720, 30)).map(Rung::toString))
         assertTrue(QualityPolicy.ladder(Rung(3840, 2160, 30)).all { it.width % 2 == 0 })
     }

@@ -27,7 +27,7 @@ class EncoderLoadTest {
         val e = EncoderLoad()
         var step = DeviceStep.FULL
         repeat(60) { step = maxOf(step, e.second(20, 30, step)) }
-        assertEquals(DeviceStep.LOWER_RESOLUTION, step)
+        assertEquals(DeviceStep.LOWEST_RESOLUTION, step)
     }
 
     @Test fun governorTakesTheEncoderFloorAndReleasesItWithTheUsualHold() {
