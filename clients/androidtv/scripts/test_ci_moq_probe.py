@@ -344,7 +344,7 @@ class LiveScreensTest(unittest.TestCase):
         class Dev:
             def raw(self, *a, timeout=30):
                 calls.append(a)
-                out = b'LiveLab : sent video=5\n' if 'logcat' in a else b''
+                out = b'LiveLab : rig source video=camera audio=mic iso=false\nLiveLab : sent video=5\n' if 'logcat' in a else b''
                 return subprocess.CompletedProcess(a, 0, out, b'')
 
         class Rec:
@@ -361,7 +361,7 @@ class LiveScreensTest(unittest.TestCase):
         self.assertTrue(r['live'])
         self.assertEqual({'live-preview', 'live-camera-off', 'live-connecting', 'live-after-failed-start', 'live-sending',
                           'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-tablet', 'live-font-2',
-                          'live-interrupted', 'live-recording-sending', 'live', 'source', 'fatal'}, set(r))
+                          'live-interrupted', 'live-recording-sending', 'live', 'source', 'fatal', 'missing_acks'}, set(r))
         self.assertEqual([], r['fatal'])
         self.assertIn('skipped', r['live-recording-sending'])
         # Every changed setting is put back.
