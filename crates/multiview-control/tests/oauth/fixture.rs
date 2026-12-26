@@ -28,6 +28,12 @@ pub(crate) const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 pub(crate) const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 pub(crate) const STATE: &str = "s t&a=t#e\"'<>%2B+é";
 
+/// A limit puts each address, app or key in one of 4096 cells at random, and two
+/// in one cell share it. So a test that shows that one is not limited with
+/// another tries this many and needs one: chance alone then fails it about once
+/// in 4096^3 runs. If they really were counted together, all would be limited.
+pub(crate) const APART: usize = 3;
+
 pub(crate) struct TestClock(AtomicU64);
 
 impl TestClock {

@@ -660,9 +660,13 @@ async fn each_address_is_limited_on_its_own() {
     assert!(page.text.contains("Wait 30 seconds"));
     assert!(!page.headers.contains_key("location"));
     assert_protected(&page);
-    let id = f.open(&[]).await;
-    let other = f.send(from_peer(submit(&id, &[]), "2001:db8:0:2::1")).await;
-    assert_eq!(other.status, StatusCode::SEE_OTHER);
+    let mut others = Vec::new();
+    for n in 0..APART {
+        let id = f.open(&[]).await;
+        let other = from_peer(submit(&id, &[]), &format!("2001:db8:0:2{n}::1"));
+        others.push(f.send(other).await.status);
+    }
+    assert!(others.contains(&StatusCode::SEE_OTHER), "{others:?}");
     let id = f.open(&[]).await;
     f.clock.advance(30);
     let later = f.send(from_peer(submit(&id, &[]), "2001:db8:0:1::1")).await;

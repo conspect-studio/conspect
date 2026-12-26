@@ -614,21 +614,28 @@ async fn only_wrong_secrets_count_and_a_right_one_always_passes() {
     let limited = f.send(refresh("x", &wrong)).await;
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited.header("retry-after"), "30");
-    // The app itself is never refused for it, nor is another app.
+    // The app itself is never refused for it.
     for _ in 0..3 {
         tokens = Tokens::of(&app.refresh(&f, &tokens.refresh).await);
         f.send(ping(&tokens.access)).await;
     }
-    let other = add(&f).await;
-    let refused = f
-        .send(refresh(
-            "x",
-            &[("client_id", &other.id), ("client_secret", "wrong")],
-        ))
-        .await;
-    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    // Nor are other apps (see `APART`).
+    let mut others = Vec::new();
+    for _ in 0..APART {
+        let other = add(&f).await;
+        let wrong = [("client_id", other.id.as_str()), ("client_secret", "wrong")];
+        others.push(f.send(refresh("x", &wrong)).await.status);
+    }
+    assert!(others.contains(&StatusCode::UNAUTHORIZED), "{others:?}");
+}
 
-    // One address: unknown apps and public clients with a secret count too.
+/// On a server where no other address has failed yet.
+#[tokio::test]
+async fn failures_count_for_their_address_and_a_right_secret_passes_from_it() {
+    let f = fixture();
+    let app = add(&f).await;
+    let tokens = app.sign_in(&f).await;
+    // Unknown apps and public clients with a secret count.
     let peer = "2001:db8:0:77::1";
     let unknown = format!("app-{}", "0".repeat(32));
     let mut statuses = Vec::new();
@@ -637,11 +644,9 @@ async fn only_wrong_secrets_count_and_a_right_one_always_passes() {
         let attempt = refresh("x", &[("client_id", named), ("client_secret", "x")]);
         statuses.push(f.send(from_peer(attempt, peer)).await.status);
     }
-    assert!(statuses[..10]
-        .iter()
-        .all(|s| *s == StatusCode::UNAUTHORIZED));
+    assert_eq!(statuses[..10], [StatusCode::UNAUTHORIZED; 10]);
     assert_eq!(statuses[10], StatusCode::TOO_MANY_REQUESTS);
-    // Its right secret passes from there as well.
+    // The app's right secret passes from there as well.
     let right = refresh(&tokens.refresh, &app.post());
     Tokens::of(&f.send(from_peer(right, peer)).await);
 }
