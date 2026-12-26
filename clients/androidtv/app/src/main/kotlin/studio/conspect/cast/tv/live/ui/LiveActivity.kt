@@ -383,19 +383,23 @@ class LiveActivity : Activity() {
         micRow = status(15f, bold = false)
         meter = MeterView(this, studio.conspect.cast.tv.live.service.MicLevel.STEPS)
         isoOnly = status(13f).apply { setTextColor(AMBER); background = outline(0, AMBER, 10); setPadding(dp(8), dp(2), dp(8), dp(2)); text = "ISO only" }
-        infoRight = status(15f, bold = false).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        // Wraps onto more lines rather than being cut (lead, run 51873903508: "Round trip 20 m" at font 2.0 and
+        // "Mic only: camera perm…" at normal size): it takes the row's slack and never more than the row.
+        infoRight = status(15f, bold = false).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; ellipsize = null; isSingleLine = false }
         micLine.addView(micRow, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         micLine.addView(meter, LinearLayout.LayoutParams(dp(96), dp(22)).apply { marginStart = dp(12) })
         micLine.addView(isoOnly, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
-        // The check (or signal) stays beside its words at every width: a spacer takes the slack, not the text.
-        micLine.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        micLine.addView(infoRight, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(12) })
+        // The check (or signal) stays beside its words: the right text takes the slack and wraps inside it.
+        micLine.addView(infoRight, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
         bottom.addView(micLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         // Font scale >= 1.75: the meter leaves the row and gets its own line (never dropped; lead, font-2 shot).
         meterLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         bottom.addView(meterLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         slots = LinearLayout(this).apply {
-            orientation = if (side) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+            orientation = if (side) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            // Every control's box starts at the same line (lead: button tops varied with their label's height).
+            gravity = if (side) Gravity.CENTER else Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            isBaselineAligned = false
         }
         if (side) {
             // Board r4-07 (landscape): the picture keeps the height, the controls stand in a column at the side.
@@ -602,16 +606,24 @@ class LiveActivity : Activity() {
                 .setInterpolator(android.view.animation.LinearInterpolator()).start()
             setOnClickListener { tap(b.slot) }
         }
-        cell.addView(control, LinearLayout.LayoutParams(size, size))
+        // Equal cells: each control centred in a box as tall as the largest one, so tops and labels line up.
+        val box = FrameLayout(this)
+        box.addView(control, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
+        val boxSide = dp(maxOf(sizes.primary, sizes.control))
+        cell.addView(box, if (side) LinearLayout.LayoutParams(boxSide, boxSide) else LinearLayout.LayoutParams(MATCH_PARENT, boxSide))
         // Labels under every control (the hold cue under both stops, at all times); Go live has it inside.
         // The label wraps between words only (lead: "Rec/ord/ISO" at font scale 2.0): shrunk until each word fits.
         if (!b.primary || b.hold) cell.addView(label(13f, ink, true).apply {
             text = b.label; gravity = if (side) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            val room = dp(if (side) slotDp - (if (b.primary) sizes.primary else sizes.control) - 8 else slotDp - 4).toFloat()
+            // Kept inside its own slot with a gap to the next (lead: "Mic on" ran into "to stop" at font 2.0): the
+            // whole label must fit [room] in at most 3 lines, words unbroken, so no line can spill into a neighbour.
+            val room = dp(if (side) slotDp - maxOf(sizes.primary, sizes.control) - 8 else slotDp - 10).toFloat()
             val probe = android.graphics.Paint(paint)
-            val px = LiveLayout.wordFitSize(b.label, room, textSize, textSize * 0.6f) { w, sz -> probe.textSize = sz; probe.measureText(w) }
+            val px = LiveLayout.labelFitSize(b.label, room, textSize, textSize * 0.5f, maxLines = 3) { w, sz -> probe.textSize = sz; probe.measureText(w) }
             setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
+            maxLines = 3
+            if (!side) setPadding(dp(3), 0, dp(3), 0)
         }, (if (side) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) }
             else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply { if (!side) topMargin = dp(6) })
         return cell

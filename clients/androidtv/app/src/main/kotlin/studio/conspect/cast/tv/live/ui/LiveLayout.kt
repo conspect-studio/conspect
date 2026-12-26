@@ -78,6 +78,28 @@ internal object LiveLayout {
      * so a label may wrap between words but never inside one (lead: "Rec/ord/ISO" at font scale 2.0). [measure] gives
      * a word's width at a size.
      */
+    /**
+     * The largest size from [wantedPx] down to [minPx] at which [text], wrapped greedily between words into lines no
+     * wider than [widthPx], needs at most [maxLines] lines with no word wider than a line. A label at that size can
+     * never draw outside its slot.
+     */
+    fun labelFitSize(text: String, widthPx: Float, wantedPx: Float, minPx: Float, maxLines: Int,
+                     measure: (String, Float) -> Float): Float {
+        val words = text.split(' ').filter { it.isNotEmpty() }
+        fun lines(size: Float): Int? {
+            if (words.any { measure(it, size) > widthPx }) return null
+            var n = 1; var line = ""
+            for (w in words) {
+                val next = if (line.isEmpty()) w else "$line $w"
+                if (line.isNotEmpty() && measure(next, size) > widthPx) { n++; line = w } else line = next
+            }
+            return n
+        }
+        var size = wantedPx
+        while (size > minPx && (lines(size) ?: Int.MAX_VALUE) > maxLines) size = maxOf(minPx, size - 0.5f)
+        return size
+    }
+
     fun wordFitSize(text: String, widthPx: Float, wantedPx: Float, minPx: Float, measure: (String, Float) -> Float): Float {
         val words = text.split(' ').filter { it.isNotEmpty() }
         var size = wantedPx

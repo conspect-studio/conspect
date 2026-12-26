@@ -58,4 +58,17 @@ class LiveLayoutTest {
         assertTrue("every word fits: $size", "Record".length * size * 0.55f <= 60f)
         assertEquals(26f, LiveLayout.wordFitSize("Mic on", 200f, 26f, 12f, measure), 0f)
     }
+
+    @Test fun aLabelNeverDrawsOutsideItsSlot() {
+        // 10 px per character at size 20 (linear in size). Room 60 px, at most 3 lines.
+        val m = { w: String, sz: Float -> w.length * sz / 2 }
+        val px = LiveLayout.labelFitSize("Hold to stop live", 60f, 20f, 8f, 3, m)
+        // Every word fits, and greedy wrapping needs <= 3 lines at that size.
+        assertTrue("stop".length * px / 2 <= 60f)
+        assertTrue(px < 20f)
+        assertEquals(20f, LiveLayout.labelFitSize("Mic on", 60f, 20f, 8f, 3, m), 0f)
+        // A single long word shrinks until it fits the line.
+        val long = LiveLayout.labelFitSize("Microphone", 60f, 20f, 8f, 3, m)
+        assertTrue("Microphone".length * long / 2 <= 60f)
+    }
 }
