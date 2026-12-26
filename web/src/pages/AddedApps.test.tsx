@@ -18,7 +18,7 @@ import { messages } from "../locales/en/messages";
 i18n.load("en", messages);
 i18n.activate("en");
 
-const SECRET = "kJ3nV8qR2mXy7TbL5cWd9PfH1sGzA4eU6oNiKt0YvQx";
+const SECRET = "client-secret-for-tests-only";
 const MY = "https://my.home-assistant.io/redirect/oauth";
 const SIGN_IN = "https://studio.example.net/mcp";
 const STORAGE = "/problems/connected-app-storage";
