@@ -1764,7 +1764,7 @@ fn connected(grants: &AccountGrants, session_id: &str) -> bool {
 }
 
 /// The account sessions are the `MoQ` ingest's account seam (lead: the
-/// PublishGrants adapter, as source tally): a `ces1.` session leases only
+/// `PublishGrants` adapter, as source tally): a `ces1.` session leases only
 /// its own object, its CONNECT binds a named, probed `MoQ` leg, a revoke
 /// ends the live publish with its own close code, and a later lease with
 /// the same token is answered 410 with the exact end-reason slug.

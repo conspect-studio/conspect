@@ -85,9 +85,9 @@ fn run(lead_ms: i64, stall_ms: i64) -> Heard {
             let samples = vec![base; FRAME as usize];
             let block = AudioBlock::from_interleaved(format, samples).unwrap();
             let pts_us = next_frame * 20_000;
-            let placed = placer.place(&store, pts_us, &block, false).unwrap();
+            let placement = placer.place(&store, pts_us, &block, false).unwrap();
             if anchor.is_none() {
-                anchor = Some(placed.at - store.read_cursor() + now - next_frame * FRAME);
+                anchor = Some(placement.at - store.read_cursor() + now - next_frame * FRAME);
             }
             next_frame += 1;
         }
@@ -203,9 +203,9 @@ fn change(from_ms: i64, to_ms: i64) -> (i64, i64, usize, usize, usize) {
         while next < total && (next + 1) * FRAME <= now {
             let samples = vec![BASE + next as f32 * STEP; FRAME as usize];
             let block = AudioBlock::from_interleaved(format, samples).unwrap();
-            let placed = placer.place(&store, next * 20_000, &block, false).unwrap();
+            let placement = placer.place(&store, next * 20_000, &block, false).unwrap();
             if anchor.is_none() {
-                anchor = Some(placed.at - store.read_cursor() + now - next * FRAME);
+                anchor = Some(placement.at - store.read_cursor() + now - next * FRAME);
             }
             next += 1;
         }
@@ -246,16 +246,16 @@ fn change(from_ms: i64, to_ms: i64) -> (i64, i64, usize, usize, usize) {
         *c += 1;
     }
     let repeats = counts.values().filter(|c| **c > FRAME + FRAME / 2).count();
-    let lost = (total - counts.len() as i64) * 20;
-    (silence, lost, repeats, breaks, off)
+    let unheard = (total - counts.len() as i64) * 20;
+    (silence, unheard, repeats, breaks, off)
 }
 
 #[test]
 fn a_live_lead_change_never_repeats_and_moves_sound_with_pictures() {
     for (from, to) in [(100i64, 250i64), (250, 100), (100, 1000), (500, 40)] {
-        let (silence, lost, repeats, breaks, off) = change(from, to);
+        let (silence, unheard, repeats, breaks, off) = change(from, to);
         eprintln!(
-            "lead {from} -> {to} ms: heard silence {silence} ms, skipped {lost} ms, repeats {repeats}, order breaks {breaks}, off-anchor {off}"
+            "lead {from} -> {to} ms: heard silence {silence} ms, skipped {unheard} ms, repeats {repeats}, order breaks {breaks}, off-anchor {off}"
         );
         assert_eq!((repeats, breaks, off), (0, 0, 0), "{from} -> {to}");
         if to > from {
@@ -264,14 +264,14 @@ fn a_live_lead_change_never_repeats_and_moves_sound_with_pictures() {
                 silence >= to - from - 5 && silence <= to - from + 10,
                 "{from} -> {to}: {silence}"
             );
-            assert_eq!(lost, 0, "{from} -> {to}");
+            assert_eq!(unheard, 0, "{from} -> {to}");
         } else {
             // Lowering: the difference of unheard audio is skipped, no hole
             // longer than the splice fades.
             assert!(silence <= 10, "{from} -> {to}: {silence}");
             assert!(
-                (lost - (from - to)).abs() <= 20,
-                "{from} -> {to}: skipped {lost}"
+                (unheard - (from - to)).abs() <= 20,
+                "{from} -> {to}: skipped {unheard}"
             );
         }
     }

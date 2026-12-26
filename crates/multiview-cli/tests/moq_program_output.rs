@@ -317,6 +317,21 @@ fn program_centre_luma(ts: &Path) -> Vec<f64> {
         .collect()
 }
 
+/// A stream's `start_time` (s) in the programme TS: the PTS its first
+/// decoded sample or frame belongs to.
+fn stream_start(ts: &Path, stream: &str) -> f64 {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", stream, "-show_entries"])
+        .args(["stream=start_time", "-of", "csv=p=0"])
+        .arg(ts)
+        .output()
+        .expect("ffprobe");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("start_time")
+}
+
 fn rms(samples: &[f32]) -> f64 {
     if samples.is_empty() {
         return 0.0;
@@ -692,11 +707,24 @@ async fn real_path_stall(protocol: &'static str, stall: Duration) -> (f64, f64) 
             .iter()
             .position(|&y| y < 100.0)
             .expect("picture edge");
-    let picture_edge_ms = dark as f64 * 1000.0 / FPS as f64;
-    let sound_edge_ms = (last + 1) as f64 * 10.0;
+    // On the programme's own timestamps: each stream from its start PTS.
+    let (audio_start, video_start) = (stream_start(&ts, "a:0"), stream_start(&ts, "v:0"));
+    let picture_edge_ms = video_start * 1000.0 + dark as f64 * 1000.0 / FPS as f64;
+    // The exact sample where the tone stops (within its last 10 ms).
+    let edge_sample = (last * 480..(last + 1) * 480)
+        .rev()
+        .find(|i| pcm[*i].abs() > 0.05)
+        .map_or((last + 1) * 480, |i| i + 1);
+    let sound_edge_ms = audio_start * 1000.0 + edge_sample as f64 / 48.0;
+    eprintln!(
+        "{protocol} stall {} ms: audio starts at {:.1} ms, video at {:.1} ms (PTS)",
+        stall.as_millis(),
+        audio_start * 1000.0,
+        video_start * 1000.0
+    );
     let av_ms = sound_edge_ms - picture_edge_ms;
     eprintln!(
-        "{protocol} stall {} ms, lead 250 ms: heard dropout {dropout_ms} ms; edge: picture {picture_edge_ms} ms, sound {sound_edge_ms} ms, A/V {av_ms:+} ms",
+        "{protocol} stall {} ms, lead 250 ms: heard dropout {dropout_ms} ms; edge: picture {picture_edge_ms:.1} ms, sound {sound_edge_ms:.1} ms, A/V {av_ms:+.1} ms (+: sound after picture)",
         stall.as_millis()
     );
     (dropout_ms, av_ms)
@@ -712,6 +740,8 @@ async fn a_stall_through_the_real_path_costs_stall_minus_lead() {
         return;
     }
     for protocol in ["moq-transport-16", "moq-transport-18"] {
+        let (_, still) = real_path_stall(protocol, Duration::ZERO).await;
+        eprintln!("{protocol}: A/V with no stall {still:+.1} ms");
         let (short, _) = real_path_stall(protocol, Duration::from_millis(250)).await;
         let (long, av) = real_path_stall(protocol, Duration::from_millis(500)).await;
         assert!(
