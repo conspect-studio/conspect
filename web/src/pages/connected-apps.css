@@ -126,3 +126,81 @@ section.connected-apps { container-type: inline-size; min-width: 0; padding: 24p
   .connected-apps .ca-scroll { padding-inline: 16px; padding-bottom: 16px; }
   .connected-apps .ca-empty, .connected-apps .ca-bad { padding: 12px; }
 }
+
+/* Registered apps (#1139). */
+.connected-apps .ca-add { display: inline-flex; margin-top: 16px; }
+.connected-apps .ca-add[aria-disabled="true"] { border-style: dashed; cursor: default; }
+.connected-apps p.ca-full { margin-top: 8px; font-weight: 600; }
+.connected-apps h3.ca-sub { margin-top: 24px; font-size: 0.875rem; font-weight: 700; }
+.connected-apps p.ca-line { margin-top: 4px; color: var(--ca-muted); }
+.connected-apps a.ca-skip { display: inline-flex; align-items: center; min-height: 44px; color: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 4px; }
+.connected-apps fieldset { border: 0; padding: 0; margin: 16px 0 0; min-width: 0; }
+.connected-apps legend, .connected-apps label.ca-field { display: block; padding: 0; margin-bottom: 4px; font-weight: 600; }
+.connected-apps label.ca-field { margin-top: 16px; }
+.connected-apps .ca-choice { display: flex; align-items: flex-start; gap: 12px; min-height: 44px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--ca-control); border-radius: 10px; cursor: pointer; }
+.connected-apps .ca-choice:has(input:checked) { border-width: 2px; padding: 9px 11px; border-color: var(--foreground); }
+.connected-apps .ca-choice input { appearance: none; width: 20px; height: 20px; flex: none; margin: 1px 0 0; border: 2px solid var(--ca-control); border-radius: 50%; background: transparent; }
+.connected-apps .ca-choice input:checked { border-color: var(--foreground); background: radial-gradient(circle, var(--foreground) 0 45%, transparent 50%); }
+@media (forced-colors: active) { .connected-apps .ca-choice input { appearance: auto; } }
+.connected-apps .ca-choice > span { min-width: 0; }
+.connected-apps .ca-choice b, .connected-apps .ca-choice .ca-muted { display: block; }
+.connected-apps input[type="text"], .connected-apps input[type="url"], .connected-apps textarea { display: block; width: 100%; min-width: 0; min-height: 44px; padding: 8px 12px; border: 1px solid var(--ca-control); border-radius: 8px; background: transparent; color: var(--foreground); font-size: 1rem; }
+.connected-apps textarea { min-height: 88px; resize: vertical; }
+.connected-apps [aria-invalid="true"] { border: 2px solid var(--ca-danger) !important; }
+.connected-apps .ca-scroll .ca-hint { margin: 0 0 6px; }
+.connected-apps .ca-scroll form .ca-error { margin-top: 6px; }
+.connected-apps .ca-scroll p.ca-failed { margin-top: 16px; }
+.connected-apps .ca-once { padding: 10px 12px; border: 1px solid var(--ca-warn); border-radius: 8px; }
+.connected-apps .ca-value { margin-top: 14px; }
+.connected-apps .ca-lab { display: block; }
+.connected-apps .ca-copyrow { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin-top: 4px; }
+.connected-apps .ca-copyrow input, .connected-apps .ca-copyrow textarea { flex: 1 1 12rem; width: auto; min-height: 44px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.875rem; line-height: 1.5; scroll-margin-block: 8px; }
+.connected-apps .ca-copyrow textarea { field-sizing: content; resize: none; overflow-wrap: anywhere; word-break: break-all; }
+.connected-apps .ca-copyrow textarea.ca-words { word-break: normal; }
+.connected-apps .ca-copyrow .ca-btn { flex: 0 0 auto; min-width: min(7.5rem, 100%); padding-inline: 12px; }
+.connected-apps h3.ca-next { margin-top: 20px; }
+.connected-apps ol { margin: 4px 0 0; padding-inline-start: 1.5em; list-style: decimal; }
+.connected-apps li { margin-top: 8px; }
+.connected-apps .ca-scroll li .ca-value { margin: 6px 0 8px; }
+.connected-apps .ca-btn.ca-primary { background: var(--foreground); border-color: var(--foreground); color: var(--background); }
+.connected-apps .ca-x[aria-disabled="true"] { opacity: 0.4; cursor: default; }
+/* Title and text scroll; the button row stays put. The layered background is a
+   soft fade above that row while there is more to scroll to. */
+/* Drawn inside: an outer ring on the scroll area would be clipped to one edge. */
+.connected-apps .ca-scroll:focus-visible { outline-offset: -3px; }
+.connected-apps .ca-body { display: flex; flex-direction: column; min-height: 0; }
+.connected-apps.ca-fixed-foot .ca-scroll {
+  flex: 1 1 auto; padding-bottom: 16px; scroll-padding-bottom: 36px;
+  background:
+    linear-gradient(transparent, var(--background) 70%) bottom / 100% 40px no-repeat local,
+    linear-gradient(transparent, color-mix(in oklab, var(--foreground) 16%, transparent)) bottom / 100% 14px no-repeat scroll;
+}
+@media (forced-colors: active) { .connected-apps.ca-fixed-foot .ca-scroll { background: none; } }
+.connected-apps.ca-fixed-foot .ca-foot { flex: none; flex-wrap: wrap; margin: 0; padding: 16px 24px 24px; border-top: 1px solid var(--border); }
+.connected-apps .ca-ask { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; width: 100%; }
+.connected-apps .ca-ask p { flex: 1 1 100%; margin: 0; font-weight: 600; }
+@media (max-width: 639px) { .connected-apps .ca-ask { flex-direction: column; } .connected-apps .ca-ask p { flex: none; } }
+@media (max-height: 30rem) {
+  .connected-apps .ca-body { display: block; overflow-y: auto; }
+  .connected-apps.ca-fixed-foot .ca-scroll { overflow: visible; }
+}
+@media (max-width: 359px) {
+  .connected-apps .ca-copyrow .ca-btn { flex: 1 1 100%; }
+  .connected-apps .ca-choice { padding-inline: 8px; gap: 8px; }
+  .connected-apps.ca-fixed-foot .ca-foot { padding: 12px 16px 16px; }
+}
+/* The text area takes focus by script only on the secret step: no ring there. */
+.connected-apps .ca-scroll[tabindex="-1"]:focus-visible { outline: none; }
+.connected-apps .ca-foot, .connected-apps .ca-ask { gap: 12px; }
+/* A wrapping column left an empty second column under the last button. */
+@media (max-width: 639px) {
+  .connected-apps .ca-foot, .connected-apps.ca-fixed-foot .ca-foot, .connected-apps .ca-ask { flex-wrap: nowrap; }
+}
+/* The Disconnect dialog's buttons get the same line above them. */
+.connected-apps .ca-scroll > .ca-foot { border-top: 1px solid var(--border); padding-top: 16px; margin-inline: -24px; padding-inline: 24px; }
+@media (max-width: 359px) { .connected-apps .ca-scroll > .ca-foot { margin-inline: -16px; padding-inline: 16px; } }
+/* Visually hidden text is absolutely positioned. Without this it hangs off the
+   dialog, makes the dialog itself scrollable, and focusing a footer button
+   scrolled everything up, leaving a blank below it. */
+.connected-apps .ca-scroll { position: relative; }
+.connected-apps.ca-dialog { overflow: clip; }

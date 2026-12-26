@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use super::super::testing::{
-    pending, Documents, Keys, TestClock, CLIENT, REDIRECT, RESOURCE, VERIFIER,
+    caller, pending, Documents, Keys, TestClock, REDIRECT, RESOURCE, VERIFIER,
 };
 use super::*;
 use crate::auth::Role;
@@ -72,7 +72,7 @@ impl Fixture {
         self.oauth
             .redeem(Redemption {
                 code: code.to_owned(),
-                client_id: CLIENT.to_owned(),
+                caller: caller(),
                 redirect_uri: REDIRECT.to_owned(),
                 verifier: VERIFIER.to_owned(),
                 resource: RESOURCE.to_owned(),
@@ -87,7 +87,7 @@ impl Fixture {
 
     async fn refresh(&self, token: &str) -> Result<Issued, Refused> {
         self.oauth
-            .refresh(token.to_owned(), CLIENT.to_owned())
+            .refresh(token.to_owned(), caller())
             .await
             .unwrap()
     }
@@ -240,10 +240,7 @@ async fn nothing_is_issued_when_it_cannot_be_stored() {
     std::fs::write(&f.dir, "not a directory").unwrap();
 
     // A rotation that is not durable is not answered and changes nothing.
-    let refresh = f
-        .oauth
-        .refresh(first.refresh.clone(), CLIENT.to_owned())
-        .await;
+    let refresh = f.oauth.refresh(first.refresh.clone(), caller()).await;
     assert_eq!(refresh.err(), Some(OAuthError::Storage));
     assert!(f.accepts(&first.access).await);
 
@@ -290,13 +287,19 @@ async fn revocation_by_token_needs_the_right_client() {
     let issued = f.sign_in().await;
     let revoke = |client: &str| {
         f.oauth
-            .revoke_token(issued.refresh.clone(), client.to_owned())
+            .revoke_token(issued.refresh.clone(), Caller::Public(client.to_owned()))
     };
     assert!(revoke("https://other.example/c").await.unwrap().is_none());
     assert!(f.accepts(&issued.access).await);
-    assert!(revoke(CLIENT).await.unwrap().is_some());
+    assert!(revoke(super::super::testing::CLIENT)
+        .await
+        .unwrap()
+        .is_some());
     assert!(!f.accepts(&issued.access).await);
-    assert!(revoke(CLIENT).await.unwrap().is_none());
+    assert!(revoke(super::super::testing::CLIENT)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -378,7 +381,7 @@ async fn a_disk_that_hangs_holds_a_fixed_number_of_requests() {
     let stall = Stall::on(&f.oauth);
     let refresh = |token: &str| {
         let (oauth, token) = (Arc::clone(&f.oauth), token.to_owned());
-        async move { oauth.refresh(token, CLIENT.to_owned()).await }
+        async move { oauth.refresh(token, caller()).await }
     };
     // The first one is being written. The callers of the rest give up; their
     // tasks still hold their places.
@@ -459,7 +462,7 @@ async fn made_up_codes_and_tokens_take_no_place_in_the_queue() {
     for _ in 0..2 * MAX_QUEUED {
         assert!(matches!(f.redeem("junk").await, Err(CodeRefused::Invalid)));
         assert!(matches!(f.refresh("junk").await, Err(Refused::Unknown)));
-        let gone = f.oauth.revoke_token("junk".to_owned(), CLIENT.to_owned());
+        let gone = f.oauth.revoke_token("junk".to_owned(), caller());
         assert!(gone.await.unwrap().is_none());
     }
     assert_eq!(f.oauth.queued(), 0);
@@ -474,7 +477,7 @@ async fn a_second_use_of_a_code_during_the_save_still_ends_its_grant() {
     let redeem = || {
         let request = Redemption {
             code: code.clone(),
-            client_id: CLIENT.to_owned(),
+            caller: caller(),
             redirect_uri: REDIRECT.to_owned(),
             verifier: VERIFIER.to_owned(),
             resource: RESOURCE.to_owned(),

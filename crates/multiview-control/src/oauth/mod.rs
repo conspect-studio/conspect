@@ -1,14 +1,17 @@
 //! Browser sign-in for MCP clients (#1072, ADR-W036): OAuth 2.1 authorization
-//! code with PKCE, for clients identified by a metadata document.
+//! code with PKCE, for clients identified by a metadata document and for apps
+//! that an administrator registered (#1139).
 //!
 //! * [`table`]: grants and token rules. Pure, with an injected clock.
 //! * `flow`: pending requests and one-time codes, in memory only.
-//! * `store`: the private grant file.
+//! * [`registered`]: registered apps, their ids and secrets.
+//! * `store`: the two private files.
 //! * [`service`]: serialised, durable changes and everything above together.
 //! * [`client`]: client metadata documents and the fetcher seam. The guarded
 //!   HTTPS fetcher needs the `catalogue` feature (every release preset has it);
 //!   without it sign-in stays off.
 //! * [`redirect`]: which redirect URIs are allowed, and the answer URL.
+//! * `credentials`: who sends a token request.
 //! * `http`: the endpoints, mounted on the front door only.
 //! * [`page`]: the HTML the operator sees.
 //! * `limits`: per-IP limits.
@@ -20,6 +23,7 @@
 //! a key, code, token, verifier or `state`.
 
 pub mod client;
+mod credentials;
 #[cfg(feature = "catalogue")]
 pub mod fetch;
 mod flow;
@@ -27,6 +31,7 @@ pub(crate) mod http;
 mod limits;
 pub mod page;
 pub mod redirect;
+pub mod registered;
 mod secret;
 pub mod service;
 mod store;

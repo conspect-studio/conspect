@@ -8,7 +8,7 @@ use serde::Deserialize;
 use url::{Host, Url};
 
 use super::redirect::{strict_url, Redirect};
-use super::table::Client;
+use super::table::{Client, DocumentClient};
 
 /// Largest accepted document, bytes.
 pub const MAX_DOCUMENT: usize = 32 * 1024;
@@ -60,16 +60,16 @@ struct Document {
     client_secret: Option<serde::de::IgnoredAny>,
 }
 
+/// Characters that a shown name must not have: control and text direction.
+pub(super) fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
 /// The claimed name, safe to show: no control or direction characters, cut.
 fn shown_name(claimed: &str) -> String {
-    let clean: String = claimed
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        })
-        .collect();
+    let clean: String = claimed.chars().filter(|c| !hidden(*c)).collect();
     let clean = clean.trim();
     if clean.chars().count() <= MAX_NAME {
         return clean.to_owned();
@@ -124,11 +124,11 @@ pub(crate) async fn verify(
     }
     let redirect = Redirect::matching(redirect_uri, &document.redirect_uris)
         .ok_or(Unverified("redirect_uri is not registered or not allowed"))?;
-    let client = Client {
+    let client = Client::Document(DocumentClient {
         id: client_id.to_owned(),
         host: url.host_str().unwrap_or_default().to_owned(),
         name,
-    };
+    });
     Ok((client, redirect))
 }
 
@@ -177,7 +177,7 @@ mod tests {
         ] {
             let fetcher = Documents::one(id, document.to_owned());
             let (client, matched) = verify(&fetcher, id, redirect).await.unwrap();
-            assert_eq!(client.id, id);
+            assert!(matches!(client, Client::Document(app) if app.id == id));
             assert_eq!(matched.is_local(), redirect.starts_with("http://"));
         }
     }

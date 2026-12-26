@@ -220,6 +220,7 @@ The **production-switcher layer** — M/E (mix/effects) stages with program/prev
 - [ADR-W034](ADR-W034.md) — Local visual metadata, embedding search and ISO time mapping (#816).
 - [ADR-W035](ADR-W035.md) — Explicit disposable Windy preview retention (#817).
 - [ADR-W036](ADR-W036.md) — Browser sign-in for MCP clients: Conspect as its own OAuth 2.1 server for `/mcp`, with authority from an existing key (#1072).
+- [ADR-W037](ADR-W037.md) — Registered apps for browser sign-in: a client ID and secret for clients without a metadata document, first Home Assistant (#1139).
 
 ## Dev Container
 

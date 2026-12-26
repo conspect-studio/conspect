@@ -37,6 +37,19 @@ pub(crate) fn for_connected_app(parent_key_id: &str, record: impl FnOnce()) {
     PARENT_KEY.sync_scope(parent_key_id.to_owned(), record);
 }
 
+/// Run `work` to its end, also when the client goes away, so that what it did
+/// is audited. Entries keep the request's id.
+pub(crate) async fn detached<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> ControlResult<T> {
+    let task = match REQUEST_ID.try_with(Clone::clone) {
+        Ok(id) => tokio::spawn(REQUEST_ID.scope(id, work)),
+        Err(_) => tokio::spawn(work),
+    };
+    task.await
+        .map_err(|_| crate::error::ControlError::Repository("the change did not finish".to_owned()))
+}
+
 /// Issue a server-owned receipt for API writes. Never persist or reflect an
 /// arbitrary caller header: it can contain secrets or impersonate another write.
 pub(crate) async fn correlate(

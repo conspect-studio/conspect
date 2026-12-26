@@ -49,10 +49,12 @@ async fn metadata_uses_only_the_trusted_origin() {
         assert_eq!(server[field], format!("{ORIGIN}{path}"));
     }
     assert_eq!(server["code_challenge_methods_supported"], json!(["S256"]));
-    assert_eq!(
-        server["token_endpoint_auth_methods_supported"],
-        json!(["none"])
-    );
+    for endpoint in ["token", "revocation"] {
+        assert_eq!(
+            server[format!("{endpoint}_endpoint_auth_methods_supported")],
+            json!(["none", "client_secret_basic", "client_secret_post"])
+        );
+    }
     assert_eq!(
         server["authorization_response_iss_parameter_supported"],
         true

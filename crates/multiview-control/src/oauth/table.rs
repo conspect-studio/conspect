@@ -2,9 +2,13 @@
 //!
 //! Pure state with an injected clock (Unix seconds). [`super::service`] makes
 //! each change durable before it takes effect.
+//!
+//! Apps with a metadata document and registered apps have a [`Ledger`] each,
+//! stored in a file each. A caller only ever reaches the ledger of its kind.
 
 use serde::{Deserialize, Serialize};
 
+use super::registered::{App, AppId, Registry};
 use super::secret::{self, Digest, GrantId, MacKey};
 use super::OAuthError;
 use crate::auth::{Principal, Role};
@@ -61,16 +65,123 @@ pub trait Parents: Send + Sync {
     fn parent(&self, key_id: &str) -> Option<Parent>;
 }
 
-/// The app that signed in, from its validated metadata document.
+/// How an app is identified. Codes, grants and refresh tokens keep it, and it
+/// alone decides how the app must authenticate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// By a metadata document: a public client.
+    Document,
+    /// By an administrator, with a client secret.
+    Registered,
+}
+
+/// The app that signed in. The two forms share no set of fields, so a stored
+/// one is read back as what it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Client {
+    /// From its validated metadata document.
+    Document(DocumentClient),
+    /// Added by an administrator.
+    Registered(RegisteredClient),
+}
+
+/// An app identified by its metadata document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Client {
+pub struct DocumentClient {
     /// The client id: the URL of its metadata document.
     pub id: String,
     /// The host of that URL. This is the only verified name.
     pub host: String,
     /// The name the document claims.
     pub name: String,
+}
+
+/// An app that an administrator registered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredClient {
+    /// The client id.
+    pub id: AppId,
+    /// The name the administrator typed.
+    pub name: String,
+    /// Host the browser returned to. Nothing verified it.
+    pub return_host: String,
+}
+
+impl Client {
+    pub(crate) const fn kind(&self) -> Kind {
+        match self {
+            Self::Document(_) => Kind::Document,
+            Self::Registered(_) => Kind::Registered,
+        }
+    }
+
+    /// The registered app's id, if it is one.
+    pub(crate) const fn app(&self) -> Option<AppId> {
+        match self {
+            Self::Document(_) => None,
+            Self::Registered(app) => Some(app.id),
+        }
+    }
+
+    /// Whether this is the app that `caller` is.
+    pub(crate) fn is(&self, caller: &Caller) -> bool {
+        match (self, caller) {
+            (Self::Document(app), Caller::Public(id)) => app.id == *id,
+            (Self::Registered(app), Caller::App(id)) => app.id == *id,
+            _ => false,
+        }
+    }
+
+    /// Whether `caller` can use up a code of this app. Any public caller can,
+    /// also one with a wrong id: nothing proves who it is. A registered app
+    /// has a secret, so only that app can.
+    pub(crate) fn spends(&self, caller: &Caller) -> bool {
+        matches!((self, caller), (Self::Document(_), Caller::Public(_))) || self.is(caller)
+    }
+
+    /// For the log: the verified host, or the id.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Document(app) => app.host.clone(),
+            Self::Registered(app) => app.id.to_string(),
+        }
+    }
+}
+
+/// Who sent a token or revocation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Caller {
+    /// Somebody who states this client id, without proof.
+    Public(String),
+    /// A registered app that presented its secret.
+    App(AppId),
+}
+
+impl Caller {
+    pub(crate) const fn kind(&self) -> Kind {
+        match self {
+            Self::Public(_) => Kind::Document,
+            Self::App(_) => Kind::Registered,
+        }
+    }
+
+    pub(crate) const fn app(&self) -> Option<AppId> {
+        match self {
+            Self::Public(_) => None,
+            Self::App(id) => Some(*id),
+        }
+    }
+
+    /// The client id, for audit.
+    pub(crate) fn client_id(&self) -> String {
+        match self {
+            Self::Public(id) => id.clone(),
+            Self::App(id) => id.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +319,8 @@ pub struct Accepted {
     pub grant: GrantId,
     /// The parent key's id, for audit.
     pub parent_key_id: String,
+    /// The registered app it belongs to, if it is one.
+    pub(crate) app: Option<AppId>,
     /// This is the first use of tokens whose predecessor may still be retried:
     /// [`Table::close_retry`] must be made durable before the request runs.
     pub closes_retry: bool,
@@ -229,10 +342,28 @@ pub enum Refused {
     },
 }
 
-/// The durable state: both HMAC keys and every grant.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Grants of one kind of app, and the key that tags their refresh tokens.
+#[derive(Debug, Clone)]
+pub(crate) struct Ledger {
+    pub(crate) refresh_key: MacKey,
+    pub(crate) grants: Vec<Grant>,
+}
+
+/// The durable state.
+#[derive(Debug, Clone)]
 pub struct Table {
+    pepper: MacKey,
+    /// Apps with a metadata document.
+    documents: Ledger,
+    /// Registered apps and their grants; `None` when their file is unusable.
+    registered: Option<Registry>,
+}
+
+/// `grants.json`. The format of v0.1.10, which refuses any other: a rollback
+/// must be able to read it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantFile {
     version: u32,
     pepper: MacKey,
     refresh_key: MacKey,
@@ -243,29 +374,39 @@ impl Table {
     /// An empty table with fresh keys.
     pub(crate) fn create() -> Result<Self, OAuthError> {
         Ok(Self {
-            version: FILE_VERSION,
             pepper: MacKey::generate()?,
-            refresh_key: MacKey::generate()?,
-            grants: Vec::new(),
+            documents: Ledger::create()?,
+            registered: Some(Registry::create()?),
         })
     }
 
-    /// Parse a stored table. Anything unexpected is [`OAuthError::Storage`].
+    /// Parse the stored grants of apps with a metadata document. Anything
+    /// unexpected is [`OAuthError::Storage`]. There are no registered apps yet.
     pub(crate) fn parse(raw: &[u8]) -> Result<Self, OAuthError> {
-        let table: Self = serde_json::from_slice(raw).map_err(|_| OAuthError::Storage)?;
-        let unique: std::collections::HashSet<_> = table.grants.iter().map(|g| g.id).collect();
-        if table.version != FILE_VERSION
-            || table.grants.len() > MAX_GRANTS
-            || unique.len() != table.grants.len()
-            || table.grants.iter().any(|g| g.tokens.len() > MAX_ACCESS)
-        {
+        let file: GrantFile = serde_json::from_slice(raw).map_err(|_| OAuthError::Storage)?;
+        let documents = Ledger {
+            refresh_key: file.refresh_key,
+            grants: file.grants,
+        };
+        if file.version != FILE_VERSION || !documents.well_formed(Kind::Document) {
             return Err(OAuthError::Storage);
         }
-        Ok(table)
+        Ok(Self {
+            pepper: file.pepper,
+            documents,
+            registered: Some(Registry::create()?),
+        })
     }
 
+    /// The stored form of the grants of apps with a metadata document.
     pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, OAuthError> {
-        serde_json::to_vec(self).map_err(|_| OAuthError::Storage)
+        serde_json::to_vec(&GrantFile {
+            version: FILE_VERSION,
+            pepper: self.pepper.clone(),
+            refresh_key: self.documents.refresh_key.clone(),
+            grants: self.documents.grants.clone(),
+        })
+        .map_err(|_| OAuthError::Storage)
     }
 
     /// The OAuth pepper, for the key store's verifiers.
@@ -274,20 +415,68 @@ impl Table {
         &self.pepper
     }
 
-    /// Every grant.
+    /// Every grant of an app with a metadata document.
     #[must_use]
     pub fn grants(&self) -> &[Grant] {
-        &self.grants
+        &self.documents.grants
     }
 
-    /// Drop every grant that expired or whose parent key is gone or has a new
-    /// secret, returning what was dropped.
-    pub(crate) fn reconcile(&mut self, parents: &dyn Parents, now: u64) -> Vec<Grant> {
-        let (live, dead) = std::mem::take(&mut self.grants)
-            .into_iter()
-            .partition(|g| !g.expired(now) && g.parent(parents).is_some());
-        self.grants = live;
-        dead
+    /// The registered apps; `None` when their file is unusable.
+    pub(crate) const fn registered(&self) -> Option<&Registry> {
+        self.registered.as_ref()
+    }
+
+    pub(crate) fn registered_mut(&mut self) -> Option<&mut Registry> {
+        self.registered.as_mut()
+    }
+
+    /// Use these registered apps, or with `None` turn registered apps off.
+    pub(crate) fn set_registered(&mut self, registered: Option<Registry>) {
+        self.registered = registered;
+    }
+
+    /// The registered app with this id.
+    pub(crate) fn app(&self, id: AppId) -> Option<&App> {
+        self.registered()?.apps().iter().find(|app| app.id == id)
+    }
+
+    fn ledger(&self, kind: Kind) -> Option<&Ledger> {
+        match kind {
+            Kind::Document => Some(&self.documents),
+            Kind::Registered => self.registered().map(|r| &r.ledger),
+        }
+    }
+
+    fn ledger_mut(&mut self, kind: Kind) -> Option<&mut Ledger> {
+        match kind {
+            Kind::Document => Some(&mut self.documents),
+            Kind::Registered => self.registered.as_mut().map(|r| &mut r.ledger),
+        }
+    }
+
+    fn ledgers(&self) -> impl Iterator<Item = &Ledger> {
+        std::iter::once(&self.documents).chain(self.registered().map(|r| &r.ledger))
+    }
+
+    fn ledgers_mut(&mut self) -> impl Iterator<Item = &mut Ledger> {
+        std::iter::once(&mut self.documents).chain(self.registered.as_mut().map(|r| &mut r.ledger))
+    }
+
+    /// Every grant of both kinds.
+    pub(crate) fn all_grants(&self) -> impl Iterator<Item = &Grant> {
+        self.ledgers().flat_map(|ledger| &ledger.grants)
+    }
+
+    /// The grant with this id.
+    pub(crate) fn grant(&self, id: GrantId) -> Option<&Grant> {
+        self.all_grants().find(|g| g.id == id)
+    }
+
+    /// Drop the dead grants of one kind, returning what was dropped.
+    pub(crate) fn reconcile(&mut self, kind: Kind, parents: &dyn Parents, now: u64) -> Vec<Grant> {
+        self.ledger_mut(kind)
+            .map(|ledger| ledger.reconcile(parents, now))
+            .unwrap_or_default()
     }
 
     /// Grants that still work.
@@ -296,9 +485,7 @@ impl Table {
         parents: &'a dyn Parents,
         now: u64,
     ) -> impl Iterator<Item = &'a Grant> {
-        self.grants
-            .iter()
-            .filter(move |g| !g.expired(now) && g.parent(parents).is_some())
+        self.ledgers().flat_map(move |l| l.live(parents, now))
     }
 
     /// Open a grant for a redeemed code.
@@ -314,11 +501,143 @@ impl Table {
         if current.is_none_or(|p| p.verifier != approval.parent.verifier) {
             return Err(OAuthError::Refused);
         }
+        // The same for a registered app.
+        if approval
+            .client
+            .app()
+            .is_some_and(|id| self.app(id).is_none())
+        {
+            return Err(OAuthError::Refused);
+        }
         // Only dead grants make room; a live one is never evicted.
-        self.reconcile(parents, now);
-        if self.grants.len() >= MAX_GRANTS {
+        let kind = approval.client.kind();
+        self.reconcile(kind, parents, now);
+        if self.live(parents, now).count() >= MAX_GRANTS {
             return Err(OAuthError::Full);
         }
+        self.ledger_mut(kind)
+            .ok_or(OAuthError::Refused)?
+            .open(approval, code, now)
+    }
+
+    /// Exchange a refresh token of the caller; see [`Ledger::refresh`].
+    pub(crate) fn refresh(
+        &mut self,
+        token: &str,
+        caller: &Caller,
+        parents: &dyn Parents,
+        now: u64,
+    ) -> Result<Result<Issued, Refused>, OAuthError> {
+        match self.ledger_mut(caller.kind()) {
+            Some(ledger) => ledger.refresh(token, caller, parents, now),
+            None => Ok(Err(Refused::Unknown)),
+        }
+    }
+
+    /// Accept an access token and compute its effective principal from the
+    /// parent key as it is now.
+    pub(crate) fn accept(&self, token: &str, parents: &dyn Parents, now: u64) -> Option<Accepted> {
+        self.ledgers().find_map(|l| l.accept(token, parents, now))
+    }
+
+    /// The newest access token `token` was used: its predecessor's refresh
+    /// token is no longer a permitted retry. Returns whether `token` is still
+    /// that newest token (a concurrent retry may have replaced it).
+    pub(crate) fn close_retry(&mut self, token: &str) -> bool {
+        self.ledgers_mut().any(|ledger| ledger.close_retry(token))
+    }
+
+    /// Keep activity recorded in `live` while this copy was being written.
+    pub(crate) fn keep_activity(&mut self, live: &Self) {
+        for grant in live.all_grants() {
+            if let Some(at) = grant.last_used_at {
+                self.touch(grant.id, at);
+            }
+        }
+    }
+
+    /// Record activity (memory only until the next durable change).
+    pub(crate) fn touch(&mut self, id: GrantId, now: u64) {
+        let mut grants = self.ledgers_mut().flat_map(|ledger| &mut ledger.grants);
+        if let Some(grant) = grants.find(|g| g.id == id) {
+            grant.last_used_at = grant.last_used_at.max(Some(now));
+        }
+    }
+
+    /// Remove a grant.
+    pub(crate) fn revoke(&mut self, id: GrantId) -> Option<Grant> {
+        self.ledgers_mut().find_map(|ledger| ledger.revoke(id))
+    }
+
+    /// The grant opened by a spent code that `caller` may end by using the
+    /// code again.
+    pub(crate) fn by_code(&self, code: Digest, caller: &Caller) -> Option<GrantId> {
+        self.ledger(caller.kind())?
+            .grants
+            .iter()
+            .find(|g| g.code == Some(code) && g.client.spends(caller))
+            .map(|g| g.id)
+    }
+
+    /// Whether `token` is a refresh token issued to `caller` for a grant that
+    /// is still here.
+    pub(crate) fn knows_refresh(&self, token: &str, caller: &Caller) -> bool {
+        self.ledger(caller.kind()).is_some_and(|ledger| {
+            secret::refresh_grant(&ledger.refresh_key, token).is_some_and(|id| {
+                ledger
+                    .grants
+                    .iter()
+                    .any(|g| g.id == id && g.client.is(caller))
+            })
+        })
+    }
+
+    /// The grant of `caller` that any of its tokens (access or refresh, live
+    /// or retired) belongs to.
+    pub(crate) fn by_token(&self, token: &str, caller: &Caller) -> Option<&Grant> {
+        self.ledger(caller.kind())?
+            .by_token(token)
+            .filter(|g| g.client.is(caller))
+    }
+}
+
+impl Ledger {
+    pub(crate) fn create() -> Result<Self, OAuthError> {
+        Ok(Self {
+            refresh_key: MacKey::generate()?,
+            grants: Vec::new(),
+        })
+    }
+
+    /// Whether stored grants are what this server writes for `kind`.
+    pub(crate) fn well_formed(&self, kind: Kind) -> bool {
+        let unique: std::collections::HashSet<_> = self.grants.iter().map(|g| g.id).collect();
+        self.grants.len() <= MAX_GRANTS
+            && unique.len() == self.grants.len()
+            && self
+                .grants
+                .iter()
+                .all(|g| g.tokens.len() <= MAX_ACCESS && g.client.kind() == kind)
+    }
+
+    /// Drop every grant that expired or whose parent key is gone or has a new
+    /// secret, returning what was dropped.
+    fn reconcile(&mut self, parents: &dyn Parents, now: u64) -> Vec<Grant> {
+        let (live, dead) = std::mem::take(&mut self.grants)
+            .into_iter()
+            .partition(|g| !g.expired(now) && g.parent(parents).is_some());
+        self.grants = live;
+        dead
+    }
+
+    /// Grants that still work.
+    fn live<'a>(&'a self, parents: &'a dyn Parents, now: u64) -> impl Iterator<Item = &'a Grant> {
+        self.grants
+            .iter()
+            .filter(move |g| !g.expired(now) && g.parent(parents).is_some())
+    }
+
+    fn open(&mut self, approval: Approval, code: Digest, now: u64) -> Result<Issued, OAuthError> {
         let id = GrantId::generate()?;
         let refresh = secret::refresh_token(&self.refresh_key, id)?;
         let access = secret::generate()?;
@@ -356,10 +675,10 @@ impl Table {
     /// [`RETRY_WINDOW`] while nothing issued after it was used, and then
     /// replaces the unused successor. Any other token this server issued for
     /// the grant is a replay and ends the grant.
-    pub(crate) fn refresh(
+    fn refresh(
         &mut self,
         token: &str,
-        client_id: &str,
+        caller: &Caller,
         parents: &dyn Parents,
         now: u64,
     ) -> Result<Result<Issued, Refused>, OAuthError> {
@@ -372,7 +691,7 @@ impl Table {
         let Some(grant) = self
             .grants
             .iter_mut()
-            .find(|g| g.id == id && g.client.id == client_id)
+            .find(|g| g.id == id && g.client.is(caller))
         else {
             return Ok(Err(Refused::Unknown));
         };
@@ -423,9 +742,7 @@ impl Table {
         }))
     }
 
-    /// Accept an access token and compute its effective principal from the
-    /// parent key as it is now.
-    pub(crate) fn accept(&self, token: &str, parents: &dyn Parents, now: u64) -> Option<Accepted> {
+    fn accept(&self, token: &str, parents: &dyn Parents, now: u64) -> Option<Accepted> {
         let presented = Digest::of(token);
         let (grant, newest) = self.grants.iter().find_map(|grant| {
             let at = grant
@@ -442,14 +759,12 @@ impl Table {
             principal: grant.principal(parent.principal),
             grant: grant.id,
             parent_key_id: grant.parent_key_id.clone(),
+            app: grant.client.app(),
             closes_retry: newest && grant.previous.as_ref().is_some_and(|p| p.open(now)),
         })
     }
 
-    /// The newest access token `token` was used: its predecessor's refresh
-    /// token is no longer a permitted retry. Returns whether `token` is still
-    /// that newest token (a concurrent retry may have replaced it).
-    pub(crate) fn close_retry(&mut self, token: &str) -> bool {
+    fn close_retry(&mut self, token: &str) -> bool {
         let presented = Digest::of(token);
         let grant = self
             .grants
@@ -461,48 +776,12 @@ impl Table {
         })
     }
 
-    /// Keep activity recorded in `live` while this copy was being written.
-    pub(crate) fn keep_activity(&mut self, live: &Self) {
-        for grant in &live.grants {
-            if let Some(at) = grant.last_used_at {
-                self.touch(grant.id, at);
-            }
-        }
-    }
-
-    /// Record activity (memory only until the next durable change).
-    pub(crate) fn touch(&mut self, id: GrantId, now: u64) {
-        if let Some(grant) = self.grants.iter_mut().find(|g| g.id == id) {
-            grant.last_used_at = grant.last_used_at.max(Some(now));
-        }
-    }
-
-    /// Remove a grant.
-    pub(crate) fn revoke(&mut self, id: GrantId) -> Option<Grant> {
+    fn revoke(&mut self, id: GrantId) -> Option<Grant> {
         let index = self.grants.iter().position(|g| g.id == id)?;
         Some(self.grants.swap_remove(index))
     }
 
-    /// The grant opened by a spent code.
-    pub(crate) fn by_code(&self, code: Digest) -> Option<GrantId> {
-        self.grants
-            .iter()
-            .find(|g| g.code == Some(code))
-            .map(|g| g.id)
-    }
-
-    /// Whether `token` is a refresh token issued to `client_id` for a grant
-    /// that is still here.
-    pub(crate) fn knows_refresh(&self, token: &str, client_id: &str) -> bool {
-        secret::refresh_grant(&self.refresh_key, token).is_some_and(|id| {
-            self.grants
-                .iter()
-                .any(|g| g.id == id && g.client.id == client_id)
-        })
-    }
-
-    /// The grant any token (access or refresh, live or retired) belongs to.
-    pub(crate) fn by_token(&self, token: &str) -> Option<&Grant> {
+    fn by_token(&self, token: &str) -> Option<&Grant> {
         let id = secret::refresh_grant(&self.refresh_key, token);
         let presented = Digest::of(token);
         self.grants

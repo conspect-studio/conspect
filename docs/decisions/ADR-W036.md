@@ -4,6 +4,7 @@
 - **Area:** Web/API / Security
 - **Date:** 2026-12-24
 - **Source:** [Issue #1072](https://github.com/conspect-studio/conspect/issues/1072)
+- **Extended by:** [ADR-W037](ADR-W037.md), for apps that need a client ID and secret
 
 ## Context
 
@@ -37,7 +38,7 @@ A refresh token carries its connection id and a server tag. A retired token is t
 
 ## Consequences
 
-- Clients without client metadata documents, and clients that authenticate only with a key pair, still need a bearer key.
+- Clients without client metadata documents need an administrator to register them ([ADR-W037](ADR-W037.md)). Clients that authenticate only with a key pair still need a bearer key.
 - The server fetches one public HTTPS document for each sign-in page. The fetch refuses private addresses, redirects and proxies, and is bounded in size, time and number. A site without outbound HTTPS cannot use sign-in.
 - A generated bootstrap admin key changes on every start, so connections approved with it end at restart.
 - The guarded fetcher needs the `catalogue` feature. Every release preset has it. Other builds have no sign-in.

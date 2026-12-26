@@ -5,7 +5,7 @@
 // is held here even when a refetch no longer lists it: on a 503 the server has
 // already dropped the app from the list although the change was not saved, and
 // the operator still has to be able to repeat the request.
-import { Fragment, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { JSX, ReactNode } from "react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -31,6 +31,9 @@ import {
 } from "../components/ui/dialog";
 import { useActiveLocale } from "../i18n/I18nProvider";
 import { formatDateTime } from "../i18n/format";
+import { AddedApps } from "./AddedApps";
+import { Host } from "./connectedAppsShared";
+import { scrollFocusedIntoView } from "./scrollFocusedIntoView";
 import "./connected-apps.css";
 
 /** A disconnect that is running or has failed. `attempt` re-announces repeats. */
@@ -51,24 +54,6 @@ function ordered(apps: readonly ConnectedApp[]): ConnectedApp[] {
   const recent = (app: ConnectedApp): number => app.last_used_at ?? app.connected_at;
   return [...apps].sort(
     (a, b) => rank(b) - rank(a) || recent(b) - recent(a) || a.id.localeCompare(b.id),
-  );
-}
-
-/** A host name that may break after its dots, but not before the last label. */
-function Host({ name }: { readonly name: string }): JSX.Element {
-  return (
-    <>
-      {name.split(".").map((label, index, labels) => (
-        <Fragment key={index}>
-          {index > 0 && (
-            <>
-              .{index < labels.length - 1 && <wbr />}
-            </>
-          )}
-          {label}
-        </Fragment>
-      ))}
-    </>
   );
 }
 
@@ -93,6 +78,20 @@ export function ConnectedAppsSection(): JSX.Element {
   const [dialog, setDialog] = useState<{ readonly app: ConnectedApp } | null>(null);
   const [done, setDone] = useState<{ readonly app: ConnectedApp; readonly n: number } | null>(null);
 
+  // Registered apps whose removal could not be saved.
+  const [blocked, setBlocked] = useState<ReadonlySet<string>>(new Set());
+  const onBlocked = (clientId: string, isBlocked: boolean): void => {
+    setBlocked((current) => {
+      const copy = new Set(current);
+      if (isBlocked) {
+        copy.add(clientId);
+      } else {
+        copy.delete(clientId);
+      }
+      return copy;
+    });
+  };
+
   const dialogId = useRef<string | null>(null);
   const attemptCount = useRef(0);
   const running = useRef(new Set<string>());
@@ -100,6 +99,8 @@ export function ConnectedAppsSection(): JSX.Element {
   const buttons = useRef(new Map<string, HTMLButtonElement>());
   const heading = useRef<HTMLHeadingElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
+  // The results of a disconnect stand right under this heading.
+  const signedHeading = useRef<HTMLHeadingElement>(null);
   const returnTo = useRef<string | null>(null);
   const retried = useRef(false);
   const content = useRef<HTMLDivElement>(null);
@@ -112,6 +113,18 @@ export function ConnectedAppsSection(): JSX.Element {
     }
   }
   const apps = ordered([...listed.values()]);
+  // Counted over the rows shown: a row held after a failure is still one.
+  const connections = query.data === undefined ? undefined : new Map<string, number>();
+  const disconnectedUnsaved = new Map<string, number>();
+  for (const app of apps) {
+    const id = app.registered_app_id;
+    if (id != null) {
+      connections?.set(id, (connections.get(id) ?? 0) + 1);
+      if (attempts.get(app.id)?.unsaved === true) {
+        disconnectedUnsaved.set(id, (disconnectedUnsaved.get(id) ?? 0) + 1);
+      }
+    }
+  }
 
   useEffect(() => {
     rows.current = apps;
@@ -121,7 +134,7 @@ export function ConnectedAppsSection(): JSX.Element {
   useEffect(() => {
     if (retried.current && query.data !== undefined) {
       retried.current = false;
-      heading.current?.focus();
+      (signedHeading.current ?? heading.current)?.focus();
     }
   }, [query.data]);
 
@@ -130,7 +143,7 @@ export function ConnectedAppsSection(): JSX.Element {
     if (button?.isConnected === true) {
       button.focus();
     } else {
-      heading.current?.focus();
+      (signedHeading.current ?? heading.current)?.focus();
     }
   };
 
@@ -199,7 +212,12 @@ export function ConnectedAppsSection(): JSX.Element {
     running.current.add(app.id);
     setDone(null);
     setAttempts((current) =>
-      new Map(current).set(app.id, { app, state: "busy", attempt: 0 }),
+      new Map(current).set(app.id, {
+        app,
+        state: "busy",
+        attempt: 0,
+        unsaved: current.get(app.id)?.unsaved === true,
+      }),
     );
     disconnect.mutate(app);
   };
@@ -218,6 +236,11 @@ export function ConnectedAppsSection(): JSX.Element {
     const host = app.client_host;
     const key = app.parent_key_id;
     const time = connectedAt(app);
+    if (app.registered_app_id != null) {
+      return attempts.get(app.id)?.state === "busy"
+        ? t`Disconnecting ${name}, key ${key}, connected ${time}`
+        : t`Disconnect ${name}, key ${key}, connected ${time}`;
+    }
     return attempts.get(app.id)?.state === "busy"
       ? t`Disconnecting ${name} from ${host}, key ${key}, connected ${time}`
       : t`Disconnect ${name} from ${host}, key ${key}, connected ${time}`;
@@ -254,7 +277,7 @@ export function ConnectedAppsSection(): JSX.Element {
           <div key={query.errorUpdateCount}>
             <h3>
               <span aria-hidden="true">⚠ </span>
-              <Trans>Could not load connected apps</Trans>
+              <Trans>Could not load signed-in apps</Trans>
             </h3>
             <p className="ca-muted">
               <Trans>Try again. If it still fails, check the server.</Trans>
@@ -288,23 +311,30 @@ export function ConnectedAppsSection(): JSX.Element {
       <div className="ca-state ca-empty">
         {signInUrl === null ? (
           <>
-            <h3>
+            <p>
+              <strong>
               <Trans>App sign-in is not available</Trans>
-            </h3>
+              </strong>
+            </p>
             <p className="ca-muted">
               <Trans>Ask the person who manages the server.</Trans>
             </p>
           </>
         ) : (
           <>
-            <h3>
+            <p>
+              <strong>
               <Trans>No apps have signed in</Trans>
-            </h3>
+              </strong>
+            </p>
             <p className="ca-muted">
               <Trans>To connect one, add this address in the app:</Trans>
             </p>
             <p>
               <code>{signInUrl}</code>
+            </p>
+            <p className="ca-muted">
+              <Trans>If the app asks for a client ID, use Add an app first.</Trans>
             </p>
           </>
         )}
@@ -316,7 +346,7 @@ export function ConnectedAppsSection(): JSX.Element {
     /* eslint-disable jsx-a11y/no-redundant-roles, jsx-a11y/no-interactive-element-to-noninteractive-role */
     body = (
       <div className="ca-table-wrap">
-        <table role="table" aria-labelledby="connected-apps-title">
+        <table role="table" aria-labelledby="connected-apps-signed-in">
           <thead role="rowgroup">
             <tr role="row">
               <th scope="col" role="columnheader"><Trans>App</Trans></th>
@@ -334,19 +364,34 @@ export function ConnectedAppsSection(): JSX.Element {
               const attempt = attempts.get(app.id);
               const busy = attempt?.state === "busy";
               const name = app.claimed_name;
+              const refused =
+                app.registered_app_id != null && blocked.has(app.registered_app_id);
               const mark =
-                attempt?.state === "failed" ? `${markId}-${app.id}` : undefined;
+                refused || attempt?.state === "failed" ? `${markId}-${app.id}` : undefined;
               return (
                 <tr role="row" key={app.id}>
                   <th scope="row" role="rowheader">
-                    <b><Host name={app.client_host} /></b>
-                    <span>
-                      <Trans>Calls itself “<bdi>{name}</bdi>”</Trans>
-                    </span>
+                    {app.registered_app_id != null ? (
+                      <>
+                        <b><bdi>{name}</bdi></b>
+                        <span>
+                          <Trans>Added by an administrator</Trans>
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <b><Host name={app.client_host} /></b>
+                        <span>
+                          <Trans>Calls itself “<bdi>{name}</bdi>”</Trans>
+                        </span>
+                      </>
+                    )}
                     {mark !== undefined && (
                       <strong className="ca-mark" id={mark}>
                         <span aria-hidden="true">⚠ </span>
-                        {attempt?.unsaved === true ? (
+                        {refused ? (
+                          <Trans>Blocked for now</Trans>
+                        ) : attempt?.unsaved === true ? (
                           <Trans>Not saved</Trans>
                         ) : (
                           <Trans>Not disconnected</Trans>
@@ -426,12 +471,30 @@ export function ConnectedAppsSection(): JSX.Element {
           </Trans>
         ) : (
           <Trans>
-            Apps that signed in to this server. Disconnect any app you no longer
-            use or do not recognise. Apps that use a Conspect key directly are
-            not listed here.
+            Apps that can sign in to this server. Disconnect or remove any you no
+            longer use or do not recognise. Apps that use a Conspect key
+            directly are not listed here.
           </Trans>
         )}
       </p>
+
+      {!forbidden && (
+        <>
+          <AddedApps
+            serverAddress={query.data?.sign_in_url ?? null}
+            connections={connections}
+            disconnectedUnsaved={disconnectedUnsaved}
+            blocked={blocked}
+            onBlocked={onBlocked}
+          />
+          <h3 ref={signedHeading} className="ca-sub" id="connected-apps-signed-in" tabIndex={-1}>
+            <Trans>Signed-in apps</Trans>
+          </h3>
+          <p className="ca-line">
+            <Trans>Apps that have access now.</Trans>
+          </p>
+        </>
+      )}
 
       {/* Both live regions stay mounted so that a change of text is announced. */}
       <div role="status" aria-live="polite">
@@ -450,7 +513,7 @@ export function ConnectedAppsSection(): JSX.Element {
           </p>
         )}
       </div>
-      <div role="alert" aria-live="assertive" aria-atomic="false">
+      <div role="alert" aria-live="assertive" aria-atomic="false" data-testid="disconnect-failures">
         {!forbidden &&
           failures.map(({ app, attempt, unsaved }) => (
             <p className="ca-error ca-page-error" key={`${app.id}:${String(attempt)}`}>
@@ -503,6 +566,7 @@ export function ConnectedAppsSection(): JSX.Element {
                   event.preventDefault();
                   focusRow(returnTo.current);
                 }}
+                onFocus={scrollFocusedIntoView}
                 onInteractOutside={(event): void => {
                   event.preventDefault();
                 }}
@@ -513,14 +577,30 @@ export function ConnectedAppsSection(): JSX.Element {
                   </DialogTitle>
                   <div id="connected-apps-dialog-text">
                     <dl>
-                      <div>
-                        <dt><Trans>App web address</Trans></dt>
-                        <dd><Host name={dialog.app.client_host} /></dd>
-                      </div>
-                      <div>
-                        <dt><Trans>Calls itself</Trans></dt>
-                        <dd><bdi>{dialog.app.claimed_name}</bdi></dd>
-                      </div>
+                      {/* A registered app is told by its name, so that comes first. */}
+                      {dialog.app.registered_app_id != null ? (
+                        <>
+                          <div>
+                            <dt><Trans>Name</Trans></dt>
+                            <dd><bdi>{dialog.app.claimed_name}</bdi></dd>
+                          </div>
+                          <div>
+                            <dt><Trans>Returns to</Trans></dt>
+                            <dd><Host name={dialog.app.client_host} /></dd>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div>
+                            <dt><Trans>App web address</Trans></dt>
+                            <dd><Host name={dialog.app.client_host} /></dd>
+                          </div>
+                          <div>
+                            <dt><Trans>Calls itself</Trans></dt>
+                            <dd><bdi>{dialog.app.claimed_name}</bdi></dd>
+                          </div>
+                        </>
+                      )}
                       <div>
                         <dt><Trans>Access</Trans></dt>
                         <dd><AccessLabel access={dialog.app.access} /></dd>

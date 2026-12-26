@@ -57,6 +57,7 @@ pub mod patch_set;
 pub(crate) mod patch_subtitle;
 pub mod preview;
 pub mod probes;
+pub mod registered_apps;
 pub(crate) mod returns;
 pub mod routing;
 pub mod salvos;
@@ -1899,6 +1900,14 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/connected-apps/{id}",
             axum::routing::delete(connected_apps::disconnect),
+        )
+        .route(
+            "/registered-apps",
+            get(registered_apps::list).post(registered_apps::add),
+        )
+        .route(
+            "/registered-apps/{client_id}",
+            axum::routing::delete(registered_apps::remove),
         )
         // (The Conspect account / licensing / telemetry / support routes are
         // merged from `conspect_router()` above.)
