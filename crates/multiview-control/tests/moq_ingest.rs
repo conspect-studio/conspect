@@ -20,6 +20,10 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use multiview_control::account_grant::{
+    AccountGrants, EndReason as AccountEnd, GrantTrust, Revoke, DEFAULT_ISSUER, GRANT_PREFIX,
+    GRANT_TYP,
+};
 use multiview_control::moq_startup::MoqWt;
 use multiview_h3::{EndpointParts, H3Endpoint, H3Limits, WtHandler};
 use multiview_moq::ingest::{
@@ -60,6 +64,17 @@ async fn door_on(limits: IngestLimits, protocol: &'static str) -> Door {
 
 /// A door serving `sources` (id, token).
 async fn door_with(limits: IngestLimits, protocol: &'static str, sources: &[(&str, &str)]) -> Door {
+    door_full(limits, protocol, sources, None).await
+}
+
+/// A door whose account sessions are `grants` (the engine's own store, as
+/// the binary installs it: the lease route and the CONNECT both use it).
+async fn door_full(
+    limits: IngestLimits,
+    protocol: &'static str,
+    sources: &[(&str, &str)],
+    grants: Option<Arc<AccountGrants>>,
+) -> Door {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -78,11 +93,13 @@ async fn door_with(limits: IngestLimits, protocol: &'static str, sources: &[(&st
         limits,
     ));
     let runtime = Runtime::external("https://localhost/moq".into(), protocol).unwrap();
-    let wt: Arc<dyn WtHandler> = Arc::new(
-        MoqWt::new(runtime, None)
-            .unwrap()
-            .with_ingest(Arc::clone(&hub), None),
-    );
+    let wt: Arc<dyn WtHandler> = Arc::new(MoqWt::new(runtime, None).unwrap().with_ingest(
+        Arc::clone(&hub),
+        grants.clone().map(|g| {
+            let shared: multiview_control::moq_publish::SharedPublishGrants = g;
+            shared
+        }),
+    ));
     let socket = std::net::UdpSocket::bind("[::1]:0").unwrap();
     let socket = noq::Runtime::wrap_udp_socket(&noq::TokioRuntime, socket).unwrap();
     let (_signal, watch) = tokio::sync::watch::channel(false);
@@ -116,7 +133,14 @@ async fn door_with(limits: IngestLimits, protocol: &'static str, sources: &[(&st
             .map(|(id, token)| ((*id).to_owned(), (*token).to_owned()))
             .collect(),
     );
-    let router = support::harness_with(|state| state.with_moq_ingest(wiring)).router;
+    let router = support::harness_with(|state| {
+        let state = state.with_moq_ingest(wiring);
+        match grants {
+            Some(grants) => state.with_account_grants(grants),
+            None => state,
+        }
+    })
+    .router;
     Door {
         _endpoint: endpoint,
         hub,
@@ -1681,4 +1705,215 @@ async fn a_flooding_session_costs_another_nothing() {
         "healthy video lost nothing"
     );
     drop(open);
+}
+
+// ---- Account sessions (Android connect): the engine's own store. ----
+
+const ENGINE: &str = "mch_moq_engine";
+
+fn account_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[11; 32])
+}
+
+fn account_store() -> Arc<AccountGrants> {
+    Arc::new(AccountGrants::new(GrantTrust {
+        issuer: DEFAULT_ISSUER.into(),
+        engine_id: ENGINE.into(),
+        keys: HashMap::from([("k1".to_owned(), account_key().verifying_key())]),
+    }))
+}
+
+/// A signed grant for `obj` with `ops`, redeemed into a session; returns
+/// (session id, session token).
+fn account_session(grants: &AccountGrants, obj: &str, ops: &[&str], jti: &str) -> (String, String) {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let body = serde_json::json!({
+        "iss": DEFAULT_ISSUER, "aud": format!("conspect-engine:{ENGINE}"),
+        "sub": "usr_1", "org": "org_1", "ins": "ins_1", "eng": ENGINE,
+        "obj": obj, "ops": ops, "jti": jti,
+        "iat": now, "exp": now + 60, "sxp": now + 3600,
+    });
+    let h = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&serde_json::json!({"alg":"EdDSA","kid":"k1","typ":GRANT_TYP})).unwrap(),
+    );
+    let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap());
+    let input = format!("{h}.{p}");
+    let sig = account_key().sign(input.as_bytes());
+    let grant = format!(
+        "{GRANT_PREFIX}{input}.{}",
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    );
+    let opened = grants.redeem(&grant, std::time::SystemTime::now()).unwrap();
+    (opened.session_id, opened.session_token)
+}
+
+fn connected(grants: &AccountGrants, session_id: &str) -> bool {
+    grants
+        .sessions()
+        .iter()
+        .find(|s| s.session_id == session_id)
+        .is_some_and(|s| s.connected)
+}
+
+/// The account sessions are the `MoQ` ingest's account seam (lead: the
+/// PublishGrants adapter, as source tally): a `ces1.` session leases only
+/// its own object, its CONNECT binds a named, probed `MoQ` leg, a revoke
+/// ends the live publish with its own close code, and a later lease with
+/// the same token is answered 410 with the exact end-reason slug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_session_publishes_its_own_object_and_a_revoke_ends_it_live() {
+    for protocol in PROTOCOLS {
+        let grants = account_store();
+        let door = door_full(
+            DEFAULT_LIMITS,
+            protocol,
+            &[(SOURCE, TOKEN), ("studio", "studio-token-0123456789")],
+            Some(Arc::clone(&grants)),
+        )
+        .await;
+        let (session, token) = account_session(
+            &grants,
+            SOURCE,
+            &["publish_camera", "publish_mic"],
+            &format!("grt_{protocol}"),
+        );
+        // Another object: refused, nothing minted.
+        let (status, _) = call(
+            &door.router,
+            "POST",
+            "/api/v1/sources/studio/moq-publish",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{protocol}: BOLA");
+        let lease = lease_for(&door, SOURCE, &token).await;
+        assert!(!connected(&grants, &session), "no leg before the CONNECT");
+        let publisher = publish(
+            &door,
+            lease["url"].as_str().unwrap(),
+            SOURCE,
+            &catalog_json(VIDEO_720, ""),
+        )
+        .await
+        .unwrap();
+        let _ = take_publisher(&door.hub).await;
+        assert!(
+            connected(&grants, &session),
+            "{protocol}: the MoQ leg is bound"
+        );
+
+        // The member is removed: the live publish ends now, with 423.
+        assert_eq!(
+            grants
+                .revoke_grants(
+                    &[Revoke {
+                        grant_id: format!("grt_{protocol}"),
+                        reason: AccountEnd::MemberRemoved,
+                    }],
+                    std::time::SystemTime::now(),
+                )
+                .map(|o| o.ended),
+            Ok(1)
+        );
+        assert_eq!(
+            closed_code(&publisher).await,
+            Some(close_code::MEMBER_REMOVED),
+            "{protocol}"
+        );
+        assert_eq!(
+            state_of(&door.hub, lease["lease_id"].as_str().unwrap()).end_reason,
+            Some(EndReason::MemberRemoved)
+        );
+        // The same token later: 410 with the exact slug, never a retry loop.
+        let (status, body) = call(
+            &door.router,
+            "POST",
+            &format!("/api/v1/sources/{SOURCE}/moq-publish"),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{protocol}: {body}");
+        assert!(
+            body["type"].as_str().unwrap().ends_with("/member-removed"),
+            "{protocol}: {body}"
+        );
+    }
+}
+
+/// A `MoQ` leg that goes away on its own (the phone's network) is dropped
+/// by the sweep exactly once without ending the session: the redial grace
+/// starts and the same token leases and publishes again. The publisher's
+/// own DELETE drops exactly its leg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_moq_leg_detaches_once_and_the_session_redials() {
+    let grants = account_store();
+    let door = door_full(
+        DEFAULT_LIMITS,
+        "moq-transport-16",
+        &[(SOURCE, TOKEN)],
+        Some(Arc::clone(&grants)),
+    )
+    .await;
+    let (session, token) = account_session(&grants, SOURCE, &["publish_camera"], "grt_leg");
+    let first = lease_for(&door, SOURCE, &token).await;
+    let publisher = publish(
+        &door,
+        first["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, ""),
+    )
+    .await
+    .unwrap();
+    let _ = take_publisher(&door.hub).await;
+    assert!(connected(&grants, &session));
+    // The network goes: the transport closes, the hub ends the leg.
+    drop(publisher);
+    let lease_id = first["lease_id"].as_str().unwrap().to_owned();
+    wait_until("the hub ends the leg", || {
+        state_of(&door.hub, &lease_id).state == LeaseState::Ended
+    })
+    .await;
+    assert_eq!(
+        grants.sweep(std::time::SystemTime::now()),
+        0,
+        "the session lives"
+    );
+    assert!(!connected(&grants, &session), "the dead leg is dropped");
+    // Redial with the same session token.
+    let second = lease_for(&door, SOURCE, &token).await;
+    let again = publish(
+        &door,
+        second["url"].as_str().unwrap(),
+        SOURCE,
+        &catalog_json(VIDEO_720, ""),
+    )
+    .await
+    .unwrap();
+    let _ = take_publisher(&door.hub).await;
+    assert!(connected(&grants, &session), "the redial binds a new leg");
+    // The publisher's own stop: exactly this leg is dropped, the session
+    // lives on (its redial grace runs).
+    let (status, _) = call(
+        &door.router,
+        "DELETE",
+        &format!(
+            "/api/v1/sources/{SOURCE}/moq-publish/{}?generation={}",
+            second["lease_id"].as_str().unwrap(),
+            second["generation"].as_u64().unwrap()
+        ),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!connected(&grants, &session), "the stopped leg is dropped");
+    assert!(closed_code(&again)
+        .await
+        .is_none_or(|c| c != close_code::REVOKED));
+    assert!(grants.sessions().iter().any(|s| s.session_id == session));
 }
