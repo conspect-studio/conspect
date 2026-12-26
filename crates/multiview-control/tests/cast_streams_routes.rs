@@ -228,6 +228,9 @@ struct FakeRouting {
     refuse: Mutex<Option<String>>,
     /// How takes behave while the feed has no routed picture (#745).
     slow: Mutex<Option<SlowFeed>>,
+    /// Run inside each cast take to a feed, before its outcome, with how many
+    /// there were: what happens "meanwhile" needs no delays.
+    on_cast_take: CastTakeHook,
     /// Outcomes do not say which feed they are about.
     feedless: std::sync::atomic::AtomicBool,
     /// The engine publishes no readback.
@@ -253,6 +256,8 @@ struct SlowFeed {
     /// When the feed has a picture (`None`: never).
     fresh_at: Option<std::time::Instant>,
 }
+
+type CastTakeHook = Mutex<Option<Box<dyn Fn(&FakeRouting, usize) + Send + Sync>>>;
 
 type SubtitleHook = Mutex<Option<Box<dyn Fn() + Send + Sync>>>;
 
@@ -282,6 +287,7 @@ impl FakeRouting {
             takes: Mutex::new(Vec::new()),
             refuse: Mutex::new(None),
             slow: Mutex::new(None),
+            on_cast_take: Mutex::new(None),
             feedless: std::sync::atomic::AtomicBool::new(false),
             blind: std::sync::atomic::AtomicBool::new(false),
             no_encoder: Mutex::new(false),
@@ -295,9 +301,28 @@ impl FakeRouting {
     fn takes(&self) -> Vec<OutputTakeRequest> {
         self.takes.lock().unwrap().clone()
     }
+    /// Takes from now on are to a [`SlowFeed`].
+    fn slow_feed(&self, hold: Duration, fresh_after: Option<Duration>) {
+        *self.slow.lock().unwrap() = Some(SlowFeed {
+            hold,
+            fresh_at: fresh_after.map(|d| std::time::Instant::now() + d),
+        });
+    }
+    /// What cast-1 shows, and the bus a take in progress moves it to.
+    fn show(&self, bus: &str, pending: Option<&str>) {
+        let mut live = self.live.lock().unwrap();
+        let output = live.outputs.get_mut("cast-1").unwrap();
+        bus.clone_into(&mut output.bus);
+        output.pending = pending.map(|bus| (bus.to_owned(), 0));
+    }
     fn bus(&self, id: &str) -> String {
         self.live.lock().unwrap().outputs[id].bus.clone()
     }
+}
+
+/// A take of the cast API to a feed (not its take back to Program).
+fn is_cast_feed_take(take: &OutputTakeRequest) -> bool {
+    take.operation_id.starts_with("cast:") && take.video != Some(RoutedFeed::Program)
 }
 
 impl OutputRouting for FakeRouting {
@@ -324,6 +349,13 @@ impl OutputRouting for FakeRouting {
     }
     fn try_take(&self, take: OutputTakeRequest) -> Result<(), TakeSubmitError> {
         self.takes.lock().unwrap().push(take.clone());
+        if is_cast_feed_take(&take) {
+            let takes = self.takes();
+            let count = takes.iter().filter(|t| is_cast_feed_take(t)).count();
+            if let Some(hook) = self.on_cast_take.lock().unwrap().as_ref() {
+                hook(self, count);
+            }
+        }
         let slow = *self.slow.lock().unwrap();
         if let Some(slow) = slow.filter(|_| take.video != Some(RoutedFeed::Program)) {
             let now = std::time::Instant::now();
@@ -944,12 +976,14 @@ async fn refusals_pass_through_and_release_the_stream() {
     assert_eq!(doc["detail"], "the cast directory is not writable");
 }
 
-fn slow_feed(rig: &Rig, hold: Duration, fresh_after: Option<Duration>) {
-    *rig.routing.slow.lock().unwrap() = Some(SlowFeed {
-        hold,
-        fresh_at: fresh_after.map(|d| std::time::Instant::now() + d),
-    });
+/// [`FakeRouting::slow_feed`] for a feed that never gets a picture.
+fn slow_feed(rig: &Rig, hold: Duration) {
+    rig.routing.slow_feed(hold, None);
 }
+
+/// Far longer than a stalled test runner delays a refusal: the wait for the
+/// feed is not over before what the test is about has happened.
+const ROOM: Duration = Duration::from_secs(10);
 
 /// Let the linger of an output without streams pass: the first sweep sees it
 /// empty, the second ends it.
@@ -968,12 +1002,14 @@ fn taken_back(rig: &Rig) -> usize {
         .count()
 }
 
-/// What cast-1 shows, and the bus a take in progress moves it to.
+/// [`FakeRouting::show`].
 fn show(rig: &Rig, bus: &str, pending: Option<&str>) {
-    let mut live = rig.routing.live.lock().unwrap();
-    let output = live.outputs.get_mut("cast-1").unwrap();
-    bus.clone_into(&mut output.bus);
-    output.pending = pending.map(|bus| (bus.to_owned(), 0));
+    rig.routing.show(bus, pending);
+}
+
+/// Run `hook` inside each cast take to a feed ([`FakeRouting::on_cast_take`]).
+fn on_cast_take(rig: &Rig, hook: impl Fn(&FakeRouting, usize) + Send + Sync + 'static) {
+    *rig.routing.on_cast_take.lock().unwrap() = Some(Box::new(hook));
 }
 
 /// Someone else takes cast-1 to `secret-cam` on the routing page.
@@ -1010,7 +1046,9 @@ fn assert_nothing_left(rig: &Rig) {
 #[tokio::test]
 async fn a_foreign_take_during_the_wait_is_never_taken_back() {
     let rig = rig();
-    slow_feed(&rig, Duration::from_millis(100), None);
+    rig.state.cast_streams.set_feed_wait(ROOM);
+    // Theirs has 1 s to land before our first take is refused.
+    slow_feed(&rig, Duration::from_secs(1));
     let other = async {
         while rig.routing.takes().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1026,11 +1064,59 @@ async fn a_foreign_take_during_the_wait_is_never_taken_back() {
     assert_eq!(rig.routing.bus("cast-1"), "src:secret-cam");
 }
 
+/// #1124: someone else's take that lands when the wait has already run out is
+/// the reason to give, not the missing picture. Our own refused take that the
+/// readback still shows as pending is not someone else's.
+#[tokio::test]
+async fn a_foreign_take_at_the_end_of_the_wait_is_superseded() {
+    for (bus, pending, reason) in [
+        ("src:secret-cam", None, "superseded"),
+        ("program", Some("src:secret-cam"), "superseded"),
+        ("program", Some("src:a"), "refused-feed-not-fresh"),
+    ] {
+        let rig = rig();
+        // No wait at all: it has run out whenever the refusal arrives.
+        rig.state.cast_streams.set_feed_wait(Duration::ZERO);
+        *rig.routing.refuse.lock().unwrap() = Some("refused:feed-not-fresh".to_owned());
+        on_cast_take(&rig, move |routing, _| routing.show(bus, pending));
+        let (status, doc) = create(&rig, OPERATOR_TOKEN, source_a()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+        assert_eq!(doc["type"], format!("/problems/{reason}"), "{pending:?}");
+        assert_eq!(rig.routing.takes().len(), 1, "{pending:?}");
+        if reason == "superseded" {
+            end_linger(&rig);
+            assert_eq!(taken_back(&rig), 0, "{pending:?}");
+            assert_eq!(rig.routing.bus("cast-1"), bus);
+        }
+    }
+}
+
+/// The same when the time runs out on a later take that never answers.
+#[tokio::test]
+async fn a_foreign_take_during_a_take_without_an_answer_is_superseded() {
+    let rig = rig();
+    rig.state.cast_streams.set_feed_wait(Duration::from_secs(5));
+    *rig.routing.refuse.lock().unwrap() = Some("refused:feed-not-fresh".to_owned());
+    on_cast_take(&rig, |routing, count| {
+        if count == 2 {
+            routing.show("src:secret-cam", None);
+            routing.slow_feed(Duration::from_secs(60), None);
+        }
+    });
+    let (status, doc) = create(&rig, OPERATOR_TOKEN, source_a()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+    assert_eq!(doc["type"], "/problems/superseded");
+    assert_eq!(rig.routing.takes().len(), 2);
+    end_linger(&rig);
+    assert_eq!(taken_back(&rig), 0);
+    assert_eq!(rig.routing.bus("cast-1"), "src:secret-cam");
+}
+
 /// The same for a take during the linger after a refused start.
 #[tokio::test]
 async fn a_foreign_take_after_a_refusal_is_never_taken_back() {
     let rig = rig();
-    slow_feed(&rig, Duration::from_millis(100), None);
+    slow_feed(&rig, Duration::from_millis(100));
     let (status, _) = create(&rig, OPERATOR_TOKEN, source_a()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     foreign_take(&rig).await;
@@ -1081,7 +1167,8 @@ async fn same_feed_take(feedless: bool) {
 #[tokio::test]
 async fn a_foreign_take_of_the_awaited_feed_is_shared_not_owned() {
     let rig = rig();
-    slow_feed(&rig, Duration::from_millis(100), None);
+    rig.state.cast_streams.set_feed_wait(ROOM);
+    slow_feed(&rig, Duration::from_millis(100));
     let mut events = rig.state.engine.subscribe();
     let other = async {
         // Our first take is refused: theirs lands before our next one.
@@ -1098,9 +1185,13 @@ async fn a_foreign_take_of_the_awaited_feed_is_shared_not_owned() {
             .await
             .expect("the first take is refused");
         *rig.routing.slow.lock().unwrap() = None;
+        // On the output at once, before the start runs again (`biased` polls
+        // this first); their take through the API then settles.
+        show(&rig, "src:a", None);
         take_settled(&rig, "awaited", serde_json::json!({"source": "a"})).await;
     };
-    let ((status, doc), ()) = tokio::join!(create(&rig, OPERATOR_TOKEN, source_a()), other);
+    let start = create(&rig, OPERATOR_TOKEN, source_a());
+    let ((), (status, doc)) = tokio::join!(biased; other, start);
     assert_eq!(status, StatusCode::CREATED, "{doc}");
     let takes = rig.routing.takes();
     let ours = takes.iter().filter(|t| t.operation_id.starts_with("cast:"));
@@ -1177,12 +1268,13 @@ async fn a_new_cast_does_not_inherit_the_old_feeds() {
 async fn a_grant_lost_during_the_wait_stops_the_takes() {
     for lost in ["a", "output-0", "key"] {
         let rig = rig();
-        slow_feed(&rig, Duration::from_millis(100), None);
-        let revoke = async {
-            while rig.routing.takes().is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        rig.state.cast_streams.set_feed_wait(ROOM);
+        slow_feed(&rig, Duration::from_millis(100));
+        let keys = Arc::clone(&rig.state.api_keys);
+        on_cast_take(&rig, move |_, count| {
+            if count > 1 {
+                return;
             }
-            let keys = &rig.state.api_keys;
             if lost == "key" {
                 assert!(keys.revoke("cs-scoped"));
             } else {
@@ -1192,8 +1284,8 @@ async fn a_grant_lost_during_the_wait_stops_the_takes() {
                     Some(left.into_iter().filter(|id| id != lost).collect());
                 assert!(keys.set_principal("cs-scoped", principal));
             }
-        };
-        let ((status, doc), ()) = tokio::join!(create(&rig, SCOPED, source_a()), revoke);
+        });
+        let (status, doc) = create(&rig, SCOPED, source_a()).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{lost}: {doc}");
         assert_eq!(doc["type"], "/problems/forbidden");
         assert_eq!(rig.routing.takes().len(), 1, "{lost}: no further take");
@@ -1259,11 +1351,14 @@ async fn the_feed_of_a_revoked_stream_is_taken_back() {
 #[tokio::test]
 async fn a_feed_fresh_only_after_the_prime_deadline_starts() {
     let rig = rig();
-    slow_feed(
-        &rig,
-        Duration::from_millis(100),
-        Some(Duration::from_millis(250)),
-    );
+    rig.state.cast_streams.set_feed_wait(ROOM);
+    slow_feed(&rig, Duration::from_millis(100));
+    // The first take is refused; the picture comes while the second is held.
+    on_cast_take(&rig, |routing, count| {
+        if count == 2 {
+            routing.slow_feed(Duration::from_secs(60), Some(Duration::from_millis(50)));
+        }
+    });
     let (status, doc) = create(
         &rig,
         OPERATOR_TOKEN,
@@ -1286,7 +1381,7 @@ async fn a_feed_that_never_becomes_fresh_fails_within_the_limit() {
     use multiview_control::cast_streams::lifecycle::FEED_WAIT;
     let rig = rig();
     rig.state.cast_streams.set_feed_wait(FEED_WAIT);
-    slow_feed(&rig, Duration::from_millis(1_700), None);
+    slow_feed(&rig, Duration::from_millis(1_700));
     let started = std::time::Instant::now();
     let (status, doc) = create(
         &rig,
@@ -1309,21 +1404,17 @@ async fn a_feed_that_never_becomes_fresh_fails_within_the_limit() {
 #[tokio::test]
 async fn the_limit_during_a_later_take_still_says_no_picture() {
     let rig = rig();
-    slow_feed(&rig, Duration::from_millis(100), None);
-    // One take is refused at 0.1 s, long before the 1 s wait ends also on a
-    // loaded machine; the next is held past the 3 s limit.
-    let hold = async {
-        while rig.routing.takes().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    // One take is refused at 0.1 s, long before the 2 s wait ends also on a
+    // loaded machine; the engine still works on the next one at the 4 s limit.
+    rig.state.cast_streams.set_feed_wait(Duration::from_secs(2));
+    slow_feed(&rig, Duration::from_millis(100));
+    on_cast_take(&rig, |routing, count| {
+        if count == 2 {
+            routing.show("program", Some("src:a"));
+            routing.slow_feed(Duration::from_secs(60), None);
         }
-        slow_feed(&rig, Duration::from_secs(60), None);
-    };
-    let start = create(
-        &rig,
-        OPERATOR_TOKEN,
-        serde_json::json!({"feed": {"source": "a"}}),
-    );
-    let ((status, doc), ()) = tokio::join!(start, hold);
+    });
+    let (status, doc) = create(&rig, OPERATOR_TOKEN, source_a()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{doc}");
     assert_eq!(doc["type"], "/problems/refused-feed-not-fresh");
     assert_eq!(rig.routing.takes().len(), 2);
@@ -1370,26 +1461,12 @@ async fn other_refusals_are_not_retried() {
 #[tokio::test]
 async fn a_retry_never_overrides_another_take() {
     let rig = rig();
-    slow_feed(&rig, Duration::from_millis(100), None);
-    let other = async {
-        while rig.routing.takes().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        rig.routing
-            .live
-            .lock()
-            .unwrap()
-            .outputs
-            .get_mut("cast-1")
-            .unwrap()
-            .pending = Some(("src:secret-cam".to_owned(), 0));
-    };
-    let start = create(
-        &rig,
-        OPERATOR_TOKEN,
-        serde_json::json!({"feed": {"source": "a"}}),
-    );
-    let ((status, doc), ()) = tokio::join!(start, other);
+    rig.state.cast_streams.set_feed_wait(ROOM);
+    slow_feed(&rig, Duration::from_millis(100));
+    on_cast_take(&rig, |routing, _| {
+        routing.show("program", Some("src:secret-cam"));
+    });
+    let (status, doc) = create(&rig, OPERATOR_TOKEN, source_a()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{doc}");
     assert_eq!(doc["type"], "/problems/superseded");
     assert_eq!(rig.routing.takes().len(), 1);
@@ -1399,17 +1476,20 @@ async fn a_retry_never_overrides_another_take() {
 #[tokio::test]
 async fn a_cancelled_start_leaves_no_claim() {
     let rig = rig();
-    slow_feed(&rig, Duration::from_secs(60), None);
-    let cancelled = tokio::time::timeout(
-        Duration::from_millis(200),
-        create(
-            &rig,
-            OPERATOR_TOKEN,
-            serde_json::json!({"feed": {"source": "a"}}),
-        ),
-    )
-    .await;
-    assert!(cancelled.is_err(), "still waiting when it was dropped");
+    slow_feed(&rig, Duration::from_secs(60));
+    // Dropped once its take is sent, however long it takes to get there.
+    let taken = async {
+        while rig.routing.takes().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        (status, doc) = create(&rig, OPERATOR_TOKEN, source_a()) => {
+            panic!("not waiting any more when it was dropped: {status} {doc}");
+        }
+        () = taken => {}
+    }
     assert_eq!(rig.routing.takes().len(), 1);
     assert_nothing_left(&rig);
 }
@@ -1419,7 +1499,7 @@ async fn a_cancelled_start_leaves_no_claim() {
 async fn a_disconnected_client_leaves_no_claim() {
     use tokio::io::AsyncWriteExt;
     let rig = rig();
-    slow_feed(&rig, Duration::from_secs(60), None);
+    slow_feed(&rig, Duration::from_secs(60));
     let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -1490,7 +1570,7 @@ fn a_refused_start_is_logged_once() {
         .unwrap();
     runtime.block_on(async {
         let rig = rig();
-        slow_feed(&rig, Duration::from_millis(100), None);
+        slow_feed(&rig, Duration::from_millis(100));
         for source in ["a", "https://example.test/x.m3u8?key=canary-745"] {
             let (status, _) = create(
                 &rig,
