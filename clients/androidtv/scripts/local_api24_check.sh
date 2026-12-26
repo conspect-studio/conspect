@@ -2,6 +2,9 @@
 # Local NewApi check (not lint): compile main live/iso/account sources against the API 24 SDK android.jar and
 # against the full API; references that resolve only in the full API need an SDK_INT guard (or @RequiresApi) in the
 # 15 lines before the use. Prints every unguarded one; exit 1 if any.
+# Any error in the full-API compile is a plain compile error (same kotlinc 2.4.20 and defaults as the Gradle build,
+# which sets no extra Kotlin flags): printed and exit 1 (lead, run 51993534014: three such errors in GlFanOut.kt were
+# in this log and were dropped because they were not API differences).
 set -uo pipefail
 S=${ANDROID_SHIP_SCRATCH:?local tool dir with kotlinc, cp/*.jar, android-24-sdk.jar (platform-24 android.jar)}
 export JAVA_HOME=${JAVA_HOME:?}
@@ -19,6 +22,9 @@ def errs(p):
         out.setdefault((m.group(1), int(m.group(2))), m.group(3))
     return out
 low, high = errs('/tmp/apiL.log'), errs('/tmp/apiH.log')
+plain = [f'{f.split("/src/")[-1]}:{line}: {msg}' for (f, line), msg in sorted(high.items())]
+if not any(True for _ in re.finditer(r'\S', open('/tmp/apiH.log').read())) and not __import__('os').path.isdir('/tmp/apiH'):
+    plain.append('full-API compile produced no output')
 bad = []
 for (f, line), msg in sorted(low.items()):
     if (f, line) in high or 'cannot infer' in msg:
@@ -37,7 +43,9 @@ for (f, line), msg in sorted(low.items()):
     if msg.startswith("unresolved reference 'it'") or msg.startswith("unresolved reference 'reason'"):
         continue  # knock-on of an unresolved call on the same guarded block
     bad.append(f'{f.split("/src/")[-1]}:{line}: {msg}')
+print(f'compile: {len(plain)} error(s) against the full API')
+for b in plain: print('  ' + b)
 print(f'api24: {len(low)} lines differ from full API, {len(bad)} without an SDK_INT guard')
 for b in bad: print('  ' + b)
-sys.exit(1 if bad else 0)
+sys.exit(1 if bad or plain else 0)
 PY

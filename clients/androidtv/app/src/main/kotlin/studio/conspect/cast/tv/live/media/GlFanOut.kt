@@ -35,7 +35,7 @@ import java.nio.ByteOrder
  * - Teardown order per stream: the render thread ends, its EGL surface and context are destroyed on that thread, and
  *   only then is the caller told it may release the codec ([addStream]'s onReleased).
  */
-class GlFanOut private constructor(
+internal class GlFanOut private constructor(
     private val display: EGLDisplay,
     private val config: EGLConfig,
     private val root: EGLContext,
@@ -215,7 +215,7 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
      * size ([width] x [height]): a larger ISO than the session's camera size needs the session reconfigured first.
      */
     fun addPool(pool: SlotPool, done: (Boolean) -> Unit) {
-        if (pool.name in pools) { done(false); return }
+        if (pools.containsKey(pool.name)) { done(false); return }
         Thread({
             val p = Pool(pool)
             val ctx = EGL14.eglCreateContext(display, config, root, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
