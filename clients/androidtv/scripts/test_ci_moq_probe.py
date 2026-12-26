@@ -8,9 +8,36 @@ import ci_moq_probe as mp
 
 
 
-# A device's minimal `uiautomator dump /dev/tty` answer (the fakes used to return nothing, which a device never does
-# when the window is idle; run 775f24d0 made an empty dump a failure).
+# A minimal UI tree as uiautomator writes it to a file.
 TREE = '<?xml version=\'1.0\' ?><hierarchy rotation="0"><node text="" content-desc="" bounds="[0,0][1080,2400]"/></hierarchy>'
+
+
+class FakeUi:
+    """`uiautomator dump` as a device under `adb shell` without a terminal really answers (lead, run 51926574209):
+    `dump /dev/tty` prints only "UI hierchary dumped to: /dev/tty" (the XML goes to a terminal that is not there);
+    `dump <file>` writes the tree to that file, read back with `cat`; `rm -f` removes it. [tree] is the screen now,
+    or an error line such as "ERROR: could not get idle state." (then no file is written)."""
+
+    def __init__(self, tree=TREE):
+        self.tree = tree
+        self.files = {}
+
+    def __call__(self, a):
+        """The shell output for [a] (the arguments after `shell`), or None when [a] is not a UI-dump command."""
+        if a[:2] == ('rm', '-f'):
+            for f in a[2:]:
+                self.files.pop(f, None)
+            return ''
+        if a[:2] == ('uiautomator', 'dump'):
+            target = a[2] if len(a) > 2 else '/sdcard/window_dump.xml'
+            if self.tree.startswith('ERROR'):
+                return self.tree + '\n'
+            if target != '/dev/tty':
+                self.files[target] = self.tree
+            return f'UI hierchary dumped to: {target}\n'
+        if a[0] == 'cat' and len(a) > 1 and a[1].endswith('.xml'):
+            return self.files.get(a[1], f'cat: {a[1]}: No such file or directory\n')
+        return None
 
 class SummaryTest(unittest.TestCase):
     LINE = ('PUBLISH-SUMMARY result=PASS video_frames=240 idr=8 idr_with_sps=8 audio_frames=375 aac_frames=375 '
@@ -689,26 +716,58 @@ class ScreenStateTest(unittest.TestCase):
                 return f'  topResumedActivity=ActivityRecord{{2 u0 {resumed} t9}}\n' if resumed else ''
             if a[0] == 'pidof':
                 return pid
-            if a[0] == 'uiautomator':
-                return TREE
-            return ''
+            ui = self.ui(a)
+            return '' if ui is None else ui
         return run
 
+    def setUp(self):
+        self.ui = FakeUi()
+
     def test_no_ui_dump_fails_and_is_never_read_as_no_crash(self):
-        # Lead (run 775f24d0): every dump was empty, so the crash check saw no dialog words either.
+        # Lead (run 51926574209): every dump held only the tty line, so the crash check never saw a tree. A failed
+        # dump is named for what it was, and the previous screen's file can never stand in for it.
         base = self.sh(self.LIVE, self.LIVE, '4242')
-        for out in ('ERROR: could not get idle state.\n', ''):
-            r = mp.screen_state(lambda *a, t=30: out if a[0] == 'uiautomator' else base(*a, t=t), self.LIVE, '4242')
-            self.assertEqual('FAILED', r['state'])
-            self.assertTrue(r['why'][0].startswith('no UI dump'), r['why'])
-            self.assertEqual(out, r['ui_raw'])
+        self.ui.files[mp.UI_DUMP_PATH] = TREE          # the previous screen's tree, still on the device
+        self.ui.tree = 'ERROR: could not get idle state.'
+        r = mp.screen_state(base, self.LIVE, '4242')
+        self.assertEqual('FAILED', r['state'])
+        self.assertEqual(['no UI dump: could not get idle state (the window kept changing)'], r['why'])
+        self.assertEqual('', mp.ui_tree(r['ui_raw']))
+
+    def test_the_tty_dump_the_harness_used_returns_no_tree(self):
+        # The old call, against the device's real answer: only the message line. Caught here, not on the emulator.
+        self.assertEqual('UI hierchary dumped to: /dev/tty\n', self.ui(('uiautomator', 'dump', '/dev/tty')))
+        self.assertEqual('', mp.ui_tree(self.ui(('uiautomator', 'dump', '/dev/tty'))))
+        self.assertTrue(mp.ui_tree(mp.ui_dump(lambda *a, t=30: self.ui(a))))
+
+    def test_an_empty_dump_file_is_named(self):
+        sh = lambda *a, t=30: '' if a[0] == 'cat' else self.ui(a)
+        self.assertEqual('the dump file was empty', mp.ui_dump_failure(mp.ui_dump(sh)))
+
+    def test_a_real_keeps_stopping_tree_is_a_crash(self):
+        # A tree in the shape uiautomator writes for Android 15's "keeps stopping" dialog (package android, the
+        # alertTitle text and the two buttons), over the live screen; the focus line names our activity.
+        self.ui.tree = (
+            "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">"
+            '<node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="android" content-desc="" '
+            'checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" '
+            'scrollable="false" long-clickable="false" password="false" selected="false" bounds="[63,1014][1017,1386]">'
+            '<node index="0" text="Conspect keeps stopping" resource-id="android:id/alertTitle" class="android.widget.TextView" '
+            'package="android" content-desc="" bounds="[126,1077][954,1149]" />'
+            '<node index="1" text="App info" resource-id="android:id/aerr_app_info" class="android.widget.Button" '
+            'package="android" content-desc="" bounds="[63,1191][1017,1288]" />'
+            '<node index="2" text="Close app" resource-id="android:id/aerr_close" class="android.widget.Button" '
+            'package="android" content-desc="" bounds="[63,1288][1017,1386]" />'
+            '</node></hierarchy>')
+        r = mp.screen_state(self.sh(self.LIVE, self.LIVE, '4242'), self.LIVE, '4242')
+        self.assertEqual(['crash or ANR dialog has focus'], r['why'])
+        self.assertEqual(4, r['ui_nodes'])
 
     def test_controls_missing_from_the_accessibility_tree_are_named(self):
         tree = '<hierarchy><node content-desc="Record ISO"/><node content-desc="Hold to stop live"/></hierarchy>'
         self.assertEqual(["control 'Switch' is not in the accessibility tree"],
                          mp.spoken_controls(tree, ['Record ISO', 'Hold to stop live', 'Switch']))
         self.assertEqual('', mp.ui_tree('ERROR: could not get idle state.'))
-        self.assertTrue(mp.ui_tree('UI hierchary dumped to: /dev/tty' + TREE).endswith('</hierarchy>'))
 
     def test_the_live_screen_with_its_pid_is_ok(self):
         r = mp.screen_state(self.sh(self.LIVE, self.LIVE, '4242\n'), self.LIVE, '4242')
@@ -735,9 +794,9 @@ class ScreenStateTest(unittest.TestCase):
         # Run 51890651300: no crash words in the focus line, the live screen resumed, the same pid; the dialog's text.
         base = self.sh(self.LIVE, self.LIVE, '4242')
 
+        self.ui.tree = '<hierarchy><node text="Conspect keeps stopping" class="android.widget.TextView"/></hierarchy>'
+
         def run(*a, t=30):
-            if a[0] == 'uiautomator':
-                return '<hierarchy><node text="Conspect keeps stopping" class="android.widget.TextView"/></hierarchy>'
             return base(*a, t=t)
         r = mp.screen_state(run, self.LIVE, '4242')
         self.assertEqual(['crash or ANR dialog has focus'], r['why'])
@@ -809,6 +868,7 @@ class ScreenSaysTest(unittest.TestCase):
 class OpenEveryScreenTest(unittest.TestCase):
     def dev(self, crash_on=None):
         state = {'screen': None, 'pid': '100', 'acks': ''}
+        ui = FakeUi()
 
         class Dev:
             def raw(self, *a, timeout=30):
@@ -828,8 +888,8 @@ class OpenEveryScreenTest(unittest.TestCase):
                     out = '' if state['screen'] == crash_on else f'topResumedActivity=ActivityRecord{{1 u0 {act} t1}}\n'
                 elif a[:4] == ('shell', 'dumpsys', 'window', 'windows'):
                     out = 'mCurrentFocus=Window{1 u0 Application Error: x}\n' if state['screen'] == crash_on else 'mCurrentFocus=Window{1 u0 app}\n'
-                elif a[:2] == ('shell', 'uiautomator'):
-                    out = TREE
+                elif ui(a[1:]) is not None:
+                    out = ui(a[1:])
                 elif 'logcat' in a and '-d' in a and crash_on:
                     out = 'E AndroidRuntime: FATAL EXCEPTION: main\n'
                 return subprocess.CompletedProcess(a, 0, out.encode(), b'')
@@ -918,8 +978,8 @@ class FaultRoundTest(unittest.TestCase):
 
 
 class ControlsLayoutTest(unittest.TestCase):
-    """Lead (run 51904479070): landscape drew the five controls over each other and the screenshot passed. Run
-    775f24d0: uiautomator found no node on the live screen, so the app logs its own boxes."""
+    """Lead (run 51904479070): landscape drew the five controls over each other and the screenshot passed. The app
+    logs its own boxes and cut-off labels, which a UI dump cannot say."""
     LABELS = ['Record ISO', 'Mic on', 'Hold to stop live', 'Return off', 'Switch']
 
     def line(self, boxes, win=(0, 0, 2400, 1080)):
