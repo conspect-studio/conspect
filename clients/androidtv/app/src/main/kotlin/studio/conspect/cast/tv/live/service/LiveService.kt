@@ -536,6 +536,9 @@ class LiveService : Service() {
             }
             val step = governor.update(facts, SystemClock.elapsedRealtime())
             if (step != lastStep) { lastStep = step; (rig as? LiveRig)?.deviceStep(step); notifyLive() }
+            // Evidence for the emulator's battery legs (lead: the level seen, the step chosen, the warning shown).
+            val seen = DeviceLine.of(facts, step, battery.showing)
+            if (seen != lastDeviceLine) { lastDeviceLine = seen; android.util.Log.i("LiveService", seen) }
             val r = controller.mode as? LiveMode.Running
             if (r?.live == true && rig?.sending == true && !everSent) {
                 everSent = true
@@ -556,12 +559,17 @@ class LiveService : Service() {
     internal fun deviceFacts(): DeviceFacts {
         val pm = getSystemService(PowerManager::class.java)
         val thermal = if (Build.VERSION.SDK_INT >= 29) pm?.currentThermalStatus else null
-        val bm = getSystemService(android.os.BatteryManager::class.java)
-        val pct = bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
-        val charging = if (Build.VERSION.SDK_INT >= 23) bm?.isCharging == true else false
-        return DeviceFacts(thermal, if (pct in 0..100) pct else 100, charging)
+        // The sticky ACTION_BATTERY_CHANGED, what BatteryService broadcasts (lead, run 51965818828: the capacity
+        // property reads the health HAL directly, so 'dumpsys battery set level' never reached the governor, and the
+        // emulator's battery legs passed without any step or warning). Same values on a phone.
+        val b = runCatching { registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
+        val (pct, charging) = BatteryLevel.of(b?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1,
+            b?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1) ?: -1,
+            b?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0)
+        return DeviceFacts(thermal, pct, charging)
     }
 
+    private var lastDeviceLine: String? = null
     internal val currentStep: DeviceStep get() = lastStep
     /** At the lowest size and the encoder still cannot keep up: the full rate is kept and the screen says so (#1156). */
     internal val encoderOverloaded: Boolean get() = encoderLoad.overloaded

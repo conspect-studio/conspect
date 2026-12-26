@@ -1418,6 +1418,47 @@ class ReceiverSnapshotTest(unittest.TestCase):
             self.assertIn('none', mp.receiver_frame(Outside(), out, 'x', wait=lambda s: None)['receiver_frame'])
 
 
+class BatteryProofTest(unittest.TestCase):
+    """Lead (run 51965818828): the battery legs must prove, from the app's own line, the level it saw, the step it
+    chose and the warning it showed, and their withdrawal on power."""
+    EV = [dict(event='battery-12', unix_ms=1_000_000, offset_ms=100), dict(event='battery-5', unix_ms=1_020_000, offset_ms=100),
+          dict(event='battery-1', unix_ms=1_040_000, offset_ms=100), dict(event='battery-reset', unix_ms=1_060_000, offset_ms=100)]
+
+    @staticmethod
+    def line(t, pct, plugged, step, warn):
+        return f'         {t:.3f}  1 2 I LiveService: device battery={pct} plugged={plugged} thermal=0 step={step} warning={warn}\n'
+
+    def good(self):
+        return (self.line(999.0, 100, 'false', 'FULL', '-') + self.line(1001.2, 12, 'false', 'LOWER_RESOLUTION', '12')
+                + self.line(1021.1, 5, 'false', 'LOWEST_RESOLUTION', '5') + self.line(1041.3, 1, 'false', 'LOWEST_RESOLUTION', '1')
+                + self.line(1061.0, 100, 'true', 'LOWEST_RESOLUTION', '-'))
+
+    def test_the_whole_ladder_seen(self):
+        rows, bad = mp.battery_proof(self.good(), self.EV)
+        self.assertEqual([], bad)
+        self.assertEqual([1.1, 1.0, 1.2, 0.9], [r['after_s'] for r in rows])
+
+    def test_run_ab27082b_shape_fails(self):
+        # The HAL property ignored 'dumpsys battery set level': the app saw 100 % and never stepped or warned.
+        rows, bad = mp.battery_proof(self.line(999.0, 100, 'false', 'FULL', '-'), self.EV)
+        self.assertEqual(4, len(bad))  # three levels never seen, and no plugged-in line after the reset
+        self.assertIn('battery-12: the app never saw battery=12 plugged=False', bad[0])
+
+    def test_a_wrong_step_or_warning_or_audio_only_fails(self):
+        log = self.good().replace('battery=12 plugged=false thermal=0 step=LOWER_RESOLUTION warning=12',
+                                  'battery=12 plugged=false thermal=0 step=LOWER_BITRATE warning=-')
+        bad = mp.battery_proof(log, self.EV)[1]
+        self.assertIn('battery-12: step LOWER_BITRATE, at least LOWER_RESOLUTION expected', bad)
+        self.assertIn("battery-12: warning '-', '12' expected", bad)
+        log = self.good().replace('battery=1 plugged=false thermal=0 step=LOWEST_RESOLUTION', 'battery=1 plugged=false thermal=0 step=AUDIO_ONLY')
+        self.assertTrue(any('picture was taken away' in b for b in mp.battery_proof(log, self.EV)[1]))
+
+    def test_late_or_unrun_is_a_failure(self):
+        late = self.good().replace('1001.200', '1005.900')
+        self.assertTrue(any(b.startswith('battery-12: the app never saw') for b in mp.battery_proof(late, self.EV)[1]))
+        self.assertIn('battery-reset: not run, the battery logic was not checked', mp.battery_proof(self.good(), self.EV[:3])[1])
+
+
 class SwitchProofTest(unittest.TestCase):
     """Lead (#1070): Switch through the real button, live: the picture changed, back within 1 s, sound never stops,
     the sent size kept, and the app says which side and turn."""

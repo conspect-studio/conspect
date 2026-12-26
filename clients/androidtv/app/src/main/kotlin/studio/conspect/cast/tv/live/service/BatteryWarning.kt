@@ -28,3 +28,15 @@ internal class BatteryWarning {
         return level
     }
 }
+
+/**
+ * The battery broadcast's extras as (percent, on power); unknown reads as full and unplugged (pure). On power is
+ * EXTRA_PLUGGED only: 'dumpsys battery unplug' leaves EXTRA_STATUS as it was, and a full phone on its charger is
+ * not on its own battery either.
+ */
+internal object BatteryLevel {
+    fun of(level: Int, scale: Int, plugged: Int): Pair<Int, Boolean> {
+        val pct = if (level >= 0 && scale > 0) (level * 100 / scale).coerceIn(0, 100) else 100
+        return pct to (plugged != 0)
+    }
+}

@@ -66,3 +66,9 @@ internal class DeviceGovernor(private val upHoldMs: Long = 60_000) {
         return step
     }
 }
+
+/** The one line the service logs when the device facts it acts on change (pure; no ids, no names). */
+internal object DeviceLine {
+    fun of(f: DeviceFacts, step: DeviceStep, warning: Int?): String =
+        "device battery=${f.batteryPercent} plugged=${f.charging} thermal=${f.thermal ?: -1} step=$step warning=${warning ?: "-"}"
+}

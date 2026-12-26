@@ -2190,6 +2190,50 @@ def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], f
     return rows, bad
 
 
+DEVICE_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveService: device battery=(\d+) plugged=(true|false) thermal=(-?\d+) '
+                         r'step=(\w+) warning=(\S+)', re.M)
+STEPS = ('FULL', 'LOWER_BITRATE', 'LOWER_RESOLUTION', 'LOWEST_RESOLUTION', 'AUDIO_ONLY')
+# Lead (run 51965818828): what the app must have seen and done after each battery event, from its own log line.
+# (level, plugged, the least step, the warning shown). 12 % crosses 15; 5 % announces only the lowest of 10 and 5.
+BATTERY_EXPECT = {
+    'battery-12': (12, False, 'LOWER_RESOLUTION', '12'),
+    'battery-5': (5, False, 'LOWEST_RESOLUTION', '5'),
+    'battery-1': (1, False, 'LOWEST_RESOLUTION', '1'),
+    'battery-reset': (None, True, None, '-'),
+}
+BATTERY_SEEN_S = 4  # the service reads the device facts once a second
+
+
+def battery_proof(log: str, events: list[dict]) -> tuple[list[dict], list[str]]:
+    """Pure: for each battery event, the app's own 'device battery=' line within BATTERY_SEEN_S after it (device
+    clock: host time + the event's measured offset). The level it saw, power, the step it chose and the warning it
+    showed must match [BATTERY_EXPECT]; a missing line is a failure (the battery logic was not proven)."""
+    lines = [(float(m[1]), int(m[2]), m[3] == 'true', int(m[4]), m[5], m[6]) for m in DEVICE_LINE.finditer(log)]
+    rows, bad = [], []
+    for name, (level, plugged, least, warning) in BATTERY_EXPECT.items():
+        ev = next((e for e in events if e['event'] == name and e.get('unix_ms')), None)
+        if ev is None:
+            bad.append(f'{name}: not run, the battery logic was not checked')
+            continue
+        at = ev['unix_ms'] / 1000 + (ev.get('offset_ms') or 0) / 1000
+        hit = next((l for l in lines if at - 0.5 <= l[0] <= at + BATTERY_SEEN_S and (level is None or l[1] == level)
+                    and l[2] == plugged), None)
+        if hit is None:
+            bad.append(f'{name}: the app never saw battery={level if level is not None else "any"} plugged={plugged} '
+                       f'within {BATTERY_SEEN_S} s')
+            rows.append(dict(event=name, seen=None))
+            continue
+        row = dict(event=name, after_s=round(hit[0] - at, 2), battery=hit[1], plugged=hit[2], step=hit[4], warning=hit[5])
+        rows.append(row)
+        if least is not None and STEPS.index(hit[4]) < STEPS.index(least):
+            bad.append(f'{name}: step {hit[4]}, at least {least} expected')
+        if hit[4] == 'AUDIO_ONLY':
+            bad.append(f'{name}: the picture was taken away (AUDIO_ONLY); battery never does that')
+        if hit[5] != warning:
+            bad.append(f'{name}: warning {hit[5]!r}, {warning!r} expected')
+    return rows, bad
+
+
 def run_background(device, fingerprint: str, logs: Path, run_instrument=None, events=None, sleep=time.sleep,
                    receiver_text=lambda: '', receiver=None) -> dict:
     """Start the live service publishing, then drive the device through the events while it runs."""
@@ -2288,6 +2332,13 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
                  for r in verdict['path_cuts'] if r.get('same_connection') is False]
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
                                                                        if receiver is not None else [])
+    try:
+        app_log = (logs / 'logcat-background.log').read_text()
+    except OSError:
+        app_log = ''
+    verdict['battery'], battery_bad = battery_proof(app_log, done)
+    print('battery as the app saw it: ' + json.dumps(verdict['battery']), file=sys.stderr)
+    kill_bad += battery_bad
     if recv:
         verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS)
         print('full rate under heat and battery steps: ' + json.dumps(verdict['full_rate']), file=sys.stderr)
