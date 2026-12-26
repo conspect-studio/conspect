@@ -729,6 +729,20 @@ def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
     return out[:60]
 
 
+def late_tap_problems(r: dict) -> list[str]:
+    """Pure: a tap on "interrupted" after the resume window must show the live screen not live, telling the person
+    the broadcast ENDED (lead: they must not think it is still running)."""
+    bad = []
+    if r.get('tap_activity') != LIVE_ACTIVITY:
+        bad.append(f"late-tap: resumed activity is {r.get('tap_activity') or 'none'}, not the live preview")
+    says = r.get('tap_says') or {}
+    if not re.match(r'^Not live', says.get('chip', '')):
+        bad.append(f"late-tap: chip is {says.get('chip')!r}, not 'Not live'")
+    if not re.search(r'[Ee]nded', says.get('banner', '')):
+        bad.append(f"late-tap: the screen does not say the broadcast ended (banner {says.get('banner')!r})")
+    return bad
+
+
 def frame_stages(log: str) -> dict:
     """Pure, from a leg's logcat (lead, run 775f24d0: which stage of the frame path takes hand_max_ms, and is the ISO
     encoder software?): the encoders named, and per stage over the whole leg the count, mean and worst ms, from the
@@ -1219,6 +1233,9 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
     status = lab_logs(device)
     result.update(tap_resumed=sent_video(tap) > 0, tap_video=sent_video(tap),
                   intent_after_tap='present' if 'intent=present' in status else 'absent')
+    if mode == 'late-tap':
+        # Lead: the late tap opens the preview AND says the broadcast ended (not just "Not live").
+        result.update(tap_activity=resumed_activity(sh), tap_says=screen_says(device))
     op('stop')
     sleep(3)
     result['missing_acks'] = acks
@@ -1463,6 +1480,8 @@ def require_kill(rounds: dict) -> list[str]:
             bad.append(f'sigkill: tap within 5 min did not go live again ({r.get("tap_video")} video units)')
         if mode == 'late-tap' and (r.get('tap_resumed') is not False or r.get('intent_after_tap') != 'absent'):
             bad.append('late-tap: tap after 5 min must open the preview, not go live, and clear the intent')
+        if mode == 'late-tap' and r.get('killed'):
+            bad += late_tap_problems(r)
     return bad
 
 

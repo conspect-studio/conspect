@@ -108,12 +108,18 @@ internal object OutcomeNote {
         if (r == null) return null
         val ownStop = r.outcome == Outcome.STOPPED_BY_YOU && r.everSent
         if (ownStop && nowMs - r.endedAtMs !in 0..FRESH_MS) return null
+        // A late tap on "interrupted" (lead): it ended when the app was lost; say so, and that it is not live now.
+        if (r.outcome == Outcome.INTERRUPTED) {
+            val ago = ((nowMs - r.endedAtMs) / 60_000).coerceAtLeast(0)
+            return "Broadcast ended " + (if (ago < 1) "just now" else "$ago min ago") + " · the app was closed · not live now"
+        }
         if (!r.everSent) return "Didn't go live" + (r.failure?.let { " · $it" } ?: " · nothing was sent")
         val mins = ((r.endedAtMs - r.broadcastStartedAtMs) / 60_000).coerceAtLeast(0)
         val ran = if (mins < 1) "under a minute" else "$mins min"
         return when (r.outcome) {
             Outcome.STOPPED_BY_YOU -> "You stopped live after $ran"
             Outcome.ENDED_BATTERY -> "Ended: battery low, after $ran"
+            Outcome.INTERRUPTED -> "Broadcast ended · not live now"
         }
     }
 }

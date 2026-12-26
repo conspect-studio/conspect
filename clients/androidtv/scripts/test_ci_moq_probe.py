@@ -976,3 +976,17 @@ class FrameStagesTest(unittest.TestCase):
         self.assertEqual(dict(n=40, avg_ms=12.5, max_ms=90.0), r['stages']['iso_copy'])
         self.assertEqual(dict(n=2), r['stages']['iso_no_input'])
         self.assertEqual(['c2.android.avc.encoder 1280x720@30 software=true', 'c2.android.avc.encoder 640x360@30 software=true'], r['encoders'])
+
+
+class LateTapTest(unittest.TestCase):
+    """Lead: a tap on "interrupted" after 5 min opens the preview and SAYS the broadcast ended."""
+
+    def test_preview_that_says_ended_passes(self):
+        r = dict(tap_activity=mp.LIVE_ACTIVITY, tap_says=dict(chip='Not live · nothing sent',
+                 banner='Broadcast ended 6 min ago · the app was closed · not live now'))
+        self.assertEqual([], mp.late_tap_problems(r))
+
+    def test_a_silent_not_live_or_another_screen_fails(self):
+        bad = mp.late_tap_problems(dict(tap_activity=mp.LIVE_ACTIVITY, tap_says=dict(chip='Not live · nothing sent', banner='-')))
+        self.assertEqual(1, len(bad)); self.assertIn('does not say the broadcast ended', bad[0])
+        self.assertEqual(3, len(mp.late_tap_problems(dict(tap_activity='x/.Home', tap_says={}))))

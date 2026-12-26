@@ -88,6 +88,11 @@ class LiveControllerTest {
         val lfx = late.on(LiveEvent.ResumeTap(99, 1_000_000 + 6 * 60_000))
         assertTrue(LiveEffect.OpenPreview(alive) in lfx)
         assertFalse(lfx.any { it is LiveEffect.StartMedia })
+        // Lead: the person is told it ENDED (recorded from the persisted intent), not just shown "Not live".
+        assertTrue(LiveEffect.RecordInterrupted(alive) in lfx)
+        val note = OutcomeNote.text(OutcomeRecord(Outcome.INTERRUPTED, alive.startedAtMs, alive.aliveAtMs, everSent = true),
+            alive.aliveAtMs + 6 * 60_000)
+        assertEquals("Broadcast ended 6 min ago · the app was closed · not live now", note)
         // Android's own Stop / force-stop is the user's stop.
         val d = LiveController()
         val stopped = d.on(LiveEvent.Restored(intent, ExitKind.USER_REQUESTED))

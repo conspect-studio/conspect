@@ -352,6 +352,11 @@ class LiveService : Service() {
             }
             // Opened by the activity that handled the tap; the service has nothing to start.
             is LiveEffect.OpenPreview -> {}
+            is LiveEffect.RecordInterrupted -> {
+                OutcomeStore(outcomeFile(this)).record(OutcomeRecord(Outcome.INTERRUPTED, fx.intent.startedAtMs,
+                    fx.intent.aliveAtMs, everSent = fx.intent.sent))
+                android.util.Log.i(ALERT_TAG, "outcome=${Outcome.INTERRUPTED} sent=${fx.intent.sent} by=late-tap")
+            }
             is LiveEffect.MicLive -> rig?.micLive(fx.on)
             is LiveEffect.Cue -> rig?.cue(fx.cue)
             LiveEffect.PostInterrupted -> getSystemService(NotificationManager::class.java)

@@ -46,7 +46,9 @@ internal sealed class LiveEvent {
 internal enum class ExitKind { USER_REQUESTED, OTHER }
 
 /** Shown once at the next launch. */
-internal enum class Outcome { STOPPED_BY_YOU, ENDED_BATTERY }
+/** INTERRUPTED: the process was lost and the person tapped "interrupted" too late to resume (lead: they must see it
+ *  ended, not only "Not live"). */
+internal enum class Outcome { STOPPED_BY_YOU, ENDED_BATTERY, INTERRUPTED }
 
 internal sealed class LiveEffect {
     data class Persist(val intent: LiveIntent) : LiveEffect()
@@ -63,6 +65,8 @@ internal sealed class LiveEffect {
     data class OpenPreview(val intent: LiveIntent) : LiveEffect()
     /** The service writes it with the broadcast's own facts (start, ever sent, failure): [OutcomeRecord]. */
     data class RecordOutcome(val outcome: Outcome) : LiveEffect()
+    /** The ending of a broadcast whose process is gone, from its persisted intent (ended when last alive). */
+    data class RecordInterrupted(val intent: LiveIntent) : LiveEffect()
     data object Locks : LiveEffect()
     data object ReleaseLocks : LiveEffect()
     data object Notify : LiveEffect()
@@ -103,7 +107,8 @@ internal class LiveController {
         is LiveEvent.ResumeTap -> (mode as? LiveMode.Interrupted)?.let {
             if (e.wallNowMs - it.intent.aliveAtMs > RESUME_WINDOW_MS) {
                 mode = LiveMode.Idle
-                listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent, LiveEffect.OpenPreview(it.intent))
+                listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent, LiveEffect.RecordInterrupted(it.intent),
+                    LiveEffect.OpenPreview(it.intent))
             } else listOf(LiveEffect.CancelInterrupted) + start(it.intent, e.nowMs)
         } ?: emptyList()
         is LiveEvent.SessionNotice -> if (running?.live == true) {
