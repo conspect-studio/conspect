@@ -133,7 +133,7 @@ class LiveLayoutTest {
         val p = LiveLayout.sidePlan(availHdp = 260, panelWdp = 368, n = 5, labelLineDp = 36)
         val room = (p.cellWdp - 10) * d
         val floor = LiveLayout.LABEL_FLOOR_DP * d
-        for (label in listOf(LiveScreenModel.NOT_DURING_ISO, LiveScreenModel.ONE_CAMERA)) {
+        for (label in listOf(LiveScreenModel.NOT_DURING_ISO, LiveScreenModel.ONE_CAMERA, LiveScreenModel.SWITCHING)) {
             val full = LiveLayout.labelPlan(label, room, p.labelHdp * d, 26f * d, floor, 2, 1.17f, measure)
             val ok = full.fits || LiveLayout.shortLabel(label)?.let { LiveLayout.labelPlan(it, room, p.labelHdp * d, 26f * d, floor, 2, 1.17f, measure).fits } == true
             assertTrue("'$label' at the floor in $p", ok)

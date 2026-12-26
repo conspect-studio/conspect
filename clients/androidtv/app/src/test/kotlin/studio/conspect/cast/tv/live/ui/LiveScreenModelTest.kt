@@ -179,4 +179,15 @@ class LiveScreenModelTest {
         assertFalse(iso.enabled); assertEquals(LiveScreenModel.NOT_DURING_ISO, iso.label)
         assertEquals("After ISO", LiveLayout.shortLabel(iso.label))
     }
+
+    /** Lead (#1070): while a switch runs the button waits and says so; a fallback is said above the buttons. */
+    @Test fun switchWaitsWhileSwitchingAndAFallbackIsSaid() {
+        val live = idle.copy(phase = LivePhase.SENDING)
+        val b = slot(LiveScreenModel.screen(live.copy(switching = true)), Slot.SWITCH)
+        assertFalse(b.enabled); assertEquals(LiveScreenModel.SWITCHING, b.label); assertEquals(Icon.SPINNER, b.icon)
+        val note = "The front camera could not start · still using the back camera"
+        assertEquals(note, LiveScreenModel.screen(live.copy(switchNotice = note)).banner)
+        assertTrue(slot(LiveScreenModel.screen(live.copy(switchNotice = note)), Slot.SWITCH).enabled)
+        assertEquals(null, LiveScreenModel.screen(idle.copy(switchNotice = note)).banner)
+    }
 }

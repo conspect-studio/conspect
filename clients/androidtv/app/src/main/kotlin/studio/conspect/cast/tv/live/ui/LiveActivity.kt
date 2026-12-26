@@ -522,6 +522,8 @@ class LiveActivity : Activity() {
             batteryWarning = if (r != null) service?.batteryWarning else null,
             personHold = if (r != null) rig?.personHold else null,
             otherDevice = r != null && rig?.otherDevice == true, cameraCount = cameras.size,
+            switching = r != null && rig?.switching == true, switchNotice = if (r != null) rig?.switchNotice else null,
+            lowLight = if (r != null) rig?.lowLight else null,
             refusal = if (r != null) rig?.notices?.filterIsInstance<studio.conspect.cast.tv.live.session.Notice.Refused>()
                 ?.firstOrNull()?.let(studio.conspect.cast.tv.live.session.RefusalWords::line) else null)
     }

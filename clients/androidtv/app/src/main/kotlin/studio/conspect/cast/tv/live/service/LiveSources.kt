@@ -153,7 +153,10 @@ internal class CameraVideoSource(private val context: Context, initialId: String
         private set
     /** What limits the frame rate (lead, run 51873903508: 10 fps at the receiver): every 5 s, frames delivered by the
      *  camera, taken by the encoder, the slowest hand-off (copy + queue) and the camera's own frame spacing. */
-    private val rate = CameraRate { line -> android.util.Log.i("LiveCamera", line) }
+    private val rate = CameraRate(delivered = { deliveredFps = it }) { line -> android.util.Log.i("LiveCamera", line) }
+    /** Frames a second the camera delivered over the last 5 s (null before the first period, and after a start). */
+    @Volatile override var deliveredFps: Double? = null
+        private set
     private val manager = context.getSystemService(CameraManager::class.java)
     private val factsById = java.util.concurrent.ConcurrentHashMap<String, CameraCharacteristics>()
     private fun facts(id: String = cameraId): CameraCharacteristics? = factsById[id]
@@ -200,11 +203,19 @@ internal class CameraVideoSource(private val context: Context, initialId: String
         val listed = runCatching { map?.getOutputSizes(ImageFormat.YUV_420_888)?.map { it.width to it.height } }.getOrNull().orEmpty()
         // Only sizes this camera gives at the configured rate (lead: the rate is kept after a switch; a smaller
         // camera feeds the same sent size, which the encoders resample to).
-        val sizes = CameraChoice.atRate(listed, { (w, h) ->
+        val atRate = CameraChoice.sizesForRate(listed, { (w, h) ->
             runCatching { map?.getOutputMinFrameDuration(ImageFormat.YUV_420_888, android.util.Size(w, h)) }.getOrNull() ?: 0L }, cfg.fps)
+        val sizes = atRate.sizes
+        // No size reaches the rate: the fastest sizes this camera has, and the log says so (lead).
+        if (!atRate.reached) android.util.Log.w("LiveCamera", "no size reaches ${cfg.fps} fps; the fastest sizes are used")
         val (cw, ch) = captureSize(sizes, cfg.width, cfg.height)
-        fpsRange = info?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?.let { r -> CameraChoice.fpsRange(r.map { it.lower to it.upper }, cfg.fps) } ?: (cfg.fps to cfg.fps)
+        // Lead (#1156): exact range first. With MANUAL_SENSOR the exposure cap at 1/fps (CameraChoice.ratePlan) needs
+        // our own exposure loop (AE off); not wired yet, so such a camera takes the third way and says low light.
+        val plan = CameraChoice.ratePlan(info?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.map { it.lower to it.upper }.orEmpty(), cfg.fps, manualSensor = false)
+        fpsRange = plan.range
+        deliveredFps = null
+        android.util.Log.i("LiveCamera", "rate range ${plan.range.first}-${plan.range.second} for ${cfg.fps} fps")
         android.util.Log.i("LiveCamera", "capture ${cw}x$ch for ${cfg.width}x${cfg.height} (${sizes.size} sizes listed)")
         val r = ImageReader.newInstance(cw, ch, ImageFormat.YUV_420_888, 3); reader = r
         r.setOnImageAvailableListener({ rd -> guard("camera", fail) {
@@ -323,7 +334,13 @@ internal class CameraVideoSource(private val context: Context, initialId: String
 
 /** The device's cameras, facing included (none on failure). */
 internal fun cameraList(m: CameraManager?): List<Cam> = runCatching {
-    m!!.cameraIdList.map { Cam(it, m.getCameraCharacteristics(it)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_FRONT) }
+    m!!.cameraIdList.mapNotNull { id ->
+        val c = m.getCameraCharacteristics(id)
+        val yuv = runCatching { c[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]?.getOutputSizes(ImageFormat.YUV_420_888)?.size }.getOrNull() ?: 0
+        // Lead: only cameras the live path can open and read (BACKWARD_COMPATIBLE with a YUV output).
+        if (!CameraChoice.usable(c[CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES], yuv)) null
+        else Cam(id, c[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_FRONT)
+    }
 }.getOrDefault(emptyList())
 
 /**
@@ -425,6 +442,7 @@ internal fun captureSize(listed: List<Pair<Int, Int>>, w: Int, h: Int): Pair<Int
 /** Pure counter behind the "LiveCamera rate" line; [log] gets one line per [periodNs] of camera time. */
 internal class CameraRate(private val periodNs: Long = 5_000_000_000L,
                           private val stages: () -> String = { studio.conspect.cast.tv.live.media.MediaStages.frames.drain() },
+                          private val delivered: (Double) -> Unit = {},
                           private val log: (String) -> Unit) {
     private var since = Long.MIN_VALUE
     private var arrived = 0; private var taken = 0
@@ -438,6 +456,7 @@ internal class CameraRate(private val periodNs: Long = 5_000_000_000L,
         lastTs = timestampNs
         val span = timestampNs - since
         if (span >= periodNs) {
+            delivered(arrived * 1e9 / span)
             log("rate camera_fps=${"%.1f".format(java.util.Locale.ROOT, arrived * 1e9 / span)} " +
                 "taken_fps=${"%.1f".format(java.util.Locale.ROOT, taken * 1e9 / span)} hand_max_ms=${maxHandNs / 1_000_000} " +
                 "camera_gap_max_ms=${maxGapNs / 1_000_000}" + stages().let { if (it.isEmpty()) "" else " stages=$it" })

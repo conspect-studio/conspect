@@ -63,4 +63,32 @@ class CameraChoiceTest {
         assertEquals("1", LiveIntent.parse(i.toJson())?.cameraId)
         assertNull(LiveIntent.parse(i.copy(cameraId = null).toJson())?.cameraId)
     }
+
+    @Test fun noSizeAtTheRateTakesTheFastestAndSaysSo() {
+        val sizes = listOf(1920 to 1080, 1280 to 720, 640 to 480)
+        val ns = mapOf((1920 to 1080) to 66_666_666L, (1280 to 720) to 40_000_000L, (640 to 480) to 40_000_000L)
+        val r = CameraChoice.sizesForRate(sizes, { ns.getValue(it) }, 30)
+        assertEquals(listOf(1280 to 720, 640 to 480), r.sizes)
+        assertEquals(false, r.reached)
+        assertEquals(true, CameraChoice.sizesForRate(sizes, { 33_333_333L }, 30).reached)
+        assertEquals(r.sizes, CameraChoice.atRate(sizes, { ns.getValue(it) }, 30))
+    }
+
+    @Test fun onlyBackwardCompatibleCamerasWithAYuvOutputAreListed() {
+        val bc = CameraChoice.BACKWARD_COMPATIBLE
+        assertEquals(true, CameraChoice.usable(intArrayOf(bc, 1), 12))
+        assertEquals(false, CameraChoice.usable(intArrayOf(8), 12))     // depth only
+        assertEquals(false, CameraChoice.usable(intArrayOf(bc), 0))     // no YUV_420_888 size
+        assertEquals(false, CameraChoice.usable(null, 12))              // unreadable
+    }
+
+    /** Lead (#1156): exact range, else the exposure cap with MANUAL_SENSOR, else the highest floor and say low light. */
+    @Test fun theRatePlanKeepsTheRateInThatOrder() {
+        assertEquals(CameraChoice.RatePlan(30 to 30, null, false), CameraChoice.ratePlan(listOf(15 to 30, 30 to 30), 30, manualSensor = true))
+        assertEquals(CameraChoice.RatePlan(7 to 30, 33_333_333L, false), CameraChoice.ratePlan(listOf(15 to 30, 7 to 30), 30, manualSensor = true))
+        assertEquals(CameraChoice.RatePlan(15 to 30, null, true), CameraChoice.ratePlan(listOf(15 to 30, 7 to 30), 30, manualSensor = false))
+        assertEquals(CameraChoice.RatePlan(30 to 30, null, true), CameraChoice.ratePlan(listOf(7 to 24), 30, manualSensor = false))
+        assertEquals("Low light: camera gives 15 fps", CameraChoice.lowLight(15.4, 30))
+        assertNull(CameraChoice.lowLight(28.0, 30))
+    }
 }

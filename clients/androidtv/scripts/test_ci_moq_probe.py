@@ -1495,6 +1495,23 @@ class SizeHandoffTest(unittest.TestCase):
         self.assertEqual(([], []), mp.size_handoffs(''))
 
 
+class SwitchTapsTest(unittest.TestCase):
+    def test_five_fast_taps_must_give_one_switch(self):
+        one = 'I LiveRig: camera switched front=false rotation=90 in 380 ms\n'
+        self.assertTrue(mp.taps_proof(one, 5)['ok'])
+        self.assertFalse(mp.taps_proof(one * 3, 5)['ok'])
+        self.assertFalse(mp.taps_proof('', 5)['ok'])
+        self.assertTrue(mp.taps_proof('W LiveRig: camera switch failed after 2000 ms; back to front=false\n', 5)['ok'])
+        self.assertEqual(['fast taps on Switch: never tried'], mp.switch_failed({'live-switch': dict(ok=True)}))
+        self.assertEqual([], mp.switch_failed({'live-switch': dict(ok=True), 'live-switch-taps': dict(ok=True)}))
+
+    def test_a_fallback_or_a_slow_switch_on_the_emulator_is_not_a_proof(self):
+        p = mp.switch_proof(None, None, {}, 0, 'W LiveRig: camera switch failed after 2000 ms; back to front=false\n')
+        self.assertIn('the other camera could not start (fell back after 2000 ms)', p['problems'])
+        p = mp.switch_proof(None, None, {}, 0, 'I LiveRig: camera switched front=true rotation=270 in 1400 ms\n')
+        self.assertIn('switch took 1400 ms (emulator limit 1000 ms)', p['problems'])
+
+
 class SaverAndStepsTest(unittest.TestCase):
     def test_saver_is_really_on_unplugged_and_off_after(self):
         ev = {label: cmds for _, label, cmds in mp.bg_events()}

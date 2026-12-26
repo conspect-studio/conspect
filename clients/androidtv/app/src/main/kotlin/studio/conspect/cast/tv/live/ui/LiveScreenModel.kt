@@ -62,6 +62,12 @@ internal data class ScreenFacts(
     val otherDevice: Boolean = false,
     /** The device's cameras: with one, no Switch is offered (lead, #1070). */
     val cameraCount: Int = 2,
+    /** A camera switch is under way: the button waits and says so (lead: five fast taps end on one camera). */
+    val switching: Boolean = false,
+    /** The last switch fell back ([studio.conspect.cast.tv.live.service.CameraSwitch.couldNotStart]). */
+    val switchNotice: String? = null,
+    /** The camera delivers fewer frames than the rate ([studio.conspect.cast.tv.live.service.CameraChoice.lowLight]). */
+    val lowLight: String? = null,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -103,6 +109,7 @@ internal object LiveScreenModel {
     /** The Switch button's own reason when it is off (its label: a disabled control says why). */
     const val NOT_DURING_ISO = "Switch after ISO"
     const val ONE_CAMERA = "One camera"
+    const val SWITCHING = "Switching"
     const val OVERLOADED = "Phone too slow · smallest picture, full rate, some frames dropped"
     /**
      * The dismissible note about the past. "While you were away" belongs to the running broadcast; the last
@@ -161,7 +168,9 @@ internal object LiveScreenModel {
             f.phase != LivePhase.IDLE && f.otherDevice -> studio.conspect.cast.tv.live.session.PersonWords.OTHER_DEVICE
             f.phase != LivePhase.IDLE && f.refusal != null -> f.refusal
             cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
+            f.phase != LivePhase.IDLE && f.switchNotice != null -> f.switchNotice
             f.phase != LivePhase.IDLE && f.batteryWarning != null -> f.batteryWarning
+            f.phase != LivePhase.IDLE && f.lowLight != null -> f.lowLight
             f.inCall && f.phase != LivePhase.IDLE -> "Mic in call · the picture is still being sent"
             f.muted && f.iso && f.phase != LivePhase.IDLE -> "Muted for live · still recording to ISO"
             else -> null
@@ -189,6 +198,7 @@ internal object LiveScreenModel {
             when {
                 f.cameraCount < 2 -> Button(Slot.SWITCH, ONE_CAMERA, enabled = false, icon = Icon.SWITCH)
                 f.iso -> Button(Slot.SWITCH, NOT_DURING_ISO, enabled = false, icon = Icon.SWITCH)
+                f.switching -> Button(Slot.SWITCH, SWITCHING, enabled = false, icon = Icon.SPINNER)
                 else -> Button(Slot.SWITCH, "Switch", enabled = cameraOk && (!live || f.camera), icon = Icon.SWITCH)
             },
         )

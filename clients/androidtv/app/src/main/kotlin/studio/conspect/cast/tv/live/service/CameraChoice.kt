@@ -32,9 +32,58 @@ internal object CameraChoice {
             ?: ranges.filter { it.second == fps }.maxByOrNull { it.first }
             ?: ranges.filter { fps in it.first..it.second }.minByOrNull { it.second - it.first }
 
-    /** Sizes the camera can deliver at [fps] ([minFrameNs] per size, 0 when unknown counts as able). */
-    fun atRate(sizes: List<Pair<Int, Int>>, minFrameNs: (Pair<Int, Int>) -> Long, fps: Int): List<Pair<Int, Int>> {
-        val able = sizes.filter { minFrameNs(it) <= 1_000_000_000L / fps }
-        return able.ifEmpty { sizes }
+    /**
+     * How the camera keeps [fps] (lead, #1156), in this order:
+     * - an exact [fps, fps] AE range: [RatePlan.range] only;
+     * - else, with MANUAL_SENSOR: the widest range containing [fps] for AE, with the exposure time capped at 1/fps
+     *   ([RatePlan.maxExposureNs]) so a dark scene raises the sensitivity, not the frame time;
+     * - else: the range ending at [fps] with the highest floor (or the narrowest containing it); the camera may slow
+     *   in low light, and [RatePlan.mayDrop] makes the screen say so when the delivered rate falls.
+     */
+    data class RatePlan(val range: Pair<Int, Int>, val maxExposureNs: Long?, val mayDrop: Boolean)
+
+    fun ratePlan(ranges: List<Pair<Int, Int>>, fps: Int, manualSensor: Boolean): RatePlan {
+        ranges.firstOrNull { it.first == fps && it.second == fps }?.let { return RatePlan(it, null, false) }
+        val frameNs = 1_000_000_000L / fps
+        if (manualSensor) {
+            val r = ranges.filter { fps in it.first..it.second }.maxByOrNull { it.second - it.first } ?: (fps to fps)
+            return RatePlan(r, frameNs, false)
+        }
+        return RatePlan(fpsRange(ranges, fps) ?: (fps to fps), null, true)
     }
+
+    /** CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR. */
+    const val MANUAL_SENSOR = 1
+
+    /** The screen's line when the camera delivers fewer frames than the configured rate (low light), or null. */
+    fun lowLight(deliveredFps: Double, fps: Int): String? =
+        if (deliveredFps < fps * 0.9) "Low light: camera gives ${deliveredFps.toInt()} fps" else null
+
+    /** Sizes the camera can deliver at [fps] ([minFrameNs] per size, 0 when unknown counts as able). */
+    fun atRate(sizes: List<Pair<Int, Int>>, minFrameNs: (Pair<Int, Int>) -> Long, fps: Int): List<Pair<Int, Int>> =
+        sizesForRate(sizes, minFrameNs, fps).sizes
+
+    /** [sizes] at the rate, and whether any reached it ([reached] false: the fastest sizes, and the caller says so). */
+    data class AtRate(val sizes: List<Pair<Int, Int>>, val reached: Boolean)
+
+    /**
+     * Sizes that give [fps]. None does (lead): the sizes with the shortest minimum frame time, the fastest this
+     * camera has, never a slower one; [AtRate.reached] false so the camera says it.
+     */
+    fun sizesForRate(sizes: List<Pair<Int, Int>>, minFrameNs: (Pair<Int, Int>) -> Long, fps: Int): AtRate {
+        val able = sizes.filter { minFrameNs(it) <= 1_000_000_000L / fps }
+        if (able.isNotEmpty() || sizes.isEmpty()) return AtRate(able, true)
+        val fastest = sizes.minOf(minFrameNs)
+        return AtRate(sizes.filter { minFrameNs(it) == fastest }, false)
+    }
+
+    /**
+     * A camera the live path can use (lead): it is BACKWARD_COMPATIBLE (a depth-only or logical-only camera is not)
+     * and lists at least one YUV_420_888 output size. [capabilities] null (unreadable) is not usable.
+     */
+    fun usable(capabilities: IntArray?, yuvSizes: Int): Boolean =
+        capabilities != null && BACKWARD_COMPATIBLE in capabilities && yuvSizes > 0
+
+    /** CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE (kept here so the rule stays pure). */
+    const val BACKWARD_COMPATIBLE = 0
 }

@@ -310,6 +310,23 @@ def y4m_luma(data: bytes) -> tuple[int, int, bytes]:
 
 
 SWITCH_LINE = re.compile(r'camera switched front=(true|false) rotation=(\d+) in (\d+) ms')
+SWITCH_FAILED = re.compile(r'camera switch failed after (\d+) ms')
+# The emulator's camera opens in well under a second; real phones take 0.5-1.5 s (lead), so this limit is the
+# emulator's only, and the time is reported either way.
+SWITCH_MAX_MS_EMULATOR = 1000
+
+
+def taps_proof(app_log: str, taps: int) -> dict:
+    """Pure (lead, #1070): [taps] fast taps on Switch end on one definite camera with no queue of restarts: exactly
+    one switch began (one 'camera switched' or 'camera switch failed' line), the rest were refused while it ran."""
+    done = SWITCH_LINE.findall(app_log); failed = SWITCH_FAILED.findall(app_log)
+    out = dict(taps=taps, switched=len(done), failed=len(failed))
+    out['problems'] = [] if len(done) + len(failed) == 1 else [
+        f'{taps} fast taps gave {len(done)} switch(es) and {len(failed)} failure(s); one definite camera expected']
+    if done:
+        out['front'] = done[-1][0] == 'true'
+    out['ok'] = not out['problems']
+    return out
 
 
 def switch_proof(before: bytes | None, after: bytes | None, seconds: dict[int, tuple[int, int]], tap_s: int,
@@ -347,8 +364,13 @@ def switch_proof(before: bytes | None, after: bytes | None, seconds: dict[int, t
     if silent:
         problems.append(f'sound stopped at +{silent[:5]} s after the switch')
     m = SWITCH_LINE.search(app_log)
+    f = SWITCH_FAILED.search(app_log)
     if m:
         out.update(front=m[1] == 'true', sent_rotation=int(m[2]), switch_ms=int(m[3]))
+        if int(m[3]) > SWITCH_MAX_MS_EMULATOR:
+            problems.append(f'switch took {m[3]} ms (emulator limit {SWITCH_MAX_MS_EMULATOR} ms)')
+    elif f:
+        problems.append(f'the other camera could not start (fell back after {f[1]} ms)')
     else:
         problems.append('the app logged no camera switch')
     out['ok'] = not problems
@@ -1357,7 +1379,11 @@ def switch_failed(shots: dict) -> list[str]:
     if 'skipped' in shots or 'error' in shots:
         return []
     sw = shots.get('live-switch')
-    return [] if (sw or {}).get('ok') else [f"camera switch not proven: {(sw or {}).get('problems') or sw or 'never tried'}"]
+    bad = [] if (sw or {}).get('ok') else [f"camera switch not proven: {(sw or {}).get('problems') or sw or 'never tried'}"]
+    taps = shots.get('live-switch-taps')
+    if sw and sw.get('ok') and not (taps or {}).get('ok'):
+        bad.append(f"fast taps on Switch: {(taps or {}).get('problems') or 'never tried'}")
+    return bad
 
 
 def lab_logs(device) -> str:
@@ -1585,12 +1611,19 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         read = lambda n: (out / f'{n}-receiver.y4m').read_bytes() if (out / f'{n}-receiver.y4m').exists() else None
         shots['live-switch'] = switch_proof(read('live-switch-before'), read('live-switch-after'),
                                             receiver_seconds(receiver.text()), tap_s, log)
-        # Back to the back camera for the later shots (the same button).
+        # Five fast taps (lead): one switch, then the button waits; the camera ends definite, no queue of restarts.
+        # Four taps after it leave the back camera in use for the later shots when the series ends as expected.
         ui = ui_tree(ui_dump(sh))
         at = node_center(ui, '^Switch$') if ui else None
         if at:
-            sh('input', 'tap', str(at[0]), str(at[1]))
-            sleep(3)
+            sh('logcat', '-c')
+            taps = 5
+            device.raw('shell', ' ; '.join([f'input tap {at[0]} {at[1]}'] * taps), timeout=30)
+            sleep(4)
+            log = device.raw('shell', 'logcat', '-d', '-s', 'LiveRig:I', 'LiveRig:W', timeout=30).stdout.decode('utf-8', 'replace')
+            shots['live-switch-taps'] = taps_proof(log, taps)
+        else:
+            shots['live-switch-taps'] = dict(ok=False, problems=['no enabled Switch after the first switch'])
     step('live-switch', switched)
     op('mute')
     sleep(3)

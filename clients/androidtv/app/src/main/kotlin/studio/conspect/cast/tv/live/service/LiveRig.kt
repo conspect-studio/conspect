@@ -32,6 +32,8 @@ internal interface VideoSource {
     /** The camera in use and the device's cameras (none for a pattern: no switch). */
     val cameraId: String? get() = null
     val cameras: List<Cam> get() = emptyList()
+    /** Frames a second the camera really delivers (null: not known yet, or a pattern). */
+    val deliveredFps: Double? get() = null
     /** Choose the camera the next [start] opens; called only while stopped. */
     fun select(id: String) {}
     /** Start delivering frames into [encoder]; [failed] restarts this source only. */
@@ -312,17 +314,26 @@ internal class LiveRig(
     private var cameraOn = false
     private val fanOut = object : studio.conspect.cast.tv.live.media.FrameSink {
         override fun offer(image: android.media.Image, active: () -> Boolean): Boolean {
+            frameArrived()
             iso?.frame(image)
             var took = false
             for (e in swap.targets()) took = e.offer(image, active) or took
             return took
         }
         override fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long, fill: (Array<android.media.Image.Plane>) -> Unit): Boolean {
+            frameArrived()
             iso?.frameFilled(timestampNs, fill)
             var took = false
             for (e in swap.targets()) took = e.offerFilled(timestampNs, active, waitMs, fill) or took
             return took
         }
+    }
+
+    /** Camera thread: the first frame after a switch opened a camera ends the switch on the rig thread. */
+    private fun frameArrived() {
+        if (!awaitingFrame) return
+        awaitingFrame = false
+        h.post { if (running) switcher.frame(nowMs())?.let(::switchEnded) }
     }
 
     private fun liveVideoWanted() = running && video != null && step != DeviceStep.AUDIO_ONLY &&
@@ -388,6 +399,8 @@ internal class LiveRig(
         private set
 
     private fun videoFailed(e: Exception) {
+        // The camera a switch just opened failed: back to the previous one, the broadcast's picture stays.
+        if (switcher.busy) { awaitingFrame = false; switcher.failed(nowMs())?.let(::switchEnded); return }
         failure = SourceFailure.camera(e)
         stopCamera()
         swap.set(null)
@@ -424,7 +437,16 @@ internal class LiveRig(
 
     /** The camera in use (null without one) and whether a switch is possible now (two cameras, no ISO take). */
     val cameraId: String? get() = video?.cameraId
-    val canSwitch: Boolean get() = video != null && CameraChoice.switchable(video.cameras) && iso == null
+    val canSwitch: Boolean get() = video != null && CameraChoice.switchable(video.cameras) && iso == null && !switcher.busy
+    /** The camera gives fewer frames than the configured rate (low light), said on the screen (#1156). */
+    val lowLight: String? get() = video?.deliveredFps?.let { CameraChoice.lowLight(it, cfg.fps) }
+    /** A switch is under way (the button waits: lead, five fast taps end on one camera). */
+    val switching: Boolean get() = switcher.busy
+    /** The last switch fell back to the previous camera, said once until the next tap. */
+    val switchNotice: String? get() = switcher.notice
+    private val switcher = CameraSwitch()
+    /** Set when a switch opens a camera; the first frame from it ends the switch (camera thread → rig thread). */
+    @Volatile private var awaitingFrame = false
 
     /**
      * The person's camera switch while live (lead, #1070): only the camera restarts, on the other side. The live
@@ -434,18 +456,37 @@ internal class LiveRig(
      */
     fun switchCamera() = h.post {
         val v = video ?: return@post
-        if (!running || iso != null || !CameraChoice.switchable(v.cameras)) return@post
-        val next = CameraChoice.next(v.cameras, v.cameraId) ?: return@post
-        val t0 = nowMs()
+        if (!running || iso != null) return@post
+        // One switch at a time: a tap while one is under way does nothing (no queue of restarts).
+        val to = switcher.tap(v.cameras, v.cameraId, nowMs()) ?: return@post
+        openCamera(v, to.id)
+        h.postDelayed({ if (running) switcher.tick(nowMs())?.let(::switchEnded) }, CameraSwitch.TIMEOUT_MS)
+        onChanged()
+    }.let {}
+
+    private fun openCamera(v: VideoSource, id: String) {
         stopCamera()
-        v.select(next)
-        lastIntent = lastIntent?.copy(cameraId = next)
+        v.select(id)
+        awaitingFrame = true
         startVideo()
         publisher?.rotate(sentRotation)
         venc?.requestKeyframe()
-        android.util.Log.i("LiveRig", "camera switched front=${v.front} rotation=$sentRotation in ${nowMs() - t0} ms")
+    }
+
+    /**
+     * Rig thread. A switch ended: on its first frame (the new camera is in use), or on the new camera failing or
+     * giving no frame within 2 s: then back to the previous camera, the live picture comes from it again and the
+     * screen says so. lastIntent follows the camera really in use. The time is from the tap to the first frame (lead:
+     * real phones take 0.5-1.5 s; the probe's 1 s limit is for the emulator).
+     */
+    private fun switchEnded(d: CameraSwitch.Done) {
+        val v = video ?: return
+        if (!d.ok) openCamera(v, d.from.id)
+        lastIntent = lastIntent?.copy(cameraId = d.inUse.id)
+        if (d.ok) android.util.Log.i("LiveRig", "camera switched front=${v.front} rotation=$sentRotation in ${d.ms} ms")
+        else android.util.Log.w("LiveRig", "camera switch failed after ${d.ms} ms; back to front=${d.from.front}")
         onChanged()
-    }.let {}
+    }
 
     /** Live video only: the camera stays on while the ISO records. */
     private fun stopVideo() {
