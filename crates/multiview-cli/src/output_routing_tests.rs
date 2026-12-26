@@ -12807,3 +12807,93 @@ fn a_silenced_return_output_reports_why() {
     x.run(t, 3);
     assert_eq!(silenced(&x).as_deref(), Some("no_return"));
 }
+
+/// #1070 follow-up (tally): a return output that its mix-minus silences does
+/// not make the source its `audio` names heard: it carries silence. The
+/// outgoing end of a fade still counts while the fade lands. Through a real
+/// return output, the control adapter and `routed_outputs`.
+#[test]
+fn a_silenced_return_output_does_not_count_its_source_as_heard() {
+    use multiview_control::output_routing::OutputRouting;
+    use multiview_control::source_tally::{routed_outputs, StoredCells, NOT_IN_LIBRARY};
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
+    x.with_return = true;
+    let slot = output_routing_slot();
+    let outputs = ["a", "b"].map(|id| RunOutput {
+        id: Some(id.to_owned()),
+        settings: 0,
+        feed_format: None,
+        base_format: None,
+        routable: true,
+        program_audio: true,
+        audio_capability: multiview_config::OutputAudioCapability::new(
+            multiview_config::TrackDelivery::None,
+            multiview_config::TrackCapacity::AtMost(0),
+        ),
+        codec_name: String::new(),
+    });
+    slot.store(Some(Arc::new(x.h.clone().with_outputs(outputs.into()))));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+    let heard = |adapter: &crate::output_routing_control::OutputRoutingAdapter| {
+        let live = adapter.snapshot().unwrap();
+        routed_outputs(&live, None, &std::collections::BTreeMap::new(), &|_| {
+            StoredCells::Unreadable(NOT_IN_LIBRARY)
+        })["b"]
+            .audio
+            .clone()
+    };
+    let silenced = |x: &AudioHarness| x.h.snapshot().outputs[1].audio_silenced.clone();
+
+    // Excluded: `b` names `src:bars`, but its return leaves bars out.
+    x.r.set_audio_mix_minus(1, 0, vec!["bars".to_owned()]);
+    let t = x.run(0, 12);
+    x.h.try_take(audio_only("to-bars", 1, bars_src())).unwrap();
+    let (o, next) = x.until(t, "to-bars", 60);
+    assert_eq!(o.outcome, TakeResult::Applied, "{o:?}");
+    let t = x.run(next, 12);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "src:bars");
+    assert_eq!(silenced(&x).as_deref(), Some("excluded:bars"));
+    assert!(
+        !heard(&adapter).contains("bars"),
+        "a silenced output does not make bars heard: {:?}",
+        heard(&adapter)
+    );
+
+    // Not excluded: bars is heard on `b`.
+    x.r.set_audio_mix_minus(1, 0, Vec::new());
+    let t = x.run(t, 3);
+    assert_eq!(silenced(&x), None);
+    assert!(heard(&adapter).contains("bars"));
+
+    // A fade from bars to Program while the return bus is missing: the
+    // destination is silenced (`no_return`), but the outgoing bars is still
+    // heard until the fade lands.
+    x.with_return = false;
+    x.h.try_take(audio_only("to-program", 1, AudioChoice::Program))
+        .unwrap();
+    let mut t = t;
+    while silenced(&x).is_none() {
+        assert!(t < 200, "the fade toward a missing return never started");
+        x.tick(t);
+        t += 1;
+    }
+    assert_eq!(silenced(&x).as_deref(), Some("no_return"));
+    assert!(
+        !x.h.snapshot().outputs[1].audio_settled,
+        "the fade is in flight"
+    );
+    let snap = x.h.snapshot();
+    assert_eq!(snap.outputs[1].audio_outgoing, ["src:bars"], "{snap:?}");
+    assert!(
+        heard(&adapter).contains("bars"),
+        "the outgoing source is heard while the fade lands"
+    );
+    let (o, next) = x.until(t, "to-program", 60);
+    assert_eq!(o.outcome, TakeResult::Applied, "{o:?}");
+    x.run(next, 12);
+    assert!(heard(&adapter).is_empty(), "{:?}", heard(&adapter));
+}

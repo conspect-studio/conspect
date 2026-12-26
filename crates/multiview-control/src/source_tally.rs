@@ -678,8 +678,12 @@ pub fn routed_outputs(
                 .collect();
             // Both ends of an audio change are heard while it lands: a
             // pending take's choice, and a staged fade's outgoing source
-            // (`audio` already names its destination).
-            let audio = [o.audio.as_deref(), o.pending_audio.as_deref()]
+            // (`audio` already names its destination). A mix-minus return
+            // output that is silenced (`audio_silenced`) carries silence, not
+            // what `audio` names, so that source is not heard there; the
+            // outgoing end of a fade still is (#1070 follow-up).
+            let carried = o.audio.as_deref().filter(|_| o.audio_silenced.is_none());
+            let audio = [carried, o.pending_audio.as_deref()]
                 .into_iter()
                 .flatten()
                 .chain(o.audio_outgoing.iter().map(String::as_str))
@@ -1510,6 +1514,24 @@ mod tests {
             audio_outgoing: Vec::new(),
             audio_silenced: None,
         }
+    }
+
+    /// #1070 follow-up: a silenced return output does not hear what `audio`
+    /// names; the outgoing end of a fade and a pending take still count.
+    #[test]
+    fn a_silenced_return_output_hears_only_its_fade_and_pending_ends() {
+        use crate::output_routing::RoutingLive;
+        let mut silenced = live("program", "src:guest", Some("src:host"));
+        silenced.audio_silenced = Some("excluded:guest".into());
+        silenced.audio_outgoing = vec!["src:bars".into()];
+        let routing = RoutingLive {
+            outputs: [("ret".to_owned(), silenced)].into(),
+            ..RoutingLive::default()
+        };
+        let outputs = routed_outputs(&routing, None, &BTreeMap::new(), &|_| {
+            StoredCells::Unreadable(NOT_IN_LIBRARY)
+        });
+        assert_eq!(outputs["ret"].audio, set(&["host", "bars"]));
     }
 
     #[test]
