@@ -718,3 +718,19 @@ class IsoKillVerdictTest(unittest.TestCase):
         self.assertTrue(mp.iso_kill_verdict([dict(status='INTERRUPTED')], self.good, 25))
         self.assertTrue(mp.iso_kill_verdict([dict(status='RECOVERED')], dict(error='x'), 25))
         self.assertTrue(mp.iso_kill_verdict([dict(status='RECOVERED')], dict(self.good, gaps_over_100ms=1), 25))
+
+
+class RealSourceTest(unittest.TestCase):
+    """Lead: one round with the real camera and mic sending, video units counted at the receiver."""
+
+    def test_proof_needs_camera_mic_and_units_at_the_receiver(self):
+        secs = {100: (25, 47), 101: (30, 47), 120: (99, 99)}
+        p = mp.real_source_proof('camera+mic', secs, 100, 110)
+        self.assertEqual((55, 94, True), (p['receiver_video_units'], p['receiver_audio_units'], p['ok']))
+        self.assertFalse(mp.real_source_proof('pattern+tone', secs, 100, 110)['ok'])
+        self.assertFalse(mp.real_source_proof('camera+mic', {100: (0, 47)}, 100, 110)['ok'])
+
+    def test_a_missing_proof_fails_the_screens_leg(self):
+        self.assertTrue(mp.real_source_failed({'live': True}))
+        self.assertEqual([], mp.real_source_failed({'real_source': dict(ok=True)}))
+        self.assertEqual([], mp.real_source_failed({'skipped': 'no receiver'}))

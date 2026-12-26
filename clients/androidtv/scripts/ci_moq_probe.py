@@ -680,6 +680,22 @@ def says_mismatch(says: dict, want: dict) -> list[str]:
     return [f"{k} is {says.get(k)!r}, not /{v}/" for k, v in want.items() if not re.search(v, says.get(k, ''))]
 
 
+def real_source_proof(source: str, seconds: dict[int, tuple[int, int]], start: int, end: int) -> dict:
+    """Pure: the real camera and mic sending, judged at the receiver (video and audio units over [start, end])."""
+    video = sum(v for t, (v, a) in seconds.items() if start <= t <= end)
+    audio = sum(a for t, (v, a) in seconds.items() if start <= t <= end)
+    ok = source == 'camera+mic' and video > 0 and audio > 0
+    return dict(source=source, receiver_video_units=video, receiver_audio_units=audio, seconds=end - start, ok=ok)
+
+
+def real_source_failed(shots: dict) -> list[str]:
+    """Lead: one round must send from the real camera and mic, with units counted at the receiver."""
+    rs = shots.get('real_source')
+    if 'skipped' in shots or 'error' in shots:
+        return []
+    return [] if (rs or {}).get('ok') else [f"real camera + mic not proven at the receiver: {rs or 'the camera round never sent'}"]
+
+
 def lab_logs(device) -> str:
     return device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveAlert:I', 'LiveLab:I', 'ActivityManager:I',
                       timeout=30).stdout.decode('utf-8', 'replace')
@@ -804,6 +820,7 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
     # sending state is still shown and the reason is recorded.
     for real in ('1', '0'):
         sh('logcat', '-c')
+        began = int(time.time())
         start(receiver.base(), real)
         log = ''
         for _ in range(LIVE_WAIT_S // 2):
@@ -814,6 +831,13 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
                 # The rig's own line says what it used (real=1 on a device without a camera is the pattern).
                 m = re.search(r'rig source video=(\w+) audio=(\w+)', log)
                 source = f'{m[1]}+{m[2]}' if m else 'unknown'
+                if real == '1':
+                    # Lead: the real camera and mic as a live source, counted AT THE RECEIVER, not by the sender.
+                    sleep(10)
+                    try:
+                        shots['real_source'] = real_source_proof(source, receiver_seconds(receiver.text()), began, int(time.time()))
+                    except Exception as exc:
+                        shots['real_source'] = dict(ok=False, error=type(exc).__name__)
                 break
         if live:
             break
@@ -1504,7 +1528,7 @@ def screens_first(device, receiver, logs: Path) -> dict:
         shots = dict(error=type(exc).__name__)
     print('live screens: ' + json.dumps(shots), file=sys.stderr)
     (logs / 'screens.json').write_text(json.dumps(shots, indent=1))
-    failed = screens_failed(shots)
+    failed = screens_failed(shots) + real_source_failed(shots)
     for f in failed:
         print('live screens FAILED: ' + f, file=sys.stderr)
     shots['failed'] = failed
