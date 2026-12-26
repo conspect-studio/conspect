@@ -44,6 +44,9 @@ pub fn live_feed(state: &AppState, config_id: &str) -> Option<RoutedFeed> {
 /// The engine outcome of a take whose feed had no current picture.
 pub const FEED_NOT_FRESH: &str = "refused:feed-not-fresh";
 
+/// The outcome of a take that another take replaced.
+const SUPERSEDED: &str = "superseded";
+
 /// How a cast take ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TakeResult {
@@ -135,19 +138,40 @@ pub async fn take_when_fresh(
         }
         theirs
     };
+    // Someone else took the output, or is taking it. The readback can still
+    // show our own refused take as pending. It names no operation, so a
+    // pending take to the same feed by someone else looks the same.
+    let superseded = || {
+        shown(state, config_id).is_some_and(|(bus, pending)| {
+            let moved = before.as_ref().is_some_and(|before| *before != bus) && bus != wanted;
+            moved || pending.is_some_and(|pending| pending != wanted)
+        })
+    };
+    // The answer when the time is up: another take is the reason, if any.
+    let gave_up = || {
+        let outcome = if superseded() {
+            SUPERSEDED
+        } else {
+            FEED_NOT_FRESH
+        };
+        TakeResult::Refused(outcome.to_owned())
+    };
     loop {
         let taken = tokio::time::Instant::now();
         let result = take_and_wait(state, config_id, feed, layout.clone(), principal, until).await;
         if refused && result == TakeResult::TimedOut {
             // Out of time on a later take: the feed is what was slow.
-            return TakeResult::Refused(FEED_NOT_FRESH.to_owned());
+            return gave_up();
         }
         let slow = matches!(&result, TakeResult::Refused(outcome) if outcome == FEED_NOT_FRESH);
         if slow && already_shown() {
             return TakeResult::AlreadyShown;
         }
-        if !slow || started.elapsed() >= feed_wait {
+        if !slow {
             return result;
+        }
+        if started.elapsed() >= feed_wait {
+            return gave_up();
         }
         refused = true;
         tokio::time::sleep_until(taken + RETAKE_INTERVAL).await;
@@ -158,14 +182,8 @@ pub async fn take_when_fresh(
         if already_shown() {
             return TakeResult::AlreadyShown;
         }
-        // The readback can still show our own refused take as pending. It
-        // names no operation, so a pending take to the same feed by someone
-        // else looks the same.
-        if let Some((bus, pending)) = shown(state, config_id) {
-            let moved = before.as_ref().is_some_and(|before| *before != bus) && bus != wanted;
-            if moved || pending.is_some_and(|pending| pending != wanted) {
-                return TakeResult::Refused("superseded".to_owned());
-            }
+        if superseded() {
+            return TakeResult::Refused(SUPERSEDED.to_owned());
         }
     }
 }

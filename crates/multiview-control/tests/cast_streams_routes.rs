@@ -228,6 +228,9 @@ struct FakeRouting {
     refuse: Mutex<Option<String>>,
     /// How takes behave while the feed has no routed picture (#745).
     slow: Mutex<Option<SlowFeed>>,
+    /// Run inside each cast take to a feed, before its outcome, with how many
+    /// there were: what happens "meanwhile" needs no delays.
+    on_cast_take: CastTakeHook,
     /// Outcomes do not say which feed they are about.
     feedless: std::sync::atomic::AtomicBool,
     /// The engine publishes no readback.
@@ -253,6 +256,8 @@ struct SlowFeed {
     /// When the feed has a picture (`None`: never).
     fresh_at: Option<std::time::Instant>,
 }
+
+type CastTakeHook = Mutex<Option<Box<dyn Fn(&FakeRouting, usize) + Send + Sync>>>;
 
 type SubtitleHook = Mutex<Option<Box<dyn Fn() + Send + Sync>>>;
 
@@ -282,6 +287,7 @@ impl FakeRouting {
             takes: Mutex::new(Vec::new()),
             refuse: Mutex::new(None),
             slow: Mutex::new(None),
+            on_cast_take: Mutex::new(None),
             feedless: std::sync::atomic::AtomicBool::new(false),
             blind: std::sync::atomic::AtomicBool::new(false),
             no_encoder: Mutex::new(false),
@@ -295,9 +301,21 @@ impl FakeRouting {
     fn takes(&self) -> Vec<OutputTakeRequest> {
         self.takes.lock().unwrap().clone()
     }
+    /// What cast-1 shows, and the bus a take in progress moves it to.
+    fn show(&self, bus: &str, pending: Option<&str>) {
+        let mut live = self.live.lock().unwrap();
+        let output = live.outputs.get_mut("cast-1").unwrap();
+        bus.clone_into(&mut output.bus);
+        output.pending = pending.map(|bus| (bus.to_owned(), 0));
+    }
     fn bus(&self, id: &str) -> String {
         self.live.lock().unwrap().outputs[id].bus.clone()
     }
+}
+
+/// A take of the cast API to a feed (not its take back to Program).
+fn is_cast_feed_take(take: &OutputTakeRequest) -> bool {
+    take.operation_id.starts_with("cast:") && take.video != Some(RoutedFeed::Program)
 }
 
 impl OutputRouting for FakeRouting {
@@ -324,6 +342,13 @@ impl OutputRouting for FakeRouting {
     }
     fn try_take(&self, take: OutputTakeRequest) -> Result<(), TakeSubmitError> {
         self.takes.lock().unwrap().push(take.clone());
+        if is_cast_feed_take(&take) {
+            let takes = self.takes();
+            let count = takes.iter().filter(|t| is_cast_feed_take(t)).count();
+            if let Some(hook) = self.on_cast_take.lock().unwrap().as_ref() {
+                hook(self, count);
+            }
+        }
         let slow = *self.slow.lock().unwrap();
         if let Some(slow) = slow.filter(|_| take.video != Some(RoutedFeed::Program)) {
             let now = std::time::Instant::now();
@@ -968,12 +993,14 @@ fn taken_back(rig: &Rig) -> usize {
         .count()
 }
 
-/// What cast-1 shows, and the bus a take in progress moves it to.
+/// [`FakeRouting::show`].
 fn show(rig: &Rig, bus: &str, pending: Option<&str>) {
-    let mut live = rig.routing.live.lock().unwrap();
-    let output = live.outputs.get_mut("cast-1").unwrap();
-    bus.clone_into(&mut output.bus);
-    output.pending = pending.map(|bus| (bus.to_owned(), 0));
+    rig.routing.show(bus, pending);
+}
+
+/// Run `hook` inside each cast take to a feed ([`FakeRouting::on_cast_take`]).
+fn on_cast_take(rig: &Rig, hook: impl Fn(&FakeRouting, usize) + Send + Sync + 'static) {
+    *rig.routing.on_cast_take.lock().unwrap() = Some(Box::new(hook));
 }
 
 /// Someone else takes cast-1 to `secret-cam` on the routing page.
@@ -1022,6 +1049,57 @@ async fn a_foreign_take_during_the_wait_is_never_taken_back() {
     assert_eq!(doc["type"], "/problems/superseded");
     end_linger(&rig);
     assert!(rig.state.cast_streams.slots().is_empty(), "a slot is left");
+    assert_eq!(taken_back(&rig), 0);
+    assert_eq!(rig.routing.bus("cast-1"), "src:secret-cam");
+}
+
+/// #1124: someone else's take that lands when the wait has already run out is
+/// the reason to give, not the missing picture. Our own refused take that the
+/// readback still shows as pending is not someone else's.
+#[tokio::test]
+async fn a_foreign_take_at_the_end_of_the_wait_is_superseded() {
+    for (bus, pending, reason) in [
+        ("src:secret-cam", None, "superseded"),
+        ("program", Some("src:secret-cam"), "superseded"),
+        ("program", Some("src:a"), "refused-feed-not-fresh"),
+    ] {
+        let rig = rig();
+        // No wait at all: it has run out whenever the refusal arrives.
+        rig.state.cast_streams.set_feed_wait(Duration::ZERO);
+        *rig.routing.refuse.lock().unwrap() = Some("refused:feed-not-fresh".to_owned());
+        on_cast_take(&rig, move |routing, _| routing.show(bus, pending));
+        let (status, doc) = create(&rig, OPERATOR_TOKEN, source_a()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+        assert_eq!(doc["type"], format!("/problems/{reason}"), "{pending:?}");
+        assert_eq!(rig.routing.takes().len(), 1, "{pending:?}");
+        if reason == "superseded" {
+            end_linger(&rig);
+            assert_eq!(taken_back(&rig), 0, "{pending:?}");
+            assert_eq!(rig.routing.bus("cast-1"), bus);
+        }
+    }
+}
+
+/// The same when the time runs out on a later take that never answers.
+#[tokio::test]
+async fn a_foreign_take_during_a_take_without_an_answer_is_superseded() {
+    let rig = rig();
+    rig.state.cast_streams.set_feed_wait(Duration::from_secs(5));
+    *rig.routing.refuse.lock().unwrap() = Some("refused:feed-not-fresh".to_owned());
+    on_cast_take(&rig, |routing, count| {
+        if count == 2 {
+            routing.show("src:secret-cam", None);
+            *routing.slow.lock().unwrap() = Some(SlowFeed {
+                hold: Duration::from_secs(60),
+                fresh_at: None,
+            });
+        }
+    });
+    let (status, doc) = create(&rig, OPERATOR_TOKEN, source_a()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{doc}");
+    assert_eq!(doc["type"], "/problems/superseded");
+    assert_eq!(rig.routing.takes().len(), 2);
+    end_linger(&rig);
     assert_eq!(taken_back(&rig), 0);
     assert_eq!(rig.routing.bus("cast-1"), "src:secret-cam");
 }
