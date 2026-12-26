@@ -630,16 +630,16 @@ def open_every_screen(device, logs: Path, sleep=time.sleep) -> dict:
     rows = {}
     for name, activity in SCREENS:
         sh('am', 'force-stop', es.APP_ID)
-        if name == 'live':
-            sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'screen', t=60)
-        else:
-            sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'open', '--es', 'screen', name, t=60)
+        acked = lab_op(device, 'screen', sleep=sleep) if name == 'live' else \
+            lab_op(device, 'open', '--es', 'screen', name, sleep=sleep)
         sleep(1)
         pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
         sleep(3)
         row = screen_state(sh, None if name == 'account' else activity, pid or None)
         if not pid:
             row['why'].append('app not running after open'); row['state'] = 'FAILED'
+        if not acked:
+            row['why'].append('lab op not acknowledged'); row['state'] = 'FAILED'
         rows[name] = row
         print(f"screen open {name}: {row['state']} {' '.join(row['why'])}", file=sys.stderr)
     sh('am', 'force-stop', es.APP_ID)
@@ -921,8 +921,10 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
     sh('cmd', 'notification', 'cancel_all', es.APP_ID)
     sh('logcat', '-c')
     sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
-    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', receiver.base(),
-       '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', fingerprint, t=60)
+    acks = []
+    op = lambda name, *extra: lab_op(device, name, *extra, sleep=sleep) or acks.append(name)
+    op('start', '--es', 'receiver', receiver.base(), '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token,
+       '--es', 'pin', fingerprint)
     live, before = False, ''
     for _ in range(LIVE_WAIT_S // 2):  # fail fast: live within LIVE_WAIT_S, else report why
         sleep(2)
@@ -931,8 +933,8 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
             live = True
             break
     if not live:
-        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
-        return not_live_state(sh, before, kill)
+        op('stop')
+        return dict(not_live_state(sh, before, kill), missing_acks=acks)
     sh('input', 'keyevent', 'KEYCODE_HOME')  # off screen, as a real kill finds it
     sleep(2)
     pid = sh('pidof', es.APP_ID).strip().split()
@@ -966,24 +968,26 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
                   corrected=bool(re.search(r'LiveAlert.*corrected', log)),
                   am_lines=[re.sub(r'^\s*\d+\.\d+\s+', '', l)[:200] for l in log.splitlines()
                             if 'ActivityManager' in l and es.APP_ID in l][:12])
+    result['source'] = (lambda m: f'{m[1]}+{m[2]}' if m else 'unknown')(re.search(r'rig source video=(\w+) audio=(\w+)', before))
     if not killed:
-        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+        op('stop')
         sleep(3)
+        result['missing_acks'] = acks
         return result
     if mode == 'late-tap':
-        sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'age', t=60)
+        op('age')
         sleep(2)
     sh('logcat', '-c')
     sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)  # what the notification's tap starts
     sleep(12)
     tap = lab_logs(device)
-    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'status', t=60)
-    sleep(2)
+    op('status')
     status = lab_logs(device)
     result.update(tap_resumed=sent_video(tap) > 0, tap_video=sent_video(tap),
                   intent_after_tap='present' if 'intent=present' in status else 'absent')
-    sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+    op('stop')
     sleep(3)
+    result['missing_acks'] = acks
     return result
 
 
@@ -1024,8 +1028,10 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -
     sh('run-as', es.APP_ID, 'rm', '-rf', 'no_backup/iso-clips')
     sh('logcat', '-c')
     sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
-    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'start', '--es', 'receiver', receiver.base(), '--es', 'iso', '1',
-       '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', receiver.fingerprint, t=60)
+    acks = []
+    op = lambda name, *extra: lab_op(device, name, *extra, sleep=sleep) or acks.append(name)
+    op('start', '--es', 'receiver', receiver.base(), '--es', 'iso', '1', '--es', 'source', RECEIVER_SOURCE,
+       '--es', 'token', receiver.token, '--es', 'pin', receiver.fingerprint)
     live = False
     for _ in range(LIVE_WAIT_S // 2):
         sleep(2)
@@ -1033,8 +1039,8 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -
             live = True
             break
     if not live:
-        sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
-        raise cc.fail('ISO kill: never went live')
+        op('stop')
+        raise cc.fail('ISO kill: never went live' + (f' (lab ops not acknowledged: {", ".join(acks)})' if acks else ''))
     began = device_now(sh)
     sleep(ISO_KILL_AFTER_S)
     pid = sh('pidof', es.APP_ID).strip().split()
@@ -1043,13 +1049,13 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -
     sleep(3)
     sh('logcat', '-c')
     # The lab config would re-install the rig at the next start; the recover op only opens the library.
-    sh('am', 'start', '-W', '-n', LAB, '--es', 'op', 'recover', t=60)
+    op('recover')
     sleep(6)
     log = lab_logs(device)
     leg_logcat(device, 'iso-kill', logs)
     recovered = [dict(status=m[1], bytes=int(m[2]), path=m[3]) for m in
                  re.finditer(r'op=recover clip status=(\w+) bytes=(\d+) path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log)]
-    sh('am', 'start', '-n', LAB, '--es', 'op', 'stop')
+    op('stop')
     iso = None
     if recovered and '..' not in recovered[0]['path']:
         data = device.checked('exec-out', 'run-as', es.APP_ID, 'cat', recovered[0]['path'], timeout=120)
@@ -1083,7 +1089,7 @@ def round_verdict(kill: str, live: bool, killed: bool) -> str:
 def not_live_state(sh, log: str, kill: str) -> dict:
     """Why the lab never sent: its own lines, the system's, and whether the process and service exist."""
     own = [re.sub(r'^\s*\d+\.\d+\s+\d+\s+\d+\s+', '', l)[:200] for l in log.splitlines()
-           if re.search(r'LiveLab|LiveAlert', l)][-12:]
+           if re.search(r'LiveLab|LiveAlert', l) and not re.search(r'op=\w+ ack=', l)][-12:]  # acks are plumbing
     am = [re.sub(r'^\s*\d+\.\d+\s+', '', l)[:200] for l in log.splitlines()
           if 'ActivityManager' in l and es.APP_ID in l][:12]
     services = sh('dumpsys', 'activity', 'services', es.APP_ID)
