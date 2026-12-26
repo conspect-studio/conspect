@@ -36,7 +36,10 @@ internal class BatteryWarning {
  */
 internal object BatteryLevel {
     fun of(level: Int, scale: Int, plugged: Int): Pair<Int, Boolean> {
-        val pct = if (level >= 0 && scale > 0) (level * 100 / scale).coerceIn(0, 100) else 100
+        val pct = if (unknown(level, scale)) 100 else level * 100 / scale
         return pct to (plugged != 0)
     }
+
+    /** No usable level: missing extras, scale 0, or a level outside 0..scale. */
+    fun unknown(level: Int, scale: Int): Boolean = level < 0 || scale <= 0 || level > scale
 }

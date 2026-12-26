@@ -490,6 +490,13 @@ def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[st
     add(20, 'battery-5', ['dumpsys', 'battery', 'unplug'], ['dumpsys', 'battery', 'set', 'level', '5'])
     add(20, 'battery-1', ['dumpsys', 'battery', 'unplug'], ['dumpsys', 'battery', 'set', 'level', '1'])
     add(10, 'battery-reset', ['dumpsys', 'battery', 'reset'])
+    # Lead: battery saver really on (it throttles CPU and background work on phones); the broadcast must survive it
+    # at the full rate. Saver needs the phone unplugged; the level stays above every warning.
+    add(20, 'saver-on', ['dumpsys', 'battery', 'unplug'], ['dumpsys', 'battery', 'set', 'level', '50'],
+        ['cmd', 'power', 'set-mode', '1'])
+    add(10, 'saver-off', ['cmd', 'power', 'set-mode', '0'], ['dumpsys', 'battery', 'reset'])
+    # Not a check of ours (lead): the live path has no low-storage logic and the ISO reads the real free bytes, so
+    # 'force-low' only shows live goes on. A real full-disk test belongs to the high-resolution ISO work.
     add(20, 'low-storage', ['cmd', 'devicestoragemonitor', 'force-low'])
     add(10, 'storage-reset', ['cmd', 'devicestoragemonitor', 'reset'])
     out.append((t, 'call', [['__emu__', 'gsm', 'call', '5551234']]))
@@ -2264,6 +2271,26 @@ BATTERY_EXPECT = {
     'battery-reset': (None, True, None, '-'),
 }
 BATTERY_SEEN_S = 4  # the service reads the device facts once a second
+SAVER_EVENTS = ('saver-on',)
+# SystemUI on the google_apis image offers battery saver at the trigger level and crashes on a missing Google
+# provider (run 51965818828, 'flipendo'). The leg turns the offer off and restores it; the level the app reads is
+# unchanged (battery_proof must still pass).
+TRIGGER_SETTING = ('global', 'low_power_trigger_level')
+
+
+def step_report(log: str, seconds: dict[int, tuple[int, int]], fps: int = BG_FPS) -> list[dict]:
+    """Pure (lead): every live encoder built after the first (a size step or a rebuild), with the receiver's frames
+    missing from 1 s before to 3 s after it, and the hand-off's gap_us when it was make before break (None: break then
+    make). Reported for every step; frames missing in the leg fail through require_full_rate and size_handoffs."""
+    enc = [(float(m[1]), m[2]) for m in re.finditer(r'^\s*(\d+\.\d+)\s.*LiveCamera: encoder \S+ (\d+x\d+)@\d+', log, re.M)]
+    hand = [(float(m[1]), int(m[3])) for m in HANDOFF_LINE.finditer(log)]
+    rows = []
+    for at, size in enc[1:]:
+        a = int(at) - 1
+        got = [seconds[k][0] for k in range(a, a + 5) if k in seconds]
+        gap = next((g for t, g in hand if at <= t <= at + 3), None)
+        rows.append(dict(at=at, size=size, gap_us=gap, receiver_frames_missing=max(0, fps * 5 - sum(got)) if got else None))
+    return rows
 
 
 def battery_proof(log: str, events: list[dict]) -> tuple[list[dict], list[str]]:
@@ -2327,6 +2354,11 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         device.raw('shell', 'pm', 'grant', es.APP_ID,
                    'android.permission.' + perm, timeout=30)
     result: dict = {}
+    try:
+        trigger = device.raw('shell', 'settings', 'get', *TRIGGER_SETTING, timeout=30).stdout.decode('utf-8', 'replace').strip()
+        device.raw('shell', 'settings', 'put', *TRIGGER_SETTING, '0', timeout=30)
+    except Exception:
+        trigger = None
     if receiver is not None:
         fingerprint, receiver_text = receiver.fingerprint, receiver.text
     worker = threading.Thread(target=lambda: result.setdefault(
@@ -2368,6 +2400,14 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         print(f'background event t={at}s {label} exit={codes} offset_ms={clk["offset_ms"]} '
               f'clock_error_ms={clk["clock_error_ms"]}', file=sys.stderr)
     worker.join(timeout=bg_seconds(events) + 240)
+    try:
+        if trigger is not None:
+            if trigger in ('', 'null'):
+                device.raw('shell', 'settings', 'delete', *TRIGGER_SETTING, timeout=30)
+            else:
+                device.raw('shell', 'settings', 'put', *TRIGGER_SETTING, trigger, timeout=30)
+    except Exception:
+        pass
     leg_log(device, 'background', logs)
     out = result.get('out', '')
     (logs / 'background-instrumentation.log').write_text(redact(out))
@@ -2424,7 +2464,10 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     print('size steps (make before break): ' + json.dumps(verdict['size_handoffs']), file=sys.stderr)
     kill_bad += handoff_bad
     if recv:
-        verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS, app_log=app_log)
+        verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS + SAVER_EVENTS, app_log=app_log)
+        verdict['steps'] = step_report(app_log, recv)
+        for row in verdict['steps']:
+            print('step ' + ' '.join(f'{k}={v}' for k, v in row.items()), file=sys.stderr)
         print('full rate under heat and battery steps: ' + json.dumps(verdict['full_rate']), file=sys.stderr)
         receiver_bad += rate_bad
     d = verdict.get('delivery')

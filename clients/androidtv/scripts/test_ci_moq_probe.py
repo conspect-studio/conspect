@@ -1495,6 +1495,26 @@ class SizeHandoffTest(unittest.TestCase):
         self.assertEqual(([], []), mp.size_handoffs(''))
 
 
+class SaverAndStepsTest(unittest.TestCase):
+    def test_saver_is_really_on_unplugged_and_off_after(self):
+        ev = {label: cmds for _, label, cmds in mp.bg_events()}
+        self.assertIn(['cmd', 'power', 'set-mode', '1'], ev['saver-on'])
+        self.assertEqual(['dumpsys', 'battery', 'unplug'], ev['saver-on'][0])
+        self.assertIn(['cmd', 'power', 'set-mode', '0'], ev['saver-off'])
+        self.assertEqual(('saver-on',), mp.SAVER_EVENTS)
+
+    def test_every_step_reports_its_gap_and_receiver_frames_missing(self):
+        log = ('   100.000  1 2 I LiveCamera: encoder c2 640x360@30 software=true\n'
+               '   200.400  1 2 I LiveCamera: encoder c2 320x180@30 software=true\n'
+               '   200.900  1 2 I LiveRig: size step handed over in 500 ms gap_us=33333 forced=false\n'
+               '   300.100  1 2 I LiveCamera: encoder c2 640x360@30 software=true\n')
+        secs = {k: (30, 47) for k in range(90, 320)}
+        secs[300] = (10, 47)
+        rows = mp.step_report(log, secs)
+        self.assertEqual([('320x180', 33333, 0), ('640x360', None, 20)],
+                         [(r['size'], r['gap_us'], r['receiver_frames_missing']) for r in rows])
+
+
 class SwitchProofTest(unittest.TestCase):
     """Lead (#1070): Switch through the real button, live: the picture changed, back within 1 s, sound never stops,
     the sent size kept, and the app says which side and turn."""

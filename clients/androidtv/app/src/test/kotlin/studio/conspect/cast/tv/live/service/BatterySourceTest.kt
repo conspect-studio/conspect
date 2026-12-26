@@ -22,6 +22,8 @@ class BatterySourceTest {
         assertEquals(100 to false, BatteryLevel.of(40, 0, 0))
         assertEquals(100 to false, BatteryLevel.of(40, -1, 0))
         assertEquals(100 to false, BatteryLevel.of(250, 100, 0))
+        assertEquals(listOf(true, true, true, false, false), listOf(BatteryLevel.unknown(-1, 100), BatteryLevel.unknown(40, 0),
+            BatteryLevel.unknown(101, 100), BatteryLevel.unknown(0, 100), BatteryLevel.unknown(100, 100)))
     }
 
     @Test fun theLogLineSaysLevelStepAndWarning() {

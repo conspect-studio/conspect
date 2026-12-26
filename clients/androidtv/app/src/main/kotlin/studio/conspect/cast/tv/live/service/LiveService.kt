@@ -563,13 +563,17 @@ class LiveService : Service() {
         // property reads the health HAL directly, so 'dumpsys battery set level' never reached the governor, and the
         // emulator's battery legs passed without any step or warning). Same values on a phone.
         val b = runCatching { registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
-        val (pct, charging) = BatteryLevel.of(b?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1,
-            b?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1) ?: -1,
+        val level = b?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = b?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val (pct, charging) = BatteryLevel.of(level, scale,
             b?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0)
+        // Lead: a phone that never reports a level is visible once (it reads as 100 %, so no battery step or warning).
+        if (BatteryLevel.unknown(level, scale) && !batteryUnknownSaid) { batteryUnknownSaid = true; android.util.Log.i("LiveService", "battery unknown") }
         return DeviceFacts(thermal, pct, charging)
     }
 
     private var lastDeviceLine: String? = null
+    private var batteryUnknownSaid = false
     internal val currentStep: DeviceStep get() = lastStep
     /** At the lowest size and the encoder still cannot keep up: the full rate is kept and the screen says so (#1156). */
     internal val encoderOverloaded: Boolean get() = encoderLoad.overloaded
