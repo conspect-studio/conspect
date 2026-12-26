@@ -93,6 +93,9 @@ class LiveControllerTest {
         val note = OutcomeNote.text(OutcomeRecord(Outcome.INTERRUPTED, alive.startedAtMs, alive.aliveAtMs, everSent = true),
             alive.aliveAtMs + 6 * 60_000)
         assertEquals("Broadcast ended 6 min ago · the app was closed · not live now", note)
+        // ShellActivity opens the preview itself on the same rule (run 9e82f26c: nothing opened it).
+        assertFalse(LiveController.resumeExpired(alive, alive.aliveAtMs + LiveController.RESUME_WINDOW_MS))
+        assertTrue(LiveController.resumeExpired(alive, alive.aliveAtMs + LiveController.RESUME_WINDOW_MS + 1))
         // Android's own Stop / force-stop is the user's stop.
         val d = LiveController()
         val stopped = d.on(LiveEvent.Restored(intent, ExitKind.USER_REQUESTED))

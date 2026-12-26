@@ -85,7 +85,12 @@ internal sealed class LiveMode {
 }
 
 internal class LiveController {
-    companion object { const val RESUME_WINDOW_MS = 5 * 60_000L }
+    companion object {
+        const val RESUME_WINDOW_MS = 5 * 60_000L
+        /** Pure: a tap on "interrupted" this late opens the preview instead of resuming (the activity and the
+         *  controller decide the same way). */
+        fun resumeExpired(intent: LiveIntent, wallNowMs: Long) = wallNowMs - intent.aliveAtMs > RESUME_WINDOW_MS
+    }
 
     var mode: LiveMode = LiveMode.Idle
         private set
@@ -105,7 +110,7 @@ internal class LiveController {
     fun on(e: LiveEvent): List<LiveEffect> = when (e) {
         is LiveEvent.UserStart -> start(e.intent, e.nowMs)
         is LiveEvent.ResumeTap -> (mode as? LiveMode.Interrupted)?.let {
-            if (e.wallNowMs - it.intent.aliveAtMs > RESUME_WINDOW_MS) {
+            if (resumeExpired(it.intent, e.wallNowMs)) {
                 mode = LiveMode.Idle
                 listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent, LiveEffect.RecordInterrupted(it.intent),
                     LiveEffect.OpenPreview(it.intent))

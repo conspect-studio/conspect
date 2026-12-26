@@ -80,6 +80,23 @@ open class ShellActivity : Activity() {
         // intent stays, so the window still counts from the original time.
         val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
             studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load()
+        val svc = Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
+            .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP)
+        // Too late to resume (run 9e82f26c, late-tap: the service decided "open the preview" but only an activity can,
+        // and none did; the lab's screen stayed on top). This visible activity opens the live screen itself, with
+        // the ending recorded first so the screen says the broadcast ENDED; the service still gets the tap to
+        // cancel the alert and clear the intent.
+        if (kept != null && studio.conspect.cast.tv.live.service.LiveController.resumeExpired(kept, System.currentTimeMillis())) {
+            studio.conspect.cast.tv.live.service.OutcomeStore(studio.conspect.cast.tv.live.service.LiveService.outcomeFile(this))
+                .record(studio.conspect.cast.tv.live.service.OutcomeRecord(studio.conspect.cast.tv.live.service.Outcome.INTERRUPTED,
+                    kept.startedAtMs, kept.aliveAtMs, everSent = kept.sent))
+            startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination))
+            runCatching { if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc) }
+            return
+        }
         if (kept != null && studio.conspect.cast.tv.live.service.LiveService.rigFactory == null &&
             !studio.conspect.cast.tv.live.service.LiveConnection.installFor(kept.engineId, kept.objectId)) {
             startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
@@ -88,8 +105,6 @@ open class ShellActivity : Activity() {
                 .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination))
             return
         }
-        val svc = Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
-            .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP)
         runCatching { if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc) }
     }
 

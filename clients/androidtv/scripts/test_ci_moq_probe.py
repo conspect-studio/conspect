@@ -1159,3 +1159,31 @@ class ClockOffsetTest(unittest.TestCase):
         self.assertEqual((15, True), (v['cut_ticks'], v['ok']))
         v = mp.combined_verdict('\n'.join(lines), [dict(event='network-off', unix_ms=60_000)], None, None)
         self.assertIn('network-off: clock not measured', v['failures'])
+
+
+class NotificationTapTest(unittest.TestCase):
+    """Lead (run 9e82f26c): the late tap goes through the notification's own PendingIntent, from the shade."""
+    SHADE = ('<?xml version=\'1.0\' ?><hierarchy rotation="0">'
+             '<node index="0" text="" class="android.widget.FrameLayout" package="com.android.systemui" bounds="[0,0][1080,2400]">'
+             '<node index="1" text="Broadcast interrupted · tap to resume" resource-id="android:id/title" '
+             'class="android.widget.TextView" package="com.android.systemui" bounds="[189,640][700,700]"/>'
+             '</node></hierarchy>')
+
+    def test_the_title_is_found_and_tapped(self):
+        ui, calls = FakeUi(self.SHADE), []
+
+        def sh(*a, t=30):
+            calls.append(a)
+            r = ui(a)
+            return '' if r is None else r
+        self.assertEqual('notification', mp.tap_notification(sh, mp.INTERRUPTED_TITLE, sleep=lambda s: None))
+        self.assertIn(('input', 'tap', '444', '670'), calls)
+
+    def test_no_notification_is_said_and_fails_the_late_tap(self):
+        ui = FakeUi(TREE)
+        sh = lambda *a, t=30: ui(a) or ''
+        via = mp.tap_notification(sh, mp.INTERRUPTED_TITLE, sleep=lambda s: None)
+        self.assertTrue(via.startswith('not in the shade: no node'), via)
+        bad = mp.late_tap_problems(dict(tap_via=via, tap_activity=mp.LIVE_ACTIVITY,
+                                        tap_says=dict(chip='Not live', banner='Broadcast ended 6 min ago')))
+        self.assertEqual(1, len(bad)); self.assertIn('tapped through the shell action instead', bad[0])

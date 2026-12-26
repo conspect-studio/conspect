@@ -853,10 +853,42 @@ def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
     return out[:60]
 
 
+INTERRUPTED_TITLE = r'Broadcast interrupted'
+
+
+def node_center(ui: str, text_re: str) -> tuple[int, int] | None:
+    """Pure: the centre of the first node whose text or content-desc matches [text_re], from a UI tree."""
+    for m in re.finditer(r'<node\b[^>]*>', ui):
+        node = m.group(0)
+        t = re.search(r'\btext="([^"]*)"', node); d = re.search(r'\bcontent-desc="([^"]*)"', node)
+        if any(x and re.search(text_re, x.group(1)) for x in (t, d)):
+            b = BOUNDS.search(node)
+            if b:
+                x0, y0, x1, y1 = map(int, b.groups())
+                return (x0 + x1) // 2, (y0 + y1) // 2
+    return None
+
+
+def tap_notification(sh, title_re: str, sleep=time.sleep) -> str:
+    """Opens the shade, finds the notification by its title in the UI tree and taps it: 'notification', or why not
+    ('not in the shade: ...'), in which case the shade is closed again."""
+    sh('cmd', 'statusbar', 'expand-notifications')
+    sleep(2)
+    ui = ui_tree(ui_dump(sh))
+    at = node_center(ui, title_re) if ui else None
+    if at is None:
+        sh('cmd', 'statusbar', 'collapse')
+        return 'not in the shade: ' + ('no UI tree' if not ui else f'no node /{title_re}/ ({ui_nodes(ui)} nodes)')
+    sh('input', 'tap', str(at[0]), str(at[1]))
+    return 'notification'
+
+
 def late_tap_problems(r: dict) -> list[str]:
     """Pure: a tap on "interrupted" after the resume window must show the live screen not live, telling the person
     the broadcast ENDED (lead: they must not think it is still running)."""
     bad = []
+    if r.get('tap_via', 'notification') != 'notification':
+        bad.append(f"late-tap: the interrupted notification was {r['tap_via']}; tapped through the shell action instead")
     if r.get('tap_activity') != LIVE_ACTIVITY:
         bad.append(f"late-tap: resumed activity is {r.get('tap_activity') or 'none'}, not the live preview")
     says = r.get('tap_says') or {}
@@ -1366,16 +1398,22 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
         op('age')
         sleep(2)
     sh('logcat', '-c')
-    sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)  # what the notification's tap starts
+    # Lead (run 9e82f26c): tap the notification itself, so its own PendingIntent (ShellActivity with the resume
+    # action, the app's flags) is what runs, as when a person taps it. Not found in the shade: recorded and failed.
+    result['tap_via'] = tap_notification(sh, INTERRUPTED_TITLE, sleep)
+    if result['tap_via'] != 'notification':
+        sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)
     sleep(12)
     tap = lab_logs(device)
+    if mode == 'late-tap':
+        # Lead: the late tap opens the preview AND says the broadcast ended (not just "Not live"). Read BEFORE the
+        # status op: a lab op starts LiveLabActivity in its own task, which then is the resumed activity (run
+        # 9e82f26c reported LiveLabActivity for that reason, whatever the tap had opened).
+        result.update(tap_activity=resumed_activity(sh), tap_says=screen_says(device))
     op('status')
     status = lab_logs(device)
     result.update(tap_resumed=sent_video(tap) > 0, tap_video=sent_video(tap),
                   intent_after_tap='present' if 'intent=present' in status else 'absent')
-    if mode == 'late-tap':
-        # Lead: the late tap opens the preview AND says the broadcast ended (not just "Not live").
-        result.update(tap_activity=resumed_activity(sh), tap_says=screen_says(device))
     op('stop')
     sleep(3)
     result['missing_acks'] = acks
