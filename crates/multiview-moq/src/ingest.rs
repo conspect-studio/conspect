@@ -1678,6 +1678,16 @@ impl IngestHub {
         }
         self.at("remove:undefined");
         let snapshot = self.end_all(source_id, EndReason::SourceRemoved);
+        // Its lead and budget go with it (a re-added id starts at its own
+        // configured lead). Each is a leaf lock, taken one at a time after
+        // `inner` is released; the definition is still write-locked, so no
+        // claim of it can recreate them meanwhile (its tickets are burnt).
+        if let Ok(mut leads) = self.leads.write() {
+            leads.remove(source_id);
+        }
+        if let Ok(mut budgets) = self.budgets.lock() {
+            budgets.remove(source_id);
+        }
         drop(policies);
         if let Some(snapshot) = snapshot {
             self.store.write(&snapshot);
@@ -2260,7 +2270,11 @@ impl IngestHub {
     }
 
     /// The budget a session of `source_id` subscribes with, following live
-    /// changes.
+    /// changes. It inserts on first read on purpose: a session that started
+    /// at the default lead must follow a later [`set_lead`](Self::set_lead)
+    /// through the same channel. Only [`claim`](Self::claim) calls it, for a
+    /// ticket of a defined source; a removal burns those tickets before it
+    /// drops the entry, so an undefined source is never inserted.
     fn budget(&self, source_id: &str) -> watch::Receiver<Duration> {
         self.budgets.lock().map_or_else(
             |_| watch::channel(track_budget(DEFAULT_LEAD)).1,
@@ -2270,6 +2284,15 @@ impl IngestHub {
                     .or_insert_with(|| watch::channel(track_budget(DEFAULT_LEAD)).0)
                     .subscribe()
             },
+        )
+    }
+
+    /// Entries in the lead and budget maps (tests: removal leaves none).
+    #[cfg(test)]
+    fn per_source_entries(&self) -> (usize, usize) {
+        (
+            self.leads.read().map_or(0, |l| l.len()),
+            self.budgets.lock().map_or(0, |b| b.len()),
         )
     }
 
@@ -3679,6 +3702,36 @@ mod tests {
     /// Item 6: the hub learns, changes and removes sources live. Removing
     /// a source ends its session with its own reason and frees it; an engine
     /// with no moq source at boot still has a hub to add one to.
+    #[test]
+    fn a_removed_source_forgets_its_lead_and_budget() {
+        let hub = IngestHub::new(HashMap::new());
+        hub.set_source("cam", SourcePolicy { audio: true }, None)
+            .unwrap();
+        hub.set_lead("cam", Duration::from_millis(600));
+        let lease = hub.issue("cam", request("a")).unwrap();
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
+        assert_eq!(hub.per_source_entries(), (1, 1));
+        hub.remove_source("cam");
+        drop(claim);
+        assert_eq!(hub.per_source_entries(), (0, 0), "nothing kept for it");
+        // Re-added: the default, then its newly configured lead.
+        hub.set_source("cam", SourcePolicy { audio: true }, None)
+            .unwrap();
+        assert_eq!(hub.lead("cam"), DEFAULT_LEAD);
+        hub.set_lead("cam", Duration::from_millis(100));
+        assert_eq!(hub.lead("cam"), Duration::from_millis(100));
+        let lease = hub.issue("cam", request("a")).unwrap();
+        let claim = hub
+            .claim("cam", Some(&format!("ticket={}", lease.ticket)))
+            .unwrap();
+        assert_eq!(*claim.budget.borrow(), track_budget(Duration::from_millis(100)));
+        // Removing an id never defined leaves no entry either.
+        hub.remove_source("ghost");
+        assert_eq!(hub.per_source_entries(), (1, 1));
+    }
+
     #[test]
     fn sources_are_added_changed_and_removed_live() {
         let hub = IngestHub::new(HashMap::new());
