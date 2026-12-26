@@ -394,7 +394,9 @@ internal class MoqPublisher(
                     peerStalled = false; stalledAt = -1; stallsRecovered++; mark("stall-recovered"); dropWarmLease(); view()
                 }
                 StallPolicy.Action.HOLD_UNCONFIRMED -> peerSilent = true
-                StallPolicy.Action.STALL -> { peerStalled = true; stalledAt = now; stalls++; mark("stalled"); view(); warmLease() }
+                StallPolicy.Action.STALL -> {
+                    peerStalled = true; stalledAt = now; stalls++; mark("stalled"); mark("ack-steps:${w.recent.joinToString(";")}"); view(); warmLease()
+                }
             }
             if (peerStalled && stalledAt >= 0 && StallPolicy.switchNow(now - stalledAt + AckWatch.SILENT_MS, offline)) {
                 mark("stall-switch")
@@ -527,8 +529,15 @@ internal class AckWatch {
     /** Packets sent as of the last time the peer was heard: anything beyond is owed a reply. */
     private var sentAtHeard = -1L
 
+    /** The last samples as "sentDelta/receivedDelta" (diagnostics: what the watch saw before a stall). */
+    val recent = ArrayDeque<String>()
+
     fun sample(packetsSent: Long?, packetsReceived: Long?, nowMs: Long): Verdict {
         if (packetsSent == null || packetsReceived == null) return Verdict.OK
+        val got = if (received >= 0) packetsReceived - received else 0
+        if (sent >= 0) { recent.addLast("${packetsSent - sent}/$got"); if (recent.size > 8) recent.removeFirst() }
+        // Diagnostics only (run 51904479070, path-dead-5 took 2163 ms on a 2 s budget): [recent] is marked at a stall,
+        // to show whether lone peer packets (probes through a path dead in our direction only) restarted the clock.
         val heard = received >= 0 && packetsReceived > received
         sent = packetsSent; received = packetsReceived
         // A reply is owed while anything was sent since the peer was last heard. Run 51862616491 (path-dead-5,

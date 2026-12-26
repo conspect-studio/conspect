@@ -242,6 +242,7 @@ PATH_DEAD_S = (2, 5, 20)
 HOST_FW = ('__host__:iptables', '__host__:ip6tables')
 # Lead (#1070): from a dead link to the live screen leaving "Sending".
 STATE_CHANGE_MAX_MS = 2_000
+CLOCK_SKEW_MS = 250
 
 
 def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[str]]]]:
@@ -340,10 +341,16 @@ def state_changes(output: str, events: list[dict]) -> list[dict]:
         if e['event'] != 'network-off' and not e['event'].startswith('path-dead-'):
             continue
         at = e.get('started_ms', e['unix_ms'])
-        before = [v for v in views if v[0] <= at]
+        # The device stamps views with its own clock and the host stamps the event with its own: they differ by tens
+        # of ms (run 51904479070, network-off: the screen left Sending at device 520496, the host started the
+        # command at its 52051x, so the flip looked "before" the event and the next non-sending view, 2 min later,
+        # was taken). A flip up to CLOCK_SKEW_MS before the event counts as immediate (0 ms); before that it is not
+        # caused by the event.
+        lo = at - CLOCK_SKEW_MS
+        before = [v for v in views if v[0] <= lo]
         was_sending = bool(before) and before[-1][2]
-        after = next((v for v in views if v[0] > at and not v[2]), None)
-        ms = after[0] - at if after else None
+        after = next((v for v in views if v[0] > lo and not v[2]), None)
+        ms = max(0, after[0] - at) if after else None
         rows.append(dict(event=e['event'], was_sending=was_sending, ms=ms, to=after[1] if after else None,
                          ok=was_sending and ms is not None and ms <= STATE_CHANGE_MAX_MS))
     return rows

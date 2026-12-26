@@ -555,6 +555,18 @@ class DeadLinkTest(unittest.TestCase):
         self.assertEqual([True, False], [r['ok'] for r in rows])
         self.assertEqual('Reconnecting', rows[0]['to'])
 
+    def test_a_flip_stamped_just_before_the_host_event_is_immediate_not_the_next_flip(self):
+        # Run 51904479070, network-off: device clock slightly behind the host's.
+        out = '\n'.join([self.view(493_517, 'Live', True), self.view(520_496, 'Reconnecting', False),
+                         self.view(641_268, 'Connecting', False), self.view(643_370, 'Live', True)])
+        r = mp.state_changes(out, [dict(event='network-off', started_ms=520_520, unix_ms=520_568)])[0]
+        self.assertEqual((True, 0, 'Reconnecting', True), (r['was_sending'], r['ms'], r['to'], r['ok']))
+
+    def test_a_flip_well_before_the_event_is_not_credited_to_it(self):
+        out = '\n'.join([self.view(1_000, 'Live', True), self.view(9_000, 'Reconnecting', False), self.view(20_000, 'Live', True)])
+        r = mp.state_changes(out, [dict(event='path-dead-5', started_ms=10_000, unix_ms=10_050)])[0]
+        self.assertFalse(r['was_sending']); self.assertFalse(r['ok'])
+
     def test_no_state_change_or_not_sending_before_fails(self):
         rows = mp.state_changes(self.view(1000, 'Connecting', False), [dict(event='network-off', started_ms=5000, unix_ms=5000)])
         self.assertFalse(rows[0]['ok'])
