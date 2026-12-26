@@ -22,6 +22,13 @@
 //! * `MOQ_RECEIVER_SOURCES`: comma-separated source ids, default `phone`.
 //! * `MOQ_RECEIVER_TOKEN`: the sources' publish token, default `dev-token`.
 //! * `MOQ_RECEIVER_SECS`: exit after this many seconds (default: run forever).
+//! * `MOQ_RECEIVER_SNAPSHOT_DIR`: once per second and source with a decoded
+//!   picture that second, write the tile's current picture (after catalog
+//!   rotation: the upright, contained 1280x720 tile the engine composites)
+//!   as `<dir>/<source>-<n>.y4m`, one 640x360 4:2:0 frame (~346 KB; every
+//!   second pixel). The newest [`SNAPSHOTS_KEPT`] per source are kept; older
+//!   ones are deleted. Each write prints
+//!   `RECV-SNAPSHOT unix_ms=<ms> source=<id> session=<n> file=<path>`.
 //!
 //! Output (stdout, one record per line, `key=value`, no spaces in values):
 //! ```text
@@ -61,6 +68,37 @@ use multiview_control::moq_startup::MoqWt;
 use multiview_h3::{EndpointParts, H3Endpoint, H3Limits, WtHandler};
 use multiview_moq::ingest::{IngestHub, SourcePolicy};
 use tokio_rustls::rustls;
+
+/// Snapshots kept per source (the oldest is deleted).
+const SNAPSHOTS_KEPT: u64 = 30;
+
+/// One NV12 tile as a single-frame Y4M (`C420jpeg`), halved in both
+/// directions by taking every second sample.
+fn y4m(tile: &multiview_compositor::pipeline::Nv12Image) -> Vec<u8> {
+    let size = |n: u32| usize::try_from(n).unwrap_or(0);
+    let (w, h) = (size(tile.width()), size(tile.height()));
+    let (ow, oh) = (w / 2, h / 2);
+    let (cw, ch) = (ow.div_ceil(2), oh.div_ceil(2));
+    let mut out = format!("YUV4MPEG2 W{ow} H{oh} F1:1 Ip A1:1 C420jpeg\nFRAME\n").into_bytes();
+    let y = tile.y_plane();
+    for row in 0..oh {
+        out.extend((0..ow).map(|x| y.get((2 * row) * w + 2 * x).copied().unwrap_or(16)));
+    }
+    // NV12 chroma is (w/2)x(h/2) interleaved Cb,Cr; the halved picture's
+    // chroma takes every second sample of it.
+    let uv = tile.uv_plane();
+    let cstride = w.div_ceil(2) * 2;
+    for plane in 0..2 {
+        for row in 0..ch {
+            out.extend((0..cw).map(|x| {
+                uv.get((2 * row) * cstride + (2 * x) * 2 + plane)
+                    .copied()
+                    .unwrap_or(128)
+            }));
+        }
+    }
+    out
+}
 
 fn env(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_owned())
@@ -337,6 +375,11 @@ async fn main() {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tracked: HashMap<String, Tracker> = HashMap::new();
     let mut sessions: HashMap<String, u64> = HashMap::new();
+    let snapshot_dir = std::env::var_os("MOQ_RECEIVER_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &snapshot_dir {
+        std::fs::create_dir_all(dir).expect("MOQ_RECEIVER_SNAPSHOT_DIR");
+    }
+    let mut snapshots: HashMap<String, u64> = HashMap::new();
     loop {
         tick.tick().await;
         let now_ms = unix_ms();
@@ -397,6 +440,23 @@ async fn main() {
                 t.last_media_unix_ms
             };
             t.longest_gap_ms = t.longest_gap_ms.max(now_ms.saturating_sub(since));
+            if let (Some(dir), true) = (&snapshot_dir, video > 0) {
+                if let Some(tile) = stores.get(id).and_then(|(store, _)| store.slot().load()) {
+                    let n = snapshots.entry(id.clone()).or_default();
+                    let file = dir.join(format!("{id}-{n:06}.y4m"));
+                    if std::fs::write(&file, y4m(&tile)).is_ok() {
+                        println!(
+                            "RECV-SNAPSHOT unix_ms={now_ms} source={id} session={} file={}",
+                            t.session,
+                            file.display()
+                        );
+                    }
+                    if let Some(old) = n.checked_sub(SNAPSHOTS_KEPT) {
+                        let _ = std::fs::remove_file(dir.join(format!("{id}-{old:06}.y4m")));
+                    }
+                    *n += 1;
+                }
+            }
             let vloss = t.status.loss(multiview_moq::ingest::UnitKind::Video).get();
             let aloss = t.status.loss(multiview_moq::ingest::UnitKind::Audio).get();
             let status = hub.status(&t.source, &t.lease);
@@ -429,4 +489,29 @@ async fn main() {
     hub.shutdown();
     let _ = stores;
     drop(endpoint);
+}
+
+#[cfg(test)]
+mod tests {
+    /// The snapshot is a valid single-frame Y4M of half the tile, and its
+    /// samples are the tile's (a top-white / bottom-black tile stays so).
+    #[test]
+    fn a_snapshot_is_a_halved_y4m_of_the_tile() {
+        let color = multiview_core::color::ColorInfo::default();
+        let mut tile =
+            multiview_compositor::pipeline::Nv12Image::solid(1280, 720, 16, 128, 128, color)
+                .unwrap();
+        tile.planes_mut().0[..1280 * 360].fill(235);
+        let bytes = super::y4m(&tile);
+        let header = b"YUV4MPEG2 W640 H360 F1:1 Ip A1:1 C420jpeg\nFRAME\n";
+        assert!(bytes.starts_with(header));
+        let body = &bytes[header.len()..];
+        assert_eq!(body.len(), 640 * 360 * 3 / 2, "one 4:2:0 frame, ~346 KB");
+        assert_eq!(body[10 * 640 + 5], 235, "top stays white");
+        assert_eq!(body[300 * 640 + 5], 16, "bottom stays black");
+        assert!(
+            body[640 * 360..].iter().all(|c| *c == 128),
+            "neutral chroma"
+        );
+    }
 }
