@@ -125,3 +125,57 @@ fn release_frees_a_viewer_slot() {
     assert!(!handle.release("pgm", n.session_id.as_str()));
     drop(endpoint);
 }
+
+/// The `(kind, direction attribute)` of each m-section of `sdp`, and its
+/// `a=group:BUNDLE` mids.
+fn sections(sdp: &str) -> (Vec<(String, String, String)>, Vec<String>) {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut bundle = Vec::new();
+    for line in sdp.lines() {
+        if let Some(rest) = line.strip_prefix("m=") {
+            out.push((
+                rest.split(' ').next().unwrap().to_owned(),
+                String::new(),
+                String::new(),
+            ));
+        } else if let Some(mids) = line.strip_prefix("a=group:BUNDLE ") {
+            bundle = mids.split(' ').map(str::to_owned).collect();
+        } else if let Some(last) = out.last_mut() {
+            if let Some(mid) = line.strip_prefix("a=mid:") {
+                mid.clone_into(&mut last.2);
+            } else if matches!(
+                line,
+                "a=sendonly" | "a=recvonly" | "a=sendrecv" | "a=inactive"
+            ) {
+                line.trim_start_matches("a=").clone_into(&mut last.1);
+            }
+        }
+    }
+    (out, bundle)
+}
+
+/// Review finding A (#1070): an output that produces no audio must not
+/// advertise live audio. The viewer's audio m-line is answered `inactive`,
+/// still in BUNDLE under its mid; video is unchanged. An output with audio
+/// answers it `sendonly`.
+#[test]
+fn an_output_without_audio_answers_the_audio_m_line_inactive() {
+    let (_sink, feed) = egress_feed();
+    let (endpoint, handle) = WhepServeEndpoint::bind(config_with_advertised()).unwrap();
+    handle.register_output("pgm", 8, feed);
+    let offer = viewer_offer(&[MediaKind::Video, MediaKind::Audio]);
+    for (audio, want) in [(false, "inactive"), (true, "sendonly")] {
+        let answer = handle.negotiate("pgm", &offer, audio).unwrap().answer_sdp;
+        let (sections, bundle) = sections(&answer);
+        assert_eq!(sections.len(), 2, "{answer}");
+        let video = sections.iter().find(|s| s.0 == "video").unwrap();
+        let sound = sections.iter().find(|s| s.0 == "audio").unwrap();
+        assert_eq!(video.1, "sendonly", "{answer}");
+        assert_eq!(sound.1, want, "audio={audio}:\n{answer}");
+        assert!(!sound.2.is_empty(), "the audio m-line keeps its mid");
+        for s in &sections {
+            assert!(bundle.contains(&s.2), "{} in BUNDLE:\n{answer}", s.2);
+        }
+    }
+    drop(endpoint);
+}

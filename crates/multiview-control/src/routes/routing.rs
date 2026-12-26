@@ -449,6 +449,15 @@ pub struct OutputRouteState {
     /// A take held by the fresh gate (engine readback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingRoute>,
+    /// Why a mix-minus return output is silent although its audio names a
+    /// feed (`effective_audio` is then `"none"`): `{"reason": "excluded",
+    /// "source": id}` (the routed source is one its return leaves out;
+    /// `{"reason": "excluded", "redacted": true}` when the caller may not
+    /// read that source) or `{"reason": "no_return"}` (its return bus is
+    /// missing). Absent otherwise (#1070).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
+    pub audio_silenced: Option<serde_json::Value>,
 }
 
 /// A take in progress on one output.
@@ -738,6 +747,22 @@ fn apply_live(
         if let Some(label) = live.audio.as_deref() {
             row.effective_audio = effective_audio_of_label(principal, label);
         }
+        if let Some(reason) = live.audio_silenced.as_deref() {
+            row.effective_audio = serde_json::json!("none");
+            row.audio_silenced = Some(silenced_view(principal, reason));
+        }
+    }
+}
+
+/// The `audio_silenced` value of an engine reason (`excluded:<id>`,
+/// `no_return`), the source id shown only to a caller who may read it.
+fn silenced_view(principal: &Principal, reason: &str) -> serde_json::Value {
+    match reason.strip_prefix("excluded:") {
+        Some(id) if crate::auth::authorize_object(principal, id).is_ok() => {
+            serde_json::json!({"reason": "excluded", "source": id})
+        }
+        Some(_) => serde_json::json!({"reason": "excluded", "redacted": true}),
+        None => serde_json::json!({"reason": reason}),
     }
 }
 
@@ -1032,6 +1057,7 @@ fn output_route_state(
             state: "configured".to_owned(),
             since_tick: None,
             pending: None,
+            audio_silenced: None,
         };
     }
     let tally = match &video {
@@ -1084,6 +1110,7 @@ fn output_route_state(
         state: "configured".to_owned(),
         since_tick: None,
         pending: None,
+        audio_silenced: None,
     }
 }
 
@@ -1125,6 +1152,7 @@ mod redaction_tests {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_silenced: None,
         }
     }
 
@@ -1179,6 +1207,49 @@ mod redaction_tests {
             partial.pending.unwrap().video,
             serde_json::json!({"redacted":true})
         );
+    }
+
+    /// #1070 follow-up: a return output the engine reports as silenced reads
+    /// `effective_audio: "none"` (never the excluded `src:<id>` it names)
+    /// with the reason; the excluded source's id only for a caller who may
+    /// read it.
+    #[test]
+    fn a_silenced_return_says_none_and_why() {
+        let mut feed = OutputCrosspoint::program("ret", "main");
+        feed.video = Some(VideoFeed::Source("bars".into()));
+        feed.audio = AudioFeed::Source("phone".into());
+        let mut current = live("src:bars");
+        current.audio = Some("src:phone".into());
+        current.audio_silenced = Some("excluded:phone".into());
+        let layouts = LayoutSources::new();
+        let read = |current: &crate::output_routing::OutputLive, ids: &[&str]| {
+            let p = scoped(ids);
+            let mut row = on_air_route_state(&p, &layouts, &feed, Some(current), "ret".into());
+            super::apply_live(&p, &layouts, &mut row, Some(current));
+            row
+        };
+        let row = read(&current, &["ret", "bars", "phone"]);
+        assert_eq!(row.effective_audio, serde_json::json!("none"));
+        assert_eq!(
+            row.audio_silenced,
+            Some(serde_json::json!({"reason": "excluded", "source": "phone"}))
+        );
+        let row = read(&current, &["ret", "bars"]);
+        assert_eq!(row.effective_audio, serde_json::json!("none"));
+        assert_eq!(
+            row.audio_silenced,
+            Some(serde_json::json!({"reason": "excluded", "redacted": true}))
+        );
+        current.audio = Some("program".into());
+        current.audio_silenced = Some("no_return".into());
+        let row = read(&current, &["ret", "bars"]);
+        assert_eq!(row.effective_audio, serde_json::json!("none"));
+        assert_eq!(
+            row.audio_silenced,
+            Some(serde_json::json!({"reason": "no_return"}))
+        );
+        current.audio_silenced = None;
+        assert_eq!(read(&current, &["ret", "bars"]).audio_silenced, None);
     }
 
     #[test]
