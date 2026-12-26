@@ -234,10 +234,16 @@ impl LiveAudioClock {
     /// The store frame where sender time `pts_us` plays: the session's
     /// current mapping (anchor, lead, gaps, stretch and cuts included), so a
     /// picture stamped with the same sender time can be placed on its sound.
-    /// `None` before the first block.
+    /// `None` before the first block, while a runaway lead drains (the
+    /// timeline is about to re-anchor), and for a sender time more than
+    /// [`FOLLOW_US`] from the audio (sound absent that long re-anchors when
+    /// it returns). A pure read: no lock, no write.
     #[must_use]
     pub fn position_of(&self, pts_us: i64) -> Option<i64> {
         let (next, expected) = (self.next?, self.expected_us?);
+        if self.anchor == Anchor::Draining || pts_us.saturating_sub(expected).abs() > FOLLOW_US {
+            return None;
+        }
         let delta = i128::from(pts_us.saturating_sub(expected)) * i128::from(self.rate);
         let frames = i64::try_from(delta.div_euclid(1_000_000)).ok()?;
         Some(next.saturating_add(frames))

@@ -302,6 +302,7 @@ async fn main() {
                         tile_h: 720,
                         cadence: multiview_core::time::Rational::new(30, 1),
                         lifecycle: 1,
+                        output_origin: None,
                     },
                     &stop,
                 );

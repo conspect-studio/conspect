@@ -158,52 +158,81 @@ impl PictureDelay {
 /// and the output stamp it is selected by.
 pub type Placement = (Instant, MediaTime);
 
-/// The output media time now, on the run's output clock (`None` before the
-/// program seeds).
-fn output_now(origin: Option<&multiview_engine::epoch::EpochAnchor>) -> Option<i64> {
+/// Output media time now (ns) on the run's output clock: the instant tick
+/// `n` is due is `n` periods. `None` before the program seeds.
+#[must_use]
+pub fn output_now(origin: Option<&multiview_engine::epoch::EpochAnchor>) -> Option<i64> {
     origin.map(|o| o.time().now_nanos().saturating_sub(o.seed_nanos()))
 }
 
-/// Place a picture on the output tick nearest to where its sound plays.
+/// Places a live source's pictures on the output timeline.
 ///
-/// `position` is the bus frame (at `rate` Hz, output-timeline frames: frame
-/// `f` is heard at `f / rate` s of output time) that the sound with the
-/// picture's sender time is placed at, from the same mapping that placed the
-/// sound. The stamp is half an output frame early, so the tile's "latest at
-/// or before the tick" selects the tick nearest to the sound: |A/V| ≤ half a
-/// frame, whatever the arrival jitter. The picture is handed over two ticks
-/// before its tick is due (so the monitors that show the newest picture are
-/// not a lead early), or at once without a running output clock.
-#[must_use]
-pub fn on_sound(
-    position: i64,
-    rate: u32,
-    cadence: multiview_core::time::Rational,
-    origin: Option<&multiview_engine::epoch::EpochAnchor>,
-) -> Placement {
-    let heard = i128::from(position) * 1_000_000_000 / i128::from(rate.max(1));
-    let period = cadence.period_nanos();
-    let stamp = i64::try_from(heard).unwrap_or(i64::MAX) - period / 2;
-    let now = Instant::now();
-    let due = output_now(origin).map_or(now, |out| {
-        let ahead = stamp.saturating_sub(out).saturating_sub(2 * period);
-        now + Duration::from_nanos(u64::try_from(ahead).unwrap_or(0))
-    });
-    (due, MediaTime::from_nanos(stamp))
+/// * With sound: the picture goes to the output tick **nearest** to where
+///   its sound plays. `heard` is the bus frame the sound with the picture's
+///   sender time is placed at, from the very mapping that placed that sound
+///   ([`LiveAudioPlacer::position_of`]): same anchor, lead, cuts, re-anchors
+///   and drift servo, so sync holds through every change of it. The stamp is
+///   half an output frame early, so "latest at or before the tick" selects
+///   the nearest tick: |A/V| ≤ half an output frame, whatever the arrival
+///   jitter.
+/// * Without sound (camera only, mic refused, audio not yet arrived or gone
+///   for over 2 s): its own anchor with the same lead, on the sender's
+///   clock: anchored at output now + lead, continued by sender time, and
+///   re-anchored when a picture would be more than a lead late or more than
+///   four leads early (a stall the lead cannot ride out, a sender jump).
+///   Every switch between the two continues from the last placement, so a
+///   hand-over moves the pictures once, by the difference of the two
+///   anchors (at most the bus read-ahead plus one tick, plus the sender's
+///   own audio/video skew): forward it holds one picture longer; back, the
+///   superseded pictures are dropped, never shown twice or out of order.
+///
+/// A picture is handed to the tile two output ticks before its stamp, or at
+/// once if that has passed (a slow decoder): it is never queued behind its
+/// own tick. Nothing here locks or waits: one decode thread owns it.
+///
+/// [`LiveAudioPlacer::position_of`]: multiview_audio::live_place::LiveAudioPlacer::position_of
+#[derive(Debug, Default)]
+pub struct PictureClock {
+    /// The last placement: (sender µs, output stamp ns).
+    last: Option<(i64, i64)>,
 }
 
-/// Without sound to meet (no audio, or none yet): show the picture `delay`
-/// from now, stamped on the output clock so it is selected as soon as it is
-/// shown. `None` before the program seeds.
-#[must_use]
-pub fn by_wall(
-    delay: Duration,
-    origin: Option<&multiview_engine::epoch::EpochAnchor>,
-) -> Option<Placement> {
-    let out = output_now(origin)?;
-    let delay_ns = i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX);
-    Some((
-        Instant::now() + delay,
-        MediaTime::from_nanos(out.saturating_add(delay_ns)),
-    ))
+impl PictureClock {
+    /// Place a picture with sender time `pts_us`. `heard`: the bus frame
+    /// (at `rate` Hz, on the output timeline) its sound plays at, if the
+    /// source has sound now. `None` when the output clock has not started
+    /// (nothing can be selected yet: the caller falls back to a plain delay).
+    pub fn place(
+        &mut self,
+        pts_us: i64,
+        heard: Option<(i64, u32)>,
+        lead: Duration,
+        cadence: multiview_core::time::Rational,
+        origin: Option<&multiview_engine::epoch::EpochAnchor>,
+    ) -> Option<Placement> {
+        let out = output_now(origin)?;
+        let period = cadence.period_nanos();
+        let lead_ns = i64::try_from(lead.as_nanos()).unwrap_or(i64::MAX);
+        let stamp = if let Some((frame, rate)) = heard {
+            let at = i128::from(frame) * 1_000_000_000 / i128::from(rate.max(1));
+            i64::try_from(at).unwrap_or(i64::MAX) - period / 2
+        } else {
+            let continued = self
+                .last
+                .map(|(p0, s0)| s0.saturating_add(pts_us.saturating_sub(p0).saturating_mul(1_000)));
+            match continued {
+                Some(stamp)
+                    if stamp >= out.saturating_sub(lead_ns)
+                        && stamp <= out.saturating_add(lead_ns.saturating_mul(4)) =>
+                {
+                    stamp
+                }
+                _ => out.saturating_add(lead_ns) - period / 2,
+            }
+        };
+        self.last = Some((pts_us, stamp));
+        let ahead = stamp.saturating_sub(out).saturating_sub(2 * period);
+        let due = Instant::now() + Duration::from_nanos(u64::try_from(ahead).unwrap_or(0));
+        Some((due, MediaTime::from_nanos(stamp)))
+    }
 }

@@ -100,6 +100,15 @@ fn lead_frames(lead: Duration) -> i64 {
 /// Microsecond media clock of the hang legacy container.
 const MICROS: i64 = 1_000_000;
 
+/// The source's lead as the operator set it.
+fn lead_of(drive: &MoqDrive<'_>) -> Duration {
+    drive
+        .hub
+        .map_or(multiview_moq::ingest::DEFAULT_LEAD, |hub| {
+            hub.lead(drive.id)
+        })
+}
+
 /// What a `moq` source's drive loop needs from its ingest plan.
 pub struct MoqDrive<'a> {
     /// Source id (the broadcast name).
@@ -118,6 +127,10 @@ pub struct MoqDrive<'a> {
     pub cadence: Rational,
     /// Source lifecycle generation.
     pub lifecycle: u64,
+    /// The run's output-clock origin (published once the programme seeds):
+    /// pictures are placed on the output tick their sound plays at. `None`
+    /// (tools, unit tests): pictures wait the lead by wall time.
+    pub output_origin: Option<&'a crate::timing_status::EpochAnchorSlot>,
 }
 
 /// Wait for publishers and ingest each until it goes or `stop` is raised.
@@ -188,8 +201,10 @@ struct VideoPath {
     arrivals_start: Instant,
     /// Flooding: only keyframes reach the decoder (bounded decode cost).
     keyframes_only: bool,
-    /// Decoded pictures waiting out the audio lead: (due, picture, pts).
+    /// Decoded pictures waiting for their output tick.
     delayed: crate::live_av::PictureDelay,
+    /// Where each picture goes on the output timeline (on its sound).
+    placing: crate::live_av::PictureClock,
 }
 
 enum AudioDecoder {
@@ -333,7 +348,7 @@ impl<'a> Session<'a> {
         };
         if let Some(decoder) = path.decoder.as_mut() {
             if decoder.send_eof().is_ok() {
-                let _ = path.drain(self.drive, self.publisher);
+                let _ = path.drain(self.drive, self.publisher, self.audio.as_mut());
             }
         }
         path.delayed.flush(self.drive.store, self.drive.lifecycle);
@@ -397,7 +412,7 @@ impl<'a> Session<'a> {
             path.resync();
             return;
         }
-        if let Some(refusal) = path.drain(self.drive, self.publisher) {
+        if let Some(refusal) = path.drain(self.drive, self.publisher, self.audio.as_mut()) {
             self.refuse(refusal);
         }
     }
@@ -493,6 +508,7 @@ impl VideoPath {
             arrivals: 0,
             arrivals_start: Instant::now(),
             delayed: crate::live_av::PictureDelay::new(),
+            placing: crate::live_av::PictureClock::default(),
         }
     }
 
@@ -522,6 +538,38 @@ impl VideoPath {
         }
     }
 
+    /// Where a picture with sender time `raw_pts` (µs) goes on the output
+    /// timeline: on its sound's tick (the placer's own mapping), or on the
+    /// picture's own anchor while there is no sound. `None` without a
+    /// running output clock or a timestamp.
+    fn place(
+        &mut self,
+        drive: &MoqDrive<'_>,
+        raw_pts: Option<i64>,
+        sound: Option<&mut AudioPath>,
+    ) -> Option<crate::live_av::Placement> {
+        let pts_us = raw_pts?;
+        let origin = drive.output_origin.and_then(|slot| slot.load().clone());
+        let heard = match (sound, drive.audio) {
+            (Some(path), Some(store)) => {
+                // The bus may have started since the last block: cut the
+                // backlog now, so the position is the one the bus plays.
+                let _ = path.placer.follow_bus(store);
+                path.placer
+                    .position_of(pts_us)
+                    .map(|frame| (frame, store.format().sample_rate()))
+            }
+            _ => None,
+        };
+        self.placing.place(
+            pts_us,
+            heard,
+            lead_of(drive),
+            drive.cadence,
+            origin.as_deref(),
+        )
+    }
+
     /// Drop decoder state and wait for the next keyframe (with in-band
     /// SPS/PPS), so a new coded size or a corrupt stretch starts clean.
     fn resync(&mut self) {
@@ -532,7 +580,12 @@ impl VideoPath {
 
     /// Decode what is ready and publish it. Runtime limits only ever degrade
     /// (drop, thin, resync, shed to keyframes); nothing here refuses.
-    fn drain(&mut self, drive: &MoqDrive<'_>, publisher: &IngestPublisher) -> Option<Refusal> {
+    fn drain(
+        &mut self,
+        drive: &MoqDrive<'_>,
+        publisher: &IngestPublisher,
+        mut sound: Option<&mut AudioPath>,
+    ) -> Option<Refusal> {
         let tag = CanvasColor::default().output_tag();
         loop {
             let decoder = self.decoder.as_mut()?;
@@ -595,8 +648,16 @@ impl VideoPath {
                 .normalizer
                 .normalize(picture.raw_pts, 0)
                 .unwrap_or(picture.meta.pts);
-            self.delayed
-                .push(drive.store, drive.lifecycle, Arc::new(image), pts);
+            let image = Arc::new(image);
+            match self.place(drive, picture.raw_pts, sound.as_deref_mut()) {
+                Some((due, stamp)) => {
+                    self.delayed
+                        .push_at(drive.store, drive.lifecycle, image, pts, due, stamp);
+                }
+                None => {
+                    self.delayed.push(drive.store, drive.lifecycle, image, pts);
+                }
+            }
             // Every decoded picture follows a keyframe (the loop gates on one).
             publisher.status.mark_video_decoded(true);
         }
@@ -850,6 +911,7 @@ mod tests {
             tile_h: 360,
             cadence: Rational::new(30, 1),
             lifecycle: 1,
+            output_origin: None,
         };
         let publisher = hub.take_publisher("phone").expect("catalog accepted");
         Session::new(&drive, &publisher, 1).run(&stop);
@@ -999,6 +1061,7 @@ mod tests {
                 tile_h: 360,
                 cadence: Rational::new(30, 1),
                 lifecycle: 1,
+                output_origin: None,
             };
             Session::new(&drive, &publisher, 1).run(&stop);
             feeder.join().unwrap();
@@ -1057,6 +1120,7 @@ mod tests {
             tile_h: 360,
             cadence: Rational::new(30, 1),
             lifecycle: 1,
+            output_origin: None,
         };
         let publisher = hub.take_publisher("cam").unwrap();
         Session::new(&drive, &publisher, 1).run(&AtomicBool::new(false));
@@ -1134,6 +1198,7 @@ mod tests {
             tile_h: 360,
             cadence: Rational::new(30, 1),
             lifecycle: 1,
+            output_origin: None,
         };
         let mut session = Session::new(&drive, &publisher, 1);
         let pump = |session: &mut Session<'_>| {
@@ -1230,6 +1295,7 @@ mod tests {
             tile_h: 360,
             cadence: Rational::new(30, 1),
             lifecycle: 1,
+            output_origin: None,
         };
         let mut session = Session::new(&drive, &publisher, 1);
         let placer_lead =

@@ -4071,7 +4071,7 @@ impl Pipeline {
             if let SourceLocation::Moq { audio } = &plan.location {
                 plan.moq_ingest = Some(Arc::clone(&moq_ingest));
                 if *audio {
-                    let store = crate::audio::new_store();
+                    let store = crate::audio::new_placed_store();
                     audio_stores.insert(plan.id.clone(), Arc::clone(&store));
                     plan.moq_audio_store = Some(store);
                 }
@@ -14492,7 +14492,7 @@ impl LiveIngestSpawner {
             // on a run with a program bus) a fresh store joined to the bus.
             plan.moq_ingest = Some(Arc::clone(&self.moq_ingest));
             if let Some(route) = self.audio_route.load().filter(|_| *audio) {
-                let store = crate::audio::new_store();
+                let store = crate::audio::new_placed_store();
                 route.allow_unrouted_unity(&source.id);
                 if route.set_source_audio(&source.id, Some(Arc::clone(&store))) {
                     plan.moq_audio_store = Some(store);
@@ -21462,6 +21462,7 @@ fn ingest_loop(plan: &IngestPlan, stop: &Arc<AtomicBool>) {
                 tile_h: plan.tile_h,
                 cadence: plan.cadence,
                 lifecycle: plan.lifecycle,
+                output_origin: Some(&plan.output_origin),
             },
             stop,
         );
