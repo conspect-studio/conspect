@@ -14,5 +14,7 @@ mod admin;
 mod fixture;
 mod http;
 mod mcp;
+mod registered;
 #[path = "../support/mod.rs"]
 mod support;
+mod upgrade;

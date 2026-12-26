@@ -14,11 +14,14 @@ use base64::Engine as _;
 use serde_json::json;
 
 use super::client::{verify, Unverified};
+use super::credentials::{self, Refusal};
 use super::flow::{valid_challenge, Pending, Redemption};
 use super::limits::Limit;
-use super::page::{render, Connect, KeyError, View, STYLE};
+use super::page::{render, AppIdentity, Connect, KeyError, View, STYLE};
+use super::redirect::Redirect;
+use super::registered::AppId;
 use super::service::CodeRefused;
-use super::table::{Access, Grant, Issued, Refused, ABSOLUTE_TTL, IDLE_TTL};
+use super::table::{Access, Caller, Client, Grant, Issued, Refused, ABSOLUTE_TTL, IDLE_TTL};
 use super::{OAuth, OAuthError};
 use crate::audit::AuditAction;
 use crate::auth::Action;
@@ -35,6 +38,9 @@ const MAX_STATE: usize = 4096;
 pub(crate) const APP_KIND: &str = "connected-app";
 /// RFC 9728 metadata of `/mcp`, named by the 401 challenge.
 pub(crate) const RESOURCE_METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
+
+/// `none` for apps with a metadata document, the others for registered apps.
+const AUTH_METHODS: [&str; 3] = ["none", "client_secret_basic", "client_secret_post"];
 
 /// Sign-in as served on one origin.
 #[derive(Clone)]
@@ -115,14 +121,22 @@ impl Site {
     ) -> Response {
         let redirect = &pending.redirect;
         let local = redirect.is_local();
+        let app = match &pending.client {
+            Client::Document(app) => AppIdentity::Verified {
+                host: app.host.clone(),
+                claimed_name: app.name.clone(),
+                hosts_differ: !local && redirect.host() != app.host,
+            },
+            Client::Registered(app) => AppIdentity::Registered {
+                name: app.name.clone(),
+            },
+        };
         let view = View::Connect(Box::new(Connect {
             request,
-            app_host: pending.client.host.clone(),
-            claimed_name: pending.client.name.clone(),
+            app,
             return_host: redirect.host().to_owned(),
             port: redirect.port().filter(|_| local),
             local,
-            hosts_differ: !local && redirect.host() != pending.client.host,
             access,
             error,
             absolute: Duration::from_secs(ABSOLUTE_TTL),
@@ -199,8 +213,8 @@ pub(crate) fn router(state: &AppState, surface: Surface) -> Router<AppState> {
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
-        "revocation_endpoint_auth_methods_supported": ["none"],
+        "token_endpoint_auth_methods_supported": AUTH_METHODS,
+        "revocation_endpoint_auth_methods_supported": AUTH_METHODS,
         "authorization_response_iss_parameter_supported": true,
         "client_id_metadata_document_supported": true,
     });
@@ -242,7 +256,7 @@ async fn protect(mut response: Response) -> Response {
 }
 
 /// Form or query parameters. A repeated one is an error (OAuth 2.1 section 3).
-struct Params(Vec<(String, String)>);
+pub(super) struct Params(Vec<(String, String)>);
 
 impl Params {
     fn parse(encoded: &[u8]) -> Self {
@@ -250,10 +264,14 @@ impl Params {
     }
 
     /// The value of a parameter present exactly once.
-    fn one(&self, name: &str) -> Option<&str> {
+    pub(super) fn one(&self, name: &str) -> Option<&str> {
         let mut values = self.0.iter().filter(|(key, _)| key == name);
         let (_, value) = values.next()?;
         values.next().is_none().then_some(value.as_str())
+    }
+
+    pub(super) fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|(key, _)| key == name)
     }
 
     fn repeated(&self) -> bool {
@@ -278,7 +296,7 @@ impl Params {
             .await
             .ok()?
             .ok()?;
-        Some(Self::parse(&bytes)).filter(|params| !params.repeated())
+        Some(Self::parse(&bytes))
     }
 }
 
@@ -287,6 +305,23 @@ fn peer(extensions: &axum::http::Extensions) -> IpAddr {
     extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |info| info.0.ip())
+}
+
+/// Identify the app and match its redirect. A registered id is never fetched.
+async fn identify(
+    oauth: &OAuth,
+    client_id: &str,
+    redirect_uri: &str,
+) -> Result<(Client, Redirect), Unverified> {
+    let Some(id) = AppId::parse(client_id) else {
+        return verify(oauth.fetcher(), client_id, redirect_uri).await;
+    };
+    let app = oauth
+        .app(id)
+        .ok_or(Unverified("no registered app has this client_id"))?;
+    let redirect = Redirect::matching(redirect_uri, &app.redirect_uris)
+        .ok_or(Unverified("redirect_uri is not registered for this app"))?;
+    Ok((Client::Registered(app.client(redirect.host())), redirect))
 }
 
 /// `GET /oauth/authorize`: verify the app, then show the form.
@@ -303,7 +338,7 @@ async fn authorize(
     }
     let params = Params::parse(query.unwrap_or_default().as_bytes());
     let verified = match (params.one("client_id"), params.one("redirect_uri")) {
-        (Some(client), Some(redirect)) => verify(site.oauth.fetcher(), client, redirect).await,
+        (Some(client), Some(redirect)) => identify(&site.oauth, client, redirect).await,
         _ => Err(Unverified("client_id or redirect_uri missing or repeated")),
     };
     let (client, redirect) = match verified {
@@ -349,7 +384,7 @@ async fn authorize(
     match begun {
         Ok(id) => site.form(StatusCode::OK, &pending, id, Access::View, None),
         Err(error) => {
-            tracing::info!(error, client = %pending.client.host, "MCP sign-in refused");
+            tracing::info!(error, client = %pending.client.label(), "MCP sign-in refused");
             site.notice(
                 StatusCode::BAD_REQUEST,
                 &View::NotUsable {
@@ -394,7 +429,8 @@ async fn submit(
     if !same_origin(&parts.headers, &site.issuer) {
         return site.notice(StatusCode::FORBIDDEN, &View::Refused);
     }
-    let Some(params) = Params::read(&parts.headers, body).await else {
+    let params = Params::read(&parts.headers, body).await;
+    let Some(params) = params.filter(|params| !params.repeated()) else {
         return refused();
     };
     let access = match params.one("access") {
@@ -433,7 +469,12 @@ async fn submit(
     }
     let Ok(principal) = state.api_keys.verify(key) else {
         tracing::warn!(%peer, "MCP sign-in: key not accepted");
-        return again(access, KeyError::NotAccepted);
+        let error = if key.contains('.') {
+            KeyError::NotAccepted
+        } else {
+            KeyError::Incomplete
+        };
+        return again(access, error);
     };
     if access == Access::Operate && !principal.role.can(Action::Write) {
         return again(Access::View, KeyError::ViewOnly);
@@ -445,7 +486,7 @@ async fn submit(
         .and_then(|parent| site.oauth.approve(pending.clone(), parent, access));
     match approved {
         Ok(code) => {
-            tracing::info!(parent_key_id = %principal.key_id, client = %pending.client.host,
+            tracing::info!(parent_key_id = %principal.key_id, client = %pending.client.label(),
                 "MCP sign-in approved");
             site.hand_back(&pending, &[("code", &code)])
         }
@@ -464,31 +505,57 @@ fn token_failure(error: OAuthError) -> Response {
     response
 }
 
-/// Charge the token limit and read the form.
-///
-/// Clients are public. One that sends a credential is refused, not served as
-/// if the credential had been checked.
-async fn token_params(site: &Site, request: Request) -> Result<Params, Response> {
+/// Charge the token limit, read the form and authenticate the caller. A
+/// request that fails here has changed nothing but the limits.
+async fn token_params(site: &Site, request: Request) -> Result<(Params, Option<Caller>), Response> {
     let (parts, body) = request.into_parts();
-    if let Some(wait) = site.oauth.limited(Limit::Token, peer(&parts.extensions)) {
-        let mut response = token_error(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable");
-        retry_after(&mut response, wait);
-        return Err(response);
+    let peer = peer(&parts.extensions);
+    if let Some(wait) = site.oauth.limited(Limit::Token, peer) {
+        return Err(token_limited(wait));
     }
+    let invalid = || token_error(StatusCode::BAD_REQUEST, "invalid_request");
     let params = Params::read(&parts.headers, body)
         .await
-        .ok_or_else(|| token_error(StatusCode::BAD_REQUEST, "invalid_request"))?;
-    let credential = ["client_assertion", "client_assertion_type", "client_secret"]
-        .iter()
-        .any(|name| params.0.iter().any(|(key, _)| key == name));
-    if credential || parts.headers.contains_key(header::AUTHORIZATION) {
-        let mut response = token_error(StatusCode::UNAUTHORIZED, "invalid_client");
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
-        return Err(response);
+        .ok_or_else(invalid)?;
+    let caller = if params.repeated() {
+        if !credentials::any(&parts.headers, &params) {
+            return Err(invalid());
+        }
+        Err(Refusal::Malformed)
+    } else {
+        credentials::caller(&site.oauth, &parts.headers, &params)
+    };
+    let refusal = match caller {
+        Ok(caller) => return Ok((params, caller)),
+        Err(refusal) => refusal,
+    };
+    // Only failures are charged, and only failures are ever refused for it: a
+    // right secret passes, so nobody can lock an app out.
+    let by_app = match refusal {
+        Refusal::Client(Some(app)) => {
+            tracing::warn!(%peer, client = %app, "MCP sign-in: wrong client secret");
+            site.oauth.wrong_secret(app)
+        }
+        Refusal::Client(None) | Refusal::Malformed => None,
+    };
+    let by_address = site.oauth.limited(Limit::Secret, peer);
+    if let Some(wait) = by_app.max(by_address) {
+        return Err(token_limited(wait));
     }
-    Ok(params)
+    if refusal == Refusal::Malformed {
+        return Err(invalid());
+    }
+    let mut response = token_error(StatusCode::UNAUTHORIZED, "invalid_client");
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
+    Err(response)
+}
+
+fn token_limited(wait: Duration) -> Response {
+    let mut response = token_error(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable");
+    retry_after(&mut response, wait);
+    response
 }
 
 /// Audit the end of a grant. `actor` is who ended it.
@@ -523,8 +590,8 @@ async fn token(
     State(state): State<AppState>,
     request: Request,
 ) -> Response {
-    let params = match token_params(&site, request).await {
-        Ok(params) => params,
+    let (params, caller) = match token_params(&site, request).await {
+        Ok(accepted) => accepted,
         Err(response) => return response,
     };
     let invalid = || token_error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -539,8 +606,7 @@ async fn token(
             },
         );
     }
-    let (Some(client_id), Some(resource)) = (params.one("client_id"), params.one("resource"))
-    else {
+    let (Some(caller), Some(resource)) = (caller, params.one("resource")) else {
         return invalid();
     };
     if resource != site.resource() {
@@ -551,11 +617,7 @@ async fn token(
         let Some(token) = params.one("refresh_token") else {
             return invalid();
         };
-        return match site
-            .oauth
-            .refresh(token.to_owned(), client_id.to_owned())
-            .await
-        {
+        return match site.oauth.refresh(token.to_owned(), caller).await {
             Ok(Ok(issued)) => issue(&issued),
             Ok(Err(Refused::Unknown)) => refused(),
             Ok(Err(Refused::Ended {
@@ -577,9 +639,10 @@ async fn token(
     ) else {
         return invalid();
     };
+    let client_id = caller.client_id();
     let redemption = Redemption {
         code: code.to_owned(),
-        client_id: client_id.to_owned(),
+        caller,
         redirect_uri: redirect_uri.to_owned(),
         verifier: verifier.to_owned(),
         resource: resource.to_owned(),
@@ -620,18 +683,14 @@ async fn revoke(
     State(state): State<AppState>,
     request: Request,
 ) -> Response {
-    let params = match token_params(&site, request).await {
-        Ok(params) => params,
+    let (params, caller) = match token_params(&site, request).await {
+        Ok(accepted) => accepted,
         Err(response) => return response,
     };
-    let (Some(token), Some(client_id)) = (params.one("token"), params.one("client_id")) else {
+    let (Some(token), Some(caller)) = (params.one("token"), caller) else {
         return token_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    match site
-        .oauth
-        .revoke_token(token.to_owned(), client_id.to_owned())
-        .await
-    {
+    match site.oauth.revoke_token(token.to_owned(), caller).await {
         Ok(gone) => {
             if let Some(grant) = gone {
                 audit_grant_ended(&state, &grant, "signed out by the app");

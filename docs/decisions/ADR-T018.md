@@ -138,7 +138,9 @@ rather than collapsing to `next` and grinding, and sub-nanosecond-cadence *rejec
   they were missing. `EngineRuntime::keep_every_tick` turns the resync off for those runs: they emit
   every tick late, with a fresh composite after at most `MAX_REPEATS_BETWEEN_CONTROL` repeats. Such a
   run can take longer than its length in real time. Live runs never set it: for them inv #1 and the
-  resync above hold unchanged.
+  resync above hold unchanged. A file source in such a run is decoded at most 1 s ahead of the output,
+  so its pictures wait for their ticks, up to 240 a second (#1123). Live sources and media players do
+  not wait: when the run is far behind, their pictures can still be skipped.
 - **Scope honesty:** this relieves **compositor** load (fewer composites under load). Re-emitted
   ticks still flow to the bake/encode consumer, so **encoder** load per tick is unchanged; under
   encode-bound overload the cadence-hold manifests as repeats feeding the existing

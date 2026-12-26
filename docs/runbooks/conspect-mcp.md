@@ -6,7 +6,7 @@ Conspect serves native Streamable HTTP at `/mcp` on its control listeners. It su
 
 Use this for clients that support OAuth, for example Claude, Claude Code, ChatGPT and VS Code. You need a Conspect key. The app never receives it.
 
-1. Add `https://<your Conspect host>/mcp` as a remote MCP server in the client. Do not add a header or a client secret.
+1. Add `https://<your Conspect host>/mcp` as a remote MCP server in the client. Do not add a header. If the client asks for a client ID and a client secret, see [Home Assistant and other apps with a client secret](#home-assistant-and-other-apps-with-a-client-secret).
 2. The client opens the Conspect page in your browser. Check the app web address and where you go back to. Continue only if you just started this yourself.
 3. Paste a Conspect key: the admin key or a scoped key.
 4. Choose **View only** or **Operate**. Operate can change what is on air.
@@ -20,6 +20,49 @@ What the app can do:
 - It can use `/mcp` only. The REST API, WebSocket and media endpoints refuse its token.
 - It stays connected for up to 90 days. If it is not used for 30 days, it is disconnected sooner.
 - Audit entries name it as `oauth:<id>` and give the key in `parent_key_id`.
+
+### Home Assistant and other apps with a client secret
+
+Home Assistant asks for an OAuth client ID and client secret. An administrator registers it once in Conspect to get them. You need an administrator key without scopes to register the app, and any Conspect key to sign in.
+
+1. Register Home Assistant:
+
+   ```sh
+   curl -fsS -X POST "$CONSPECT_ORIGIN/api/v1/registered-apps" \
+     -H "Authorization: Bearer $CONSPECT_TOKEN" -H 'Content-Type: application/json' \
+     --data '{"app":"home_assistant"}'
+   ```
+
+   The answer has `client_id` and `client_secret`. **The secret is shown only this once.** Keep it until step 5.
+
+2. In Home Assistant, open **Settings > Devices & services**, choose **Add integration** and pick **Model Context Protocol**.
+3. Enter `https://<your Conspect host>/mcp` as the server URL.
+4. Home Assistant asks for application credentials. If it shows a menu, choose **Set up new credentials**. Do not choose **Use existing credentials** when you saved a wrong client ID before: Home Assistant uses it again without asking.
+5. Enter a name, for example "Conspect", then the client ID and the client secret from step 1. If Home Assistant then shows a list of credentials, select this name. An older one can be selected already.
+6. The Conspect page opens. It must say "Added by an administrator". Paste a **Conspect key**, not the client secret: `admin.<secret>` or `<key id>.<secret>`.
+7. Choose **View only** or **Operate**, then **Connect**.
+8. The browser goes to my.home-assistant.io, which forwards it to the Home Assistant saved in this browser. If it asks for an address, enter the address of your own Home Assistant. Choose **Link account** if Home Assistant asks.
+
+Home Assistant renews its access by itself. In Home Assistant, a conversation agent can use the tools after you select Conspect in its settings.
+
+If your Home Assistant does not use My Home Assistant (`my:` or `default_config:` is not in its configuration), register it with its own address: `{"app":"home_assistant","address":"https://home.example.com"}`. Use the address that you open in the browser. It must be `https://` with a host name, or `http://localhost:8123`. For another address, such as `http://homeassistant.local:8123`, turn on My Home Assistant.
+
+For another app, give the return addresses from its documentation: `{"app":"other","name":"My app","redirect_uris":["https://app.example.com/callback"]}`. The app must use PKCE `S256` and send `resource`. It can send its secret as `client_secret_post` or `client_secret_basic`.
+
+List the registered apps, or remove one and all its connections:
+
+```sh
+curl -fsS "$CONSPECT_ORIGIN/api/v1/registered-apps" -H "Authorization: Bearer $CONSPECT_TOKEN"
+curl -fsS -X DELETE "$CONSPECT_ORIGIN/api/v1/registered-apps/<client_id>" -H "Authorization: Bearer $CONSPECT_TOKEN"
+```
+
+To replace a lost secret, or after an app was removed:
+
+1. In Home Assistant, delete the Model Context Protocol entry for Conspect. **Reconfigure** does not help: it uses the old client ID again.
+2. In **Settings > Devices & services**, open the three-dot menu, choose **Application credentials** and delete the old credentials. Home Assistant refuses this while an entry uses them.
+3. In Conspect, remove the app if it is still registered. Then start again at step 1 above.
+
+Disconnecting an app, as described next, ends one connection but keeps the app registered.
 
 ### Disconnect an app
 
@@ -39,8 +82,8 @@ To disconnect every app that used one key, change that key's secret or remove th
 ### Requirements
 
 - The network front door with `[network] public_host` and HTTPS. The `[control]` listener does not serve sign-in.
-- Authentication enabled, and a run from a configuration file. Connections are stored in `.multiview/oauth` beside it. The path of the configuration directory must not contain a symlink, or sign-in stays off. On macOS, `/tmp` and `/var` are symlinks: use `/private/tmp` or `/private/var`, or keep the configuration somewhere else.
-- Outbound HTTPS from the server. For each sign-in it reads the app's public description from the app's own web address.
+- Authentication enabled, and a run from a configuration file. Connections and registered apps are stored in `.multiview/oauth` beside it. The path of the configuration directory must not contain a symlink, or sign-in stays off. On macOS, `/tmp` and `/var` are symlinks: use `/private/tmp` or `/private/var`, or keep the configuration somewhere else.
+- Outbound HTTPS from the server. For each sign-in it reads the app's public description from the app's own web address. A registered app does not need this.
 
 ### If it does not work
 
@@ -48,6 +91,9 @@ To disconnect every app that used one key, change that key's secret or remove th
 |---|---|
 | The client says the server does not support sign-in | Check that `/.well-known/oauth-protected-resource/mcp` answers on the public host. If it is 404, check the requirements above. The log has `browser sign-in for MCP clients is ready` when it is on, and `browser sign-in for MCP clients is off` with an `error` when its storage cannot be used. |
 | "Conspect could not verify this app" | The server could not read the app's description, or the return address is not registered in it. Check outbound HTTPS. The log line `MCP sign-in refused: app not verified` has the `reason`. |
+| The same page, for a registered app | The client ID is not registered on this server, or the app returns to another address than the registered one. Compare the client ID with `/api/v1/registered-apps`. For Home Assistant, check whether it uses My Home Assistant. |
+| Home Assistant stops after the Conspect page with an authorization error, or the log has `MCP sign-in: wrong client secret` | The client secret is wrong or its app was removed. Remove the app, add it again and enter the new client ID and secret. After 10 wrong secrets the server answers 429 to further wrong ones; the right secret always works. |
+| The log says `registered apps are off` | `.multiview/oauth/registered.json` cannot be used. Other apps still work. It must be a 0600 file owned by the service user. If it is corrupt, move it away and restart, then register the apps again. |
 | "This app sent a request Conspect cannot use" | The client asked for something that Conspect does not accept. Check that the URL in the client is exactly `https://<your Conspect host>/mcp`. |
 | "Conspect cannot connect apps right now" | Too many apps are connected (256 at most, counting sign-ins that are not finished). Disconnect unused apps in Settings, then try again. The log line `MCP sign-in refused` has `error="temporarily_unavailable"`. With `error="server_error"`, the server could not make a sign-in request: check the host. A disk that cannot save does not show this page; see the 503 row below. |
 | "This request has expired" | Pages last 5 minutes and work once. Start again from the app. |
@@ -57,7 +103,7 @@ To disconnect every app that used one key, change that key's secret or remove th
 | The app or the client reports 503 | Connected-app changes cannot be saved. The log has `MCP sign-in: token request failed` or `connected app could not be removed from storage`. Check the disk that holds the configuration directory. |
 | The log says `browser sign-in for MCP clients is off: check .multiview/oauth beside the configuration file (directory 0700, file 0600, no symlink)` | With `error=storage did not answer within 5 s`, check the disk, then restart. Otherwise: the directory must be 0700 and the file 0600, both owned by the service user. If the file is corrupt, move it away and restart. All apps must then sign in again. |
 
-Some clients cannot use this: they need Dynamic Client Registration, or they do not support client metadata documents. Gemini CLI was reported to be one of them in October 2026. Give these clients a bearer key as described next.
+Some clients cannot use this: they need Dynamic Client Registration, or they support neither client metadata documents nor a client ID and secret. Gemini CLI was reported to be one of them in October 2026. Give these clients a bearer key as described next.
 
 ## Install with a bearer key
 

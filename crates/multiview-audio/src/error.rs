@@ -59,6 +59,12 @@ pub enum AudioError {
     #[cfg(feature = "ffmpeg")]
     #[error("audio decode failed: {0}")]
     Decode(String),
+
+    /// The input opened and has no audio stream. That is how the source is, not a
+    /// fault of the connection.
+    #[cfg(feature = "ffmpeg")]
+    #[error("the input has no audio stream")]
+    NoAudioStream,
 }
 
 impl From<AudioError> for multiview_core::Error {

@@ -10,7 +10,7 @@ use super::flow::Pending;
 use super::redirect::Redirect;
 use super::secret::{Digest, MacKey};
 use super::service::Clock;
-use super::table::{Client, Parent, Parents};
+use super::table::{Caller, Client, DocumentClient, Parent, Parents};
 use crate::auth::{Principal, Role};
 
 pub(crate) const CLIENT: &str = "https://app.example/client.json";
@@ -75,11 +75,16 @@ impl Parents for Keys {
 }
 
 pub(crate) fn client() -> Client {
-    Client {
+    Client::Document(DocumentClient {
         id: CLIENT.to_owned(),
         host: "app.example".to_owned(),
         name: "App".to_owned(),
-    }
+    })
+}
+
+/// The caller that [`client`] is.
+pub(crate) fn caller() -> Caller {
+    Caller::Public(CLIENT.to_owned())
 }
 
 pub(crate) fn code() -> Digest {

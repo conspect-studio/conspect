@@ -3260,6 +3260,11 @@ struct IngestPlan {
     /// or reconnected. Unset (no run yet, tests, bounded drives) falls back to
     /// the source-relative stamp. Read lock-free (a `SwapCell` load).
     output_origin: crate::timing_status::EpochAnchorSlot,
+    /// How far the output of a bounded run has got, in output media nanoseconds.
+    /// Such a run can be late, and a file then waits for it (#1123). `None` in a
+    /// live run, where the output never waits and nothing waits for it, and for a
+    /// source started during a run. A media player paces itself and ignores it.
+    output_reached: Option<Arc<AtomicI64>>,
     /// Where a live decode publishes its per-connection output anchor (see
     /// [`LiveAnchor`]) for the audio rail; [`live_anchor_slot`] of the source id
     /// for config sources.
@@ -3368,6 +3373,27 @@ struct IngestPlan {
     /// `None` ⇒ `yt-dlp` is resolved on `PATH` (the resolver's default).
     #[cfg(feature = "youtube")]
     youtube_yt_dlp_path: Option<String>,
+}
+
+impl IngestPlan {
+    /// How far a file is decoded ahead of a late bounded run. It has to be less
+    /// than a tile keeps: [`TileStore::RING_CAPACITY`] pictures, just over 1 s at
+    /// 240 a second.
+    const FILE_LEAD: Duration = Duration::from_secs(1);
+
+    /// Wait until the output of a bounded run is close to `at`, so that no picture
+    /// is dropped before its tick (#1123). At once in a live run.
+    fn wait_for_output(&self, at: MediaTime, stop: &AtomicBool) {
+        let Some(reached) = &self.output_reached else {
+            return;
+        };
+        let lead = i64::try_from(Self::FILE_LEAD.as_nanos()).unwrap_or(i64::MAX);
+        while !stop.load(Ordering::Acquire)
+            && at.as_nanos() > reached.load(Ordering::Acquire).saturating_add(lead)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[cfg(feature = "overlay")]
@@ -5012,6 +5038,7 @@ impl Pipeline {
         let aux = crate::routing_aux::spawn_routing_aux(crate::routing_aux::AuxInputs {
             cadence: self.encode_cfg.cadence,
             rx: aux_rx,
+            dropped: aux_tx.dropped_counter(),
             feeds: Arc::clone(&feeds),
             stores: Arc::clone(&stores),
             preview_selection: preview_selection.clone(),
@@ -6756,8 +6783,11 @@ impl Pipeline {
             .collect();
         // Every decode stamps its frames on the run's output timeline once the
         // program seeds (see `IngestPlan::output_origin`).
+        let output_reached =
+            matches!(policy, SendPolicy::BlockForExact).then(|| Arc::new(AtomicI64::new(0)));
         for plan in &mut plans {
             plan.output_origin = Arc::clone(&self.epoch_anchor);
+            plan.output_reached.clone_from(&output_reached);
         }
         // Native caption readers exist only under `overlay` (they feed the
         // per-tile burn-in renderer); without it there are none.
@@ -7543,6 +7573,9 @@ impl Pipeline {
             };
             if let Some(obs) = hot_tick_observer.as_ref() {
                 obs.fetch_add(1, Ordering::Release);
+            }
+            if let Some(reached) = output_reached.as_ref() {
+                reached.store(frame.pts().as_nanos(), Ordering::Release);
             }
             // The composited canvas, shared (never copied on the clock thread,
             // #311) by the bake/encode fan-out AND the live-preview slot (a
@@ -8707,6 +8740,9 @@ struct StreamEgress {
     /// at the full boundary), while the channel itself never buffers more than
     /// `cap`. So a reader must bound it by `cap + 1`, not `cap`.
     peak_occupancy: Arc<AtomicUsize>,
+    /// Bounded run only: counts every tick and packet the consumer has handled, so
+    /// that [`Self::join`] can tell a slow encoder from one that has stopped.
+    progress: Option<Arc<AtomicU64>>,
 }
 
 /// The folded outcome of joining the egress threads: the report lines (in sink
@@ -8764,6 +8800,7 @@ impl StreamEgress {
         routing: ConsumerRouting,
     ) -> (Self, SyncSender<StreamItem>) {
         let in_flight = Arc::new(AtomicI64::new(0));
+        let progress = Arc::new(AtomicU64::new(0));
         let peak_occupancy = Arc::new(AtomicUsize::new(0));
 
         // Opened codec metadata belongs to the selected video key, never the
@@ -9008,6 +9045,7 @@ impl StreamEgress {
             crate::exit_watchdog::outputs_opened();
         }
         let consumer_in_flight = Arc::clone(&in_flight);
+        let consumer_progress = Arc::clone(&progress);
         let fatal = Arc::new(AtomicBool::new(false));
         let consumer_fatal = Arc::clone(&fatal);
         // Keep a guard outside the spawn closure too: a failed thread spawn
@@ -9097,6 +9135,7 @@ impl StreamEgress {
                     #[cfg(feature = "aes67")]
                     aes67_send_handles,
                     &consumer_in_flight,
+                    &consumer_progress,
                     routing,
                 );
                 // The seam's fault fires only when the consumer itself finished
@@ -9150,6 +9189,7 @@ impl StreamEgress {
                 sinks,
                 in_flight,
                 peak_occupancy,
+                progress: matches!(policy, SendPolicy::BlockForExact).then_some(progress),
             },
             hot_tx,
         )
@@ -9190,9 +9230,24 @@ impl StreamEgress {
         // deadline). With a deadline armed, every phase therefore ends at that
         // same instant, so the join never outlives the bound; without one
         // (offline/library runs) each phase keeps its full grace.
-        let deadline = Instant::now() + join_budget();
+        // A bounded run waits for its encoder (ADR-0025), so there the grace starts
+        // again with every tick and packet (#1127). What is queued is bounded, and
+        // so is the wait. An armed exit deadline still holds: `join_budget` is
+        // never past it.
+        let handled = || {
+            self.progress
+                .as_ref()
+                .map_or(0, |count| count.load(Ordering::Acquire))
+        };
+        let mut seen = handled();
+        let mut deadline = Instant::now() + join_budget();
         while !self.consumer.is_finished() && Instant::now() < deadline {
             std::thread::park_timeout(Duration::from_millis(10));
+            let now = handled();
+            if now != seen {
+                seen = now;
+                deadline = Instant::now() + join_budget();
+            }
         }
         if !self.consumer.is_finished() {
             open_guard.keep_open();
@@ -9398,7 +9453,7 @@ fn spawn_failed_sink(reason: String) -> JoinHandle<Result<SinkRunOutcome, Pipeli
 mod egress_fatal_tests {
     use super::{stop_on_egress_failure, PipelineError, StreamEgress, SINK_WEDGE_GRACE};
     use multiview_engine::StopSignal;
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -9417,6 +9472,41 @@ mod egress_fatal_tests {
             sinks: Vec::new(),
             in_flight: Arc::new(AtomicI64::new(0)),
             peak_occupancy: Arc::new(AtomicUsize::new(0)),
+            progress: None,
+        }
+    }
+
+    /// #1127: at the end of a bounded run a slow encoder may take longer than the
+    /// grace as long as it gets on. One that stops is still given up after it.
+    #[test]
+    fn join_waits_for_a_slow_encoder_that_gets_on() {
+        const STEPS: u32 = 10;
+        for (stops, patient) in [(false, true), (true, true), (false, false)] {
+            let handled = Arc::new(AtomicU64::new(0));
+            let count = Arc::clone(&handled);
+            let consumer = std::thread::spawn(move || {
+                for _ in 0..STEPS {
+                    std::thread::sleep(SINK_WEDGE_GRACE / 4);
+                    count.fetch_add(1, Ordering::Release);
+                }
+                if stops {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+                Ok(Vec::new())
+            });
+            let mut egress = egress_with_consumer(consumer, false);
+            egress.progress = patient.then_some(handled);
+            let started = Instant::now();
+            let outcome = egress.join();
+            let took = started.elapsed();
+            let bound = SINK_WEDGE_GRACE / 4 * STEPS;
+            if patient {
+                assert_eq!(outcome.is_ok(), !stops, "{outcome:?}");
+                assert!(took >= bound, "{took:?}");
+                assert!(took < bound + SINK_WEDGE_GRACE * 4, "{took:?}");
+            } else {
+                assert!(outcome.is_err(), "a live run keeps its 2 s: {outcome:?}");
+            }
         }
     }
 
@@ -11020,6 +11110,7 @@ fn consumer_main<D: WindowDelivery>(
     track_inputs: &multiview_framestore::SwapCell<Arc<Vec<String>>>,
     #[cfg(feature = "aes67")] aes67_send_handles: Vec<multiview_output::aes67::Aes67SenderHandle>,
     in_flight: &AtomicI64,
+    progress: &AtomicU64,
     routing: ConsumerRouting,
 ) -> Result<Vec<crate::binding_delivery::BindingStatus>, PipelineError> {
     let ConsumerRouting {
@@ -11352,6 +11443,7 @@ fn consumer_main<D: WindowDelivery>(
     while let Ok(item) = hot_rx.recv() {
         // One frame left the queue.
         in_flight.fetch_sub(1, Ordering::AcqRel);
+        progress.fetch_add(1, Ordering::Release);
         #[cfg(feature = "_chaos-test-seams")]
         chaos_stall.maybe_stall(item.tick_index);
         #[cfg(test)]
@@ -11858,6 +11950,7 @@ fn consumer_main<D: WindowDelivery>(
             reason: e.to_string(),
         })?;
     for event in waiting_events.into_iter().chain(event_rx.iter()) {
+        progress.fetch_add(1, Ordering::Release);
         if let Err(e) = dispatcher.dispatch(event, Instant::now(), &mut delivery) {
             if !e.is_contained() {
                 return Err(PipelineError::Output {
@@ -18572,6 +18665,7 @@ fn ingest_plan_for(
         display: None,
         store,
         output_origin: crate::timing_status::anchor_slot(),
+        output_reached: None,
         live_anchor: live_anchor_slot(&source.id),
         lifecycle: 0,
         tap: Some(crate::passthrough_tap::source_tap(&source.id)),
@@ -18993,6 +19087,7 @@ fn build_media_player_boot_with_state(
             display: None,
             store,
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -20381,6 +20476,8 @@ fn player_runtime_body(
     let mut active_generation = 0_u64;
     // Pending frame-accurate seek target (decode-and-discard after a seek).
     let mut preroll = SeekPreroll::default();
+    // The decoder stands somewhere else: pictures were shown from memory.
+    let mut decoder_behind = false;
     let mut eof_draining = false;
     let mut eof_drained_frames = 0_u64;
     let mut first = true;
@@ -20545,6 +20642,7 @@ fn player_runtime_body(
                             .demuxer
                             .phase_deadline(crate::player::OpenerConfig::READ_TIMEOUT);
                         if clip.demuxer.seek(micros).is_ok() && clip.decoder.flush().is_ok() {
+                            decoder_behind = false;
                             eof_draining = false;
                             eof_drained_frames = 0;
                             warmup_packets = 0;
@@ -20585,6 +20683,7 @@ fn player_runtime_body(
                             .demuxer
                             .phase_deadline(crate::player::OpenerConfig::READ_TIMEOUT);
                         if clip.demuxer.seek(micros).is_ok() && clip.decoder.flush().is_ok() {
+                            decoder_behind = false;
                             eof_draining = false;
                             eof_drained_frames = 0;
                             warmup_packets = 0;
@@ -20846,11 +20945,20 @@ fn player_runtime_body(
                             *pending_retire = coordinator.retire(old).err();
                             opener.wake();
                         }
-                        if let Some(clip) = current.as_ref() {
+                        if let Some(clip) = current.as_mut() {
                             last = Arc::clone(&clip.first_image);
+                            let first = clip.geometry.in_point();
+                            // The tests with limits are about the seek of a lap, which
+                            // only a clip that is not held has.
+                            #[cfg(test)]
+                            if runtime.preroll_limits.is_some() {
+                                clip.held.refuse();
+                            }
+                            clip.held.keep(&player, handle.eof_policy, first, &last);
                             frame_index = clip.geometry.in_point();
                             // The opener primed exactly the in-point frame.
                             preroll.clear();
+                            decoder_behind = false;
                             eof_draining = false;
                             eof_drained_frames = 0;
                             warmup_packets = 0;
@@ -20986,7 +21094,48 @@ fn player_runtime_body(
             held_target = None;
         }
         let held_seek = held_target.is_some();
-        let action = if current.is_none() {
+        let shown = match current.as_mut() {
+            Some(clip) if !held_seek => {
+                clip.held
+                    .next(&mut player, handle.eof_policy, &mut frame_index)
+            }
+            _ => None,
+        };
+        if decoder_behind && shown.is_none() && player.is_playing_state() {
+            if let Some(clip) = current.as_mut() {
+                decoder_behind = false;
+                let micros = runtime_seek_micros(frame_index, cadence, clip.source_origin_ns);
+                let _seek_budget = clip
+                    .demuxer
+                    .phase_deadline(crate::player::OpenerConfig::READ_TIMEOUT);
+                if clip.demuxer.seek(micros).is_ok() && clip.decoder.flush().is_ok() {
+                    preroll.arm(
+                        frame_index,
+                        preroll_budget(runtime, clip.geometry.out_point()),
+                    );
+                } else {
+                    tracing::warn!(player = %plan.id, frame_index, "player seek failed; held until next load");
+                    player.pause();
+                    let epoch = handle.control_bus.load().clip_epoch.0;
+                    crate::player::publish_status(&runtime.status, |status| {
+                        status.after_seek_failure(epoch, frame_index)
+                    });
+                }
+            }
+        }
+        let action = if let Some(shown) = shown {
+            decoder_behind = true;
+            preroll.clear();
+            eof_draining = false;
+            eof_drained_frames = 0;
+            warmup_packets = 0;
+            warmup_started = None;
+            if let Some((index, image)) = shown.picture {
+                displayed = index;
+                last = image;
+            }
+            shown.action
+        } else if current.is_none() {
             player.on_heartbeat_n(na_n)
         } else if player.is_playing_state() || held_seek {
             if let Some(clip) = current.as_mut() {
@@ -21048,6 +21197,12 @@ fn player_runtime_body(
                                                     ) {
                                                         displayed = index;
                                                         last = Arc::new(image);
+                                                        clip.held.keep(
+                                                            &player,
+                                                            handle.eof_policy,
+                                                            index,
+                                                            &last,
+                                                        );
                                                     }
                                                     PlayerAction::Publish { at }
                                                 }
@@ -21158,6 +21313,12 @@ fn player_runtime_body(
                                                 ) {
                                                     displayed = index;
                                                     last = Arc::new(image);
+                                                    clip.held.keep(
+                                                        &player,
+                                                        handle.eof_policy,
+                                                        index,
+                                                        &last,
+                                                    );
                                                 }
                                                 PlayerAction::Publish { at }
                                             }
@@ -21165,6 +21326,11 @@ fn player_runtime_body(
                                         }
                                     }
                                 }
+                            }
+                            // The end of the clip is the end of the vamp: the exit is due,
+                            // as at a vamp that ends earlier.
+                            Ok(None) if player.exit_armed() => {
+                                player.on_decoded(clip.geometry.vamp_out())
                             }
                             Ok(None) if player.is_playing_state() => {
                                 // All delayed frames drained, now safe to seek a new lap.
@@ -21280,6 +21446,12 @@ fn player_runtime_body(
                                                         ) {
                                                             displayed = index;
                                                             last = Arc::new(image);
+                                                            clip.held.keep(
+                                                                &player,
+                                                                handle.eof_policy,
+                                                                index,
+                                                                &last,
+                                                            );
                                                         }
                                                         PlayerAction::Publish { at }
                                                     }
@@ -23577,6 +23749,9 @@ fn open_and_stream(
             let scheduled = match decision {
                 live_playout::Decision::Legacy => {
                     pacer.wait_for(pts, stop);
+                    if !plan.live {
+                        plan.wait_for_output(pacer.publish_time(pts), stop);
+                    }
                     None
                 }
                 live_playout::Decision::Stop => return Ok(()),
@@ -30724,6 +30899,7 @@ mod media_player_loop_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -30903,6 +31079,7 @@ mod media_player_loop_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -31026,6 +31203,7 @@ mod media_player_loop_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -34902,6 +35080,86 @@ segment_ms = 1000
         });
     }
 
+    /// #1123: in a bounded run that is late, a file waits for the output. Here the
+    /// output takes three times as long as real time.
+    #[test]
+    fn a_file_does_not_run_ahead_of_a_late_bounded_run() {
+        const TICKS: u64 = 75;
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.ts");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("testsrc=size=64x64:rate=25:duration=12")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "mpeg2video", "-f", "mpegts"])
+            .arg(&clip)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(made.success());
+        let text = three_outputs_two_encodes().replace(
+            "kind = \"test\"",
+            &format!("kind = \"file\"\npath = \"{}\"", clip.display()),
+        );
+        let config = MultiviewConfig::load_from_toml(&text).expect("config");
+        let mut pipeline = Pipeline::build(&config).expect("pipeline");
+        let store = Arc::clone(&pipeline.stores["in_a"]);
+
+        let clock = Arc::new(ManualTimeSource::new());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver = {
+            let (clock, done) = (Arc::clone(&clock), Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    clock.advance(Duration::from_millis(40));
+                }
+            })
+        };
+        let count = || -> TestSinkRunner {
+            Box::new(|rx| TestSinkOutcome {
+                frames: rx.iter().count(),
+            })
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(pipeline.drive_streaming_for_test(
+            StreamTestParams {
+                time: clock,
+                pacer: CooperativePacer,
+                max_ticks: Some(TICKS),
+                policy: SendPolicy::BlockForExact,
+                runners: vec![count(), count(), count()],
+                hot_tick_observer: None,
+                consumer_fault_after_ticks: None,
+                shed_at_tick: None,
+            },
+            &StopSignal::new(),
+        ));
+        done.store(true, Ordering::Release);
+        driver.join().unwrap();
+        assert_eq!(result.expect("the run completes").report.frames, TICKS);
+
+        // The output stopped at 3 s, so the file must not be much past 4 s (its lead is 1 s).
+        let newest = store
+            .read_at_with_source_time(MediaTime::from_nanos(i64::MAX))
+            .1
+            .expect("a picture")
+            .pts
+            .as_nanos();
+        let second = 1_000_000_000;
+        assert!(newest > second, "the file was not shown: {newest}");
+        assert!(newest <= 5 * second, "the file ran ahead: {newest}");
+    }
+
     /// ADR-0025, #1118: a bounded run has every tick, also when it falls far
     /// behind the clock, as it does behind a slow encoder. It used to jump to the
     /// present, and the encoder ended the run because of the missing ticks.
@@ -36732,6 +36990,97 @@ loop_default = true
             want.extend((13_u32..17).map(|i| spec.luma_of(i)));
         }
         assert_eq!(got, want, "every vamp lap is exactly source frames 13..17");
+        assert!(rig.shutdown().is_none());
+    }
+
+    /// The next `count` published pictures, moving the clock on until they are there.
+    fn next_lumas(rig: &Rig, rx: &Observed, count: usize) -> Vec<u8> {
+        let period = MediaTime::from_tick(1, rig.cadence).as_nanos();
+        let mut now = rig.clock.now_nanos();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut out = Vec::new();
+        while out.len() < count {
+            assert!(Instant::now() < deadline, "hang deadline: got {out:?}");
+            now += period;
+            rig.clock.set(now);
+            while let Ok((_, _, image)) = rx.recv_timeout(Duration::from_millis(5)) {
+                out.push(centre_luma(&image));
+            }
+        }
+        out.truncate(count);
+        out
+    }
+
+    /// #1156: after the first lap nothing of a short loop is read or decoded again. The
+    /// file is emptied to prove it. Every tick has the next picture, over the seam too.
+    #[test]
+    fn a_short_loop_is_decoded_once_and_then_shown_from_memory() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "loop.mov", 10, 7);
+        let (rig, rx) = start_with_clip(ClipSpec::new(&path, LoadThen::Cue));
+        rig.handle.mailbox.submit(TransportVerb::Vamp);
+        let lap: Vec<u8> = (0_u32..40).map(|i| spec.luma_of(i)).collect();
+        assert_eq!(published_lumas(&rig, &rx, lap[0], 45)[..40], lap);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        // Every published picture is the next one, none twice.
+        let shown = next_lumas(&rig, &rx, 130);
+        let start = lap.iter().position(|y| *y == shown[0]).unwrap();
+        let want: Vec<u8> = lap.iter().copied().cycle().skip(start).take(130).collect();
+        assert_eq!(shown, want);
+        assert!(rig.runtime.status.load().fault.is_none());
+        assert!(rig.shutdown().is_none());
+    }
+
+    /// #1156: the decoder takes over again at the right picture when playing leaves the
+    /// part that was shown from memory.
+    #[test]
+    fn leaving_a_held_vamp_goes_on_with_the_exact_next_picture() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "leave.mov", 10, 7);
+        let mut clip = ClipSpec::new(&path, LoadThen::Cue);
+        clip.vamp_in = Some(13);
+        clip.vamp_out = Some(17);
+        let (rig, rx) = start_with_clip(clip);
+        rig.handle.mailbox.submit(TransportVerb::Vamp);
+        let _ = published_lumas(&rig, &rx, spec.luma_of(0), 17 + 12);
+        rig.handle.mailbox.submit(TransportVerb::Play);
+        let mut got = next_lumas(&rig, &rx, 40);
+        got.dedup();
+        let left = got
+            .iter()
+            .position(|y| *y == spec.luma_of(17))
+            .expect("it plays on past the vamp");
+        let want: Vec<u8> = (17_u32..30).map(|i| spec.luma_of(i)).collect();
+        assert_eq!(got[left..left + 13], want);
+        // The vamp may have ended with the last picture that was read above.
+        assert!(got[..left].last().is_none_or(|y| *y == spec.luma_of(16)));
+        assert!(rig.runtime.status.load().fault.is_none());
+        assert!(rig.shutdown().is_none());
+    }
+
+    /// An armed exit is taken at the end of a vamp that ends with the clip.
+    #[test]
+    fn an_armed_exit_is_taken_where_the_clip_ends() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "exit.mov", 10, 0);
+        let mut clip = ClipSpec::new(&path, LoadThen::Cue);
+        clip.vamp_in = Some(35);
+        let (rig, rx) = start_with_clip(clip);
+        rig.handle.mailbox.submit(TransportVerb::Vamp);
+        let _ = published_lumas(&rig, &rx, spec.luma_of(0), 5);
+        rig.handle.mailbox.submit(TransportVerb::ArmExit);
+        let shown = next_lumas(&rig, &rx, 60);
+        let held = &shown[shown.len() - 15..];
+        assert!(held.iter().all(|y| *y == spec.luma_of(39)), "{shown:?}");
+        assert_eq!(rig.runtime.telemetry.sample(1).unwrap().1, 6, "holding");
         assert!(rig.shutdown().is_none());
     }
 

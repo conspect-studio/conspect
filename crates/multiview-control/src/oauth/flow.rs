@@ -11,7 +11,7 @@ use subtle::ConstantTimeEq as _;
 
 use super::redirect::Redirect;
 use super::secret::{self, Digest};
-use super::table::{Access, Approval, Client, Parent};
+use super::table::{Access, Approval, Caller, Client, Parent};
 use super::OAuthError;
 
 /// Most sign-in pages open at once.
@@ -44,7 +44,7 @@ pub(crate) struct Pending {
 impl std::fmt::Debug for Pending {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pending")
-            .field("client", &self.client.host)
+            .field("client", &self.client.label())
             .finish_non_exhaustive()
     }
 }
@@ -60,8 +60,8 @@ struct Code {
 pub(crate) struct Redemption {
     /// The code.
     pub code: String,
-    /// The app's client id.
-    pub client_id: String,
+    /// The app.
+    pub caller: Caller,
     /// The redirect URI of the authorization request.
     pub redirect_uri: String,
     /// PKCE verifier.
@@ -76,7 +76,7 @@ pub(crate) struct Flow {
     codes: HashMap<[u8; 32], Code>,
     /// The code presented last. Codes are spent one at a time, so this covers
     /// the time between spending a code and publishing the grant it opens.
-    presented: Option<[u8; 32]>,
+    presented: Option<([u8; 32], Client)>,
 }
 
 impl Flow {
@@ -128,18 +128,28 @@ impl Flow {
         Ok(code)
     }
 
-    /// Whether `code` waits here or is just being exchanged.
-    pub(crate) fn knows(&self, code: Digest) -> bool {
-        self.codes.contains_key(&code.key()) || self.presented == Some(code.key())
+    /// Whether `code` waits here or is just being exchanged, and `caller` can
+    /// use it up.
+    pub(crate) fn knows(&self, code: Digest, caller: &Caller) -> bool {
+        let waiting = self.codes.get(&code.key()).map(|c| &c.pending.client);
+        let presented = self.presented.as_ref();
+        waiting
+            .or(presented.and_then(|(key, client)| (*key == code.key()).then_some(client)))
+            .is_some_and(|client| client.spends(caller))
     }
 
     /// Spend a code. Any presentation spends it, also one that fails a check.
+    /// The exception is a registered app's code without that app's secret:
+    /// then nothing changes.
     pub(crate) fn redeem(&mut self, request: &Redemption, now: Duration) -> Option<Approval> {
         let key = Digest::of(&request.code).key();
+        if !self.codes.get(&key)?.pending.client.spends(&request.caller) {
+            return None;
+        }
         let code = self.codes.remove(&key)?;
-        self.presented = Some(key);
+        self.presented = Some((key, code.pending.client.clone()));
         let bound = now < code.expires_at
-            && request.client_id == code.pending.client.id
+            && code.pending.client.is(&request.caller)
             && request.redirect_uri == code.pending.redirect.as_requested()
             && request.resource == code.pending.resource
             && verifier_matches(&request.verifier, &code.pending.challenge);
@@ -188,7 +198,7 @@ mod tests {
     fn redemption(code: &str) -> Redemption {
         Redemption {
             code: code.to_owned(),
-            client_id: CLIENT.to_owned(),
+            caller: Caller::Public(CLIENT.to_owned()),
             redirect_uri: REDIRECT.to_owned(),
             verifier: VERIFIER.to_owned(),
             resource: RESOURCE.to_owned(),
@@ -216,7 +226,7 @@ mod tests {
     #[test]
     fn a_code_is_bound_to_client_redirect_challenge_and_resource() {
         let wrong: [fn(&mut Redemption); 6] = [
-            |r| r.client_id.push('x'),
+            |r| r.caller = Caller::Public("https://other.example/c".to_owned()),
             |r| r.redirect_uri.push('x'),
             |r| r.resource.push('x'),
             |r| r.verifier.push('x'),

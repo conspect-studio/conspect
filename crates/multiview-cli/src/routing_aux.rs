@@ -120,7 +120,7 @@ impl LayoutRef {
         }
     }
 
-    fn has_private_history(&self) -> bool {
+    pub(crate) fn has_private_history(&self) -> bool {
         #[cfg(feature = "ffmpeg")]
         if self.formatted.is_some() {
             return true;
@@ -670,6 +670,9 @@ pub struct AuxInputs {
     pub cadence: Rational,
     /// Ticks from the clock.
     pub rx: Receiver<AuxTick>,
+    /// The channel's dropped-tick counter: a waiting tick skipped for a newer
+    /// one counts like one dropped at a full channel.
+    pub dropped: Arc<AtomicU64>,
     /// The active feeds.
     pub feeds: AuxFeeds,
     /// Store lookup over the live catalogue.
@@ -850,29 +853,117 @@ fn lower_priority() {
     tracing::info!("routing-aux: runs at normal priority (no priority control in this build)");
 }
 
-fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
-    let mut state = AuxState::default();
-    let mut backoff = BackOff::new(inputs.tick_ns);
-    let mut watched: Option<Arc<multiview_engine::lateness::TickLateness>> = None;
-    while let Ok(tick) = inputs.rx.recv() {
-        if let Some(metrics) = inputs
+/// The newest waiting tick, or `tick` when none waits. After a slow pass older
+/// ticks wait: working them off in order keeps every picture a full queue
+/// behind for as long as a pass costs more than a tick (#745). Never blocks.
+///
+/// `history` is asked after each tick taken off the queue. Once a layout with
+/// history is there, no tick is skipped: the one taken is returned second and
+/// comes next. So only ticks from before that layout was published are skipped.
+fn newest_tick(
+    mut tick: AuxTick,
+    waiting: impl Iterator<Item = AuxTick>,
+    history: impl Fn() -> bool,
+    backoff: &BackOff,
+    dropped: &AtomicU64,
+) -> (AuxTick, Option<AuxTick>) {
+    for newer in waiting {
+        if history() {
+            return (tick, Some(newer));
+        }
+        // An odd tick is no picture at the halved cadence: never give up a
+        // waiting even one for it.
+        if backoff.skips(newer.index) {
+            continue;
+        }
+        if !backoff.skips(tick.index) {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        tick = newer;
+    }
+    (tick, None)
+}
+
+/// Which received tick the aux thread composes (§7 back-off and #745).
+struct Pacer {
+    backoff: BackOff,
+    watched: Option<Arc<multiview_engine::lateness::TickLateness>>,
+    /// A tick taken off the queue that comes next (a layout has history).
+    carried: Option<AuxTick>,
+}
+
+impl Pacer {
+    const fn new(tick_ns: u64) -> Self {
+        Self {
+            backoff: BackOff::new(tick_ns),
+            watched: None,
+            carried: None,
+        }
+    }
+
+    /// The tick to compose now that `tick` was received at `now`; `None`
+    /// holds every routed picture. Never blocks.
+    fn next(
+        &mut self,
+        inputs: &AuxInputs,
+        halved: &AtomicBool,
+        now: std::time::Instant,
+        mut tick: AuxTick,
+    ) -> Option<AuxTick> {
+        // The cadence first: it says which waiting ticks are pictures.
+        self.observe(inputs, halved, now);
+        (tick, self.carried) = newest_tick(
+            tick,
+            inputs.rx.try_iter(),
+            || has_history(&inputs.feeds.load()),
+            &self.backoff,
+            &inputs.dropped,
+        );
+        (!self.backoff.skips(tick.index)).then_some(tick)
+    }
+
+    /// Decide the cadence from Program's lateness.
+    fn observe(&mut self, inputs: &AuxInputs, halved: &AtomicBool, now: std::time::Instant) {
+        let Some(metrics) = inputs
             .program_lateness
             .as_ref()
             .and_then(|slot| slot.load())
+        else {
+            return;
+        };
+        if !self
+            .watched
+            .as_ref()
+            .is_some_and(|w| Arc::ptr_eq(w, &metrics))
         {
-            if !watched.as_ref().is_some_and(|w| Arc::ptr_eq(w, &metrics)) {
-                // A new Program histogram (first run or a replacement):
-                // watch it and start a fresh window on it.
-                metrics.watch_over_ns(backoff.threshold_ns());
-                backoff.rebase();
-                watched = Some(Arc::clone(&metrics));
-            }
-            let now = backoff.observe(std::time::Instant::now(), metrics.snapshot());
-            halved.store(now, Ordering::Relaxed);
+            // A new Program histogram (first run or a replacement):
+            // watch it and start a fresh window on it.
+            metrics.watch_over_ns(self.backoff.threshold_ns());
+            self.backoff.rebase();
+            self.watched = Some(Arc::clone(&metrics));
         }
-        if backoff.skips(tick.index) {
+        halved.store(
+            self.backoff.observe(now, metrics.snapshot()),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Whether a layout in `feeds` reads its own earlier pictures: it needs one
+/// per tick, because a skipped tick is a gap in its history.
+fn has_history(feeds: &[AuxFeed]) -> bool {
+    feeds
+        .iter()
+        .any(|f| matches!(&f.bus, PictureBus::Layout(layout) if layout.has_private_history()))
+}
+
+fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
+    let mut state = AuxState::default();
+    let mut pacer = Pacer::new(inputs.tick_ns);
+    while let Some(tick) = pacer.carried.take().or_else(|| inputs.rx.recv().ok()) {
+        let Some(tick) = pacer.next(inputs, halved, std::time::Instant::now(), tick) else {
             continue; // halved cadence: every routed picture holds this tick
-        }
+        };
         let body = std::panic::catch_unwind(AssertUnwindSafe(|| state.tick(inputs, tick)));
         if body.is_err() {
             failed.store(true, Ordering::Release);
@@ -2116,6 +2207,7 @@ mod tests {
     use multiview_compositor::pipeline::CanvasColor;
     use multiview_core::time::MediaTime;
     use multiview_engine::aux_tick_channel;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     fn canvas() -> AuxCanvas {
@@ -2272,6 +2364,7 @@ mod tests {
         tx.active_flag().store(true, Ordering::Release);
         let handle = spawn_routing_aux(AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(feeds)),
             stores,
             preview_selection: None,
@@ -2342,6 +2435,7 @@ mod tests {
         tx.me_layout_flag().store(true, Ordering::Release);
         let mut handle = spawn_routing_aux(AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(Vec::new())),
             stores,
             preview_selection: None,
@@ -2436,6 +2530,7 @@ mod tests {
     ) -> AuxInputs {
         AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(feeds)),
             stores: with_me_layouts(stores, Some(Arc::clone(set))),
             preview_selection: preview,
@@ -3557,6 +3652,141 @@ mod tests {
         }
     }
 
+    /// #745: after a slow pass the thread composes the newest waiting tick. It
+    /// does not work off the older ones first: with more than one tick of work
+    /// per pass that keeps every routed picture a full queue behind.
+    #[test]
+    fn a_slow_pass_is_followed_by_the_newest_tick() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        cam.publish(gradient(640, 480, canvas().color), tick(0).pts);
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new((entered_tx, gate));
+        let first = AtomicBool::new(true);
+        let stores: StoreLookup = Arc::new(move |id: &str| {
+            if first.swap(false, Ordering::SeqCst) {
+                let gate = gate.lock().unwrap();
+                let _ = gate.0.send(());
+                let _ = gate.1.recv();
+            }
+            (id == "cam").then(|| Arc::clone(&cam))
+        });
+        let feed = AuxFeed::new(PictureBus::Source("cam".to_owned()));
+        let slot = Arc::clone(&feed.slot);
+        let (tx, _handle) = spawn_with(stores, vec![feed]);
+        tx.offer(tick(0));
+        entered.recv_timeout(Duration::from_secs(60)).unwrap();
+        for i in 1..=4 {
+            tx.offer(tick(i));
+        }
+        assert_eq!(tx.dropped_counter().load(Ordering::Relaxed), 0);
+        release.send(()).unwrap();
+        assert!(wait_for(|| slot.latest.load().is_some_and(|f| f.tick == 4)));
+        assert_eq!(
+            slot.composed.load(Ordering::Relaxed),
+            2,
+            "ticks 1 to 3 are skipped, not worked off"
+        );
+    }
+
+    #[test]
+    fn the_newest_waiting_tick_is_taken_and_the_skipped_ones_count() {
+        let pick = |halved: bool, first: u64, waiting: &[u64]| {
+            let mut backoff = BackOff::new(1);
+            backoff.halved = halved;
+            let dropped = AtomicU64::new(0);
+            let (picked, next) = newest_tick(
+                tick(first),
+                waiting.iter().map(|i| tick(*i)),
+                || false,
+                &backoff,
+                &dropped,
+            );
+            assert_eq!(next, None);
+            (picked.index, dropped.into_inner())
+        };
+        assert_eq!(pick(false, 1, &[]), (1, 0));
+        assert_eq!(pick(false, 1, &[2, 3, 4]), (4, 3));
+        // Halved: the newest even tick wins, and an odd one is never a loss.
+        assert_eq!(pick(true, 1, &[2, 3, 4, 5]), (4, 1));
+        assert_eq!(pick(true, 4, &[5]), (4, 0));
+        assert_eq!(pick(true, 5, &[]), (5, 0));
+    }
+
+    /// A layout that reads its own earlier pictures gets every tick, also those
+    /// that already wait when the thread first sees it.
+    #[test]
+    fn a_history_layout_first_seen_behind_a_slow_pass_gets_every_waiting_tick() {
+        let mut empty = cell(0., 0., 1., 1., "unused");
+        empty.source = None;
+        let mut body = (*wall_body(1, vec![empty])).clone();
+        body.cell_indices.insert("back".to_owned(), 0);
+        let history = LayoutRef::new(Arc::new(body))
+            .with_clean_feedback([("back", 1)], MAX_HISTORY_BYTES)
+            .unwrap();
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new((entered_tx, gate));
+        let first = AtomicBool::new(true);
+        let stores: StoreLookup = Arc::new(move |_: &str| {
+            if first.swap(false, Ordering::SeqCst) {
+                let gate = gate.lock().unwrap();
+                let _ = gate.0.send(());
+                let _ = gate.1.recv();
+            }
+            None
+        });
+        let (tx, rx) = aux_tick_channel();
+        tx.active_flag().store(true, Ordering::Release);
+        let set: MeLayoutComposeSet = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let source = AuxFeed::new(PictureBus::Source("cam".to_owned()));
+        let inputs = me_inputs(rx, vec![source.clone()], stores, None, &set);
+        let feeds = Arc::clone(&inputs.feeds);
+        let _handle = spawn_routing_aux(inputs).unwrap();
+        tx.offer(tick(0));
+        entered.recv_timeout(Duration::from_secs(60)).unwrap();
+        for i in 1..=4 {
+            tx.offer(tick(i));
+        }
+        let wall = AuxFeed::new(PictureBus::Layout(history));
+        let slot = Arc::clone(&wall.slot);
+        feeds.store(Arc::new(vec![source, wall]));
+        release.send(()).unwrap();
+        assert!(wait_for(|| slot.latest.load().is_some_and(|f| f.tick == 4)));
+        assert_eq!(slot.composed.load(Ordering::Relaxed), 4, "ticks 1 to 4");
+        let work = slot.work().unwrap().history.unwrap();
+        assert_eq!(work.missing_reads, 1, "only the first pass has no past");
+    }
+
+    /// The pass in which the cadence halves still composes: the back-off is
+    /// decided first, then the newest tick that this cadence keeps is taken.
+    #[test]
+    fn a_burst_in_which_the_cadence_halves_still_gives_a_picture() {
+        let tick_ns = 33_366_667;
+        let lateness = multiview_engine::lateness::TickLateness::shared();
+        let (tx, rx) = aux_tick_channel();
+        tx.active_flag().store(true, Ordering::Release);
+        let set: MeLayoutComposeSet = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let mut inputs = me_inputs(rx, Vec::new(), Arc::new(|_: &str| None), None, &set);
+        inputs.tick_ns = tick_ns;
+        inputs.program_lateness = Some(Arc::new(SwapCell::new(Some(Arc::clone(&lateness)))));
+        let halved = AtomicBool::new(false);
+        let mut pacer = Pacer::new(tick_ns);
+        let t0 = Instant::now();
+        let first = pacer.next(&inputs, &halved, t0, tick(99));
+        assert_eq!(first.map(|t| t.index), Some(99));
+        for _ in 0..300 {
+            lateness.record(20_000_000, 0);
+        }
+        for i in 101..=103 {
+            tx.offer(tick(i));
+        }
+        let next = pacer.next(&inputs, &halved, t0 + BACKOFF_WINDOW, tick(100));
+        assert!(halved.load(Ordering::Relaxed));
+        assert_eq!(next.map(|t| t.index), Some(102));
+        assert_eq!(inputs.dropped.load(Ordering::Relaxed), 1, "tick 100");
+    }
+
     #[test]
     fn a_panicking_compose_sets_failed_and_ends_the_thread() {
         let stores: StoreLookup = Arc::new(|_id: &str| panic!("injected compose panic"));
@@ -3994,6 +4224,7 @@ codec = "h264"
         tx.active_flag().store(true, Ordering::Release);
         let mut handle = spawn_routing_aux(AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(vec![feed])),
             stores,
             preview_selection: None,
@@ -4095,6 +4326,7 @@ codec = "h264"
         tx.active_flag().store(true, Ordering::Release);
         let handle = spawn_routing_aux(AuxInputs {
             rx,
+            dropped: Arc::default(),
             feeds: Arc::new(SwapCell::from_pointee(feeds)),
             stores,
             preview_selection: None,
