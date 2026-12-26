@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 use super::client::Fetcher;
 use super::flow::{Flow, Pending, Redemption, PENDING_TTL};
 use super::limits::IpLimits;
-use super::registered::{Added, App, AppId, NewApp, Removed};
+use super::registered::{Added, App, AppId, NewApp, Registry, Removed};
 use super::secret::{Digest, GrantId};
 use super::table::{
     Accepted, Access, Caller, Grant, Issued, Kind, Parent, Parents, Refused, Table, MAX_GRANTS,
@@ -367,7 +367,7 @@ impl OAuth {
         // `accept` locks `cut` after it let go of the table: do the same.
         let (grants, apps): (HashSet<_>, HashSet<_>) = {
             let table = self.table();
-            let apps = table.registered().map(|r| r.apps()).unwrap_or_default();
+            let apps = table.registered().map(Registry::apps).unwrap_or_default();
             (
                 table.all_grants().map(|g| g.id).collect(),
                 apps.iter().map(|app| app.id).collect(),
