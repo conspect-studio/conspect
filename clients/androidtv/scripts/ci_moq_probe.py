@@ -1047,26 +1047,51 @@ def away_alert_shown(notifications: str) -> bool:
     return bool(re.search(r'NotificationRecord\([^)]*pkg=' + re.escape(es.APP_ID) + r'[^)]*id=1072\b', notifications))
 
 
+def app_pids(log: str) -> set[int]:
+    """Pure: our process ids in a logcat dump: ActivityManager's 'Start proc N:<app>' and the pid of every line from
+    one of our own tags (the threadtime/epoch columns: time, pid, tid, level, tag)."""
+    pids = {int(m[1]) for m in re.finditer(r'Start proc (\d+):' + re.escape(es.APP_ID) + r'[/:\s]', log)}
+    pids |= {int(m[1]) for m in re.finditer(r'^\s*[\d.:\- ]*?\s(\d+)\s+\d+\s+[VDIWEF]\s+(?:Live\w*|RigIso|MoqProbe|IsoClipProbe)\s*:',
+                                             log, re.M)}
+    return pids
+
+
+def _is_app_name(name: str) -> bool:
+    """A process name that is ours, whole or as the kernel's 15-character tail."""
+    base = name.split(':')[0]
+    return base == es.APP_ID or (len(base) >= 15 and es.APP_ID.endswith(base))
+
+
 def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
     """FATAL EXCEPTION blocks (first lines) and ANRs from a logcat dump, redacted and bounded. Attributed by process
     (lead, run 51862616491: SystemUI's own flipendo crash is Google's): a block whose "Process:" line names another
     package goes to [foreign] (reported, never failing); ours, or one without a Process line, is returned."""
     out = []
     lines = log.splitlines()
+    ours = app_pids(log)
     for i, l in enumerate(lines):
         # A native crash (lead, run 51959080246: SIGSEGV with crash_dump64 and no Java trace): libc's "Fatal signal"
         # names our process; the DEBUG tombstone header follows. Named as such, never a plain FATAL EXCEPTION.
         # libc: "Fatal signal 11 (SIGSEGV), code 1 (...), fault addr 0x0 in tid 19601 (live-camera), pid 18688 (studio...)".
         native = re.search(r'Fatal signal \d+ \((SIG\w+)\)', l)
         if native:
-            proc = re.search(r'pid \d+ \(([\w.:-]+)\)', l)
-            if proc and proc[1].split(':')[0] != es.APP_ID:
+            # The kernel's comm name is cut to its last 15 characters ("onspect.cast.tv"; lead, run 51969933772,
+            # where that made our own SIGSEGV 'foreign'): attribute by pid first, the name only as a fallback.
+            proc = re.search(r'pid (\d+) \(([^)]*)\)', l)
+            mine = proc is None or int(proc[1]) in ours or _is_app_name(proc[2])
+            if not mine:
                 if foreign is not None:
-                    foreign.append(f'{proc[1]}: native {native[1]}')
+                    foreign.append(f'{proc[2]}: native {native[1]}')
                 continue
             thread = re.search(r'in tid \d+ \(([^)]*)\)', l)
             frames = [redact(x)[-200:] for x in lines[i + 1:i + 80] if re.search(r'#\d\d pc |Abort message', x)][:12]
             out += [f"NATIVE CRASH {native[1]} on thread {thread[1] if thread else '?'}"] + ['  native: ' + f for f in frames]
+            if not frames:
+                # crash_dump could not read the process (run 51969933772: "failed to get process threads"): no
+                # DEBUG block, no tombstone. Said in the verdict, so a missing backtrace is never mistaken for none.
+                why = next((redact(x.split(': ', 1)[-1])[-160:] for x in lines[i + 1:i + 20]
+                            if re.search(r'crash_dump\w*\s*:|DEBUG\s*:', x) and re.search(r'fail', x)), None)
+                out.append('  native: no backtrace (crash_dump wrote none' + (f': {why})' if why else ')'))
             continue
         if 'FATAL EXCEPTION' in l or 'ANR in ' + es.APP_ID in l:
             block = [redact(x)[-240:] for x in lines[i:i + 6]]

@@ -862,6 +862,31 @@ class ScreenStateTest(unittest.TestCase):
         self.assertEqual(2, len(got))
         self.assertEqual(['com.android.systemui: native SIGABRT'], foreign)
 
+    def test_run_51969933772_our_cut_name_and_no_backtrace(self):
+        # The RED stress run: libc names the process by its 15-character tail, crash_dump could not read it, so
+        # there is no DEBUG block and no tombstone. The verdict said only "the process changed".
+        log = ('         1798303152.636 19433 19471 I LiveRig : lab restart encoder\n'
+               '         1798303152.642 19433 19471 I LiveRig : lab restart iso\n'
+               '--------- beginning of crash\n'
+               '         1798303152.702 19433 22245 F libc    : Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr '
+               '0x7c66921600f0 in tid 22245 (live-camera), pid 19433 (onspect.cast.tv)\n'
+               '         1798303152.970 22286 22286 E DEBUG   : failed to open directory /proc/22245/fd: No such file or directory\n'
+               '         1798303152.970 22286 22286 F crash_dump64: crash_dump.cpp:638] failed to get process threads: No such file or directory\n')
+        foreign = []
+        got = mp.fatal_lines(log, foreign)
+        self.assertEqual([], foreign)
+        self.assertEqual('NATIVE CRASH SIGSEGV on thread live-camera', got[0])
+        self.assertTrue(got[1].startswith('  native: no backtrace (crash_dump wrote none'), got)
+        self.assertEqual({19433}, mp.app_pids(log))
+        # Without our lines the pid is unknown; the cut name alone is still ours, another 15-character tail is not.
+        self.assertTrue(mp.fatal_lines(log.split('--------- beginning of crash\n')[1]))
+        other = []
+        self.assertEqual([], mp.fatal_lines('  1.0 900 901 F libc    : Fatal signal 6 (SIGABRT), code -1 in tid 901 (x), '
+                                            'pid 900 (ndroid.systemui)\n', other))
+        self.assertEqual(['ndroid.systemui: native SIGABRT'], other)
+        self.assertIn('NATIVE CRASH', mp.stress_verdict('19433', '22303', True, 100, 400,
+                                                         [f for f in got if f.startswith('NATIVE CRASH')])[0])
+
     def test_stress_fails_on_a_native_crash_a_new_pid_an_unfinished_series_or_stopped_video(self):
         self.assertEqual([], mp.stress_verdict('10', '10', True, 100, 400, []))
         self.assertIn('NATIVE CRASH', mp.stress_verdict('10', '', True, 100, 400, ['NATIVE CRASH SIGSEGV on thread live-camera'])[0])
