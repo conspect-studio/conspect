@@ -22,7 +22,10 @@ import studio.conspect.cast.tv.iso.camera.cameraGate
 import studio.conspect.cast.tv.iso.camera.microphoneGate
 import studio.conspect.cast.tv.live.media.LiveVideoConfig
 import studio.conspect.cast.tv.live.media.LiveVideoEncoder
+import studio.conspect.cast.tv.live.media.GuardedHandler
 import studio.conspect.cast.tv.live.media.PublishClock
+import studio.conspect.cast.tv.live.media.asException
+import studio.conspect.cast.tv.live.media.guard
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -170,8 +173,14 @@ internal class CameraVideoSource(private val context: Context, private val camer
         if (context.checkSelfPermission(CAMERA) != PERMISSION_GRANTED) { failed(SecurityException("camera")); return }
         if (!cameraGate.acquire(token)) { failed(IllegalStateException("camera busy")); return }
         active.set(true)
+        val fail = { e: Exception ->
+            // The reason in logcat (no URLs or tokens here): the CI per-leg logcat is the only place a camera fault shows.
+            android.util.Log.w("LiveCamera", "camera source failed: ${e.javaClass.simpleName}: ${e.message}")
+            if (active.get()) failed(e)
+        }
         val t = HandlerThread("live-camera").apply { start() }; thread = t
-        val h = Handler(t.looper)
+        // Fault boundary (lead, run 51890651300): nothing on the camera thread can take the process down.
+        val h: Handler = GuardedHandler(t.looper, "camera", fail)
         // Only a size the camera lists for YUV output configures a session (run 51856589238: 640x360 on the emulator
         // camera sent no frame in 20 s). The encoder scales the larger frame down to its own size.
         val sizes = runCatching {
@@ -181,32 +190,27 @@ internal class CameraVideoSource(private val context: Context, private val camer
         val (cw, ch) = captureSize(sizes, cfg.width, cfg.height)
         android.util.Log.i("LiveCamera", "capture ${cw}x$ch for ${cfg.width}x${cfg.height} (${sizes.size} sizes listed)")
         val r = ImageReader.newInstance(cw, ch, ImageFormat.YUV_420_888, 3); reader = r
-        r.setOnImageAvailableListener({ rd ->
-            val img = runCatching { rd.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+        r.setOnImageAvailableListener({ rd -> guard("camera", fail) {
+            val img = runCatching { rd.acquireLatestImage() }.getOrNull() ?: return@guard
             // Everything read from [img] is read before close (run 51890651300: the timestamp read after close threw
             // on the camera thread and took the process down).
             val ts = img.timestamp
             val t0 = System.nanoTime()
             val took = try { active.get() && encoder.offer(img) { active.get() } } finally { img.close() }
             diagnostic("rate") { rate.frame(took, System.nanoTime() - t0, ts) }
-        }, h)
-        val fail = { e: Exception ->
-            // The reason in logcat (no URLs or tokens here): the CI per-leg logcat is the only place a camera fault shows.
-            android.util.Log.w("LiveCamera", "camera source failed: ${e.javaClass.simpleName}: ${e.message}")
-            if (active.get()) failed(e)
-        }
+        } }, h)
         handler = h; fps = cfg.fps; onFail = fail
         LivePreview.listen(previewChanged)
         LivePreview.liveCameraOpen = true
         try {
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(d: CameraDevice) {
-                    if (!active.get()) { d.close(); return }
+                override fun onOpened(d: CameraDevice) { guard("camera", fail) {
+                    if (!active.get()) { d.close(); return@guard }
                     device = d
                     session()
-                }
-                override fun onDisconnected(d: CameraDevice) { d.close(); fail(IllegalStateException("disconnected")) }
-                override fun onError(d: CameraDevice, error: Int) { d.close(); fail(IllegalStateException("camera error $error")) }
+                } }
+                override fun onDisconnected(d: CameraDevice) { guard("camera", fail) { d.close(); fail(IllegalStateException("disconnected")) } }
+                override fun onError(d: CameraDevice, error: Int) { guard("camera", fail) { d.close(); fail(IllegalStateException("camera error $error")) } }
             }, h)
         } catch (e: Exception) { fail(e) }
     }
@@ -228,8 +232,8 @@ internal class CameraVideoSource(private val context: Context, private val camer
         try {
             @Suppress("DEPRECATION")
             d.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(s: CameraCaptureSession) {
-                    if (!active.get()) { s.close(); return }
+                override fun onConfigured(s: CameraCaptureSession) { guard("camera", onFail) {
+                    if (!active.get()) { s.close(); return@guard }
                     session = s
                     runCatching {
                         val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
@@ -238,11 +242,11 @@ internal class CameraVideoSource(private val context: Context, private val camer
                         }.build()
                         s.setRepeatingRequest(req, null, h)
                     }.onFailure { onFail(it as? Exception ?: RuntimeException(it)) }
-                }
-                override fun onConfigureFailed(s: CameraCaptureSession) {
+                } }
+                override fun onConfigureFailed(s: CameraCaptureSession) { guard("camera", onFail) {
                     // A preview surface that went away between the check and the build: send without it.
                     if (preview != null && LivePreview.surface !== preview) session() else onFail(IllegalStateException("session"))
-                }
+                } }
             }, h)
         } catch (e: Exception) {
             if (preview != null) { LivePreview.set(null); session() } else onFail(e)
@@ -307,6 +311,7 @@ internal class MicAudioSource(private val context: Context) : AudioSource {
                         n += r
                     }
                     if (stop.get()) break
+                    studio.conspect.cast.tv.live.media.Faults.maybeThrow("mic")
                     level = MicLevel.of(block)
                     // Capture time of the block's first sample: the record timestamp (API 24) maps a frame to its time.
                     val ns = if (rec.getTimestamp(ts, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS)
@@ -315,8 +320,10 @@ internal class MicAudioSource(private val context: Context) : AudioSource {
                     sink(block, ns)
                     frames += block.size
                 }
-            } catch (e: Exception) {
-                if (!stop.get()) failed(e)
+            } catch (e: Throwable) {
+                // Fault boundary: any throwable on the mic thread is "the mic failed" (the rig restarts the mic only).
+                studio.conspect.cast.tv.live.media.Faults.report("mic", e)
+                if (!stop.get()) runCatching { failed(e.asException("mic")) }
             } finally {
                 runCatching { aec?.release() }; aec = null
                 runCatching { rec?.stop() }; runCatching { rec?.release() }

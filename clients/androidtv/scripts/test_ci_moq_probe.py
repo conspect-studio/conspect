@@ -773,3 +773,36 @@ class RealSourceTest(unittest.TestCase):
         self.assertTrue(mp.real_source_failed({'live': True}))
         self.assertEqual([], mp.real_source_failed({'real_source': dict(ok=True)}))
         self.assertEqual([], mp.real_source_failed({'skipped': 'no receiver'}))
+
+
+class FaultRoundTest(unittest.TestCase):
+    """Lead (run 51890651300): one source's throw fails that source only; the process and the other media go on."""
+
+    def series(self, video, audio):
+        return [(100.0 + 2 * i, v, a) for i, (v, a) in enumerate(zip(video, audio))]
+
+    def test_the_other_medium_counting_and_the_faulted_one_back_passes(self):
+        s = self.series([10, 20, 20, 25, 35, 45], [40, 90, 140, 190, 240, 290])
+        self.assertEqual([], mp.fault_verdict('camera', 'video', s, 101.0, '42', '42', True))
+
+    def test_a_stalled_other_medium_fails(self):
+        s = self.series([10, 20, 30, 40, 50, 60], [40, 90, 90, 90, 140, 190])
+        bad = mp.fault_verdict('camera', 'video', s, 101.0, '42', '42', True)
+        self.assertTrue(any('audio stopped counting' in b for b in bad), bad)
+
+    def test_the_faulted_medium_not_back_fails(self):
+        s = self.series([10, 20, 20, 20, 20, 20], [40, 90, 140, 190, 240, 290])
+        self.assertTrue(any('did not come back' in b for b in mp.fault_verdict('camera', 'video', s, 101.0, '42', '42', True)))
+
+    def test_a_new_pid_or_a_fault_that_never_fired_fails(self):
+        s = self.series([10, 20, 30, 40, 50, 60], [40, 90, 140, 190, 240, 290])
+        self.assertTrue(any('pid changed' in b for b in mp.fault_verdict('iso', None, s, 101.0, '42', '77', True)))
+        self.assertTrue(any('never fired' in b for b in mp.fault_verdict('iso', None, s, 101.0, '42', '42', False)))
+
+    def test_iso_fault_requires_both_media_to_keep_counting(self):
+        s = self.series([10, 20, 20, 30, 40, 50], [40, 90, 140, 190, 240, 290])
+        self.assertTrue(any('video stopped counting' in b for b in mp.fault_verdict('iso', None, s, 101.0, '42', '42', True)))
+
+    def test_sent_series_reads_lab_lines(self):
+        log = '         1798257940.117  6821  6821 I LiveLab : sent video=1 audio=67 t=7\n'
+        self.assertEqual([(1798257940.117, 1, 67)], mp.sent_series(log))

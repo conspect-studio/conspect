@@ -72,7 +72,8 @@ internal class LiveVideoEncoder(
     private val onError: (Exception) -> Unit,
 ) : FrameSink {
     private val thread = HandlerThread("live-video-enc").apply { start() }
-    private val handler = Handler(thread.looper)
+    /** Fault boundary: every codec callback and post runs guarded; a throw is this encoder failing (the rig rebuilds it). */
+    private val handler: Handler = GuardedHandler(thread.looper, "video-encoder") { e -> if (!released) onError(e) }
     private val packetizer = AnnexBPacketizer()
     private val codec: MediaCodec
     private val freeInputs = java.util.concurrent.LinkedBlockingQueue<Int>()
@@ -109,20 +110,23 @@ internal class LiveVideoEncoder(
             if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
         }
-        codec.setCallback(Callback(), handler)
+        codec.setCallback(guarded("video-encoder", { e -> if (!released) onError(e) }, Callback()), handler)
         try {
             codec.configure(format(strict = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
             // Some encoders reject CBR or an explicit profile/level: retry with the encoder's defaults.
             codec.reset()
-            codec.setCallback(Callback(), handler)
+            codec.setCallback(guarded("video-encoder", { e -> if (!released) onError(e) }, Callback()), handler)
             codec.configure(format(strict = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
         codec.start()
     }
 
     /** Consumer thread. Borrow [image] only until return. False = dropped (no free input, wrong shape, stopped). */
-    override fun offer(image: Image, active: () -> Boolean): Boolean {
+    override fun offer(image: Image, active: () -> Boolean): Boolean =
+        guard("video-encoder.offer", { e -> if (!released) onError(e) }) { offerImage(image, active) } ?: false
+
+    private fun offerImage(image: Image, active: () -> Boolean): Boolean {
         // The camera runs at the session's capture size; a live step down is a smaller encoder fed by subsampling.
         if (image.format != ImageFormat.YUV_420_888 || image.width < cfg.width || image.height < cfg.height) {
             dropped++; return false
@@ -169,6 +173,10 @@ internal class LiveVideoEncoder(
     }
 
     override fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long,
+                    fill: (Array<Image.Plane>) -> Unit): Boolean =
+        guard("video-encoder.offer", { e -> if (!released) onError(e) }) { offerFilledUnguarded(timestampNs, active, waitMs, fill) } ?: false
+
+    private fun offerFilledUnguarded(timestampNs: Long, active: () -> Boolean, waitMs: Long,
                     fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (released) return false
         offered++
@@ -220,7 +228,7 @@ internal class LiveVideoEncoder(
                     encodeMaxMs.accumulateAndGet(SystemClock.elapsedRealtime() - t, ::maxOf)
                 }
                 c.releaseOutputBuffer(index, false)
-            } catch (e: Exception) { if (!released) onError(e) }
+            } catch (e: Throwable) { if (!released) onError(e.asException("video-encoder")) }
         }
         override fun onError(c: MediaCodec, e: MediaCodec.CodecException) { if (!released) onError(e) }
         override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
@@ -258,7 +266,8 @@ internal class LiveAudioEncoder(
     companion object { const val RATE = 48_000; const val BLOCK = 1024 }
     // Audio priority, and never shared with video or UI work: a busy device must cost picture, not sound (#1070).
     private val thread = HandlerThread("live-audio-enc", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
-    private val handler = Handler(thread.looper)
+    /** Fault boundary: every codec callback and post runs guarded; a throw is this encoder failing (the rig rebuilds it). */
+    private val handler: Handler = GuardedHandler(thread.looper, "audio-encoder") { e -> if (!released) onError(e) }
     private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
     private val freeInputs = ArrayDeque<Int>()
     private val pending = ArrayDeque<Pair<ShortArray, Long>>()
@@ -271,7 +280,7 @@ internal class LiveAudioEncoder(
         f.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
         f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, BLOCK * 2 * 2)
-        codec.setCallback(object : MediaCodec.Callback() {
+        codec.setCallback(guarded("audio-encoder", { e -> if (!released) onError(e) }, object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(c: MediaCodec, index: Int) { freeInputs.addLast(index); feed() }
             override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
                 try {
@@ -283,16 +292,16 @@ internal class LiveAudioEncoder(
                         else sink(EncodedUnit(bytes, info.presentationTimeUs, false))
                     }
                     c.releaseOutputBuffer(index, false)
-                } catch (e: Exception) { onError(e) }
+                } catch (e: Throwable) { if (!released) onError(e.asException("audio-encoder")) }
             }
-            override fun onError(c: MediaCodec, e: MediaCodec.CodecException) = onError(e)
+            override fun onError(c: MediaCodec, e: MediaCodec.CodecException) { if (!released) onError(e) }
             override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
                 format.getByteBuffer("csd-0")?.let { b ->
                     val bytes = ByteArray(b.remaining()).also { b.duplicate().get(it) }
                     if (asc == null) { asc = bytes; onConfig(bytes) }
                 }
             }
-        }, handler)
+        }), handler)
         codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         codec.start()
     }

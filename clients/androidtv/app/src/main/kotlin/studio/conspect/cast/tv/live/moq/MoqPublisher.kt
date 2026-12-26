@@ -88,7 +88,9 @@ internal class MoqPublisher(
 
     init { require(wantVideo || wantAudio) }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Fault boundary: an unexpected throw in one job is logged and ends that job, never the process. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO +
+        kotlinx.coroutines.CoroutineExceptionHandler { _, t -> studio.conspect.cast.tv.live.media.Faults.report("publish", t) })
     private val machine = LegMachine(TransportPolicy(listOf(Transport.MOQ)))
     private val lock = Any()
     private var leg: Leg? = null

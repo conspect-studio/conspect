@@ -45,11 +45,12 @@ internal class RigIsoRecorder(
     private val captureStartUnixMs: Long = System.currentTimeMillis(),
 ) {
     private val thread = HandlerThread("rig-iso").apply { start() }
-    private val handler = Handler(thread.looper)
+    /** Fault boundary: a throw on an ISO thread fails the take (closed as incomplete), never live or the process. */
+    private val handler: Handler = GuardedHandler(thread.looper, "iso") { e -> fail(e) }
     private val video: MediaCodec
     private val audio: MediaCodec?
     private val fileThread = HandlerThread("rig-iso-file").apply { start() }
-    private val fileHandler = Handler(fileThread.looper)
+    private val fileHandler: Handler = GuardedHandler(fileThread.looper, "iso-file") { e -> handler.post { fail(e) } }
     /** File thread only. */
     private var writer: FragmentedIsoWriter? = null
     private val queuedBytes = java.util.concurrent.atomic.AtomicLong()
@@ -95,7 +96,7 @@ internal class RigIsoRecorder(
         val cfg = LiveVideoConfig(width, height, fps, videoBits)
         val name = pickAvcEncoder(cfg)
         video = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        video.setCallback(VideoCallback(), handler)
+        video.setCallback(guarded("iso", ::fail, VideoCallback()), handler)
         video.configure(MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, videoBits)
@@ -103,7 +104,7 @@ internal class RigIsoRecorder(
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         audio = if (microphone) MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also { a ->
-            a.setCallback(AudioCallback(), handler)
+            a.setCallback(guarded("iso", ::fail, AudioCallback()), handler)
             a.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, LiveAudioEncoder.RATE, 1).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 setInteger(MediaFormat.KEY_BIT_RATE, audioBits)
@@ -115,13 +116,15 @@ internal class RigIsoRecorder(
     }
 
     /** Camera thread. Borrow [image] only until return; never waits (a camera buffer must not be held). */
-    fun offerImage(image: Image): Boolean {
+    fun offerImage(image: Image): Boolean = guard("iso.offer", ::fail) { offerImageUnguarded(image) } ?: false
+
+    private fun offerImageUnguarded(image: Image): Boolean {
         if (image.format != ImageFormat.YUV_420_888 || image.width < width || image.height < height) {
             framesDropped++; return false
         }
         val src = image.planes
         val same = image.width == width && image.height == height
-        return offerFilled(image.timestamp, waitMs = 0) { dst ->
+        return offerFilledUnguarded(image.timestamp, waitMs = 0) { dst ->
             for (i in 0..2) {
                 val d = if (i == 0) 1 else 2
                 if (same) copyPlane(src[i].buffer, src[i].rowStride, src[i].pixelStride, dst[i].buffer, dst[i].rowStride, dst[i].pixelStride,
@@ -133,7 +136,10 @@ internal class RigIsoRecorder(
     }
 
     /** As [offerImage] with the caller filling the planes (a synthetic source). */
-    fun offerFilled(timestampNs: Long, waitMs: Long = 500L / fps, fill: (Array<Image.Plane>) -> Unit): Boolean {
+    fun offerFilled(timestampNs: Long, waitMs: Long = 500L / fps, fill: (Array<Image.Plane>) -> Unit): Boolean =
+        guard("iso.offer", ::fail) { offerFilledUnguarded(timestampNs, waitMs, fill) } ?: false
+
+    private fun offerFilledUnguarded(timestampNs: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (!accepting || failed) return false
         framesIn++
         val pts = stamp(timestampNs) ?: run { framesDropped++; return false }
@@ -149,7 +155,9 @@ internal class RigIsoRecorder(
     }
 
     /** Mic thread. One 1024-sample block on the session clock. Bounded: the oldest is dropped first. */
-    fun pushPcm(pcm: ShortArray, ptsUs: Long) {
+    fun pushPcm(pcm: ShortArray, ptsUs: Long) { guard("iso.pcm", ::fail) { pushPcmUnguarded(pcm, ptsUs) } }
+
+    private fun pushPcmUnguarded(pcm: ShortArray, ptsUs: Long) {
         if (audio == null || !accepting) return
         handler.post {
             if (!accepting) return@post
@@ -195,7 +203,7 @@ internal class RigIsoRecorder(
             }
             c.releaseOutputBuffer(index, false)
             if (eos) (if (isVideo) videoDone else audioDone).countDown()
-        } catch (e: Exception) { fail(e) }
+        } catch (e: Throwable) { fail(e.asException("iso")) }
     }
 
     private fun counted(isVideo: Boolean, size: Int) {
@@ -223,10 +231,10 @@ internal class RigIsoRecorder(
                 } else bytes
                 w.add(if (isVideo) 0 else 1, data, ptsUs, key)
                 fragments = w.fragments
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 // Disk full or an I/O fault: everything fsynced so far stays; the take ends as incomplete. Live goes on.
                 w.abandon(); writer = null
-                main { fail(e) }
+                main { fail(e.asException("iso-file")) }
             }
         }
     }

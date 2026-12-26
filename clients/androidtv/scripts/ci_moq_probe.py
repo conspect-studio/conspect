@@ -629,7 +629,7 @@ def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
 def leg_logcat(device, name: str, logs: Path) -> list[str]:
     """This leg's logcat since its own `logcat -c`: crashes, activity manager and our tags. Returns FATAL lines."""
     text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', 'AndroidRuntime:E', 'ActivityManager:I', 'ActivityTaskManager:I',
-                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveScreen:I', 'TestRunner:I', '*:S',
+                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveScreen:I', 'LiveFault:W', 'LiveDiag:W', 'TestRunner:I', '*:S',
                       timeout=60).stdout.decode('utf-8', 'replace')
     (logs / f'logcat-{name}.log').write_text(redact(text))
     foreign: list[str] = []
@@ -1145,6 +1145,92 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep) -
     return v
 
 
+# Lead (run 51890651300): one source's unexpected throw fails that source only. Each point is armed through the lab;
+# the media it does not belong to must keep counting, and its own medium must come back. 'iso' belongs to neither:
+# the take fails (kept as incomplete) and live continues untouched.
+FAULT_POINTS = (('iso', None), ('camera', 'video'), ('video-encoder', 'video'), ('mic', 'audio'), ('audio-encoder', 'audio'))
+FAULT_WINDOW_S = 10
+
+
+def sent_series(log: str) -> list[tuple[float, int, int]]:
+    """(device epoch s, video, audio) from the lab's "sent" lines (logcat -v epoch)."""
+    return [(float(m[1]), int(m[2]), int(m[3])) for m in
+            re.finditer(r'(\d+\.\d+)\s+\d+\s+\d+ I LiveLab\s*: sent video=(\d+) audio=(\d+)', log)]
+
+
+def fault_verdict(point: str, medium: str | None, series: list[tuple[float, int, int]], at: float, pid_before: str,
+                  pid_after: str, fault_logged: bool) -> list[str]:
+    """Pure. After the fault at device time [at]: same pid, the fault logged, every other medium counting at every
+    sample (no 2 s step without new units), and the faulted medium counting again over the window's last 4 s."""
+    bad = []
+    if not pid_before or pid_after != pid_before:
+        bad.append(f'{point}: app pid changed ({pid_before or "none"} -> {pid_after or "none"})')
+    if not fault_logged:
+        bad.append(f'{point}: no "source {point} failed" line (the fault never fired)')
+    before = [x for x in series if x[0] <= at]
+    after = [x for x in series if x[0] > at]
+    if not before or len(after) < 3:
+        return bad + [f'{point}: too few sent samples around the fault ({len(before)} before, {len(after)} after)']
+    chain = before[-1:] + after
+    for idx, name in ((1, 'video'), (2, 'audio')):
+        if name == medium:
+            # Back: counting again over the window's last two samples (4 s), not just more than before the fault.
+            if chain[-1][idx] <= chain[-3][idx]:
+                bad.append(f'{point}: {name} did not come back within {FAULT_WINDOW_S} s')
+            continue
+        stalls = [round(b[0] - chain[0][0], 1) for a, b in zip(chain, chain[1:]) if b[idx] <= a[idx]]
+        if stalls:
+            bad.append(f'{point}: {name} stopped counting at +{stalls[0]} s (it must keep going)')
+    return bad
+
+
+def fault_round(device, receiver, logs: Path, sleep=time.sleep) -> dict:
+    """Live from the lab with the real camera, mic and the rig ISO; each fault point armed in turn (FAULT_POINTS)."""
+    sh = lambda *a, t=30: device.raw('shell', *a, timeout=t).stdout.decode('utf-8', 'replace')
+    sh('am', 'force-stop', es.APP_ID)
+    sh('logcat', '-c')
+    sh('input', 'keyevent', 'KEYCODE_WAKEUP'); sh('wm', 'dismiss-keyguard')
+    acks = []
+    op = lambda name, *extra: lab_op(device, name, *extra, sleep=sleep) or acks.append(name)
+    op('start', '--es', 'receiver', receiver.base(), '--es', 'iso', '1', '--es', 'real', '1', '--es', 'source',
+       RECEIVER_SOURCE, '--es', 'token', receiver.token, '--es', 'pin', receiver.fingerprint)
+    live = False
+    for _ in range(LIVE_WAIT_S // 2):
+        sleep(2)
+        if sent_video(lab_logs(device)) > 0:
+            live = True
+            break
+    points, bad = {}, []
+    if not live:
+        bad.append('never went live')
+    else:
+        sleep(4)
+        for point, medium in FAULT_POINTS:
+            pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+            at = device_now(sh)
+            op('fault', '--es', 'point', point)
+            sleep(FAULT_WINDOW_S)
+            text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-s', 'LiveLab:I', 'LiveFault:W', timeout=30).stdout.decode('utf-8', 'replace')
+            fired = bool(re.search(r'LiveFault\s*: source ' + re.escape(point) + r' failed', text))
+            now_pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+            got = fault_verdict(point, medium, sent_series(text), at, pid, now_pid, fired)
+            points[point] = dict(ok=not got, failures=got)
+            bad += got
+            if now_pid != pid:
+                break
+    fatal = leg_logcat(device, 'faults', logs)
+    op('stop')
+    bad += [f'FATAL EXCEPTION: {f}' for f in fatal]
+    if acks:
+        bad.append('lab ops not acknowledged: ' + ', '.join(acks))
+    v = dict(points=points, ok=not bad, failures=bad)
+    print('faults: ' + json.dumps(v), file=sys.stderr)
+    (logs / 'faults.json').write_text(json.dumps(v, indent=1))
+    if bad:
+        raise cc.fail('; '.join(bad))
+    return v
+
+
 def round_verdict(kill: str, live: bool, killed: bool) -> str:
     """'not tested' when the kill could not be made (lmk: a foreground service is not killable with `am kill` on this
     image), so a report can never read it as passed. Otherwise require_kill decides."""
@@ -1596,6 +1682,10 @@ def run_background_with(device, fingerprint, logs, probe, receiver, work) -> dic
         bg = dict(bg or {}, iso_kill=iso_kill_round(device, receiver, logs, work))
     except es.Fail as exc:
         failures.append(f'ISO kill: {exc}')
+    try:
+        bg = dict(bg or {}, faults=fault_round(device, receiver, logs))
+    except es.Fail as exc:
+        failures.append(f'faults: {exc}')
     if failures:
         raise cc.fail('; '.join(failures))
     return bg

@@ -96,7 +96,8 @@ internal class VideoDecoder(
     }
 
     private val thread = HandlerThread("return-video").apply { start() }
-    private val handler = Handler(thread.looper)
+    /** Fault boundary: a throw on the decoder thread is a codec fault (rebuilt), never the process. */
+    private val handler: Handler = GuardedHandler(thread.looper, "return-video") { e -> fault(e) }
     private val input = ArrayBlockingQueue<Coded>(INPUT_CAPACITY)
     private val freeInputs = ArrayDeque<Int>()
     private val recovery = DecoderRecovery()
@@ -149,7 +150,7 @@ internal class VideoDecoder(
             f.setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
             val gen = ++generation
             freeInputs.clear()
-            c.setCallback(Callback(gen), handler)
+            c.setCallback(guarded("return-video", { e -> if (gen == generation) fault(e) }, Callback(gen)), handler)
             c.configure(f, surface, null, 0)
             // The system's own render timestamp (API 23+): when the frame really reached the display, independent of
             // our PlaybackClock. Used only for the A/V offset diagnostic. Not every surface reports it.
@@ -313,7 +314,8 @@ internal class AudioDecoder(
     }
 
     private val thread = HandlerThread("return-audio").apply { start() }
-    private val handler = Handler(thread.looper)
+    /** Fault boundary: a throw on the decoder thread goes to the listener (the return rebuilds), never the process. */
+    private val handler: Handler = GuardedHandler(thread.looper, "return-audio") { e -> if (!released) listener.onError(e) }
     private val input = ArrayBlockingQueue<Coded>(INPUT_CAPACITY)
     private var codec: MediaCodec? = null
     private var track: AudioTrack? = null
@@ -374,7 +376,7 @@ internal class AudioDecoder(
             val f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels)
             f.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(asc))
             f.setInteger(MediaFormat.KEY_IS_ADTS, 0)
-            c.setCallback(callback, handler)
+            c.setCallback(guarded("return-audio", { e -> if (!released) listener.onError(e) }, callback), handler)
             c.configure(f, null, null, 0)
             c.start()
             codec = c

@@ -44,7 +44,8 @@ internal class PreviewCamera(private val context: Context, private val changed: 
         holding = true
         LivePreview.listen(onPreview)
         val t = HandlerThread("live-preview-camera").apply { start() }; thread = t
-        val h = Handler(t.looper)
+        // Fault boundary: a throw on the preview camera thread is "Camera could not start", never the process.
+        val h: Handler = studio.conspect.cast.tv.live.media.GuardedHandler(t.looper, "preview-camera") { fail("Camera could not start") }
         try {
             m.openCamera(id, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {

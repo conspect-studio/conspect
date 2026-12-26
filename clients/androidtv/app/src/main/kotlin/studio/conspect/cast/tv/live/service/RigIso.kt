@@ -27,15 +27,19 @@ internal class RigIso(private val context: Context, private val cameraId: String
             val controller = IsoController.get(context)
             controller.reserveForRig(microphone) { reserved ->
                 val r = reserved.getOrElse { failed(if (it is java.io.IOException) "Not enough free space for the ISO" else "ISO could not start"); return@reserveForRig }
+                var take: Take? = null
                 val recorder = runCatching {
                     RigIsoRecorder(r.file, cfg.width, cfg.height, cfg.fps, microphone, rotation(), stamp,
-                        onError = { android.util.Log.w("RigIso", "ISO encoder fault: ${it.javaClass.simpleName}") })
+                        onError = { e ->
+                            android.util.Log.w("RigIso", "ISO encoder fault: ${e.javaClass.simpleName}")
+                            take?.onFault?.invoke()
+                        })
                 }.getOrElse {
                     // Nothing written: publish turns the empty reservation into an incomplete entry, never a clip.
                     controller.publishForRig(r.id, clean = false) {}
                     failed("ISO could not start"); return@reserveForRig
                 }
-                ready(Take(controller, r.id, recorder))
+                ready(Take(controller, r.id, recorder).also { take = it })
             }
         }
     }
@@ -57,6 +61,7 @@ internal class RigIso(private val context: Context, private val cameraId: String
         override val framesDropped: Long get() = rec.framesDropped
         override val bytes: Long get() = rec.bytes
         override val fileBytes: Long get() = rec.fileBytes
+        @Volatile override var onFault: (() -> Unit)? = null
         override fun close(clean: Boolean) {
             val ok = rec.finish()
             val done = CountDownLatch(1)

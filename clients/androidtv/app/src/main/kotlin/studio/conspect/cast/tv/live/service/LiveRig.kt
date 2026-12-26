@@ -94,6 +94,10 @@ internal class LiveRig(
         val bytes: Long
         /** The take's size on disk now (what [isoRecording] is judged by). */
         val fileBytes: Long get() = bytes
+        /** Set by the rig: the recorder faulted (any thread). The rig closes this take and opens a new one. */
+        var onFault: (() -> Unit)?
+            get() = null
+            set(@Suppress("UNUSED_PARAMETER") v) {}
     }
     @Volatile private var iso: IsoTake? = null
     /** The ISO is recording now (REC on the screen). */
@@ -142,10 +146,11 @@ internal class LiveRig(
         /** The publish leg is held for a new session (the engine ended or forgot ours): nothing reaches the studio. */
     val sessionLost: Boolean get() = (view?.leg as? LegState.Held)?.kind == studio.conspect.cast.tv.live.session.HoldKind.SESSION
     private val thread = HandlerThread("live-rig").apply { start() }
-    private val h = Handler(thread.looper)
+    /** Fault boundary: a throw in one rig step drops that step (logged); the rig thread and every source keep running. */
+    private val h: Handler = studio.conspect.cast.tv.live.media.GuardedHandler(thread.looper, "rig")
     private var publisher: MoqPublisher? = null
     @Volatile private var venc: LiveVideoEncoder? = null
-    private var aenc: LiveAudioEncoder? = null
+    @Volatile private var aenc: LiveAudioEncoder? = null
     private val vRestart = PartRestarter()
     private val aRestart = PartRestarter()
     @Volatile private var micGate = true
@@ -292,7 +297,7 @@ internal class LiveRig(
             val clk = checkNotNull(clock)
             val track = clk.Track() // each encoder drains on its own thread: one track per encoder instance
             val domain = video.domain
-            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, domain)) }, { u: EncodedUnit -> publisher?.video(u) }) { e -> h.post { videoFailed(e) } }
+            venc = LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, domain)) }, { u: EncodedUnit -> publisher?.video(u) }) { e -> h.post { videoEncoderFailed(e) } }
         }
         if ((venc != null || iso != null) && !cameraOn) {
             cameraOn = true
@@ -313,6 +318,13 @@ internal class LiveRig(
         h.postDelayed(::startVideo, vRestart.failed(nowMs()))
     }
 
+    /** The live video encoder failed: only it is rebuilt; the camera (and the ISO it feeds) keeps running. */
+    private fun videoEncoderFailed(e: Exception) {
+        android.util.Log.w("LiveRig", "video encoder failed: ${e.javaClass.simpleName}")
+        venc?.release(); venc = null
+        h.postDelayed(::startVideo, vRestart.failed(nowMs()))
+    }
+
     /** Live video only: the camera stays on while the ISO records. */
     private fun stopVideo() {
         if (iso == null) stopCamera()
@@ -327,22 +339,33 @@ internal class LiveRig(
     private fun startAudio() {
         if (!running || audio == null) return
         val clk = checkNotNull(clock)
-        val enc = LiveAudioEncoder(64_000, { u ->
-            publisher?.audio(u)
-            val lag = (clk.toUs(System.nanoTime(), PublishClock.Domain.MONOTONIC) - u.ptsUs) / 1000
-            audioLagMs.accumulateAndGet(lag, ::maxOf)
-        }, {}) { e -> h.post { audioFailed(e) } }
-        aenc = enc
+        aenc = audioEncoder(clk)
         audio.start({ pcm, ns ->
             val us = clk.toUs(ns, PublishClock.Domain.MONOTONIC)
             if (us >= 0) {
                 // The ISO keeps the real mic while live is muted ("Muted for live · still recording to ISO"). During
                 // a phone call it records silence (a call is not the person's to record), never a hole.
                 iso?.pcm(if (inCallForIso) ShortArray(pcm.size) else pcm, us)
-                if (lastIntent?.mic == true) enc.push(if (micGate) pcm else ShortArray(pcm.size), us)
+                if (lastIntent?.mic == true) aenc?.push(if (micGate) pcm else ShortArray(pcm.size), us)
             }
         }) { e -> h.post { audioFailed(e) } }
         aRestart.started(nowMs())
+    }
+
+    private fun audioEncoder(clk: PublishClock) = LiveAudioEncoder(64_000, { u ->
+        publisher?.audio(u)
+        val lag = (clk.toUs(System.nanoTime(), PublishClock.Domain.MONOTONIC) - u.ptsUs) / 1000
+        audioLagMs.accumulateAndGet(lag, ::maxOf)
+    }, {}) { e -> h.post { audioEncoderFailed(e) } }
+
+    /** The live audio encoder failed: only it is rebuilt; the mic (and the ISO's sound) keeps running. */
+    private fun audioEncoderFailed(e: Exception) {
+        android.util.Log.w("LiveRig", "audio encoder failed: ${e.javaClass.simpleName}")
+        aenc?.release(); aenc = null
+        h.postDelayed({
+            val clk = clock
+            if (running && aenc == null && clk != null && lastIntent?.mic == true && publisher != null) aenc = audioEncoder(clk)
+        }, aRestart.failed(nowMs()))
     }
 
     private fun audioFailed(e: Exception) {
@@ -370,12 +393,29 @@ internal class LiveRig(
         val stamp: (Long) -> Long? = { ns -> track.stamp(clk.toUs(ns, domain)) }
         factory.open(microphone, isoCfg, stamp, { take ->
             h.post {
-                if (take != null && running) { iso = take; isoProblem = null; growth = IsoGrowth(nowMs()); h.postDelayed(::watchIso, 1_000) }
+                if (take != null && running) {
+                    iso = take; isoProblem = null; growth = IsoGrowth(nowMs()); h.postDelayed(::watchIso, 1_000)
+                    take.onFault = { h.post { isoFaulted(take, microphone) } }
+                }
                 else take?.let { t -> Thread { t.close(clean = false) }.start() }
                 then(); onChanged()
             }
         }) { why -> h.post { isoProblem = why; then(); onChanged() } }
     }
+
+    /**
+     * The ISO recorder faulted (fault boundary): only the ISO restarts. The faulted take is closed as interrupted (what
+     * reached the disk is kept) and a new take opens on the running camera; live and the mic are untouched.
+     */
+    private fun isoFaulted(take: IsoTake, microphone: Boolean) {
+        if (iso !== take || !running) return
+        iso = null; growth = null
+        android.util.Log.w("LiveRig", "iso take faulted; opening a new take")
+        Thread({ take.close(clean = false) }, "rig-iso-close").start()
+        h.postDelayed({ if (running && iso == null && cameraOn) startIso(microphone) {} }, isoRestart.failed(nowMs()))
+        onChanged()
+    }
+    private val isoRestart = PartRestarter()
 
     override fun cue(cue: LiveCue) { onChanged() }
 

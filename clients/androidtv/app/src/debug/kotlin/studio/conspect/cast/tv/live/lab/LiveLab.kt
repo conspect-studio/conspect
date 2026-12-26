@@ -98,6 +98,13 @@ class LiveLabActivity : Activity() {
                 target?.let { startActivity(Intent().setClassName(this, "studio.conspect.cast.tv$it").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                 Log.i(TAG, "op=open screen=${i.getStringExtra("screen")} started=${target != null}")
             }
+            // Lead (run 51890651300): one source's unexpected throw must fail that source only. The next pass through
+            // the named fault point throws once; the harness checks the process, the other medium and the restart.
+            "fault" -> {
+                val point = i.getStringExtra("point")?.takeIf { it in FAULT_POINTS }
+                studio.conspect.cast.tv.live.media.Faults.inject = point
+                Log.i(TAG, "op=fault point=${point ?: "-"}")
+            }
             "mute" -> { startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_TOGGLE_MUTE)); Log.i(TAG, "op=mute") }
             "start" -> {
                 val cfg = JSONObject().put("receiver", i.getStringExtra("receiver")).put("source", i.getStringExtra("source"))
@@ -147,6 +154,8 @@ class LiveLabActivity : Activity() {
 
     companion object {
         const val TAG = "LiveLab"
+        /** The fault points a lab op may arm (the media callbacks behind the fault boundary). */
+        val FAULT_POINTS = setOf("camera", "mic", "video-encoder", "audio-encoder", "iso")
         fun labFile(c: Context) = File(c.noBackupFilesDir, "live-lab.json")
     }
 }

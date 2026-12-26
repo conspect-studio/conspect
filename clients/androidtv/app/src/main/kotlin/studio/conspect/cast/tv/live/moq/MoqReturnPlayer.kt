@@ -85,7 +85,9 @@ internal class MoqReturnPlayer(
     data class PlayerStats(val transport: Transport, val videoRendered: Long, val videoDropped: Long,
         val renewals: Int, val reconnects: Int, val rttUs: Long?, val recvRateBps: Long?)
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Fault boundary: an unexpected throw in one job is logged and ends that job, never the process. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO +
+        kotlinx.coroutines.CoroutineExceptionHandler { _, t -> studio.conspect.cast.tv.live.media.Faults.report("return", t) })
     private val machine = LegMachine(TransportPolicy(listOf(Transport.MOQ)))
     private val lock = Any()
     private val feeds = AtomicInteger(0)
