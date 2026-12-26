@@ -364,8 +364,7 @@ impl OAuth {
 
     /// Refuse a grant or an app from now on, if it is here.
     fn cut_off(&self, grant: Option<GrantId>, app: Option<AppId>) {
-        // Read before locking `cut`: nothing waits for one while holding the
-        // other the opposite way round.
+        // `accept` locks `cut` after it let go of the table: do the same.
         let (grants, apps): (HashSet<_>, HashSet<_>) = {
             let table = self.table();
             let apps = table.registered().map(|r| r.apps()).unwrap_or_default();

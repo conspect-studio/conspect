@@ -399,6 +399,15 @@ async fn authorize_matches_the_registered_app_exactly() {
 /// and revocation. None may change anything.
 #[tokio::test]
 async fn a_request_without_the_right_secret_changes_nothing() {
+    // A server for each way: ten wrong secrets would spend the app's limit.
+    for case in 0..CASES {
+        without_the_right_secret(case).await;
+    }
+}
+
+const CASES: usize = 15;
+
+async fn without_the_right_secret(case: usize) {
     let f = fixture();
     let (app, other) = (add(&f).await, add(&f).await);
     let first = app.sign_in(&f).await;
@@ -415,7 +424,7 @@ async fn a_request_without_the_right_secret_changes_nothing() {
     let malformed = (StatusCode::BAD_REQUEST, "invalid_request");
     let none: &[(&str, &str)] = &[];
     type Case<'a> = (&'a [(&'a str, &'a str)], Vec<String>, (StatusCode, &'a str));
-    let cases: [Case; 15] = [
+    let cases: [Case; CASES] = [
         (&[("client_id", id)], vec![], unauthorized),
         (
             &[("client_id", id), ("client_secret", "")],
@@ -470,22 +479,19 @@ async fn a_request_without_the_right_secret_changes_nothing() {
             malformed,
         ),
     ];
-    for (fields, headers, (status, error)) in &cases {
-        for request in [
-            exchange(&code, fields),
-            refresh(&second.refresh, fields),
-            refresh(&first.refresh, fields),
-            revoke(&second.refresh, fields),
-            revoke(&first.access, fields),
-        ] {
-            let request = headers.iter().fold(request, |r, h| with_header(r, h));
-            let refused = f.send(request).await;
-            assert_eq!(refused.status, *status, "{fields:?} {headers:?}");
-            assert_eq!(refused.json()["error"], *error);
-            assert!(!refused.text.contains(secret));
-            f.clock.advance(1);
-        }
-        f.clock.advance(0);
+    let (fields, headers, (status, error)) = &cases[case];
+    for request in [
+        exchange(&code, fields),
+        refresh(&second.refresh, fields),
+        refresh(&first.refresh, fields),
+        revoke(&second.refresh, fields),
+        revoke(&first.access, fields),
+    ] {
+        let request = headers.iter().fold(request, |r, h| with_header(r, h));
+        let refused = f.send(request).await;
+        assert_eq!(refused.status, *status, "{case}");
+        assert_eq!(refused.json()["error"], *error, "{case}");
+        assert!(!refused.text.contains(secret));
     }
     // Another app with its own right secret, and a public client, get nowhere.
     for request in [
@@ -500,6 +506,9 @@ async fn a_request_without_the_right_secret_changes_nothing() {
     let nothing = f.send(revoke(&second.refresh, &other.post())).await;
     assert_eq!(nothing.status, StatusCode::OK);
     assert_eq!(stored(&f), before);
+    // All of it still works for the app itself.
+    Tokens::of(&app.exchange(&f, &code).await);
+    Tokens::of(&app.refresh(&f, &second.refresh).await);
 }
 
 #[tokio::test]

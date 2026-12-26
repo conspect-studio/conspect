@@ -11697,6 +11697,206 @@
         }
       }
     },
+    "/api/v1/registered-apps": {
+      "get": {
+        "tags": [
+          "connected-apps"
+        ],
+        "summary": "`GET /api/v1/registered-apps` — registered apps (role: admin).",
+        "operationId": "list_registered_apps",
+        "responses": {
+          "200": {
+            "description": "Every registered app, without its secret.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisteredApps"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an unscoped administrator with a Conspect key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "connected-apps"
+        ],
+        "summary": "`POST /api/v1/registered-apps` — register an app (role: admin).",
+        "operationId": "add_registered_app",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRegisteredApp"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Added. The only answer that has the client secret.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddedApp"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an unscoped administrator with a Conspect key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`registered-apps-full`: 64 apps are registered. Also `config_locked`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The name or an address cannot be used. The detail starts with the field.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`connected-app-storage`: the app could not be saved and was not added; try again. `registered-apps-unavailable`: browser sign-in is off, or the stored list cannot be used.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/registered-apps/{client_id}": {
+      "delete": {
+        "tags": [
+          "connected-apps"
+        ],
+        "summary": "`DELETE /api/v1/registered-apps/{client_id}` — remove an app and disconnect\nit (role: admin).",
+        "operationId": "remove_registered_app",
+        "parameters": [
+          {
+            "name": "client_id",
+            "in": "path",
+            "description": "The app's client ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed, with all its connections. Its secret and tokens are refused from now on, also after a restart."
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an unscoped administrator with a Conspect key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app is registered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`connected-app-storage`: the change could not be saved. The app is refused now but may be able to connect again after a restart. Try again. `registered-apps-unavailable`: browser sign-in is off, or the stored list cannot be used; no registered app has access.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v1/routing": {
       "get": {
         "tags": [
@@ -16695,6 +16895,27 @@
           "activate_scheduled_relative"
         ]
       },
+      "AddedApp": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RegisteredApp",
+            "description": "The app."
+          },
+          {
+            "type": "object",
+            "required": [
+              "client_secret"
+            ],
+            "properties": {
+              "client_secret": {
+                "type": "string",
+                "description": "The OAuth client secret. It is shown only here. To get another one,\nremove the app and add it again."
+              }
+            }
+          }
+        ],
+        "description": "The new app, with its secret."
+      },
       "AlarmKindDoc": {
         "type": "string",
         "description": "`OpenAPI` mirror of [`multiview_core::alarm::AlarmKind`] (probe/fault taxonomy).\n\nSerde-equivalent: a unit enum rendered as its `PascalCase` variant name.",
@@ -19083,15 +19304,15 @@
           },
           "claimed_name": {
             "type": "string",
-            "description": "The name the app claims. Any app can claim any name."
+            "description": "The name the app claims; any app can claim any name. For a registered\napp: the name an administrator gave it."
           },
           "client_host": {
             "type": "string",
-            "description": "The host of that address. This is the verified identity."
+            "description": "The host of that address, which is the verified identity. For a\nregistered app: the host its sign-in returned to, which nothing verified."
           },
           "client_id": {
             "type": "string",
-            "description": "The app's client id: the web address of its description."
+            "description": "The app's client id: the web address of its description, or the id of a\nregistered app."
           },
           "connected_at": {
             "type": "integer",
@@ -19121,6 +19342,13 @@
           "parent_key_id": {
             "type": "string",
             "description": "The Conspect key the operator signed in with."
+          },
+          "registered_app_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only for a registered app: its client id in `/api/v1/registered-apps`."
           }
         }
       },
@@ -23440,6 +23668,68 @@
           }
         }
       },
+      "NewRegisteredApp": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Home Assistant.",
+            "required": [
+              "app"
+            ],
+            "properties": {
+              "address": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Leave out to return through My Home Assistant, as Home Assistant\ndoes by default. Without My Home Assistant: the start of the address\nthat opens Home Assistant, for example `https://home.example.com`."
+              },
+              "app": {
+                "type": "string",
+                "enum": [
+                  "home_assistant"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The name to show, at most 80 characters. Default: Home Assistant."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Any other app.",
+            "required": [
+              "name",
+              "redirect_uris",
+              "app"
+            ],
+            "properties": {
+              "app": {
+                "type": "string",
+                "enum": [
+                  "other"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The name to show, at most 80 characters."
+              },
+              "redirect_uris": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "1 to 8 addresses that a sign-in may return to. Each is HTTPS with a\nhost name, or HTTP to `localhost`, `127.0.0.1` or `[::1]` (any port)."
+              }
+            }
+          }
+        ],
+        "description": "The app to add."
+      },
       "NftFloorStatus": {
         "type": "string",
         "description": "[`NetworkCapability::nft_floor`] (design note, \"Slice 3 as built, part B\").",
@@ -27134,6 +27424,60 @@
           }
         },
         "additionalProperties": false
+      },
+      "RegisteredApp": {
+        "type": "object",
+        "description": "One registered app. Its client secret is not stored and cannot be shown.",
+        "required": [
+          "client_id",
+          "name",
+          "redirect_uris",
+          "added_at"
+        ],
+        "properties": {
+          "added_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was added, Unix seconds.",
+            "minimum": 0
+          },
+          "client_id": {
+            "type": "string",
+            "description": "The OAuth client ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name an administrator gave it."
+          },
+          "redirect_uris": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Where a sign-in may return to."
+          }
+        }
+      },
+      "RegisteredApps": {
+        "type": "object",
+        "description": "Every registered app.",
+        "required": [
+          "available",
+          "apps"
+        ],
+        "properties": {
+          "apps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RegisteredApp"
+            },
+            "description": "The apps, oldest first."
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Whether apps can be added. `false` when browser sign-in is off, or when\nthe stored list cannot be used."
+          }
+        }
       },
       "Registration": {
         "type": "object",
@@ -32958,7 +33302,7 @@
     },
     {
       "name": "connected-apps",
-      "description": "Apps that signed in to `/mcp` in a browser: list and disconnect (admin only; no secret is ever returned)"
+      "description": "Apps that signed in to `/mcp` in a browser: list and disconnect. Registered apps, which sign in with a client ID and secret: list, add and remove; the secret is returned once, when the app is added (admin only)"
     },
     {
       "name": "salvos",
