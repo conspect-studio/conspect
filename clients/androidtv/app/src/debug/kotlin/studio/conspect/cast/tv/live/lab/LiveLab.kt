@@ -198,8 +198,8 @@ class LiveLabInstaller : ContentProvider() {
                 val audio: AudioSource = if (real) studio.conspect.cast.tv.live.service.MicAudioSource(context) else Tone()
                 // Which source this round really uses (lead: always say it). real=1 without a camera falls to the pattern.
                 Log.i(LiveLabActivity.TAG, "rig source video=${if (camId != null) "camera" else "pattern"} audio=${if (real) "mic" else "tone"} iso=${cfg.optBoolean("iso")}")
-                val rig = LiveRig(video, audio, LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
-                    MoqPublisher(leases, MoqTls(listOf(pin)), wantVideo = v, wantAudio = a, videoHint = 640 to 360,
+                val rig = LiveRig(video, audio, LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView, spec ->
+                    MoqPublisher(leases, MoqTls(listOf(pin)), wantVideo = v, wantAudio = a, videoHint = 640 to 360, videoFormat = spec.format, videoConfig = spec.videoConfig,
                         audioConfig = asc, quality = null, requestKeyframe = key, applyQuality = {}, onView = onView)
                         .also { publisher = it }
                 }, changed, isoFor = if (cfg.optBoolean("iso")) studio.conspect.cast.tv.live.service.RigIso(context, camId ?: "0") else null,

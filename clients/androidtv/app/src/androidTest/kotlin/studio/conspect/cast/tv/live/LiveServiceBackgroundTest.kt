@@ -114,8 +114,8 @@ class LiveServiceBackgroundTest {
         var rig: LiveRig? = null
         var lastShown = ""
         LiveService.rigFactory = { _, _, changed ->
-            LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
-                MoqPublisher(leases, tls, wantVideo = v, wantAudio = a, videoHint = 640 to 360, audioConfig = asc,
+            LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView, spec ->
+                MoqPublisher(leases, tls, wantVideo = v, wantAudio = a, videoHint = 640 to 360, videoFormat = spec.format, videoConfig = spec.videoConfig, audioConfig = asc,
                     quality = null, requestKeyframe = key, applyQuality = {}, onView = { pv ->
                         onView(pv)
                         // What the live screen would say, with the device wall clock: the host times each event to
@@ -212,8 +212,8 @@ class LiveServiceBackgroundTest {
         var rig: LiveRig? = null
         var ret: studio.conspect.cast.tv.live.service.MoqReturnLeg? = null
         LiveService.rigFactory = { c, _, changed ->
-            LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView ->
-                MoqPublisher(leases, tls, wantVideo = v, wantAudio = a, videoHint = 640 to 360, audioConfig = asc,
+            LiveRig(Pattern(), Tone(), LiveVideoConfig(640, 360, 30, 1_000_000), { v, a, asc, key, onView, spec ->
+                MoqPublisher(leases, tls, wantVideo = v, wantAudio = a, videoHint = 640 to 360, videoFormat = spec.format, videoConfig = spec.videoConfig, audioConfig = asc,
                     quality = null, requestKeyframe = key, applyQuality = {}, onView = onView,
                     timeline = { report("moq_combined_leg", it) }).also { publisher = it }
             }, changed, returnFor = { ch -> studio.conspect.cast.tv.live.service.MoqReturnLeg(c, playLeases, playTls, ch).also { ret = it } },

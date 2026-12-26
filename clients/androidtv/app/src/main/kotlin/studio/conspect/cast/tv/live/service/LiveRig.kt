@@ -65,7 +65,7 @@ internal class LiveRig(
     private val audio: AudioSource?,
     private val cfg: LiveVideoConfig,
     private val publisherFor: (wantVideo: Boolean, wantAudio: Boolean, asc: () -> ByteArray?, keyframe: () -> Unit,
-        onView: (PublishView) -> Unit) -> MoqPublisher,
+        onView: (PublishView) -> Unit, spec: PublishSpec) -> MoqPublisher,
     private val onChanged: () -> Unit,
     private val nowMs: () -> Long = SystemClock::elapsedRealtime,
     /**
@@ -235,12 +235,13 @@ internal class LiveRig(
     }.let {}
 
     private fun startPublisher(wantVideo: Boolean, wantAudio: Boolean) {
-        publisher = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }) { v ->
+        val spec = PublishSpec(encoding?.format ?: studio.conspect.cast.tv.live.session.VideoFormat.AVC3) { venc?.avcC }
+        publisher = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }, { v ->
             val was = view?.sending
             view = v
             h.post { legChanged(v.leg) }
             if (was != v.sending) onChanged()
-        }.also { it.rotate(sentRotation); it.start() }
+        }, spec).also { it.rotate(sentRotation); it.start() }
     }
 
     /** Rig thread. The publish leg's state into the supervisor; its effects back onto the rig. */
@@ -480,6 +481,12 @@ internal class LiveRig(
     /** The device step and the supervisor's step: the smaller of the two wins; the frame rate is never lowered. */
     private fun supervisedConfig(c: LiveVideoConfig): LiveVideoConfig {
         val v = encoding?.video ?: return c
+        // A rate the studio named as too high (never below the programme's: the supervisor's rule, #1156).
+        if (v.fps < c.fps) return supervisedSize(c.copy(fps = v.fps), v)
+        return supervisedSize(c, v)
+    }
+
+    private fun supervisedSize(c: LiveVideoConfig, v: VideoStep): LiveVideoConfig {
         if (v.width >= c.width) return c
         val scale = v.width.toDouble() / cfg.width
         return c.copy(width = v.width, height = v.height, bitrateBps = maxOf(150_000, (cfg.bitrateBps * scale * scale).toInt()))
@@ -563,6 +570,9 @@ internal class LiveRig(
         h.post { iso?.let { t -> iso = null; t.close(clean = false) }; stopAll(); thread.quitSafely() }
     }
 }
+
+/** How the publisher packages video ([format]) and where the AVC1 avcC comes from ([videoConfig]). */
+internal class PublishSpec(val format: studio.conspect.cast.tv.live.session.VideoFormat, val videoConfig: () -> ByteArray?)
 
 /** A source failure as the person reads it (lead, design gate 2: a start that fails says what failed). Pure. */
 internal object SourceFailure {

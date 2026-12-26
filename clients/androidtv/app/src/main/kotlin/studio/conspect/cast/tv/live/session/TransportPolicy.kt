@@ -33,8 +33,9 @@ internal sealed class LegFailure {
     data class SessionAuth(val status: Int) : LegFailure()
     /** 410 session-ended. */
     data object SessionEnded : LegFailure()
-    /** The engine refused our codec or catalog, or the device cannot decode what it sends. */
-    data class Codec(val detail: String) : LegFailure()
+    /** The engine refused our codec or catalog, or the device cannot decode what it sends. [refusal]: moq-ingest's
+     *  named refusal when the status gave one; null for a local codec fault or an unnamed refusal. */
+    data class Codec(val detail: String, val refusal: IngestRefusal? = null) : LegFailure()
     /** A human decision the engine/backend named with a stable reason. The only class that waits for a person. */
     data class PersonNeeded(val reason: PersonReason) : LegFailure()
 

@@ -69,6 +69,11 @@ internal class MoqPublisher(
     private val wantVideo: Boolean,
     private val wantAudio: Boolean,
     private val videoHint: Pair<Int, Int>?,
+    /** AVC3 (Annex-B, inline SPS/PPS; the default) or AVC1 (length-prefixed, with [videoConfig]'s avcC): the second
+     *  is the alternative tried once when ingest refuses the first as unsupported (lead, #1070). */
+    private val videoFormat: studio.conspect.cast.tv.live.session.VideoFormat = studio.conspect.cast.tv.live.session.VideoFormat.AVC3,
+    /** The video encoder's avcC; publishing AVC1 waits for it. */
+    private val videoConfig: () -> ByteArray? = { null },
     /** AudioSpecificConfig from the AAC encoder; publishing waits for it when audio is wanted. */
     private val audioConfig: () -> ByteArray?,
     private val quality: LiveQualityController?,
@@ -127,6 +132,19 @@ internal class MoqPublisher(
     @Volatile var unconfirmedAudio = 0L
         private set
     @Volatile private var peerSilent = false
+    @Volatile private var avcC: ByteArray? = null
+
+    internal companion object {
+        const val AUDIO_FRAMES_PER_GROUP = 5 // 5 x 1024 / 48 kHz = 107 ms
+
+        /** What the catalog's video rendition is built from (tested against ingest's rules: [CatalogRulesTest]). */
+        fun videoInit(format: studio.conspect.cast.tv.live.session.VideoFormat, avcC: ByteArray?, hint: Pair<Int, Int>?) =
+            MoqVideoInit(if (format == studio.conspect.cast.tv.live.session.VideoFormat.AVC1) MoqVideoFormat.AVC1 else MoqVideoFormat.AVC3,
+                if (format == studio.conspect.cast.tv.live.session.VideoFormat.AVC1) checkNotNull(avcC) else ByteArray(0),
+                hint = hint?.let { (w, h) -> MoqVideoHint(coded = MoqDimensions(w.toUInt(), h.toUInt())) })
+
+        fun audioInit(asc: ByteArray) = MoqAudioInit(MoqAudioFormat.AAC, asc)
+    }
     private var pendingV = 0L
     private var pendingA = 0L
     /** Units with no open leg (dialling, redialling, ended): by design, never buffered stale. */
@@ -214,7 +232,9 @@ internal class MoqPublisher(
             mark("first-key")
         }
         try {
-            p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
+            val payload = if (videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1)
+                studio.conspect.cast.tv.live.media.Avc1.frame(u.payload) else u.payload
+            p.writeFrame(MoqFrame(payload, u.ptsUs.toULong()))
             if (peerSilent) pendingV++ else sentVideo++
             reached("first-video")
         } catch (e: Throwable) { droppedWrite++; fail(e) }
@@ -284,6 +304,10 @@ internal class MoqPublisher(
         val asc = if (wantAudio) waitFor(5_000) { audioConfig() } else null
         if (wantAudio && asc == null) return lost(LegFailure.Codec("audio encoder produced no config"))
         if (asc != null) reached("audio-config")
+        val avcC = if (wantVideo && videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1) waitFor(5_000) { videoConfig() } else null
+        if (wantVideo && videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1 && avcC == null)
+            return lost(LegFailure.Codec("video encoder produced no config"))
+        this.avcC = avcC
         val lease = try { leases.acquire() } catch (e: LeaseRefused) { return lost(e.failure) }
             catch (e: Throwable) { return lost(LegFailure.Network(e.javaClass.simpleName)) }
         reached("lease"); mark("lease")
@@ -303,13 +327,12 @@ internal class MoqPublisher(
             reached("dialled"); mark(if (switching) "switch-announce" else "dialled")
             val broadcast = moq.createBroadcast(lease.broadcast)
             reached("broadcast")
-            val v = if (video) broadcast.publishVideo(MoqVideoInit(MoqVideoFormat.AVC3, ByteArray(0),
-                hint = videoHint?.let { (w, h) -> MoqVideoHint(coded = MoqDimensions(w.toUInt(), h.toUInt())) })) else null
+            val v = if (video) broadcast.publishVideo(videoInit(videoFormat, avcC, videoHint)) else null
             // Publisher max age (TRACK_INFO "Publisher Max Age", the ceiling on any subscriber's max_age): moq-ffi
             // 0.4.27 publishVideo/publishAudio accept the track with hang's container track_info, max_age = 30 s
             // (hang 0.21.24 container::MAX_AGE; moq-net's own default is 5 s), and the Init structs expose no field to
             // change it. 30 s is above anything the engine asks for (up to ~1.5 s), so the app leaves it.
-            val a = if (audio) broadcast.publishAudio(MoqAudioInit(MoqAudioFormat.AAC, checkNotNull(asc))) else null
+            val a = if (audio) broadcast.publishAudio(audioInit(checkNotNull(asc))) else null
             reached("tracks")
             if (video) runCatching { broadcast.setVideoProperties(MoqVideoProperties(rotation = videoRotation.toDouble())) }
             broadcast.announce(MoqRoute())
@@ -508,7 +531,6 @@ internal class MoqPublisher(
         return get()
     }
 
-    companion object { const val AUDIO_FRAMES_PER_GROUP = 5 } // 5 x 1024 / 48 kHz = 107 ms
 }
 
 /**

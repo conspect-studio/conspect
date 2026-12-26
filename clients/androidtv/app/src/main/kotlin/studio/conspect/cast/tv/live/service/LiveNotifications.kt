@@ -79,6 +79,9 @@ internal object LiveNotifications {
         Text.LIVE_ALERT_QUALITY_LOWERED_TEXT -> R.string.live_alert_quality_lowered_text
         Text.LIVE_ALERT_BATTERY_LOW -> R.string.live_alert_battery_low
         Text.LIVE_ALERT_BATTERY_LOW_TEXT -> R.string.live_alert_battery_low_text
+        Text.LIVE_ALERT_PICTURE_REFUSED -> R.string.live_alert_picture_refused
+        Text.LIVE_ALERT_SOUND_REFUSED -> R.string.live_alert_sound_refused
+        Text.LIVE_ALERT_REFUSED_TEXT -> R.string.live_alert_refused_text
         Text.LIVE_ALERT_ISO_STALLED -> R.string.live_alert_iso_stalled
         Text.LIVE_ALERT_ISO_STALLED_TEXT -> R.string.live_alert_iso_stalled_text
     }

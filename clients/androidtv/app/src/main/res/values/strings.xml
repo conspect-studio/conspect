@@ -143,6 +143,9 @@
     <string name="live_alert_storage_full_text">The take was saved. Still sending.</string>
     <string name="live_alert_battery_low">Battery low · live continues</string>
     <string name="live_alert_battery_low_text">Live continues until the phone switches off. Plug in to keep going.</string>
+    <string name="live_alert_picture_refused">Studio refused the picture · sound only · trying again</string>
+    <string name="live_alert_sound_refused">Studio refused the sound · picture only · trying again</string>
+    <string name="live_alert_refused_text">The rest of the broadcast continues. Open the app for the reason.</string>
     <string name="live_alert_quality_lowered">Sending at lower quality</string>
     <string name="live_alert_quality_lowered_text">The phone is warm. Quality steps back up by itself.</string>
     <string name="live_stop_iso">Stop recording</string>

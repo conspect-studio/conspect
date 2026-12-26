@@ -30,6 +30,10 @@ internal enum class OffScreenEvent {
     OPERATOR_ENDED, TAKEN_OVER, STORAGE_FULL, QUALITY_LOWERED, ISO_STALLED,
     /** Battery crossed 15, 10 or 5 % unplugged ([BatteryWarning]): live continues. */
     BATTERY_LOW,
+    /** The studio refused the picture: sound only, trying the picture again. */
+    PICTURE_REFUSED,
+    /** The studio refused the sound: picture only, trying the sound again. */
+    SOUND_REFUSED,
 }
 
 internal enum class Priority { LOW, DEFAULT, HIGH }
@@ -47,6 +51,9 @@ internal enum class Text(val namesEngine: Boolean = false) {
     LIVE_ALERT_CAMERA_BACK,
     LIVE_ALERT_CAMERA_BACK_TEXT,
     LIVE_ALERT_ISO_STALLED,
+    LIVE_ALERT_PICTURE_REFUSED,
+    LIVE_ALERT_SOUND_REFUSED,
+    LIVE_ALERT_REFUSED_TEXT,
     LIVE_ALERT_ISO_STALLED_TEXT,
     LIVE_ALERT_LEFT_TEXT(namesEngine = true),
     LIVE_ALERT_MIC_BACK,
@@ -128,6 +135,8 @@ internal object NotificationModel {
         OffScreenEvent.STORAGE_FULL -> Line(Text.LIVE_ALERT_STORAGE_FULL, Text.LIVE_ALERT_STORAGE_FULL_TEXT, Priority.HIGH, Cue.HAPTIC)
         OffScreenEvent.ISO_STALLED -> Line(Text.LIVE_ALERT_ISO_STALLED, Text.LIVE_ALERT_ISO_STALLED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.BATTERY_LOW -> Line(Text.LIVE_ALERT_BATTERY_LOW, Text.LIVE_ALERT_BATTERY_LOW_TEXT, Priority.HIGH, Cue.HAPTIC)
+        OffScreenEvent.PICTURE_REFUSED -> Line(Text.LIVE_ALERT_PICTURE_REFUSED, Text.LIVE_ALERT_REFUSED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.SOUND_REFUSED -> Line(Text.LIVE_ALERT_SOUND_REFUSED, Text.LIVE_ALERT_REFUSED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.QUALITY_LOWERED -> Line(Text.LIVE_ALERT_QUALITY_LOWERED, Text.LIVE_ALERT_QUALITY_LOWERED_TEXT, Priority.LOW, Cue.NONE)
     }
 

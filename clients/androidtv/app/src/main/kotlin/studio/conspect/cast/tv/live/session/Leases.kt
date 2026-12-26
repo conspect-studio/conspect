@@ -134,7 +134,7 @@ internal data class IngestStatus(val state: String, val video: Boolean, val audi
         if (r == "revoked") return LegFailure.TicketRejected(403)
         PersonReason.entries.firstOrNull { it.code.replace('-', '_') == r }?.let { return LegFailure.PersonNeeded(it) }
         return when (r) {
-            "refused" -> LegFailure.Codec("refused by ingest policy" + (refusal?.let { ": $it" } ?: ""))
+            "refused" -> LegFailure.Codec("refused by ingest policy" + (refusal?.let { ": $it" } ?: ""), IngestRefusal.of(refusal))
             "revoked" -> LegFailure.TicketRejected(403)
             "expired" -> LegFailure.TicketRejected(408)
             else -> LegFailure.Network("ended: " + r.take(32)) // closed, superseded, stopped, shutdown, unknown

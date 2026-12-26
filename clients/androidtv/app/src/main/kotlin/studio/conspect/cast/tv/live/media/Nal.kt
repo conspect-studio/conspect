@@ -151,9 +151,41 @@ internal class AnnexBPacketizer {
         return Unit(Nal.joinAnnexB(nals), false)
     }
 
+    /** The current SPS and PPS as an avcC record (AVC1 packaging), or null before the encoder reported them. */
+    fun avcC(): ByteArray? = if (hasConfig) Avc1.avcC(sps.first(), pps.first()) else null
+
     private var started = false
     /** Call after a keyframe [Unit] was actually written. */
     fun sent(unit: Unit) { if (unit.keyframe) started = true }
     /** After a discontinuity (encoder reset, resolution change) wait for the next IDR again. */
     fun reset() { started = false }
+}
+
+/**
+ * AVC1 packaging (length-prefixed NAL units with an out-of-band avcC), the alternative format offered once when ingest
+ * refuses our AVC3 (Annex-B inline) catalog as unsupported (lead, #1070). Pure.
+ */
+internal object Avc1 {
+    /** AVCDecoderConfigurationRecord (ISO/IEC 14496-15 5.3.3.1), 4-byte lengths, one SPS and one PPS. */
+    fun avcC(sps: ByteArray, pps: ByteArray): ByteArray {
+        require(sps.size >= 4 && pps.isNotEmpty())
+        val out = java.io.ByteArrayOutputStream()
+        out.write(1); out.write(sps[1].toInt()); out.write(sps[2].toInt()); out.write(sps[3].toInt())
+        out.write(0xff); out.write(0xe1); out.write(sps.size shr 8); out.write(sps.size and 0xff); out.write(sps)
+        out.write(1); out.write(pps.size shr 8); out.write(pps.size and 0xff); out.write(pps)
+        return out.toByteArray()
+    }
+
+    /** One Annex-B access unit as 4-byte length-prefixed NAL units, parameter sets left out (they are in the avcC). */
+    fun frame(annexB: ByteArray): ByteArray {
+        val nals = Nal.splitAnnexB(annexB).filter { val t = Nal.type(it[0]); t != Nal.SPS && t != Nal.PPS && t != Nal.AUD }
+        val out = ByteArray(nals.sumOf { it.size + 4 })
+        var i = 0
+        for (n in nals) {
+            out[i] = (n.size ushr 24).toByte(); out[i + 1] = (n.size ushr 16).toByte()
+            out[i + 2] = (n.size ushr 8).toByte(); out[i + 3] = n.size.toByte(); i += 4
+            n.copyInto(out, i); i += n.size
+        }
+        return out
+    }
 }

@@ -78,6 +78,9 @@ internal class LiveVideoEncoder(
     private val codec: MediaCodec
     private val freeInputs = java.util.concurrent.LinkedBlockingQueue<Int>()
     @Volatile private var released = false
+    /** The encoder's SPS/PPS as an avcC, once reported (the AVC1 alternative format needs it before publishing). */
+    @Volatile var avcC: ByteArray? = null
+        private set
     @Volatile var frames = 0L
         private set
     @Volatile var dropped = 0L
@@ -225,8 +228,9 @@ internal class LiveVideoEncoder(
                 if (buf != null && info.size > 0) {
                     val bytes = ByteArray(info.size)
                     buf.position(info.offset); buf.get(bytes)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) packetizer.config(bytes)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { packetizer.config(bytes); avcC = packetizer.avcC() }
                     else packetizer.frame(bytes)?.let { unit ->
+                        if (avcC == null) avcC = packetizer.avcC()
                         packetizer.sent(unit)
                         frames++
                         sink(EncodedUnit(unit.payload, info.presentationTimeUs, unit.keyframe))
@@ -247,6 +251,7 @@ internal class LiveVideoEncoder(
                 val a = ByteArray(sps.remaining()).also { sps.duplicate().get(it) }
                 val b = ByteArray(pps.remaining()).also { pps.duplicate().get(it) }
                 packetizer.config(a + b)
+                avcC = packetizer.avcC()
             }
         }
     }
