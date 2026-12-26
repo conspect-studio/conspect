@@ -445,9 +445,13 @@ class LiveActivity : Activity() {
         if (!::micRow.isInitialized) return
         val lvl = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.micLevel ?: 0
         val n = studio.conspect.cast.tv.live.service.MicLevel.STEPS
-        micRow.text = micLabel
+        // Run 775f24d0: setText and a new description 10 times a second each fire an accessibility content change,
+        // so the window never went idle (uiautomator gave no tree) and TalkBack heard the level re-read without end.
+        // The text changes only with the label; the spoken level moves in coarse steps.
+        if (micRow.text?.toString() != micLabel) micRow.text = micLabel
         meter.level = lvl
-        micRow.contentDescription = "$micLabel, level $lvl of $n"
+        val said = "$micLabel, level ${MicLevelWords.coarse(lvl, n)}"
+        if (micRow.contentDescription?.toString() != said) micRow.contentDescription = said
     }
 
     private fun facts(): ScreenFacts {
@@ -559,17 +563,24 @@ class LiveActivity : Activity() {
         pipFrame.visibility = if (rigNow?.returnPlaying == true) View.VISIBLE else View.INVISIBLE
         paintMeter()
         slots.removeAllViews()
+        shownControls.clear(); shownLabels.clear()
         if (side) {
             val density = resources.displayMetrics.density
             val availH = if (slots.height > 0) (slots.height / density).toInt()
                 else resources.configuration.screenHeightDp - 140
             val plan = LiveLayout.sidePlan(availH, sideWidthDp() - 16, s.buttons.size)
-            // Two columns: the label goes under its control (a beside label would get ~20 dp and be unreadable).
-            val box = if (plan.cols == 2) (plan.rowDp - 40).coerceIn(LiveLayout.MIN_TARGET_DP, plan.boxDp) else plan.boxDp
+            // Two columns: the label goes under its control on ONE line (a beside label would get ~20 dp). Run 775f24d0,
+            // font 2.0: two-line labels under 48 dp boxes were cut off and ran into the next row. The label's line
+            // height comes off the row first, and its text is shrunk to what is left.
+            val two = plan.cols == 2
+            val labelDp = if (two) (13f * resources.configuration.fontScale.coerceAtMost(2f) * 1.25f).toInt() else 0
+            val box = if (two) (plan.rowDp - labelDp - 8).coerceIn(LiveLayout.MIN_TARGET_DP, plan.boxDp) else plan.boxDp
+            val labelMaxPx = if (two) dp(plan.rowDp - box - 8).toFloat() / 1.25f else Float.MAX_VALUE
             val sizes = LiveLayout.SlotSizes(box, box)
             for (row in LiveLayout.sideRows(s.buttons.size, plan.cols)) {
                 val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                for (i in row) line.addView(slot(s.buttons[i], sizes, plan.cellWdp, beside = plan.cols == 1), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                for (i in row) line.addView(slot(s.buttons[i], sizes, plan.cellWdp, beside = !two,
+                    labelLines = if (two) 1 else 3, labelMaxPx = labelMaxPx), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 if (row.size < plan.cols) line.addView(View(this), LinearLayout.LayoutParams(0, 1, (plan.cols - row.size).toFloat()))
                 slots.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             }
@@ -580,6 +591,36 @@ class LiveActivity : Activity() {
         }
         if (::previewView.isInitialized) fitPreview(previewView)
         stateLine(s, why, note)
+        if (studio.conspect.cast.tv.BuildConfig.DEBUG) slots.post { controlsLine() }
+    }
+
+    private val shownControls = mutableListOf<Pair<String, View>>()
+    private val shownLabels = mutableListOf<Pair<String, android.widget.TextView>>()
+    private var lastControls: String? = null
+
+    /**
+     * Debug builds: each control's box on screen (px) and whether its label is cut off, for the CI layout check (run
+     * 775f24d0: uiautomator found no node on the live screen; the app knows its own layout). No ids, tokens or URLs.
+     */
+    private fun controlsLine() {
+        val at = IntArray(2)
+        root.getLocationOnScreen(at)
+        val parts = mutableListOf("win=[${at[0]},${at[1]}][${at[0] + root.width},${at[1] + root.height}]")
+        for ((label, v) in shownControls) {
+            if (!v.isAttachedToWindow || v.width == 0) { parts += "$label=none"; continue }
+            v.getLocationOnScreen(at)
+            val tv = shownLabels.firstOrNull { it.first == label }?.second
+            // Cut off: the text needs more height than its view has, is ellipsized, or the view runs past its cell.
+            val lay = tv?.layout
+            val clipped = tv != null && lay != null && (lay.height + tv.paddingTop + tv.paddingBottom > tv.height + 1 ||
+                (0 until lay.lineCount).any { lay.getEllipsisCount(it) > 0 } ||
+                tv.bottom > ((tv.parent as? View)?.height ?: Int.MAX_VALUE) + 1)
+            parts += "$label=[${at[0]},${at[1]}][${at[0] + v.width},${at[1] + v.height}]" + if (clipped) "clipped" else ""
+        }
+        val line = parts.joinToString("|")
+        if (line == lastControls) return
+        lastControls = line
+        android.util.Log.i("LiveScreen", "controls $line")
     }
 
     private var lastState: String? = null
@@ -616,7 +657,8 @@ class LiveActivity : Activity() {
      * label), pressed (a ripple-like fill), amber (muted / in call).
      */
     /** [beside]: the label stands beside the control (one landscape column); otherwise under it. */
-    private fun slot(b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int, beside: Boolean = side): View {
+    private fun slot(b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int, beside: Boolean = side,
+                     labelLines: Int = 3, labelMaxPx: Float = Float.MAX_VALUE): View {
         val cell = LinearLayout(this).apply {
             orientation = if (beside) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = if (beside) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
@@ -659,6 +701,7 @@ class LiveActivity : Activity() {
         cell.addView(box, if (beside) LinearLayout.LayoutParams(boxSide, boxSide).apply { marginStart = dp(2) } else LinearLayout.LayoutParams(MATCH_PARENT, boxSide))
         // Labels under every control (the hold cue under both stops, at all times); Go live has it inside.
         // The label wraps between words only (lead: "Rec/ord/ISO" at font scale 2.0): shrunk until each word fits.
+        shownControls += b.label to control
         if (!b.primary || b.hold) cell.addView(label(13f, ink, true).apply {
             text = b.label; gravity = if (beside) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -666,9 +709,12 @@ class LiveActivity : Activity() {
             // whole label must fit [room] in at most 3 lines, words unbroken, so no line can spill into a neighbour.
             val room = dp(if (beside) slotDp - maxOf(sizes.primary, sizes.control) - 8 else slotDp - 10).toFloat()
             val probe = android.graphics.Paint(paint)
-            val px = LiveLayout.labelFitSize(b.label, room, textSize, textSize * 0.5f, maxLines = 3) { w, sz -> probe.textSize = sz; probe.measureText(w) }
+            val px = LiveLayout.labelFitSize(b.label, room, minOf(textSize, labelMaxPx), minOf(textSize, labelMaxPx) * 0.5f,
+                maxLines = labelLines) { w, sz -> probe.textSize = sz; probe.measureText(w) }
             setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
-            maxLines = 3
+            maxLines = labelLines
+            if (labelLines == 1) { setSingleLine(true); includeFontPadding = false }
+            shownLabels += b.label to this
             if (!beside) setPadding(dp(3), 0, dp(3), 0)
         }, (if (beside) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) }
             else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply { if (!beside) topMargin = dp(6) })

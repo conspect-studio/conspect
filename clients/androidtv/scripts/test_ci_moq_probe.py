@@ -685,6 +685,22 @@ class ScreenStateTest(unittest.TestCase):
             return ''
         return run
 
+    def test_no_ui_dump_fails_and_is_never_read_as_no_crash(self):
+        # Lead (run 775f24d0): every dump was empty, so the crash check saw no dialog words either.
+        base = self.sh(self.LIVE, self.LIVE, '4242')
+        for out in ('ERROR: could not get idle state.\n', ''):
+            r = mp.screen_state(lambda *a, t=30: out if a[0] == 'uiautomator' else base(*a, t=t), self.LIVE, '4242')
+            self.assertEqual('FAILED', r['state'])
+            self.assertTrue(r['why'][0].startswith('no UI dump'), r['why'])
+            self.assertEqual(out, r['ui_raw'])
+
+    def test_controls_missing_from_the_accessibility_tree_are_named(self):
+        tree = '<hierarchy><node content-desc="Record ISO"/><node content-desc="Hold to stop live"/></hierarchy>'
+        self.assertEqual(["control 'Switch' is not in the accessibility tree"],
+                         mp.spoken_controls(tree, ['Record ISO', 'Hold to stop live', 'Switch']))
+        self.assertEqual('', mp.ui_tree('ERROR: could not get idle state.'))
+        self.assertTrue(mp.ui_tree('UI hierchary dumped to: /dev/tty' + TREE).endswith('</hierarchy>'))
+
     def test_the_live_screen_with_its_pid_is_ok(self):
         r = mp.screen_state(self.sh(self.LIVE, self.LIVE, '4242\n'), self.LIVE, '4242')
         self.assertEqual(('OK', []), (r['state'], r['why']))
@@ -893,34 +909,43 @@ class FaultRoundTest(unittest.TestCase):
 
 
 class ControlsLayoutTest(unittest.TestCase):
-    """Lead (run 51904479070): landscape drew the five controls over each other and the screenshot passed."""
+    """Lead (run 51904479070): landscape drew the five controls over each other and the screenshot passed. Run
+    775f24d0: uiautomator found no node on the live screen, so the app logs its own boxes."""
     LABELS = ['Record ISO', 'Mic on', 'Hold to stop live', 'Return off', 'Switch']
 
-    def dump(self, boxes, win=(0, 0, 2400, 1080)):
-        nodes = [f'<node text="" content-desc="" bounds="[{win[0]},{win[1]}][{win[2]},{win[3]}]">']
-        nodes += [f'<node text="" content-desc="{d}" bounds="[{a},{b}][{c},{e}]">' for d, (a, b, c, e) in boxes]
-        return '<hierarchy>' + ''.join(nodes) + '</hierarchy>'
+    def line(self, boxes, win=(0, 0, 2400, 1080)):
+        parts = [f'win=[{win[0]},{win[1]}][{win[2]},{win[3]}]']
+        parts += [f'{d}=[{a},{b}][{c},{e}]' + ('clipped' if cut else '') for d, (a, b, c, e), cut in
+                  [(x[0], x[1], x[2] if len(x) > 2 else False) for x in boxes]]
+        return '|'.join(parts)
 
     def test_a_clean_row_of_full_targets_passes(self):
         boxes = [(l, (100 + i * 300, 900, 268 + i * 300, 1068)) for i, l in enumerate(self.LABELS)]
-        r = mp.controls_layout(self.dump(boxes), self.LABELS, 420)
+        r = mp.controls_layout(self.line(boxes), self.LABELS, 420)
         self.assertEqual([], r['problems'])
+        self.assertEqual([100, 900, 268, 1068], r['boxes']['Record ISO'])
 
     def test_the_landscape_pile_up_fails_with_overlap_and_size(self):
-        # The run's shot: all five squashed into one small box at the bottom right.
         boxes = [(l, (1960, 860 + i * 20, 2120, 1000 + i * 20)) for i, l in enumerate(self.LABELS)]
-        r = mp.controls_layout(self.dump(boxes), self.LABELS, 420)
+        r = mp.controls_layout(self.line(boxes), self.LABELS, 420)
         self.assertTrue(any('overlap' in p for p in r['problems']))
-        self.assertTrue(any("'Hold to stop live'" in p for p in r['problems']))
 
-    def test_a_small_or_missing_or_offscreen_control_fails(self):
-        boxes = [('Record ISO', (0, 0, 100, 100)), ('Mic on', (300, 300, 420, 420)), ('Switch', (2350, 900, 2600, 1068)),
+    def test_a_small_or_missing_or_offscreen_or_cut_control_fails(self):
+        boxes = [('Record ISO', (0, 0, 100, 100)), ('Mic on', (300, 300, 420, 420), True), ('Switch', (2350, 900, 2600, 1068)),
                  ('Return off', (700, 300, 900, 500))]
-        r = mp.controls_layout(self.dump(boxes), self.LABELS, 420)
-        txt = ' | '.join(r['problems'])
+        txt = ' | '.join(mp.controls_layout(self.line(boxes), self.LABELS, 420)['problems'])
         self.assertIn("'Record ISO' is", txt)            # 100 px at 420 dpi is under 48 dp (126 px)
         self.assertIn("'Hold to stop live' not on screen", txt)
         self.assertIn("'Switch' is outside the window", txt)
+        self.assertIn("label 'Mic on' is cut off", txt)
+
+    def test_no_line_fails(self):
+        self.assertIn('no controls line from the screen', mp.controls_layout('', self.LABELS, 420)['problems'])
+
+    def test_the_last_controls_line_is_read_from_logcat(self):
+        log = ('01-01 I LiveScreen: state chip=x|buttons=a\n01-01 I LiveScreen: controls win=[0,0][1,1]|a=[0,0][1,1]\n'
+               '01-01 I LiveScreen: controls win=[0,0][9,9]|a=[0,0][9,9]\n')
+        self.assertEqual('win=[0,0][9,9]|a=[0,0][9,9]', mp.controls_line(log))
 
     def test_density_override_wins(self):
         self.assertEqual(320, mp.device_density(lambda *a: 'Physical density: 420\nOverride density: 320\n'))

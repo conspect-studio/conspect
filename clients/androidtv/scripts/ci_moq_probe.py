@@ -600,45 +600,77 @@ def screen_state(sh, expect: str | None, pid_at_launch: str | None) -> dict:
     # the live screen passed. `dumpsys window` carries it; the dialog's own words come from the UI hierarchy.
     focus = sh('dumpsys', 'window') + '\n' + sh('dumpsys', 'window', 'windows')
     focused = next((l.strip() for l in focus.splitlines() if 'mCurrentFocus' in l), '')
-    try:
-        ui = sh('uiautomator', 'dump', '/dev/tty')
-    except Exception:  # noqa: BLE001 - no hierarchy is no evidence either way; the focus check still runs
-        ui = ''
+    raw = ''
+    for _ in range(2):  # one retry: a window busy for a moment answers "could not get idle state"
+        try:
+            raw = sh('uiautomator', 'dump', '/dev/tty')
+        except Exception as exc:  # noqa: BLE001 - recorded: a missing tree is "no UI dump", never a pass
+            raw = f'ERROR: {type(exc).__name__}'
+        if ui_tree(raw):
+            break
+    ui = ui_tree(raw)
     resumed = resumed_activity(sh)
     pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
     why = []
+    # Lead (run 775f24d0): the same dump feeds the crash check, so without a tree the dialog's words go unseen.
+    if not ui:
+        why.append('no UI dump: ' + (raw.strip().splitlines() or ['empty'])[-1][:120])
     if crash_on_screen(focused, ui):
         why.append('crash or ANR dialog has focus')
     if expect and resumed != expect:
         why.append(f'resumed activity is {resumed or "none"}, not {expect}')
     if pid_at_launch and pid != pid_at_launch:
         why.append(f'app pid changed ({pid_at_launch} -> {pid or "none"})')
-    return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:])
+    return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:], ui_raw=raw)
+
+
+def ui_tree(raw: str) -> str:
+    """Pure: the <hierarchy> XML in a `uiautomator dump /dev/tty` output, or '' when there is none ("ERROR: could not
+    get idle state.", an exception, or nothing)."""
+    m = re.search(r'<\?xml.*?</hierarchy>|<hierarchy.*?</hierarchy>', raw, re.S)
+    return m.group(0) if m else ''
+
+
+def spoken_controls(ui: str, labels: list[str]) -> list[str]:
+    """Pure: the controls a TalkBack user cannot reach (no node whose content-desc starts with the label), from a
+    uiautomator tree. Lead (run 775f24d0): proves a person who cannot see the screen can still stop a broadcast."""
+    descs = re.findall(r'content-desc="([^"]*)"', ui)
+    return [f'control {l!r} is not in the accessibility tree' for l in labels if not any(d.startswith(l) for d in descs)]
 
 
 BOUNDS = re.compile(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]')
 
 
-def controls_layout(ui: str, labels: list[str], density: int) -> dict:
-    """Pure, from a uiautomator dump: the live screen's controls (nodes whose content-desc starts with a button
-    label from the screen's own state line) must each be at least 48 dp both ways, inside the window, and overlap no
-    other control (lead, run 51904479070: in landscape all five were drawn on top of each other, Stop included,
-    and the screenshot passed). Returns the boxes found and the problems."""
-    nodes = re.findall(r'<node [^>]*>', ui)
+CONTROL_BOX = re.compile(r'^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\](clipped)?$')
+
+
+def controls_line(log: str) -> str:
+    """The live screen's last `LiveScreen: controls ...` line (debug builds), or ''. Run 775f24d0: uiautomator found
+    no node at all on the live screen, so the app logs its own boxes."""
+    lines = [l.split('controls ', 1)[1] for l in log.splitlines() if 'LiveScreen' in l and 'controls ' in l]
+    return lines[-1].strip() if lines else ''
+
+
+def controls_layout(line: str, labels: list[str], density: int) -> dict:
+    """Pure, from the app's controls line (win=[x0,y0][x1,y1]|<label>=[x0,y0][x1,y1][clipped]|...): every control the
+    screen's state line names must be at least 48 dp both ways, inside the window, overlap no other control, and
+    keep its label whole (lead, run 51904479070: in landscape all five were drawn on top of each other, Stop
+    included, and the screenshot passed; run 775f24d0: labels cut off at font 2.0). Returns the boxes and problems."""
     win = None
-    boxes = {}
-    for n in nodes:
-        b = re.search(r'bounds="([^"]+)"', n)
-        if not b or not BOUNDS.match(b.group(1)):
+    boxes, clipped = {}, set()
+    for part in line.split('|'):
+        k, _, v = part.partition('=')
+        m = CONTROL_BOX.match(v)
+        if not m:
             continue
-        x0, y0, x1, y1 = map(int, BOUNDS.match(b.group(1)).groups())
-        if win is None:
-            win = (x0, y0, x1, y1)
-        desc = (re.search(r'content-desc="([^"]*)"', n) or [None, ''])[1]
-        for label in labels:
-            if label and desc.startswith(label) and label not in boxes:
-                boxes[label] = (x0, y0, x1, y1)
-    bad = []
+        box = tuple(map(int, m.groups()[:4]))
+        if k == 'win':
+            win = box
+        elif k in labels and k not in boxes:
+            boxes[k] = box
+            if m.group(5):
+                clipped.add(k)
+    bad = [] if line else ['no controls line from the screen']
     min_px = 48 * density / 160
     for label in labels:
         if label not in boxes:
@@ -648,6 +680,8 @@ def controls_layout(ui: str, labels: list[str], density: int) -> dict:
             bad.append(f'control {label!r} is {x1 - x0}x{y1 - y0} px, under 48 dp ({min_px:.0f} px)')
         if win and (x0 < win[0] or y0 < win[1] or x1 > win[2] or y1 > win[3]):
             bad.append(f'control {label!r} is outside the window')
+        if label in clipped:
+            bad.append(f'label {label!r} is cut off')
     items = list(boxes.items())
     for i, (a, (ax0, ay0, ax1, ay1)) in enumerate(items):
         for b, (bx0, by0, bx1, by1) in items[i + 1:]:
@@ -732,6 +766,11 @@ def open_every_screen(device, logs: Path, sleep=time.sleep) -> dict:
         pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
         sleep(3)
         row = screen_state(sh, None if name == 'account' else activity, pid or None)
+        try:  # the raw tree is evidence (lead, run 775f24d0): kept as a file, not in the json
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / f'screen-open-{name}.ui.xml').write_text(row.pop('ui_raw', ''))
+        except Exception:  # noqa: BLE001 - the verdict already records a missing tree
+            row.pop('ui_raw', None)
         if not pid:
             row['why'].append('app not running after open'); row['state'] = 'FAILED'
         if not acked:
@@ -879,6 +918,11 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
                     state.setdefault('why', []).append('an away alert is posted while the live screen is open')
             except Exception:  # noqa: BLE001 - a missing dumpsys is no evidence either way
                 pass
+        raw = state.pop('ui_raw', '')
+        try:
+            (out / f'{name}.ui.xml').write_text(raw)
+        except Exception:  # noqa: BLE001 - the verdict above already records a missing tree
+            pass
         if says is not None:
             told = screen_says(device)
             state['says'] = told
@@ -890,10 +934,13 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             labels = [l for l in told.get('buttons', '').split('/') if l]
             if labels:
                 try:
-                    lay = controls_layout(sh('uiautomator', 'dump', '/dev/tty'), labels, device_density(sh))
+                    log = device.raw('shell', 'logcat', '-d', '-s', 'LiveScreen:I', timeout=30).stdout.decode('utf-8', 'replace')
+                    lay = controls_layout(controls_line(log), labels, device_density(sh))
                 except Exception as exc:  # noqa: BLE001 - recorded as a failure: an unchecked layout is not a pass
                     lay = dict(boxes={}, problems=[f'layout check {type(exc).__name__}'])
                 state['controls'] = lay['boxes']
+                if ui_tree(raw):
+                    lay['problems'] += spoken_controls(ui_tree(raw), labels)
                 if lay['problems']:
                     state['state'] = 'FAILED'
                     state.setdefault('why', []).extend(lay['problems'])
