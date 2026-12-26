@@ -483,7 +483,8 @@ class LiveActivity : Activity() {
             returnOn = r?.intent?.returnOn ?: returnOn, readiness = rows, ended = if (r == null) ended else null,
             fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
             sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown",
-            cameraStopped = flow?.camera, micStopped = flow?.mic, returnAvailable = if (r != null) rig?.returnAvailable else null)
+            cameraStopped = flow?.camera, micStopped = flow?.mic, returnAvailable = if (r != null) rig?.returnAvailable else null,
+            overloaded = r != null && service?.encoderOverloaded == true)
     }
 
     private fun render() {

@@ -2,8 +2,8 @@ package studio.conspect.cast.tv.live.adapt
 
 /**
  * Adaptive live quality (#1070 slice 3). Pure: fed one [LinkSample] per second from `MoqSession.stats()` (or the
- * WebRTC stats), it returns the [Rung] and video bitrate to use. Order of escape: bitrate first, then frame rate,
- * then resolution; recovery climbs back in reverse order, slowly. An audio reserve is always subtracted first.
+ * WebRTC stats), it returns the [Rung] and video bitrate to use. Order of escape: bitrate first, then resolution,
+ * never the frame rate (owner rule, #1156); recovery climbs back in reverse order, slowly. An audio reserve is always subtracted first.
  *
  * Hysteresis: going down needs [downAfter] consecutive bad samples (or one severe one), going up needs [upAfter]
  * consecutive good ones and a headroom margin, and any step up is followed by a [holdAfterUp] probation in which a
@@ -33,7 +33,7 @@ internal data class QualityDecision(
 }
 
 internal class QualityPolicy(
-    /** Ordered best first, e.g. 1080p30, 720p30, 720p15, 540p15, 360p15. Built by [ladder]. */
+    /** Ordered best first, e.g. 1080p30, 720p30, 540p30, 360p30, 180p30. Built by [ladder]. */
     val rungs: List<Rung>,
     val audioReserveBps: Int = 96_000,
     /** Fraction of the send estimate given to video after the audio reserve (protocol overhead, retransmits). */
@@ -60,20 +60,18 @@ internal class QualityPolicy(
 
     companion object {
         /**
-         * Ladder below the top [Rung] the camera and encoder support together, best first. Frame rate goes first
-         * (top fps → 30 at the top size), then resolution at 30 fps down to 540p, and only at the bottom does the
-         * frame rate halve again (540p15, 360p15): a contributor's motion is kept as long as possible. 16:9, even
-         * widths, never above the top rung in either dimension.
+         * Ladder below the top [Rung] the camera and encoder support together, best first. Owner rule (#1156): no
+         * rung below the output rate. Every rung keeps the top's rate, down to 180p (320x180). The one rate step
+         * allowed: a top above 30 fps to 30, and only when [programmeFps] (the engine's programme rate) is known and
+         * 30 or lower; unknown, no rate step at all. 16:9, even widths, never above the top rung in either dimension.
          */
-        fun ladder(top: Rung): List<Rung> {
+        fun ladder(top: Rung, programmeFps: Int? = null): List<Rung> {
             fun w(h: Int) = if (h == top.height) top.width else (h * 16 / 9 + 1) / 2 * 2
             val out = ArrayList<Rung>()
             out += top
-            val base = minOf(top.fps, 30)
+            val base = if (top.fps > 30 && programmeFps != null && programmeFps <= 30) 30 else top.fps
             if (top.fps > base) out += Rung(top.width, top.height, base)
-            for (h in listOf(1440, 1080, 720, 540).filter { it < top.height }) out += Rung(w(h), h, base)
-            val low = minOf(base, 15)
-            for (h in listOf(540, 360).filter { it <= top.height }) out += Rung(w(h), h, low)
+            for (h in listOf(1440, 1080, 720, 540, 360, 180).filter { it < top.height }) out += Rung(w(h), h, base)
             return out.distinct().sortedByDescending { it.pixelsPerSecond }
         }
     }

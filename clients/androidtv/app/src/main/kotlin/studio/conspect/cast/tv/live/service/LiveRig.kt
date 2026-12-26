@@ -149,9 +149,8 @@ internal class LiveRig(
     val returnAvailable: Boolean get() = returnFor != null
     /** Clears every hold while live (#1070): the legs redial ordinary failures, the supervisor what a redial cannot. */
     private val supervisor = LiveSupervisor(
-        videoLadder = if (video != null) listOf(VideoStep(cfg.width, cfg.height, cfg.fps),
-            VideoStep(even(cfg.width * 2 / 3), even(cfg.height * 2 / 3), cfg.fps),
-            VideoStep(even(cfg.width / 2), even(cfg.height / 2), minOf(cfg.fps, 15))) else emptyList(),
+        // Every rung at the configured rate (owner rule, #1156): smaller, never slower.
+        videoLadder = if (video != null) stepLadder(cfg).map { VideoStep(it.width, it.height, it.fps) } else emptyList(),
         wantAudio = audio != null)
     /** What the supervisor allows the publisher to send now (a step down after an encoding hold). */
     @Volatile private var encoding: Encoding? = null
@@ -476,24 +475,56 @@ internal class LiveRig(
         onChanged()
     }.let {}
 
-    private fun configFor(s: DeviceStep): LiveVideoConfig = supervisedConfig(when (s) {
-        DeviceStep.FULL -> cfg
-        DeviceStep.LOWER_BITRATE -> cfg.copy(bitrateBps = cfg.bitrateBps / 2)
-        DeviceStep.LOWER_FRAME_RATE -> cfg.copy(bitrateBps = cfg.bitrateBps / 2, fps = minOf(cfg.fps, 15))
-        DeviceStep.LOWER_RESOLUTION, DeviceStep.AUDIO_ONLY ->
-            cfg.copy(width = even(cfg.width / 2), height = even(cfg.height / 2), fps = minOf(cfg.fps, 15), bitrateBps = cfg.bitrateBps / 4)
-    })
+    private fun configFor(s: DeviceStep): LiveVideoConfig = supervisedConfig(deviceConfig(cfg, s))
 
-    /** The device step and the supervisor's step: the smaller of the two wins. */
+    /** The device step and the supervisor's step: the smaller of the two wins; the frame rate is never lowered. */
     private fun supervisedConfig(c: LiveVideoConfig): LiveVideoConfig {
         val v = encoding?.video ?: return c
         if (v.width >= c.width) return c
         val scale = v.width.toDouble() / cfg.width
-        return c.copy(width = v.width, height = v.height, fps = minOf(c.fps, v.fps),
-            bitrateBps = maxOf(150_000, (cfg.bitrateBps * scale * scale).toInt()))
+        return c.copy(width = v.width, height = v.height, bitrateBps = maxOf(150_000, (cfg.bitrateBps * scale * scale).toInt()))
     }
 
-    private fun even(v: Int) = maxOf(160, v - v % 2)
+    internal companion object {
+        /** The smallest picture any step sends: 320x180 (or 180x320 held upright), at the full rate. */
+        const val LOWEST_SHORT = 180
+
+        /**
+         * Pure: the live config for a device step (owner rule, #1156: the frame rate is always [cfg]'s). Bitrate first,
+         * then half size, then the lowest size; AUDIO_ONLY sends no video (the encoder is not started) and keeps the
+         * lowest config for when video comes back.
+         */
+        fun deviceConfig(cfg: LiveVideoConfig, s: DeviceStep): LiveVideoConfig = when (s) {
+            DeviceStep.FULL -> cfg
+            DeviceStep.LOWER_BITRATE -> cfg.copy(bitrateBps = cfg.bitrateBps / 2)
+            DeviceStep.LOWER_RESOLUTION -> scaled(cfg, 2)
+            DeviceStep.LOWEST_RESOLUTION, DeviceStep.AUDIO_ONLY -> lowest(cfg)
+        }
+
+        /** Best first, all at [cfg]'s rate: full, two thirds, half, lowest (duplicates dropped). */
+        fun stepLadder(cfg: LiveVideoConfig): List<LiveVideoConfig> =
+            listOf(cfg, scaled(cfg, 3, 2), scaled(cfg, 2), lowest(cfg)).distinctBy { it.width to it.height }
+
+        private fun scaled(cfg: LiveVideoConfig, div: Int, mul: Int = 1): LiveVideoConfig {
+            val w = even(cfg.width * mul / div); val h = even(cfg.height * mul / div)
+            val l = lowest(cfg)
+            if (w <= l.width || h <= l.height) return l
+            val scale = w.toDouble() / cfg.width
+            return cfg.copy(width = w, height = h, bitrateBps = maxOf(150_000, (cfg.bitrateBps * scale * scale).toInt()))
+        }
+
+        private fun lowest(cfg: LiveVideoConfig): LiveVideoConfig {
+            val portrait = cfg.height > cfg.width
+            val short = minOf(LOWEST_SHORT, minOf(cfg.width, cfg.height))
+            val long = minOf(maxOf(cfg.width, cfg.height), even(short * 16 / 9))
+            val (w, h) = if (portrait) short to long else long to short
+            if (w == cfg.width && h == cfg.height) return cfg
+            val scale = w.toDouble() * h / (cfg.width.toDouble() * cfg.height)
+            return cfg.copy(width = maxOf(160, w), height = maxOf(120, h), bitrateBps = maxOf(150_000, (cfg.bitrateBps * scale).toInt()))
+        }
+
+        private fun even(v: Int) = v - v % 2
+    }
 
     /**
      * Live only: the publisher, the live encoders and the return stop. With the ISO recording, the camera and mic

@@ -490,6 +490,8 @@ class LiveService : Service() {
     }
 
     internal val currentStep: DeviceStep get() = lastStep
+    /** At the lowest size and the encoder still cannot keep up: the full rate is kept and the screen says so (#1156). */
+    internal val encoderOverloaded: Boolean get() = encoderLoad.overloaded
 
     /** Keeps the persisted intent's wall clock fresh, so "tap to resume" knows how long ago the process died. */
     private val beat = object : Runnable {

@@ -1,18 +1,28 @@
 package studio.conspect.cast.tv.live.service
 
 /**
- * Heat and battery: degrade, never stop (owner decision, #1070). Steps, mildest first: lower bitrate, lower frame
- * rate, lower resolution, audio only. A step down applies at once; a step up waits [upHoldMs] of better conditions so
- * the ladder does not flip. Pure; the service feeds PowerManager thermal status (API 29+) and the battery broadcast.
+ * Heat and battery: degrade, never stop (owner decision, #1070). Steps, mildest first: lower bitrate, lower
+ * resolution (half size), lowest resolution (320x180). EVERY step keeps the configured frame rate (owner rule, #1156:
+ * a rate below the output rate is a total failure of the output; lead: half frame rate is never automatic).
+ * A step down applies at once; a step up waits [upHoldMs] of better conditions so the ladder does not flip. Pure; the
+ * service feeds PowerManager thermal status (API 29+) and the battery broadcast.
+ *
+ * AUDIO_ONLY (video off, live continues) is unchanged pending the owner's decision (lead with Troy). Every way to it:
+ * - heat: THERMAL_STATUS_EMERGENCY (5) or SHUTDOWN (6), from this governor;
+ * - battery: 5 % or less and not charging, from this governor. Unreachable in practice: at that level the service
+ *   ends the broadcast first (BatteryFlat, the owner's flat-battery end);
+ * - the supervisor (LiveSupervisor, not this class): the engine refuses video at the lowest rung of its ladder
+ *   (an ENCODING hold) while audio is wanted; video is retried every 2 min.
+ * A slow encoder never reaches it ([EncoderLoad] stops at LOWEST_RESOLUTION).
  */
-internal enum class DeviceStep { FULL, LOWER_BITRATE, LOWER_FRAME_RATE, LOWER_RESOLUTION, AUDIO_ONLY }
+internal enum class DeviceStep { FULL, LOWER_BITRATE, LOWER_RESOLUTION, LOWEST_RESOLUTION, AUDIO_ONLY }
 
 internal data class DeviceFacts(
     /** PowerManager.THERMAL_STATUS_* (0 none … 6 shutdown); null below API 29. */
     val thermal: Int?,
     val batteryPercent: Int,
     val charging: Boolean,
-    /** A floor asked for by a slow encoder ([EncoderLoad]); never above LOWER_RESOLUTION. */
+    /** A floor asked for by a slow encoder ([EncoderLoad]); never above LOWEST_RESOLUTION. */
     val encoder: DeviceStep = DeviceStep.FULL,
 )
 
@@ -26,15 +36,15 @@ internal class DeviceGovernor(private val upHoldMs: Long = 60_000) {
         val heat = when (f.thermal ?: 0) {
             0, 1 -> DeviceStep.FULL              // none, light
             2 -> DeviceStep.LOWER_BITRATE        // moderate
-            3 -> DeviceStep.LOWER_FRAME_RATE     // severe
-            4 -> DeviceStep.LOWER_RESOLUTION     // critical
-            else -> DeviceStep.AUDIO_ONLY        // emergency, shutdown
+            3 -> DeviceStep.LOWER_RESOLUTION     // severe
+            4 -> DeviceStep.LOWEST_RESOLUTION    // critical
+            else -> DeviceStep.AUDIO_ONLY        // emergency, shutdown (unchanged, see above)
         }
         val battery = when {
             f.charging -> DeviceStep.FULL
             f.batteryPercent <= 5 -> DeviceStep.AUDIO_ONLY
-            f.batteryPercent <= 10 -> DeviceStep.LOWER_RESOLUTION
-            f.batteryPercent <= 15 -> DeviceStep.LOWER_FRAME_RATE
+            f.batteryPercent <= 10 -> DeviceStep.LOWEST_RESOLUTION
+            f.batteryPercent <= 15 -> DeviceStep.LOWER_RESOLUTION
             else -> DeviceStep.FULL
         }
         return maxOf(heat, battery, f.encoder)

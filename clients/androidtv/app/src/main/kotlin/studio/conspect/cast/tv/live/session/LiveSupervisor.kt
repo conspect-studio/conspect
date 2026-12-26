@@ -209,7 +209,7 @@ internal class LiveSupervisor(
     }
 
     companion object {
-        /** Baseline H.264 rungs no larger than [top], best first: top, 720p30, 480p30, 480p15 (orientation kept). */
+        /** Baseline H.264 rungs no larger than [top], best first: top, 720p, 480p, 180p, all at the top's rate (orientation kept). */
         fun ladder(top: VideoStep): List<VideoStep> {
             val portrait = top.height > top.width
             fun step(short: Int, fps: Int): VideoStep {
@@ -217,8 +217,9 @@ internal class LiveSupervisor(
                 return if (portrait) VideoStep(short, long, fps) else VideoStep(long, short, fps)
             }
             val short = minOf(top.width, top.height)
-            return (listOf(top) + listOf(step(720, 30), step(480, 30), step(480, 15)).filter {
-                minOf(it.width, it.height) < short || (minOf(it.width, it.height) == short && it.fps < top.fps)
+            // Owner rule (#1156): smaller, never slower. Every rung at the top's rate, down to 320x180.
+            return (listOf(top) + listOf(step(720, top.fps), step(480, top.fps), step(180, top.fps)).filter {
+                minOf(it.width, it.height) < short
             }).distinct()
         }
     }

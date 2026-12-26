@@ -47,6 +47,11 @@ internal data class ScreenFacts(
     val micStopped: String? = null,
     /** This broadcast has a return to play (the rig has a return output); null before live (not known yet). */
     val returnAvailable: Boolean? = null,
+    /**
+     * The phone cannot encode even the lowest size at the full rate (#1156: the rate is never lowered). Sending goes
+     * on at the full rate; some frames are dropped, and the screen says so.
+     */
+    val overloaded: Boolean = false,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -84,6 +89,8 @@ internal data class Screen(
 )
 
 internal object LiveScreenModel {
+    /** #1156: the full frame rate is kept; this phone drops frames even at the lowest size. */
+    const val OVERLOADED = "Phone too slow · smallest picture, full rate, some frames dropped"
     /**
      * The dismissible note about the past. "While you were away" belongs to the running broadcast; the last
      * broadcast's outcome only to the idle preview, never next to Connecting/Sending (run 51873903508).
@@ -168,6 +175,7 @@ internal object LiveScreenModel {
             idle && !canSend -> Triple("Camera and mic off · turn one on to go live", Icon.WARNING, true)
             idle && f.cameraProblem != null -> Triple("Mic only: ${f.cameraProblem.replaceFirstChar { it.lowercase() }}", Icon.WARNING, true)
             idle -> Triple("Ready: " + if (f.micWanted) "camera + mic" else "camera", Icon.CHECK, false)
+            f.phase == LivePhase.SENDING && f.overloaded -> Triple(OVERLOADED, Icon.WARNING, true)
             f.phase == LivePhase.SENDING && f.rttMs != null -> Triple(Quality.label(f.rttMs), Icon.SIGNAL, false)
             else -> Triple(null, null, false)
         }
