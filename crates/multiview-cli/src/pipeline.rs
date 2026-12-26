@@ -3243,6 +3243,11 @@ struct IngestPlan {
     /// or reconnected. Unset (no run yet, tests, bounded drives) falls back to
     /// the source-relative stamp. Read lock-free (a `SwapCell` load).
     output_origin: crate::timing_status::EpochAnchorSlot,
+    /// How far the output of a bounded run has got, in output media nanoseconds.
+    /// Such a run can be late, and a file then waits for it (#1123). `None` in a
+    /// live run, where the output never waits and nothing waits for it, and for a
+    /// source started during a run. A media player paces itself and ignores it.
+    output_reached: Option<Arc<AtomicI64>>,
     /// Where a live decode publishes its per-connection output anchor (see
     /// [`LiveAnchor`]) for the audio rail; [`live_anchor_slot`] of the source id
     /// for config sources.
@@ -3344,6 +3349,27 @@ struct IngestPlan {
     /// `None` ⇒ `yt-dlp` is resolved on `PATH` (the resolver's default).
     #[cfg(feature = "youtube")]
     youtube_yt_dlp_path: Option<String>,
+}
+
+impl IngestPlan {
+    /// How far a file is decoded ahead of a late bounded run. It has to be less
+    /// than a tile keeps: [`TileStore::RING_CAPACITY`] pictures, just over 1 s at
+    /// 240 a second.
+    const FILE_LEAD: Duration = Duration::from_secs(1);
+
+    /// Wait until the output of a bounded run is close to `at`, so that no picture
+    /// is dropped before its tick (#1123). At once in a live run.
+    fn wait_for_output(&self, at: MediaTime, stop: &AtomicBool) {
+        let Some(reached) = &self.output_reached else {
+            return;
+        };
+        let lead = i64::try_from(Self::FILE_LEAD.as_nanos()).unwrap_or(i64::MAX);
+        while !stop.load(Ordering::Acquire)
+            && at.as_nanos() > reached.load(Ordering::Acquire).saturating_add(lead)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[cfg(feature = "overlay")]
@@ -6677,8 +6703,11 @@ impl Pipeline {
             .collect();
         // Every decode stamps its frames on the run's output timeline once the
         // program seeds (see `IngestPlan::output_origin`).
+        let output_reached =
+            matches!(policy, SendPolicy::BlockForExact).then(|| Arc::new(AtomicI64::new(0)));
         for plan in &mut plans {
             plan.output_origin = Arc::clone(&self.epoch_anchor);
+            plan.output_reached.clone_from(&output_reached);
         }
         // Native caption readers exist only under `overlay` (they feed the
         // per-tile burn-in renderer); without it there are none.
@@ -7464,6 +7493,9 @@ impl Pipeline {
             };
             if let Some(obs) = hot_tick_observer.as_ref() {
                 obs.fetch_add(1, Ordering::Release);
+            }
+            if let Some(reached) = output_reached.as_ref() {
+                reached.store(frame.pts().as_nanos(), Ordering::Release);
             }
             // The composited canvas, shared (never copied on the clock thread,
             // #311) by the bake/encode fan-out AND the live-preview slot (a
@@ -18399,6 +18431,7 @@ fn ingest_plan_for(
         display: None,
         store,
         output_origin: crate::timing_status::anchor_slot(),
+        output_reached: None,
         live_anchor: live_anchor_slot(&source.id),
         lifecycle: 0,
         tap: Some(crate::passthrough_tap::source_tap(&source.id)),
@@ -18816,6 +18849,7 @@ fn build_media_player_boot_with_state(
             display: None,
             store,
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -23136,6 +23170,9 @@ fn open_and_stream(
             let scheduled = match decision {
                 live_playout::Decision::Legacy => {
                     pacer.wait_for(pts, stop);
+                    if !plan.live {
+                        plan.wait_for_output(pacer.publish_time(pts), stop);
+                    }
                     None
                 }
                 live_playout::Decision::Stop => return Ok(()),
@@ -30283,6 +30320,7 @@ mod media_player_loop_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -30458,6 +30496,7 @@ mod media_player_loop_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -30577,6 +30616,7 @@ mod media_player_loop_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -34447,6 +34487,86 @@ segment_ms = 1000
             };
             assert_subscription_observations(&observed);
         });
+    }
+
+    /// #1123: in a bounded run that is late, a file waits for the output. Here the
+    /// output takes three times as long as real time.
+    #[test]
+    fn a_file_does_not_run_ahead_of_a_late_bounded_run() {
+        const TICKS: u64 = 75;
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.ts");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("testsrc=size=64x64:rate=25:duration=12")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "mpeg2video", "-f", "mpegts"])
+            .arg(&clip)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(made.success());
+        let text = three_outputs_two_encodes().replace(
+            "kind = \"test\"",
+            &format!("kind = \"file\"\npath = \"{}\"", clip.display()),
+        );
+        let config = MultiviewConfig::load_from_toml(&text).expect("config");
+        let mut pipeline = Pipeline::build(&config).expect("pipeline");
+        let store = Arc::clone(&pipeline.stores["in_a"]);
+
+        let clock = Arc::new(ManualTimeSource::new());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver = {
+            let (clock, done) = (Arc::clone(&clock), Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    clock.advance(Duration::from_millis(40));
+                }
+            })
+        };
+        let count = || -> TestSinkRunner {
+            Box::new(|rx| TestSinkOutcome {
+                frames: rx.iter().count(),
+            })
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(pipeline.drive_streaming_for_test(
+            StreamTestParams {
+                time: clock,
+                pacer: CooperativePacer,
+                max_ticks: Some(TICKS),
+                policy: SendPolicy::BlockForExact,
+                runners: vec![count(), count(), count()],
+                hot_tick_observer: None,
+                consumer_fault_after_ticks: None,
+                shed_at_tick: None,
+            },
+            &StopSignal::new(),
+        ));
+        done.store(true, Ordering::Release);
+        driver.join().unwrap();
+        assert_eq!(result.expect("the run completes").report.frames, TICKS);
+
+        // The output stopped at 3 s, so the file must not be much past 4 s (its lead is 1 s).
+        let newest = store
+            .read_at_with_source_time(MediaTime::from_nanos(i64::MAX))
+            .1
+            .expect("a picture")
+            .pts
+            .as_nanos();
+        let second = 1_000_000_000;
+        assert!(newest > second, "the file was not shown: {newest}");
+        assert!(newest <= 5 * second, "the file ran ahead: {newest}");
     }
 
     /// ADR-0025, #1118: a bounded run has every tick, also when it falls far
