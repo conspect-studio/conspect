@@ -678,12 +678,27 @@ pub fn routed_outputs(
                 .collect();
             // Both ends of an audio change are heard while it lands: a
             // pending take's choice, and a staged fade's outgoing source
-            // (`audio` already names its destination).
-            let audio = [o.audio.as_deref(), o.pending_audio.as_deref()]
+            // (`audio` already names its destination). A mix-minus return
+            // output silenced for the very source `audio` names does not
+            // carry it. The flag is one tick older than the label, so a flag
+            // that names another source, or none, hides nothing: a source
+            // fading in must never read unheard (#1070 follow-up).
+            let silenced = o
+                .audio_silenced
+                .as_deref()
+                .and_then(|reason| reason.strip_prefix("excluded:"));
+            let carried = o
+                .audio
+                .as_deref()
+                .and_then(|label| audio_source(label, me, tracks))
+                .filter(|source| silenced != Some(source.as_str()));
+            let audio = o
+                .pending_audio
+                .as_deref()
                 .into_iter()
-                .flatten()
                 .chain(o.audio_outgoing.iter().map(String::as_str))
                 .filter_map(|label| audio_source(label, me, tracks))
+                .chain(carried)
                 .collect();
             (
                 id.clone(),
@@ -1510,6 +1525,51 @@ mod tests {
             audio_outgoing: Vec::new(),
             audio_silenced: None,
         }
+    }
+
+    /// #1070 follow-up: a silenced return output does not hear what `audio`
+    /// names; the outgoing end of a fade and a pending take still count.
+    #[test]
+    fn a_silenced_return_output_hears_only_its_fade_and_pending_ends() {
+        use crate::output_routing::RoutingLive;
+        let mut silenced = live("program", "src:guest", Some("src:host"));
+        silenced.audio_silenced = Some("excluded:guest".into());
+        silenced.audio_outgoing = vec!["src:bars".into()];
+        let routing = RoutingLive {
+            outputs: [("ret".to_owned(), silenced)].into(),
+            ..RoutingLive::default()
+        };
+        let outputs = routed_outputs(&routing, None, &BTreeMap::new(), &|_| {
+            StoredCells::Unreadable(NOT_IN_LIBRARY)
+        });
+        assert_eq!(outputs["ret"].audio, set(&["host", "bars"]));
+    }
+
+    /// The engine publishes the label a tick before the flag that belongs to
+    /// it. A flag naming another source says nothing about the one named now:
+    /// that one may be fading in, so it still counts as heard.
+    #[test]
+    fn a_silenced_flag_that_names_another_source_does_not_hide_the_carried_one() {
+        use crate::output_routing::RoutingLive;
+        let heard = |audio: &str, silenced: &str| {
+            let mut output = live("program", audio, None);
+            output.audio_silenced = Some(silenced.into());
+            let routing = RoutingLive {
+                outputs: [("ret".to_owned(), output)].into(),
+                ..RoutingLive::default()
+            };
+            let tracks = BTreeMap::from([("mic".to_owned(), "guest".to_owned())]);
+            routed_outputs(&routing, None, &tracks, &|_| {
+                StoredCells::Unreadable(NOT_IN_LIBRARY)
+            })
+            .remove("ret")
+            .unwrap()
+            .audio
+        };
+        assert_eq!(heard("src:host", "excluded:guest"), set(&["host"]));
+        assert_eq!(heard("src:host", "no_return"), set(&["host"]));
+        assert!(heard("src:guest", "excluded:guest").is_empty());
+        assert!(heard("track:mic", "excluded:guest").is_empty());
     }
 
     #[test]
