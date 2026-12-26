@@ -12,7 +12,7 @@
     <string name="iso_library_saved">Saved</string>
     <string name="iso_library_take">Take %1$s</string>
     <string name="iso_library_incomplete">Needs repair</string>
-    <string name="iso_library_reason">This recording did not pass the app's check, so it does not play here. Every recorded byte is kept. Export the file as recorded to repair it on a computer.</string>
+    <string name="iso_library_reason">This recording did not pass the app\'s check, so it does not play here. Every recorded byte is kept. Export the file as recorded to repair it on a computer.</string>
     <string name="iso_library_keep">This take stays private until you delete it. Other recordings are unchanged.</string>
     <string name="iso_library_low">Low space</string>
     <string name="iso_library_low_reason">Recording stopped early. The ending may be missing. Free up space before starting another take.</string>

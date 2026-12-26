@@ -237,7 +237,29 @@ jobs:
           java-version: '17'
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: script tests
-        run: python3 -m unittest discover -s scripts -p 'test_ci_moq_probe.py' -v
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_ci_moq_probe.py' -v
+          python3 -m unittest discover -s scripts -p 'test_check_android_resources.py' -v
+          python3 -B scripts/check_android_resources.py app/src
+      # The APKs first (~3 min): a build mistake shows before the ~10 min Rust builds below, not after them. The SDK
+      # platform and build-tools come first because Gradle needs them; the emulator image is installed with them.
+      - name: enable KVM on this ephemeral runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+      - name: install official SDK packages under the runner's existing licence acceptance
+        run: |
+          IMAGE="system-images;android-36;google_apis;x86_64"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.0" "build-tools;36.0.0" "platform-tools" "emulator" "$IMAGE" < /dev/null
+          for package in platforms/android-37.0 build-tools/36.0.0 "${IMAGE//;//}"; do
+            test -f "$ANDROID_HOME/$package/source.properties" || { echo "::error::SDK package not installed: $package"; exit 1; }
+          done
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: build the debug and instrumentation APKs
+        run: ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
       - name: build the engine MoQ probe
         working-directory: probe-src
         run: |
@@ -279,23 +301,6 @@ jobs:
           if LD_LIBRARY_PATH="${FFMPEG_PREFIX}/lib" ldd target/release/examples/moq_ingest_receiver | grep 'not found'; then exit 1; fi
           # Only the receiver process gets the pinned libraries (the script sets them for it alone).
           echo "MOQ_RECEIVER_LD_LIBRARY_PATH=${FFMPEG_PREFIX}/lib" >> "$GITHUB_ENV"
-      - name: enable KVM on this ephemeral runner
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          sudo udevadm settle
-      - name: install official SDK packages under the runner's existing licence acceptance
-        run: |
-          IMAGE="system-images;android-36;google_apis;x86_64"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "platforms;android-37.0" "build-tools;36.0.0" "platform-tools" "emulator" "$IMAGE" < /dev/null
-          for package in platforms/android-37.0 build-tools/36.0.0 "${IMAGE//;//}"; do
-            test -f "$ANDROID_HOME/$package/source.properties" || { echo "::error::SDK package not installed: $package"; exit 1; }
-          done
-          "$ANDROID_HOME/emulator/emulator" -accel-check
-      - name: build the debug and instrumentation APKs
-        run: ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
       - name: boot, play and publish
         # Play and publish take ~5 min; the background leg ~10 (120 s network loss) or ~19 (MOQ_BG_NET_LOSS_S=600).
         timeout-minutes: 45

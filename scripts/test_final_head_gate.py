@@ -39,6 +39,7 @@ class GateTests(unittest.TestCase):
             ('web-lint', ['npm', '--prefix', 'web', 'run', 'lint']),
             ('web-build', ['npm', '--prefix', 'web', 'run', 'build']),
             ('probe-syntax', ['node', '--check', 'web/scripts/moq-cloudflare-probe.mjs']),
+            ('android-resources', ['python3', '-B', 'clients/androidtv/scripts/check_android_resources.py', 'clients/androidtv/app/src']),
         ])
 
     def test_exact_rust_test_commands(self):
@@ -103,7 +104,7 @@ class GateTests(unittest.TestCase):
         for label in ('gate-tests', 'fmt', 'deny', 'moq-test', 'moq-outputs-test',
                       'outgoing-including-handshake-test', 'handshake-test', 'relay-url-test',
                       'authority-bridge-unit-test', 'native-h264-http-test', 'web-install',
-                      'web-moq-abr', 'web-preview', 'web-lint', 'web-build', 'probe-syntax'):
+                      'web-moq-abr', 'web-preview', 'web-lint', 'web-build', 'probe-syntax', 'android-resources'):
             self.assertEqual(gate.command_timeout(label), 600)
         for label in ('check', 'clippy', 'moq-check', 'moq-clippy'):
             self.assertEqual(gate.command_timeout(label), 1200)

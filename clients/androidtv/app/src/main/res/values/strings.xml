@@ -139,7 +139,7 @@
     <string name="live_alert_open_to_go_live">Go live is one tap again.</string>
     <string name="live_alert_storage_full">Recording stopped: storage full · live continues</string>
     <string name="live_alert_iso_stalled">Recording is not saving · live continues</string>
-    <string name="live_alert_iso_stalled_text">Nothing new reached storage for 3 seconds. Check the phone's free space.</string>
+    <string name="live_alert_iso_stalled_text">Nothing new reached storage for 3 seconds. Check the phone\'s free space.</string>
     <string name="live_alert_storage_full_text">The take was saved. Still sending.</string>
     <string name="live_alert_quality_lowered">Sending at lower quality</string>
     <string name="live_alert_quality_lowered_text">The phone is warm. Quality steps back up by itself.</string>

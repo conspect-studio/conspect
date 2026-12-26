@@ -64,6 +64,8 @@ COMMANDS = [
     ('web-lint', ['npm', '--prefix', 'web', 'run', 'lint']),
     ('web-build', ['npm', '--prefix', 'web', 'run', 'build']),
     ('probe-syntax', ['node', '--check', 'web/scripts/moq-cloudflare-probe.mjs']),
+    # Android string/drawable resources aapt2 would reject (run 51887119310 never built its APK), without an SDK.
+    ('android-resources', ['python3', '-B', 'clients/androidtv/scripts/check_android_resources.py', 'clients/androidtv/app/src']),
 ]
 
 # Issue #559: the proportional docs/R0 variant. The pre-push hook accepts only a

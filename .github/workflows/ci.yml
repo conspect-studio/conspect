@@ -2391,6 +2391,11 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-androidtv-${{ hashFiles('clients/androidtv/**/*.gradle.kts', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-androidtv-
+      # Seconds, before Gradle: resource text aapt2 rejects and R references that do not exist.
+      - name: Android resource check
+        run: |
+          python3 -B scripts/check_android_resources.py app/src
+          python3 -B -m unittest discover -s scripts -p 'test_check_android_resources.py' -v
       # Host-only FFmpeg fixtures; nothing is bundled or linked into the app.
       - name: Android ISO host checks
         run: |
