@@ -96,6 +96,7 @@ internal class LiveVideoEncoder(
     init {
         val name = pickAvcEncoder(cfg)
         codec = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        android.util.Log.i("LiveCamera", "encoder ${codec.name} ${cfg.width}x${cfg.height}@${cfg.fps} software=${codecIsSoftware(codec)}")
         fun format(strict: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, cfg.width, cfg.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, cfg.bitrateBps)
@@ -183,15 +184,22 @@ internal class LiveVideoEncoder(
         val pts = stamp(timestampNs) ?: run { dropped++; return false }
         // A brief encoder stall is absorbed by waiting up to [waitMs] on the caller's own thread (never a camera
         // buffer, see [offer]); a slower encoder still drops.
+        val st = MediaStages.frames
+        val t0 = System.nanoTime()
         val index = freeInputs.poll() ?: (if (waitMs > 0) freeInputs.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS) else null)
-            ?: run { dropped++; droppedBusy++; return false }
+            ?: run { dropped++; droppedBusy++; st.tick("live_no_input"); return false }
+        st.add("live_wait", System.nanoTime() - t0)
         try {
+            val t1 = System.nanoTime()
             val target = codec.getInputImage(index) ?: run { freeInputs.add(index); dropped++; return false }
+            val t2 = System.nanoTime(); st.add("live_get", t2 - t1)
             fill(target.planes)
+            val t3 = System.nanoTime(); st.add("live_copy", t3 - t2)
             // Consent is checked again after the copy and before the frame enters the encoder.
             if (!active() || released) { freeInputs.add(index); return false }
             if (queuedAt.size < 64) queuedAt[pts] = SystemClock.elapsedRealtime()
             codec.queueInputBuffer(index, 0, cfg.width * cfg.height * 3 / 2, pts, 0)
+            st.add("live_queue", System.nanoTime() - t3)
             return true
         } catch (e: IllegalStateException) {
             if (!released) onError(e)

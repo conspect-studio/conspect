@@ -58,6 +58,8 @@ internal class RigIsoRecorder(
     private var videoFormat: MediaFormat? = null
     private var audioFormat: MediaFormat? = null
     private val freeVideo = LinkedBlockingQueue<Int>()
+    /** Queue time per video pts, for the encoder's own latency (input queued to output out): [MediaStages]. */
+    private val queuedNs = HashMap<Long, Long>()
     private val freeAudio = ArrayDeque<Int>()
     private val pendingPcm = ArrayDeque<Pair<ShortArray, Long>>()
     private var videoTrack = -1
@@ -103,6 +105,8 @@ internal class RigIsoRecorder(
         val name = pickAvcEncoder(cfg)
         video = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         video.setCallback(guarded("iso", ::fail, VideoCallback()), handler)
+        // Which encoder (lead: is the emulator's ISO encoder software?). A codec name, no ids.
+        android.util.Log.i("LiveIso", "encoder ${video.name} ${width}x$height@$fps software=${codecIsSoftware(video)}")
         fun videoFormat(cbr: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, videoBits)
@@ -159,13 +163,22 @@ internal class RigIsoRecorder(
         if (!accepting || failed) return false
         framesIn++
         val pts = stamp(timestampNs) ?: run { framesDropped++; return false }
+        val st = MediaStages.frames
+        val t0 = System.nanoTime()
         val index = freeVideo.poll() ?: (if (waitMs > 0) freeVideo.poll(waitMs, TimeUnit.MILLISECONDS) else null)
-            ?: run { framesDropped++; return false }
+            ?: run { framesDropped++; st.tick("iso_no_input"); return false }
+        st.add("iso_wait", System.nanoTime() - t0)
         return try {
+            val t1 = System.nanoTime()
             val target = video.getInputImage(index) ?: run { freeVideo.add(index); framesDropped++; return false }
+            val t2 = System.nanoTime(); st.add("iso_get", t2 - t1)
             fill(target.planes)
+            val t3 = System.nanoTime(); st.add("iso_copy", t3 - t2)
             if (!accepting) { freeVideo.add(index); return false }
             video.queueInputBuffer(index, 0, width * height * 3 / 2, pts, 0)
+            val t4 = System.nanoTime(); st.add("iso_queue", t4 - t3)
+            // In the encoder now (queued, not yet out): the depth before this frame, as a duration-free sample.
+            synchronized(queuedNs) { st.add("iso_depth", queuedNs.size * 1_000_000L); if (queuedNs.size < 64) queuedNs[pts] = t4 }
             true
         } catch (e: IllegalStateException) { fail(e); false }
     }
@@ -213,6 +226,8 @@ internal class RigIsoRecorder(
                 if (!isVideo) { if (info.presentationTimeUs <= lastAudioUs) info.presentationTimeUs = lastAudioUs + 1; lastAudioUs = info.presentationTimeUs }
                 val bytes = ByteArray(info.size); buf.position(info.offset); buf.get(bytes)
                 if (isVideo) keyCadence(info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
+                if (isVideo) synchronized(queuedNs) { queuedNs.remove(info.presentationTimeUs) }
+                    ?.let { MediaStages.frames.add("iso_encode", System.nanoTime() - it) }
                 if (muxing) toFile(isVideo, bytes, info.presentationTimeUs, info.flags)
                 else if (early.size < 240) {
                     early.addLast(Triple(isVideo, bytes, MediaCodec.BufferInfo().apply { set(0, info.size, info.presentationTimeUs, info.flags) }))

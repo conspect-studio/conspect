@@ -729,12 +729,41 @@ def fatal_lines(log: str, foreign: list[str] | None = None) -> list[str]:
     return out[:60]
 
 
+def frame_stages(log: str) -> dict:
+    """Pure, from a leg's logcat (lead, run 775f24d0: which stage of the frame path takes hand_max_ms, and is the ISO
+    encoder software?): the encoders named, and per stage over the whole leg the count, mean and worst ms, from the
+    camera's rate lines (`stages=name=n/avg/max;...`). iso_depth is frames inside the ISO encoder (not ms)."""
+    enc = sorted(set(re.findall(r'(?:LiveCamera|LiveIso): encoder (\S+ \d+x\d+@\d+ software=\w+)', log)))
+    acc: dict[str, list] = {}
+    periods = 0
+    hand = []
+    for m in re.finditer(r'LiveCamera: rate .*?hand_max_ms=(\d+).*?(?: stages=(\S+))?$', log, re.M):
+        periods += 1
+        hand.append(int(m.group(1)))
+        for part in (m.group(2) or '').split(';'):
+            k, _, v = part.partition('=')
+            if not k:
+                continue
+            f = v.split('/')
+            a = acc.setdefault(k, [0, 0.0, 0.0])
+            n = int(f[0]); a[0] += n
+            if len(f) == 3:
+                a[1] += n * float(f[1]); a[2] = max(a[2], float(f[2]))
+    out = {k: (dict(n=a[0], avg_ms=round(a[1] / a[0], 2) if a[0] else 0, max_ms=a[2]) if a[1] or a[2] else dict(n=a[0]))
+           for k, a in sorted(acc.items())}
+    return dict(encoders=enc, periods=periods, hand_max_ms=max(hand) if hand else None, stages=out)
+
+
 def leg_logcat(device, name: str, logs: Path) -> list[str]:
     """This leg's logcat since its own `logcat -c`: crashes, activity manager and our tags. Returns FATAL lines."""
     text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', 'AndroidRuntime:E', 'ActivityManager:I', 'ActivityTaskManager:I',
-                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveScreen:I', 'LiveFault:W', 'LiveDiag:W', 'TestRunner:I', '*:S',
+                      'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveIso:I', 'LiveScreen:I', 'LiveFault:W', 'LiveDiag:W', 'TestRunner:I', '*:S',
                       timeout=60).stdout.decode('utf-8', 'replace')
     (logs / f'logcat-{name}.log').write_text(redact(text))
+    stages = frame_stages(text)
+    if stages['periods']:
+        (logs / f'stages-{name}.json').write_text(json.dumps(stages, indent=1))
+        print(f'frame stages [{name}]: ' + json.dumps(stages), file=sys.stderr)
     foreign: list[str] = []
     fatal = fatal_lines(text, foreign)
     for line in fatal:

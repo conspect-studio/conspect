@@ -376,7 +376,9 @@ internal fun captureSize(listed: List<Pair<Int, Int>>, w: Int, h: Int): Pair<Int
 }
 
 /** Pure counter behind the "LiveCamera rate" line; [log] gets one line per [periodNs] of camera time. */
-internal class CameraRate(private val periodNs: Long = 5_000_000_000L, private val log: (String) -> Unit) {
+internal class CameraRate(private val periodNs: Long = 5_000_000_000L,
+                          private val stages: () -> String = { studio.conspect.cast.tv.live.media.MediaStages.frames.drain() },
+                          private val log: (String) -> Unit) {
     private var since = Long.MIN_VALUE
     private var arrived = 0; private var taken = 0
     private var maxHandNs = 0L; private var lastTs = Long.MIN_VALUE; private var maxGapNs = 0L
@@ -391,7 +393,7 @@ internal class CameraRate(private val periodNs: Long = 5_000_000_000L, private v
         if (span >= periodNs) {
             log("rate camera_fps=${"%.1f".format(java.util.Locale.ROOT, arrived * 1e9 / span)} " +
                 "taken_fps=${"%.1f".format(java.util.Locale.ROOT, taken * 1e9 / span)} hand_max_ms=${maxHandNs / 1_000_000} " +
-                "camera_gap_max_ms=${maxGapNs / 1_000_000}")
+                "camera_gap_max_ms=${maxGapNs / 1_000_000}" + stages().let { if (it.isEmpty()) "" else " stages=$it" })
             since = timestampNs; arrived = 0; taken = 0; maxHandNs = 0; maxGapNs = 0
         }
     }

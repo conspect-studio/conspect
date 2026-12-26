@@ -957,3 +957,22 @@ class ControlsLayoutTest(unittest.TestCase):
     def test_density_override_wins(self):
         self.assertEqual(320, mp.device_density(lambda *a: 'Physical density: 420\nOverride density: 320\n'))
         self.assertEqual(420, mp.device_density(lambda *a: 'Physical density: 420\n'))
+
+
+class FrameStagesTest(unittest.TestCase):
+    """Lead (run 775f24d0): which stage of the frame path takes the time, and which encoder (software or not)."""
+
+    def test_stages_add_up_over_the_leg(self):
+        log = '\n'.join([
+            '1.0 1 2 I LiveCamera: encoder c2.android.avc.encoder 640x360@30 software=true',
+            '1.0 1 2 I LiveIso: encoder c2.android.avc.encoder 1280x720@30 software=true',
+            '1.0 1 2 I LiveCamera: rate camera_fps=10.0 taken_fps=10.0 hand_max_ms=300 camera_gap_max_ms=310 stages=iso_copy=10/20.0/40.0;iso_no_input=2',
+            '1.0 1 2 I LiveCamera: rate camera_fps=10.0 taken_fps=10.0 hand_max_ms=200 camera_gap_max_ms=210 stages=iso_copy=30/10.0/90.0',
+            '1.0 1 2 I LiveCamera: rate camera_fps=10.0 taken_fps=10.0 hand_max_ms=3 camera_gap_max_ms=100',
+        ])
+        r = mp.frame_stages(log)
+        self.assertEqual(3, r['periods'])
+        self.assertEqual(300, r['hand_max_ms'])
+        self.assertEqual(dict(n=40, avg_ms=12.5, max_ms=90.0), r['stages']['iso_copy'])
+        self.assertEqual(dict(n=2), r['stages']['iso_no_input'])
+        self.assertEqual(['c2.android.avc.encoder 1280x720@30 software=true', 'c2.android.avc.encoder 640x360@30 software=true'], r['encoders'])
