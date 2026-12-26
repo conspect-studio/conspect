@@ -4035,7 +4035,7 @@ impl Pipeline {
             if let SourceLocation::Webrtc { audio } = &plan.location {
                 plan.webrtc_registry = Some(webrtc_registry.clone());
                 if *audio {
-                    let store = crate::audio::new_store();
+                    let store = crate::audio::new_placed_store();
                     audio_stores.insert(plan.id.clone(), Arc::clone(&store));
                     plan.webrtc_audio_store = Some(store);
                 }
@@ -14479,7 +14479,7 @@ impl LiveIngestSpawner {
             // The boot stamping's live twin (item 7).
             plan.webrtc_registry = Some(self.webrtc_registry.clone());
             if let Some(route) = self.audio_route.load().filter(|_| *audio) {
-                let store = crate::audio::new_store();
+                let store = crate::audio::new_placed_store();
                 route.allow_unrouted_unity(&source.id);
                 if route.set_source_audio(&source.id, Some(Arc::clone(&store))) {
                     plan.webrtc_audio_store = Some(store);
@@ -22000,6 +22000,10 @@ fn drive_webrtc_producer(
     if plan.webrtc_audio_store.is_some() {
         pictures.set_delay(multiview_audio::live_place::LIVE_LEAD_DURATION);
     }
+    // Pictures on the output tick their sound plays at (as `MoQ`): video
+    // sender time → audio sender time (arrival mapping, no RTCP SR) → the
+    // placer's bus position → output tick.
+    let mut timing = WebrtcTiming::default();
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -22043,6 +22047,7 @@ fn drive_webrtc_producer(
                 if unit.discontinuity {
                     normalizer.mark_discontinuity();
                 }
+                timing.video_arrived(&unit);
                 // Feed the access unit; a structurally-corrupt AU is a recoverable
                 // condition — log (rate-limited by the libav bridge) and ride
                 // last-good (inv #2).
@@ -22058,6 +22063,8 @@ fn drive_webrtc_producer(
                     tag,
                     &mut pictures,
                     stop,
+                    &mut timing,
+                    &mut live_audio,
                 );
             }
             MediaEvent::AudioFrame(unit) => {
@@ -22079,7 +22086,7 @@ fn drive_webrtc_producer(
                         }
                     }
                 };
-                publish_webrtc_audio(&plan.id, &unit, dec, &mut live_audio, store);
+                publish_webrtc_audio(&plan.id, &unit, dec, &mut live_audio, store, &mut timing);
             }
             // `MediaEvent` is `#[non_exhaustive]`: a future media kind we do not
             // decode is sampled away (never an error, never a stall — inv #1/#2).
@@ -22091,6 +22098,7 @@ fn drive_webrtc_producer(
 /// Drain the H.264 decoder, scaling + normalizing each decoded NV12 frame and
 /// publishing it into the last-good store. Never paces the engine.
 #[cfg(feature = "webrtc-native")]
+#[allow(clippy::too_many_arguments)] // reason: the decode thread's per-source state, borrowed apart.
 fn publish_webrtc_video(
     plan: &IngestPlan,
     decoder: &mut multiview_ffmpeg::H264PacketDecoder,
@@ -22099,6 +22107,8 @@ fn publish_webrtc_video(
     tag: multiview_core::color::ColorInfo,
     pictures: &mut crate::live_av::PictureDelay,
     stop: &AtomicBool,
+    timing: &mut WebrtcTiming,
+    live: &mut LiveRtpAudio,
 ) {
     loop {
         if stop.load(Ordering::Acquire) {
@@ -22119,9 +22129,18 @@ fn publish_webrtc_video(
                     picture.raw_pts,
                     picture.meta.pts,
                 );
-                // Into the delay line (shown once the audio lead passed); the
+                // Into the delay line, placed on its sound's output tick
+                // (or the lead by wall time before the programme runs); the
                 // OUTPUT clock paces emission, never this stamp (inv #1).
-                pictures.push(&plan.store, plan.lifecycle, Arc::new(image), pts);
+                let image = Arc::new(image);
+                match timing.place(plan, picture.raw_pts, live) {
+                    Some((due, stamp)) => {
+                        pictures.push_at(&plan.store, plan.lifecycle, image, pts, due, stamp);
+                    }
+                    None => {
+                        pictures.push(&plan.store, plan.lifecycle, image, pts);
+                    }
+                }
             }
             Ok(None) => return, // decoder needs more input.
             Err(err) => {
@@ -22141,6 +22160,7 @@ fn publish_webrtc_audio(
     decoder: &mut multiview_ffmpeg::OpusDecoder,
     live: &mut LiveRtpAudio,
     store: &multiview_audio::store::AudioStore,
+    timing: &mut WebrtcTiming,
 ) {
     // The rebaser maps the packet's RTP timestamp to the store's absolute frame.
     // The Opus RTP clock has no SSRC surfaced at this seam, so a single logical
@@ -22148,6 +22168,7 @@ fn publish_webrtc_audio(
     // flag the depacketizer raises).
     let raw_ts = u32::try_from(unit.raw_pts.unwrap_or(0) & i64::from(u32::MAX)).unwrap_or(0);
     let (mut frame, mut new_leg) = live.timeline(raw_ts, 0, unit.discontinuity);
+    timing.audio_arrived(frame, new_leg);
     if let Err(err) = decoder.push(&unit.data, unit.raw_pts) {
         tracing::debug!(source = %id, error = %err, "opus push dropped a frame");
         return;
@@ -22220,6 +22241,101 @@ impl LiveRtpAudio {
     ) -> multiview_audio::Result<()> {
         let pts_us = at.saturating_mul(1_000) / 48;
         self.placer.place(store, pts_us, block, new_leg).map(|_| ())
+    }
+}
+
+/// A WHIP session's picture timing: the arrival mapping between its two
+/// RTP clocks ([`crate::live_av::SenderMap`]) and the picture placement
+/// ([`crate::live_av::PictureClock`]). Arrival is when the decode thread
+/// takes the unit from the transport ring (a video access unit completes
+/// on its last, marker packet); decode backlog only raises a transit, and
+/// the window minimum ignores it.
+#[cfg(feature = "webrtc-native")]
+#[derive(Debug)]
+struct WebrtcTiming {
+    epoch: Instant,
+    map: crate::live_av::SenderMap,
+    placing: crate::live_av::PictureClock,
+    /// The last arrived video RTP time, unwrapped (90 kHz ticks).
+    video_ticks: Option<i64>,
+}
+
+#[cfg(feature = "webrtc-native")]
+impl Default for WebrtcTiming {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            map: crate::live_av::SenderMap::default(),
+            placing: crate::live_av::PictureClock::default(),
+            video_ticks: None,
+        }
+    }
+}
+
+#[cfg(feature = "webrtc-native")]
+impl WebrtcTiming {
+    fn now_ns(&self) -> i64 {
+        i64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(i64::MAX)
+    }
+
+    /// The 90 kHz RTP time `raw` unwrapped next to the last arrival.
+    fn unwrap(&self, raw: i64) -> i64 {
+        const WRAP: i64 = 1 << 32;
+        let raw = raw.rem_euclid(WRAP);
+        self.video_ticks.map_or(raw, |last| {
+            // The signed 32-bit wrapping distance between RTP stamps.
+            let step = (raw - last.rem_euclid(WRAP)).rem_euclid(WRAP);
+            let step = if step >= WRAP / 2 { step - WRAP } else { step };
+            last.saturating_add(step)
+        })
+    }
+
+    fn video_arrived(&mut self, unit: &multiview_input::webrtc::route::MediaUnit) {
+        let Some(raw) = unit.raw_pts else { return };
+        let ticks = self.unwrap(raw);
+        self.video_ticks = Some(ticks);
+        let now = self.now_ns();
+        // A lost packet (`discontinuity`) is not a restart of the sender's
+        // clock; a real restart shows as a transit jump the map detects.
+        self.map
+            .video(now, ticks.saturating_mul(100_000) / 9, false);
+    }
+
+    fn audio_arrived(&mut self, frame: i64, new_leg: bool) {
+        let now = self.now_ns();
+        self.map
+            .audio(now, frame.saturating_mul(1_000_000) / 48, new_leg);
+    }
+
+    /// Where a decoded picture with RTP time `raw` goes (see
+    /// [`crate::live_av::PictureClock`]).
+    fn place(
+        &mut self,
+        plan: &IngestPlan,
+        raw: Option<i64>,
+        live: &mut LiveRtpAudio,
+    ) -> Option<crate::live_av::Placement> {
+        let video_ns = self.unwrap(raw?).saturating_mul(100_000) / 9;
+        let heard = plan.webrtc_audio_store.as_deref().and_then(|store| {
+            let audio_us = self.map.audio_of(video_ns)? / 1_000;
+            let _ = live.placer.follow_bus(store);
+            live.placer
+                .position_of(audio_us)
+                .map(|frame| (frame, store.format().sample_rate()))
+        });
+        let lead = if plan.webrtc_audio_store.is_some() {
+            multiview_audio::live_place::LIVE_LEAD_DURATION
+        } else {
+            Duration::ZERO
+        };
+        let origin = plan.output_origin.load().clone();
+        self.placing.place(
+            video_ns / 1_000,
+            heard,
+            lead,
+            plan.cadence,
+            origin.as_deref(),
+        )
     }
 }
 
@@ -38202,7 +38318,14 @@ a=ts-refclk:ptp=IEEE1588-2008:AA-BB-CC-DD-EE-FF-00-11:0\r\na=mediaclk:direct=0\r
                 discontinuity: first,
             };
             first = false;
-            publish_webrtc_audio("whip-in", &unit, &mut decoder, &mut live, &store);
+            publish_webrtc_audio(
+                "whip-in",
+                &unit,
+                &mut decoder,
+                &mut live,
+                &store,
+                &mut WebrtcTiming::default(),
+            );
             ts = ts.wrapping_add(960);
         }
         let energy = next_second_energy(&store);

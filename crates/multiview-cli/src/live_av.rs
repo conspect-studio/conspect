@@ -227,13 +227,19 @@ pub fn output_now(origin: Option<&multiview_engine::epoch::EpochAnchor>) -> Opti
 ///
 /// A picture is handed to the tile two output ticks before its stamp, or at
 /// once if that has passed (a slow decoder): it is never queued behind its
-/// own tick. Nothing here locks or waits: one decode thread owns it.
+/// own tick. The session's first picture is handed over at its stamp: an
+/// empty tile draws its earliest picture even when it is stamped ahead. Nothing here locks or waits: one decode thread owns it.
 ///
 /// [`LiveAudioPlacer::position_of`]: multiview_audio::live_place::LiveAudioPlacer::position_of
 #[derive(Debug, Default)]
 pub struct PictureClock {
     /// The last placement: (sender µs, output stamp ns).
     last: Option<(i64, i64)>,
+    /// A picture was handed over already. The first is handed over at its
+    /// own tick, not two before: an empty tile selects its earliest picture
+    /// even when that picture is stamped ahead, so an early first picture
+    /// would be drawn before its sound.
+    started: bool,
 }
 
 impl PictureClock {
@@ -251,8 +257,10 @@ impl PictureClock {
     ) -> Option<Placement> {
         let (stamp, out, period) = self.stamp_for(pts_us, heard, lead, cadence, origin)?;
         self.last = Some((pts_us, stamp));
+        let early = if self.started { 2 * period } else { 0 };
+        self.started = true;
         Some((
-            handover(stamp, out, period, Duration::ZERO),
+            handover(stamp, out, early, Duration::ZERO),
             MediaTime::from_nanos(stamp),
         ))
     }
@@ -275,7 +283,8 @@ impl PictureClock {
         if heard.is_none() {
             self.last = Some((pts_us, stamp));
         }
-        Some(handover(stamp, out, period, ahead))
+        let early = if self.started { 2 * period } else { 0 };
+        Some(handover(stamp, out, early, ahead))
     }
 
     /// (stamp, output now, period) in ns.
@@ -311,15 +320,172 @@ impl PictureClock {
     }
 }
 
-/// The instant a picture stamped `stamp` is handed to the tile (two output
-/// ticks before it, or now if that has passed), less `ahead`.
-fn handover(stamp: i64, out: i64, period: i64, ahead: Duration) -> Instant {
+/// The instant a picture stamped `stamp` is handed to the tile (`early` ns
+/// before it, or now if that has passed), less `ahead`.
+fn handover(stamp: i64, out: i64, early: i64, ahead: Duration) -> Instant {
     let ahead = i64::try_from(ahead.as_nanos()).unwrap_or(i64::MAX);
     let wait = stamp
         .saturating_sub(out)
-        .saturating_sub(2 * period)
+        .saturating_sub(early)
         .saturating_sub(ahead);
     Instant::now() + Duration::from_nanos(u64::try_from(wait).unwrap_or(0))
+}
+
+/// Width of one minimum-transit bucket (arrival ns).
+const TRANSIT_BUCKET_NS: i64 = 250_000_000;
+/// Buckets kept: the window the minimum transit is taken over (2 s).
+const TRANSIT_BUCKETS: usize = 8;
+/// Arrivals a medium needs, spread over at least this long, before its
+/// minimum transit is trusted (500 ms).
+const TRANSIT_SETTLE_NS: i64 = 500_000_000;
+/// The fastest an applied offset moves towards its estimate (ppm of
+/// elapsed arrival time): 1000 ppm tracks any crystal pair (two 100 ppm
+/// clocks drift ≤ 200 ppm) and moves a 40 ms picture by 40 µs.
+const SLEW_PPM: i64 = 1_000;
+
+/// The minimum transit (arrival − sender time, ns) of one medium over a
+/// sliding window of [`TRANSIT_BUCKETS`] × [`TRANSIT_BUCKET_NS`].
+#[derive(Debug, Default)]
+struct MinTransit {
+    /// (bucket start, minimum transit in it).
+    buckets: VecDeque<(i64, i64)>,
+    first: Option<i64>,
+}
+
+impl MinTransit {
+    fn observe(&mut self, arrival_ns: i64, sender_ns: i64) {
+        let transit = arrival_ns.saturating_sub(sender_ns);
+        self.first.get_or_insert(arrival_ns);
+        let bucket = arrival_ns.div_euclid(TRANSIT_BUCKET_NS) * TRANSIT_BUCKET_NS;
+        match self.buckets.back_mut() {
+            Some((start, min)) if *start == bucket => *min = (*min).min(transit),
+            _ => {
+                self.buckets.push_back((bucket, transit));
+                if self.buckets.len() > TRANSIT_BUCKETS {
+                    self.buckets.pop_front();
+                }
+            }
+        }
+    }
+
+    /// The window's minimum and whether the medium has arrived for long
+    /// enough to trust it.
+    fn min(&self, now_ns: i64) -> Option<(i64, bool)> {
+        let settled = now_ns.saturating_sub(self.first?) >= TRANSIT_SETTLE_NS;
+        self.buckets
+            .iter()
+            .map(|(_, m)| *m)
+            .min()
+            .map(|min| (min, settled))
+    }
+
+    fn reset(&mut self) {
+        self.buckets.clear();
+        self.first = None;
+    }
+
+    /// A transit a second or more from the window's minimum: the sender's
+    /// timestamps restarted (a new SSRC, an encoder restart), not jitter.
+    fn jumped(&self, arrival_ns: i64, sender_ns: i64) -> bool {
+        let transit = arrival_ns.saturating_sub(sender_ns);
+        self.buckets
+            .iter()
+            .map(|(_, m)| *m)
+            .min()
+            .is_some_and(|min| transit.saturating_sub(min).abs() >= RESTART_NS)
+    }
+}
+
+/// A transit this far (ns) from a medium's minimum is a timestamp restart.
+const RESTART_NS: i64 = 1_000_000_000;
+
+/// Maps a video sender time onto the audio sender timeline of a source
+/// whose two RTP clocks share no reference (a WHIP publisher: no RTCP
+/// sender reports are read), from arrival times.
+///
+/// Each medium's minimum transit (arrival − sender time) over a 2 s window
+/// is its least-delayed packet; the difference of the two minima is the
+/// offset between the clocks as seen at the engine. A single late packet
+/// (a large, paced first keyframe) or jitter never sets it: only the
+/// fastest of each window counts. A video unit is timed when its access
+/// unit completes, at its last (marker) packet: the first packet's arrival
+/// is not surfaced by the depacketizer, and the minimum over the window
+/// picks the small frames whose first and last packets arrive together.
+///
+/// For the first 500 ms of each medium the offset follows the minimum so
+/// far at once (one late first keyframe is corrected by the next small
+/// frame). After that it follows the window's estimate at most
+/// [`SLEW_PPM`] (no picture repeats or skips for it: a 40 ms picture moves
+/// by 40 µs), so drift between the clocks is tracked. It steps only when a
+/// medium restarts (a new audio leg, an SSRC or timestamp restart).
+///
+/// Limit: arrival, not capture. A constant difference between the
+/// sender's own audio and video paths (capture, encode, pacing) is
+/// invisible here; RTCP sender reports would measure it.
+#[derive(Debug, Default)]
+pub struct SenderMap {
+    video: MinTransit,
+    audio: MinTransit,
+    /// (applied offset ns: audio sender ns − video sender ns, at arrival ns).
+    applied: Option<(i64, i64)>,
+}
+
+impl SenderMap {
+    /// A video access unit with sender time `sender_ns` arrived at
+    /// `arrival_ns`. `restart`: the sender's timeline restarted (also
+    /// detected here: a transit a second off the window's minimum). A lost
+    /// packet is not a restart.
+    pub fn video(&mut self, arrival_ns: i64, sender_ns: i64, restart: bool) {
+        if restart || self.video.jumped(arrival_ns, sender_ns) {
+            self.video.reset();
+            self.applied = None;
+        }
+        self.video.observe(arrival_ns, sender_ns);
+        self.follow(arrival_ns);
+    }
+
+    /// An audio packet with sender time `sender_ns` arrived at
+    /// `arrival_ns`. `restart`: a new leg of the audio timeline.
+    pub fn audio(&mut self, arrival_ns: i64, sender_ns: i64, restart: bool) {
+        if restart || self.audio.jumped(arrival_ns, sender_ns) {
+            self.audio.reset();
+            self.applied = None;
+        }
+        self.audio.observe(arrival_ns, sender_ns);
+        self.follow(arrival_ns);
+    }
+
+    fn follow(&mut self, now_ns: i64) {
+        let (Some((v, v_settled)), Some((a, a_settled))) =
+            (self.video.min(now_ns), self.audio.min(now_ns))
+        else {
+            return;
+        };
+        let target = v.saturating_sub(a);
+        self.applied = Some(match self.applied {
+            // Settling (either medium under 500 ms): follow the minimum so
+            // far at once; it only falls as faster packets arrive, so the
+            // pictures step back at most a few times in the first 500 ms
+            // (each step supersedes, never repeats).
+            Some(_) | None if !(v_settled && a_settled) => (target, now_ns),
+            None => (target, now_ns),
+            Some((offset, at)) => {
+                let room = now_ns.saturating_sub(at).max(0).saturating_mul(SLEW_PPM) / 1_000_000;
+                (
+                    offset + target.saturating_sub(offset).clamp(-room, room),
+                    now_ns,
+                )
+            }
+        });
+    }
+
+    /// The audio sender time (ns) of video sender time `video_ns`, once
+    /// both media have arrived long enough to be mapped.
+    #[must_use]
+    pub fn audio_of(&self, video_ns: i64) -> Option<i64> {
+        self.applied
+            .map(|(offset, _)| video_ns.saturating_add(offset))
+    }
 }
 
 #[cfg(test)]
@@ -572,5 +738,132 @@ mod tests {
                 src_fps * 4
             );
         }
+    }
+
+    /// Synthetic arrivals: video every 40 ms, audio every 20 ms, from two
+    /// unrelated sender clocks (video `v0` ns, audio `a0` ns), the audio
+    /// clock running `ppm` fast, each packet delayed by `delay(kind, n)` ms.
+    /// Returns the mapping error (ms) of each video frame mapped after
+    /// `from_s`: mapped audio sender time minus the audio sender time
+    /// captured at the same instant.
+    fn mapping_errors(
+        secs: i64,
+        audio_from_s: Option<i64>,
+        ppm: i64,
+        delay: impl Fn(bool, i64) -> i64,
+        restart_at_s: Option<i64>,
+    ) -> Vec<(i64, f64)> {
+        let (v0, a0) = (7_000_000_000_000i64, 123_000_000_000i64);
+        let audio_at = |t_ns: i64| a0 + t_ns + t_ns / 1_000_000 * ppm;
+        let mut map = SenderMap::default();
+        let mut events: Vec<(i64, bool, i64)> = Vec::new();
+        for n in 0..secs * 25 {
+            let t = n * 40_000_000;
+            events.push((t + delay(true, n) * 1_000_000, true, t));
+        }
+        let audio_start = audio_from_s.map(|s| s * 1_000_000_000);
+        for n in 0..secs * 50 {
+            let t = n * 20_000_000;
+            if audio_start.is_some_and(|start| t >= start) {
+                events.push((t + delay(false, n) * 1_000_000, false, t));
+            }
+        }
+        events.sort_by_key(|e| e.0);
+        let mut errors = Vec::new();
+        for (arrival, video, t) in events {
+            // A video timestamp restart: the sender's video clock jumps.
+            let v_shift = restart_at_s
+                .filter(|s| t >= s * 1_000_000_000)
+                .map_or(0, |_| 55_000_000_000);
+            if video {
+                map.video(arrival, v0 + v_shift + t, false);
+                if let Some(mapped) = map.audio_of(v0 + v_shift + t) {
+                    let micros = i32::try_from((mapped - audio_at(t)) / 1_000).unwrap();
+                    errors.push((t / 1_000_000, f64::from(micros) / 1e3));
+                }
+            } else {
+                map.audio(arrival, audio_at(t), false);
+            }
+        }
+        errors
+    }
+
+    fn worst_after(errors: &[(i64, f64)], from_ms: i64) -> f64 {
+        errors
+            .iter()
+            .filter(|(t, _)| *t >= from_ms)
+            .map(|(_, e)| e.abs())
+            .fold(0.0, f64::max)
+    }
+
+    /// A first video frame 200 ms late (a large paced keyframe) never sets
+    /// the offset: the next small frame corrects it while settling.
+    #[test]
+    fn a_late_first_keyframe_does_not_skew_the_session() {
+        let errors = mapping_errors(
+            10,
+            Some(0),
+            0,
+            |video, n| if video && n == 0 { 200 } else { 5 },
+            None,
+        );
+        assert!(
+            worst_after(&errors, 100) < 0.5,
+            "worst {}",
+            worst_after(&errors, 100)
+        );
+    }
+
+    /// ±30 ms jitter on both media: the window minimum is the least-delayed
+    /// packet of each, so the mapping stays within the jitter floor.
+    #[test]
+    fn jitter_moves_the_mapping_by_less_than_a_frame() {
+        let jitter = |video: bool, n: i64| {
+            let seed = n
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(i64::from(video) * 97)
+                & 0xffff;
+            5 + seed % 61 // 5..65 ms: ±30 around 35
+        };
+        let errors = mapping_errors(60, Some(0), 0, jitter, None);
+        let worst = worst_after(&errors, 2_000);
+        eprintln!("±30 ms jitter: worst mapping error {worst:.2} ms after 2 s");
+        assert!(worst <= 5.0, "worst {worst}");
+    }
+
+    /// The two sender clocks 100 ppm apart for a simulated hour: tracked,
+    /// never accumulating (360 ms of drift without tracking).
+    #[test]
+    fn a_hundred_ppm_drift_for_an_hour_is_tracked() {
+        let errors = mapping_errors(3_600, Some(0), 100, |_, _| 10, None);
+        let worst = worst_after(&errors, 2_000);
+        eprintln!("100 ppm for an hour: worst mapping error {worst:.2} ms");
+        assert!(worst <= 1.0, "worst {worst}");
+    }
+
+    /// A video timestamp restart (new SSRC / encoder restart) is detected
+    /// and re-mapped within the settle time, not slewed for minutes.
+    #[test]
+    fn a_video_timestamp_restart_is_remapped() {
+        let errors = mapping_errors(20, Some(0), 0, |_, _| 10, Some(10));
+        let worst = worst_after(&errors, 10_600);
+        assert!(worst < 0.5, "worst after the restart {worst}");
+    }
+
+    /// Audio joining 3 s after video: no mapping before, an exact one after.
+    #[test]
+    fn audio_joining_late_maps_from_its_arrival() {
+        let errors = mapping_errors(10, Some(3), 0, |_, _| 10, None);
+        assert!(
+            errors.iter().all(|(t, _)| *t >= 3_000),
+            "nothing mapped before audio"
+        );
+        assert!(worst_after(&errors, 3_000) < 0.5);
+    }
+
+    /// No audio at all: nothing is mapped (pictures use their own clock).
+    #[test]
+    fn without_audio_nothing_is_mapped() {
+        assert_eq!(mapping_errors(10, None, 0, |_, _| 10, None), Vec::new());
     }
 }
