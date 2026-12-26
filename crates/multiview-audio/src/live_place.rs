@@ -127,6 +127,8 @@ pub struct LiveAudioClock {
     low: Option<(i64, i64)>,
     reanchors: u64,
     late_frames: u64,
+    /// A lowered lead: the next write is a content splice (fade it).
+    splice: bool,
 }
 
 impl LiveAudioClock {
@@ -158,6 +160,7 @@ impl LiveAudioClock {
             low: None,
             reanchors: 0,
             late_frames: 0,
+            splice: false,
         }
     }
 
@@ -191,6 +194,27 @@ impl LiveAudioClock {
         RatioPpm::from_ppm(
             (-GAIN_PPM_PER_FRAME * self.error).clamp(-MAX_CORRECTION_PPM, MAX_CORRECTION_PPM),
         )
+    }
+
+    /// Change the target lead live (clamped to [`LEAD_RANGE`]). The
+    /// session's timeline moves by the difference at once, never by a rate
+    /// change (500 ppm would take minutes): raising it leaves one marked
+    /// hole of the difference (a fade-out, silence, a fade-in; nothing
+    /// repeats); lowering it drops the difference of audio not yet heard
+    /// (one splice with fades). The pictures' delay moves by the same
+    /// amount, so sound and picture stay together. Returns the change in
+    /// frames.
+    pub fn set_lead(&mut self, lead: i64) -> i64 {
+        let lead = Self::with_lead(self.rate, lead).lead;
+        let delta = lead.saturating_sub(self.lead);
+        self.lead = lead;
+        if let Some(next) = self.next.as_mut() {
+            *next = next.saturating_add(delta);
+        }
+        self.error = 0.0;
+        self.low = None;
+        self.splice = delta < 0;
+        delta
     }
 
     fn lead_max(&self) -> i64 {
@@ -303,13 +327,19 @@ impl LiveAudioClock {
         // bus played that already) and never over real audio (an overlap's
         // head is dropped, not replayed). A fade tail may be overwritten.
         let end = pos.saturating_add(span);
-        let first = pos.max(cursor).max(self.written.min(end));
+        let mut first = pos.max(cursor).max(self.written.min(end));
+        if self.splice && first > pos && first == self.written {
+            // A lowered lead cut the content against real audio: keep that
+            // audio's fade-out tail and fade in after it (a 2.5 ms dip).
+            first = first.saturating_add(FADE);
+        }
         if end <= first {
             if end <= cursor {
                 // Wholly late: never heard. Keep the timeline.
                 self.late_frames = self.late_frames.saturating_add(span.unsigned_abs());
             }
-            self.next = Some(end.max(self.written));
+            // Keep the timeline: a lowered lead skips this audio.
+            self.next = Some(end);
             return Placement {
                 at: pos,
                 ratio: RatioPpm::ZERO,
@@ -331,6 +361,7 @@ impl LiveAudioClock {
             self.error += (offset - self.error) * weight;
         }
         self.next = Some(first);
+        self.splice = false;
         Placement {
             at: first,
             ratio: if skip == 0 {
@@ -377,6 +408,11 @@ impl LiveAudioPlacer {
             clock: LiveAudioClock::with_lead(format.sample_rate(), lead),
             stretch: AdaptiveResampler::new(format),
         }
+    }
+
+    /// Change the target lead live (see [`LiveAudioClock::set_lead`]).
+    pub fn set_lead(&mut self, lead: i64) -> i64 {
+        self.clock.set_lead(lead)
     }
 
     /// The placement arithmetic (re-anchor count, current correction).
