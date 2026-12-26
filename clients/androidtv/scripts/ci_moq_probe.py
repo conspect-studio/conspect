@@ -352,6 +352,7 @@ def state_changes(output: str, events: list[dict]) -> list[dict]:
         after = next((v for v in views if v[0] > lo and not v[2]), None)
         ms = max(0, after[0] - at) if after else None
         rows.append(dict(event=e['event'], was_sending=was_sending, ms=ms, to=after[1] if after else None,
+                         ms_after_applied=max(0, after[0] - e['applied_ms']) if after and 'applied_ms' in e else None,
                          ok=was_sending and ms is not None and ms <= STATE_CHANGE_MAX_MS))
     return rows
 
@@ -1490,6 +1491,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         sleep(max(0.0, at - (time.monotonic() - began)))
         started_ms = int(time.time() * 1000)
         codes = []
+        applied_ms = None
         for cmd in cmds:
             if cmd[0] == '__emu__':
                 r = device.raw('emu', *cmd[1:], timeout=30)
@@ -1507,7 +1509,13 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
             else:
                 r = device.raw('shell', *cmd, timeout=30)
             codes.append(r.returncode)
-        done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000), started_ms=started_ms))
+            if applied_ms is None:
+                applied_ms = int(time.time() * 1000)
+        # applied_ms: the first command has returned (for a path cut, the IPv4 rule is in place by then). Evidence only
+        # (run 775f24d0, path-dead-20 at 2022 ms): the rule lands somewhere between started_ms and applied_ms, so the
+        # verdict stays on started_ms, the stricter clock; ms_after_applied shows how much of it was the host.
+        done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000), started_ms=started_ms,
+                         applied_ms=applied_ms or started_ms))
         print(f'background event t={at}s {label} exit={codes}', file=sys.stderr)
     worker.join(timeout=bg_seconds(events) + 240)
     leg_log(device, 'background', logs)

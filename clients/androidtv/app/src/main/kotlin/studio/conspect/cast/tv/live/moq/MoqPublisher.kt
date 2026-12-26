@@ -383,7 +383,10 @@ internal class MoqPublisher(
         val w = AckWatch()
         var stalledAt = -1L
         while (synchronized(lock) { leg === l }) {
-            delay(250)
+            // 100 ms steps (lead, run 775f24d0: path-dead-20 left Sending 2022 ms after the cut; the last reply was heard
+            // in the step that saw the cut, and a 250 ms grid added up to a step to the 1.25 s silence). The silence
+            // threshold is unchanged, so a finer grid cannot turn a healthy gap into a stall.
+            delay(AckWatch.STEP_MS)
             val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
             val now = nowMs()
             when (StallPolicy.on(w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), now), peerSilent, peerStalled)) {
@@ -535,7 +538,7 @@ internal class AckWatch {
     fun sample(packetsSent: Long?, packetsReceived: Long?, nowMs: Long): Verdict {
         if (packetsSent == null || packetsReceived == null) return Verdict.OK
         val got = if (received >= 0) packetsReceived - received else 0
-        if (sent >= 0) { recent.addLast("${packetsSent - sent}/$got"); if (recent.size > 8) recent.removeFirst() }
+        if (sent >= 0) { recent.addLast("${packetsSent - sent}/$got"); if (recent.size > 20) recent.removeFirst() }
         // Diagnostics only (run 51904479070, path-dead-5 took 2163 ms on a 2 s budget): [recent] is marked at a stall,
         // to show whether lone peer packets (probes through a path dead in our direction only) restarted the clock.
         val heard = received >= 0 && packetsReceived > received
@@ -556,7 +559,7 @@ internal class AckWatch {
     }
 
     /** 1.25 s of total silence while sending, measured from the last sample that heard the peer (an ACK is due
-     * every couple of packets). With one 250 ms sampling step and the view's post, the screen leaves "Sending"
-     * within about 1.6 s of the cut: inside the 2 s lead asked for, with margin for a loaded emulator. */
-    companion object { const val SILENT_MS = 1_250L }
+     * every couple of packets). Worst case from the cut: the last reply heard up to one RTT plus one [STEP_MS] after
+     * it, then [SILENT_MS], then the view's post: about 1.25 + 0.1 + RTT + post, inside the 2 s lead asked for. */
+    companion object { const val SILENT_MS = 1_250L; const val STEP_MS = 100L }
 }

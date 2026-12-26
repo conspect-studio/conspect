@@ -567,6 +567,13 @@ class DeadLinkTest(unittest.TestCase):
         r = mp.state_changes(out, [dict(event='network-off', started_ms=520_520, unix_ms=520_568)])[0]
         self.assertEqual((True, 0, 'Reconnecting', True), (r['was_sending'], r['ms'], r['to'], r['ok']))
 
+    def test_the_verdict_clock_is_the_command_start_and_the_host_part_is_shown(self):
+        # Run 775f24d0 (path-dead-20, 2022 ms): the rule lands between the command's start and its return, so the
+        # verdict keeps the stricter start; the time after the command returned is evidence beside it.
+        out = '\n'.join([self.view(1_000, 'Live', True), self.view(11_800, 'Reconnecting', False)])
+        r = mp.state_changes(out, [dict(event='path-dead-20', started_ms=9_700, applied_ms=10_000, unix_ms=10_050)])[0]
+        self.assertEqual((2100, 1800, False), (r['ms'], r['ms_after_applied'], r['ok']))
+
     def test_a_flip_well_before_the_event_is_not_credited_to_it(self):
         out = '\n'.join([self.view(1_000, 'Live', True), self.view(9_000, 'Reconnecting', False), self.view(20_000, 'Live', True)])
         r = mp.state_changes(out, [dict(event='path-dead-5', started_ms=10_000, unix_ms=10_050)])[0]

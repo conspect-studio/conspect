@@ -1,6 +1,8 @@
 package studio.conspect.cast.tv.live
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import studio.conspect.cast.tv.live.moq.AckWatch
 import studio.conspect.cast.tv.live.moq.StallPolicy
@@ -96,5 +98,40 @@ class AckWatchTest {
         assertEquals(false, StallPolicy.switchNow(4_999, offline = false))
         assertEquals(true, StallPolicy.switchNow(5_000, offline = false))
         assertEquals(false, StallPolicy.switchNow(60_000, offline = true))
+    }
+
+    /** Lead, run 775f24d0 (path-dead-20: 2022 ms). At the publisher's [AckWatch.STEP_MS] grid, from a cut at any phase
+     *  of the grid with the last reply arriving up to one RTT after it, DEAD comes within SILENT_MS + STEP_MS + RTT. */
+    @Test fun atTheStepGridDeathIsDeclaredWithinTheBudgetWhateverThePhase() {
+        val rtt = 60L
+        for (phase in 0L until AckWatch.STEP_MS step 10) {
+            val w = AckWatch()
+            val cut = 10_000L + phase
+            var sent = 0L; var recv = 0L; var t = 0L; var dead = -1L
+            while (t < 20_000 && dead < 0) {
+                sent += 10
+                if (t <= cut + rtt) recv += 3                      // replies to what went out before the cut
+                if (w.sample(sent, recv, t) == DEAD) dead = t
+                t += AckWatch.STEP_MS
+            }
+            assertTrue("phase $phase: dead at ${dead - cut} ms after the cut", dead - cut <= AckWatch.SILENT_MS + AckWatch.STEP_MS + rtt)
+        }
+    }
+
+    /** The finer grid cannot turn a healthy reply gap into a stall: a gap just under SILENT_MS, at every phase, while
+     *  sending, is never DEAD (the threshold is unchanged; a finer grid only measures the same gap more closely). */
+    @Test fun aReplyGapUnderTheThresholdIsNeverDeadAtAnyPhase() {
+        val gap = AckWatch.SILENT_MS - AckWatch.STEP_MS
+        for (phase in 0L until AckWatch.STEP_MS step 10) {
+            val w = AckWatch()
+            var sent = 0L; var recv = 0L; var t = phase
+            var nextReply = 0L
+            while (t < 30_000) {
+                sent += 10
+                if (t >= nextReply) { recv += 1; nextReply = t + gap }
+                assertNotEquals("phase $phase at $t", DEAD, w.sample(sent, recv, t))
+                t += AckWatch.STEP_MS
+            }
+        }
     }
 }
