@@ -126,7 +126,7 @@ async fn v0_1_10_reads_our_grants_and_never_sees_a_registered_app() {
         assert!(!grants.contains(hidden));
     }
     // The proof that the copied parser is strict.
-    let extra = grants.replacen("{", "{\"apps\":[],", 1);
+    let extra = grants.replacen('{', "{\"apps\":[],", 1);
     assert!(v0_1_10::load(&extra).is_err());
     assert!(v0_1_10::load(&stored(&f, "registered.json")).is_err());
 

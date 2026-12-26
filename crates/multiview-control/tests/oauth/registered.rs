@@ -406,6 +406,8 @@ async fn a_request_without_the_right_secret_changes_nothing() {
 }
 
 const CASES: usize = 15;
+/// Form fields, `Authorization` headers, and the answer.
+type Case<'a> = (&'a [(&'a str, &'a str)], Vec<String>, (StatusCode, &'a str));
 
 async fn without_the_right_secret(case: usize) {
     let f = fixture();
@@ -423,8 +425,7 @@ async fn without_the_right_secret(case: usize) {
     let unauthorized = (StatusCode::UNAUTHORIZED, "invalid_client");
     let malformed = (StatusCode::BAD_REQUEST, "invalid_request");
     let none: &[(&str, &str)] = &[];
-    type Case<'a> = (&'a [(&'a str, &'a str)], Vec<String>, (StatusCode, &'a str));
-    let cases: [Case; CASES] = [
+    let cases: [Case<'_>; CASES] = [
         (&[("client_id", id)], vec![], unauthorized),
         (
             &[("client_id", id), ("client_secret", "")],
