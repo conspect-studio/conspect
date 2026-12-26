@@ -609,7 +609,12 @@ class LiveActivity : Activity() {
     private fun controlsLine() {
         val at = IntArray(2)
         root.getLocationOnScreen(at)
-        val parts = mutableListOf("win=[${at[0]},${at[1]}][${at[0] + root.width},${at[1] + root.height}]")
+        // pid and the display's real size: the harness rejects a line from another process or another rotation (lead:
+        // the app logs only on change, so the last line in logcat could be an old screen's).
+        val real = android.graphics.Point()
+        @Suppress("DEPRECATION") windowManager.defaultDisplay.getRealSize(real)
+        val parts = mutableListOf("pid=${android.os.Process.myPid()}", "disp=${real.x}x${real.y}",
+            "win=[${at[0]},${at[1]}][${at[0] + root.width},${at[1] + root.height}]")
         for ((label, v) in shownControls) {
             if (!v.isAttachedToWindow || v.width == 0) { parts += "$label=none"; continue }
             v.getLocationOnScreen(at)
@@ -619,7 +624,11 @@ class LiveActivity : Activity() {
             val clipped = tv != null && lay != null && (lay.height + tv.paddingTop + tv.paddingBottom > tv.height + 1 ||
                 (0 until lay.lineCount).any { lay.getEllipsisCount(it) > 0 } ||
                 tv.bottom > ((tv.parent as? View)?.height ?: Int.MAX_VALUE) + 1)
-            parts += "$label=[${at[0]},${at[1]}][${at[0] + v.width},${at[1] + v.height}]" + if (clipped) "clipped" else ""
+            // The label's effective size in dp, and whether its short form is shown (lead: a floor, checked in CI).
+            val sizeDp = tv?.let { "%.1f".format(java.util.Locale.ROOT, it.textSize / resources.displayMetrics.density) }
+            val short = tv != null && tv.text.toString() != label
+            parts += "$label=[${at[0]},${at[1]}][${at[0] + v.width},${at[1] + v.height}]" + (if (clipped) "clipped" else "") +
+                (sizeDp?.let { ",dp=$it" } ?: "") + (if (short) ",short" else "")
         }
         val line = parts.joinToString("|")
         if (line == lastControls) return
@@ -713,14 +722,17 @@ class LiveActivity : Activity() {
             // whole label must fit [room] in at most 3 lines, words unbroken, so no line can spill into a neighbour.
             val room = dp(if (beside) slotDp - maxOf(sizes.primary, sizes.control) - 8 else slotDp - 10).toFloat()
             val probe = android.graphics.Paint(paint)
-            val px = if (labelHpx == Float.MAX_VALUE)
-                LiveLayout.labelFitSize(b.label, room, textSize, textSize * 0.5f, maxLines = labelLines) { w, sz -> probe.textSize = sz; probe.measureText(w) }
-            else {
-                // Under its box in a side grid: width AND the row's height left for it (run 775f24d0, font 2.0).
-                val factor = probe.fontMetrics.let { (it.descent - it.ascent) / probe.textSize }
-                LiveLayout.labelPlan(b.label, room, labelHpx, textSize, textSize * 0.4f, labelLines, factor) { w, sz ->
-                    probe.textSize = sz; probe.measureText(w) }.px.also { includeFontPadding = false }
-            }
+            // Never below LABEL_FLOOR_DP (lead: smaller text is no answer for someone who asked for large text). If
+            // the full label cannot fit at the floor, its shorter form is tried; the spoken name stays the full one.
+            val floor = dp(LiveLayout.LABEL_FLOOR_DP).toFloat()
+            val factor = probe.fontMetrics.let { (it.descent - it.ascent) / probe.textSize }
+            val height = if (labelHpx == Float.MAX_VALUE) Float.MAX_VALUE else labelHpx
+            fun plan(t: String) = LiveLayout.labelPlan(t, room, height, maxOf(textSize, floor), floor, labelLines, factor) { w, sz ->
+                probe.textSize = sz; probe.measureText(w) }
+            var p = plan(b.label)
+            if (!p.fits) LiveLayout.shortLabel(b.label)?.let { short -> plan(short).takeIf { it.fits }?.let { p = it; text = short } }
+            val px = p.px
+            if (labelHpx != Float.MAX_VALUE) includeFontPadding = false
             setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
             maxLines = labelLines
             shownLabels += b.label to this

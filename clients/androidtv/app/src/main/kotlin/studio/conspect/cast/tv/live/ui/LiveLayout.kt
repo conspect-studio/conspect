@@ -180,6 +180,25 @@ internal object LiveLayout {
         return LabelPlan(minPx, minOf(maxLines, lines(minPx) ?: maxLines), false)
     }
 
+    /** The smallest label text, in dp (lead: the 13 sp default at font scale 1.0; never smaller for large text). */
+    const val LABEL_FLOOR_DP = 13
+
+    /**
+     * A shorter label for a cell where the full one cannot fit at [LABEL_FLOOR_DP] (lead: a different arrangement or
+     * a shorter label, never smaller text). The control's spoken name stays the full label. Null: no shorter form.
+     */
+    fun shortLabel(label: String): String? = when (label) {
+        "Hold to stop live" -> "Hold: stop"
+        "Hold to stop ISO" -> "Hold: stop ISO"
+        "ISO needs the camera" -> "No camera"
+        "Record ISO" -> "ISO"
+        "Mic muted" -> "Muted"
+        "Mic in call" -> "In call"
+        "Return off" -> "Ret. off"
+        "Return on" -> "Ret. on"
+        else -> null
+    }
+
     fun wordFitSize(text: String, widthPx: Float, wantedPx: Float, minPx: Float, measure: (String, Float) -> Float): Float {
         val words = text.split(' ').filter { it.isNotEmpty() }
         var size = wantedPx

@@ -642,7 +642,8 @@ def spoken_controls(ui: str, labels: list[str]) -> list[str]:
 BOUNDS = re.compile(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]')
 
 
-CONTROL_BOX = re.compile(r'^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\](clipped)?$')
+CONTROL_BOX = re.compile(r'^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\](clipped)?(?:,dp=([\d.]+))?(,short)?$')
+LABEL_FLOOR_DP = 13.0
 
 
 def controls_line(log: str) -> str:
@@ -652,26 +653,52 @@ def controls_line(log: str) -> str:
     return lines[-1].strip() if lines else ''
 
 
-def controls_layout(line: str, labels: list[str], density: int) -> dict:
-    """Pure, from the app's controls line (win=[x0,y0][x1,y1]|<label>=[x0,y0][x1,y1][clipped]|...): every control the
-    screen's state line names must be at least 48 dp both ways, inside the window, overlap no other control, and
-    keep its label whole (lead, run 51904479070: in landscape all five were drawn on top of each other, Stop
-    included, and the screenshot passed; run 775f24d0: labels cut off at font 2.0). Returns the boxes and problems."""
+def display_size(sh) -> tuple[int, int] | None:
+    """The display's current size in px as rotated (`dumpsys window displays` cur=WxH), or None."""
+    m = re.search(r'\bcur=(\d+)x(\d+)', sh('dumpsys', 'window', 'displays'))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def controls_layout(line: str, labels: list[str], density: int, pid: str | None = None,
+                    display: tuple[int, int] | None = None) -> dict:
+    """Pure, from the app's controls line (pid=..|disp=WxH|win=[x0,y0][x1,y1]|<label>=[x0,y0][x1,y1][clipped][,dp=N]
+    [,short]|...). Fails a line from another process or another display size/rotation ("stale controls line": the
+    app logs only on change), a label shown twice (labels are the keys), and, for every control the state line
+    names: under 48 dp, outside the window, overlapping another, a label cut off, or label text under
+    LABEL_FLOOR_DP (lead: never smaller than the 13 sp default)."""
     win = None
-    boxes, clipped = {}, set()
+    head: dict[str, str] = {}
+    boxes, clipped, sizes, short, seen = {}, set(), {}, set(), []
     for part in line.split('|'):
         k, _, v = part.partition('=')
+        if k in ('pid', 'disp'):
+            head[k] = v
+            continue
         m = CONTROL_BOX.match(v)
         if not m:
             continue
         box = tuple(map(int, m.groups()[:4]))
         if k == 'win':
             win = box
-        elif k in labels and k not in boxes:
+            continue
+        seen.append(k)
+        if k in labels and k not in boxes:
             boxes[k] = box
             if m.group(5):
                 clipped.add(k)
-    bad = [] if line else ['no controls line from the screen']
+            if m.group(6):
+                sizes[k] = float(m.group(6))
+            if m.group(7):
+                short.add(k)
+    if not line:
+        return dict(boxes={}, problems=['no controls line from the screen'])
+    bad = []
+    if pid and head.get('pid') != str(pid).strip():
+        bad.append(f"stale controls line (pid {head.get('pid')} is not the app's {pid})")
+    if display and head.get('disp') != f'{display[0]}x{display[1]}':
+        bad.append(f"stale controls line (display {head.get('disp')} is not {display[0]}x{display[1]})")
+    for d in sorted({x for x in seen if seen.count(x) > 1}):
+        bad.append(f'label {d!r} is shown on more than one control')
     min_px = 48 * density / 160
     for label in labels:
         if label not in boxes:
@@ -683,12 +710,14 @@ def controls_layout(line: str, labels: list[str], density: int) -> dict:
             bad.append(f'control {label!r} is outside the window')
         if label in clipped:
             bad.append(f'label {label!r} is cut off')
+        if label in sizes and sizes[label] < LABEL_FLOOR_DP - 0.05:
+            bad.append(f'label {label!r} is {sizes[label]} dp, under {LABEL_FLOOR_DP:g} dp')
     items = list(boxes.items())
     for i, (a, (ax0, ay0, ax1, ay1)) in enumerate(items):
         for b, (bx0, by0, bx1, by1) in items[i + 1:]:
             if min(ax1, bx1) > max(ax0, bx0) and min(ay1, by1) > max(ay0, by0):
                 bad.append(f'controls {a!r} and {b!r} overlap')
-    return dict(boxes={k: list(v) for k, v in boxes.items()}, problems=bad)
+    return dict(boxes={k: list(v) for k, v in boxes.items()}, label_dp=sizes, short=sorted(short), problems=bad)
 
 
 def device_density(sh) -> int:
@@ -979,10 +1008,14 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             if labels:
                 try:
                     log = device.raw('shell', 'logcat', '-d', '-s', 'LiveScreen:I', timeout=30).stdout.decode('utf-8', 'replace')
-                    lay = controls_layout(controls_line(log), labels, device_density(sh))
+                    pid_now = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
+                    lay = controls_layout(controls_line(log), labels, device_density(sh), pid=pid_now, display=display_size(sh))
                 except Exception as exc:  # noqa: BLE001 - recorded as a failure: an unchecked layout is not a pass
                     lay = dict(boxes={}, problems=[f'layout check {type(exc).__name__}'])
                 state['controls'] = lay['boxes']
+                state['label_dp'] = lay.get('label_dp', {})
+                if lay.get('short'):
+                    state['short_labels'] = lay['short']
                 if ui_tree(raw):
                     lay['problems'] += spoken_controls(ui_tree(raw), labels)
                 if lay['problems']:

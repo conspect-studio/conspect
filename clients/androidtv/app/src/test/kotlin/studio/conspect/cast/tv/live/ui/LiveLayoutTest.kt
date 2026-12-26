@@ -110,6 +110,22 @@ class LiveLayoutTest {
         org.junit.Assert.assertFalse(LiveLayout.labelPlan("Hold to stop live", 20f, 10f, 30f, 9f, 2, 1.17f, measure).fits)
     }
 
+    /** Lead: never under the 13 dp floor. At font 2.0 on a 1080x2400 phone in landscape (panel ~384 dp, three
+     *  columns: cells ~122 dp, rows ~150 dp), every label fits at the floor, in full or in its short form. */
+    @Test fun atFontTwoEveryLabelFitsAtTheFloorInFullOrShort() {
+        val d = 2.625f
+        val measure = { t: String, px: Float -> t.length * px * 0.58f }   // bold sans, a little wide
+        val p = LiveLayout.sidePlan(availHdp = 260, panelWdp = 368, n = 5, labelLineDp = 36)
+        val room = (p.cellWdp - 10) * d
+        val floor = LiveLayout.LABEL_FLOOR_DP * d
+        for (label in listOf("ISO needs the camera", "Record ISO", "Mic muted", "Hold to stop live", "Return off", "No return", "Switch")) {
+            val full = LiveLayout.labelPlan(label, room, p.labelHdp * d, 26f * d, floor, 2, 1.17f, measure)
+            val ok = full.fits || LiveLayout.shortLabel(label)?.let { LiveLayout.labelPlan(it, room, p.labelHdp * d, 26f * d, floor, 2, 1.17f, measure).fits } == true
+            assertTrue("'$label' at the floor in $p", ok)
+            assertTrue(full.px >= floor)
+        }
+    }
+
     @Test fun aTallSidePanelKeepsOneColumn() {
         val p = LiveLayout.sidePlan(availHdp = 600, panelWdp = 300, n = 5)
         assertEquals(1, p.cols); assertEquals(5, p.rows)

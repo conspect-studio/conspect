@@ -948,6 +948,28 @@ class ControlsLayoutTest(unittest.TestCase):
         self.assertIn("'Switch' is outside the window", txt)
         self.assertIn("label 'Mic on' is cut off", txt)
 
+    def test_a_line_from_another_process_or_rotation_is_stale(self):
+        boxes = [(l, (100 + i * 300, 900, 268 + i * 300, 1068)) for i, l in enumerate(self.LABELS)]
+        line = 'pid=111|disp=2400x1080|' + self.line(boxes)
+        self.assertEqual([], mp.controls_layout(line, self.LABELS, 420, pid='111', display=(2400, 1080))['problems'])
+        txt = ' | '.join(mp.controls_layout(line, self.LABELS, 420, pid='222', display=(1080, 2400))['problems'])
+        self.assertIn('stale controls line (pid 111', txt)
+        self.assertIn('stale controls line (display 2400x1080 is not 1080x2400)', txt)
+
+    def test_a_label_on_two_controls_fails(self):
+        boxes = [(l, (100 + i * 300, 900, 268 + i * 300, 1068)) for i, l in enumerate(self.LABELS)]
+        line = self.line(boxes + [('Switch', (1700, 900, 1868, 1068))])
+        self.assertIn("label 'Switch' is shown on more than one control", mp.controls_layout(line, self.LABELS, 420)['problems'])
+
+    def test_label_text_under_the_floor_fails(self):
+        # Lead: never under the 13 sp default (in dp, as drawn); a short form is reported, not failed.
+        boxes = [(l, (100 + i * 300, 900, 268 + i * 300, 1068)) for i, l in enumerate(self.LABELS)]
+        line = self.line(boxes).replace("Record ISO=[100,900][268,1068]", "Record ISO=[100,900][268,1068],dp=9.8") \
+            .replace("Switch=[1300,900][1468,1068]", "Switch=[1300,900][1468,1068],dp=26.0,short")
+        r = mp.controls_layout(line, self.LABELS, 420)
+        self.assertEqual(["label 'Record ISO' is 9.8 dp, under 13 dp"], r['problems'])
+        self.assertEqual(['Switch'], r['short'])
+
     def test_no_line_fails(self):
         self.assertIn('no controls line from the screen', mp.controls_layout('', self.LABELS, 420)['problems'])
 
