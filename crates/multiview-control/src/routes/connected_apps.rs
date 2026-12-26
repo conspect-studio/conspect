@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::auth::{Action, Principal};
 use crate::error::{ControlError, ControlResult};
 use crate::oauth::http::{audit_ended, retry_after, Site, APP_KIND, STORAGE_RETRY};
-use crate::oauth::table::{Access, Grant, ABSOLUTE_TTL};
+use crate::oauth::table::{Access, Client, Grant, ABSOLUTE_TTL};
 use crate::oauth::GrantId;
 use crate::problem::Problem;
 use crate::state::AppState;
@@ -21,12 +21,18 @@ use crate::state::AppState;
 pub struct ConnectedApp {
     /// Its id. Audit entries name the app as `oauth:<id>`.
     pub id: String,
-    /// The app's client id: the web address of its description.
+    /// The app's client id: the web address of its description, or the id of a
+    /// registered app.
     pub client_id: String,
-    /// The host of that address. This is the verified identity.
+    /// The host of that address, which is the verified identity. For a
+    /// registered app: the host its sign-in returned to, which nothing verified.
     pub client_host: String,
-    /// The name the app claims. Any app can claim any name.
+    /// The name the app claims; any app can claim any name. For a registered
+    /// app: the name an administrator gave it.
     pub claimed_name: String,
+    /// Only for a registered app: its client id in `/api/v1/registered-apps`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registered_app_id: Option<String>,
     /// What the operator allowed. The app never exceeds its key's current role.
     pub access: Access,
     /// The Conspect key the operator signed in with.
@@ -54,11 +60,17 @@ pub struct ConnectedApps {
 
 impl From<Grant> for ConnectedApp {
     fn from(grant: Grant) -> Self {
+        let registered_app_id = grant.client.app().map(|id| id.to_string());
+        let (client_id, client_host, claimed_name) = match grant.client {
+            Client::Document(app) => (app.id, app.host, app.name),
+            Client::Registered(app) => (app.id.to_string(), app.return_host, app.name),
+        };
         Self {
             id: grant.id.to_string(),
-            client_id: grant.client.id,
-            client_host: grant.client.host,
-            claimed_name: grant.client.name,
+            client_id,
+            client_host,
+            claimed_name,
+            registered_app_id,
             access: grant.access,
             parent_key_id: grant.parent_key_id,
             connected_at: grant.created_at,
@@ -69,7 +81,7 @@ impl From<Grant> for ConnectedApp {
 }
 
 /// The list names every key and app, so a scoped principal gets none of it.
-fn authorize(principal: &Principal) -> ControlResult<()> {
+pub(super) fn authorize(principal: &Principal) -> ControlResult<()> {
     principal.role.require(Action::Administer)?;
     if principal.is_global() {
         Ok(())
