@@ -145,6 +145,9 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
  * A failure (disconnect, error, gate taken) goes to `failed`, and the rig restarts this source only.
  */
 internal class CameraVideoSource(private val context: Context, private val cameraId: String) : VideoSource {
+    /** What limits the frame rate (lead, run 51873903508: 10 fps at the receiver): every 5 s, frames delivered by the
+     *  camera, taken by the encoder, the slowest hand-off (copy + queue) and the camera's own frame spacing. */
+    private val rate = CameraRate { line -> android.util.Log.i("LiveCamera", line) }
     private val facts by lazy {
         runCatching { context.getSystemService(CameraManager::class.java).getCameraCharacteristics(cameraId) }.getOrNull()
     }
@@ -180,7 +183,9 @@ internal class CameraVideoSource(private val context: Context, private val camer
         val r = ImageReader.newInstance(cw, ch, ImageFormat.YUV_420_888, 3); reader = r
         r.setOnImageAvailableListener({ rd ->
             val img = runCatching { rd.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-            try { if (active.get()) encoder.offer(img) { active.get() } } finally { img.close() }
+            val t0 = System.nanoTime()
+            val took = try { active.get() && encoder.offer(img) { active.get() } } finally { img.close() }
+            rate.frame(took, System.nanoTime() - t0, img.timestamp)
         }, h)
         val fail = { e: Exception ->
             // The reason in logcat (no URLs or tokens here): the CI per-leg logcat is the only place a camera fault shows.
@@ -344,4 +349,26 @@ internal fun captureSize(listed: List<Pair<Int, Int>>, w: Int, h: Int): Pair<Int
     val big = listed.filter { (a, b) -> a >= w && b >= h }.sortedBy { (a, b) -> a.toLong() * b }
     return big.firstOrNull { (a, b) -> a.toLong() * h == b.toLong() * w } ?: big.firstOrNull()
         ?: listed.maxBy { (a, b) -> a.toLong() * b }
+}
+
+/** Pure counter behind the "LiveCamera rate" line; [log] gets one line per [periodNs] of camera time. */
+internal class CameraRate(private val periodNs: Long = 5_000_000_000L, private val log: (String) -> Unit) {
+    private var since = Long.MIN_VALUE
+    private var arrived = 0; private var taken = 0
+    private var maxHandNs = 0L; private var lastTs = Long.MIN_VALUE; private var maxGapNs = 0L
+
+    fun frame(took: Boolean, handNs: Long, timestampNs: Long) {
+        if (since == Long.MIN_VALUE) since = timestampNs
+        arrived++; if (took) taken++
+        maxHandNs = maxOf(maxHandNs, handNs)
+        if (lastTs != Long.MIN_VALUE) maxGapNs = maxOf(maxGapNs, timestampNs - lastTs)
+        lastTs = timestampNs
+        val span = timestampNs - since
+        if (span >= periodNs) {
+            log("rate camera_fps=${"%.1f".format(java.util.Locale.ROOT, arrived * 1e9 / span)} " +
+                "taken_fps=${"%.1f".format(java.util.Locale.ROOT, taken * 1e9 / span)} hand_max_ms=${maxHandNs / 1_000_000} " +
+                "camera_gap_max_ms=${maxGapNs / 1_000_000}")
+            since = timestampNs; arrived = 0; taken = 0; maxHandNs = 0; maxGapNs = 0
+        }
+    }
 }
