@@ -477,7 +477,7 @@ class LiveActivity : Activity() {
             returnOn = r?.intent?.returnOn ?: returnOn, readiness = rows, ended = if (r == null) ended else null,
             fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
             sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown",
-            cameraStopped = flow?.camera, micStopped = flow?.mic)
+            cameraStopped = flow?.camera, micStopped = flow?.mic, returnAvailable = if (r != null) rig?.returnAvailable else null)
     }
 
     private fun render() {
@@ -564,10 +564,12 @@ class LiveActivity : Activity() {
             val availH = if (slots.height > 0) (slots.height / density).toInt()
                 else resources.configuration.screenHeightDp - 140
             val plan = LiveLayout.sidePlan(availH, sideWidthDp() - 16, s.buttons.size)
-            val sizes = LiveLayout.SlotSizes(plan.boxDp, plan.boxDp)
+            // Two columns: the label goes under its control (a beside label would get ~20 dp and be unreadable).
+            val box = if (plan.cols == 2) (plan.rowDp - 40).coerceIn(LiveLayout.MIN_TARGET_DP, plan.boxDp) else plan.boxDp
+            val sizes = LiveLayout.SlotSizes(box, box)
             for (row in LiveLayout.sideRows(s.buttons.size, plan.cols)) {
                 val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                for (i in row) line.addView(slot(s.buttons[i], sizes, plan.cellWdp), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                for (i in row) line.addView(slot(s.buttons[i], sizes, plan.cellWdp, beside = plan.cols == 1), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 if (row.size < plan.cols) line.addView(View(this), LinearLayout.LayoutParams(0, 1, (plan.cols - row.size).toFloat()))
                 slots.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             }
@@ -613,10 +615,11 @@ class LiveActivity : Activity() {
      * label inside under the arrow. States: enabled (outlined), active (ring brighter), disabled (dim, says why in the
      * label), pressed (a ripple-like fill), amber (muted / in call).
      */
-    private fun slot(b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int): View {
+    /** [beside]: the label stands beside the control (one landscape column); otherwise under it. */
+    private fun slot(b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int, beside: Boolean = side): View {
         val cell = LinearLayout(this).apply {
-            orientation = if (side) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = if (side) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
+            orientation = if (beside) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = if (beside) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
         }
         val size = dp(if (b.primary) sizes.primary else sizes.control)
         val ink = when { !b.enabled -> DIM; b.amber -> AMBER; else -> WHITE }
@@ -653,22 +656,22 @@ class LiveActivity : Activity() {
         val box = FrameLayout(this)
         box.addView(control, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
         val boxSide = dp(maxOf(sizes.primary, sizes.control))
-        cell.addView(box, if (side) LinearLayout.LayoutParams(boxSide, boxSide).apply { marginStart = dp(2) } else LinearLayout.LayoutParams(MATCH_PARENT, boxSide))
+        cell.addView(box, if (beside) LinearLayout.LayoutParams(boxSide, boxSide).apply { marginStart = dp(2) } else LinearLayout.LayoutParams(MATCH_PARENT, boxSide))
         // Labels under every control (the hold cue under both stops, at all times); Go live has it inside.
         // The label wraps between words only (lead: "Rec/ord/ISO" at font scale 2.0): shrunk until each word fits.
         if (!b.primary || b.hold) cell.addView(label(13f, ink, true).apply {
-            text = b.label; gravity = if (side) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
+            text = b.label; gravity = if (beside) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             // Kept inside its own slot with a gap to the next (lead: "Mic on" ran into "to stop" at font 2.0): the
             // whole label must fit [room] in at most 3 lines, words unbroken, so no line can spill into a neighbour.
-            val room = dp(if (side) slotDp - maxOf(sizes.primary, sizes.control) - 8 else slotDp - 10).toFloat()
+            val room = dp(if (beside) slotDp - maxOf(sizes.primary, sizes.control) - 8 else slotDp - 10).toFloat()
             val probe = android.graphics.Paint(paint)
             val px = LiveLayout.labelFitSize(b.label, room, textSize, textSize * 0.5f, maxLines = 3) { w, sz -> probe.textSize = sz; probe.measureText(w) }
             setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
             maxLines = 3
-            if (!side) setPadding(dp(3), 0, dp(3), 0)
-        }, (if (side) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) }
-            else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply { if (!side) topMargin = dp(6) })
+            if (!beside) setPadding(dp(3), 0, dp(3), 0)
+        }, (if (beside) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) }
+            else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply { if (!beside) topMargin = dp(6) })
         return cell
     }
 

@@ -45,6 +45,8 @@ internal data class ScreenFacts(
      */
     val cameraStopped: String? = null,
     val micStopped: String? = null,
+    /** This broadcast has a return to play (the rig has a return output); null before live (not known yet). */
+    val returnAvailable: Boolean? = null,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -155,7 +157,9 @@ internal object LiveScreenModel {
                 LivePhase.CONNECTING -> Button(Slot.GOING_LIVE, "Going live", enabled = false, icon = Icon.SPINNER, primary = true)
                 else -> Button(Slot.STOP_LIVE, "Hold to stop live", hold = true, icon = Icon.STOP, primary = true)
             },
-            Button(Slot.RETURN, if (f.returnOn) "Return on" else "Return off", icon = Icon.HEADPHONES, active = f.returnOn),
+            // Lead (run 51904479070): "Return off" while live hid that this broadcast has no return at all.
+            if (f.returnAvailable == false) Button(Slot.RETURN, "No return", enabled = false, icon = Icon.HEADPHONES)
+            else Button(Slot.RETURN, if (f.returnOn) "Return on" else "Return off", icon = Icon.HEADPHONES, active = f.returnOn),
             Button(Slot.SWITCH, "Switch", enabled = cameraOk && (!live || f.camera), icon = Icon.SWITCH),
         )
         val idle = f.phase == LivePhase.IDLE

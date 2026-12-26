@@ -61,6 +61,19 @@ class LiveScreenModelTest {
         assertFalse(stopped.buttons.first { it.slot == Slot.SWITCH }.enabled)
     }
 
+    /** Lead (run 51904479070): "Return on" before live, "Return off" while sending. The run's lab broadcast has no
+     *  return (LiveLab starts with returnOn=false and no return output): say so, never "off". */
+    @Test fun aBroadcastWithoutAReturnSaysNoReturnNotOff() {
+        val f = ScreenFacts(LivePhase.SENDING, camera = true, micWanted = true, muted = false, inCall = false, iso = false,
+            returnOn = false, readiness = emptyList(), ended = null, returnAvailable = false)
+        val b = LiveScreenModel.screen(f).buttons.first { it.slot == Slot.RETURN }
+        assertEquals("No return", b.label); assertFalse(b.enabled)
+        val on = LiveScreenModel.screen(f.copy(returnAvailable = true, returnOn = true)).buttons.first { it.slot == Slot.RETURN }
+        assertEquals("Return on", on.label); assertTrue(on.enabled)
+        val idle = LiveScreenModel.screen(f.copy(phase = LivePhase.IDLE, returnAvailable = null, returnOn = true)).buttons.first { it.slot == Slot.RETURN }
+        assertEquals("Return on", idle.label)
+    }
+
     @Test fun theChipFollowsWhatEachMediumReallySends() {
         val sending = idle.copy(phase = LivePhase.SENDING)
         val camDead = LiveScreenModel.screen(sending.copy(cameraStopped = "Camera could not start"))
