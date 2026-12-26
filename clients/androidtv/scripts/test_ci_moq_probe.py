@@ -598,6 +598,17 @@ class DeadLinkTest(unittest.TestCase):
         self.assertEqual([True, False], [r['ok'] for r in rows])
         self.assertEqual('Reconnecting', rows[0]['to'])
 
+    def test_a_flip_after_path_restored_belongs_to_the_next_cut(self):
+        # Run 51949868154: path-dead-2 was "left Sending after 33370 ms"; that flip was path-dead-5's.
+        out = '\n'.join([self.view(1000, 'Live', True), self.view(45_400, 'Live', False)])
+        ev = [dict(event='path-dead-2', offset_ms=0, clock_error_ms=10, started_ms=10_000, unix_ms=10_050),
+              dict(event='path-restored-2', offset_ms=0, clock_error_ms=10, started_ms=12_000, unix_ms=12_050),
+              dict(event='path-dead-5', offset_ms=0, clock_error_ms=10, started_ms=44_000, unix_ms=44_050)]
+        rows = mp.state_changes(out, ev)
+        self.assertEqual('never left Sending during the cut (the next flip came after path-restored)', rows[0]['why'])
+        self.assertEqual((None, False), (rows[0]['ms'], rows[0]['ok']))
+        self.assertEqual((1400, True), (rows[1]['ms'], rows[1]['ok']))
+
     def test_a_flip_stamped_just_before_the_host_event_is_immediate_not_the_next_flip(self):
         # Run 51904479070, network-off: device clock slightly behind the host's.
         out = '\n'.join([self.view(493_517, 'Live', True), self.view(520_496, 'Reconnecting', False),

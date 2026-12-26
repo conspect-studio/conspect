@@ -211,6 +211,16 @@ class TimingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 iso.profile(streams, mic)
 
+    def test_the_asked_size_passes_and_only_that_size(self):
+        # Lead, run 51949868154: the 320x180 headroom take was refused as 'unexpected picture profile'.
+        v = dict(codec_type='video', codec_name='h264', width=320, height=180, time_base='1/30')
+        a = dict(codec_type='audio', codec_name='aac', sample_rate='48000', time_base='1/48000')
+        iso.profile([v, a], True, ('320', '180'))
+        with self.assertRaises(ValueError):
+            iso.profile([v, a], True)  # the default is still 1280x720
+        with self.assertRaises(ValueError):
+            iso.profile([dict(v, width=1280, height=720), a], True, ('320', '180'))
+
 
 @unittest.skipUnless(shutil.which('ffprobe') and shutil.which('ffmpeg'), 'requires local FFmpeg tools')
 class ExportTests(unittest.TestCase):

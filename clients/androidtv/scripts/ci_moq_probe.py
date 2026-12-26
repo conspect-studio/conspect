@@ -492,7 +492,7 @@ def state_changes(output: str, events: list[dict]) -> list[dict]:
     fault, never a pass)."""
     views = [(int(m.group(1)), m.group(2), m.group(3) == 'true') for m in VIEW.finditer(output)]
     rows = []
-    for e in events:
+    for i, e in enumerate(events):
         if e['event'] != 'network-off' and not e['event'].startswith('path-dead-'):
             continue
         bad_clock = clock_problem(e)
@@ -506,6 +506,17 @@ def state_changes(output: str, events: list[dict]) -> list[dict]:
         before = [v for v in views if v[0] <= lo]
         was_sending = bool(before) and before[-1][2]
         after = next((v for v in views if v[0] > lo and not v[2]), None)
+        # Lead, run 51949868154: path-dead-2 was "left Sending after 33370 ms", a flip from the NEXT cut. A flip after
+        # this cut's own path-restored is not this cut's: it never left Sending during the cut.
+        nxt = next((x for x in events[i + 1:] if x['event'] == 'path-restored-' + e['event'][len('path-dead-'):]),
+                   None) if e['event'].startswith('path-dead-') else None
+        if after and nxt and 'unix_ms' in nxt and not clock_problem(nxt):
+            end = dev_ms(nxt, 'started_ms' if 'started_ms' in nxt else 'unix_ms') + nxt['clock_error_ms']
+            if after[0] > end:
+                rows.append(dict(event=e['event'], was_sending=was_sending, ms=None, to=None, ok=False,
+                                 offset_ms=e['offset_ms'], clock_error_ms=err,
+                                 why='never left Sending during the cut (the next flip came after path-restored)'))
+                continue
         ms = max(0, after[0] - at) if after else None
         row = dict(event=e['event'], was_sending=was_sending, ms=ms, to=after[1] if after else None,
                    ms_after_applied=max(0, after[0] - dev_ms(e, 'applied_ms')) if after and 'applied_ms' in e else None,
@@ -1531,7 +1542,13 @@ def promise_round(device, fingerprint, receiver, sleep=time.sleep) -> dict:
                 via = tap_notification(sh, INTERRUPTED_TITLE, sleep)
                 steps.setdefault('_via', {})[name] = via
                 if via != 'notification':
-                    sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)
+                    # Run 51949868154 (revoked-late-tap, says {}): the early tap had consumed the alert (auto-cancel;
+                    # no alert is posted again while the camera is off), and the screen logged no state line in the
+                    # step. Likely: the same intent as the task's root (the early tap's) only brought the old task,
+                    # with the early tap's live screen, to the front and delivered nothing. NEW_TASK|CLEAR_TASK
+                    # delivers it to a fresh shell, as the alert's own tap would; what am printed is kept.
+                    am = sh('am', 'start', '-W', '-f', '0x10008000', '-a', RESUME_ACTION, '-n', SHELL, t=60)
+                    steps.setdefault('_am', {})[name] = ' '.join(am.split())[:300]
             r = step(name, tap, wait=6)
             r['activity'] = resumed_activity(sh)
             r['says'] = screen_says(device)
@@ -1750,7 +1767,7 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep, i
         clip = work / f'{leg}.mp4'
         clip.write_bytes(data)
         try:
-            iso = inspect_iso.inspect(clip, True, require_ordered_video=True)
+            iso = inspect_iso.inspect(clip, True, require_ordered_video=True, size=iso_size or '1280x720')
         except ValueError as exc:
             iso = dict(error=str(exc))
         iso['bytes'] = len(data)

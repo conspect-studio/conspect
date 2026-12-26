@@ -98,13 +98,13 @@ class AudioStats:
         return math.ceil((self.last - self.first - self.supplied) * 1_000_000)
 
 
-def profile(streams, mic):
+def profile(streams, mic, size=('1280', '720')):
     video = [s for s in streams if s.get('codec_type') == 'video']
     audio = [s for s in streams if s.get('codec_type') == 'audio']
     if len(streams) != 1 + int(mic) or len(video) != 1 or len(audio) != int(mic):
         raise ValueError('unexpected tracks')
     v = video[0]
-    if v.get('codec_name') != 'h264' or (str(v.get('width')), str(v.get('height'))) != ('1280', '720'):
+    if v.get('codec_name') != 'h264' or (str(v.get('width')), str(v.get('height'))) != size:
         raise ValueError('unexpected picture profile')
     if mic and (audio[0].get('codec_name') != 'aac' or audio[0].get('sample_rate') != '48000'):
         raise ValueError('unexpected audio profile')
@@ -180,7 +180,10 @@ def _picture_runs(source, expected):
     return dict(identical_adjacent_pairs=pairs, longest_identical_run_frames=longest)
 
 
-def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictures=False, require_ordered_video=False):
+def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictures=False, require_ordered_video=False,
+            size='1280x720'):
+    """[size]: the picture size the recording was asked for, WxH (lead, run 51949868154: the 320x180 headroom take
+    was refused as 'unexpected picture profile'). Every other caller records 1280x720."""
     if require_signal and not mic:
         raise ValueError('signal check requires microphone audio')
     if minimum_span is not None and (type(minimum_span) is not int or minimum_span <= 0):
@@ -198,7 +201,7 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
         if len(streams) >= 2:
             raise ValueError('unexpected stream count')
         streams.append(dict(field.split('=', 1) for field in line.split('|') if field))
-    pictures, audio_scale = profile(streams, mic)
+    pictures, audio_scale = profile(streams, mic, tuple(size.split('x', 1)))
     indexed = next(s.get('nb_frames') for s in streams if s['codec_type'] == 'video')
     if indexed not in (None, 'N/A') and not re.fullmatch('[1-9][0-9]*', indexed):
         raise ValueError('invalid video index count')
