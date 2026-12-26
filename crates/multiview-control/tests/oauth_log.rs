@@ -70,6 +70,34 @@ async fn nothing_secret_is_logged_at_any_level() {
     f.refresh(&first.refresh, &[]).await;
     f.send(authorize(&[("resource", None)])).await;
 
+    // A registered app: its secret, right and wrong, in both places.
+    let admin = support::post_json(
+        "/api/v1/registered-apps",
+        support::ADMIN_TOKEN,
+        &serde_json::json!({"app":"home_assistant"}),
+    );
+    let added = f.send(admin).await.json();
+    let (app, secret) = (
+        added["client_id"].as_str().unwrap(),
+        added["client_secret"].as_str().unwrap(),
+    );
+    let mine = [
+        ("client_id", Some(app)),
+        (
+            "redirect_uri",
+            Some("https://my.home-assistant.io/redirect/oauth"),
+        ),
+    ];
+    let id = f.open(&mine).await;
+    let (_, registered) = f.send(submit(&id, &[])).await.sent_to();
+    let wrong = [mine[0], mine[1], ("client_secret", Some("WRONGSECRET"))];
+    f.exchange(&registered["code"], &wrong).await;
+    let right = [mine[0], mine[1], ("client_secret", Some(secret))];
+    let third = Tokens::of(&f.exchange(&registered["code"], &right).await);
+    let path = format!("/api/v1/registered-apps/{app}");
+    f.send(support::delete_if_match(&path, support::ADMIN_TOKEN, None))
+        .await;
+
     let text = captured();
     // The server's own lines for each step, so an empty run cannot pass.
     for line in [
@@ -77,12 +105,21 @@ async fn nothing_secret_is_logged_at_any_level() {
         "MCP sign-in approved",
         "connected app ended",
         "MCP sign-in refused",
+        "MCP sign-in: wrong client secret",
+        "registered app added",
+        "registered app removed",
     ] {
         assert!(text.contains(line), "{line:?} was not captured");
     }
     for secret in [
         "WRONGKEY",
+        "WRONGSECRET",
         "operator-secret",
+        "admin-secret",
+        secret,
+        &registered["code"],
+        &third.access,
+        &third.refresh,
         &id,
         &query["code"],
         &first.access,

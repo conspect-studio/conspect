@@ -63,7 +63,7 @@ impl Fetcher for Documents {
 }
 
 pub(crate) struct Fixture {
-    pub(crate) _temp: tempfile::TempDir,
+    temp_dir: Arc<tempfile::TempDir>,
     pub(crate) dir: PathBuf,
     pub(crate) clock: Arc<TestClock>,
     pub(crate) documents: Arc<Documents>,
@@ -83,7 +83,19 @@ pub(crate) fn fixture_with(customize: impl FnOnce(AppState) -> AppState) -> Fixt
     // The store refuses a symlink anywhere in its path, and on macOS the
     // temporary directory is behind one.
     let dir = std::fs::canonicalize(temp.path()).unwrap().join("oauth");
-    let clock = Arc::new(TestClock(AtomicU64::new(1_800_000_000)));
+    let keys = |pepper| seeded_keys_with(Some(pepper));
+    fixture_at(Arc::new(temp), dir, 1_800_000_000, keys, customize)
+}
+
+/// A server on an existing store directory.
+fn fixture_at(
+    temp: Arc<tempfile::TempDir>,
+    dir: PathBuf,
+    now: u64,
+    keys: impl FnOnce(oauth::MacKey) -> multiview_control::ApiKeyStore,
+    customize: impl FnOnce(AppState) -> AppState,
+) -> Fixture {
+    let clock = Arc::new(TestClock(AtomicU64::new(now)));
     let documents = Arc::new(Documents(Mutex::new(HashMap::from([(
         CLIENT.to_owned(),
         json!({"client_id":CLIENT,"client_name":"Test <b>App</b>",
@@ -92,7 +104,7 @@ pub(crate) fn fixture_with(customize: impl FnOnce(AppState) -> AppState) -> Fixt
         .to_string(),
     )]))));
     let table = oauth::load(&dir).unwrap();
-    let keys = Arc::new(seeded_keys_with(Some(table.pepper().clone())));
+    let keys = Arc::new(keys(table.pepper().clone()));
     let (oauth, _) = OAuth::start(
         dir.clone(),
         table,
@@ -112,7 +124,7 @@ pub(crate) fn fixture_with(customize: impl FnOnce(AppState) -> AppState) -> Fixt
     .with_oauth(oauth.clone());
     let state = customize(state);
     Fixture {
-        _temp: temp,
+        temp_dir: temp,
         dir,
         clock,
         documents,
@@ -254,6 +266,20 @@ impl Tokens {
 }
 
 impl Fixture {
+    /// The server after a restart, with the same keys.
+    pub(crate) fn restart(&self) -> Self {
+        self.restart_with(|pepper| seeded_keys_with(Some(pepper)))
+    }
+
+    /// The server after a restart with these keys.
+    pub(crate) fn restart_with(
+        &self,
+        keys: impl FnOnce(oauth::MacKey) -> multiview_control::ApiKeyStore,
+    ) -> Self {
+        let (temp, dir) = (Arc::clone(&self.temp_dir), self.dir.clone());
+        fixture_at(temp, dir, self.clock.unix(), keys, |state| state)
+    }
+
     /// Send from a new address each time, unless the request names one.
     pub(crate) async fn send(&self, mut request: Request<Body>) -> Answer {
         static NEXT: AtomicU64 = AtomicU64::new(1);
