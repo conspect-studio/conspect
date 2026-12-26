@@ -525,14 +525,16 @@ struct Measured {
 
 async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> Measured {
     use multiview_h3::{EndpointParts, H3Endpoint, H3Limits, WtHandler};
-    const STALL_AT: Duration = Duration::from_secs(2);
+    // Late enough that the cushion gauge (smoothed over 4 s) has settled
+    // since the session joined.
+    const STALL_AT: Duration = Duration::from_secs(6);
     // The black/silent edge (sender time; an IDR: keyint 25).
     // An early phone sends 5 s before the programme starts: its edge and
     // its stall come after that.
     let (mark_us, run, stall_at): (u64, Duration, Duration) = if early {
         (10_000_000, Duration::from_secs(12), Duration::from_secs(8))
     } else {
-        (4_000_000, Duration::from_secs(5), STALL_AT)
+        (8_000_000, Duration::from_secs(9), STALL_AT)
     };
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let fixture = fixture(dir.path(), run.as_secs() + 1).expect("fixture");
@@ -767,7 +769,7 @@ async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> Meas
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
     let run_started = Instant::now();
-    let report = pipeline.run_for(20 * FPS).await.expect("bounded run");
+    let report = pipeline.run_for(24 * FPS).await.expect("bounded run");
     eprintln!("programme ran {:?}", run_started.elapsed());
     let (sent_gap, cushion_ms) = publisher.await.unwrap();
     if let Some(status) = hub.status("phone", &lease.lease_id) {
@@ -851,16 +853,21 @@ async fn real_path(protocol: &'static str, stall: Duration, early: bool) -> Meas
 ///
 /// The heard dropout is the stall as sent minus the cushion held when it
 /// began. A fixed 250 +- 60 ms for the 500 ms row assumed a fixed cushion;
-/// the cushion legitimately varies inside its allowance (below), so both are
-/// measured: the dropout against the measured gap and cushion, and the
-/// cushion against its fixed range.
+/// the cushion varies inside its allowance (below), so both are measured:
+/// the dropout against the measured gap and the engine's cushion gauge, and
+/// the gauge against a fixed range.
 ///
-/// The cushion's range at a lead L: L .. L + 102 ms. The gauge is real
-/// audio written ahead of the bus cursor right after a block: the target L,
-/// plus the block just written (<= 21.3 ms, one AAC frame), plus the
-/// cursor's granularity (one 25 fps bus read, 40 ms: the cursor steps once
-/// per tick), plus one more bus read for a tick running late (the bus
-/// catches up on the next ticks).
+/// Dropout tolerance 52.6 ms: the worst error of (gap - smoothed cushion)
+/// over every phase of the 40 ms bus read and the 21.3 ms block, at leads of
+/// 40/250/1000 ms and stalls of 250/500/1000 ms, is 42.6 ms
+/// (multiview-audio `live_cushion::a_stall_costs_exactly_what_its_phases_predict`,
+/// which holds the exact phase-derived value to 2.5 ms), plus this test's
+/// 10 ms analysis window. The 250 ms row keeps its 40 ms bound (see the
+/// test).
+///
+/// The cushion's range at a lead L: L .. L + 101.3 ms (block 21.3 ms + one
+/// 40 ms bus read + one late tick). The stall starts 6 s after the session
+/// joined, past the gauge's 4 s smoothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stall_through_the_real_path_costs_stall_minus_lead() {
     const LEAD_MS: f64 = 250.0;
@@ -887,16 +894,25 @@ async fn a_stall_through_the_real_path_costs_stall_minus_lead() {
         assert!(short.sent_gap_ms >= 250.0 && long.sent_gap_ms >= 500.0);
         for (row, run) in [(250, &short), (500, &long)] {
             // Heard: what the cushion held at the stall could not cover,
-            // within one audio block (20 ms) and the 10 ms analysis window.
+            // within the phase sweep's worst 42.6 ms and the 10 ms window.
             let expected = (run.sent_gap_ms - run.cushion_ms).max(0.0);
             assert!(
-                (run.dropout_ms - expected).abs() <= 30.0,
+                (run.dropout_ms - expected).abs() <= 52.6,
                 "{protocol}: {row} ms stall: {} ms heard, expected {expected:.0} ms (sent gap {:.0} ms - cushion {} ms)",
                 run.dropout_ms,
                 run.sent_gap_ms,
                 run.cushion_ms
             );
         }
+        // The 250 ms row, unchanged from before: a cushion of at least the
+        // 250 ms lead covers it. Derived: gap - cushion <= sent gap - 250
+        // (<= ~20 ms of scheduling), plus the sweep's 18.8 ms worst at this
+        // lead and stall: under 40 ms.
+        assert!(
+            short.dropout_ms <= 40.0,
+            "{protocol}: 250 ms stall under a 250 ms lead: {} ms heard",
+            short.dropout_ms
+        );
         let (still_placed, short_placed, long_placed) =
             (still.placed_ms, short.placed_ms, long.placed_ms);
         let av = long.av_ms;
