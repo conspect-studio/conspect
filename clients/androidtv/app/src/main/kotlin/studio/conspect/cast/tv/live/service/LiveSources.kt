@@ -167,6 +167,8 @@ internal class CameraVideoSource(private val context: Context, private val camer
     private var reader: ImageReader? = null
     private val token = Any()
     private val active = AtomicBoolean()
+    /** Bumped by each [stop]: a callback of an earlier start (a device closing late) can never fail the current one. */
+    @Volatile private var run = 0
     /** Debug lab stress only: the camera the next [start] opens instead of [cameraId] (front/back switches). The
      *  orientation and clock domain stay [cameraId]'s; the lab's stress checks lifetimes, not the picture. */
     @Volatile private var labOpenId: String? = null
@@ -182,10 +184,11 @@ internal class CameraVideoSource(private val context: Context, private val camer
         if (context.checkSelfPermission(CAMERA) != PERMISSION_GRANTED) { failed(SecurityException("camera")); return }
         if (!cameraGate.acquire(token)) { failed(IllegalStateException("camera busy")); return }
         active.set(true)
+        val myRun = run
         val fail = { e: Exception ->
             // The reason in logcat (no URLs or tokens here): the CI per-leg logcat is the only place a camera fault shows.
             android.util.Log.w("LiveCamera", "camera source failed: ${e.javaClass.simpleName}: ${e.message}")
-            if (active.get()) failed(e)
+            if (active.get() && run == myRun) failed(e)
         }
         val t = HandlerThread("live-camera").apply { start() }; thread = t
         // Fault boundary (lead, run 51890651300): nothing on the camera thread can take the process down.
@@ -281,12 +284,36 @@ internal class CameraVideoSource(private val context: Context, private val camer
         active.set(false)
         LivePreview.unlisten(previewChanged)
         LivePreview.liveCameraOpen = false
-        runCatching { session?.close() }; session = null
-        runCatching { device?.close() }; device = null
-        runCatching { reader?.close() }; reader = null
-        thread?.quitSafely(); thread = null
+        run++
+        // On the camera thread, after any frame callback in progress (lead, run 51959080246): closing the reader closes
+        // its images, and a plane buffer read after that is a native crash no catch can hold.
+        val s = session; val d = device; val r = reader; val t = thread; val h = handler
+        session = null; device = null; reader = null; thread = null; handler = null
+        val closed = java.util.concurrent.CountDownLatch(1)
+        val close = { runCatching { s?.close() }; runCatching { d?.close() }; runCatching { r?.close() }; closed.countDown() }
+        // The rig thread waits (bounded) so the next start opens the camera only after this device is closed: no
+        // eviction of our own device, no "camera in use". Never on the main thread.
+        val here = android.os.Looper.myLooper()
+        val mayWait = here != android.os.Looper.getMainLooper() && here != t?.looper
+        if (h != null && h.post(close)) {
+            if (mayWait && !closed.await(STOP_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS))
+                android.util.Log.w("LiveCamera", "camera close still running after ${STOP_WAIT_MS} ms")
+            t?.quitSafely()
+        } else {
+            // The thread is gone or going: its last callback must be out before the reader closes under it.
+            t?.quitSafely()
+            if (mayWait) t?.join(STOP_WAIT_MS)
+            if (t == null || !t.isAlive) close()
+            else {
+                // Session and device may close from any thread; only the reader's images are read by the callback.
+                runCatching { s?.close() }; runCatching { d?.close() }
+                android.util.Log.w("LiveCamera", "camera thread still busy; reader left open")
+            }
+        }
         cameraGate.release(token)
     }
+
+    private companion object { const val STOP_WAIT_MS = 1_500L }
 }
 
 /**

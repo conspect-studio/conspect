@@ -180,7 +180,14 @@ internal class LiveVideoEncoder(
                     fill: (Array<Image.Plane>) -> Unit): Boolean =
         guard("video-encoder.offer", { e -> if (!released) onError(e) }) { offerFilledUnguarded(timestampNs, active, waitMs, fill) } ?: false
 
+    /** The camera thread writes into the codec's input image; the codec is released only after it has left. */
+    private val inputUsers = UseGate()
+
     private fun offerFilledUnguarded(timestampNs: Long, active: () -> Boolean, waitMs: Long,
+                    fill: (Array<Image.Plane>) -> Unit): Boolean =
+        inputUsers.use(false) { offerFilledInside(timestampNs, active, waitMs, fill) }
+
+    private fun offerFilledInside(timestampNs: Long, active: () -> Boolean, waitMs: Long,
                     fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (released) return false
         offered++
@@ -256,12 +263,18 @@ internal class LiveVideoEncoder(
         }
     }
 
+    /**
+     * Any thread. The codec stops on its own thread once no caller is inside [offerFilled] (the camera thread may be
+     * mid-copy into an input image whose memory the stop unmaps: run 51959080246's native crash).
+     */
     fun release() {
         if (released) return
         released = true
-        handler.post {
-            runCatching { codec.stop() }; runCatching { codec.release() }
-            thread.quitSafely()
+        inputUsers.close {
+            handler.post {
+                runCatching { codec.stop() }; runCatching { codec.release() }
+                thread.quitSafely()
+            }
         }
     }
 }

@@ -174,7 +174,13 @@ internal class RigIsoRecorder(
     fun offerFilled(timestampNs: Long, waitMs: Long = 500L / fps, fill: (Array<Image.Plane>) -> Unit): Boolean =
         guard("iso.offer", ::fail) { offerFilledUnguarded(timestampNs, waitMs, fill) } ?: false
 
-    private fun offerFilledUnguarded(timestampNs: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit): Boolean {
+    /** The camera thread writes into the video codec's input image; the codec stops only after it has left. */
+    private val inputUsers = UseGate()
+
+    private fun offerFilledUnguarded(timestampNs: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit): Boolean =
+        inputUsers.use(false) { offerFilledInside(timestampNs, waitMs, fill) }
+
+    private fun offerFilledInside(timestampNs: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (!accepting || failed) return false
         framesIn++
         val pts = stamp(timestampNs) ?: run { framesDropped++; return false }
@@ -387,7 +393,8 @@ internal class RigIsoRecorder(
         val drained = videoDone.await(timeoutMs, TimeUnit.MILLISECONDS) and audioDone.await(timeoutMs, TimeUnit.MILLISECONDS)
         val stopped = CountDownLatch(1)
         val audioStopped = CountDownLatch(1)
-        handler.post { runCatching { video.stop() }; runCatching { video.release() }; stopped.countDown() }
+        // After the last camera-thread copy has left (no input image is written after the codec's memory goes).
+        inputUsers.close { handler.post { runCatching { video.stop() }; runCatching { video.release() }; stopped.countDown() } }
         audioHandler.post { runCatching { audio?.stop() }; runCatching { audio?.release() }; audioStopped.countDown() }
         stopped.await(timeoutMs, TimeUnit.MILLISECONDS)
         audioStopped.await(timeoutMs, TimeUnit.MILLISECONDS)
