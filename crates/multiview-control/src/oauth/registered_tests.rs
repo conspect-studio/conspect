@@ -143,7 +143,7 @@ fn a_full_file_is_accepted_by_the_store() {
     let key_id = "k".repeat(200);
     keys.set(table.pepper(), &key_id, "secret", Role::Operator);
     let registry = table.registered_mut().unwrap();
-    let host = format!("https://{}.example/", ["a".repeat(60); 4].join("."));
+    let host = format!("https://{}.example/", vec!["a".repeat(60); 4].join("."));
     let mut last = None;
     for _ in 0..MAX_APPS {
         let uris = (0..MAX_APP_REDIRECTS)
