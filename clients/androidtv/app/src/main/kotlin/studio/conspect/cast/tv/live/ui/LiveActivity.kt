@@ -117,8 +117,8 @@ class LiveActivity : Activity() {
     private lateinit var pill: TextView
     private lateinit var readinessChip: TextView
     private lateinit var banner: TextView
-    /** A state note the person put away; shown again once the banner's words change. */
-    private var dismissedNote: String? = null
+    /** The banner kind the person put away ([LiveScreenModel.Dismissal]). */
+    private var dismissal = LiveScreenModel.Dismissal(null)
     private lateinit var micRow: TextView
     private lateinit var meter: MeterView
     private lateinit var studioChip: TextView
@@ -575,10 +575,12 @@ class LiveActivity : Activity() {
         if (f.phase != LivePhase.IDLE && outcomeNote != null) { outcomeNote = null; OutcomeStore(LiveService.outcomeFile(this)).clear() }
         val past = LiveScreenModel.pastNote(awayNote, outcomeNote, f.phase)
         val candidate = s.banner ?: past ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
-        // Lead (run 51983225529): the banner lies over the bottom of the picture, so every note can be put away
-        // with its cross. A state note stays away until its words change (a new state, or new numbers come back).
-        if (dismissedNote != null && candidate != dismissedNote) dismissedNote = null
-        val note = candidate?.takeIf { it != dismissedNote }
+        // Lead (run 51983225529, on 902ba909): the banner lies over the bottom of the picture, so every note can be
+        // put away with its cross, keyed on its kind (Screen.bannerKey): it shows again when that state ends and
+        // starts again, a battery band is crossed, or a refusal names another part.
+        val candidateKey = if (candidate == s.banner) s.bannerKey else candidate
+        dismissal = dismissal.next(candidateKey)
+        val note = candidate?.takeIf { !dismissal.hides(candidateKey) }
         banner.visibility = if (note != null) View.VISIBLE else View.GONE
         val pastNote = s.banner == null && past != null && note == past
         val dismissible = note != null
@@ -587,7 +589,7 @@ class LiveActivity : Activity() {
         banner.setOnClickListener(if (dismissible) View.OnClickListener {
             // The last broadcast's note is news: dismissed for good. A state note: hidden while its words stay.
             if (pastNote) { awayNote = null; outcomeNote = null; ended = null; OutcomeStore(LiveService.outcomeFile(this)).clear() }
-            else dismissedNote = note
+            else dismissal = LiveScreenModel.Dismissal(candidateKey)
             render()
         } else null)
         banner.isClickable = dismissible

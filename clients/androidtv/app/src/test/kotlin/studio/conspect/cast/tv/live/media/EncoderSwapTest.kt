@@ -110,4 +110,18 @@ class EncoderSwapTest {
         now = 200; swap.begin(Enc("c"))
         assertEquals(EncoderSwap.NextStats(0, 0, 0, null), swap.nextStats())
     }
+
+    /** Lead (on 902ba909): the hand-off's repeated asking for a key stops at the hand-off. */
+    @Test fun askingForAKeyStopsOnceTheKeyIsUsableAndAfterTheHandoff() {
+        swap.begin(a)
+        for (i in 0..4) out(a, i, key = i == 0)
+        swap.begin(b)
+        assertTrue(swap.mayAskKey(b)); assertFalse(swap.mayAskKey(a))
+        out(b, 6, key = true)                        // usable: the cut is set, no more asking
+        assertFalse(swap.mayAskKey(b))
+        out(a, 5); out(a, 6)                         // the hand-off completes
+        assertSame(b, swap.current)
+        assertFalse(swap.mayAskKey(b))               // the running encoder is never asked again by the hand-off
+        assertFalse(swap.awaitingKey)
+    }
 }

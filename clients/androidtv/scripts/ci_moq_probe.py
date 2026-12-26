@@ -1803,7 +1803,7 @@ def promise_check(sh, log: str, notifications: str) -> dict:
     live_up = bool(re.search(r'NotificationRecord\([^)]*pkg=' + re.escape(es.APP_ID) + r'[^)]*id=1070\b', notifications))
     captured = bool(re.search(r'rig source video=|LiveCamera\s*: (?:capture |encoder |rate )', log))
     return dict(crash=crash, live_notification=live_up, captured=captured,
-                not_started=(re.search(r'LiveService\s*: (?:not started|resume not started): ([^\r\n]*)', log) or [None, None])[1])
+                not_started=(NOT_STARTED.search(log) or [None, None])[1])
 
 
 def promise_round(device, fingerprint, receiver, sleep=time.sleep) -> dict:
@@ -1944,7 +1944,7 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
                   watchdog_posted_s=after(r'LiveAlert.*posted by=watchdog'),
                   sticky_posted_s=after(r'LiveAlert.*posted by=sticky-restart'),
                   app_start_posted_s=after(r'LiveAlert.*posted by=app-start'),
-                  corrected=bool(re.search(r'LiveAlert.*corrected', log)),
+                  corrected=bool(ALERT_CORRECTED.search(log)),
                   am_lines=[re.sub(r'^\s*\d+\.\d+\s+', '', l)[:200] for l in log.splitlines()
                             if 'ActivityManager' in l and es.APP_ID in l][:12])
     result['source'] = (lambda m: f'{m[1]}+{m[2]}' if m else 'unknown')(re.search(r'rig source video=(\w+) audio=(\w+)', before))
@@ -2010,6 +2010,15 @@ def iso_kill_verdict(recovered: list[dict], iso: dict | None, recorded_s: float)
     return bad
 
 
+# Lead (on 902ba909): patterns that matched in no saved run, because their case has not happened yet. Named here
+# so a unit test holds each against the app's own line (LiveService.kt, ShellActivity.kt, LiveLab.kt,
+# LiveServiceBackgroundTest.kt).
+ALERT_CORRECTED = re.compile(r'LiveAlert\s*: corrected to=')
+NOT_STARTED = re.compile(r'LiveService\s*: (?:not started|resume not started): ([^\r\n]*)')
+NEEDS_REPAIR = re.compile(r'op=recover needs_repair bytes=\d+ path=(no_backup/[A-Za-z0-9_./-]+\.mp4)')
+COMBINED_RAW = re.compile(r'moq_combined_iso_raw=path=([A-Za-z0-9_./-]+\.mp4)')
+
+
 def pull_raw_iso(device, match, logs: Path, name: str):
     """A take that failed the app's check is kept as recorded: copy it into the uploaded logs (lead: upload the raw
     ISO on failure) so the cause can be read from the bytes. Evidence only; never fails the round by itself."""
@@ -2065,7 +2074,7 @@ def iso_kill_round(device, receiver, logs: Path, work: Path, sleep=time.sleep, i
     recovered = [dict(status=m[1], bytes=int(m[2]), path=m[3]) for m in
                  re.finditer(r'op=recover clip status=(\w+) bytes=(\d+) path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log)]
     op('stop')
-    pull_raw_iso(device, re.search(r'op=recover needs_repair bytes=\d+ path=(no_backup/[A-Za-z0-9_./-]+\.mp4)', log), logs,
+    pull_raw_iso(device, NEEDS_REPAIR.search(log), logs,
                  leg + '-raw.mp4')
     iso = None
     if recovered and '..' not in recovered[0]['path']:
@@ -2909,7 +2918,7 @@ def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Pa
             iso_result = dict(error=str(exc), gaps_over_100ms=None)
             iso_result['regressions'] = 'strict decode failed'
         iso_result['bytes'] = len(data)
-    pull_raw_iso(device, re.search(r'moq_combined_iso_raw=path=([A-Za-z0-9_./-]+\.mp4)', out), logs, 'combined-iso-raw.mp4')
+    pull_raw_iso(device, COMBINED_RAW.search(out), logs, 'combined-iso-raw.mp4')
     recv = receiver_seconds(receiver.text())
     rows = event_gaps(recv, [d for d in done if d['event'] == 'network-off'], window_s=60) if recv else None
     v = combined_verdict(out, done, iso_result, rows)

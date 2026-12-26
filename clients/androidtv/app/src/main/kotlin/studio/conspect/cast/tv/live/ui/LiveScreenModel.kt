@@ -102,9 +102,28 @@ internal data class Screen(
     val noPicture: String? = null,
     /** The readiness chip's own words: the single item, or "N to check" (both open the list in one tap). */
     val readinessTitle: String? = null,
+    /**
+     * What a dismissal of [banner] is keyed on (lead, on 902ba909): the KIND for a note whose numbers drift (a slow
+     * camera's fps), so the cross holds until that state ends and starts again; the band for the battery (15, 10, 5,
+     * 1 %: each band shows again); the whole words for everything else (a refusal of another part shows again).
+     */
+    val bannerKey: String? = null,
 )
 
 internal object LiveScreenModel {
+    /** The warning band of a battery line: the lowest of 15, 10, 5, 1 at or above its percent. */
+    fun batteryBand(line: String): Int? = Regex("""Battery (\d+) %""").find(line)?.groupValues?.get(1)?.toIntOrNull()
+        ?.let { pct -> listOf(1, 5, 10, 15).firstOrNull { pct <= it } }
+
+    /**
+     * The banner after the person's cross (pure): hidden while [shownKey] equals [dismissedKey]. A key that went
+     * away (the state ended) clears the dismissal, so the same kind starting again shows again.
+     */
+    data class Dismissal(val key: String?) {
+        fun next(shownKey: String?): Dismissal = if (shownKey != key) Dismissal(null) else this
+        fun hides(shownKey: String?): Boolean = shownKey != null && shownKey == key
+    }
+
     /** #1156: the full frame rate is kept; this phone drops frames even at the lowest size. */
     /** The Switch button's own reason when it is off (its label: a disabled control says why). */
     const val NOT_DURING_ISO = "Switch after ISO"
@@ -230,8 +249,15 @@ internal object LiveScreenModel {
         val title = if (!idle || n2 == 0) null
             else if (n2 == 1) ReadinessList.items(f.readiness).first.firstOrNull()?.let { it.headline ?: "${it.title}: ${it.state}" } ?: "1 to check"
             else "$n2 to check"
+        val bannerKey = when {
+            banner == null -> null
+            banner == f.lowLight -> "slow-camera"
+            banner == f.batteryWarning -> "battery:" + (batteryBand(banner) ?: banner)
+            else -> banner
+        }
         return Screen(chip, if (title != null) readiness else null, banner, buttons, meterInRow = f.fontScale < FOLD_SCALE,
-            micLabel = micLabel, info = info, tally = tally, rec = rec, noPicture = noPicture, readinessTitle = title)
+            micLabel = micLabel, info = info, tally = tally, rec = rec, noPicture = noPicture, readinessTitle = title,
+            bannerKey = bannerKey)
     }
 }
 

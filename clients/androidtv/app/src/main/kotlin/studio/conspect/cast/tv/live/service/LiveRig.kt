@@ -671,7 +671,7 @@ internal class LiveRig(
         second.requestKeyframe()
         val ask = object : Runnable {
             override fun run() {
-                if (swap.next !== second || !swap.awaitingKey) return
+                if (!swap.mayAskKey(second)) return
                 second.requestKeyframe(); h.postDelayed(this, KEY_ASK_MS)
             }
         }

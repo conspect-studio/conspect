@@ -54,6 +54,13 @@ internal class EncoderSwap<E : Any>(
     /** A hand-off is under way and its next encoder has no usable keyframe yet (the rig asks again). */
     val awaitingKey: Boolean get() = synchronized(lock) { next != null && cut == null }
 
+    /**
+     * The rig may ask [e] for a keyframe again (lead, on 902ba909): only while [e] is the next encoder of a hand-off
+     * without a usable key. Once the hand-off is done [e] is current and this is false for good, so the running
+     * encoder never gets extra keyframes from the hand-off's asking.
+     */
+    fun mayAskKey(e: E): Boolean = synchronized(lock) { next === e && cut == null }
+
     /** Hard set (start, stop, failure, AUDIO_ONLY, a codec that cannot run two instances): the others are released. */
     fun set(e: E?) {
         val gone = synchronized(lock) {

@@ -1585,6 +1585,21 @@ class OrientationTest(unittest.TestCase):
         self.assertEqual(['no screen state line'], mp.says_mismatch({}, {}))
 
 
+class UnseenPatternTest(unittest.TestCase):
+    def test_patterns_that_no_run_has_hit_yet_match_the_apps_own_lines(self):
+        # Lines as the app writes them (format strings in LiveService.kt, ShellActivity.kt, LiveLab.kt and
+        # LiveServiceBackgroundTest.kt), with logcat's padded short tags.
+        self.assertTrue(mp.ALERT_CORRECTED.search('  1.0  1 2 I LiveAlert: corrected to=STOPPED_BY_YOU sent=true'))
+        self.assertFalse(mp.ALERT_CORRECTED.search('  1.0  1 2 I LiveAlert: posted by=watchdog'))
+        self.assertEqual('late tap', mp.NOT_STARTED.search('  1.0  1 2 I LiveService: not started: late tap')[1])
+        self.assertEqual('camera permission off',
+                         mp.NOT_STARTED.search('  1.0  1 2 I LiveService: resume not started: camera permission off')[1])
+        self.assertEqual('no_backup/iso-clips/ab12/incomplete.mp4', mp.NEEDS_REPAIR.search(
+            '  1.0  1 2 I LiveLab : op=recover needs_repair bytes=1234 path=no_backup/iso-clips/ab12/incomplete.mp4')[1])
+        self.assertEqual('no_backup/iso-clips/ab12/incomplete.mp4', mp.COMBINED_RAW.search(
+            'INSTRUMENTATION_STATUS: moq_combined_iso_raw=path=no_backup/iso-clips/ab12/incomplete.mp4,bytes=99')[1])
+
+
 class PaddedTagTest(unittest.TestCase):
     def test_lines_with_logcat_s_padded_short_tags_are_read(self):
         # Lead (run 51983225529): the step report was blind because logcat writes 'LiveRig : ' (tag padded to the
