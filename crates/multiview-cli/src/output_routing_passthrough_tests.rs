@@ -425,6 +425,23 @@ fn a_matching_source_moves_onto_p0_after_metering_and_the_encoder_lingers_out() 
     p.assert_one_packet_per_tick(1);
 }
 
+/// #745: the picture bridge of a passthrough output has no fresh gate, so the
+/// lingering encoder it may adopt is composed for as long as it is open.
+#[test]
+fn the_bridge_of_a_passthrough_output_is_composed_while_it_lingers() {
+    let mut p = P0::new(1, 6, Script::default(), true);
+    p.step();
+    p.take_cam(0);
+    p.run_until(200, |p| p.on_p0(0)).expect("on P0");
+    let mut lingered = 0;
+    while !p.x.r.dynamic.is_empty() {
+        assert!(!p.x.r.aux.feeds.load().is_empty(), "composed at {}", p.t);
+        lingered += 1;
+        p.step();
+    }
+    assert!(lingered > LINGER_TICKS / 2, "lingered {lingered}");
+}
+
 /// A key bridging on its slate while an output reads it brings in the
 /// on-demand picture bridge (the encoded source key, charged to the
 /// patching principal); the output returns to P0 not before 30 on-time

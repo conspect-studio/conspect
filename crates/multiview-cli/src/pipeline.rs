@@ -4976,6 +4976,7 @@ impl Pipeline {
         let aux = crate::routing_aux::spawn_routing_aux(crate::routing_aux::AuxInputs {
             cadence: self.encode_cfg.cadence,
             rx: aux_rx,
+            dropped: aux_tx.dropped_counter(),
             feeds: Arc::clone(&feeds),
             stores: Arc::clone(&stores),
             preview_selection: preview_selection.clone(),
@@ -8660,6 +8661,9 @@ struct StreamEgress {
     /// at the full boundary), while the channel itself never buffers more than
     /// `cap`. So a reader must bound it by `cap + 1`, not `cap`.
     peak_occupancy: Arc<AtomicUsize>,
+    /// Bounded run only: counts every tick and packet the consumer has handled, so
+    /// that [`Self::join`] can tell a slow encoder from one that has stopped.
+    progress: Option<Arc<AtomicU64>>,
 }
 
 /// The folded outcome of joining the egress threads: the report lines (in sink
@@ -8717,6 +8721,7 @@ impl StreamEgress {
         routing: ConsumerRouting,
     ) -> (Self, SyncSender<StreamItem>) {
         let in_flight = Arc::new(AtomicI64::new(0));
+        let progress = Arc::new(AtomicU64::new(0));
         let peak_occupancy = Arc::new(AtomicUsize::new(0));
 
         // Opened codec metadata belongs to the selected video key, never the
@@ -8961,6 +8966,7 @@ impl StreamEgress {
             crate::exit_watchdog::outputs_opened();
         }
         let consumer_in_flight = Arc::clone(&in_flight);
+        let consumer_progress = Arc::clone(&progress);
         let fatal = Arc::new(AtomicBool::new(false));
         let consumer_fatal = Arc::clone(&fatal);
         // Keep a guard outside the spawn closure too: a failed thread spawn
@@ -9050,6 +9056,7 @@ impl StreamEgress {
                     #[cfg(feature = "aes67")]
                     aes67_send_handles,
                     &consumer_in_flight,
+                    &consumer_progress,
                     routing,
                 );
                 // The seam's fault fires only when the consumer itself finished
@@ -9103,6 +9110,7 @@ impl StreamEgress {
                 sinks,
                 in_flight,
                 peak_occupancy,
+                progress: matches!(policy, SendPolicy::BlockForExact).then_some(progress),
             },
             hot_tx,
         )
@@ -9143,9 +9151,24 @@ impl StreamEgress {
         // deadline). With a deadline armed, every phase therefore ends at that
         // same instant, so the join never outlives the bound; without one
         // (offline/library runs) each phase keeps its full grace.
-        let deadline = Instant::now() + join_budget();
+        // A bounded run waits for its encoder (ADR-0025), so there the grace starts
+        // again with every tick and packet (#1127). What is queued is bounded, and
+        // so is the wait. An armed exit deadline still holds: `join_budget` is
+        // never past it.
+        let handled = || {
+            self.progress
+                .as_ref()
+                .map_or(0, |count| count.load(Ordering::Acquire))
+        };
+        let mut seen = handled();
+        let mut deadline = Instant::now() + join_budget();
         while !self.consumer.is_finished() && Instant::now() < deadline {
             std::thread::park_timeout(Duration::from_millis(10));
+            let now = handled();
+            if now != seen {
+                seen = now;
+                deadline = Instant::now() + join_budget();
+            }
         }
         if !self.consumer.is_finished() {
             open_guard.keep_open();
@@ -9351,7 +9374,7 @@ fn spawn_failed_sink(reason: String) -> JoinHandle<Result<SinkRunOutcome, Pipeli
 mod egress_fatal_tests {
     use super::{stop_on_egress_failure, PipelineError, StreamEgress, SINK_WEDGE_GRACE};
     use multiview_engine::StopSignal;
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -9370,6 +9393,41 @@ mod egress_fatal_tests {
             sinks: Vec::new(),
             in_flight: Arc::new(AtomicI64::new(0)),
             peak_occupancy: Arc::new(AtomicUsize::new(0)),
+            progress: None,
+        }
+    }
+
+    /// #1127: at the end of a bounded run a slow encoder may take longer than the
+    /// grace as long as it gets on. One that stops is still given up after it.
+    #[test]
+    fn join_waits_for_a_slow_encoder_that_gets_on() {
+        const STEPS: u32 = 10;
+        for (stops, patient) in [(false, true), (true, true), (false, false)] {
+            let handled = Arc::new(AtomicU64::new(0));
+            let count = Arc::clone(&handled);
+            let consumer = std::thread::spawn(move || {
+                for _ in 0..STEPS {
+                    std::thread::sleep(SINK_WEDGE_GRACE / 4);
+                    count.fetch_add(1, Ordering::Release);
+                }
+                if stops {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+                Ok(Vec::new())
+            });
+            let mut egress = egress_with_consumer(consumer, false);
+            egress.progress = patient.then_some(handled);
+            let started = Instant::now();
+            let outcome = egress.join();
+            let took = started.elapsed();
+            let bound = SINK_WEDGE_GRACE / 4 * STEPS;
+            if patient {
+                assert_eq!(outcome.is_ok(), !stops, "{outcome:?}");
+                assert!(took >= bound, "{took:?}");
+                assert!(took < bound + SINK_WEDGE_GRACE * 4, "{took:?}");
+            } else {
+                assert!(outcome.is_err(), "a live run keeps its 2 s: {outcome:?}");
+            }
         }
     }
 
@@ -10973,6 +11031,7 @@ fn consumer_main<D: WindowDelivery>(
     track_inputs: &multiview_framestore::SwapCell<Arc<Vec<String>>>,
     #[cfg(feature = "aes67")] aes67_send_handles: Vec<multiview_output::aes67::Aes67SenderHandle>,
     in_flight: &AtomicI64,
+    progress: &AtomicU64,
     routing: ConsumerRouting,
 ) -> Result<Vec<crate::binding_delivery::BindingStatus>, PipelineError> {
     let ConsumerRouting {
@@ -11305,6 +11364,7 @@ fn consumer_main<D: WindowDelivery>(
     while let Ok(item) = hot_rx.recv() {
         // One frame left the queue.
         in_flight.fetch_sub(1, Ordering::AcqRel);
+        progress.fetch_add(1, Ordering::Release);
         #[cfg(feature = "_chaos-test-seams")]
         chaos_stall.maybe_stall(item.tick_index);
         #[cfg(test)]
@@ -11811,6 +11871,7 @@ fn consumer_main<D: WindowDelivery>(
             reason: e.to_string(),
         })?;
     for event in waiting_events.into_iter().chain(event_rx.iter()) {
+        progress.fetch_add(1, Ordering::Release);
         if let Err(e) = dispatcher.dispatch(event, Instant::now(), &mut delivery) {
             if !e.is_contained() {
                 return Err(PipelineError::Output {

@@ -56,6 +56,10 @@ pub const TAKE_MAILBOX: usize = 64;
 pub const OUTCOME_CAPACITY: usize = 64;
 /// A take whose feed is not fresh is refused after this many ticks (§4.5).
 pub const TAKE_PRIME_DEADLINE_TICKS: u64 = 50;
+/// The oldest routed picture a take accepts (500 ms at 30 fps, like a source's
+/// live hold). An aux thread that needs more than one tick per pass publishes
+/// pictures that are a few ticks old: late, not absent (#745).
+const TAKE_FRESH_LAG_TICKS: u64 = 15;
 /// A live open must deliver within this many ticks of admission (§4.3).
 pub const OPEN_DEADLINE_TICKS: u64 = 90;
 /// At most one forced IDR per this many ticks per encoder (§4.2).
@@ -2005,6 +2009,9 @@ struct BusHealth {
     last_publication: Option<u64>,
     held: u64,
     fallen: bool,
+    /// Nobody shows or takes this feed (only lingering encoders read it), so
+    /// the aux thread does not compose it: its holds are no fault (#745).
+    idle: bool,
 }
 
 /// The per-run router (lives on the bake consumer).
@@ -4355,6 +4362,12 @@ impl OutputRouter {
         self.cfg.gop.saturating_add(3)
     }
 
+    /// The tick and the age of the feed's newest picture.
+    fn slot_age(&self, feed: &FeedKey, tick: u64) -> Option<(u64, u64)> {
+        let frame = self.feeds.get(feed)?.slot.latest.load()?;
+        Some((frame.tick, tick.checked_sub(frame.tick)?))
+    }
+
     fn slot_fresh(&self, feed: &FeedKey, tick: u64) -> bool {
         // A halved aux cadence (§7 back-off) composes every second tick: a
         // picture one tick older is still on time.
@@ -4363,14 +4376,26 @@ impl OutputRouter {
         } else {
             1
         };
-        self.feeds
-            .get(feed)
-            .and_then(|f| f.slot.latest.load())
-            .is_some_and(|frame| frame.tick <= tick && tick - frame.tick <= lag)
+        self.slot_age(feed, tick).is_some_and(|(_, age)| age <= lag)
     }
 
-    fn feed_fresh(&self, feed: &FeedKey, tick: u64, pts: MediaTime) -> bool {
+    /// Whether the feed composes, only late (#745): its picture is of a tick
+    /// since the take began. The last picture of an aux thread that stopped
+    /// never is, however recent. Not for Preview: a late picture there can be
+    /// of the selection before.
+    fn slot_late(&self, feed: &FeedKey, tick: u64, started: u64) -> bool {
+        feed.0 != PictureBus::Preview
+            && self
+                .slot_age(feed, tick)
+                .is_some_and(|(of, age)| of >= started && age <= TAKE_FRESH_LAG_TICKS)
+    }
+
+    fn feed_fresh(&self, feed: &FeedKey, tick: u64, pts: MediaTime, started: u64) -> bool {
         let bus = &feed.0;
+        let composing = || {
+            !self.aux.failed.load(Ordering::Acquire)
+                && (self.slot_fresh(feed, tick) || self.slot_late(feed, tick, started))
+        };
         let source: Option<Arc<str>> = match bus {
             // Program and Clean are always fresh (§4.5): both come from the
             // bake consumer's own Program canvas.
@@ -4381,13 +4406,13 @@ impl OutputRouter {
             // A layout is fresh once its canvas is composing: a dead cell
             // shows its slate, so a layout never waits on one source.
             PictureBus::Layout(_) => {
-                return !self.aux.failed.load(Ordering::Acquire) && self.slot_fresh(feed, tick);
+                return composing();
             }
         };
         let live = source
             .and_then(|id| (self.aux.stores)(&id))
             .is_some_and(|store: Arc<TileStore<Nv12Image>>| store.state_at(pts).is_live());
-        live && !self.aux.failed.load(Ordering::Acquire) && self.slot_fresh(feed, tick)
+        live && composing()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4541,7 +4566,7 @@ impl OutputRouter {
                         continue;
                     }
                     let feed = self.feed_key(index, &bus);
-                    if !self.feed_fresh(&feed, tick, pts) {
+                    if !self.feed_fresh(&feed, tick, pts, started) {
                         if tick.saturating_sub(started) >= TAKE_PRIME_DEADLINE_TICKS {
                             self.refuse_pending(
                                 index,
@@ -4953,7 +4978,7 @@ impl OutputRouter {
                 health.last_publication = published;
             }
             let before = health.held >= DEGRADED_AFTER_TICKS;
-            if fresh || on_time {
+            if fresh || on_time || health.idle {
                 health.held = 0;
                 health.fallen = false;
             } else {
@@ -5093,9 +5118,10 @@ impl OutputRouter {
         }
         wanted.sort_unstable_by_key(feed_order);
         wanted.dedup();
+        let idle_changed = self.sync_idle(&wanted);
         let unchanged = wanted.iter().all(|b| self.feeds.contains_key(b))
             && self.feeds.keys().all(|b| wanted.contains(b));
-        if unchanged {
+        if unchanged && !idle_changed {
             return;
         }
         self.feeds.retain(|b, _| wanted.contains(b));
@@ -5111,7 +5137,7 @@ impl OutputRouter {
         let list: Vec<AuxFeed> = self
             .feeds
             .values()
-            .filter(|f| aux_composed(&f.bus))
+            .filter(|f| self.composing(f))
             .cloned()
             .collect();
         let active = !list.is_empty();
@@ -5119,6 +5145,54 @@ impl OutputRouter {
         self.aux.active.store(active, Ordering::Release);
         self.publish_sizing();
         self.dirty = true;
+    }
+
+    /// Whether the aux thread composes `feed` now.
+    fn composing(&self, feed: &AuxFeed) -> bool {
+        aux_composed(&feed.bus)
+            && !self
+                .health
+                .get(&(feed.bus.clone(), feed.format))
+                .is_some_and(|h| h.idle)
+    }
+
+    /// Mark each aux feed read only by lingering encoders as idle; `true` when
+    /// a mark changed. Its encoder stays open on its last picture and its
+    /// sources stay up, so a take adopts it at +0 encoders after one pass.
+    /// A layout with history goes on: a pause would be a gap in it. So does
+    /// the picture a passthrough output may move back to without a fresh gate.
+    /// A formatted reader needs no exception: it ends with its output's move.
+    fn sync_idle(&mut self, wanted: &[FeedKey]) -> bool {
+        let mut changed = false;
+        for key in wanted.iter().filter(|(bus, _)| aux_composed(bus)) {
+            let on = |bus: &PictureBus, format: Option<AuxFormat>| *bus == key.0 && format == key.1;
+            let used = self
+                .dynamic
+                .iter()
+                .any(|d| d.linger_deadline.is_none() && on(&d.bus, d.format))
+                || self.opens.values().any(|o| on(&o.bus, o.format))
+                || self.outputs.iter().enumerate().any(|(i, o)| {
+                    let taken = o.pending.as_ref().and_then(|p| p.take.bus.as_ref());
+                    taken.is_some_and(|bus| self.feed_key(i, bus) == *key)
+                });
+            let history =
+                |f: &AuxFeed| matches!(&f.bus, PictureBus::Layout(l) if l.has_private_history());
+            let idle = !used && !self.may_bridge(key) && !self.feeds.get(key).is_some_and(history);
+            let health = self.health.entry(key.clone()).or_default();
+            if health.idle == idle {
+                continue;
+            }
+            health.idle = idle;
+            changed = true;
+            if idle {
+                // Empty now, not at the next take: neither the last picture nor
+                // one that a running pass still publishes can count as fresh.
+                if let Some(feed) = self.feeds.get_mut(key) {
+                    feed.slot = Arc::default();
+                }
+            }
+        }
+        changed
     }
 
     pub(crate) fn attach_route_demand(
@@ -5425,7 +5499,7 @@ impl OutputRouter {
         let list: Vec<AuxFeed> = self
             .feeds
             .values()
-            .filter(|f| aux_composed(&f.bus))
+            .filter(|f| self.composing(f))
             .cloned()
             .collect();
         self.aux.feeds.store(Arc::new(list));
