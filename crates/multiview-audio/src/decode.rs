@@ -48,6 +48,8 @@ fn map_ffmpeg_error(source: &multiview_ffmpeg::FfmpegError) -> AudioError {
             | multiview_ffmpeg::FfmpegError::AudioStarved { .. }
     ) {
         AudioError::Stalled(source.to_string())
+    } else if matches!(source, multiview_ffmpeg::FfmpegError::StreamNotFound(_)) {
+        AudioError::NoAudioStream
     } else {
         AudioError::Decode(source.to_string())
     }
