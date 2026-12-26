@@ -584,8 +584,8 @@ class DeadLinkTest(unittest.TestCase):
     def test_state_change_is_timed_from_the_event_start(self):
         out = '\n'.join([self.view(1000, 'Live', True), self.view(11_800, 'Reconnecting', False),
                          self.view(30_000, 'Live', True), self.view(43_500, 'Reconnecting', False)])
-        rows = mp.state_changes(out, [dict(event='path-dead-2', started_ms=10_000, unix_ms=10_050),
-                                      dict(event='network-off', started_ms=40_000, unix_ms=40_100)])
+        rows = mp.state_changes(out, [dict(event='path-dead-2', offset_ms=0, clock_error_ms=30, started_ms=10_000, unix_ms=10_050),
+                                      dict(event='network-off', offset_ms=0, clock_error_ms=30, started_ms=40_000, unix_ms=40_100)])
         self.assertEqual([1800, 3500], [r['ms'] for r in rows])
         self.assertEqual([True, False], [r['ok'] for r in rows])
         self.assertEqual('Reconnecting', rows[0]['to'])
@@ -594,23 +594,23 @@ class DeadLinkTest(unittest.TestCase):
         # Run 51904479070, network-off: device clock slightly behind the host's.
         out = '\n'.join([self.view(493_517, 'Live', True), self.view(520_496, 'Reconnecting', False),
                          self.view(641_268, 'Connecting', False), self.view(643_370, 'Live', True)])
-        r = mp.state_changes(out, [dict(event='network-off', started_ms=520_520, unix_ms=520_568)])[0]
+        r = mp.state_changes(out, [dict(event='network-off', offset_ms=0, clock_error_ms=30, started_ms=520_520, unix_ms=520_568)])[0]
         self.assertEqual((True, 0, 'Reconnecting', True), (r['was_sending'], r['ms'], r['to'], r['ok']))
 
     def test_the_verdict_clock_is_the_command_start_and_the_host_part_is_shown(self):
         # Run 775f24d0 (path-dead-20, 2022 ms): the rule lands between the command's start and its return, so the
         # verdict keeps the stricter start; the time after the command returned is evidence beside it.
         out = '\n'.join([self.view(1_000, 'Live', True), self.view(11_800, 'Reconnecting', False)])
-        r = mp.state_changes(out, [dict(event='path-dead-20', started_ms=9_700, applied_ms=10_000, unix_ms=10_050)])[0]
+        r = mp.state_changes(out, [dict(event='path-dead-20', offset_ms=0, clock_error_ms=30, started_ms=9_700, applied_ms=10_000, unix_ms=10_050)])[0]
         self.assertEqual((2100, 1800, False), (r['ms'], r['ms_after_applied'], r['ok']))
 
     def test_a_flip_well_before_the_event_is_not_credited_to_it(self):
         out = '\n'.join([self.view(1_000, 'Live', True), self.view(9_000, 'Reconnecting', False), self.view(20_000, 'Live', True)])
-        r = mp.state_changes(out, [dict(event='path-dead-5', started_ms=10_000, unix_ms=10_050)])[0]
+        r = mp.state_changes(out, [dict(event='path-dead-5', offset_ms=0, clock_error_ms=30, started_ms=10_000, unix_ms=10_050)])[0]
         self.assertFalse(r['was_sending']); self.assertFalse(r['ok'])
 
     def test_no_state_change_or_not_sending_before_fails(self):
-        rows = mp.state_changes(self.view(1000, 'Connecting', False), [dict(event='network-off', started_ms=5000, unix_ms=5000)])
+        rows = mp.state_changes(self.view(1000, 'Connecting', False), [dict(event='network-off', offset_ms=0, clock_error_ms=30, started_ms=5000, unix_ms=5000)])
         self.assertFalse(rows[0]['ok'])
         self.assertFalse(rows[0]['was_sending'])
 
@@ -658,7 +658,8 @@ class DeadLinkTest(unittest.TestCase):
 
 class CombinedTest(unittest.TestCase):
     """Probe-based combined round: sending, return playing and the ISO through a 15 s cut (lead, #1070)."""
-    EVENTS = [dict(event='network-off', unix_ms=60_000), dict(event='network-on', unix_ms=75_000)]
+    EVENTS = [dict(event='network-off', unix_ms=60_000, offset_ms=0, clock_error_ms=5),
+              dict(event='network-on', unix_ms=75_000, offset_ms=0, clock_error_ms=5)]
     CLEAN = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, audio_coverage_ok=True)
 
     def out(self, back=True):
