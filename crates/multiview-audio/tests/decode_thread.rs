@@ -24,7 +24,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use multiview_audio::decode::AudioFileDecoder;
-use multiview_audio::store::{audio_decode_loop, audio_decode_loop_live, AudioStore};
+use multiview_audio::store::{audio_decode_loop, audio_decode_loop_live, AudioStore, LiveEnd};
 use multiview_audio::{AudioFormat, ChannelLayout};
 
 const FS: u32 = 48_000;
@@ -143,8 +143,9 @@ fn a_live_source_used_only_for_its_sound_sends_its_http_headers() {
     let headers =
         multiview_ffmpeg::HttpHeaders::new(Some("Player/7"), Some("https://ref.example/"));
     let stop = Arc::new(AtomicBool::new(false));
-    // The refused open ends the loop.
-    audio_decode_loop_live(&url, ChannelLayout::Stereo, &store, &stop, &headers);
+    // The refused open ends the loop. It is a fault, not an input without audio.
+    let ended = audio_decode_loop_live(&url, ChannelLayout::Stereo, &store, &stop, &headers);
+    assert_eq!(ended, LiveEnd::Other);
 
     let request = received
         .recv_timeout(std::time::Duration::from_secs(10))
@@ -152,4 +153,27 @@ fn a_live_source_used_only_for_its_sound_sends_its_http_headers() {
     let has = |line: &str| request.lines().any(|l| l.eq_ignore_ascii_case(line));
     assert!(has("User-Agent: Player/7"), "{request}");
     assert!(has("Referer: https://ref.example/"), "{request}");
+}
+
+/// #1135: an input that opens and has no audio stream says so.
+#[test]
+fn an_input_without_an_audio_stream_is_told_apart_from_a_fault() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clip = dir.path().join("silent.ts");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .args([
+            "testsrc=size=64x64:rate=25:duration=1",
+            "-c:v",
+            "mpeg2video",
+        ])
+        .arg(&clip)
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(made.success());
+    let store = AudioStore::new(AudioFormat::new(FS, ChannelLayout::Stereo), 4_096);
+    let stop = Arc::new(AtomicBool::new(false));
+    let headers = multiview_ffmpeg::HttpHeaders::default();
+    let ended = audio_decode_loop_live(&clip, ChannelLayout::Stereo, &store, &stop, &headers);
+    assert_eq!(ended, LiveEnd::NoAudioStream);
 }
