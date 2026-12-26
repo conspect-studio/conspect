@@ -20284,6 +20284,8 @@ fn player_runtime_body(
     let mut active_generation = 0_u64;
     // Pending frame-accurate seek target (decode-and-discard after a seek).
     let mut preroll = SeekPreroll::default();
+    // The decoder stands somewhere else: pictures were shown from memory.
+    let mut decoder_behind = false;
     let mut eof_draining = false;
     let mut eof_drained_frames = 0_u64;
     let mut first = true;
@@ -20448,6 +20450,7 @@ fn player_runtime_body(
                             .demuxer
                             .phase_deadline(crate::player::OpenerConfig::READ_TIMEOUT);
                         if clip.demuxer.seek(micros).is_ok() && clip.decoder.flush().is_ok() {
+                            decoder_behind = false;
                             eof_draining = false;
                             eof_drained_frames = 0;
                             warmup_packets = 0;
@@ -20488,6 +20491,7 @@ fn player_runtime_body(
                             .demuxer
                             .phase_deadline(crate::player::OpenerConfig::READ_TIMEOUT);
                         if clip.demuxer.seek(micros).is_ok() && clip.decoder.flush().is_ok() {
+                            decoder_behind = false;
                             eof_draining = false;
                             eof_drained_frames = 0;
                             warmup_packets = 0;
@@ -20749,11 +20753,20 @@ fn player_runtime_body(
                             *pending_retire = coordinator.retire(old).err();
                             opener.wake();
                         }
-                        if let Some(clip) = current.as_ref() {
+                        if let Some(clip) = current.as_mut() {
                             last = Arc::clone(&clip.first_image);
+                            let first = clip.geometry.in_point();
+                            // The tests with limits are about the seek of a lap, which
+                            // only a clip that is not held has.
+                            #[cfg(test)]
+                            if runtime.preroll_limits.is_some() {
+                                clip.held.refuse();
+                            }
+                            clip.held.keep(&player, handle.eof_policy, first, &last);
                             frame_index = clip.geometry.in_point();
                             // The opener primed exactly the in-point frame.
                             preroll.clear();
+                            decoder_behind = false;
                             eof_draining = false;
                             eof_drained_frames = 0;
                             warmup_packets = 0;
@@ -20889,7 +20902,48 @@ fn player_runtime_body(
             held_target = None;
         }
         let held_seek = held_target.is_some();
-        let action = if current.is_none() {
+        let shown = match current.as_mut() {
+            Some(clip) if !held_seek => {
+                clip.held
+                    .next(&mut player, handle.eof_policy, &mut frame_index)
+            }
+            _ => None,
+        };
+        if decoder_behind && shown.is_none() && player.is_playing_state() {
+            if let Some(clip) = current.as_mut() {
+                decoder_behind = false;
+                let micros = runtime_seek_micros(frame_index, cadence, clip.source_origin_ns);
+                let _seek_budget = clip
+                    .demuxer
+                    .phase_deadline(crate::player::OpenerConfig::READ_TIMEOUT);
+                if clip.demuxer.seek(micros).is_ok() && clip.decoder.flush().is_ok() {
+                    preroll.arm(
+                        frame_index,
+                        preroll_budget(runtime, clip.geometry.out_point()),
+                    );
+                } else {
+                    tracing::warn!(player = %plan.id, frame_index, "player seek failed; held until next load");
+                    player.pause();
+                    let epoch = handle.control_bus.load().clip_epoch.0;
+                    crate::player::publish_status(&runtime.status, |status| {
+                        status.after_seek_failure(epoch, frame_index)
+                    });
+                }
+            }
+        }
+        let action = if let Some(shown) = shown {
+            decoder_behind = true;
+            preroll.clear();
+            eof_draining = false;
+            eof_drained_frames = 0;
+            warmup_packets = 0;
+            warmup_started = None;
+            if let Some((index, image)) = shown.picture {
+                displayed = index;
+                last = image;
+            }
+            shown.action
+        } else if current.is_none() {
             player.on_heartbeat_n(na_n)
         } else if player.is_playing_state() || held_seek {
             if let Some(clip) = current.as_mut() {
@@ -20951,6 +21005,12 @@ fn player_runtime_body(
                                                     ) {
                                                         displayed = index;
                                                         last = Arc::new(image);
+                                                        clip.held.keep(
+                                                            &player,
+                                                            handle.eof_policy,
+                                                            index,
+                                                            &last,
+                                                        );
                                                     }
                                                     PlayerAction::Publish { at }
                                                 }
@@ -21061,6 +21121,12 @@ fn player_runtime_body(
                                                 ) {
                                                     displayed = index;
                                                     last = Arc::new(image);
+                                                    clip.held.keep(
+                                                        &player,
+                                                        handle.eof_policy,
+                                                        index,
+                                                        &last,
+                                                    );
                                                 }
                                                 PlayerAction::Publish { at }
                                             }
@@ -21068,6 +21134,11 @@ fn player_runtime_body(
                                         }
                                     }
                                 }
+                            }
+                            // The end of the clip is the end of the vamp: the exit is due,
+                            // as at a vamp that ends earlier.
+                            Ok(None) if player.exit_armed() => {
+                                player.on_decoded(clip.geometry.vamp_out())
                             }
                             Ok(None) if player.is_playing_state() => {
                                 // All delayed frames drained, now safe to seek a new lap.
@@ -21183,6 +21254,12 @@ fn player_runtime_body(
                                                         ) {
                                                             displayed = index;
                                                             last = Arc::new(image);
+                                                            clip.held.keep(
+                                                                &player,
+                                                                handle.eof_policy,
+                                                                index,
+                                                                &last,
+                                                            );
                                                         }
                                                         PlayerAction::Publish { at }
                                                     }
@@ -36460,6 +36537,97 @@ loop_default = true
             want.extend((13_u32..17).map(|i| spec.luma_of(i)));
         }
         assert_eq!(got, want, "every vamp lap is exactly source frames 13..17");
+        assert!(rig.shutdown().is_none());
+    }
+
+    /// The next `count` published pictures, moving the clock on until they are there.
+    fn next_lumas(rig: &Rig, rx: &Observed, count: usize) -> Vec<u8> {
+        let period = MediaTime::from_tick(1, rig.cadence).as_nanos();
+        let mut now = rig.clock.now_nanos();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut out = Vec::new();
+        while out.len() < count {
+            assert!(Instant::now() < deadline, "hang deadline: got {out:?}");
+            now += period;
+            rig.clock.set(now);
+            while let Ok((_, _, image)) = rx.recv_timeout(Duration::from_millis(5)) {
+                out.push(centre_luma(&image));
+            }
+        }
+        out.truncate(count);
+        out
+    }
+
+    /// #1156: after the first lap nothing of a short loop is read or decoded again. The
+    /// file is emptied to prove it. Every tick has the next picture, over the seam too.
+    #[test]
+    fn a_short_loop_is_decoded_once_and_then_shown_from_memory() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "loop.mov", 10, 7);
+        let (rig, rx) = start_with_clip(ClipSpec::new(&path, LoadThen::Cue));
+        rig.handle.mailbox.submit(TransportVerb::Vamp);
+        let lap: Vec<u8> = (0_u32..40).map(|i| spec.luma_of(i)).collect();
+        assert_eq!(published_lumas(&rig, &rx, lap[0], 45)[..40], lap);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        // Every published picture is the next one, none twice.
+        let shown = next_lumas(&rig, &rx, 130);
+        let start = lap.iter().position(|y| *y == shown[0]).unwrap();
+        let want: Vec<u8> = lap.iter().copied().cycle().skip(start).take(130).collect();
+        assert_eq!(shown, want);
+        assert!(rig.runtime.status.load().fault.is_none());
+        assert!(rig.shutdown().is_none());
+    }
+
+    /// #1156: the decoder takes over again at the right picture when playing leaves the
+    /// part that was shown from memory.
+    #[test]
+    fn leaving_a_held_vamp_goes_on_with_the_exact_next_picture() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "leave.mov", 10, 7);
+        let mut clip = ClipSpec::new(&path, LoadThen::Cue);
+        clip.vamp_in = Some(13);
+        clip.vamp_out = Some(17);
+        let (rig, rx) = start_with_clip(clip);
+        rig.handle.mailbox.submit(TransportVerb::Vamp);
+        let _ = published_lumas(&rig, &rx, spec.luma_of(0), 17 + 12);
+        rig.handle.mailbox.submit(TransportVerb::Play);
+        let mut got = next_lumas(&rig, &rx, 40);
+        got.dedup();
+        let left = got
+            .iter()
+            .position(|y| *y == spec.luma_of(17))
+            .expect("it plays on past the vamp");
+        let want: Vec<u8> = (17_u32..30).map(|i| spec.luma_of(i)).collect();
+        assert_eq!(got[left..left + 13], want);
+        // The vamp may have ended with the last picture that was read above.
+        assert!(got[..left].last().is_none_or(|y| *y == spec.luma_of(16)));
+        assert!(rig.runtime.status.load().fault.is_none());
+        assert!(rig.shutdown().is_none());
+    }
+
+    /// An armed exit is taken at the end of a vamp that ends with the clip.
+    #[test]
+    fn an_armed_exit_is_taken_where_the_clip_ends() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "exit.mov", 10, 0);
+        let mut clip = ClipSpec::new(&path, LoadThen::Cue);
+        clip.vamp_in = Some(35);
+        let (rig, rx) = start_with_clip(clip);
+        rig.handle.mailbox.submit(TransportVerb::Vamp);
+        let _ = published_lumas(&rig, &rx, spec.luma_of(0), 5);
+        rig.handle.mailbox.submit(TransportVerb::ArmExit);
+        let shown = next_lumas(&rig, &rx, 60);
+        let held = &shown[shown.len() - 15..];
+        assert!(held.iter().all(|y| *y == spec.luma_of(39)), "{shown:?}");
+        assert_eq!(rig.runtime.telemetry.sample(1).unwrap().1, 6, "holding");
         assert!(rig.shutdown().is_none());
     }
 
