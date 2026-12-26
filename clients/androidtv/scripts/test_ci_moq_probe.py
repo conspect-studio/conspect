@@ -387,6 +387,44 @@ class LiveScreensTest(unittest.TestCase):
         self.assertTrue(any('op' in a and 'stop' in a for a in calls))
 
 
+class LiveScreensCrashTest(unittest.TestCase):
+    """Lead (run 51890651300): sending, muted and reconnecting were OK under a "keeps stopping" dialog. Any FATAL of
+    ours in the leg fails that shot and every later one."""
+
+    def test_a_fatal_fails_every_later_shot(self):
+        import tempfile
+        state = dict(crashed=False)
+
+        class Dev:
+            def raw(self, *a, timeout=30):
+                text = ''
+                if 'op' in a and 'mute' in a:
+                    state['crashed'] = True  # the camera thread dies around the first mute
+                if a[:2] == ('shell', 'logcat'):
+                    text = 'LiveLab : rig source video=camera audio=mic iso=false\nLiveLab : sent video=5\n'
+                    if state['crashed'] and 'AndroidRuntime:E' in a:
+                        text += ('1.1 E AndroidRuntime: FATAL EXCEPTION: live-camera\n'
+                                 '1.1 E AndroidRuntime: Process: studio.conspect.cast.tv, PID: 6821\n')
+                return subprocess.CompletedProcess(a, 0, text.encode(), b'')
+
+        class Rec:
+            token = 't'
+            def base(self): return 'https://[::1]:1'
+
+        orig = mp.cc.screencap
+        mp.cc.screencap = lambda d: (_ for _ in ()).throw(RuntimeError('no screen'))
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                r = mp.live_screens(Dev(), 'fp', Rec(), Path(d), sleep=lambda s: None)
+        finally:
+            mp.cc.screencap = orig
+        crashed = lambda k: any('crashed earlier' in w for w in r[k].get('why', []))
+        self.assertFalse(crashed('live-sending'))
+        for k in ('live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-font-2'):
+            self.assertEqual('FAILED', r[k]['state'], k)
+            self.assertTrue(crashed(k), k)
+
+
 class DeliveryTest(unittest.TestCase):
     def ticks(self, base, n, v=30, a=47, skip=()):
         return ''.join(f'INSTRUMENTATION_STATUS: moq_bg_tick=t={i},unix_ms={(base + i) * 1000 + 300},video={v},audio={a},leases=1\n'
@@ -647,6 +685,30 @@ class ScreenStateTest(unittest.TestCase):
     def test_a_restarted_process_fails(self):
         r = mp.screen_state(self.sh(self.LIVE, self.LIVE, '5000'), self.LIVE, '4242')
         self.assertEqual(['app pid changed (4242 -> 5000)'], r['why'])
+
+    def test_a_keeps_stopping_dialog_seen_only_in_the_ui_text_fails(self):
+        # Run 51890651300: no crash words in the focus line, the live screen resumed, the same pid; the dialog's text.
+        base = self.sh(self.LIVE, self.LIVE, '4242')
+
+        def run(*a, t=30):
+            if a[0] == 'uiautomator':
+                return '<node text="Conspect keeps stopping" class="android.widget.TextView"/>'
+            return base(*a, t=t)
+        r = mp.screen_state(run, self.LIVE, '4242')
+        self.assertEqual(['crash or ANR dialog has focus'], r['why'])
+
+    def test_the_focus_from_plain_dumpsys_window_is_read(self):
+        def run(*a, t=30):
+            if a == ('dumpsys', 'window'):
+                return '  mCurrentFocus=Window{9 u0 Application Not Responding: studio.conspect.cast.tv}\n'
+            if a[:3] == ('dumpsys', 'activity', 'activities'):
+                return f'  topResumedActivity=ActivityRecord{{2 u0 {self.LIVE} t9}}\n'
+            return '4242' if a[0] == 'pidof' else ''
+        self.assertEqual('FAILED', mp.screen_state(run, self.LIVE, '4242')['state'])
+
+    def test_crash_on_screen_ignores_ordinary_text(self):
+        self.assertFalse(mp.crash_on_screen('mCurrentFocus=Window{1 u0 x/.live.ui.LiveActivity}', '<node text="Sending camera + mic"/>'))
+        self.assertTrue(mp.crash_on_screen('', '<node text="Conspect isn\'t responding"/>'))
 
     def test_screens_failed_collects_states_and_fatal(self):
         bad = mp.screens_failed({'live-preview': dict(state='FAILED', why=['crash or ANR dialog has focus']),

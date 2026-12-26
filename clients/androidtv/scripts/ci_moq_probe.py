@@ -589,18 +589,32 @@ def resumed_activity(sh) -> str:
 def screen_state(sh, expect: str | None, pid_at_launch: str | None) -> dict:
     """Pure over the shell: what is on screen, judged. FAILED when a crash/ANR dialog has focus, the resumed activity
     is not [expect] (when given), or the app's pid changed since launch (a crash restarted it)."""
-    focus = sh('dumpsys', 'window', 'windows')
+    # Run 51890651300: `dumpsys window windows` printed no mCurrentFocus on API 35, so a "keeps stopping" dialog over
+    # the live screen passed. `dumpsys window` carries it; the dialog's own words come from the UI hierarchy.
+    focus = sh('dumpsys', 'window') + '\n' + sh('dumpsys', 'window', 'windows')
     focused = next((l.strip() for l in focus.splitlines() if 'mCurrentFocus' in l), '')
+    try:
+        ui = sh('uiautomator', 'dump', '/dev/tty')
+    except Exception:  # noqa: BLE001 - no hierarchy is no evidence either way; the focus check still runs
+        ui = ''
     resumed = resumed_activity(sh)
     pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
     why = []
-    if CRASH.search(focused) or 'Application Error' in focused or 'Not Responding' in focused:
+    if crash_on_screen(focused, ui):
         why.append('crash or ANR dialog has focus')
     if expect and resumed != expect:
         why.append(f'resumed activity is {resumed or "none"}, not {expect}')
     if pid_at_launch and pid != pid_at_launch:
         why.append(f'app pid changed ({pid_at_launch} -> {pid or "none"})')
     return dict(state='FAILED' if why else 'OK', why=why, resumed=resumed, pid=pid, focus=focused[-160:])
+
+
+def crash_on_screen(focused: str, ui: str) -> bool:
+    """Pure: a crash or ANR dialog is up, from the focused window line or the visible UI text ("keeps stopping",
+    "isn't responding")."""
+    if CRASH.search(focused) or 'Application Error' in focused or 'Not Responding' in focused:
+        return True
+    return bool(re.search(r'text="[^"]*(keeps stopping|isn.t responding|has stopped)', ui, re.I))
 
 
 def away_alert_shown(notifications: str) -> bool:
@@ -783,6 +797,8 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
     shots = {}
     launched = {'pid': None}
 
+    crashed: list[str] = []
+
     def shot(name, expect=LIVE_ACTIVITY, says=None, pid_check=True):
         # Judged before the picture is kept (lead: a crash dialog was reported as a fine screenshot): the live screen
         # must be the resumed activity, with no crash or ANR dialog and the pid it was opened with; and (lead, run
@@ -791,6 +807,16 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
             state = screen_state(sh, expect, launched['pid'] if pid_check else None)
         except Exception as exc:
             state = dict(state='FAILED', why=[f'state check {type(exc).__name__}'])
+        # Lead (run 51890651300): any FATAL of ours earlier in this leg fails this and every later shot, whatever the
+        # screen looks like (a crash dialog covered three screens that were marked OK).
+        try:
+            crashed.extend(f for f in fatal_lines(sh('logcat', '-d', '-b', 'crash', '-b', 'main', 'AndroidRuntime:E', '*:S'))
+                           if f not in crashed)
+        except Exception:  # noqa: BLE001 - the screen checks above still judge
+            pass
+        if crashed:
+            state['state'] = 'FAILED'
+            state.setdefault('why', []).append('the app crashed earlier in this leg: ' + crashed[0][-120:])
         # Lead (run 51873903508): the away alert must never cover the open live screen.
         if expect == LIVE_ACTIVITY and state.get('state') == 'OK':
             try:
