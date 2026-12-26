@@ -11,16 +11,27 @@ import java.util.concurrent.TimeUnit
  * - One render thread per stream. It wakes when its queue has a frame, draws it, and releases it with its read
  *   fence. A thread stuck in [Draw] (an encoder that stops taking input) holds only its own frame; its queue
  *   drops its oldest, and the other streams and ingest go on.
+ * - Pools (lead, on 7b61bfee): an ISO above 1080p gets its own pool of ISO-size slots, and live, a hand-off's next
+ *   live and preview share a pool of live-size slots. Ingest writes each frame once per pool (one more small draw).
+ *   Each pool keeps its own fences: a slot's read fences are its own readers', and each pool's write has its own
+ *   fence, so neither pool ever waits on the other. A pool with no free slot skips that frame for its streams only.
+ * - Each stream's longest single draw is kept ([maxDrawMs]): the encoder's own stall, whatever its queue depth. A
+ *   trial with a queue shorter than the stall it measures still measures the stall (lead's item 5).
  */
-class FanOut(private val queues: FrameQueues) {
-    /** Ingest's GL step: wait on [readFences] (GPU side), write the frame into [slot], and return its write fence. */
-    fun interface Ingest { fun write(slot: Int, readFences: List<Any>): Any? }
+class FanOut(private val pools: Map<String, FrameQueues>) {
+    constructor(queues: FrameQueues) : this(mapOf(MAIN to queues))
+
+    companion object { const val MAIN = "main" }
+
+    /** Ingest's GL step for one pool: wait on [readFences] (GPU side), write the frame into [slot], return its write fence. */
+    fun interface Ingest { fun write(pool: String, slot: Int, readFences: List<Any>): Any? }
 
     /** A stream's GL step on its own thread: draw [e] (waiting on e.written, GPU side), and return the read fence. */
     fun interface Draw { fun draw(e: FrameQueues.Entry): Any? }
 
-    private class Worker(val name: String, val draw: Draw) {
+    private class Worker(val name: String, val pool: FrameQueues, val draw: Draw) {
         val wake = Semaphore(0)
+        @Volatile var maxDrawNs = 0L
         @Volatile var stop = false
         var thread: Thread? = null
     }
@@ -28,16 +39,19 @@ class FanOut(private val queues: FrameQueues) {
     private val workers = java.util.concurrent.ConcurrentHashMap<String, Worker>()
 
     /** Starts a stream and its render thread; false when the pool cannot cover it (the caller keeps the present path). */
-    fun add(name: String, depth: Int, draw: Draw, onThreadEnd: () -> Unit = {}): Boolean {
+    fun add(name: String, depth: Int, draw: Draw, onThreadEnd: () -> Unit = {}, pool: String = MAIN): Boolean {
+        val queues = pools.getValue(pool)
         if (!queues.addStream(name, depth)) return false
-        val w = Worker(name, draw)
+        val w = Worker(name, queues, draw)
         w.thread = Thread({
             try {
                 while (!w.stop) {
                     w.wake.tryAcquire(100, TimeUnit.MILLISECONDS)
                     while (!w.stop) {
                         val e = queues.take(name) ?: break
+                        val t0 = System.nanoTime()
                         val fence = runCatching { w.draw.draw(e) }.getOrNull()
+                        w.maxDrawNs = maxOf(w.maxDrawNs, System.nanoTime() - t0)
                         queues.release(name, e.slot, fence)
                     }
                 }
@@ -57,18 +71,25 @@ class FanOut(private val queues: FrameQueues) {
         val w = workers.remove(name) ?: return
         w.stop = true; w.wake.release()
         if (Thread.currentThread() !== w.thread) w.thread?.join(joinMs)
-        queues.removeStream(name)
+        w.pool.removeStream(name)
     }
 
-    /** One camera frame. Returns false when it was skipped (no free slot), which is counted by [queues]. */
+    /** The longest single draw of [name] so far, in ms: the encoder's stall as its own thread saw it. */
+    fun maxDrawMs(name: String): Long? = workers[name]?.let { it.maxDrawNs / 1_000_000 }
+
+    /** One camera frame, into every pool. Returns false when any pool skipped it (no free slot; counted there). */
     fun frame(frame: Long, sensorNs: Long, ingest: Ingest): Boolean {
-        val a = queues.acquire(frame) ?: return false
-        val written = try { ingest.write(a.slot, a.readFences) } catch (t: Throwable) {
-            queues.abandon(a.slot, a.readFences); return false
+        var all = true
+        for ((name, queues) in pools) {
+            val a = queues.acquire(frame)
+            if (a == null) { all = false; continue }
+            val written = try { ingest.write(name, a.slot, a.readFences) } catch (t: Throwable) {
+                queues.abandon(a.slot, a.readFences); all = false; continue
+            }
+            queues.publish(a.slot, frame, sensorNs, written)
         }
-        queues.publish(a.slot, frame, sensorNs, written)
         for (w in workers.values) w.wake.release()
-        return true
+        return all
     }
 
     fun stopAll() { for (n in workers.keys.toList()) remove(n) }

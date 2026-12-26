@@ -42,16 +42,21 @@ class GlFanOut private constructor(
     private val pbuffer: EGLSurface,
     private val thread: HandlerThread,
     private val handler: Handler,
-    val width: Int,
-    val height: Int,
-    slots: Int,
+    private val spec: List<SlotPool>,
 ) {
-    private val queues = FrameQueues(slots)
-    private val fan = FanOut(queues)
-    private val textures = IntArray(slots)
-    private val fbos = IntArray(slots)
-    /** Each slot's last write fence, deleted when ingest takes the slot again (every reader has waited on it). */
-    private val writeFences = LongArray(slots)
+    private class Pool(val spec: SlotPool) {
+        val queues = FrameQueues(spec.slots)
+        val textures = IntArray(spec.slots)
+        val fbos = IntArray(spec.slots)
+        /** Each slot's last write fence, deleted when ingest takes the slot again (every reader has waited on it). */
+        val writeFences = LongArray(spec.slots)
+    }
+
+    private val pools = spec.associate { it.name to Pool(it) }
+    private val fan = FanOut(pools.mapValues { it.value.queues })
+    /** The camera buffer size: the largest pool's. */
+    val width: Int = spec.maxOf { it.w }
+    val height: Int = spec.maxOf { it.h }
     private var oesTex = 0
     private var ingestProg = 0
     private var surfaceTexture: SurfaceTexture? = null
@@ -67,7 +72,8 @@ class GlFanOut private constructor(
         private const val EGL_RECORDABLE_ANDROID = 0x3142
 
         /** Null when any part of the shared EGL setup fails: the present path stays (correction 7). */
-        fun start(width: Int, height: Int, slots: Int, onError: (String) -> Unit = {}): GlFanOut? {
+        /** The pools of an [IsoPlan] (or one live-size pool without an ISO). */
+        fun start(pools: List<SlotPool>, onError: (String) -> Unit = {}): GlFanOut? {
             val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
             val v = IntArray(2)
             if (display == EGL14.EGL_NO_DISPLAY || !EGL14.eglInitialize(display, v, 0, v, 1)) { onError("no EGL display"); return null }
@@ -86,7 +92,7 @@ class GlFanOut private constructor(
             val pbuffer = EGL14.eglCreatePbufferSurface(display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
             if (pbuffer == EGL14.EGL_NO_SURFACE) { EGL14.eglDestroyContext(display, root); onError("no pbuffer"); return null }
             val thread = HandlerThread("fanout-ingest").apply { start() }
-            val g = GlFanOut(display, config, root, pbuffer, thread, Handler(thread.looper), width, height, slots)
+            val g = GlFanOut(display, config, root, pbuffer, thread, Handler(thread.looper), pools)
             val ok = java.util.concurrent.CountDownLatch(1); var good = false
             g.handler.post { good = runCatching { g.setUp() }.isSuccess; ok.countDown() }
             if (!ok.await(2, java.util.concurrent.TimeUnit.SECONDS) || !good) { g.release(); onError("ingest GL setup failed"); return null }
@@ -148,24 +154,34 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glGenTextures(textures.size, textures, 0)
-        GLES20.glGenFramebuffers(fbos.size, fbos, 0)
-        for (i in textures.indices) {
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[i])
-            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, width, height, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbos[i])
-            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, textures[i], 0)
-            check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) { "fbo" }
-        }
+        for (p in pools.values) allocate(p)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        // Lead: every slot is touched once (cleared) and the GPU waits for it, so the memory is really backed now,
+        // before the take, and a failure shows here rather than later.
+        GLES20.glFinish()
         check(GLES20.glGetError() == GLES20.GL_NO_ERROR) { "slot memory" }
         ingestProg = program(VS, FS_OES)
         val st = SurfaceTexture(oesTex).apply { setDefaultBufferSize(width, height) }
         st.setOnFrameAvailableListener({ ingest() }, handler)
         surfaceTexture = st
         cameraSurface = Surface(st)
+    }
+
+    private fun allocate(p: Pool) {
+        val textures = p.textures; val fbos = p.fbos; val w = p.spec.w; val h = p.spec.h
+        GLES20.glGenTextures(textures.size, textures, 0)
+        GLES20.glGenFramebuffers(fbos.size, fbos, 0)
+        for (i in textures.indices) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[i])
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbos[i])
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, textures[i], 0)
+            check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) { "fbo" }
+            GLES20.glViewport(0, 0, w, h)
+            GLES20.glClearColor(0f, 0f, 0f, 1f); GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        }
     }
 
     /** The camera delivered a frame (on the ingest thread). Never waits on a consumer. */
@@ -175,15 +191,16 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
         st.updateTexImage()
         st.getTransformMatrix(texMatrix)
         val ns = st.timestamp
-        fan.frame(frameNo++, ns, { slot, readFences ->
+        fan.frame(frameNo++, ns, { pool, slot, readFences ->
+            val p = pools.getValue(pool)
             readFences.forEach(::waitOn)                          // correction 1: no rewrite while a reader reads
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbos[slot])
-            GLES20.glViewport(0, 0, width, height)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, p.fbos[slot])
+            GLES20.glViewport(0, 0, p.spec.w, p.spec.h)
             quad(ingestProg, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex, texMatrix)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             readFences.forEach { (it as? Long)?.let(GLES30::glDeleteSync) }
-            if (writeFences[slot] != 0L) GLES30.glDeleteSync(writeFences[slot])
-            fence().also { writeFences[slot] = it }
+            if (p.writeFences[slot] != 0L) GLES30.glDeleteSync(p.writeFences[slot])
+            fence().also { p.writeFences[slot] = it }
         })
     }
 
@@ -192,7 +209,8 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
      * destroyed its EGL surface; only then may the caller release the codec. False when the pool cannot cover it or
      * its EGL surface cannot be made: the caller keeps the present path for it.
      */
-    fun addStream(name: String, depth: Int, surface: Surface, w: Int, h: Int, onReleased: () -> Unit = {}): Boolean {
+    fun addStream(name: String, pool: String, depth: Int, surface: Surface, w: Int, h: Int, onReleased: () -> Unit = {}): Boolean {
+        val textures = pools[pool]?.textures ?: return false
         var ctx: EGLContext = EGL14.EGL_NO_CONTEXT
         var egl: EGLSurface = EGL14.EGL_NO_SURFACE
         var prog = 0
@@ -217,15 +235,16 @@ void main() { c = vec4(texture(tex, uv).rgb, 1.0); }"""
             if (ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, ctx)
             EGL14.eglReleaseThread()
             onReleased()
-        })
+        }, pool = pool)
         return added
     }
 
     /** The preview surface went, or an encoder is being replaced: its thread ends; the others go on. */
     fun removeStream(name: String) = fan.remove(name)
 
-    fun ingestSkips(): Long = queues.ingestSkips()
-    fun counts(name: String): FrameQueues.Counts? = queues.counts(name)
+    fun ingestSkips(pool: String): Long? = pools[pool]?.queues?.ingestSkips()
+    fun counts(name: String): FrameQueues.Counts? = pools.values.firstNotNullOfOrNull { it.queues.counts(name) }
+    fun maxDrawMs(name: String): Long? = fan.maxDrawMs(name)
 
     /** Streams first (each tears down on its own thread), then ingest, then the root context. */
     fun release() {

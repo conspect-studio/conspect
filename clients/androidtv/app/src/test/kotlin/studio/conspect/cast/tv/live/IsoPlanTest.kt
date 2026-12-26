@@ -1,95 +1,87 @@
 package studio.conspect.cast.tv.live
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import studio.conspect.cast.tv.live.media.CameraCaps
 import studio.conspect.cast.tv.live.media.EncoderCaps
-import studio.conspect.cast.tv.live.media.FrameQueues
 import studio.conspect.cast.tv.live.media.IsoPlan
+import studio.conspect.cast.tv.live.media.SlotPool
 
-/** Lead (#1070, GL outline (c), correction 5): the ISO's format and queue depth from the device's capabilities. */
+/** Lead (#1070, GL outline (c), correction 5, notes on 7b61bfee): the ISO's format and pools from the device. */
 class IsoPlanTest {
     private val at30 = 33_333_333L
     private val back = CameraCaps("0", false, mapOf((3840 to 2160) to at30, (1920 to 1080) to at30, (1280 to 720) to at30), true)
-    private val live = Triple(1280, 720, 30)
-    // A phone-class pair of hardware encoders (performance point 4096x2160 at 30 fps, rounded up).
-    private val hevc = EncoderCaps(true, 4, 1_224_000, 4096, 2160, 100_000_000)
-    private val avc = EncoderCaps(false, 8, 1_224_000, 4096, 2160, 60_000_000)
-    private val gb = 1L shl 30
+    private val live = Triple(1920, 1080, 30)
+    // A phone-class pair of hardware encoders (performance point 4096x2160 at 60 fps, rounded).
+    private val hevc = EncoderCaps(true, 4, 2_160_000, 4096, 2160, 100_000_000)
+    private val avc = EncoderCaps(false, 8, 2_160_000, 4096, 2160, 60_000_000)
+    private val mb = 1L shl 20
+    private fun size(p: IsoPlan?) = p?.let { it.format.width to it.format.height }
 
-    @Test fun unmeasuredStallsGetA500msQueueAndTheBudgetDecidesTheSize() {
-        // 500 ms at 30 fps: 15 frames plus the one drawn, depth 16; (16+1) + 3 x (1+1) + 1 = 24 slots.
-        val p = IsoPlan.choose(back, listOf(hevc, avc), live, gpuBudgetBytes = gb)!!
-        assertEquals(16, p.isoDepth); assertEquals(24, p.poolSlots); assertEquals(500, p.coversMs)
-        assertEquals(3840 to 2160, p.format.width to p.format.height)   // 24 x 33 MB = 796 MB fits 1 GB
-        assertEquals(true, p.format.hevc)
-        // With 256 MB, the same depth at 2160p does not fit, but 1080p does (24 x 8.3 MB = 199 MB): deeper beats bigger.
-        val q = IsoPlan.choose(back, listOf(hevc, avc), live, gpuBudgetBytes = 256L shl 20)!!
-        assertEquals(1920 to 1080, q.format.width to q.format.height)
-        assertEquals(16, q.isoDepth)
+    /** Lead's numbers: 2160p RGBA ISO pool plus a 1080p live pool: about 213, 245 and 340 MB at 50, 100, 200 ms. */
+    @Test fun at2160pTheIsoHasItsOwnPoolAndLiveAndPreviewShareALiveSizeOne() {
+        val want = mapOf(50 to (3 to 214L), 100 to (4 to 245L), 200 to (7 to 340L))
+        for ((ms, w) in want) {
+            val p = IsoPlan.choose(back, listOf(hevc), live, 1024 * mb, measuredStallMs = ms)!!
+            assertEquals(3840 to 2160, size(p))
+            assertEquals("depth at $ms ms", w.first, p.isoDepth)
+            assertEquals("MB at $ms ms", w.second, (p.poolBytes + mb / 2) / mb)
+            assertEquals(listOf(SlotPool.ISO to (3840 to 2160), SlotPool.LIVE to (1920 to 1080)), p.pools.map { it.name to (it.w to it.h) })
+            assertEquals(7, p.pools[1].slots)       // live, next live, preview: 2 each, plus 1 written
+        }
     }
 
-    @Test fun aMeasuredStallSetsTheDepthAndNeverBelowTwo() {
-        assertEquals(2, IsoPlan.depthFor(0, 30))
-        assertEquals(4, IsoPlan.depthFor(100, 30))     // 3 frames plus the one being drawn
-        // A measured 100 ms: depth 4, 12 slots; 12 x 33 MB = 398 MB fits 512 MB at 2160p, where 500 ms would not.
-        val p = IsoPlan.choose(back, listOf(hevc), live, gpuBudgetBytes = 512L shl 20, measuredStallMs = 100)!!
-        assertEquals(3840 to 2160, p.format.width to p.format.height)
-        assertEquals(12, p.poolSlots); assertEquals(100, p.coversMs)
-        assertEquals(1920 to 1080, IsoPlan.choose(back, listOf(hevc), live, gpuBudgetBytes = 512L shl 20)!!.let { it.format.width to it.format.height })
+    @Test fun at1080pOnePoolHoldsEverything() {
+        val p = IsoPlan.choose(back, listOf(hevc), live, 400 * mb)!!
+        assertEquals(1920 to 1080, size(p))
+        assertEquals(listOf(SlotPool.MAIN), p.pools.map { it.name })
+        assertEquals(24, p.poolSlots); assertEquals(16, p.isoDepth); assertEquals(500, p.coversMs)
+    }
+
+    @Test fun withoutAMeasurementTheCautiousRuleStaysAndTheTrialMeasures2160p() {
+        assertEquals(1920 to 1080, size(IsoPlan.choose(back, listOf(hevc), live, 512 * mb)))   // 625 MB at 2160p
+        val t = IsoPlan.trial(back, listOf(hevc), live, 512 * mb)!!
+        assertEquals(3840 to 2160, size(t))
+        assertTrue(t.poolBytes <= 512 * mb)
+        assertEquals(12, t.isoDepth)               // (12 + 2) x 31.6 MB + 7 x 7.9 MB = 498 MB; depth 13 would be 530
+        assertEquals(3840 to 2160, size(IsoPlan.choose(back, listOf(hevc), live, 512 * mb, measuredStallMs = 100)))
+        assertEquals(1280 to 720, size(IsoPlan.trial(back, listOf(hevc), live, 64 * mb)))
+        assertNull(IsoPlan.trial(back, listOf(hevc), live, 16 * mb))
+        assertEquals(1920 to 1080, size(IsoPlan.trial(back, listOf(hevc), live, 512 * mb, maxHeight = IsoPlan.IN_DOUBT_MAX_HEIGHT)))
+    }
+
+    @Test fun theBudgetRespectsTheThresholdAndAReserveAndLowMemoryGivesNothing() {
+        assertEquals(1L shl 30, IsoPlan.budgetFrom(6000 * mb, 300 * mb, lowMemory = false))
+        assertEquals(688 * mb, IsoPlan.budgetFrom(1500 * mb, 300 * mb, lowMemory = false))   // 1500 - 300 - 512
+        assertEquals(0L, IsoPlan.budgetFrom(700 * mb, 300 * mb, lowMemory = false))
+        assertEquals(0L, IsoPlan.budgetFrom(6000 * mb, 300 * mb, lowMemory = true))
+        assertTrue(IsoPlan.stillSafe(900 * mb, 300 * mb, false))
+        assertFalse(IsoPlan.stillSafe(700 * mb, 300 * mb, false))
+        assertFalse(IsoPlan.stillSafe(9000 * mb, 300 * mb, true))
+        assertEquals(400 * mb, IsoPlan.afterTrim(800 * mb, 15))
+        assertEquals(600 * mb, IsoPlan.afterTrim(800 * mb, 10))
+        assertEquals(800 * mb, IsoPlan.afterTrim(800 * mb, 5))
     }
 
     @Test fun theEncoderMustCarryTheIsoWithTheLiveAlongside() {
-        val one = hevc.copy(maxInstances = 1)
-        assertNull(one.bitrateFor(3840, 2160, 30, live))
-        // 4K30 needs 240 x 135 x 30 = 972000 blocks/s, live 720p30 108000: 1080000 within 1224000, not within 1000000.
-        assertEquals(100_000_000, hevc.bitrateFor(3840, 2160, 30, live))
-        assertNull(hevc.copy(maxMacroblocksPerSecond = 1_000_000).bitrateFor(3840, 2160, 30, live))
-        // No performance points published: taken on trust (the stored trial decides).
-        assertEquals(100_000_000, hevc.copy(maxMacroblocksPerSecond = 0).bitrateFor(3840, 2160, 30, live))
-        // The fallback is AVC at 2160p when HEVC cannot, at the board rate 60 Mb/s.
-        val p = IsoPlan.choose(back, listOf(hevc.copy(maxInstances = 1), avc), live, gpuBudgetBytes = gb)!!
+        val l720 = Triple(1280, 720, 30)
+        assertNull(hevc.copy(maxInstances = 1).bitrateFor(3840, 2160, 30, l720))
+        // 4K30 needs 240 x 135 x 30 = 972000 blocks/s, live 720p30 108000: 1080000 fits 1224000, not 1000000.
+        assertEquals(100_000_000, hevc.copy(maxMacroblocksPerSecond = 1_224_000).bitrateFor(3840, 2160, 30, l720))
+        assertNull(hevc.copy(maxMacroblocksPerSecond = 1_000_000).bitrateFor(3840, 2160, 30, l720))
+        assertEquals(100_000_000, hevc.copy(maxMacroblocksPerSecond = 0).bitrateFor(3840, 2160, 30, l720))
+        val p = IsoPlan.choose(back, listOf(hevc.copy(maxInstances = 1), avc), live, 1024 * mb, measuredStallMs = 100)!!
         assertEquals(false, p.format.hevc); assertEquals(60_000_000, p.format.videoBps)
     }
 
-    @Test fun aCameraThatCannotGive30fpsAtASizeIsNotOfferedIt() {
-        val slow = back.copy(minFrameNs = back.minFrameNs + ((3840 to 2160) to 66_666_666L))
-        val p = IsoPlan.choose(slow, listOf(hevc), live, gpuBudgetBytes = gb)!!
-        assertEquals(1920 to 1080, p.format.width to p.format.height)
-        assertNull(IsoPlan.choose(back.copy(minFrameNs = emptyMap()), listOf(hevc), live, gpuBudgetBytes = gb))
-        assertEquals(FrameQueues.needed(listOf(1, 1, 1, 16)), IsoPlan.choose(back, listOf(hevc), live, gb)!!.poolSlots)
-    }
-
-    /** Lead: a camera that reports 33 333 334 ns (or up to 1 % more) for 30 fps still gives 30. */
     @Test fun aMinimumFrameDurationJustOverOneThirtiethCounts() {
         val cam = back.copy(minFrameNs = mapOf((3840 to 2160) to 33_333_334L, (1920 to 1080) to 33_666_000L, (1280 to 720) to 33_700_000L))
         assertEquals(setOf(3840 to 2160, 1920 to 1080), cam.sizesAt(30))
-    }
-
-    /**
-     * Lead: without a measurement 2160p never fits, so the trial runs there with the depth that fits, and its
-     * measured stall decides later takes.
-     */
-    @Test fun theTrialRunsAt2160pWithTheDepthThatFitsAndItsMeasurementDecides() {
-        val budget = 512L shl 20
-        assertEquals(1920, IsoPlan.choose(back, listOf(hevc), live, budget)!!.format.width)
-        val t = IsoPlan.trial(back, listOf(hevc), live, budget)!!
-        assertEquals(3840 to 2160, t.format.width to t.format.height)
-        assertEquals(8, t.isoDepth)                    // 512 MB / 33.2 MB = 16 slots; 16 - 7 others - 1 written
-        assertTrue(t.poolBytes <= budget)
-        assertEquals(3840, IsoPlan.choose(back, listOf(hevc), live, budget, measuredStallMs = 100)!!.format.width)
-        assertEquals(1280, IsoPlan.trial(back, listOf(hevc), live, 64L shl 20)!!.format.width)  // 18 x 3.7 MB at 720p
-        assertNull(IsoPlan.trial(back, listOf(hevc), live, 32L shl 20))
-    }
-
-    @Test fun theBudgetIsAShareOfFreeMemoryAndATrimLowersOnlyTheNext() {
-        assertEquals(1L shl 30, IsoPlan.budgetFrom(6L shl 30, lowRam = false))
-        assertEquals(500L shl 20, IsoPlan.budgetFrom(2000L shl 20, lowRam = false))
-        assertEquals(250L shl 20, IsoPlan.budgetFrom(2000L shl 20, lowRam = true))
-        assertEquals(400L shl 20, IsoPlan.afterTrim(800L shl 20, 15))
-        assertEquals(600L shl 20, IsoPlan.afterTrim(800L shl 20, 10))
-        assertEquals(800L shl 20, IsoPlan.afterTrim(800L shl 20, 5))
+        val slow = back.copy(minFrameNs = back.minFrameNs + ((3840 to 2160) to 66_666_666L))
+        assertEquals(1920 to 1080, size(IsoPlan.choose(slow, listOf(hevc), live, 1024 * mb, measuredStallMs = 100)))
+        assertNull(IsoPlan.choose(back.copy(minFrameNs = emptyMap()), listOf(hevc), live, 1024 * mb))
     }
 }
