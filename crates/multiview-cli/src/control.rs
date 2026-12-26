@@ -4010,6 +4010,17 @@ impl CommandDrain {
             Some(slot) => slot.clone_from(source),
             None => self.config.sources.push(source.clone()),
         }
+        // A `moq` lead is policy: the running session follows it live.
+        #[cfg(feature = "moq-output")]
+        if let (Some(lead_ms), Some(ingest)) = (
+            source.kind.moq_lead_ms(),
+            crate::moq_ingest::installed_wiring(),
+        ) {
+            ingest.hub.set_lead(
+                &source.id,
+                std::time::Duration::from_millis(u64::from(lead_ms)),
+            );
+        }
         tracing::debug!(
             source = %source.id,
             "upsert_source: policy/presentation-only edit; the producer keeps running"

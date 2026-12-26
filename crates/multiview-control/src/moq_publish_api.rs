@@ -71,6 +71,15 @@ pub struct MoqPublishStatus {
     /// (`frame_too_large` | `resolution_too_high` | `frame_rate_too_high` |
     /// `decode_error` | `overflow` | `timestamp_jump`).
     pub degraded: Option<&'static str>,
+    /// How far behind real time this source is played, in ms (sound and
+    /// picture): a network dropout up to this long is ridden out unheard.
+    pub lead_ms: u64,
+    /// Audio re-anchors this session (the first anchor included).
+    pub audio_reanchors: u64,
+    /// Audio that arrived behind the programme this session (stalls longer
+    /// than `lead_ms`) and was discarded, in ms. Rising: the link stalls
+    /// longer than the lead (raise it, or fix the link).
+    pub audio_late_discarded_ms: u64,
     /// Once ended without an explicit stop: milliseconds the source stays
     /// reserved for this publisher to redial (`null` otherwise).
     pub reserved_ms: Option<u64>,

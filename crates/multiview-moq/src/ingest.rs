@@ -495,6 +495,13 @@ pub struct LeaseStatus {
     /// Once ended without an explicit stop: how long the source stays
     /// reserved for this publisher to redial.
     pub reserved_ms: Option<u64>,
+    /// How far behind real time the source is played (ms).
+    pub lead_ms: u64,
+    /// Audio re-anchors this session (the first anchor included).
+    pub audio_reanchors: u64,
+    /// Audio discarded as late this session (ms): stalls longer than the
+    /// lead.
+    pub audio_late_discarded_ms: u64,
 }
 
 /// Decoder-side liveness the status reads. Shared, lock-free.
@@ -508,6 +515,8 @@ pub struct IngestStatus {
     degraded: std::sync::atomic::AtomicU8,
     degraded_at_ms: AtomicU64,
     counters: [AtomicU64; 4],
+    /// The audio cushion: [re-anchors, late audio discarded (48 kHz frames)].
+    cushion: [AtomicU64; 2],
     /// Arrived too old to use: [video, audio].
     loss: [TrackLoss; 2],
 }
@@ -523,6 +532,12 @@ pub struct IngestCounters {
     pub idr_frames: u64,
     /// Encoded bytes handed to the decoders.
     pub bytes: u64,
+    /// Times the audio was re-anchored to the programme (the session's
+    /// first anchor included): each one is a seam in its timeline.
+    pub audio_reanchors: u64,
+    /// Audio that arrived behind the programme (a stall longer than the
+    /// lead) and was discarded, in ms.
+    pub audio_late_discarded_ms: u64,
 }
 
 impl IngestStatus {
@@ -536,6 +551,7 @@ impl IngestStatus {
             degraded: std::sync::atomic::AtomicU8::new(0),
             degraded_at_ms: AtomicU64::new(0),
             counters: Default::default(),
+            cushion: Default::default(),
             loss: Default::default(),
         }
     }
@@ -558,7 +574,16 @@ impl IngestStatus {
             audio_frames: self.counters[1].load(Ordering::Relaxed),
             idr_frames: self.counters[2].load(Ordering::Relaxed),
             bytes: self.counters[3].load(Ordering::Relaxed),
+            audio_reanchors: self.cushion[0].load(Ordering::Relaxed),
+            audio_late_discarded_ms: self.cushion[1].load(Ordering::Relaxed) / 48,
         }
+    }
+
+    /// The audio cushion re-anchored `reanchors` more times and discarded
+    /// `late_frames` more 48 kHz frames as late.
+    pub fn add_audio_cushion(&self, reanchors: u64, late_frames: u64) {
+        self.cushion[0].fetch_add(reanchors, Ordering::Relaxed);
+        self.cushion[1].fetch_add(late_frames, Ordering::Relaxed);
     }
 
     /// An IDR access unit was handed to the video decoder.
@@ -1423,6 +1448,9 @@ pub struct IngestHub {
     /// Each source's track budget ([`track_budget`] of its lead), followed
     /// live by its running pumps.
     budgets: Mutex<HashMap<String, watch::Sender<Duration>>>,
+    /// Each source's lead as set ([`DEFAULT_LEAD`] until then). A leaf
+    /// lock: nothing else is taken while it is held.
+    leads: std::sync::RwLock<HashMap<String, Duration>>,
 }
 
 impl std::fmt::Debug for IngestHub {
@@ -1505,6 +1533,7 @@ impl IngestHub {
             limits,
             shutdown: watch::channel(false).0,
             budgets: Mutex::new(HashMap::new()),
+            leads: std::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -2145,6 +2174,7 @@ impl IngestHub {
             LeaseState::Connected
         };
         let now = Instant::now();
+        let counters = lease.status.counters();
         let reserved_ms = state
             .reserved
             .as_ref()
@@ -2166,6 +2196,9 @@ impl IngestHub {
             end_reason,
             degraded: if ended { None } else { lease.status.degraded() },
             reserved_ms,
+            lead_ms: u64::try_from(self.lead(source_id).as_millis()).unwrap_or(u64::MAX),
+            audio_reanchors: counters.audio_reanchors,
+            audio_late_discarded_ms: counters.audio_late_discarded_ms,
         })
     }
 
@@ -2199,7 +2232,12 @@ impl IngestHub {
     /// Set how far behind real time `source_id` is played (its picture and
     /// sound lead). Its running session's subscriptions follow at once:
     /// groups up to [`track_budget`] late are still waited for.
+    /// The lead is clamped to [`LEAD_RANGE`].
     pub fn set_lead(&self, source_id: &str, lead: Duration) {
+        let lead = lead.clamp(*LEAD_RANGE.start(), *LEAD_RANGE.end());
+        if let Ok(mut leads) = self.leads.write() {
+            leads.insert(source_id.to_owned(), lead);
+        }
         let budget = track_budget(lead);
         if let Ok(mut budgets) = self.budgets.lock() {
             budgets
@@ -2207,6 +2245,18 @@ impl IngestHub {
                 .or_insert_with(|| watch::channel(budget).0)
                 .send_replace(budget);
         }
+    }
+
+    /// How far behind real time `source_id` is played ([`set_lead`]).
+    ///
+    /// [`set_lead`]: Self::set_lead
+    #[must_use]
+    pub fn lead(&self, source_id: &str) -> Duration {
+        self.leads
+            .read()
+            .ok()
+            .and_then(|leads| leads.get(source_id).copied())
+            .unwrap_or(DEFAULT_LEAD)
     }
 
     /// The budget a session of `source_id` subscribes with, following live
@@ -2839,6 +2889,10 @@ pub const REORDER_MARGIN: Duration = Duration::from_millis(100);
 /// `LIVE_LEAD`; see `multiview_audio::live_place`).
 pub const DEFAULT_LEAD: Duration = Duration::from_millis(100);
 
+/// The leads a source may be given (40 ms to 1 s).
+pub const LEAD_RANGE: std::ops::RangeInclusive<Duration> =
+    Duration::from_millis(40)..=Duration::from_millis(1000);
+
 /// The per-track reorder budget for a source played `lead` behind real
 /// time: how long later groups wait for a missing or stalled one.
 #[must_use]
@@ -3376,7 +3430,7 @@ mod tests {
     fn a_mid_track_start_waits_the_budget_for_earlier_groups() {
         let held = Arc::new(tokio::sync::Semaphore::new(16));
         let mut seq = Sequencer::new();
-        let mut add = |seq: &mut Sequencer, s: u64| {
+        let add = |seq: &mut Sequencer, s: u64| {
             let pending = seq.entry(s).unwrap();
             pending
                 .units

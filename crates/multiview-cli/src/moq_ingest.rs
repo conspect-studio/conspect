@@ -77,6 +77,11 @@ pub fn source_tokens(
         .collect()
 }
 
+/// `lead` in 48 kHz frames.
+fn lead_frames(lead: Duration) -> i64 {
+    i64::try_from(lead.as_micros().saturating_mul(48) / 1_000).unwrap_or(i64::MAX)
+}
+
 /// Microsecond media clock of the hang legacy container.
 const MICROS: i64 = 1_000_000;
 
@@ -219,7 +224,14 @@ impl<'a> Session<'a> {
         }
         if tracks.audio != self.tracks.audio {
             self.audio = match (&tracks.audio, self.drive.audio) {
-                (Some(track), Some(_)) => AudioPath::new(track)
+                (Some(track), Some(_)) => AudioPath::new(
+                    track,
+                    self.drive
+                        .hub
+                        .map_or(multiview_moq::ingest::DEFAULT_LEAD, |hub| {
+                            hub.lead(self.drive.id)
+                        }),
+                )
                     .map_err(|err| {
                         tracing::warn!(source = %self.drive.id, error = %err, "moq audio decoder open failed");
                     })
@@ -234,8 +246,9 @@ impl<'a> Session<'a> {
         let ring = &self.publisher.ring;
         while !stop.load(Ordering::Acquire) && !ring.is_ended() {
             self.follow_tracks();
+            let lead = self.follow_lead();
             let delay = if self.audio.is_some() {
-                multiview_audio::live_place::LIVE_LEAD_DURATION
+                lead
             } else {
                 Duration::ZERO
             };
@@ -266,6 +279,33 @@ impl<'a> Session<'a> {
         if !stop.load(Ordering::Acquire) {
             self.finish();
         }
+    }
+
+    /// The source's lead, as the operator set it (live). A change moves the
+    /// sound and the pictures by the same amount at once: the placer shifts
+    /// its timeline (raise: one marked hole of the difference; lower: the
+    /// difference of unheard audio skipped) and pictures queued from now on
+    /// wait the new delay.
+    fn follow_lead(&mut self) -> Duration {
+        let lead = self
+            .drive
+            .hub
+            .map_or(multiview_moq::ingest::DEFAULT_LEAD, |hub| {
+                hub.lead(self.drive.id)
+            });
+        if let Some(path) = self.audio.as_mut() {
+            let frames = lead_frames(lead);
+            if path.placer.clock().lead() != frames {
+                let moved = path.placer.set_lead(frames);
+                tracing::info!(
+                    source = %self.drive.id,
+                    lead_ms = lead.as_millis(),
+                    moved_frames = moved,
+                    "moq lead changed"
+                );
+            }
+        }
+        lead
     }
 
     /// The publisher ended: drain the decoder (its reorder buffer holds the
@@ -396,11 +436,19 @@ impl<'a> Session<'a> {
         // after a gap and on an underrun) and stretched toward its target
         // lead, so the phone's crystal never drifts the sound away.
         let pts_us = i64::try_from(unit.pts_us).unwrap_or(i64::MAX);
-        if path
+        let (reanchors, late) = (
+            path.placer.clock().reanchors(),
+            path.placer.clock().late_frames(),
+        );
+        let placed = path
             .placer
             .place(store, pts_us, &block, unit.discontinuity)
-            .is_ok()
-        {
+            .is_ok();
+        self.publisher.status.add_audio_cushion(
+            path.placer.clock().reanchors().saturating_sub(reanchors),
+            path.placer.clock().late_frames().saturating_sub(late),
+        );
+        if placed {
             self.publisher.status.mark_audio_decoded();
         }
     }
@@ -541,7 +589,7 @@ impl VideoPath {
 }
 
 impl AudioPath {
-    fn new(track: &multiview_moq::ingest::AudioTrack) -> Result<Self, String> {
+    fn new(track: &multiview_moq::ingest::AudioTrack, lead: Duration) -> Result<Self, String> {
         let decoder = match &track.codec {
             AudioCodec::Opus => AudioDecoder::Opus(
                 multiview_ffmpeg::OpusDecoder::new(Rational::new(1, 48_000))
@@ -560,11 +608,12 @@ impl AudioPath {
         };
         Ok(Self {
             decoder,
-            placer: multiview_audio::live_place::LiveAudioPlacer::new(
+            placer: multiview_audio::live_place::LiveAudioPlacer::with_lead(
                 multiview_audio::format::AudioFormat::new(
                     48_000,
                     multiview_audio::format::ChannelLayout::Stereo,
                 ),
+                lead_frames(lead),
             ),
         })
     }
@@ -1129,6 +1178,57 @@ mod tests {
             "returned video is contained"
         );
         assert_eq!(publisher.fence.reason(), None);
+    }
+
+    /// The operator's lead reaches a running session: the audio placer and
+    /// the picture delay follow `IngestHub::set_lead` without a reconnect,
+    /// the status reports it, and a source without a set lead plays at the
+    /// hub default.
+    #[test]
+    fn a_running_session_follows_the_operators_lead() {
+        let hub = IngestHub::new(HashMap::from([(
+            "phone".to_owned(),
+            SourcePolicy { audio: true },
+        )]));
+        let claim = claim_on(&hub, "phone", true);
+        claim.publish_tracks(
+            &hub,
+            Tracks {
+                video: Some(video_track()),
+                audio: Some(AudioTrack {
+                    name: "a".into(),
+                    codec: AudioCodec::Opus,
+                    sample_rate: 48_000,
+                    channels: 2,
+                }),
+            },
+        );
+        let publisher = hub.take_publisher("phone").unwrap();
+        let store = crate::source_rails::empty_store("phone");
+        let sound = crate::audio::new_store();
+        let drive = MoqDrive {
+            id: "phone",
+            hub: Some(&hub),
+            audio: Some(&sound),
+            store: &store,
+            tile_w: 640,
+            tile_h: 360,
+            cadence: Rational::new(30, 1),
+            lifecycle: 1,
+        };
+        let mut session = Session::new(&drive, &publisher, 1);
+        let placer_lead =
+            |session: &Session<'_>| session.audio.as_ref().map(|a| a.placer.clock().lead());
+        assert_eq!(session.follow_lead(), multiview_moq::ingest::DEFAULT_LEAD);
+        assert_eq!(placer_lead(&session), Some(4_800));
+        hub.set_lead("phone", Duration::from_millis(250));
+        assert_eq!(session.follow_lead(), Duration::from_millis(250));
+        assert_eq!(placer_lead(&session), Some(12_000), "the sound moved");
+        // Out of range is clamped, never applied raw.
+        hub.set_lead("phone", Duration::from_secs(5));
+        assert_eq!(session.follow_lead(), Duration::from_secs(1));
+        assert_eq!(placer_lead(&session), Some(48_000));
+        assert_eq!(publisher.fence.reason(), None, "no reconnect");
     }
 
     /// Decode cost of the policy ceiling: software H.264 at 1080p30 and

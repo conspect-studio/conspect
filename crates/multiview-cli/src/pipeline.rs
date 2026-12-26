@@ -4053,7 +4053,13 @@ impl Pipeline {
                     _ => None,
                 })
                 .collect();
-            Arc::new(multiview_moq::ingest::IngestHub::new(policies))
+            let hub = Arc::new(multiview_moq::ingest::IngestHub::new(policies));
+            for source in &config.sources {
+                if let Some(lead_ms) = source.kind.moq_lead_ms() {
+                    hub.set_lead(&source.id, Duration::from_millis(u64::from(lead_ms)));
+                }
+            }
+            hub
         };
         #[cfg(feature = "moq-output")]
         for plan in &mut ingest_plans {
@@ -14286,8 +14292,17 @@ impl LiveIngestSpawner {
     /// session as `source_removed`).
     #[cfg(feature = "moq-output")]
     fn define_moq(&self, source: &Source) {
-        if let SourceKind::Moq { token, audio } = &source.kind {
+        if let SourceKind::Moq {
+            token,
+            audio,
+            lead_ms,
+        } = &source.kind
+        {
             let policy = multiview_moq::ingest::SourcePolicy { audio: *audio };
+            // Before the definition: a session the new definition admits
+            // starts on the new lead.
+            self.moq_ingest
+                .set_lead(&source.id, Duration::from_millis(u64::from(*lead_ms)));
             if self
                 .moq_ingest
                 .set_source(&source.id, policy, token.as_deref())

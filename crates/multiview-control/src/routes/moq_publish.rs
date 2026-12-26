@@ -288,6 +288,9 @@ pub(crate) async fn status(
         },
         degraded: s.degraded.map(Degradation::as_str),
         reserved_ms: s.reserved_ms,
+        lead_ms: s.lead_ms,
+        audio_reanchors: s.audio_reanchors,
+        audio_late_discarded_ms: s.audio_late_discarded_ms,
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
