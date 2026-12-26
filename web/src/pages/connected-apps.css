@@ -199,3 +199,8 @@ section.connected-apps { container-type: inline-size; min-width: 0; padding: 24p
 /* The Disconnect dialog's buttons get the same line above them. */
 .connected-apps .ca-scroll > .ca-foot { border-top: 1px solid var(--border); padding-top: 16px; margin-inline: -24px; padding-inline: 24px; }
 @media (max-width: 359px) { .connected-apps .ca-scroll > .ca-foot { margin-inline: -16px; padding-inline: 16px; } }
+/* Visually hidden text is absolutely positioned. Without this it hangs off the
+   dialog, makes the dialog itself scrollable, and focusing a footer button
+   scrolled everything up, leaving a blank below it. */
+.connected-apps .ca-scroll { position: relative; }
+.connected-apps.ca-dialog { overflow: clip; }
