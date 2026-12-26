@@ -8,7 +8,7 @@ The outer MCP request authenticates with the ordinary control credential verifie
 
 ### Connected apps
 
-Browser sign-in ([ADR-W036](../decisions/ADR-W036.md), #1072) lets an operator connect an app with an existing key. Code is in `crates/multiview-control/src/oauth/`.
+Browser sign-in ([ADR-W036](../decisions/ADR-W036.md), #1072) lets an operator connect an app with an existing key. An app without a metadata document, such as Home Assistant, needs a client ID and secret from an administrator ([ADR-W037](../decisions/ADR-W037.md), #1139). Code is in `crates/multiview-control/src/oauth/`.
 
 For a connected app there is no bearer to forward. MCP resolves the token to a principal, charges the per-key limit under the grant id, and passes the principal in a crate-private request extension. `routes::authenticate` is the only reader of that extension, so every extractor sees the same principal. The token itself goes no further, and no other route accepts it.
 
