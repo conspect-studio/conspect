@@ -178,8 +178,27 @@ impl StreamVideoDecoder {
     /// # Errors
     /// Returns [`FfmpegError::OpenDecoder`] if a decoder cannot be built.
     pub fn new(parameters: ffmpeg::codec::Parameters, time_base: Rational) -> Result<Self> {
-        let ctx = ffmpeg::codec::context::Context::from_parameters(parameters)
+        Self::new_with_slice_threads(parameters, time_base, 1)
+    }
+
+    /// As [`Self::new`], with up to `threads` threads for the slices of one picture. It
+    /// does not delay a picture. A codec without slices decodes on one thread as before.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_with_slice_threads(
+        parameters: ffmpeg::codec::Parameters,
+        time_base: Rational,
+        threads: usize,
+    ) -> Result<Self> {
+        let mut ctx = ffmpeg::codec::context::Context::from_parameters(parameters)
             .map_err(FfmpegError::OpenDecoder)?;
+        if threads > 1 {
+            let mut slices =
+                ffmpeg::codec::threading::Config::kind(ffmpeg::codec::threading::Type::Slice);
+            slices.count = threads;
+            ctx.set_threading(slices);
+        }
         let decoder = ctx.decoder().video().map_err(FfmpegError::OpenDecoder)?;
         Ok(Self {
             decoder,

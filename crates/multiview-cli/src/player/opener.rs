@@ -139,6 +139,8 @@ pub struct StagedClip {
     /// and moved with the decoder, so every published frame of an alpha clip
     /// carries its straight alpha plane and an opaque clip pays nothing.
     pub(crate) alpha: Option<crate::pipeline::MediaAlpha>,
+    /// The pictures of a short loop, shown again without decoding (#1156).
+    pub(crate) held: super::HeldPictures,
     /// Descriptor capability outlives demuxer/decoder destruction (field drop order).
     pub artifact_lease: Option<super::clip::ImmutableArtifactLease>,
 }
@@ -748,6 +750,7 @@ fn open_one(
         audio_lease,
         scaler,
         alpha,
+        held: super::HeldPictures::default(),
         artifact_lease: request.spec.artifact_lease.clone(),
     })
 }
@@ -779,6 +782,10 @@ fn first_tile_image(
     Ok((scaler, alpha, Arc::new(image)))
 }
 
+/// Threads that decode the slices of one picture together. Every picture still comes out
+/// with its own packet, which threads that decode several pictures at once would not do.
+const SLICE_THREADS: usize = 4;
+
 /// The clip's software video decoder. VP9 with alpha (`WebM` `alpha_mode=1`)
 /// opens `libvpx-vp9`, the only libav decoder that merges the alpha side
 /// stream (ADR-0112 §5); without it the asset plays opaque with a warning,
@@ -797,7 +804,7 @@ fn open_video_decoder(
     }) {
         return Ok(decoder);
     }
-    StreamVideoDecoder::new(parameters, time_base)
+    StreamVideoDecoder::new_with_slice_threads(parameters, time_base, SLICE_THREADS)
         .map_err(|error| failed(LoadFailureReason::DecoderOpen, error))
 }
 
