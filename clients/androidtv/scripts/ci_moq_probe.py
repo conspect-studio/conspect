@@ -829,16 +829,27 @@ def frame_stages(log: str) -> dict:
     return dict(encoders=enc, periods=periods, hand_max_ms=max(hand) if hand else None, stages=out)
 
 
+def log_window(log: str) -> list[float] | None:
+    """Pure: [first, last] epoch seconds of a `logcat -v epoch` text, so each leg's file shows the span it covers."""
+    ts = [float(m) for m in re.findall(r'^\s*(\d{9,}\.\d+)\s', log, re.M)]
+    return [ts[0], ts[-1]] if ts else None
+
+
 def leg_logcat(device, name: str, logs: Path) -> list[str]:
-    """This leg's logcat since its own `logcat -c`: crashes, activity manager and our tags. Returns FATAL lines."""
+    """This leg's logcat since the previous leg's read: crashes, activity manager and our tags. Returns FATAL lines.
+    Clears logcat after reading (lead, run 9e82f26c: the screens leg read without clearing, so the background leg's
+    file and stages repeated the screens' 33 camera periods; the per-leg timing was meaningless)."""
     text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', 'AndroidRuntime:E', 'ActivityManager:I', 'ActivityTaskManager:I',
                       'LiveLab:I', 'LiveAlert:I', 'LiveService:I', 'MoqProbe:I', 'RigIso:I', 'IsoClipProbe:I', 'LiveRig:I', 'LiveReturn:I', 'LiveCamera:I', 'LiveIso:I', 'LiveScreen:I', 'LiveFault:W', 'LiveDiag:W', 'TestRunner:I', '*:S',
                       timeout=60).stdout.decode('utf-8', 'replace')
+    device.raw('shell', 'logcat', '-c', timeout=30)
     (logs / f'logcat-{name}.log').write_text(redact(text))
     stages = frame_stages(text)
-    if stages['periods']:
-        (logs / f'stages-{name}.json').write_text(json.dumps(stages, indent=1))
-        print(f'frame stages [{name}]: ' + json.dumps(stages), file=sys.stderr)
+    stages['window'] = log_window(text)
+    if not stages['periods']:
+        stages['why'] = 'no camera rate lines in this leg (no camera source, or no 5 s period)'
+    (logs / f'stages-{name}.json').write_text(json.dumps(stages, indent=1))
+    print(f'frame stages [{name}]: ' + json.dumps(stages), file=sys.stderr)
     foreign: list[str] = []
     fatal = fatal_lines(text, foreign)
     for line in fatal:
@@ -1690,9 +1701,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
 def leg_log(device, name: str, logs: Path) -> list[str]:
     """Per-leg logcat (then cleared for the next leg); never raises: a fake device in tests has no logcat."""
     try:
-        fatal = leg_logcat(device, name, logs)
-        device.raw('shell', 'logcat', '-c', timeout=30)
-        return fatal
+        return leg_logcat(device, name, logs)
     except Exception as exc:
         print(f'logcat [{name}]: {type(exc).__name__}', file=sys.stderr)
         return []

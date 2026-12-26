@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import subprocess
 import unittest
 from pathlib import Path
@@ -1074,3 +1075,28 @@ class LateTapTest(unittest.TestCase):
         bad = mp.late_tap_problems(dict(tap_activity=mp.LIVE_ACTIVITY, tap_says=dict(chip='Not live · nothing sent', banner='-')))
         self.assertEqual(1, len(bad)); self.assertIn('does not say the broadcast ended', bad[0])
         self.assertEqual(3, len(mp.late_tap_problems(dict(tap_activity='x/.Home', tap_says={}))))
+
+
+class LegLogcatTest(unittest.TestCase):
+    """Lead (run 9e82f26c): stages-background.json repeated stages-screens.json. Each leg's read clears logcat."""
+
+    def test_each_read_clears_so_the_next_leg_starts_empty(self):
+        import tempfile
+        buf = ['  1798281542.100  1  2 I LiveCamera: rate camera_fps=10.0 taken_fps=10.0 hand_max_ms=3 camera_gap_max_ms=100 stages=live_copy=10/1.0/2.0\n']
+        calls = []
+
+        class Dev:
+            def raw(self, *a, timeout=30):
+                calls.append(a)
+                if a[:3] == ('shell', 'logcat', '-c'):
+                    buf.clear()
+                    return subprocess.CompletedProcess(a, 0, b'', b'')
+                return subprocess.CompletedProcess(a, 0, ''.join(buf).encode(), b'')
+        with tempfile.TemporaryDirectory() as d:
+            mp.leg_logcat(Dev(), 'screens', Path(d))
+            mp.leg_logcat(Dev(), 'background', Path(d))
+            a = json.loads((Path(d) / 'stages-screens.json').read_text())
+            b = json.loads((Path(d) / 'stages-background.json').read_text())
+        self.assertEqual((1, 0), (a['periods'], b['periods']))
+        self.assertEqual([1798281542.1, 1798281542.1], a['window'])
+        self.assertIn('no camera rate lines', b['why'])
