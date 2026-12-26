@@ -469,6 +469,7 @@ internal class LiveRig(
         if (!running || iso != null) return@post
         // One switch at a time: a tap while one is under way does nothing (no queue of restarts).
         val to = switcher.tap(v.cameras, v.cameraId, nowMs()) ?: return@post
+        cancelStepRetry()
         openCamera(v, to.id)
         h.postDelayed({ if (running) switcher.tick(nowMs())?.let(::switchEnded) }, CameraSwitch.TIMEOUT_MS)
         onChanged()
@@ -493,6 +494,9 @@ internal class LiveRig(
         val v = video ?: return
         if (!d.ok) openCamera(v, d.from.id)
         lastIntent = lastIntent?.copy(cameraId = d.inUse.id)
+        // A size step the switch cancelled is taken up again now (it reads the current step).
+        val c = configFor(step)
+        venc?.let { if (it.cfg.width != c.width || it.cfg.height != c.height) applyStep() }
         if (d.ok) android.util.Log.i("LiveRig", "camera switched front=${v.front} rotation=$sentRotation in ${d.ms} ms")
         else android.util.Log.w("LiveRig", "camera switch failed after ${d.ms} ms; back to front=${d.from.front}")
         onChanged()
@@ -615,14 +619,19 @@ internal class LiveRig(
     fun deviceStep(s: DeviceStep) = h.post {
         if (s == step) return@post
         step = s
-        retryPending?.let { h.removeCallbacks(it) }; retryPending = null
-        stepRetry.succeeded()
+        cancelStepRetry()
         applyStep()
         onChanged()
     }.let {}
 
     private val stepRetry = StepRetry()
     private var retryPending: Runnable? = null
+
+    /** A new step, a camera switch or the end of live: a pending size-step retry is dropped and its ladder reset. */
+    private fun cancelStepRetry() {
+        retryPending?.let { h.removeCallbacks(it) }; retryPending = null
+        stepRetry.succeeded()
+    }
 
     /** Rig thread: bring the live encoder to [step]'s config. */
     private fun applyStep() {
@@ -667,7 +676,9 @@ internal class LiveRig(
         cur.setBitrate(minOf(c.bitrateBps, cur.cfg.bitrateBps))
         val wait = stepRetry.failed()
         android.util.Log.w("LiveRig", "size step to ${c.width}x${c.height} failed ($why); kept ${cur.cfg.width}x${cur.cfg.height}, retry in ${wait / 1000} s")
-        val r = Runnable { retryPending = null; if (running) applyStep() }
+        // The retry re-reads the step when it runs (never the config it failed with), and only ever moves to that
+        // step's size: when conditions improved meanwhile, deviceStep cancelled it and applied the new step.
+        val r = Runnable { retryPending = null; if (running && liveVideoWanted()) applyStep() }
         retryPending = r
         h.postDelayed(r, wait)
     }
@@ -748,6 +759,7 @@ internal class LiveRig(
      * keep feeding it (rule: held states and a live stop end only live sending; the ISO continues).
      */
     override fun stopLive() = h.post {
+        cancelStepRetry()
         publisher?.stop(); publisher = null
         returnLeg?.stop(); returnLeg = null
         swap.set(null)
