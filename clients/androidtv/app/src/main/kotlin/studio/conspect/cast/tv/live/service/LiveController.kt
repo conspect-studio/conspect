@@ -28,10 +28,17 @@ internal sealed class LiveEvent {
     data object NotificationDismissed : LiveEvent()
     data object CallStarted : LiveEvent()
     data object CallEnded : LiveEvent()
-    /** Battery at the end (about 5 %, not charging): close the ISO safely and end. */
-    data object BatteryFlat : LiveEvent()
-    /** Process (re)started with a persisted intent and the previous exit's reason. */
-    data class Restored(val intent: LiveIntent, val exit: ExitKind) : LiveEvent()
+    /**
+     * Android is switching the phone off (ACTION_SHUTDOWN): the only end the app does not choose and cannot avoid.
+     * Close the ISO first (each ~1 s fragment is already on disk), then live, and record why: [batteryLow] = the
+     * battery was nearly empty and not charging (the phone died), else the phone was switched off.
+     */
+    data class PhoneShutdown(val batteryLow: Boolean) : LiveEvent()
+    /**
+     * Process (re)started with a persisted intent and the previous exit's reason. [rebootedSince]: the phone booted
+     * after the broadcast was last alive; with a nearly empty battery stored in the intent, the phone died of it.
+     */
+    data class Restored(val intent: LiveIntent, val exit: ExitKind, val rebootedSince: Boolean = false) : LiveEvent()
     /** The "tap to resume" tap; [wallNowMs] decides whether it resumes or opens the preview. */
     data class ResumeTap(val nowMs: Long, val wallNowMs: Long) : LiveEvent()
     /**
@@ -48,7 +55,9 @@ internal enum class ExitKind { USER_REQUESTED, OTHER }
 /** Shown once at the next launch. */
 /** INTERRUPTED: the process was lost and the person tapped "interrupted" too late to resume (lead: they must see it
  *  ended, not only "Not live"). */
-internal enum class Outcome { STOPPED_BY_YOU, ENDED_BATTERY, INTERRUPTED }
+internal enum class Outcome { STOPPED_BY_YOU, ENDED_BATTERY, INTERRUPTED,
+    /** The phone was switched off while live (Android's shutdown seen, battery not empty). */
+    PHONE_OFF }
 
 internal sealed class LiveEffect {
     data class Persist(val intent: LiveIntent) : LiveEffect()
@@ -73,7 +82,7 @@ internal sealed class LiveEffect {
     data object StopService : LiveEffect()
 }
 
-internal enum class LiveCue { MIC_IN_CALL, MIC_BACK, CALL_ENDED_STILL_MUTED, LIVE_STOPPED_ISO_CONTINUES, BATTERY_ENDING }
+internal enum class LiveCue { MIC_IN_CALL, MIC_BACK, CALL_ENDED_STILL_MUTED, LIVE_STOPPED_ISO_CONTINUES }
 
 internal sealed class LiveMode {
     data object Idle : LiveMode()
@@ -145,19 +154,25 @@ internal class LiveController {
                 else -> listOf(LiveEffect.MicLive(true), LiveEffect.Cue(LiveCue.MIC_BACK), LiveEffect.Notify)
             }
         } else emptyList()
-        LiveEvent.BatteryFlat -> running?.let { r ->
-            mode = LiveMode.Ended(Outcome.ENDED_BATTERY)
+        is LiveEvent.PhoneShutdown -> running?.let { r ->
+            val outcome = if (e.batteryLow) Outcome.ENDED_BATTERY else Outcome.PHONE_OFF
+            mode = LiveMode.Ended(outcome)
             reset()
             buildList {
-                add(LiveEffect.Cue(LiveCue.BATTERY_ENDING))
                 if (r.iso) add(LiveEffect.StopIso)
                 if (r.live) add(LiveEffect.StopLive)
-                addAll(listOf(LiveEffect.ClearIntent, LiveEffect.RecordOutcome(Outcome.ENDED_BATTERY), LiveEffect.ReleaseLocks, LiveEffect.StopService))
+                addAll(listOf(LiveEffect.ClearIntent, LiveEffect.RecordOutcome(outcome), LiveEffect.ReleaseLocks, LiveEffect.StopService))
             }
         } ?: emptyList()
-        is LiveEvent.Restored -> if (mode == LiveMode.Idle) when (e.exit) {
-            ExitKind.USER_REQUESTED -> { mode = LiveMode.Ended(Outcome.STOPPED_BY_YOU); listOf(LiveEffect.ClearIntent, LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU)) }
-            ExitKind.OTHER -> { mode = LiveMode.Interrupted(e.intent); listOf(LiveEffect.PostInterrupted) }
+        is LiveEvent.Restored -> if (mode == LiveMode.Idle) when {
+            e.exit == ExitKind.USER_REQUESTED -> { mode = LiveMode.Ended(Outcome.STOPPED_BY_YOU); listOf(LiveEffect.ClearIntent, LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU)) }
+            // Inferred battery death (lead): the phone rebooted since, and the last stored level was nearly empty
+            // and unplugged. Anything else stays "interrupted": never "battery" on a guess.
+            e.rebootedSince && e.intent.diedFlat() -> {
+                mode = LiveMode.Ended(Outcome.ENDED_BATTERY)
+                listOf(LiveEffect.ClearIntent, LiveEffect.RecordOutcome(Outcome.ENDED_BATTERY))
+            }
+            else -> { mode = LiveMode.Interrupted(e.intent); listOf(LiveEffect.PostInterrupted) }
         } else emptyList()
     }
 

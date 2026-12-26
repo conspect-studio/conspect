@@ -7,10 +7,12 @@ package studio.conspect.cast.tv.live.service
  * A step down applies at once; a step up waits [upHoldMs] of better conditions so the ladder does not flip. Pure; the
  * service feeds PowerManager thermal status (API 29+) and the battery broadcast.
  *
+ * Battery never ends a broadcast and never takes the picture away (lead, #1070): 15 % or less unplugged is half size,
+ * 10 % or less (down to the phone switching itself off) the lowest size, at the full rate. The person is warned at
+ * 15, 10 and 5 % ([BatteryWarning]); only Android's own shutdown ends it (LiveEvent.PhoneShutdown).
+ *
  * AUDIO_ONLY (video off, live continues) is unchanged pending the owner's decision (lead with Troy). Every way to it:
  * - heat: THERMAL_STATUS_EMERGENCY (5) or SHUTDOWN (6), from this governor;
- * - battery: 5 % or less and not charging, from this governor. Unreachable in practice: at that level the service
- *   ends the broadcast first (BatteryFlat, the owner's flat-battery end);
  * - the supervisor (LiveSupervisor, not this class): the engine refuses video at the lowest rung of its ladder
  *   (an ENCODING hold) while audio is wanted; video is retried every 2 min.
  * A slow encoder never reaches it ([EncoderLoad] stops at LOWEST_RESOLUTION).
@@ -42,7 +44,6 @@ internal class DeviceGovernor(private val upHoldMs: Long = 60_000) {
         }
         val battery = when {
             f.charging -> DeviceStep.FULL
-            f.batteryPercent <= 5 -> DeviceStep.AUDIO_ONLY
             f.batteryPercent <= 10 -> DeviceStep.LOWEST_RESOLUTION
             f.batteryPercent <= 15 -> DeviceStep.LOWER_RESOLUTION
             else -> DeviceStep.FULL

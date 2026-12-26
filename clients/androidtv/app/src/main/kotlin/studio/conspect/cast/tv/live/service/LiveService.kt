@@ -65,7 +65,9 @@ class LiveService : Service() {
             val intent = LiveIntentStore(intentFile(context)).load() ?: return
             val c = LiveController()
             val exit = exitKnown ?: lastExit(context, intent.startedAtMs)
-            for (fx in c.on(LiveEvent.Restored(intent, exit))) when (fx) {
+            // The phone booted after the broadcast was last alive: with a nearly empty battery stored, it died of it.
+            val bootedAtMs = System.currentTimeMillis() - SystemClock.elapsedRealtime()
+            for (fx in c.on(LiveEvent.Restored(intent, exit, rebootedSince = bootedAtMs > intent.aliveAtMs))) when (fx) {
                 LiveEffect.ClearIntent -> LiveIntentStore(intentFile(context)).clear()
                 is LiveEffect.RecordOutcome -> {
                     // Whether media went out is persisted with the intent (a start that never sent stays "Didn't go live").
@@ -141,6 +143,42 @@ class LiveService : Service() {
     private val encoderLoad = EncoderLoad()
     private var lastStep = DeviceStep.FULL
     private val offScreen = OffScreenTracker()
+    private val battery = BatteryWarning()
+    /** The level last stored with the intent; it is saved again on a change at or under 15 % (inferred deaths). */
+    private var storedBattery = -1 to false
+    @Volatile private var lastFacts: DeviceFacts? = null
+
+    /** The battery line the live screen shows (15, 10, 5 % unplugged), or null. */
+    internal val batteryWarning: String? get() = battery.showing?.let(BatteryWarning::screenText)
+
+    /**
+     * Android is switching the phone off (lead, #1070): the only end besides the user's stop. Live and the ISO stop
+     * (the ISO's fragments are fsynced every ~1 s as they are written, so at most the open second is lost if Android
+     * does not wait for the clean close); the publisher's stop releases its lease. The outcome says battery only when
+     * it really was nearly empty and unplugged, else "phone switched off".
+     */
+    private val shutdown = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_SHUTDOWN) return
+            val f = runCatching { deviceFacts() }.getOrNull() ?: lastFacts
+            val low = f != null && !f.charging && f.batteryPercent in 0..LiveIntent.FLAT_PERCENT
+            android.util.Log.i(ALERT_TAG, "shutdown battery_low=$low")
+            apply(controller.on(LiveEvent.PhoneShutdown(low)))
+        }
+    }
+    private var shutdownRegistered = false
+    /** The away alert on screen is the battery one (withdrawn when charging starts). */
+    private var lastBatteryAlert = false
+
+    private fun watchShutdown(on: Boolean) {
+        if (on == shutdownRegistered) return
+        shutdownRegistered = on
+        // A protected system broadcast: only the system sends it, so exported is safe and required to receive it.
+        if (on) {
+            val f = android.content.IntentFilter(Intent.ACTION_SHUTDOWN)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(shutdown, f, RECEIVER_EXPORTED) else registerReceiver(shutdown, f)
+        } else runCatching { unregisterReceiver(shutdown) }
+    }
     /** Activities showing the broadcast (bound and resumed); zero means the user is away from the app. */
     private var visibleScreens = 0
     private var lastOngoing: Pair<String, String>? = null
@@ -248,6 +286,7 @@ class LiveService : Service() {
         runCatching { getSystemService(android.hardware.display.DisplayManager::class.java)?.unregisterDisplayListener(displays) }
         // Destroyed while live only when the system kills us; the persisted intent stays for "tap to resume".
         watch(false)
+        watchShutdown(false)
         rig?.release()
         releaseLocks()
         unwatchNetwork()
@@ -257,7 +296,6 @@ class LiveService : Service() {
     /** In-app hold-to-stop (live only) and Stop all. */
     internal fun stopLive() = apply(controller.on(LiveEvent.StopLiveConfirmed))
     internal fun stopAll() = apply(controller.on(LiveEvent.StopAll))
-    internal fun batteryFlat() = apply(controller.on(LiveEvent.BatteryFlat))
     internal fun toggleMute() = apply(controller.on(LiveEvent.ToggleMute))
     internal fun state(): LiveController = controller
     internal fun observe(l: (LiveController) -> Unit) { listeners += l; l(controller) }
@@ -375,6 +413,7 @@ class LiveService : Service() {
                 android.util.Log.w("LiveFault", "alert ${e.name} failed: ${t.javaClass.simpleName}")
                 runCatching { LiveNotifications.fallbackEvent(this) }.getOrNull()
             } ?: continue
+            lastBatteryAlert = e == OffScreenEvent.BATTERY_LOW
             runCatching { nm.notify(LiveNotifications.ID_EVENT, n) }
                 .onFailure { android.util.Log.w("LiveFault", "alert ${e.name} not posted: ${it.javaClass.simpleName}") }
         }
@@ -393,7 +432,7 @@ class LiveService : Service() {
                 displayRotated()
                 // Audible on screen or off: a recording that stopped reaching storage is never silent (lead).
                 (rig as? LiveRig)?.onIsoStalled = { main.post { post(listOf(OffScreenEvent.ISO_STALLED)) } }
-                rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor()
+                rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor(); watchShutdown(true)
             }
             LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork() }
             LiveEffect.StopIso -> rig?.stopIso()
@@ -423,7 +462,7 @@ class LiveService : Service() {
                 else nm.cancel(LiveNotifications.ID_SIGNIN)
             }
             LiveEffect.StopService -> {
-                main.removeCallbacks(beat); main.removeCallbacks(monitorTick)
+                main.removeCallbacks(beat); main.removeCallbacks(monitorTick); watchShutdown(false)
                 rig?.release(); rig = null
                 if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -460,7 +499,19 @@ class LiveService : Service() {
             val load = (rig as? LiveRig)?.takeVideoLoad()
             val facts = deviceFacts().copy(encoder = load?.let { (busy, offered) -> encoderLoad.second(busy, offered, lastStep) }
                 ?: encoderLoad.floor)
-            if (facts.batteryPercent in 0..5 && !facts.charging) { apply(controller.on(LiveEvent.BatteryFlat)); return }
+            lastFacts = facts
+            // Battery: warn at 15, 10 and 5 % unplugged, never stop (lead, #1070); the governor lowers the size.
+            // On screen the banner says it; away, the alert does.
+            battery.update(facts.batteryPercent, facts.charging)?.let { if (visibleScreens == 0) post(listOf(OffScreenEvent.BATTERY_LOW)) }
+            if (facts.charging) getSystemService(NotificationManager::class.java)?.let { nm ->
+                if (lastBatteryAlert) { nm.cancel(LiveNotifications.ID_EVENT); lastBatteryAlert = false }
+            }
+            val level = facts.batteryPercent to facts.charging
+            if (level != storedBattery && (facts.batteryPercent <= BatteryWarning.LEVELS.first() || storedBattery.first <= BatteryWarning.LEVELS.first())) {
+                (controller.mode as? LiveMode.Running)?.let { r -> storedBattery = level
+                    store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis(),
+                        sent = r.intent.sent || everSent, batteryPercent = level.first, charging = level.second)) }
+            }
             val step = governor.update(facts, SystemClock.elapsedRealtime())
             if (step != lastStep) { lastStep = step; (rig as? LiveRig)?.deviceStep(step); notifyLive() }
             val r = controller.mode as? LiveMode.Running
@@ -497,7 +548,10 @@ class LiveService : Service() {
     private val beat = object : Runnable {
         override fun run() {
             val r = controller.mode as? LiveMode.Running ?: return
-            store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis(), sent = r.intent.sent || everSent))
+            val f = lastFacts
+            if (f != null) storedBattery = f.batteryPercent to f.charging
+            store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis(), sent = r.intent.sent || everSent,
+                batteryPercent = f?.batteryPercent ?: -1, charging = f?.charging ?: false))
             main.postDelayed(this, HEARTBEAT_MS)
         }
     }

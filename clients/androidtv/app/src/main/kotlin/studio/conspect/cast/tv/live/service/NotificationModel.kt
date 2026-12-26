@@ -28,6 +28,8 @@ internal data class OffScreenFacts(
 internal enum class OffScreenEvent {
     LEFT_WHILE_LIVE, NOT_SENDING, RESTORED, MIC_TAKEN, MIC_BACK, CAMERA_BACK,
     OPERATOR_ENDED, TAKEN_OVER, STORAGE_FULL, QUALITY_LOWERED, ISO_STALLED,
+    /** Battery crossed 15, 10 or 5 % unplugged ([BatteryWarning]): live continues. */
+    BATTERY_LOW,
 }
 
 internal enum class Priority { LOW, DEFAULT, HIGH }
@@ -40,6 +42,8 @@ internal enum class Cue { NONE, HAPTIC, SOUND_AND_HAPTIC }
  * `_public` twin.
  */
 internal enum class Text(val namesEngine: Boolean = false) {
+    LIVE_ALERT_BATTERY_LOW,
+    LIVE_ALERT_BATTERY_LOW_TEXT,
     LIVE_ALERT_CAMERA_BACK,
     LIVE_ALERT_CAMERA_BACK_TEXT,
     LIVE_ALERT_ISO_STALLED,
@@ -123,6 +127,7 @@ internal object NotificationModel {
         OffScreenEvent.TAKEN_OVER -> Line(Text.LIVE_ALERT_TAKEN_OVER, Text.LIVE_ALERT_OPEN_TO_GO_LIVE, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.STORAGE_FULL -> Line(Text.LIVE_ALERT_STORAGE_FULL, Text.LIVE_ALERT_STORAGE_FULL_TEXT, Priority.HIGH, Cue.HAPTIC)
         OffScreenEvent.ISO_STALLED -> Line(Text.LIVE_ALERT_ISO_STALLED, Text.LIVE_ALERT_ISO_STALLED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.BATTERY_LOW -> Line(Text.LIVE_ALERT_BATTERY_LOW, Text.LIVE_ALERT_BATTERY_LOW_TEXT, Priority.HIGH, Cue.HAPTIC)
         OffScreenEvent.QUALITY_LOWERED -> Line(Text.LIVE_ALERT_QUALITY_LOWERED, Text.LIVE_ALERT_QUALITY_LOWERED_TEXT, Priority.LOW, Cue.NONE)
     }
 

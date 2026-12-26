@@ -484,7 +484,8 @@ class LiveActivity : Activity() {
             fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
             sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown",
             cameraStopped = flow?.camera, micStopped = flow?.mic, returnAvailable = if (r != null) rig?.returnAvailable else null,
-            overloaded = r != null && service?.encoderOverloaded == true)
+            overloaded = r != null && service?.encoderOverloaded == true,
+            batteryWarning = if (r != null) service?.batteryWarning else null)
     }
 
     private fun render() {

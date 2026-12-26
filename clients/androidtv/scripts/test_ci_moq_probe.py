@@ -1439,6 +1439,16 @@ class FullRateTest(unittest.TestCase):
         self.assertEqual([30, 30], [r['median_fps'] for r in rows])
         self.assertEqual(1, rows[1]['low_s'])
 
+    def test_the_nearly_empty_levels_need_picture_and_sound(self):
+        ev = [dict(event='battery-5', unix_ms=self.base * 1000), dict(event='battery-1', unix_ms=(self.base + 20) * 1000),
+              dict(event='battery-reset', unix_ms=(self.base + 40) * 1000)]
+        secs = {self.base + t: (30, 47 if t < 20 else 0) for t in range(0, 45)}
+        rows, bad = mp.require_full_rate(secs, ev, names=('battery-5', 'battery-1'))
+        self.assertEqual([47, 0], [r['audio_median'] for r in rows])
+        self.assertEqual(1, len(bad))
+        self.assertIn('battery-1: sound at 0 frames/s', bad[0])
+        self.assertEqual(('thermal-critical', 'battery-12', 'battery-5', 'battery-1'), mp.BG_FULL_RATE_EVENTS)
+
     def test_unrun_or_unseen_events_are_failures(self):
         rows, bad = mp.require_full_rate({}, self.events()[:2])
         self.assertEqual(['thermal-critical: no receiver seconds, the frame rate was not checked',

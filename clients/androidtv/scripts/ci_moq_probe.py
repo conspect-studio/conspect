@@ -422,6 +422,10 @@ def bg_events(net_loss_s: int = NET_LOSS_S) -> list[tuple[int, str, list[list[st
     add(30, 'thermal-critical', ['cmd', 'thermalservice', 'override-status', '4'])
     add(30, 'thermal-reset', ['cmd', 'thermalservice', 'reset'])
     add(20, 'battery-12', ['dumpsys', 'battery', 'unplug'], ['dumpsys', 'battery', 'set', 'level', '12'])
+    # Lead (#1070): battery never ends a broadcast. 5 % and 1 % unplugged keep picture and sound at the full rate
+    # (the smallest size), with a warning; the app's own 5 % end is gone.
+    add(20, 'battery-5', ['dumpsys', 'battery', 'unplug'], ['dumpsys', 'battery', 'set', 'level', '5'])
+    add(20, 'battery-1', ['dumpsys', 'battery', 'unplug'], ['dumpsys', 'battery', 'set', 'level', '1'])
     add(10, 'battery-reset', ['dumpsys', 'battery', 'reset'])
     add(20, 'low-storage', ['cmd', 'devicestoragemonitor', 'force-low'])
     add(10, 'storage-reset', ['cmd', 'devicestoragemonitor', 'reset'])
@@ -1969,6 +1973,10 @@ def require_receiver(rows: list[dict]) -> list[str]:
 # through thermal-critical and battery-12 and passed: nothing checked the rate.
 BG_FPS = 30
 FULL_RATE_EVENTS = ('thermal-critical', 'battery-12')
+# The background leg also checks the nearly empty levels (lead, #1070: battery never ends a broadcast).
+BG_FULL_RATE_EVENTS = FULL_RATE_EVENTS + ('battery-5', 'battery-1')
+# AAC at 48 kHz is 46.875 frames a second; sound must keep flowing through every named event too.
+FULL_RATE_AUDIO_MIN = 44
 # The step rebuilds the encoder: the first seconds after the event may dip; the rest must run at the full rate.
 FULL_RATE_SETTLE_S = 3
 FULL_RATE_LOW_MAX_S = 2
@@ -1993,10 +2001,16 @@ def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], f
             continue
         median = sorted(video)[len(video) // 2]
         low = sum(1 for v in video if v < 0.8 * fps)
-        rows.append(dict(event=name, seconds=len(video), median_fps=median, low_s=low, min_fps=min(video)))
+        audio = [seconds[sec][1] for sec in range(start, end) if sec in seconds]
+        audio_median = sorted(audio)[len(audio) // 2]
+        rows.append(dict(event=name, seconds=len(video), median_fps=median, low_s=low, min_fps=min(video),
+                         audio_median=audio_median))
         if median < fps - 1 or low > FULL_RATE_LOW_MAX_S:
             bad.append(f'{name}: video at {median} fps (median), {low} s below {int(0.8 * fps)} fps; '
                        f'the rate must stay {fps} (#1156)')
+        if audio_median < FULL_RATE_AUDIO_MIN:
+            bad.append(f'{name}: sound at {audio_median} frames/s (median), under {FULL_RATE_AUDIO_MIN}: the broadcast '
+                       f'must keep its sound')
     return rows, bad
 
 
@@ -2099,7 +2113,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     receiver_bad = require_receiver(verdict['receiver']) if recv else (['receiver printed no per-second lines']
                                                                        if receiver is not None else [])
     if recv:
-        verdict['full_rate'], rate_bad = require_full_rate(recv, done)
+        verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS)
         print('full rate under heat and battery steps: ' + json.dumps(verdict['full_rate']), file=sys.stderr)
         receiver_bad += rate_bad
     d = verdict.get('delivery')

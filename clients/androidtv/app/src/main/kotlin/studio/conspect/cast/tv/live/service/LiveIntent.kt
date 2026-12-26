@@ -28,21 +28,31 @@ internal data class LiveIntent(
      * 51890651300). Files written before this field read as sent (the old assumption).
      */
     val sent: Boolean = false,
+    /** Battery level at the last save (heartbeat, and each level change at 15 % or less), -1 unknown. */
+    val batteryPercent: Int = -1,
+    val charging: Boolean = false,
 ) {
     init { require(camera || mic) { "nothing to send" } }
 
+    /** The last stored level says the phone was about to die: [FLAT_PERCENT] or less and not charging. */
+    fun diedFlat(): Boolean = batteryPercent in 0..FLAT_PERCENT && !charging
+
     fun toJson(): String = JSONObject().put("v", 1).put("engine", engineId).put("object", objectId)
         .put("camera", camera).put("mic", mic).put("iso", iso).put("return", returnOn).put("started", startedAtMs)
-        .put("alive", aliveAtMs).put("sending", sending).put("sent", sent)
+        .put("alive", aliveAtMs).put("sending", sending).put("sent", sent).put("battery", batteryPercent).put("charging", charging)
         .also { o -> destination?.let { o.put("destination", it) } }.toString()
 
     companion object {
+        /** A level at which a phone that then rebooted is taken to have died of its battery. */
+        const val FLAT_PERCENT = 3
+
         fun parse(json: String): LiveIntent? = runCatching {
             val o = JSONObject(json)
             require(o.getInt("v") == 1)
             LiveIntent(o.getString("engine"), o.getString("object"), o.getBoolean("camera"), o.getBoolean("mic"),
                 o.getBoolean("iso"), o.getBoolean("return"), o.getLong("started"), o.optLong("alive", o.getLong("started")),
-                o.optBoolean("sending", true), o.optString("destination").takeIf { it.isNotEmpty() }, o.optBoolean("sent", true))
+                o.optBoolean("sending", true), o.optString("destination").takeIf { it.isNotEmpty() }, o.optBoolean("sent", true),
+                o.optInt("battery", -1), o.optBoolean("charging", false))
         }.getOrNull()
     }
 }
@@ -119,6 +129,7 @@ internal object OutcomeNote {
         return when (r.outcome) {
             Outcome.STOPPED_BY_YOU -> "You stopped live after $ran"
             Outcome.ENDED_BATTERY -> "Ended: battery low, after $ran"
+            Outcome.PHONE_OFF -> "Ended: the phone was switched off, after $ran"
             Outcome.INTERRUPTED -> "Broadcast ended · not live now"
         }
     }
