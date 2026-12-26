@@ -349,6 +349,9 @@ def state_changes(output: str, events: list[dict]) -> list[dict]:
     return rows
 
 
+EVENT_SLACK_S = 5
+
+
 def bg_verdict(output: str, events, net_loss_s: int) -> dict:
     """Per-second sender ticks: media must flow in every second outside the network loss and 30 s after it."""
     ticks = {}
@@ -357,10 +360,13 @@ def bg_verdict(output: str, events, net_loss_s: int) -> dict:
     if not ticks:
         raise cc.fail('background leg reported no ticks')
     off = next(t for t, label, _ in events if label == 'network-off')
-    allowed = set(range(off, off + net_loss_s + 30))
+    # Event t is the runner's schedule from the worker start; tick t is the test's own count from its start, which
+    # runs ahead of it by the instrumentation start-up (run 51873903508: silent [348, 349] for path-dead-2 scheduled
+    # at 350). The deliberate cuts are exempted from EVENT_SLACK_S before their scheduled time.
+    allowed = set(range(off - EVENT_SLACK_S, off + net_loss_s + 30))
     for t, label, _ in events:
         if label.startswith('path-dead-'):
-            allowed |= set(range(t, t + int(label.rsplit('-', 1)[1]) + 30))
+            allowed |= set(range(t - EVENT_SLACK_S, t + int(label.rsplit('-', 1)[1]) + 30))
     first = min(t for t, (v, _) in ticks.items() if v > 0) if any(v for v, _ in ticks.values()) else None
     if first is None or first > 15:
         raise cc.fail('background leg never started sending')

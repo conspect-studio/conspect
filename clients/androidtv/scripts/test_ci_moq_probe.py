@@ -302,6 +302,16 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(v['seconds'], 39)
         self.assertTrue(v['recovered'])
 
+    def test_a_path_cut_a_little_before_its_scheduled_time_is_exempt(self):
+        # Run 51873903508: ticks ran ~2 s ahead of the runner's schedule; path-dead-2 at 350 showed silent [348, 349].
+        events = [(5, 'network-off', []), (350, 'path-dead-2', [])]
+        out = '\n'.join(f'INSTRUMENTATION_STATUS: moq_bg_tick=t={t},video={0 if t in (348, 349) else 30},audio=47,leases=-1'
+                        for t in range(1, 400))
+        self.assertEqual(mp.bg_verdict(out, events, 10)['silent_seconds'], [])
+        # A silence well before any cut still counts.
+        out2 = out.replace('t=300,video=30', 't=300,video=0')
+        self.assertEqual(mp.bg_verdict(out2, events, 10)['silent_seconds'], [300])
+
     def test_real_ingest_line_with_source(self):
         line = ('RECV-SECOND unix_ms=7000 source=phone session=3 video=29 audio=47 idr=1 bytes=99 last_media_ms=12 '
                 'longest_gap_ms=40 state=live degraded=-')
