@@ -240,6 +240,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p 'test_ci_moq_probe.py' -v
           python3 -m unittest discover -s scripts -p 'test_check_android_resources.py' -v
+          python3 -m unittest discover -s scripts -p 'test_gradle_retry.py' -v
           python3 -B scripts/check_android_resources.py app/src
       # The APKs first (~3 min): a build mistake shows before the ~10 min Rust builds below, not after them. The SDK
       # platform and build-tools come first because Gradle needs them; the emulator image is installed with them.
@@ -258,8 +259,19 @@ jobs:
             test -f "$ANDROID_HOME/$package/source.properties" || { echo "::error::SDK package not installed: $package"; exit 1; }
           done
           "$ANDROID_HOME/emulator/emulator" -accel-check
+      # Restore only, the same key as ci.yml's Android job (it may miss until that cache is saved for this branch).
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-androidtv-${{ hashFiles('clients/androidtv/**/*.gradle.kts', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-androidtv-
+      # Run 51932433779: Maven Central answered 429 before anything was tested. Retried only when a repository answered
+      # 429 or 5xx (3 attempts, 30 s and 90 s apart); a compile error or any other failure fails on the first attempt.
+      # (Not a separate `dependencies` step: that task exits 0 with an unresolved dependency, so it cannot see a 429.)
       - name: build the debug and instrumentation APKs
-        run: ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
+        run: python3 -B scripts/gradle_retry.py ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
       - name: build the engine MoQ probe
         working-directory: probe-src
         run: |
