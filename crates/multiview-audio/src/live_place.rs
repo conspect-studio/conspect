@@ -129,6 +129,8 @@ pub struct LiveAudioClock {
     late_frames: u64,
     /// A lowered lead: the next write is a content splice (fade it).
     splice: bool,
+    /// The bus cursor at the last placement.
+    cursor: i64,
 }
 
 impl LiveAudioClock {
@@ -161,6 +163,7 @@ impl LiveAudioClock {
             reanchors: 0,
             late_frames: 0,
             splice: false,
+            cursor: 0,
         }
     }
 
@@ -219,6 +222,18 @@ impl LiveAudioClock {
 
     fn lead_max(&self) -> i64 {
         self.lead.saturating_mul(4)
+    }
+
+    /// The cushion actually held: real audio written ahead of the bus
+    /// cursor (frames), as of the last placement; `None` before the first
+    /// write. The placer's own state, not a prediction.
+    #[must_use]
+    pub const fn buffered(&self) -> Option<i64> {
+        if self.written == i64::MIN {
+            None
+        } else {
+            Some(self.written.saturating_sub(self.cursor))
+        }
     }
 
     /// End of the real audio written so far (`None` before the first write).
@@ -282,6 +297,7 @@ impl LiveAudioClock {
         discontinuity: bool,
     ) -> Placement {
         let rate = i64::from(self.rate);
+        self.cursor = cursor;
         let gap = self
             .expected_us
             .map_or(i64::MAX, |expected| pts_us.saturating_sub(expected));
@@ -912,5 +928,28 @@ mod tests {
         assert_eq!(clock.position_of(1_000_000), Some(before + 4_800));
         // Sender time more than FOLLOW_US away: sound would re-anchor.
         assert_eq!(clock.position_of(10_000_000), None);
+    }
+
+    /// The gauge is the placer's own state: real audio written ahead of
+    /// the cursor at the last placement, the lead after the first block.
+    #[test]
+    fn buffered_is_what_was_written_ahead_of_the_cursor() {
+        let mut clock = LiveAudioClock::new(48_000);
+        assert_eq!(clock.buffered(), None, "nothing written yet");
+        let first = clock.place(10_000, 0, BLOCK, false);
+        clock.wrote(BLOCK);
+        assert_eq!(first.at, 10_000 + LIVE_LEAD);
+        assert_eq!(
+            clock.buffered(),
+            Some(LIVE_LEAD + i64::try_from(BLOCK).unwrap())
+        );
+        // The bus reads one tick; the next block's placement sees it.
+        let pts = i64::try_from(BLOCK).unwrap() * 1_000_000 / 48_000;
+        clock.place(10_000 + TICK, pts, BLOCK, false);
+        clock.wrote(BLOCK);
+        assert_eq!(
+            clock.buffered(),
+            Some(LIVE_LEAD + 2 * i64::try_from(BLOCK).unwrap() - TICK)
+        );
     }
 }

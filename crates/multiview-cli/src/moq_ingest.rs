@@ -583,6 +583,12 @@ impl<'a> Session<'a> {
             path.placer.clock().reanchors().saturating_sub(reanchors),
             path.placer.clock().late_frames().saturating_sub(late),
         );
+        if let Some(buffered) = path.placer.clock().buffered() {
+            // The store runs at the canonical 48 kHz, as the gauge.
+            self.publisher
+                .status
+                .set_audio_buffered(u64::try_from(buffered).unwrap_or(0));
+        }
         if placed {
             self.publisher.status.mark_audio_decoded();
         }

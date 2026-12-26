@@ -515,8 +515,9 @@ pub struct IngestStatus {
     degraded: std::sync::atomic::AtomicU8,
     degraded_at_ms: AtomicU64,
     counters: [AtomicU64; 4],
-    /// The audio cushion: [re-anchors, late audio discarded (48 kHz frames)].
-    cushion: [AtomicU64; 2],
+    /// The audio cushion: [re-anchors, late audio discarded (48 kHz
+    /// frames), buffered ahead of the bus at the last block (48 kHz frames)].
+    cushion: [AtomicU64; 3],
     /// Arrived too old to use: [video, audio].
     loss: [TrackLoss; 2],
 }
@@ -538,6 +539,10 @@ pub struct IngestCounters {
     /// Audio that arrived behind the programme (a stall longer than the
     /// lead) and was discarded, in ms.
     pub audio_late_discarded_ms: u64,
+    /// The audio cushion held at the last placed block: real audio written
+    /// ahead of the programme bus, in ms (0 before the first). What a stall
+    /// is absorbed by, and the delay a listener hears on top of the bus.
+    pub audio_buffered_ms: u64,
 }
 
 impl IngestStatus {
@@ -576,6 +581,7 @@ impl IngestStatus {
             bytes: self.counters[3].load(Ordering::Relaxed),
             audio_reanchors: self.cushion[0].load(Ordering::Relaxed),
             audio_late_discarded_ms: self.cushion[1].load(Ordering::Relaxed) / 48,
+            audio_buffered_ms: self.cushion[2].load(Ordering::Relaxed) / 48,
         }
     }
 
@@ -584,6 +590,12 @@ impl IngestStatus {
     pub fn add_audio_cushion(&self, reanchors: u64, late_frames: u64) {
         self.cushion[0].fetch_add(reanchors, Ordering::Relaxed);
         self.cushion[1].fetch_add(late_frames, Ordering::Relaxed);
+    }
+
+    /// The cushion held after the last placed block (48 kHz frames). A
+    /// relaxed store from the decode thread; nothing waits on it.
+    pub fn set_audio_buffered(&self, frames: u64) {
+        self.cushion[2].store(frames, Ordering::Relaxed);
     }
 
     /// An IDR access unit was handed to the video decoder.
