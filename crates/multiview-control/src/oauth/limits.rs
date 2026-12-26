@@ -4,6 +4,7 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
+use super::registered::AppId;
 use crate::limits::{Decision, Rate, RateLimiter};
 
 const CELLS: usize = 4096;
@@ -17,6 +18,8 @@ pub(crate) enum Limit {
     Token,
     /// Conspect keys tried on the page.
     Key,
+    /// Token and revocation requests that did not authenticate.
+    Secret,
 }
 
 /// One limiter whose clock runs `slower` times slower, for rates below the
@@ -40,10 +43,10 @@ impl Slow {
         }
     }
 
-    fn check(&self, peer: &IpAddr, now: Duration) -> Option<Duration> {
+    fn check(&self, key: &impl std::hash::Hash, now: Duration) -> Option<Duration> {
         // `slower` is at least 1, so the division cannot panic.
         let now = u64::try_from((now / self.slower).as_nanos()).unwrap_or(u64::MAX);
-        match self.limiter.check(peer, now) {
+        match self.limiter.check(key, now) {
             Decision::Allowed => None,
             Decision::Limited { retry_after } => Some(retry_after.saturating_mul(self.slower)),
         }
@@ -54,6 +57,8 @@ pub(crate) struct IpLimits {
     authorize: Slow,
     token: Slow,
     key: Slow,
+    secret: Slow,
+    app_secret: Slow,
 }
 
 impl Default for IpLimits {
@@ -64,6 +69,10 @@ impl Default for IpLimits {
             token: Slow::new(30, 1),
             // Guessing a key: 10 at once, then one every 30 s.
             key: Slow::new(10, 30),
+            // Charged by failures only, after the secret was checked: a right
+            // secret always passes, whatever others tried.
+            secret: Slow::new(10, 30),
+            app_secret: Slow::new(10, 30),
         }
     }
 }
@@ -74,8 +83,14 @@ impl IpLimits {
             Limit::Authorize => &self.authorize,
             Limit::Token => &self.token,
             Limit::Key => &self.key,
+            Limit::Secret => &self.secret,
         };
         limiter.check(&bucket(peer), now)
+    }
+
+    /// Charge one wrong secret to the registered app it was tried for.
+    pub(crate) fn wrong_secret(&self, app: AppId, now: Duration) -> Option<Duration> {
+        self.app_secret.check(&app, now)
     }
 }
 

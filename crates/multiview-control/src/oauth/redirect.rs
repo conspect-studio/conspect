@@ -63,6 +63,23 @@ fn without_port(text: &str) -> Option<(String, &str)> {
     Some((start, rest))
 }
 
+/// Longest redirect URI an administrator can register, bytes. Every app with
+/// every redirect at this length still fits the size limit of a private file.
+const MAX_REGISTERED: usize = 512;
+
+/// Whether an administrator may register `uri`: HTTPS with a DNS name, or HTTP
+/// to this computer.
+pub(super) fn registrable(uri: &str) -> bool {
+    uri.len() <= MAX_REGISTERED
+        && strict_url(uri).is_some_and(|url| match url.scheme() {
+            // Other names for this computer would miss its warning.
+            "https" => matches!(url.host(), Some(Host::Domain(name))
+                if !name.ends_with('.') && !name.ends_with(".localhost")),
+            "http" => is_loopback(&url),
+            _ => false,
+        })
+}
+
 impl Redirect {
     /// Match the requested URI against the client's registered ones.
     ///

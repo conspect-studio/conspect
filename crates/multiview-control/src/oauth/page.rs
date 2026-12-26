@@ -75,23 +75,40 @@ pub enum KeyError {
     ViewOnly,
 }
 
+/// What is known about the app that asks.
+#[derive(Debug, Clone)]
+pub enum AppIdentity {
+    /// From its metadata document.
+    Verified {
+        /// Host of the app's verified web address.
+        host: String,
+        /// The name the app claims. Anyone can claim any name.
+        claimed_name: String,
+        /// The return host is not that host.
+        hosts_differ: bool,
+    },
+    /// Added by an administrator (#1139). Nothing about it was verified.
+    Registered {
+        /// The name the administrator typed.
+        name: String,
+        /// It returns through the shared My Home Assistant page.
+        my_home_assistant: bool,
+    },
+}
+
 /// The sign-in form.
 #[derive(Debug, Clone)]
 pub struct Connect {
     /// The single-use id of this request.
     pub request: String,
-    /// Host of the app's verified web address.
-    pub app_host: String,
-    /// The name the app claims. Anyone can claim any name.
-    pub claimed_name: String,
+    /// Who asks.
+    pub app: AppIdentity,
     /// Host the browser returns to.
     pub return_host: String,
     /// Port on this computer, when `local`.
     pub port: Option<u16>,
     /// The browser returns to a program on the operator's own computer.
     pub local: bool,
-    /// The return host is not the app's host.
-    pub hosts_differ: bool,
     /// The selected access.
     pub access: Access,
     /// What was wrong with the last key.
@@ -277,12 +294,31 @@ fn hand_back_page(url: &str) -> Parts {
 
 /// Who asks, and where the browser goes afterwards.
 fn identity(view: &Connect) -> String {
-    let app = wrapping_host(&view.app_host);
+    // What is known about the app, and what a local program could claim to be.
+    let (label, app, says, claimed) = match &view.app {
+        AppIdentity::Verified {
+            host, claimed_name, ..
+        } => (
+            if view.local {
+                "The app says it is from"
+            } else {
+                "App web address"
+            },
+            wrapping_host(host),
+            format!(
+                "<p class=\"muted\">The app calls itself “<bdi>{}</bdi>”. Any app can use any \
+                 name.</p>",
+                escape(claimed_name)
+            ),
+            escape(host),
+        ),
+        AppIdentity::Registered { name, .. } => {
+            let name = format!("<bdi>{}</bdi>", escape(name));
+            let says = "<p class=\"muted\">Added by an administrator.</p>".to_owned();
+            ("App", name.clone(), says, name)
+        }
+    };
     let back = wrapping_host(&view.return_host);
-    let says = format!(
-        "<p class=\"muted\">The app calls itself “<bdi>{}</bdi>”. Any app can use any name.</p>",
-        escape(&view.claimed_name)
-    );
     let mut out = if view.local {
         let port = view
             .port
@@ -290,25 +326,39 @@ fn identity(view: &Connect) -> String {
         format!(
             "<div class=\"app\">\n<p class=\"label\">After this, you go back to</p>\n\
              <p class=\"host\">This computer</p>\n<p class=\"muted\">{address}{port}</p>\n<hr>\n\
-             <p class=\"label\">The app says it is from</p>\n<p class=\"back\">{app}</p>\n\
+             <p class=\"label\">{label}</p>\n<p class=\"back\">{app}</p>\n\
              {says}\n</div>\n<div class=\"note\"><strong>{WARNING}This goes to an app on this \
              computer</strong>Any program on this computer can claim to be {claimed}.</div>\n",
             address = escape(&view.return_host),
-            claimed = escape(&view.app_host),
         )
     } else {
         format!(
-            "<div class=\"app\">\n<p class=\"label\">App web address</p>\n\
+            "<div class=\"app\">\n<p class=\"label\">{label}</p>\n\
              <p class=\"host\">{app}</p>\n{says}\n<hr>\n\
              <p class=\"label\">After this, you go back to</p>\n<p class=\"back\">{back}</p>\n</div>\n"
         )
     };
-    if view.hosts_differ {
-        let _ = writeln!(
-            out,
-            "<div class=\"note\">{WARNING}The address you go back to is different from the app \
-             web address. Connect only if you recognise both addresses.</div>"
-        );
+    match view.app {
+        AppIdentity::Verified {
+            hosts_differ: true, ..
+        } => {
+            let _ = writeln!(
+                out,
+                "<div class=\"note\">{WARNING}The address you go back to is different from the \
+                 app web address. Connect only if you recognise both addresses.</div>"
+            );
+        }
+        AppIdentity::Registered {
+            my_home_assistant: true,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "<div class=\"note\">my.home-assistant.io forwards you to the Home Assistant that \
+                 is saved in this browser. Connect only if that is your own Home Assistant.</div>"
+            );
+        }
+        AppIdentity::Verified { .. } | AppIdentity::Registered { .. } => {}
     }
     out
 }
@@ -318,14 +368,14 @@ fn form(view: &Connect) -> String {
     // A wrong key is explained under the field. A view-only key also changes
     // the access choice, so that is explained above it.
     let (above, below, described) = match view.error {
-        None => (String::new(), String::new(), "key-hint key-limit"),
+        None => (String::new(), String::new(), "key-form key-hint key-limit"),
         Some(KeyError::NotAccepted) => (
             String::new(),
             format!(
                 "<p class=\"error below\" id=\"key-error\" role=\"alert\">{WARNING}That key was \
                  not accepted. Check it and try again.</p>\n"
             ),
-            "key-hint key-limit key-error",
+            "key-form key-hint key-limit key-error",
         ),
         Some(KeyError::ViewOnly) => (
             format!(
@@ -334,7 +384,7 @@ fn form(view: &Connect) -> String {
                  that can operate.</p>\n"
             ),
             String::new(),
-            "key-error key-hint key-limit",
+            "key-error key-form key-hint key-limit",
         ),
     };
     let invalid = if view.error.is_some() {
@@ -346,6 +396,10 @@ fn form(view: &Connect) -> String {
         Access::View => (" checked", ""),
         Access::Operate => ("", " checked"),
     };
+    let not_a_key = match view.app {
+        AppIdentity::Verified { .. } => "",
+        AppIdentity::Registered { .. } => " The app’s client secret is not a key.",
+    };
     let request = escape(&view.request);
     let (absolute, idle) = (days(view.absolute), days(view.idle));
     format!(
@@ -354,6 +408,8 @@ fn form(view: &Connect) -> String {
          <p class=\"consent\">Connect only if you just started this yourself. If someone sent you \
          this link, choose Cancel.</p>\n\
          <label class=\"field\" for=\"key\">Conspect key</label>\n\
+         <p class=\"muted\" id=\"key-form\">A key looks like admin.&lt;secret&gt; or \
+         &lt;key id&gt;.&lt;secret&gt;.{not_a_key}</p>\n\
          <p class=\"muted\" id=\"key-hint\">The app never receives your key.</p>\n\
          <p class=\"muted\" id=\"key-limit\">The app can never do more than this key allows.</p>\n\
          {above}\
@@ -404,15 +460,21 @@ fn connect_page(view: &Connect) -> Parts {
 mod tests {
     use super::*;
 
+    fn verified(host: &str, claimed_name: &str, hosts_differ: bool) -> AppIdentity {
+        AppIdentity::Verified {
+            host: host.to_owned(),
+            claimed_name: claimed_name.to_owned(),
+            hosts_differ,
+        }
+    }
+
     fn connect() -> Connect {
         Connect {
             request: "id".to_owned(),
-            app_host: "app.example".to_owned(),
-            claimed_name: "App".to_owned(),
+            app: verified("app.example", "App", false),
             return_host: "app.example".to_owned(),
             port: None,
             local: false,
-            hosts_differ: false,
             access: Access::View,
             error: None,
             absolute: Duration::from_secs(super::super::table::ABSOLUTE_TTL),
@@ -441,8 +503,7 @@ mod tests {
     fn everything_from_the_client_is_escaped() {
         let hostile = "\"><script>alert('1')</script>&amp;";
         let html = page(Connect {
-            claimed_name: hostile.to_owned(),
-            app_host: hostile.to_owned(),
+            app: verified(hostile, hostile, false),
             return_host: hostile.to_owned(),
             local: true,
             ..connect()
@@ -506,11 +567,62 @@ mod tests {
         assert!(html.contains("This goes to an app on this computer"));
         assert!(html.contains("[::1], port 53682"));
         let html = page(Connect {
-            hosts_differ: true,
+            app: verified("app.example", "App", true),
             ..connect()
         });
         assert!(html.contains("different from the app web address"));
         assert!(html.contains("Connect only if you recognise both addresses."));
+    }
+
+    fn registered(name: &str, my_home_assistant: bool) -> AppIdentity {
+        AppIdentity::Registered {
+            name: name.to_owned(),
+            my_home_assistant,
+        }
+    }
+
+    #[test]
+    fn a_registered_app_is_shown_as_added_and_never_as_verified() {
+        let html = page(Connect {
+            app: registered("Home <b>Assistant</b>", true),
+            return_host: "my.home-assistant.io".to_owned(),
+            ..connect()
+        });
+        assert!(html.contains("Added by an administrator."));
+        assert!(html.contains("<bdi>Home &lt;b&gt;Assistant&lt;/b&gt;</bdi>"));
+        assert!(html.contains("my.<wbr>home-assistant.io"));
+        assert!(html.contains("forwards you to the Home Assistant that is saved in this browser"));
+        let own = page(Connect {
+            app: registered("Home Assistant", false),
+            return_host: "home.example".to_owned(),
+            ..connect()
+        });
+        assert!(own.contains("home.example") && !own.contains("forwards you"));
+        for html in [html, own] {
+            let text = html.to_lowercase();
+            for claim in ["verif", "web address", "calls itself", "any name"] {
+                assert!(!text.contains(claim), "{claim}");
+            }
+        }
+        // On this computer the usual warning stays.
+        let local = page(Connect {
+            app: registered("Tool", false),
+            return_host: "localhost".to_owned(),
+            port: Some(8123),
+            local: true,
+            ..connect()
+        });
+        assert!(local.contains("This goes to an app on this computer"));
+        assert!(local.contains("can claim to be <bdi>Tool</bdi>"));
+        assert!(local.contains("Added by an administrator."));
+    }
+
+    #[test]
+    fn the_key_field_says_what_a_key_looks_like() {
+        let html = page(connect());
+        let hint = "A key looks like admin.&lt;secret&gt; or &lt;key id&gt;.&lt;secret&gt;.";
+        assert!(html.contains(hint));
+        assert!(html.contains("aria-describedby=\"key-form key-hint key-limit\""));
     }
 
     #[test]
@@ -519,8 +631,16 @@ mod tests {
         assert!(!html.contains("autofocus") && !html.contains("aria-invalid=\"true\" "));
         let field = "<input type=\"password\"";
         for (error, describedby, above) in [
-            (KeyError::NotAccepted, "key-hint key-limit key-error", false),
-            (KeyError::ViewOnly, "key-error key-hint key-limit", true),
+            (
+                KeyError::NotAccepted,
+                "key-form key-hint key-limit key-error",
+                false,
+            ),
+            (
+                KeyError::ViewOnly,
+                "key-error key-form key-hint key-limit",
+                true,
+            ),
         ] {
             let html = page(Connect {
                 error: Some(error),
@@ -539,7 +659,7 @@ mod tests {
     #[test]
     fn a_long_host_wraps_after_dots_but_keeps_its_last_label() {
         let html = page(Connect {
-            app_host: "a.b.example.com".to_owned(),
+            app: verified("a.b.example.com", "App", false),
             ..connect()
         });
         assert!(html.contains("a.<wbr>b.<wbr>example.com"));

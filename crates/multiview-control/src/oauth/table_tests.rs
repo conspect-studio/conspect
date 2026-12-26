@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-use super::super::testing::{client, code, Keys, CLIENT};
+use super::super::testing::{caller, client, code, Keys};
 use super::*;
 
 const T0: u64 = 1_800_000_000;
@@ -28,7 +28,9 @@ impl Fixture {
     }
 
     fn refresh(&mut self, token: &str, now: u64) -> Result<Issued, Refused> {
-        self.table.refresh(token, CLIENT, &self.keys, now).unwrap()
+        self.table
+            .refresh(token, &caller(), &self.keys, now)
+            .unwrap()
     }
 
     fn accept(&self, token: &str, now: u64) -> Option<Accepted> {
@@ -84,7 +86,7 @@ fn a_removed_parent_or_a_changed_secret_kills_the_grant() {
     f.keys.remove("op");
     assert!(f.accept(&issued.access, T0).is_none());
     assert_eq!(f.table.live(&f.keys, T0).count(), 0);
-    assert_eq!(f.table.reconcile(&f.keys, T0).len(), 1);
+    assert_eq!(f.table.reconcile(Kind::Document, &f.keys, T0).len(), 1);
 }
 
 #[test]
@@ -196,9 +198,10 @@ fn any_retired_refresh_token_is_a_replay_however_old() {
 fn a_foreign_client_or_unknown_token_changes_nothing() {
     let mut f = Fixture::new();
     let issued = f.open(Access::View);
+    let stranger = Caller::Public("https://other.example/c".to_owned());
     let other = f
         .table
-        .refresh(&issued.refresh, "https://other.example/c", &f.keys, T0)
+        .refresh(&issued.refresh, &stranger, &f.keys, T0)
         .unwrap();
     assert_eq!(other.unwrap_err(), Refused::Unknown);
     assert_eq!(f.refresh("junk", T0).unwrap_err(), Refused::Unknown);
@@ -269,9 +272,9 @@ fn tokens_resolve_to_their_grant_for_revocation() {
         &second.access,
         &second.refresh,
     ] {
-        assert_eq!(f.table.by_token(token).unwrap().id, first.grant);
+        assert_eq!(f.table.by_token(token, &caller()).unwrap().id, first.grant);
     }
-    assert!(f.table.by_token("junk").is_none());
+    assert!(f.table.by_token("junk", &caller()).is_none());
     assert!(f.table.revoke(first.grant).is_some());
     assert!(f.table.revoke(first.grant).is_none());
     assert!(f.accept(&second.access, T0).is_none());
