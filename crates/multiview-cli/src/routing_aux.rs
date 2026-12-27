@@ -41,9 +41,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use multiview_compositor::pipeline::Nv12Image;
@@ -60,7 +60,7 @@ use multiview_framestore::{SwapCell, TileStore};
 #[cfg(test)]
 use crate::nv12_blit::blit_cell;
 use crate::nv12_blit::blit_region;
-use crate::output_fit::{fit_rects, Rect};
+use crate::output_fit::{Rect, fit_rects};
 
 /// Reusable letterbox buffers per feed (§2.4). A buffer still held by an
 /// encoder is not reused; with none free the bus holds for that tick.
@@ -2314,14 +2314,16 @@ mod tests {
                 }
             }
         }
-        assert!(Nv12Image::new(
-            641,
-            481,
-            vec![16; 641 * 481],
-            vec![128; 641 * 481 / 2],
-            canvas().color
-        )
-        .is_err());
+        assert!(
+            Nv12Image::new(
+                641,
+                481,
+                vec![16; 641 * 481],
+                vec![128; 641 * 481 / 2],
+                canvas().color
+            )
+            .is_err()
+        );
         let tile = Arc::new(gradient(640, 480, canvas().color));
         let out = FeedState::default().compose(&tile, canvas()).unwrap();
         assert_eq!((out.width(), out.height()), (1920, 1080));
@@ -2575,10 +2577,11 @@ mod tests {
         sibling.id = "other".into();
         let sibling = AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::new(sibling))));
         let base = LayoutRef::new(Arc::new(body));
-        assert!(base
-            .clone()
-            .with_formatted_cell("unknown", reader.clone(), 3)
-            .is_none());
+        assert!(
+            base.clone()
+                .with_formatted_cell("unknown", reader.clone(), 3)
+                .is_none()
+        );
         let (patched, lease) = base.with_formatted_cell("return", reader, 3).unwrap();
         let mut lease = Some(lease);
         let patched = AuxFeed::new(PictureBus::Layout(patched));
@@ -3795,6 +3798,155 @@ mod tests {
         tx.offer(tick(0));
         join_ended(&mut handle);
         assert!(handle.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn actual_aux_worker_wedge_and_panic_do_not_change_program_ticks() {
+        // Exercise the real routing worker, not only a disconnected tick
+        // receiver. The clock-facing assertions prove that neither failure
+        // mode can interrupt Program's independent tick stream.
+        for panic_worker in [false, true] {
+            let (tx, rx) = aux_tick_channel();
+            tx.active_flag().store(true, Ordering::Release);
+            let block = Arc::new(AtomicBool::new(true));
+            let worker_block = Arc::clone(&block);
+            let entered = Arc::new(AtomicBool::new(false));
+            let worker_entered = Arc::clone(&entered);
+            let stores: StoreLookup = Arc::new(move |_id: &str| {
+                if panic_worker {
+                    panic!("injected routing aux panic");
+                }
+                worker_entered.store(true, Ordering::Release);
+                while worker_block.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                None
+            });
+            let feed = AuxFeed::new(PictureBus::Source("cam".to_owned()));
+            let slot = Arc::clone(&feed.slot);
+            let inputs = AuxInputs {
+                rx,
+                dropped: tx.dropped_counter(),
+                feeds: Arc::new(SwapCell::from_pointee(vec![feed])),
+                stores,
+                preview_selection: None,
+                canvas: canvas(),
+                layout_canvas: crate::aux_layout::LayoutCanvasSpec {
+                    width: 1920,
+                    height: 1080,
+                    color: CanvasColor::default(),
+                    background: [16, 128, 128],
+                },
+                program_lateness: None,
+                cadence: Rational::new(25, 1),
+                tick_ns: 0,
+                me_layouts: None,
+                #[cfg(feature = "overlay")]
+                overlays: None,
+            };
+            let mut handle = spawn_routing_aux(inputs).unwrap();
+            let failed = Arc::clone(&handle.failed);
+            tx.offer(tick(0));
+            if panic_worker {
+                assert!(wait_for(|| failed.load(Ordering::Acquire)));
+                handle.join.take().unwrap().join().unwrap();
+            } else {
+                // Wait until the actual worker enters the store lookup and
+                // remains wedged there before we send more clock ticks.
+                assert!(wait_for(|| entered.load(Ordering::Acquire)));
+            }
+
+            // Run the actual Program runtime and publish its frames while the
+            // real aux worker is blocked or has panicked.
+            let cadence = Rational::new(25, 1);
+            let period = Duration::from_millis(40);
+            let time_source = Arc::new(multiview_engine::clock::ManualTimeSource::new());
+            let time: Arc<dyn multiview_engine::TimeSource> = time_source.clone();
+            let publisher = multiview_engine::EnginePublisher::<u64, i64>::new(512);
+            let mut subscription = publisher.subscribe();
+            let mut runtime = multiview_engine::EngineRuntime::new(
+                multiview_engine::OutputClock::new(cadence).unwrap(),
+                test_program_drive(cadence),
+                time,
+                multiview_engine::CooperativePacer,
+            );
+            let time_control = Arc::clone(&time_source);
+            let control = multiview_engine::WithAuxTick {
+                inner: multiview_engine::ClosureControl(
+                    move |_drive: &mut multiview_engine::CompositorDrive<Nv12Image>| {
+                        time_control.advance(period);
+                    },
+                ),
+                aux: tx.clone(),
+            };
+            let outcome = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(runtime.run_for_with_frame_control(
+                    &publisher,
+                    &multiview_engine::StopSignal::new(),
+                    300,
+                    |frame| frame.tick.index,
+                    |frame| Some(frame.pts().as_nanos()),
+                    control,
+                ))
+                .unwrap();
+            assert_eq!(outcome.ticks, 300);
+            assert_eq!(runtime.frames_repeated(), 0);
+            let mut frames = Vec::with_capacity(300);
+            for _ in 0..300 {
+                frames.push(subscription.try_recv().unwrap());
+            }
+            assert!(
+                frames.windows(2).all(|pair| {
+                    pair[1].seq == pair[0].seq + 1 && pair[1].event > pair[0].event
+                })
+            );
+            assert_eq!(frames.last().unwrap().seq, 300);
+            assert_eq!(*frames.last().unwrap().event, 299 * 40_000_000);
+            let sent = tx.sent_counter().load(Ordering::Relaxed);
+            let dropped = tx.dropped_counter().load(Ordering::Relaxed);
+            assert_eq!(sent + dropped, 301, "every offered tick is accounted");
+            assert_eq!(sent, if panic_worker { 1 } else { 5 });
+            assert_eq!(dropped, if panic_worker { 300 } else { 296 });
+            assert_eq!(failed.load(Ordering::Acquire), panic_worker);
+
+            if !panic_worker {
+                block.store(false, Ordering::Release);
+                drop(tx);
+                assert!(wait_for(|| failed.load(Ordering::Acquire)));
+                handle.join.take().unwrap().join().unwrap();
+                assert!(failed.load(Ordering::Acquire));
+            }
+            assert!(
+                slot.latest.load().is_none(),
+                "worker publishes no stale picture"
+            );
+        }
+    }
+
+    fn test_program_drive(cadence: Rational) -> multiview_engine::CompositorDrive<Nv12Image> {
+        use multiview_compositor::blend::LinearRgba;
+        use multiview_core::layout::{Canvas, Layout};
+        let color = CanvasColor::default().output_tag();
+        multiview_engine::CompositorDrive::new(
+            Arc::new(Layout {
+                name: "aux-test-program".to_owned(),
+                canvas: Canvas {
+                    width: 16,
+                    height: 16,
+                    fps_num: cadence.num,
+                    fps_den: cadence.den,
+                },
+                cells: Vec::new(),
+            }),
+            std::collections::HashMap::new(),
+            Nv12Image::solid(16, 16, 16, 128, 128, color).unwrap(),
+            CanvasColor::default(),
+            LinearRgba::TRANSPARENT,
+        )
+        .unwrap()
     }
 
     #[test]
