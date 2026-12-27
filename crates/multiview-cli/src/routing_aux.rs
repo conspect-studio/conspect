@@ -3813,162 +3813,187 @@ mod tests {
         }
     }
 
+    struct AuxScenario {
+        tx: multiview_engine::AuxTickSender,
+        failed: Arc<AtomicBool>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        slot: Arc<PictureBusSlot>,
+        cleanup: AuxWorkerCleanup,
+    }
+
+    fn spawn_aux_scenario(panic_worker: bool) -> AuxScenario {
+        let (tx, rx) = aux_tick_channel();
+        tx.active_flag().store(true, Ordering::Release);
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let worker_release = Arc::clone(&release);
+        let entered = Arc::new(AtomicBool::new(false));
+        let worker_entered = Arc::clone(&entered);
+        let stores: StoreLookup = Arc::new(move |_id: &str| {
+            assert!(!panic_worker, "injected routing aux panic");
+            worker_entered.store(true, Ordering::Release);
+            let (lock, wake) = &*worker_release;
+            let released = lock.lock().unwrap();
+            let _released = wake.wait_while(released, |done| !*done).unwrap();
+            None
+        });
+        let feed = AuxFeed::new(PictureBus::Source("cam".to_owned()));
+        let slot = Arc::clone(&feed.slot);
+        let inputs = AuxInputs {
+            rx,
+            dropped: tx.dropped_counter(),
+            feeds: Arc::new(SwapCell::from_pointee(vec![feed])),
+            stores,
+            preview_selection: None,
+            canvas: canvas(),
+            layout_canvas: crate::aux_layout::LayoutCanvasSpec {
+                width: 1920,
+                height: 1080,
+                color: CanvasColor::default(),
+                background: [16, 128, 128],
+            },
+            program_lateness: None,
+            cadence: Rational::new(25, 1),
+            tick_ns: 0,
+            me_layouts: None,
+            #[cfg(feature = "overlay")]
+            overlays: None,
+        };
+        let mut handle = spawn_routing_aux(inputs).unwrap();
+        let failed = Arc::clone(&handle.failed);
+        let cleanup = AuxWorkerCleanup {
+            release: Arc::clone(&release),
+            join: Mutex::new(handle.join.take()),
+        };
+        tx.offer(tick(0));
+        if panic_worker {
+            assert!(
+                wait_for(|| failed.load(Ordering::Acquire)),
+                "worker panic not observed"
+            );
+        } else {
+            // Wait until the actual worker enters the store lookup and
+            // remains wedged there before we send more clock ticks.
+            assert!(
+                wait_for(|| entered.load(Ordering::Acquire)),
+                "worker did not enter store lookup"
+            );
+        }
+        AuxScenario {
+            tx,
+            failed,
+            release,
+            slot,
+            cleanup,
+        }
+    }
+
+    fn assert_program_ticks_while_aux_stalls(scenario: AuxScenario, panic_worker: bool) {
+        // Run the actual Program runtime and publish its frames while the
+        // real aux worker is blocked or has panicked.
+        let cadence = Rational::new(25, 1);
+        let period = Duration::from_millis(40);
+        let time_source = Arc::new(multiview_engine::clock::ManualTimeSource::new());
+        let time: Arc<dyn multiview_engine::TimeSource> = time_source.clone();
+        let publisher = multiview_engine::EnginePublisher::<u64, i64>::new(512);
+        let mut subscription = publisher.subscribe();
+        let mut runtime = multiview_engine::EngineRuntime::new(
+            multiview_engine::OutputClock::new(cadence).unwrap(),
+            test_program_drive(cadence),
+            time,
+            multiview_engine::CooperativePacer,
+        );
+        let stop = multiview_engine::StopSignal::new();
+        let worker_stop = stop.clone();
+        let time_control = Arc::clone(&time_source);
+        let control = multiview_engine::WithAuxTick {
+            inner: multiview_engine::ClosureControl(
+                move |_drive: &mut multiview_engine::CompositorDrive<Nv12Image>| {
+                    time_control.advance(period);
+                },
+            ),
+            aux: scenario.tx.clone(),
+        };
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let program_thread = std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(runtime.run_for_with_frame_control(
+                    &publisher,
+                    &worker_stop,
+                    300,
+                    |frame| frame.tick.index,
+                    |frame| Some(frame.pts().as_nanos()),
+                    control,
+                ))
+                .unwrap();
+            result_tx
+                .send((result.ticks, runtime.frames_repeated()))
+                .unwrap();
+        });
+        let (ticks, repeats) = match result_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(result) => result,
+            Err(error) => {
+                stop.stop();
+                program_thread.join().unwrap();
+                panic!("Program runtime stalled while offering aux ticks: {error}");
+            }
+        };
+        program_thread.join().unwrap();
+        assert_eq!(ticks, 300);
+        assert_eq!(repeats, 0);
+        let mut frames = Vec::with_capacity(300);
+        for _ in 0..300 {
+            frames.push(subscription.try_recv().unwrap());
+        }
+        for (index, frame) in frames.iter().enumerate() {
+            let index = u64::try_from(index).unwrap();
+            assert_eq!(frame.seq, index + 1, "Program sequence at {index}");
+            assert_eq!(*frame.event, i64::try_from(index).unwrap() * 40_000_000);
+        }
+        let sent = scenario.tx.sent_counter().load(Ordering::Relaxed);
+        let dropped = scenario.tx.dropped_counter().load(Ordering::Relaxed);
+        assert_eq!(sent + dropped, 301, "every offered tick is accounted");
+        assert_eq!(sent, if panic_worker { 1 } else { 5 });
+        assert_eq!(dropped, if panic_worker { 300 } else { 296 });
+        assert_eq!(scenario.failed.load(Ordering::Acquire), panic_worker);
+
+        {
+            let (lock, wake) = &*scenario.release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        drop(scenario.tx);
+        if !panic_worker {
+            assert!(
+                wait_for(|| scenario.failed.load(Ordering::Acquire)),
+                "worker did not finish after release"
+            );
+            scenario
+                .cleanup
+                .join
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(scenario.failed.load(Ordering::Acquire));
+        }
+        assert!(
+            scenario.slot.latest.load().is_none(),
+            "worker publishes no picture"
+        );
+    }
+
     #[test]
     fn actual_aux_worker_wedge_and_panic_preserve_program_tick_isolation() {
         // Exercise the real routing worker and the real Program clock. This
         // proves tick isolation only; it does not inspect output pixels.
         for panic_worker in [false, true] {
-            let (tx, rx) = aux_tick_channel();
-            tx.active_flag().store(true, Ordering::Release);
-            let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-            let worker_release = Arc::clone(&release);
-            let entered = Arc::new(AtomicBool::new(false));
-            let worker_entered = Arc::clone(&entered);
-            let stores: StoreLookup = Arc::new(move |_id: &str| {
-                if panic_worker {
-                    panic!("injected routing aux panic");
-                }
-                worker_entered.store(true, Ordering::Release);
-                let (lock, wake) = &*worker_release;
-                let released = lock.lock().unwrap();
-                let _released = wake.wait_while(released, |done| !*done).unwrap();
-                None
-            });
-            let feed = AuxFeed::new(PictureBus::Source("cam".to_owned()));
-            let slot = Arc::clone(&feed.slot);
-            let inputs = AuxInputs {
-                rx,
-                dropped: tx.dropped_counter(),
-                feeds: Arc::new(SwapCell::from_pointee(vec![feed])),
-                stores,
-                preview_selection: None,
-                canvas: canvas(),
-                layout_canvas: crate::aux_layout::LayoutCanvasSpec {
-                    width: 1920,
-                    height: 1080,
-                    color: CanvasColor::default(),
-                    background: [16, 128, 128],
-                },
-                program_lateness: None,
-                cadence: Rational::new(25, 1),
-                tick_ns: 0,
-                me_layouts: None,
-                #[cfg(feature = "overlay")]
-                overlays: None,
-            };
-            let mut handle = spawn_routing_aux(inputs).unwrap();
-            let failed = Arc::clone(&handle.failed);
-            let _cleanup = AuxWorkerCleanup {
-                release: Arc::clone(&release),
-                join: Mutex::new(handle.join.take()),
-            };
-            tx.offer(tick(0));
-            if panic_worker {
-                assert!(wait_for(|| failed.load(Ordering::Acquire)));
-                _cleanup
-                    .join
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .unwrap()
-                    .join()
-                    .unwrap();
-            } else {
-                // Wait until the actual worker enters the store lookup and
-                // remains wedged there before we send more clock ticks.
-                assert!(wait_for(|| entered.load(Ordering::Acquire)));
-            }
-
-            // Run the actual Program runtime and publish its frames while the
-            // real aux worker is blocked or has panicked.
-            let cadence = Rational::new(25, 1);
-            let period = Duration::from_millis(40);
-            let time_source = Arc::new(multiview_engine::clock::ManualTimeSource::new());
-            let time: Arc<dyn multiview_engine::TimeSource> = time_source.clone();
-            let publisher = multiview_engine::EnginePublisher::<u64, i64>::new(512);
-            let mut subscription = publisher.subscribe();
-            let mut runtime = multiview_engine::EngineRuntime::new(
-                multiview_engine::OutputClock::new(cadence).unwrap(),
-                test_program_drive(cadence),
-                time,
-                multiview_engine::CooperativePacer,
-            );
-            let stop = multiview_engine::StopSignal::new();
-            let worker_stop = stop.clone();
-            let time_control = Arc::clone(&time_source);
-            let control = multiview_engine::WithAuxTick {
-                inner: multiview_engine::ClosureControl(
-                    move |_drive: &mut multiview_engine::CompositorDrive<Nv12Image>| {
-                        time_control.advance(period);
-                    },
-                ),
-                aux: tx.clone(),
-            };
-            let (result_tx, result_rx) = std::sync::mpsc::channel();
-            let program_thread = std::thread::spawn(move || {
-                let result = tokio::runtime::Builder::new_current_thread()
-                    .enable_time()
-                    .build()
-                    .unwrap()
-                    .block_on(runtime.run_for_with_frame_control(
-                        &publisher,
-                        &worker_stop,
-                        300,
-                        |frame| frame.tick.index,
-                        |frame| Some(frame.pts().as_nanos()),
-                        control,
-                    ))
-                    .unwrap();
-                result_tx
-                    .send((result.ticks, runtime.frames_repeated()))
-                    .unwrap();
-            });
-            let (ticks, repeats) = match result_rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(result) => result,
-                Err(error) => {
-                    stop.stop();
-                    program_thread.join().unwrap();
-                    panic!("Program runtime stalled while offering aux ticks: {error}");
-                }
-            };
-            program_thread.join().unwrap();
-            assert_eq!(ticks, 300);
-            assert_eq!(repeats, 0);
-            let mut frames = Vec::with_capacity(300);
-            for _ in 0..300 {
-                frames.push(subscription.try_recv().unwrap());
-            }
-            for (index, frame) in frames.iter().enumerate() {
-                let index = u64::try_from(index).unwrap();
-                assert_eq!(frame.seq, index + 1, "Program sequence at {index}");
-                assert_eq!(*frame.event, i64::try_from(index).unwrap() * 40_000_000);
-            }
-            let sent = tx.sent_counter().load(Ordering::Relaxed);
-            let dropped = tx.dropped_counter().load(Ordering::Relaxed);
-            assert_eq!(sent + dropped, 301, "every offered tick is accounted");
-            assert_eq!(sent, if panic_worker { 1 } else { 5 });
-            assert_eq!(dropped, if panic_worker { 300 } else { 296 });
-            assert_eq!(failed.load(Ordering::Acquire), panic_worker);
-
-            {
-                let (lock, wake) = &*release;
-                *lock.lock().unwrap() = true;
-                wake.notify_all();
-            }
-            if !panic_worker {
-                drop(tx);
-                assert!(wait_for(|| failed.load(Ordering::Acquire)));
-                _cleanup
-                    .join
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .unwrap()
-                    .join()
-                    .unwrap();
-                assert!(failed.load(Ordering::Acquire));
-            }
-            assert!(slot.latest.load().is_none(), "worker publishes no picture");
+            let scenario = spawn_aux_scenario(panic_worker);
+            assert_program_ticks_while_aux_stalls(scenario, panic_worker);
         }
     }
 
@@ -4004,7 +4029,11 @@ mod tests {
                 ));
             done_tx.send(result.map(|outcome| outcome.stop)).unwrap();
         });
-        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        let completion = done_rx.recv_timeout(Duration::from_millis(50));
+        assert!(
+            completion.is_err(),
+            "runtime unexpectedly completed before stop"
+        );
         stop.stop();
         assert_eq!(
             done_rx
