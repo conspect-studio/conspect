@@ -45,8 +45,11 @@ class AccountActivity : Activity() {
         /** Return to the running broadcast after sign-in (no engine list, no second tap). */
         const val EXTRA_RESUME = "resume"
         // Preserve sign-out/startup order when Android recreates this Activity.
+        private val redirect = studio.conspect.cast.tv.live.account.RedirectHandoff<RedirectResult>()
         private val accountLifecycle = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "account-lifecycle") }
     }
+
+    private enum class RedirectResult { SIGNED_IN, CANCELLED, REFUSED, UNREACHABLE }
 
     private val main = Handler(Looper.getMainLooper())
     private val http by lazy { HttpsEngineHttp(null) }
@@ -65,7 +68,7 @@ class AccountActivity : Activity() {
         LiveConnection.account = tokens
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(24), dp(24), dp(24)) }
         setContentView(ScrollView(this).apply { setBackgroundColor(BG); fitsSystemWindows = true; addView(body) })
-        if (!handleRedirect(intent)) start()
+        if (!handleRedirect(intent) && !observeRedirect()) start()
     }
 
     override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out); out.putBoolean("resume", resume) }
@@ -110,20 +113,43 @@ class AccountActivity : Activity() {
     private fun handleRedirect(i: Intent?): Boolean {
         val uri = i?.data?.toString()
         if (!signIn.isCallback(uri)) return false
-        callbackAccepted = true
         i?.data = null
-        body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
-        io {
-            val r = signIn.complete(checkNotNull(uri))
-            main.post {
-                when (r) {
-                    is SignIn.Result.SignedIn -> io { tokens.signedIn(r.tokens); main.post { afterSignIn() } }
-                    is SignIn.Result.Refused -> signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
-                    SignIn.Result.Unreachable -> signedOut("Could not reach Conspect. Check the connection and try again.")
-                }
+        if (redirect.begin()) {
+            val callback = checkNotNull(uri)
+            accountLifecycle.execute {
+                val result = runCatching {
+                    when (val r = signIn.complete(callback)) {
+                        is SignIn.Result.SignedIn -> { tokens.signedIn(r.tokens); RedirectResult.SIGNED_IN }
+                        is SignIn.Result.Refused -> if (r.error == "access_denied") RedirectResult.CANCELLED else RedirectResult.REFUSED
+                        SignIn.Result.Unreachable -> RedirectResult.UNREACHABLE
+                    }
+                }.getOrDefault(RedirectResult.UNREACHABLE)
+                main.post { redirect.complete(result) }
             }
         }
+        return observeRedirect()
+    }
+
+    private val redirectResult: (RedirectResult) -> Unit = { result ->
+        when (result) {
+            RedirectResult.SIGNED_IN -> afterSignIn()
+            RedirectResult.CANCELLED -> signedOut(null)
+            RedirectResult.REFUSED -> signedOut("Sign-in did not complete. Try again.")
+            RedirectResult.UNREACHABLE -> signedOut("Could not reach Conspect. Check the connection and try again.")
+        }
+    }
+
+    private fun observeRedirect(): Boolean {
+        if (!redirect.active) return false
+        callbackAccepted = true
+        body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
+        redirect.attach(redirectResult)
         return true
+    }
+
+    override fun onDestroy() {
+        redirect.detach(redirectResult)
+        super.onDestroy()
     }
 
     private fun afterSignIn() {
