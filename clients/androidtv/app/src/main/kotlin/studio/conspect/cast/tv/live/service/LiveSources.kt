@@ -107,7 +107,7 @@ internal object ReturnPreview {
 /**
  * The engine's return over MoQ ([MoqReturnPlayer]) as the rig's [ReturnLeg]: the mix-minus output, audio at the live
  * edge (USAGE_VOICE_COMMUNICATION, so the mic's echo canceller hears it as far-end), the picture on the PiP surface
- * when one is shown at start. A held leg (auth, session) is resumed by the rig's supervisor path, never by a stop.
+ * whenever one is available. A held leg (auth, session) is resumed by the rig's supervisor path, never by a stop.
  */
 internal class MoqReturnLeg(private val context: Context, private val leases: studio.conspect.cast.tv.live.session.LeaseSource,
     private val tls: studio.conspect.cast.tv.live.moq.MoqTls, private val changed: () -> Unit) : ReturnLeg {
@@ -121,7 +121,7 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
         if (player != null) return
         output = ReturnRoute.apply(context)
         android.util.Log.i("LiveReturn", "return start output=$output")
-        player = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, ReturnPreview.surface?.takeIf { it.isValid }, tls, { st ->
+        player = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, null, tls, { st ->
             // The leg's state by kind and failure class only (never a URL or ticket): the combined round's return
             // never played in run 51862616491 with nothing in logcat to say why.
             android.util.Log.i("LiveReturn", "return state ${st.javaClass.simpleName}" +
@@ -129,7 +129,7 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
             val now = st is studio.conspect.cast.tv.live.session.LegState.Live
             if (now != live) { live = now; changed() }
             onState(st)
-        }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }).also { it.start() }
+        }, picture = { ReturnPreview.surface }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }).also { it.start() }
     }
     override fun stop() {
         player?.stop(); player = null
