@@ -4,26 +4,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class InputPressureTest {
-    @Test fun interleavedOffersAndBrokenLoggerCannotCorruptAdmission() {
-        val notes = mutableListOf<String>()
-        val trace = InputPressure { notes.add(it); error("sink failed") }
-        val first = trace.arrived(0, 0)!!
-        val second = trace.arrived(90_000_000, 33_333)!!
-        second.finish(91_000_000, true)
-        first.finish(120_000_000, false)
-        assertTrue(notes.last().contains("n=1 queued=false arrival_us=0 pts_delta_us=0 admission_us=120000"))
+    @Test fun interleavedSamplesAreEmittedOnlyOnRetirement() {
+        val trace = InputPressure()
+        val first = trace.arrived(0, 0)
+        val second = trace.arrived(90_000_000, 33_333)
+        trace.finish(second, 91_000_000, true)
+        trace.finish(first, 120_000_000, false)
+        val lines = mutableListOf<String>()
+        trace.flush(200_000_000) { lines.add(it); error("sink failed") }
+        trace.flush(200_000_000) { fail("flushed twice") }
+        assertEquals(listOf(
+            "input_pressure n=2 queued=true age_us=110000 arrival_us=90000 pts_delta_us=33333 admission_us=1000",
+            "input_pressure n=1 queued=false age_us=200000 arrival_us=0 pts_delta_us=0 admission_us=120000",
+        ), lines)
     }
 
-    @Test fun separatesLateSourceFromCodecStallAndRefusal() {
-        val notes = mutableListOf<String>()
-        val trace = InputPressure { notes.add(it) }
-        trace.arrived(0, 0)?.finish(1_000, true)
-        assertTrue(notes.isEmpty())
-        trace.arrived(120_000_000, 33_333)?.finish(120_001_000, true)
-        assertTrue(notes.single().contains("arrival_us=120000 pts_delta_us=33333 admission_us=1"))
-        trace.arrived(130_000_000, 66_666)?.finish(230_000_000, false)
-        assertTrue(notes.last().contains("queued=false arrival_us=10000 pts_delta_us=33333 admission_us=100000"))
-        repeat(100) { trace.arrived(300_000_000, 0)?.finish(400_000_000, true) }
-        assertEquals(24, notes.size)
+    @Test fun fixedOfferAndEventBudgetsDoNotGrow() {
+        val trace = InputPressure()
+        val slots = List(4) { trace.arrived(0, 0) }
+        assertEquals(-1, trace.arrived(0, 0))
+        slots.forEach { trace.finish(it, 0, false, observe = false) }
+        repeat(100) { trace.finish(trace.arrived(0, 0), 100_000_000, false) }
+        assertEquals(-1, trace.arrived(0, 0))
+        val lines = mutableListOf<String>()
+        trace.flush(200_000_000, lines::add)
+        assertEquals(24, lines.size)
     }
 }

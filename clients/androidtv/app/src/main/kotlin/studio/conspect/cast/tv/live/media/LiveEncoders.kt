@@ -219,7 +219,7 @@ internal class LiveVideoEncoder(
                     fill: (Array<Image.Plane>) -> Unit): Boolean =
         inputUsers.use(false) { offerFilledInside(timestampNs, active, waitMs, trace, fill) }
 
-    private val pressure = InputPressure(MediaStages::orphanLine)
+    private val pressure = InputPressure()
 
     private fun offerFilledInside(timestampNs: Long, active: () -> Boolean, waitMs: Long, trace: InputPressure?,
                     fill: (Array<Image.Plane>) -> Unit): Boolean {
@@ -230,9 +230,12 @@ internal class LiveVideoEncoder(
         // buffer, see [offer]); a slower encoder still drops.
         val st = MediaStages.frames
         val t0 = System.nanoTime()
-        val sample = trace?.arrived(t0, pts)
+        val sample = trace?.arrived(t0, pts) ?: -1
+        var measured = false
+        var queuedInput = false
+        try {
         val index = freeInputs.poll() ?: (if (waitMs > 0) freeInputs.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS) else null)
-            ?: run { dropped++; droppedBusy++; st.tick("live_no_input"); sample?.finish(System.nanoTime(), false); return false }
+            ?: run { dropped++; droppedBusy++; st.tick("live_no_input"); measured = true; return false }
         st.add("live_wait", System.nanoTime() - t0)
         try {
             val t1 = System.nanoTime()
@@ -246,11 +249,14 @@ internal class LiveVideoEncoder(
             codec.queueInputBuffer(index, 0, cfg.width * cfg.height * 3 / 2, pts, 0)
             val queued = System.nanoTime()
             st.add("live_queue", queued - t3)
-            sample?.finish(queued, true)
+            measured = true; queuedInput = true
             return true
         } catch (e: IllegalStateException) {
             if (!released) onError(e)
             return false
+        }
+        } finally {
+            if (sample >= 0) trace?.finish(sample, System.nanoTime(), queuedInput, measured)
         }
     }
 
@@ -315,6 +321,7 @@ internal class LiveVideoEncoder(
             handler.post {
                 runCatching { codec.stop() }; runCatching { codec.release() }
                 runCatching { inputSurface?.release() }
+                pressure.flush(System.nanoTime(), MediaStages::orphanLine)
                 thread.quitSafely()
             }
         }
