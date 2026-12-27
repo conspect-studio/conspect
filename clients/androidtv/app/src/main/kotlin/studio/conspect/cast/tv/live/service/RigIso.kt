@@ -57,7 +57,7 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
 
     private inner class Take(private val controller: IsoController, private val id: String, private val rec: RigIsoRecorder) : LiveRig.IsoTake {
         override fun frame(image: Image) { rec.offerImage(image) }
-        override fun frameFilled(ns: Long, fill: (Array<Image.Plane>) -> Unit) { rec.offerFilled(ns, fill = fill) }
+        override fun frameFilled(ns: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit) { rec.offerFilled(ns, waitMs, fill) }
         override fun pcm(block: ShortArray, us: Long) = rec.pushPcm(block, us)
         override val framesDropped: Long get() = rec.framesDropped
         override val bytes: Long get() = rec.bytes

@@ -107,7 +107,7 @@ internal class LiveRig(
     }
     internal interface IsoTake {
         fun frame(image: android.media.Image)
-        fun frameFilled(ns: Long, fill: (Array<android.media.Image.Plane>) -> Unit)
+        fun frameFilled(ns: Long, waitMs: Long, fill: (Array<android.media.Image.Plane>) -> Unit)
         fun pcm(block: ShortArray, us: Long)
         /** Blocking: closes the file and publishes it. Called off the rig thread. */
         fun close(clean: Boolean)
@@ -336,9 +336,10 @@ internal class LiveRig(
         }
         override fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long, fill: (Array<android.media.Image.Plane>) -> Unit): Boolean {
             frameArrived()
-            iso?.frameFilled(timestampNs, fill)
+            val budget = studio.conspect.cast.tv.live.media.FrameBudget(waitMs)
+            iso?.frameFilled(timestampNs, budget.isoWaitMs(), fill)
             var took = false
-            for (e in swap.targets()) took = e.offerFilled(timestampNs, active, waitMs, fill) or took
+            for (e in swap.targets()) took = e.offerFilled(timestampNs, active, budget.remainingMs(), fill) or took
             return took
         }
     }

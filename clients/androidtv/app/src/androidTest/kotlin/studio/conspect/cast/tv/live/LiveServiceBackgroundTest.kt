@@ -58,7 +58,7 @@ class LiveServiceBackgroundTest {
                 val period = 1_000_000_000L / cfg.fps
                 val start = System.nanoTime()
                 while (!stop.get()) {
-                    encoder.offerFilled(start + frame * period, { !stop.get() }, 500L / cfg.fps) { planes ->
+                    encoder.offerFilled(start + frame * period, { !stop.get() }, studio.conspect.cast.tv.live.media.FrameBudget.forRate(cfg.fps)) { planes ->
                         val y = planes[0]; val b = y.buffer
                         for (row in 0 until cfg.height step 8) for (col in 0 until cfg.width step 8) {
                             val i = row * y.rowStride + col * y.pixelStride
