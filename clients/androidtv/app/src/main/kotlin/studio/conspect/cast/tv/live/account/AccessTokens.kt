@@ -40,6 +40,7 @@ internal class AccessTokens(
      * one may still be the only token on disk). Network: call off the main thread.
      */
     @Synchronized fun signedIn(t: Tokens) {
+        locallySignedOut = false
         val old = cached?.refresh ?: store.loadRefresh()
         cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()).withRefreshRetryId(null); unsaved = true; saveIfNeeded()
         if (old != null && old != t.refresh && !unsaved) {
@@ -47,9 +48,19 @@ internal class AccessTokens(
         }
     }
 
+    private var locallySignedOut = false
+
+    /** Local sign-out serializes with refresh. Do not revoke a grant or stop a running broadcast here. */
+    @Synchronized fun signOut(): Boolean {
+        locallySignedOut = true
+        cached = null
+        unsaved = false
+        return store.clear()
+    }
+
     /** Days left before the server refuses this sign-in chain, for the in-app warning; null when signed out. */
     @Synchronized fun chain(): ChainAge.Status? =
-        (cached?.firstAuthMs ?: store.loadFirstAuthMs())?.let { ChainAge.status(it, nowMs()) }
+        if (locallySignedOut) null else (cached?.firstAuthMs ?: store.loadFirstAuthMs())?.let { ChainAge.status(it, nowMs()) }
 
     /** Tests: a session whose store write already failed. */
     @Synchronized internal fun signedInWithoutStore(t: Tokens) { cached = t }
@@ -68,6 +79,7 @@ internal class AccessTokens(
      * than start a refresh on an unreliable link.
      */
     @Synchronized fun get(linkBad: Boolean = false): ConnectedPublish.AccessResult {
+        if (locallySignedOut) return ConnectedPublish.AccessResult.RefreshRefused
         saveIfNeeded()
         // A usable access token in memory does not prove its successor refresh token reached disk.
         if (unsaved) return ConnectedPublish.AccessResult.Unreachable

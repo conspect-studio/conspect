@@ -73,7 +73,7 @@ internal class TokenStore(private val file: File, private val sealer: Sealer) {
     private val aad = "conspect-account-v1:${file.name}".toByteArray()
 
     @Synchronized fun save(t: Tokens) {
-        val refresh = t.refresh ?: return clear()
+        val refresh = t.refresh ?: run { clear(); return }
         val json = JSONObject().put("v", 1).put("refresh", refresh).put("sub", t.subject ?: JSONObject.NULL)
             .put("auth_at", t.firstAuthMs ?: JSONObject.NULL).put("refresh_retry_id", t.refreshRetryId ?: JSONObject.NULL).toString()
         val tmp = File(file.parentFile, file.name + ".tmp")
@@ -107,8 +107,10 @@ internal class TokenStore(private val file: File, private val sealer: Sealer) {
         }.getOrNull()
     }
 
-    @Synchronized fun clear() {
+    @Synchronized fun clear(): Boolean {
         file.delete()
-        File(file.parentFile, file.name + ".tmp").delete()
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.delete()
+        return !file.exists() && !tmp.exists()
     }
 }

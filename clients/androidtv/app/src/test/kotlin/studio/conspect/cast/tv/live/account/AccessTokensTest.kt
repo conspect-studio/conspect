@@ -222,6 +222,37 @@ class AccessTokensTest {
         assertEquals(1, http.forms.size)
     }
 
+    @Test fun signOutAlsoClearsTheSharedAccessTokenAndCannotRefreshIt() {
+        val st = store()
+        val http = Http(ArrayDeque())
+        val a = AccessTokens(http, st, { 1L }, "https://a/t")
+        a.signedIn(Tokens("cached", 900_000, "old-refresh", null))
+        assertEquals(ConnectedPublish.AccessResult.Token("cached"), a.get())
+        assertTrue(a.signOut())
+        assertNull(a.chain())
+        assertNull(st.loadRefresh())
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, a.get(linkBad = true))
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, AccessTokens(http, st).get())
+        assertTrue(http.forms.isEmpty())
+        a.signedIn(Tokens("fresh", 900_000, "new-refresh", null))
+        assertEquals(ConnectedPublish.AccessResult.Token("fresh"), a.get())
+    }
+
+    @Test fun incompleteSignOutIsReportedAndCanBeRetried() {
+        val root = Files.createTempDirectory("signout")
+        val st = TokenStore(root.resolve("account.bin").toFile(), plain)
+        val http = Http(ArrayDeque())
+        val a = AccessTokens(http, st, { 1L }, "https://a/t")
+        a.signedIn(Tokens("cached", 900_000, "old-refresh", null))
+        val busy = Files.createDirectory(root.resolve("account.bin.tmp"))
+        val child = Files.createFile(busy.resolve("busy"))
+        assertTrue(!a.signOut())
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, a.get())
+        assertTrue(http.forms.isEmpty())
+        Files.delete(child)
+        assertTrue(a.signOut())
+    }
+
     @Test fun chainAgeThresholds() {
         val d = 86_400_000L
         assertNull(ChainAge.status(0, 20 * d).text)

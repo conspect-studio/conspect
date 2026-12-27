@@ -224,9 +224,19 @@ class AccountActivity : Activity() {
     }
 
     private fun signOut() {
-        KeystoreKey.store(this).clear()
-        LiveConnection.current = null
-        signedOut(null)
+        // A refresh can hold the shared account lock during HTTP. Never wait for it on the UI thread.
+        body.removeAllViews()
+        io {
+            val cleared = runCatching { tokens.signOut() }.getOrDefault(false)
+            main.post {
+                LiveConnection.current = null
+                if (cleared) signedOut(null) else {
+                    body.removeAllViews()
+                    body.addView(text("Could not clear this sign-in. Try again.", 15f, WARN))
+                    body.addView(button("Sign out") { signOut() }, lp(top = 24))
+                }
+            }
+        }
     }
 
     // ---- views ---------------------------------------------------------------------------------------------------
