@@ -197,6 +197,8 @@ internal class RigIsoRecorder(
     private fun offerFilledUnguarded(timestampNs: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit): Boolean =
         inputUsers.use(false) { offerFilledInside(timestampNs, waitMs, fill) }
 
+    private val pressure = IsoInputPressure(1_500_000L / fps)
+
     private fun offerFilledInside(timestampNs: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (!accepting || failed || inputSurface != null) return false
         framesIn++
@@ -204,7 +206,11 @@ internal class RigIsoRecorder(
         val st = MediaStages.frames
         val t0 = System.nanoTime()
         val index = freeVideo.poll() ?: (if (waitMs > 0) freeVideo.poll(waitMs, TimeUnit.MILLISECONDS) else null)
-            ?: run { framesDropped++; st.tick("iso_no_input"); return false }
+            ?: run {
+                framesDropped++; st.tick("iso_no_input")
+                pressure.record(pts, (System.nanoTime() - t0) / 1_000, queued = false)
+                return false
+            }
         st.add("iso_wait", System.nanoTime() - t0)
         return try {
             val t1 = System.nanoTime()
@@ -215,6 +221,7 @@ internal class RigIsoRecorder(
             if (!accepting) { freeVideo.add(index); return false }
             video.queueInputBuffer(index, 0, width * height * 3 / 2, pts, 0)
             val t4 = System.nanoTime(); st.add("iso_queue", t4 - t3)
+            pressure.record(pts, (t4 - t0) / 1_000, queued = true)
             // In the encoder now (queued, not yet out): the depth before this frame, as a duration-free sample.
             synchronized(queuedNs) { st.add("iso_depth", queuedNs.size * 1_000_000L); if (queuedNs.size < 64) queuedNs[pts] = t4 }
             true
@@ -419,7 +426,8 @@ internal class RigIsoRecorder(
         val stopped = CountDownLatch(1)
         val audioStopped = CountDownLatch(1)
         // After the last camera-thread copy has left (no input image is written after the codec's memory goes).
-        inputUsers.close { handler.post { runCatching { video.stop() }; runCatching { video.release() }; runCatching { inputSurface?.release() }; stopped.countDown() } }
+        inputUsers.close { handler.post { runCatching { video.stop() }; runCatching { video.release() }; runCatching { inputSurface?.release() }; stopped.countDown()
+            pressure.flush { android.util.Log.i("RigIso", it) } } }
         audioHandler.post { runCatching { audio?.stop() }; runCatching { audio?.release() }; audioStopped.countDown() }
         stopped.await(timeoutMs, TimeUnit.MILLISECONDS)
         audioStopped.await(timeoutMs, TimeUnit.MILLISECONDS)
