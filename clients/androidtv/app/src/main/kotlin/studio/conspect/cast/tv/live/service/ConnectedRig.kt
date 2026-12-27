@@ -22,6 +22,7 @@ internal class LiveDestination(
     val engineBaseUrl: () -> String,
     val sourceId: String,
     val sessionToken: () -> String,
+    val leaseConnection: () -> studio.conspect.cast.tv.live.session.LeaseConnection,
     val tls: MoqTls = MoqTls(),
     /** A fresh grant and engine session (the connected flow's [ConnectedPublish.renew]); runs off the rig thread. */
     val renew: (() -> Pair<RenewOutcome, PersonReason?>)? = null,
@@ -33,7 +34,7 @@ internal class LiveDestination(
     companion object {
         /** The connected flow's session for [publish]: its base URL and token move with every renewal. */
         fun of(publish: ConnectedPublish) = LiveDestination({ checkNotNull(publish.engineBaseUrl) }, publish.publish.id,
-            publish::sessionToken, renew = publish::renew,
+            publish::sessionToken, publish::leaseConnection, renew = publish::renew,
             returnOutputId = publish.engine.returnFor(publish.publish.id)?.id)
     }
 }
@@ -62,7 +63,7 @@ internal object ConnectedRig {
             // Network calls: on their own thread, never the rig's.
             Thread({ val (o, p) = renew(); done(o, p) }, "live-renew").start()
         } }, returnFor = destination.returnOutputId?.let { out -> { changed2 ->
-            MoqReturnLeg(context, EnginePlayLeases(HttpsEngineHttp(null), destination.engineBaseUrl, out, destination.sessionToken,
+            MoqReturnLeg(context, EnginePlayLeases(HttpsEngineHttp(null), destination.leaseConnection, out,
                 System::currentTimeMillis), destination.tls, changed2)
         } }, isoFor = cameraId?.let { id -> RigIso(context) { camera?.cameraId ?: id } }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }

@@ -267,8 +267,11 @@ internal class LiveSupervisor(
 
     private fun renew(): List<SupEffect> { renewing = true; renewAt = null; return listOf(SupEffect.RenewSession) }
 
+    val needsInteractiveSessionSignIn: Boolean get() = signInNeeded && sessionHeld().isNotEmpty()
+
     private fun renewed(e: SupEvent.Renewed): List<SupEffect> {
         renewing = false
+        if (sessionHeld().isEmpty()) { renewAt = null; renewFailures = 0; return emptyList() }
         return when (e.outcome) {
             RenewOutcome.OK -> {
                 renewFailures = 0; signInNeeded = false
@@ -302,8 +305,11 @@ internal class LiveSupervisor(
     private fun tick(nowMs: Long): List<SupEffect> {
         val fx = mutableListOf<SupEffect>()
         renewAt?.let { if (nowMs >= it) {
-            fx += renew()
-            sessionHeld().forEach { leg -> fx += SupEffect.Resume(leg) }
+            val legs = sessionHeld()
+            if (legs.isEmpty()) { renewAt = null; renewFailures = 0 } else {
+                fx += renew()
+                legs.forEach { leg -> fx += SupEffect.Resume(leg) }
+            }
         } }
         for ((leg, at) in retryAt.entries.toList()) {
             if (nowMs < at || leg !in held) continue

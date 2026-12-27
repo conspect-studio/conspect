@@ -187,6 +187,8 @@ internal class LiveRig(
     /** The mic meter 0..8 (from the mic source when it measures; 0 otherwise). */
     val micLevel: Int get() = audio?.level ?: 0
         /** The publish leg is held for a new session (the engine ended or forgot ours): nothing reaches the studio. */
+    @Volatile var sessionSignInRequired = false
+        private set
     val sessionLost: Boolean get() = (view?.leg as? LegState.Held)?.kind == studio.conspect.cast.tv.live.session.HoldKind.SESSION
     private val thread = HandlerThread("live-rig").apply { start() }
     /** Fault boundary: a throw in one rig step drops that step (logged); the rig thread and every source keep running. */
@@ -312,7 +314,10 @@ internal class LiveRig(
                 maxOf(0L, e.atMs - nowMs()))
         }
         val n = supervisor.notices
-        if (n != notices) { notices = n; onChanged() }
+        val needsSignIn = supervisor.needsInteractiveSessionSignIn
+        if (n != notices || needsSignIn != sessionSignInRequired) {
+            notices = n; sessionSignInRequired = needsSignIn; onChanged()
+        }
     }
 
     /**

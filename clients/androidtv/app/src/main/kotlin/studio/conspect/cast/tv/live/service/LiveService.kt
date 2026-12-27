@@ -500,7 +500,7 @@ class LiveService : Service() {
                 lastOtherDevice = other
                 if (other && visibleScreens == 0) post(listOf(OffScreenEvent.OTHER_DEVICE))
             }
-            val signIn = studio.conspect.cast.tv.live.session.Notice.SignInNeeded in n && r.sessionLost
+            val signIn = r.sessionSignInRequired
             apply(controller.on(LiveEvent.SessionNotice(held, signIn)))
         }
         notifyLive(); publish()

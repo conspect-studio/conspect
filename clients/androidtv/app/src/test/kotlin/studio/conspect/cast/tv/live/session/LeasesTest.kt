@@ -51,7 +51,7 @@ class LeasesTest {
         }
         var base = "https://old.test"
         var token = "old"
-        val leases = EnginePlayLeases(http, { base }, "return", { token }, { 0L })
+        val leases = EnginePlayLeases(http, { LeaseConnection(base, token) }, "return", { 0L })
         val old = leases.acquire()
         base = "https://new.test"
         token = "new"
