@@ -117,7 +117,7 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
     /** For the CI evidence: the player's own counters. */
     val player_: studio.conspect.cast.tv.live.moq.MoqReturnPlayer? get() = player
 
-    override fun start() {
+    override fun start(onState: (studio.conspect.cast.tv.live.session.LegState) -> Unit) {
         if (player != null) return
         output = ReturnRoute.apply(context)
         android.util.Log.i("LiveReturn", "return start output=$output")
@@ -128,6 +128,7 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
                 ((st as? studio.conspect.cast.tv.live.session.LegState.Held)?.let { " failure=${it.failure.javaClass.simpleName}" } ?: ""))
             val now = st is studio.conspect.cast.tv.live.session.LegState.Live
             if (now != live) { live = now; changed() }
+            onState(st)
         }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }).also { it.start() }
     }
     override fun stop() {
@@ -138,6 +139,7 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
     /** Where the return is heard now (the screen names it). */
     @Volatile var output: ReturnOutput? = null
         private set
+    override fun resume() { player?.resume() }
     override fun networkChanged() { player?.networkChanged() }
 }
 

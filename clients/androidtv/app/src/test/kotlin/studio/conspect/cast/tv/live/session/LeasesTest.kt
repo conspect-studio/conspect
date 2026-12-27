@@ -40,6 +40,30 @@ class LeasesTest {
         }
     }
 
+    @Test fun returnLeaseFollowsMoveWithoutDeletingOnReplacementEngine() {
+        val requests = mutableListOf<Triple<String, String, String?>>()
+        val http = object : EngineHttp {
+            override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse {
+                requests += Triple(method, url, bearer)
+                return EngineResponse(201, """{"lease_id":"id","generation":1,"expires_in_ms":9000,
+                    "url":"https://media.test/moq","broadcast":"media"}""", null)
+            }
+        }
+        var base = "https://old.test"
+        var token = "old"
+        val leases = EnginePlayLeases(http, { base }, "return", { token }, { 0L })
+        val old = leases.acquire()
+        base = "https://new.test"
+        token = "new"
+        val next = leases.acquire()
+        leases.release(old)
+        leases.release(next)
+        val path = "/api/v1/preview/outputs/return/moq"
+        assertEquals(listOf(Triple("POST", "https://old.test$path", "old"),
+            Triple("POST", "https://new.test$path", "new"),
+            Triple("DELETE", "https://new.test$path/id?generation=1", "new")), requests)
+    }
+
     @Test fun publishLeaseUsesTicketExpiryForTheDial() {
         val json = """{"lease_id":"p1","generation":1,"url":"https://e/moq/ingest/cam-1?ticket=T","broadcast":"cam-1",
             "protocol":"moq-transport-16","tracks":{"camera":true,"mic":false},"ticket_expires_in_ms":30000,

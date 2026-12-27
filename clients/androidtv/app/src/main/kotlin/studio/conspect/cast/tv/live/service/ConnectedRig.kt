@@ -62,7 +62,7 @@ internal object ConnectedRig {
             // Network calls: on their own thread, never the rig's.
             Thread({ val (o, p) = renew(); done(o, p) }, "live-renew").start()
         } }, returnFor = destination.returnOutputId?.let { out -> { changed2 ->
-            MoqReturnLeg(context, EnginePlayLeases(HttpsEngineHttp(null), destination.engineBaseUrl(), out, destination.sessionToken,
+            MoqReturnLeg(context, EnginePlayLeases(HttpsEngineHttp(null), destination.engineBaseUrl, out, destination.sessionToken,
                 System::currentTimeMillis), destination.tls, changed2)
         } }, isoFor = cameraId?.let { id -> RigIso(context) { camera?.cameraId ?: id } }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
