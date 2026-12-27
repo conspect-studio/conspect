@@ -77,7 +77,7 @@ internal class RigIsoRecorder(
     /** Queue time per video pts, for the encoder's own latency (input queued to output out): [MediaStages]. */
     private val queuedNs = HashMap<Long, Long>()
     private val freeAudio = ArrayDeque<Int>()
-    private val pendingPcm = ArrayDeque<Pair<ShortArray, Long>>()
+    private val pendingPcm = IsoPcmQueue<Pair<ShortArray, Long>>()
     private var videoTrack = -1
     private var audioTrack = -1
     private var muxing = false
@@ -232,8 +232,7 @@ internal class RigIsoRecorder(
         lastPcmEndUs = ptsUs + pcm.size * 1_000_000L / LiveAudioEncoder.RATE
         audioHandler.post {
             if (!accepting) return@post
-            if (pendingPcm.size >= 32) { pendingPcm.removeFirst(); pcmDropped++ }
-            pendingPcm.addLast(pcm to ptsUs)
+            if (pendingPcm.offer(pcm to ptsUs)) pcmDropped++
             feedAudio()
         }
     }
