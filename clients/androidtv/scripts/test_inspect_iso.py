@@ -92,6 +92,16 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(report['identical_adjacent_pairs'], 1 if compare else None)
             self.assertEqual(report['longest_identical_run_frames'], 2 if compare else None)
 
+    def test_leading_gap_does_not_mask_smaller_packet_hole(self):
+        pictures = iso.PictureStats('1/48000')
+        pictures.add(0)
+        pictures.add(48000)
+        audio = iso.AudioStats('1/48000', pictures)
+        audio.add(4800, 4800)
+        audio.add(13440, 34560)
+        self.assertEqual(audio.gap_summary(), (2, 100000))
+        self.assertEqual(audio.longest_after_lead * 1000000, 80000)
+
     def test_equal_uncovered_totals_can_hide_different_longest_gaps(self):
         pictures = iso.PictureStats('1/48000')
         pictures.add(48000)

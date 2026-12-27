@@ -1690,6 +1690,12 @@ class SwitchProofTest(unittest.TestCase):
         self.assertEqual((True, 270, 412), (r['front'], r['sent_rotation'], r['switch_ms']))
         self.assertEqual(0, r['longest_video_gap_s'])
 
+    def test_dominant_lead_cannot_hide_an_internal_hole(self):
+        report = dict(audio_gap_count=2, max_audio_gap_us_ceil=100000, leading_audio_gap_us_ceil=100000)
+        self.assertTrue(mp.iso_sound_holes(report))
+        for gap in (25000, 25001, 80000, 100000):
+            self.assertEqual(bool(mp.iso_sound_holes(dict(report, max_post_lead_audio_gap_us_ceil=gap))), gap > 25000)
+
     def test_a_one_second_gap_is_allowed_two_are_not(self):
         flow = dict(self.FLOW); flow[101] = (0, 47)
         self.assertTrue(mp.switch_proof(self.y4m(8, 4, 40), self.y4m(8, 4, 160), flow, 100, self.LOG)['ok'])

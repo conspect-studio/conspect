@@ -63,7 +63,7 @@ class AudioStats:
         self.last = pictures.last * pictures.scale
         self.end = self.first
         self.first_covered = self.last_covered = None
-        self.gaps = self.longest_gap = 0
+        self.gaps = self.longest_gap = self.longest_after_lead = 0
 
     def add(self, pts, count):
         if count <= 0 or (self.previous is not None and pts <= self.previous):
@@ -75,6 +75,8 @@ class AudioStats:
         left = min(self.last, max(self.end, start))
         if left > self.end:
             self.gaps += 1
+            if self.first_covered is not None:
+                self.longest_after_lead = max(self.longest_after_lead, left - self.end)
             self.longest_gap = max(self.longest_gap, left - self.end)
         self.end = max(left, min(stop, self.last))
         if self.end > left:
@@ -215,7 +217,7 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
     # can also cause disagreement; flag for review rather than diagnose loss.
     result['indexed_pictures'] = None if indexed in (None, 'N/A') else int(indexed)
     result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None, signal_detected=None,
-                  audio_gap_count=None, max_audio_gap_us_ceil=None,
+                  max_post_lead_audio_gap_us_ceil=None, audio_gap_count=None, max_audio_gap_us_ceil=None,
                   leading_audio_gap_us_ceil=None, trailing_audio_gap_us_ceil=None)
     if mic:
         audio = AudioStats(audio_scale, pictures)
@@ -226,6 +228,9 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
         if not audio.samples:
             raise ValueError('no decoded audio')
         span = (pictures.last - pictures.first) * pictures.scale
+        # Preserve the existing trailing-gap check even when the lead-in dominates.
+        result['max_post_lead_audio_gap_us_ceil'] = math.ceil(
+            max(audio.longest_after_lead, audio.last - audio.end) * 1_000_000)
         result['audio_gap_count'], result['max_audio_gap_us_ceil'] = audio.gap_summary()
         result['leading_audio_gap_us_ceil'], result['trailing_audio_gap_us_ceil'] = audio.edge_gaps()
         result.update(audio_samples=audio.samples, uncovered_audio_us=audio.missing_us(),

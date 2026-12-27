@@ -2818,8 +2818,14 @@ def iso_sound_holes(iso: dict) -> list[str]:
     worst, lead = iso.get('max_audio_gap_us_ceil'), iso.get('leading_audio_gap_us_ceil') or 0
     if worst is None or iso.get('audio_gap_count') in (None, 0):
         return []
-    # The worst gap may be the lead-in; then it says nothing about a hole inside.
+    # Older summaries cannot exclude a second hole when the lead-in dominates.
+    if worst == lead and iso['audio_gap_count'] == 1:
+        return []
+    if worst == lead and iso.get('max_post_lead_audio_gap_us_ceil') is None and worst > ISO_AUDIO_HOLE_MAX_US:
+        return ['ISO missing post-lead audio gap evidence']
     if worst == lead:
+        worst = iso.get('max_post_lead_audio_gap_us_ceil') or 0
+    if not worst:
         return []
     if worst > ISO_AUDIO_HOLE_MAX_US:
         return [f'ISO sound hole {worst / 1000:.0f} ms (max {ISO_AUDIO_HOLE_MAX_US // 1000} ms; '
