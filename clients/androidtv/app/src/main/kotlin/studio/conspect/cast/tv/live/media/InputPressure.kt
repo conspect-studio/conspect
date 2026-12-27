@@ -6,25 +6,24 @@ internal class InputPressure(private val log: (String) -> Unit) {
     private var previousNs = 0L
     private var previousPts = 0L
     private var count = 0L
-    private var arrivalUs = 0L
-    private var stampUs = 0L
-
-    fun arrived(nowNs: Long, ptsUs: Long) {
-        if (remaining == 0) return
-        if (count != 0L) {
-            arrivalUs = (nowNs - previousNs) / 1_000
-            stampUs = ptsUs - previousPts
-        }
-        count++
+    @Synchronized fun arrived(nowNs: Long, ptsUs: Long): Sample? {
+        if (remaining == 0) return null
+        val arrivalUs = if (count == 0L) 0L else (nowNs - previousNs) / 1_000
+        val stampUs = if (count == 0L) 0L else ptsUs - previousPts
         previousNs = nowNs
         previousPts = ptsUs
+        return Sample(++count, nowNs, arrivalUs, stampUs)
     }
 
-    fun finish(nowNs: Long, queued: Boolean) {
-        if (remaining == 0) return
-        val admissionUs = (nowNs - previousNs) / 1_000
-        if (queued && admissionUs < 50_000 && arrivalUs < 50_000) return
-        remaining--
-        log("input_pressure n=$count queued=$queued arrival_us=$arrivalUs pts_delta_us=$stampUs admission_us=$admissionUs")
+    inner class Sample(private val n: Long, private val start: Long, private val arrivalUs: Long, private val stampUs: Long) {
+        fun finish(nowNs: Long, queued: Boolean) {
+            val admissionUs = (nowNs - start) / 1_000
+            if (queued && admissionUs < 50_000 && arrivalUs < 50_000) return
+            synchronized(this@InputPressure) {
+                if (remaining == 0) return
+                remaining--
+            }
+            runCatching { log("input_pressure n=$n queued=$queued arrival_us=$arrivalUs pts_delta_us=$stampUs admission_us=$admissionUs") }
+        }
     }
 }

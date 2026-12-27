@@ -166,7 +166,7 @@ internal class LiveVideoEncoder(
         if (!rateAllows(image.timestamp)) return false
         val src = image.planes
         if (image.width != cfg.width || image.height != cfg.height) {
-            return offerFilled(image.timestamp, active, waitMs = 0) { dst ->
+            return submitFilled(image.timestamp, active, 0, null) { dst ->
                 for (i in 0..2) {
                     val d = if (i == 0) 1 else 2
                     resamplePlane(src[i].buffer, src[i].rowStride, src[i].pixelStride, image.width / d, image.height / d,
@@ -176,7 +176,7 @@ internal class LiveVideoEncoder(
         }
         // Never waits: [image] is a camera buffer. Holding it could starve the capture request that also feeds the ISO
         // recorder (Camera2 stalls a request when one of its streams has no free buffer). A busy encoder drops it.
-        return offerFilled(image.timestamp, active, waitMs = 0) { dst ->
+        return submitFilled(image.timestamp, active, 0, null) { dst ->
             for (i in 0..2) {
                 val d = if (i == 0) 1 else 2
                 copyPlane(src[i].buffer, src[i].rowStride, src[i].pixelStride,
@@ -206,18 +206,22 @@ internal class LiveVideoEncoder(
 
     override fun offerFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long,
                     fill: (Array<Image.Plane>) -> Unit): Boolean =
-        guard("video-encoder.offer", { e -> if (!released) onError(e) }) { offerFilledUnguarded(timestampNs, active, waitMs, fill) } ?: false
+        submitFilled(timestampNs, active, waitMs, pressure, fill)
+
+    private fun submitFilled(timestampNs: Long, active: () -> Boolean, waitMs: Long, trace: InputPressure?,
+                             fill: (Array<Image.Plane>) -> Unit): Boolean =
+        guard("video-encoder.offer", { e -> if (!released) onError(e) }) { offerFilledUnguarded(timestampNs, active, waitMs, trace, fill) } ?: false
 
     /** The camera thread writes into the codec's input image; the codec is released only after it has left. */
     private val inputUsers = UseGate()
 
-    private fun offerFilledUnguarded(timestampNs: Long, active: () -> Boolean, waitMs: Long,
+    private fun offerFilledUnguarded(timestampNs: Long, active: () -> Boolean, waitMs: Long, trace: InputPressure?,
                     fill: (Array<Image.Plane>) -> Unit): Boolean =
-        inputUsers.use(false) { offerFilledInside(timestampNs, active, waitMs, fill) }
+        inputUsers.use(false) { offerFilledInside(timestampNs, active, waitMs, trace, fill) }
 
-    private val pressure = InputPressure { note -> android.util.Log.i("LiveStages", note) }
+    private val pressure = InputPressure(MediaStages::orphanLine)
 
-    private fun offerFilledInside(timestampNs: Long, active: () -> Boolean, waitMs: Long,
+    private fun offerFilledInside(timestampNs: Long, active: () -> Boolean, waitMs: Long, trace: InputPressure?,
                     fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (released || inputSurface != null) return false   // GL mode: frames come through the input Surface
         offered++
@@ -226,9 +230,9 @@ internal class LiveVideoEncoder(
         // buffer, see [offer]); a slower encoder still drops.
         val st = MediaStages.frames
         val t0 = System.nanoTime()
-        pressure.arrived(t0, pts)
+        val sample = trace?.arrived(t0, pts)
         val index = freeInputs.poll() ?: (if (waitMs > 0) freeInputs.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS) else null)
-            ?: run { dropped++; droppedBusy++; st.tick("live_no_input"); pressure.finish(System.nanoTime(), false); return false }
+            ?: run { dropped++; droppedBusy++; st.tick("live_no_input"); sample?.finish(System.nanoTime(), false); return false }
         st.add("live_wait", System.nanoTime() - t0)
         try {
             val t1 = System.nanoTime()
@@ -242,7 +246,7 @@ internal class LiveVideoEncoder(
             codec.queueInputBuffer(index, 0, cfg.width * cfg.height * 3 / 2, pts, 0)
             val queued = System.nanoTime()
             st.add("live_queue", queued - t3)
-            pressure.finish(queued, true)
+            sample?.finish(queued, true)
             return true
         } catch (e: IllegalStateException) {
             if (!released) onError(e)
