@@ -109,6 +109,8 @@ class MoqProbeInstrumentedTest {
                 leases.faults.clear(); leases.faults.addAll(faults)
                 val target = player.renewalCount + 1
                 val failures0 = player.renewalFailures
+                val underruns0 = player.audioUnderruns
+                val stalls0 = player.audioStalls()
                 val reconnects0 = states.count { it.startsWith("Reconnecting") }
                 val t0 = SystemClock.elapsedRealtime(); val m0 = System.nanoTime() / 1_000_000
                 // A renewal lands within one lease life; a failed one shows as a failure plus a redial.
@@ -124,6 +126,12 @@ class MoqProbeInstrumentedTest {
                         .let { (sm, sn, tm, tn) -> "splice_gap_ms=$sm,splice_gaps=$sn,stall_gap_ms=$tm,stall_gaps=$tn," } +
                     player.renewalReport()
                 switches += line; report("moq_renew_switch", line)
+                if (gaps != 0 || betweenGaps != 0) {
+                    report("moq_renew_audio", "n=$renewal,track_level_ms=${player.audioTrackLevelMs}," +
+                        "underruns_before=$underruns0,underruns_after=${player.audioUnderruns}," +
+                        "stalls_before=($stalls0),stalls_after=(${player.audioStalls()})")
+                    player.audioEdgeEvents().forEach { report("moq_renew_edge", it) }
+                }
                 // Only the recovery from window 3's forced failure may be heard between windows.
                 check(betweenGaps == 0 || renewal == 4) { "audible gap between renewal windows: $line" }
                 if (expectGap) {
