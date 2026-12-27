@@ -994,15 +994,6 @@ pub struct PtsAnchor {
 }
 
 impl PtsAnchor {
-    /// Position of this anchor on the block's raw clock cycle. The two demuxers
-    /// can disagree on the cycle even when these timestamps are adjacent.
-    fn raw_order(&self, raw_pts_ns: i64) -> (i128, u64) {
-        (
-            wrap_reduce_ns(i128::from(self.raw_pts0_ns) - i128::from(raw_pts_ns)),
-            self.generation,
-        )
-    }
-
     /// The output time (ns) of raw container time `raw_pts_ns`.
     #[must_use]
     pub fn output_ns(&self, raw_pts_ns: i64) -> i64 {
@@ -1579,14 +1570,38 @@ impl AnchorMap {
             .map(|(a, _)| a)
     }
 
-    /// Do not let a wrapped comparison revive an anchor that another anchor
-    /// of the same span superseded on the output timeline more than half a
-    /// cycle ago. Keep that successor (or a more recent one) as a phase reference.
-    fn retired_before(&self, epoch: u64, epochs: &EpochLog, cursor_ns: i128) -> Option<i64> {
-        self.of_epoch(epoch, epochs)
-            .filter(|a| cursor_ns - i128::from(a.out0_ns) > i128::from(TS_WRAP_NS / 2))
-            .map(|a| a.out0_ns)
-            .max()
+    /// Resolve the block near playout, never the anchor: its output stamp is
+    /// absolute. Measure the anchor's position against the resolved block so
+    /// wrap reduction cannot move an old anchor past its successor.
+    fn candidates<'a>(
+        &'a self,
+        raw_ns: i64,
+        epoch: u64,
+        epochs: &'a EpochLog,
+        cursor: i64,
+    ) -> impl Iterator<Item = (&'a PtsAnchor, i128, i64)> {
+        let cursor_ns =
+            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
+        self.of_epoch(epoch, epochs).map(move |a| {
+            let at = a.output_ns_near(raw_ns, cursor_ns);
+            (
+                a,
+                i128::from(a.out0_ns) - at,
+                wide_output_ns_to_frame(at, self.rate),
+            )
+        })
+    }
+
+    fn select<'a>(
+        candidates: impl Iterator<Item = (&'a PtsAnchor, i128, i64)>,
+    ) -> Option<(&'a PtsAnchor, i128, i64)> {
+        candidates.min_by_key(|(a, delta, _)| {
+            if *delta <= 0 {
+                (false, -*delta, std::cmp::Reverse(a.generation))
+            } else {
+                (true, *delta, std::cmp::Reverse(a.generation))
+            }
+        })
     }
 
     /// Fall back to playing `epoch` unlocked: raw `raw_ns` plays at `at_frame`.
@@ -1619,35 +1634,18 @@ impl AnchorMap {
     /// on time when resolved near the cursor.
     #[must_use]
     pub fn map(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Mapped {
-        // A retained anchor can be older than half a wrap. Resolve its clock
-        // phase near playout, but still select only anchors in this raw epoch.
-        let cursor_ns =
-            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
-        let video_frame =
-            |a: &PtsAnchor| wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
-        let not_far_ahead =
-            |a: &PtsAnchor| video_frame(a).saturating_sub(cursor) <= self.far_frames;
-        let retired_before = self.retired_before(epoch, epochs, cursor_ns);
         let mine = || {
-            self.of_epoch(epoch, epochs)
-                .filter(|a| retired_before.is_none_or(|out| a.out0_ns >= out) && not_far_ahead(a))
+            self.candidates(raw_ns, epoch, epochs, cursor)
+                .filter(|(_, _, at)| at.saturating_sub(cursor) <= self.far_frames)
         };
-        let video = mine()
-            .filter(|a| a.raw_order(raw_ns).0 <= 0)
-            .max_by_key(|a| a.raw_order(raw_ns))
-            .or_else(|| mine().min_by_key(|a| a.raw_order(raw_ns)));
-        if let Some(a) = video {
-            let at = video_frame(a);
+        if let Some((a, _, at)) = Self::select(mine()) {
             // A generation covers output only up to where the next one starts:
             // audio it maps past that point is media video skipped (a gap close
             // or a dropped frame) and must not overwrite what the next shows.
             let superseded = mine()
-                .filter(|n| n.raw_order(raw_ns).0 > 0 && n.generation > a.generation)
-                .min_by_key(|n| n.raw_order(raw_ns))
-                .is_some_and(|n| {
-                    let cutoff = n.output_ns_near(n.raw_pts0_ns, cursor_ns);
-                    at >= wide_output_ns_to_frame(cutoff, self.rate)
-                });
+                .filter(|(n, delta, _)| *delta > 0 && n.generation > a.generation)
+                .min_by_key(|(n, delta, _)| (*delta, n.generation))
+                .is_some_and(|(n, _, _)| at >= output_ns_to_frame(n.out0_ns, self.rate));
             return if superseded {
                 Mapped::Skipped
             } else {
@@ -1669,18 +1667,7 @@ impl AnchorMap {
     /// the cursor advances; `None` means no anchor of this span exists.
     #[must_use]
     fn ahead_by(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Option<i64> {
-        let cursor_ns =
-            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
-        let retired_before = self.retired_before(epoch, epochs, cursor_ns);
-        let mine = || {
-            self.of_epoch(epoch, epochs)
-                .filter(|a| retired_before.is_none_or(|out| a.out0_ns >= out))
-        };
-        let a = mine()
-            .filter(|a| a.raw_order(raw_ns).0 <= 0)
-            .max_by_key(|a| a.raw_order(raw_ns))
-            .or_else(|| mine().min_by_key(|a| a.raw_order(raw_ns)))?;
-        let at = wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
+        let (_, _, at) = Self::select(self.candidates(raw_ns, epoch, epochs, cursor))?;
         Some(at.saturating_sub(cursor))
     }
 
@@ -3800,6 +3787,14 @@ mod resync_tests {
         let raw = TS_WRAP_NS + SEC;
         assert_eq!(map.map(raw, epoch, &epochs, cursor), Mapped::Video(cursor));
         assert_eq!(map.ahead_by(raw, epoch, &epochs, cursor), Some(0));
+
+        let cursor = output_ns_to_frame(TS_WRAP_NS / 2 + 97 * SEC, 48_000);
+        let raw = TS_WRAP_NS / 2 + 101 * SEC;
+        assert_eq!(
+            map.map(raw, epoch, &epochs, cursor),
+            Mapped::Video(cursor + 2 * RATE)
+        );
+        assert_eq!(map.ahead_by(raw, epoch, &epochs, cursor), Some(2 * RATE));
     }
 
     #[test]
