@@ -28,6 +28,22 @@ class AccessTokensTest {
     private fun ok(access: String, refresh: String? = null, expiresS: Int = 900) = EngineResponse(200,
         """{"token_type":"Bearer","access_token":"$access","expires_in":$expiresS${refresh?.let { ",\"refresh_token\":\"$it\"" } ?: ""}}""", null)
 
+    @Test fun lostReplyReusesThePersistedRequestAfterRestartButNeverForTheSuccessor() {
+        val s = store(); s.save(Tokens("x", 0, "ref.1", null))
+        val http = Http(ArrayDeque(listOf(null, ok("acc.2", "ref.2"), ok("acc.3", "ref.3"))))
+        fun restart() = AccessTokens(http, s, { 0L }, "https://a/t")
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, restart().get())
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), restart().get())
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.3"), restart().get())
+        val forms = http.forms.map(::parseForm)
+        val id = forms[0].getValue("refresh_retry_id").single()
+        assertTrue(id.matches(Regex("[A-Za-z0-9_-]{22}")))
+        assertEquals(16, Base64Url.decode(id).size)
+        assertEquals(forms[0], forms[1])
+        assertEquals(listOf("ref.2"), forms[2]["refresh_token"])
+        assertTrue(forms[0]["refresh_retry_id"] != forms[2]["refresh_retry_id"])
+    }
+
     @Test fun anExpiredAccessTokenIsRefreshedInTheBackground() {
         val s = store(); var now = 0L
         val http = Http(ArrayDeque(listOf(ok("acc.2", "ref.2"))))
@@ -72,7 +88,7 @@ class AccessTokensTest {
         val store = TokenStore(dir.resolve("a.bin").toFile(), s); store.save(Tokens("x", 0, "ref.1", null)); order.clear()
         val a = AccessTokens(Http(ArrayDeque(listOf(ok("acc.2", "ref.2")))), store, { 0L }, "https://a/t")
         val r = a.get(); order += "used:" + (r as ConnectedPublish.AccessResult.Token).value
-        assertEquals(listOf("stored:ref.2", "used:acc.2"), order)
+        assertEquals(listOf("stored:ref.1", "stored:ref.2", "used:acc.2"), order)
     }
 
     /** A lost response: nothing changes on disk, the call is retried, and the old token is still what is sent. */
@@ -87,7 +103,7 @@ class AccessTokensTest {
         assertEquals("ref.2", s.loadRefresh())
     }
 
-    /** A failed write keeps the new token in memory and stores it on the next call. */
+    /** A failed write must not send a refresh whose retry ID cannot survive restart. */
     @Test fun aFailedWriteIsRetried() {
         var fail = true
         val dir = Files.createTempDirectory("acc")
@@ -96,12 +112,14 @@ class AccessTokensTest {
             override fun open(sealed: ByteArray, aad: ByteArray) = sealed
         }
         val store = TokenStore(dir.resolve("a.bin").toFile(), sealer)
-        val a = AccessTokens(Http(ArrayDeque(listOf(ok("acc.2", "ref.2")))), store, { 0L }, "https://a/t")
+        val http = Http(ArrayDeque(listOf(ok("acc.2", "ref.2"))))
+        val a = AccessTokens(http, store, { 0L }, "https://a/t")
         a.signedInWithoutStore(Tokens("acc.1", 0, "ref.1", null))
-        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, a.get())
+        assertTrue(http.forms.isEmpty())
         assertEquals(null, store.loadRefresh())
         fail = false
-        a.get()
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
         assertEquals("ref.2", store.loadRefresh())
     }
 
