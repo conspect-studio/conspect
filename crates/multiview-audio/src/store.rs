@@ -994,6 +994,15 @@ pub struct PtsAnchor {
 }
 
 impl PtsAnchor {
+    /// Position of this anchor on the block's raw clock cycle. The two demuxers
+    /// can disagree on the cycle even when these timestamps are adjacent.
+    fn raw_order(&self, raw_pts_ns: i64) -> (i128, u64) {
+        (
+            wrap_reduce_ns(i128::from(self.raw_pts0_ns) - i128::from(raw_pts_ns)),
+            self.generation,
+        )
+    }
+
     /// The output time (ns) of raw container time `raw_pts_ns`.
     #[must_use]
     pub fn output_ns(&self, raw_pts_ns: i64) -> i64 {
@@ -1610,17 +1619,17 @@ impl AnchorMap {
             |a: &PtsAnchor| video_frame(a).saturating_sub(cursor) <= self.far_frames;
         let mine = || self.of_epoch(epoch, epochs).filter(|a| not_far_ahead(a));
         let video = mine()
-            .filter(|a| a.raw_pts0_ns <= raw_ns)
-            .max_by_key(|a| (a.raw_pts0_ns, a.generation))
-            .or_else(|| mine().min_by_key(|a| (a.raw_pts0_ns, a.generation)));
+            .filter(|a| a.raw_order(raw_ns).0 <= 0)
+            .max_by_key(|a| a.raw_order(raw_ns))
+            .or_else(|| mine().min_by_key(|a| a.raw_order(raw_ns)));
         if let Some(a) = video {
             let at = video_frame(a);
             // A generation covers output only up to where the next one starts:
             // audio it maps past that point is media video skipped (a gap close
             // or a dropped frame) and must not overwrite what the next shows.
             let superseded = mine()
-                .filter(|n| n.raw_pts0_ns > raw_ns && n.generation > a.generation)
-                .min_by_key(|n| (n.raw_pts0_ns, n.generation))
+                .filter(|n| n.raw_order(raw_ns).0 > 0 && n.generation > a.generation)
+                .min_by_key(|n| n.raw_order(raw_ns))
                 .is_some_and(|n| {
                     let cutoff = n.output_ns_near(n.raw_pts0_ns, cursor_ns);
                     at >= wide_output_ns_to_frame(cutoff, self.rate)
@@ -1650,9 +1659,9 @@ impl AnchorMap {
             (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
         let mine = || self.of_epoch(epoch, epochs);
         let a = mine()
-            .filter(|a| a.raw_pts0_ns <= raw_ns)
-            .max_by_key(|a| (a.raw_pts0_ns, a.generation))
-            .or_else(|| mine().min_by_key(|a| (a.raw_pts0_ns, a.generation)))?;
+            .filter(|a| a.raw_order(raw_ns).0 <= 0)
+            .max_by_key(|a| a.raw_order(raw_ns))
+            .or_else(|| mine().min_by_key(|a| a.raw_order(raw_ns)))?;
         let at = wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
         Some(at.saturating_sub(cursor))
     }
@@ -3718,6 +3727,43 @@ mod resync_tests {
         assert_eq!(placer.stats.late, 0);
         assert_eq!(placer.stats.placed, 4_800);
         assert_eq!(placer.locked, Some(true));
+        assert!(queue.is_empty());
+        assert_eq!(store.read(4_800).interleaved(), block.interleaved());
+    }
+
+    #[test]
+    fn placer_uses_new_video_mapping_after_demux_changes_wrap_cycle() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 20 * 48_000);
+        let mut queue = DecodedQueue::default();
+        let mut placer = Placer::new(48_000, 3 * RATE, ANCHOR_WAIT).require_video_anchor();
+        let now = std::time::Instant::now();
+        let raw = 9_538 * SEC;
+        let old = anchor(1, 0, raw + TS_WRAP_NS);
+        let new = anchor(2, 3 * SEC, raw + 5 * SEC);
+        // Video skips two seconds and returns on a lower demux wrap cycle.
+        // Audio continues to use the higher cycle, in the original audio span.
+        queue.push(
+            stamped(format, 0),
+            old.raw_pts0_ns,
+            48_000,
+            DECODED_QUEUE_CAP,
+        );
+        placer.step(&store, &mut queue, Some(old), 0, now);
+        let cursor = 3 * RATE;
+        store.seek_to(cursor);
+        let skipped = raw + TS_WRAP_NS + 4 * SEC;
+        let kept = raw + TS_WRAP_NS + 5 * SEC;
+        let block = stamped(format, 5 * SEC);
+        queue.push(stamped(format, 4 * SEC), skipped, 48_000, DECODED_QUEUE_CAP);
+        queue.push(block.clone(), kept, 48_000, DECODED_QUEUE_CAP);
+        placer.step(&store, &mut queue, Some(new), cursor, now);
+        assert_eq!(
+            placer.stats.skipped, 4_800,
+            "only the missing picture's audio is skipped"
+        );
+        assert_eq!(placer.stats.placed, 9_600);
+        assert_eq!(placer.stats.late, 0);
         assert!(queue.is_empty());
         assert_eq!(store.read(4_800).interleaved(), block.interleaved());
     }
