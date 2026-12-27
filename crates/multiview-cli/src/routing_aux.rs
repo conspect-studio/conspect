@@ -41,9 +41,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use multiview_compositor::pipeline::Nv12Image;
@@ -60,7 +60,7 @@ use multiview_framestore::{SwapCell, TileStore};
 #[cfg(test)]
 use crate::nv12_blit::blit_cell;
 use crate::nv12_blit::blit_region;
-use crate::output_fit::{Rect, fit_rects};
+use crate::output_fit::{fit_rects, Rect};
 
 /// Reusable letterbox buffers per feed (§2.4). A buffer still held by an
 /// encoder is not reused; with none free the bus holds for that tick.
@@ -2314,16 +2314,14 @@ mod tests {
                 }
             }
         }
-        assert!(
-            Nv12Image::new(
-                641,
-                481,
-                vec![16; 641 * 481],
-                vec![128; 641 * 481 / 2],
-                canvas().color
-            )
-            .is_err()
-        );
+        assert!(Nv12Image::new(
+            641,
+            481,
+            vec![16; 641 * 481],
+            vec![128; 641 * 481 / 2],
+            canvas().color
+        )
+        .is_err());
         let tile = Arc::new(gradient(640, 480, canvas().color));
         let out = FeedState::default().compose(&tile, canvas()).unwrap();
         assert_eq!((out.width(), out.height()), (1920, 1080));
@@ -2577,11 +2575,10 @@ mod tests {
         sibling.id = "other".into();
         let sibling = AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::new(sibling))));
         let base = LayoutRef::new(Arc::new(body));
-        assert!(
-            base.clone()
-                .with_formatted_cell("unknown", reader.clone(), 3)
-                .is_none()
-        );
+        assert!(base
+            .clone()
+            .with_formatted_cell("unknown", reader.clone(), 3)
+            .is_none());
         let (patched, lease) = base.with_formatted_cell("return", reader, 3).unwrap();
         let mut lease = Some(lease);
         let patched = AuxFeed::new(PictureBus::Layout(patched));
