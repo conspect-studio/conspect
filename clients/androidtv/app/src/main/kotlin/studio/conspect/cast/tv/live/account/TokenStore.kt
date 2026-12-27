@@ -16,8 +16,9 @@ import javax.crypto.spec.GCMParameterSpec
  */
 internal class Tokens(val access: String, val accessExpiresAtMs: Long, val refresh: String?, val subject: String?,
                       /** When the person last signed in interactively: the server ends the chain 30 days after it. */
-                      val firstAuthMs: Long? = null) {
-    fun withFirstAuth(ms: Long?) = Tokens(access, accessExpiresAtMs, refresh, subject, ms)
+                      val firstAuthMs: Long? = null, val refreshRetryId: String? = null) {
+    fun withFirstAuth(ms: Long?) = Tokens(access, accessExpiresAtMs, refresh, subject, ms, refreshRetryId)
+    fun withRefreshRetryId(id: String?) = Tokens(access, accessExpiresAtMs, refresh, subject, firstAuthMs, id)
 
     override fun toString() = "Tokens(access=<redacted>, refresh=${if (refresh == null) "none" else "<redacted>"}, " +
         "expires=$accessExpiresAtMs)"
@@ -74,19 +75,24 @@ internal class TokenStore(private val file: File, private val sealer: Sealer) {
     @Synchronized fun save(t: Tokens) {
         val refresh = t.refresh ?: return clear()
         val json = JSONObject().put("v", 1).put("refresh", refresh).put("sub", t.subject ?: JSONObject.NULL)
-            .put("auth_at", t.firstAuthMs ?: JSONObject.NULL).toString()
+            .put("auth_at", t.firstAuthMs ?: JSONObject.NULL).put("refresh_retry_id", t.refreshRetryId ?: JSONObject.NULL).toString()
         val tmp = File(file.parentFile, file.name + ".tmp")
         tmp.writeBytes(sealer.seal(json.toByteArray(Charsets.UTF_8), aad))
         check(tmp.renameTo(file)) { "could not store account" }
     }
 
     /** The stored refresh token, or null when signed out or unreadable. */
-    @Synchronized fun loadRefresh(): String? {
+    fun loadRefresh(): String? = loadRefreshState()?.refresh
+
+    @Synchronized fun loadRefreshState(): Tokens? {
         if (!file.isFile) return null
         return try {
             val o = JSONObject(String(sealer.open(file.readBytes(), aad), Charsets.UTF_8))
             require(o.getInt("v") == 1)
-            o.getString("refresh").takeIf { it.isNotEmpty() }
+            val refresh = o.getString("refresh").takeIf { it.isNotEmpty() } ?: return null
+            val id = if (o.isNull("refresh_retry_id")) null else o.getString("refresh_retry_id")
+            Tokens("", 0, refresh, o.optString("sub").takeUnless { o.isNull("sub") },
+                o.optLong("auth_at", -1).takeIf { it > 0 }, id)
         } catch (_: Exception) {
             clear()
             null

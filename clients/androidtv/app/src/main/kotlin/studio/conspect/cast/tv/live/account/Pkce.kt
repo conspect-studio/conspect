@@ -67,8 +67,11 @@ internal class PkceRequest(val verifier: String, val challenge: String, val stat
 
 internal class OAuthError(val code: String) : Exception("authorization refused: $code")
 
-internal fun refreshForm(refresh: String) = form("grant_type" to "refresh_token", "refresh_token" to refresh,
-    "client_id" to OAuthConfig.CLIENT_ID)
+internal fun refreshForm(refresh: String, retryId: String? = null): String {
+    val fields = mutableListOf("grant_type" to "refresh_token", "refresh_token" to refresh, "client_id" to OAuthConfig.CLIENT_ID)
+    if (retryId != null) fields += "refresh_retry_id" to retryId
+    return form(*fields.toTypedArray())
+}
 
 internal fun revokeForm(token: String) = form("token" to token, "client_id" to OAuthConfig.CLIENT_ID)
 

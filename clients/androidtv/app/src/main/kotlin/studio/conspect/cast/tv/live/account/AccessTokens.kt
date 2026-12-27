@@ -2,6 +2,7 @@ package studio.conspect.cast.tv.live.account
 
 import org.json.JSONObject
 import studio.conspect.cast.tv.live.session.EngineHttp
+import java.security.SecureRandom
 
 /**
  * The account's access token for background work (#1070): a session renewal after an hour offline, an engine restart,
@@ -17,9 +18,8 @@ import studio.conspect.cast.tv.live.session.EngineHttp
  * - Rotation: the new refresh token is written to the store BEFORE the new access token is used or returned, so a
  *   process death right after the response cannot leave only a dead token on disk. If the write fails the token is
  *   kept in memory and the write is retried on the next call.
- * - A lost response (the server may have rotated, we never saw it): Unreachable, the stored token is untouched and
- *   tried again. If the server already retired it, that retry is invalid_grant → sign in again; avoiding that needs a
- *   reuse grace window on the auth server (noted on #1070), not something the client can repair.
+ * - Persist the retry ID with the refresh token before sending the request. After a lost reply, send the same pair
+ *   even after process restart (web #884). A successor must not be used to refresh until it is stored.
  * One refresh at a time across the screen and the service: they share [shared] (one process; the :watchdog process
  * never refreshes). Thread-safe.
  */
@@ -31,6 +31,7 @@ internal class AccessTokens(
     private val revokeUrl: String = OAuthConfig.REVOKE,
 ) {
     @Volatile private var cached: Tokens? = null
+    private val random = SecureRandom()
 
     /**
      * After an interactive sign-in: a new chain. Switch to the new tokens, store them, and only then revoke the old
@@ -40,7 +41,7 @@ internal class AccessTokens(
      */
     @Synchronized fun signedIn(t: Tokens) {
         val old = cached?.refresh ?: store.loadRefresh()
-        cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()); unsaved = true; saveIfNeeded()
+        cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()).withRefreshRetryId(null); unsaved = true; saveIfNeeded()
         if (old != null && old != t.refresh && !unsaved) {
             runCatching { http.call("POST", revokeUrl, null, revokeForm(old), "application/x-www-form-urlencoded") }
         }
@@ -64,28 +65,37 @@ internal class AccessTokens(
     /**
      * The access token, refreshed only now that it is needed (no timer refreshes). [linkBad]: the network is known to
      * be failing; a token that still works (inside the 60 s early-refresh skew but not expired) is used as is rather
-     * than risk a refresh whose reply is lost (web#882: a replayed refresh token revokes the whole family).
+     * than start a refresh on an unreliable link.
      */
     @Synchronized fun get(linkBad: Boolean = false): ConnectedPublish.AccessResult {
         saveIfNeeded()
         cached?.takeIf { it.accessValid(nowMs()) || (linkBad && it.accessValid(nowMs(), skewMs = 0)) }
             ?.let { return ConnectedPublish.AccessResult.Token(it.access) }
-        val refresh = cached?.refresh ?: store.loadRefresh() ?: return ConnectedPublish.AccessResult.RefreshRefused
+        if (unsaved) return ConnectedPublish.AccessResult.Unreachable
+        val current = cached ?: store.loadRefreshState() ?: return ConnectedPublish.AccessResult.RefreshRefused
+        val refresh = current.refresh ?: return ConnectedPublish.AccessResult.RefreshRefused
+        val retryId = current.refreshRetryId ?: Base64Url.encodeToString(ByteArray(16).also(random::nextBytes)).also { id ->
+            cached = current.withRefreshRetryId(id)
+            unsaved = true
+            saveIfNeeded()
+            if (unsaved) return ConnectedPublish.AccessResult.Unreachable
+        }
         val r = runCatching {
-            http.call("POST", tokenUrl, null, refreshForm(refresh), "application/x-www-form-urlencoded")
+            http.call("POST", tokenUrl, null, refreshForm(refresh, retryId), "application/x-www-form-urlencoded")
         }.getOrElse { return ConnectedPublish.AccessResult.Unreachable }
         if (r.status == 200 && r.body != null) {
-            val first = cached?.firstAuthMs ?: store.loadFirstAuthMs()
+            val first = current.firstAuthMs
             val t = runCatching { Tokens.fromTokenResponse(r.body, nowMs(), refresh).withFirstAuth(first) }
                 .getOrElse { return ConnectedPublish.AccessResult.Unreachable }
             cached = t
-            unsaved = t.refresh != refresh
+            unsaved = true
             saveIfNeeded()
             return ConnectedPublish.AccessResult.Token(t.access)
         }
         val error = r.body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }
         return if ((r.status == 400 || r.status == 401) && error == "invalid_grant") {
             cached = null
+            store.clear()
             ConnectedPublish.AccessResult.RefreshRefused
         } else ConnectedPublish.AccessResult.Unreachable
     }
