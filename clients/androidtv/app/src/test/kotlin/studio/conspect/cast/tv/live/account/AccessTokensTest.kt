@@ -28,6 +28,40 @@ class AccessTokensTest {
     private fun ok(access: String, refresh: String? = null, expiresS: Int = 900) = EngineResponse(200,
         """{"token_type":"Bearer","access_token":"$access","expires_in":$expiresS${refresh?.let { ",\"refresh_token\":\"$it\"" } ?: ""}}""", null)
 
+    @Test fun lostReplyReusesThePersistedRequestAfterRestartButNeverForTheSuccessor() {
+        val s = store(); s.save(Tokens("x", 0, "ref.1", null))
+        val http = Http(ArrayDeque(listOf(null, ok("acc.2", "ref.2"), ok("acc.3", "ref.3"))))
+        fun restart() = AccessTokens(http, s, { 0L }, "https://a/t")
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, restart().get())
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), restart().get())
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.3"), restart().get())
+        val forms = http.forms.map(::parseForm)
+        val id = forms[0].getValue("refresh_retry_id").single()
+        assertTrue(id.matches(Regex("[A-Za-z0-9_-]{22}")))
+        assertEquals(16, Base64Url.decode(id).size)
+        assertEquals(forms[0], forms[1])
+        assertEquals(listOf("ref.2"), forms[2]["refresh_token"])
+        assertTrue(forms[0]["refresh_retry_id"] != forms[2]["refresh_retry_id"])
+    }
+
+    @Test fun aNewSignInDoesNotReuseTheOldGrantIdentityOrExposeItInDiagnostics() {
+        val s = store()
+        val oldId = "AAAAAAAAAAAAAAAAAAAAAA"
+        val old = Tokens("old-access", 0, "old-refresh", null, refreshRetryId = oldId)
+        s.save(old)
+        val diagnostic = s.loadRefreshState().toString()
+        assertFalse(diagnostic.contains(oldId))
+        assertFalse(diagnostic.contains("old-refresh"))
+        assertFalse(old.toString().contains("old-access"))
+        val http = Http(ArrayDeque(listOf(EngineResponse(200, null, null), ok("acc.2", "ref.2"))))
+        val a = AccessTokens(http, s, { 0L }, "https://a/t", "https://a/revoke")
+        a.signedIn(Tokens("x", 0, "new-refresh", null))
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
+        val form = parseForm(http.forms.last())
+        assertEquals(listOf("new-refresh"), form["refresh_token"])
+        assertTrue(form.getValue("refresh_retry_id").single() != oldId)
+    }
+
     @Test fun anExpiredAccessTokenIsRefreshedInTheBackground() {
         val s = store(); var now = 0L
         val http = Http(ArrayDeque(listOf(ok("acc.2", "ref.2"))))
@@ -72,7 +106,7 @@ class AccessTokensTest {
         val store = TokenStore(dir.resolve("a.bin").toFile(), s); store.save(Tokens("x", 0, "ref.1", null)); order.clear()
         val a = AccessTokens(Http(ArrayDeque(listOf(ok("acc.2", "ref.2")))), store, { 0L }, "https://a/t")
         val r = a.get(); order += "used:" + (r as ConnectedPublish.AccessResult.Token).value
-        assertEquals(listOf("stored:ref.2", "used:acc.2"), order)
+        assertEquals(listOf("stored:ref.1", "stored:ref.2", "used:acc.2"), order)
     }
 
     /** A lost response: nothing changes on disk, the call is retried, and the old token is still what is sent. */
@@ -87,7 +121,7 @@ class AccessTokensTest {
         assertEquals("ref.2", s.loadRefresh())
     }
 
-    /** A failed write keeps the new token in memory and stores it on the next call. */
+    /** A failed write must not send a refresh whose retry ID cannot survive restart. */
     @Test fun aFailedWriteIsRetried() {
         var fail = true
         val dir = Files.createTempDirectory("acc")
@@ -96,13 +130,40 @@ class AccessTokensTest {
             override fun open(sealed: ByteArray, aad: ByteArray) = sealed
         }
         val store = TokenStore(dir.resolve("a.bin").toFile(), sealer)
-        val a = AccessTokens(Http(ArrayDeque(listOf(ok("acc.2", "ref.2")))), store, { 0L }, "https://a/t")
+        val http = Http(ArrayDeque(listOf(ok("acc.2", "ref.2"))))
+        val a = AccessTokens(http, store, { 0L }, "https://a/t")
         a.signedInWithoutStore(Tokens("acc.1", 0, "ref.1", null))
-        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, a.get())
+        assertTrue(http.forms.isEmpty())
         assertEquals(null, store.loadRefresh())
         fail = false
-        a.get()
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
         assertEquals("ref.2", store.loadRefresh())
+    }
+
+    @Test fun aFailedSuccessorWriteWithholdsAccessUntilStorageRecovers() {
+        var writes = 0
+        var diskFull = true
+        val sealer = object : Sealer {
+            override fun seal(plain: ByteArray, aad: ByteArray): ByteArray {
+                if (++writes >= 2 && diskFull) throw java.io.IOException("disk")
+                return plain
+            }
+            override fun open(sealed: ByteArray, aad: ByteArray) = sealed
+        }
+        val s = TokenStore(Files.createTempDirectory("rotation").resolve("a.bin").toFile(), sealer)
+        val http = Http(ArrayDeque(listOf(ok("acc.2", "ref.2"))))
+        val a = AccessTokens(http, s, { 0L }, "https://a/t")
+        a.signedInWithoutStore(Tokens("acc.1", 0, "ref.1", null))
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, a.get())
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, a.get(linkBad = true))
+        assertEquals("ref.1", s.loadRefresh())
+        assertEquals(parseForm(http.forms.single()).getValue("refresh_retry_id").single(), s.loadRefreshState()?.refreshRetryId)
+        diskFull = false
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
+        assertEquals("ref.2", s.loadRefresh())
+        assertNull(s.loadRefreshState()?.refreshRetryId)
+        assertEquals(1, http.forms.size)
     }
 
     @Test fun screenAndServiceShareOneInstance() {
@@ -136,6 +197,62 @@ class AccessTokensTest {
         val c = checkNotNull(restarted.chain())
         assertEquals(4L, c.daysLeft); assertTrue(c.warn); assertFalse(c.nearForGoLive)
         assertEquals("Sign in again within 4 days to keep connecting to the studio.", c.text)
+    }
+
+    @Test fun aRefusedChainAtTheDeadlineRecoversWithANewInteractiveSignIn() {
+        val first = 1_000L
+        val deadline = first + 30L * 86_400_000L
+        var now = deadline - 1
+        val st = store()
+        st.save(Tokens("expired", 0, "old-refresh", null, first))
+        val http = Http(ArrayDeque(listOf(EngineResponse(400, """{"error":"invalid_grant"}""", null))))
+        fun restart() = AccessTokens(http, st, { now }, "https://a/t")
+        val a = restart()
+        assertEquals(1L, a.chain()?.daysLeft)
+        now = deadline
+        assertEquals(0L, a.chain()?.daysLeft)
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, a.get())
+        assertNull(st.loadRefresh())
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, restart().get())
+        assertEquals(1, http.forms.size)
+        a.signedIn(Tokens("fresh-access", now + 900_000, "fresh-refresh", null, now))
+        assertEquals(30L, restart().chain()?.daysLeft)
+        assertEquals("fresh-refresh", st.loadRefresh())
+        assertEquals(ConnectedPublish.AccessResult.Token("fresh-access"), a.get())
+        assertEquals(1, http.forms.size)
+    }
+
+    @Test fun signOutAlsoClearsTheSharedAccessTokenAndCannotRefreshIt() {
+        val st = store()
+        val http = Http(ArrayDeque())
+        val a = AccessTokens(http, st, { 1L }, "https://a/t")
+        a.signedIn(Tokens("cached", 900_000, "old-refresh", null))
+        assertEquals(ConnectedPublish.AccessResult.Token("cached"), a.get())
+        assertTrue(a.signOut())
+        assertNull(a.chain())
+        assertNull(st.loadRefresh())
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, a.get(linkBad = true))
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, AccessTokens(http, st).get())
+        assertTrue(http.forms.isEmpty())
+        a.signedIn(Tokens("fresh", 900_000, "new-refresh", null))
+        assertEquals(ConnectedPublish.AccessResult.Token("fresh"), a.get())
+    }
+
+    @Test fun incompleteSignOutIsReportedAndCanBeRetried() {
+        val root = Files.createTempDirectory("signout")
+        val st = TokenStore(root.resolve("account.bin").toFile(), plain)
+        val http = Http(ArrayDeque())
+        val a = AccessTokens(http, st, { 1L }, "https://a/t")
+        a.signedIn(Tokens("cached", 900_000, "old-refresh", null))
+        val busy = Files.createDirectory(root.resolve("account.bin.tmp"))
+        val child = Files.createFile(busy.resolve("busy"))
+        assertTrue(!a.signOut())
+        assertNull(a.startupAccess())
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, a.get())
+        assertTrue(http.forms.isEmpty())
+        Files.delete(child)
+        assertTrue(a.signOut())
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, a.startupAccess())
     }
 
     @Test fun chainAgeThresholds() {
