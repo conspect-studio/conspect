@@ -44,6 +44,8 @@ class AccountActivity : Activity() {
     companion object {
         /** Return to the running broadcast after sign-in (no engine list, no second tap). */
         const val EXTRA_RESUME = "resume"
+        // Preserve sign-out/startup order when Android recreates this Activity.
+        private val accountLifecycle = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "account-lifecycle") }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -70,10 +72,16 @@ class AccountActivity : Activity() {
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); handleRedirect(i) }
 
     private fun start() {
-        when (tokens.get()) {
-            is ConnectedPublish.AccessResult.Token -> afterSignIn()
-            ConnectedPublish.AccessResult.Unreachable -> afterSignIn() // signed in, offline: the list says so
-            ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
+        accountLifecycle.execute {
+            val result = tokens.startupAccess()
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                when (result) {
+                    is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable -> afterSignIn()
+                    ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
+                    null -> retrySignOut()
+                }
+            }
         }
     }
 
@@ -226,17 +234,21 @@ class AccountActivity : Activity() {
     private fun signOut() {
         // A refresh can hold the shared account lock during HTTP. Never wait for it on the UI thread.
         body.removeAllViews()
-        io {
-            val cleared = runCatching { tokens.signOut() }.getOrDefault(false)
+        val account = tokens
+        accountLifecycle.execute {
+            val cleared = runCatching { account.signOut() }.getOrDefault(false)
             main.post {
                 LiveConnection.current = null
-                if (cleared) signedOut(null) else {
-                    body.removeAllViews()
-                    body.addView(text("Could not clear this sign-in. Try again.", 15f, WARN))
-                    body.addView(button("Sign out") { signOut() }, lp(top = 24))
-                }
+                if (isFinishing || isDestroyed) return@post
+                if (cleared) signedOut(null) else retrySignOut()
             }
         }
+    }
+
+    private fun retrySignOut() {
+        body.removeAllViews()
+        body.addView(text("Could not clear this sign-in. Try again.", 15f, WARN))
+        body.addView(button("Sign out") { signOut() }, lp(top = 24))
     }
 
     // ---- views ---------------------------------------------------------------------------------------------------

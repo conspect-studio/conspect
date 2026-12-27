@@ -41,6 +41,7 @@ internal class AccessTokens(
      */
     @Synchronized fun signedIn(t: Tokens) {
         locallySignedOut = false
+        signOutIncomplete = false
         val old = cached?.refresh ?: store.loadRefresh()
         cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()).withRefreshRetryId(null); unsaved = true; saveIfNeeded()
         if (old != null && old != t.refresh && !unsaved) {
@@ -49,13 +50,21 @@ internal class AccessTokens(
     }
 
     private var locallySignedOut = false
+    private var signOutIncomplete = false
+
+    /** null means local deletion needs a retry. Call off the main thread. */
+    @Synchronized fun startupAccess(): ConnectedPublish.AccessResult? =
+        if (signOutIncomplete) null else get()
 
     /** Local sign-out serializes with refresh. Do not revoke a grant or stop a running broadcast here. */
     @Synchronized fun signOut(): Boolean {
         locallySignedOut = true
         cached = null
         unsaved = false
-        return store.clear()
+        signOutIncomplete = true
+        val cleared = store.clear()
+        signOutIncomplete = !cleared
+        return cleared
     }
 
     /** Days left before the server refuses this sign-in chain, for the in-app warning; null when signed out. */

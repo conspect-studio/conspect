@@ -247,10 +247,12 @@ class AccessTokensTest {
         val busy = Files.createDirectory(root.resolve("account.bin.tmp"))
         val child = Files.createFile(busy.resolve("busy"))
         assertTrue(!a.signOut())
+        assertNull(a.startupAccess())
         assertEquals(ConnectedPublish.AccessResult.RefreshRefused, a.get())
         assertTrue(http.forms.isEmpty())
         Files.delete(child)
         assertTrue(a.signOut())
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, a.startupAccess())
     }
 
     @Test fun chainAgeThresholds() {
