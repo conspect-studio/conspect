@@ -24,4 +24,6 @@ The IPv6 loopback regression serves three segments, delays their HTTP responses 
 
 ## ABC AU: placement versus readout
 
+A separate 60-second HLS sample contained 2,813 AAC packets on each of five tracks, with no PTS gaps or overlaps larger than one timebase unit. In 90 seconds of decoded ABC AU HLS audio (12:28:50–12:30:19 UTC), three intervals below −70 dB lasted at least 50 ms each, totaling 1.038 s. Natural broadcast pauses can also meet that threshold. Neither the packet timing nor these quiet intervals establish whether a listener heard stutter.
+
 All 1,434 observed ABC AU (`au-abc-news`) placer windows reported at least 235,000 frames placed, with zero skips, holds, late frames, or new anchors. An earlier sample showed median A/V offset near −19 ms. These are placement statistics, not evidence that every output span contained audible or continuous PCM. The placer's count is not the reader's gap count, and decoded silence is still PCM. A concurrent capture must compare ABC source PCM, Program bus coverage, encoded output and the affected player's render or underrun counters to identify the first layer with the stutter. There is no evidence that ABC hit the CNN wrap-order fault.

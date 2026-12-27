@@ -3465,13 +3465,13 @@ mod tests {
         let reload_started = Arc::new(AtomicBool::new(false));
         let release_reload = Arc::new(AtomicBool::new(false));
         let final_reload_started = Arc::new(AtomicBool::new(false));
-        let release_final_reload = Arc::new(AtomicBool::new(false));
+        let (release_final_reload, released) = std::sync::mpsc::sync_channel(1);
+        let released = Mutex::new(released);
         let listings = AtomicU64::new(0);
         let (port, hits) = scripted_path({
             let reload_started = Arc::clone(&reload_started);
             let release_reload = Arc::clone(&release_reload);
             let final_reload_started = Arc::clone(&final_reload_started);
-            let release_final_reload = Arc::clone(&release_final_reload);
             move |_, path| match path {
                 "/live.m3u8" => {
                     let start = match listings.fetch_add(1, Ordering::Relaxed) {
@@ -3483,7 +3483,7 @@ mod tests {
                         }
                         _ => {
                             final_reload_started.store(true, Ordering::Release);
-                            await_test_event(|| release_final_reload.load(Ordering::Acquire));
+                            let _ = released.lock().unwrap().recv();
                             return reply("HTTP/1.1 500 Internal Server Error", &[]);
                         }
                     };
@@ -3540,9 +3540,15 @@ mod tests {
         };
         if !stopped {
             shared.stop.store(true, Ordering::Release);
-            release_final_reload.store(true, Ordering::Release);
+            let _ = release_final_reload.try_send(());
         }
         coordinator.join().unwrap();
+        if !natural_failure {
+            assert!(shared
+                .playlist()
+                .unwrap()
+                .contains("#EXT-X-DISCONTINUITY\n#EXTINF:1.000000,\n/s/3.ts"));
+        }
         assert_eq!(shared.playlist().is_none(), natural_failure);
         assert!(shared.reload_stop.load(Ordering::Acquire));
         assert!(published_during_stall, "the manifest held completed media");
@@ -3562,7 +3568,7 @@ mod tests {
             window.upgrade().is_none(),
             "manifest worker pinned the window"
         );
-        release_final_reload.store(true, Ordering::Release);
+        let _ = release_final_reload.try_send(());
         // The detached worker owns one stats reference while its I/O is in
         // flight. Its HTTP 500 must not trigger another GET after stop.
         assert!(await_test_event(|| Arc::strong_count(&stats) == 1));
