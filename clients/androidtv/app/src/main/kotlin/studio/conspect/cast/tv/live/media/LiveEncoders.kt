@@ -215,6 +215,8 @@ internal class LiveVideoEncoder(
                     fill: (Array<Image.Plane>) -> Unit): Boolean =
         inputUsers.use(false) { offerFilledInside(timestampNs, active, waitMs, fill) }
 
+    private val pressure = InputPressure { note -> android.util.Log.i("LiveStages", note) }
+
     private fun offerFilledInside(timestampNs: Long, active: () -> Boolean, waitMs: Long,
                     fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (released || inputSurface != null) return false   // GL mode: frames come through the input Surface
@@ -224,8 +226,9 @@ internal class LiveVideoEncoder(
         // buffer, see [offer]); a slower encoder still drops.
         val st = MediaStages.frames
         val t0 = System.nanoTime()
+        pressure.arrived(t0, pts)
         val index = freeInputs.poll() ?: (if (waitMs > 0) freeInputs.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS) else null)
-            ?: run { dropped++; droppedBusy++; st.tick("live_no_input"); return false }
+            ?: run { dropped++; droppedBusy++; st.tick("live_no_input"); pressure.finish(System.nanoTime(), false); return false }
         st.add("live_wait", System.nanoTime() - t0)
         try {
             val t1 = System.nanoTime()
@@ -237,7 +240,9 @@ internal class LiveVideoEncoder(
             if (!active() || released) { freeInputs.add(index); return false }
             if (queuedAt.size < 64) queuedAt[pts] = SystemClock.elapsedRealtime()
             codec.queueInputBuffer(index, 0, cfg.width * cfg.height * 3 / 2, pts, 0)
-            st.add("live_queue", System.nanoTime() - t3)
+            val queued = System.nanoTime()
+            st.add("live_queue", queued - t3)
+            pressure.finish(queued, true)
             return true
         } catch (e: IllegalStateException) {
             if (!released) onError(e)
