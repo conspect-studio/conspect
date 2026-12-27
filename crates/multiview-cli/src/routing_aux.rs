@@ -3834,9 +3834,7 @@ mod tests {
                 worker_entered.store(true, Ordering::Release);
                 let (lock, wake) = &*worker_release;
                 let released = lock.lock().unwrap();
-                let _released = wake
-                    .wait_timeout_while(released, Duration::from_secs(5), |done| !*done)
-                    .unwrap();
+                let _released = wake.wait_while(released, |done| !*done).unwrap();
                 None
             });
             let feed = AuxFeed::new(PictureBus::Source("cam".to_owned()));
@@ -3907,21 +3905,31 @@ mod tests {
                 ),
                 aux: tx.clone(),
             };
-            let outcome = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .unwrap()
-                .block_on(runtime.run_for_with_frame_control(
-                    &publisher,
-                    &multiview_engine::StopSignal::new(),
-                    300,
-                    |frame| frame.tick.index,
-                    |frame| Some(frame.pts().as_nanos()),
-                    control,
-                ))
-                .unwrap();
-            assert_eq!(outcome.ticks, 300);
-            assert_eq!(runtime.frames_repeated(), 0);
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let program_thread = std::thread::spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap()
+                    .block_on(runtime.run_for_with_frame_control(
+                        &publisher,
+                        &multiview_engine::StopSignal::new(),
+                        300,
+                        |frame| frame.tick.index,
+                        |frame| Some(frame.pts().as_nanos()),
+                        control,
+                    ))
+                    .unwrap();
+                result_tx
+                    .send((result.ticks, runtime.frames_repeated()))
+                    .unwrap();
+            });
+            let (ticks, repeats) = result_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("Program runtime stalled while offering aux ticks");
+            program_thread.join().unwrap();
+            assert_eq!(ticks, 300);
+            assert_eq!(repeats, 0);
             let mut frames = Vec::with_capacity(300);
             for _ in 0..300 {
                 frames.push(subscription.try_recv().unwrap());
