@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class IsoInputPressureTest {
+    @Test fun lastUnflushedTailIsMissingAfterKillAndBudgetsDoNotReset() {
+        val trace = IsoInputPressure(50_000)
+        val persisted = mutableListOf<String>()
+        repeat(20) { i ->
+            trace.record(i * 33_333L, 7, false)
+            trace.flush(persisted::add)
+        }
+        assertEquals(16, persisted.size)
+        trace.record(900_000, 90_000, true)
+        assertTrue(persisted.none { it.contains("pts_us=900000 ") })
+        trace.flush(persisted::add)
+        assertEquals(17, persisted.size)
+    }
+
     @Test fun queuedBudgetCannotHideRefusalsAndFlushHasOnlyTypedFields() {
         val trace = IsoInputPressure(50_000)
         repeat(100) { trace.record(it * 33_333L, 65_000, true) }

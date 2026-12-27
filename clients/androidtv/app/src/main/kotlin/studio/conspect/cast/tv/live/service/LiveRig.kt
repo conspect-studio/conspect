@@ -120,6 +120,7 @@ internal class LiveRig(
         /** Sound was lost from the take (a mic block dropped): shown at once, and the take is published incomplete. */
         val soundLost: Boolean get() = false
         /** Frames offered by the camera, frames the ISO encoder refused (no free input), samples written (item 8). */
+        fun flushPressure() = Unit
         val stats: String get() = ""
         /** Set by the rig: the recorder faulted (any thread). The rig closes this take and opens a new one. */
         var onFault: (() -> Unit)?
@@ -141,6 +142,7 @@ internal class LiveRig(
             onIsoStalled?.invoke(); onChanged()
         } else if (!g.stalled && isoProblem == "The ISO is not writing to storage") { isoProblem = null; onChanged() }
         // Every 5 s: the take's counters, for the emulator rounds that have no instrumentation (iso-kill, headroom).
+        take.flushPressure() // Only the service watchdog logs; a killed process cannot run normal teardown.
         if (++isoTicks % 5 == 0) android.util.Log.i("LiveRig", "iso stats ${take.stats}")
         if (take.soundLost && isoProblem == null) {
             isoProblem = "ISO sound has gaps · the take is kept, marked incomplete"

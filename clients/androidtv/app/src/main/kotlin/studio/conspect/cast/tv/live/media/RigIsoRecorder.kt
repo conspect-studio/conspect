@@ -198,6 +198,7 @@ internal class RigIsoRecorder(
         inputUsers.use(false) { offerFilledInside(timestampNs, waitMs, fill) }
 
     private val pressure = IsoInputPressure(1_500_000L / fps)
+    fun flushPressure() = pressure.flush { android.util.Log.i("RigIso", it) }
 
     private fun offerFilledInside(timestampNs: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit): Boolean {
         if (!accepting || failed || inputSurface != null) return false
@@ -427,7 +428,7 @@ internal class RigIsoRecorder(
         val audioStopped = CountDownLatch(1)
         // After the last camera-thread copy has left (no input image is written after the codec's memory goes).
         inputUsers.close { handler.post { runCatching { video.stop() }; runCatching { video.release() }; runCatching { inputSurface?.release() }; stopped.countDown()
-            pressure.flush { android.util.Log.i("RigIso", it) } } }
+            flushPressure() } }
         audioHandler.post { runCatching { audio?.stop() }; runCatching { audio?.release() }; audioStopped.countDown() }
         stopped.await(timeoutMs, TimeUnit.MILLISECONDS)
         audioStopped.await(timeoutMs, TimeUnit.MILLISECONDS)

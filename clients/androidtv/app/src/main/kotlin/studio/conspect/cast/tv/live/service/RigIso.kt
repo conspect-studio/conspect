@@ -64,6 +64,7 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
         override val fileBytes: Long get() = rec.fileBytes
         override val written: Long get() = rec.written
         @Volatile override var onFault: (() -> Unit)? = null
+        override fun flushPressure() = rec.flushPressure()
         override val stats: String get() = "in:${rec.framesIn};dropped:${rec.framesDropped};video_out:${rec.videoSamples};" +
             "audio_out:${rec.audioSamples};file_drops:${rec.fileDrops};pcm_in:${rec.pcmIn};pcm_dropped:${rec.pcmDropped};" +
             "pcm_gap_max_ms:${rec.pcmGapMaxUs / 1000}"
