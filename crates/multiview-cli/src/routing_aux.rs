@@ -3800,16 +3800,31 @@ mod tests {
         assert!(handle.failed.load(Ordering::Acquire));
     }
 
+    struct AuxWorkerCleanup {
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        join: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl Drop for AuxWorkerCleanup {
+        fn drop(&mut self) {
+            let (lock, wake) = &*self.release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+            if let Some(join) = self.join.get_mut().unwrap().take() {
+                let _ = join.join();
+            }
+        }
+    }
+
     #[test]
-    fn actual_aux_worker_wedge_and_panic_do_not_change_program_ticks() {
-        // Exercise the real routing worker, not only a disconnected tick
-        // receiver. The clock-facing assertions prove that neither failure
-        // mode can interrupt Program's independent tick stream.
+    fn actual_aux_worker_wedge_and_panic_preserve_program_tick_isolation() {
+        // Exercise the real routing worker and the real Program clock. This
+        // proves tick isolation only; it does not inspect output pixels.
         for panic_worker in [false, true] {
             let (tx, rx) = aux_tick_channel();
             tx.active_flag().store(true, Ordering::Release);
-            let block = Arc::new(AtomicBool::new(true));
-            let worker_block = Arc::clone(&block);
+            let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let worker_release = Arc::clone(&release);
             let entered = Arc::new(AtomicBool::new(false));
             let worker_entered = Arc::clone(&entered);
             let stores: StoreLookup = Arc::new(move |_id: &str| {
@@ -3817,9 +3832,11 @@ mod tests {
                     panic!("injected routing aux panic");
                 }
                 worker_entered.store(true, Ordering::Release);
-                while worker_block.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
+                let (lock, wake) = &*worker_release;
+                let released = lock.lock().unwrap();
+                let _released = wake
+                    .wait_timeout_while(released, Duration::from_secs(5), |done| !*done)
+                    .unwrap();
                 None
             });
             let feed = AuxFeed::new(PictureBus::Source("cam".to_owned()));
@@ -3846,10 +3863,21 @@ mod tests {
             };
             let mut handle = spawn_routing_aux(inputs).unwrap();
             let failed = Arc::clone(&handle.failed);
+            let _cleanup = AuxWorkerCleanup {
+                release: Arc::clone(&release),
+                join: Mutex::new(handle.join.take()),
+            };
             tx.offer(tick(0));
             if panic_worker {
                 assert!(wait_for(|| failed.load(Ordering::Acquire)));
-                handle.join.take().unwrap().join().unwrap();
+                _cleanup
+                    .join
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap();
             } else {
                 // Wait until the actual worker enters the store lookup and
                 // remains wedged there before we send more clock ticks.
@@ -3898,13 +3926,11 @@ mod tests {
             for _ in 0..300 {
                 frames.push(subscription.try_recv().unwrap());
             }
-            assert!(
-                frames.windows(2).all(|pair| {
-                    pair[1].seq == pair[0].seq + 1 && pair[1].event > pair[0].event
-                })
-            );
-            assert_eq!(frames.last().unwrap().seq, 300);
-            assert_eq!(*frames.last().unwrap().event, 299 * 40_000_000);
+            for (index, frame) in frames.iter().enumerate() {
+                let index = u64::try_from(index).unwrap();
+                assert_eq!(frame.seq, index + 1, "Program sequence at {index}");
+                assert_eq!(*frame.event, i64::try_from(index).unwrap() * 40_000_000);
+            }
             let sent = tx.sent_counter().load(Ordering::Relaxed);
             let dropped = tx.dropped_counter().load(Ordering::Relaxed);
             assert_eq!(sent + dropped, 301, "every offered tick is accounted");
@@ -3912,17 +3938,25 @@ mod tests {
             assert_eq!(dropped, if panic_worker { 300 } else { 296 });
             assert_eq!(failed.load(Ordering::Acquire), panic_worker);
 
+            {
+                let (lock, wake) = &*release;
+                *lock.lock().unwrap() = true;
+                wake.notify_all();
+            }
             if !panic_worker {
-                block.store(false, Ordering::Release);
                 drop(tx);
                 assert!(wait_for(|| failed.load(Ordering::Acquire)));
-                handle.join.take().unwrap().join().unwrap();
+                _cleanup
+                    .join
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap();
                 assert!(failed.load(Ordering::Acquire));
             }
-            assert!(
-                slot.latest.load().is_none(),
-                "worker publishes no stale picture"
-            );
+            assert!(slot.latest.load().is_none(), "worker publishes no picture");
         }
     }
 
