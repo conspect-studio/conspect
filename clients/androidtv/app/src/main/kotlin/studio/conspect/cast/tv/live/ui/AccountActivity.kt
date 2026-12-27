@@ -114,8 +114,10 @@ class AccountActivity : Activity() {
         val uri = i?.data?.toString()
         if (!signIn.isCallback(uri)) return false
         i?.data = null
-        if (redirect.begin()) {
-            val callback = checkNotNull(uri)
+        val callback = checkNotNull(uri)
+        val id = android.util.Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256")
+            .digest(callback.toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP)
+        if (redirect.begin(id)) {
             accountLifecycle.execute {
                 val result = runCatching {
                     when (val r = signIn.complete(callback)) {
@@ -127,29 +129,40 @@ class AccountActivity : Activity() {
                 main.post { redirect.complete(result) }
             }
         }
-        return observeRedirect()
+        return observeRedirect() || callbackAccepted
     }
 
-    private val redirectResult: (RedirectResult) -> Unit = { result ->
+    private val redirectResult: (RedirectResult) -> Boolean = result@{ result ->
+        if (!redirectStarted || isFinishing || isDestroyed || isChangingConfigurations) return@result false
         when (result) {
             RedirectResult.SIGNED_IN -> afterSignIn()
             RedirectResult.CANCELLED -> signedOut(null)
             RedirectResult.REFUSED -> signedOut("Sign-in did not complete. Try again.")
             RedirectResult.UNREACHABLE -> signedOut("Could not reach Conspect. Check the connection and try again.")
         }
+        true
     }
 
     private fun observeRedirect(): Boolean {
         if (!redirect.active) return false
         callbackAccepted = true
         body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
-        redirect.attach(redirectResult)
+        if (redirectStarted) redirect.attach(redirectResult)
         return true
     }
 
-    override fun onDestroy() {
+    private var redirectStarted = false
+
+    override fun onStart() {
+        super.onStart()
+        redirectStarted = true
+        observeRedirect()
+    }
+
+    override fun onStop() {
+        redirectStarted = false
         redirect.detach(redirectResult)
-        super.onDestroy()
+        super.onStop()
     }
 
     private fun afterSignIn() {

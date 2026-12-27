@@ -4,21 +4,24 @@ package studio.conspect.cast.tv.live.account
 internal class RedirectHandoff<T : Any> {
     private var running = false
     private var result: T? = null
-    private var observer: ((T) -> Unit)? = null
+    private var observer: ((T) -> Boolean)? = null
     val active: Boolean get() = running || result != null
 
-    fun begin(): Boolean {
-        if (active) return false
+    private var lastId: String? = null
+
+    fun begin(id: String): Boolean {
+        if (active || lastId == id) return false
+        lastId = id
         running = true
         return true
     }
 
-    fun attach(listener: (T) -> Unit) {
+    fun attach(listener: (T) -> Boolean) {
         observer = listener
         deliver()
     }
 
-    fun detach(listener: (T) -> Unit) {
+    fun detach(listener: (T) -> Boolean) {
         if (observer === listener) observer = null
     }
 
@@ -32,8 +35,9 @@ internal class RedirectHandoff<T : Any> {
     private fun deliver() {
         val value = result ?: return
         val listener = observer ?: return
-        result = null
-        observer = null
-        listener(value)
+        if (listener(value)) {
+            result = null
+            observer = null
+        }
     }
 }

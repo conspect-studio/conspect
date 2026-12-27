@@ -4,22 +4,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RedirectHandoffTest {
+    @Test fun finishingObserverCanDeclineResult() {
+        val handoff = RedirectHandoff<String>()
+        assertTrue(handoff.begin("callback"))
+        handoff.attach { false }
+        handoff.complete("done")
+        assertTrue(handoff.active)
+        handoff.attach { assertEquals("done", it); true }
+        assertFalse(handoff.active)
+    }
+
     @Test fun recreationTransfersResultWithoutSecondExchange() {
         for (completeBeforeAttach in listOf(false, true)) {
             val handoff = RedirectHandoff<String>()
             val results = mutableListOf<String>()
-            val old: (String) -> Unit = { fail("retired screen received $it") }
-            assertTrue(handoff.begin())
+            val old: (String) -> Boolean = { fail("retired screen received $it"); false }
+            assertTrue(handoff.begin("callback"))
             handoff.attach(old)
             handoff.detach(old)
-            assertFalse(handoff.begin())
+            assertFalse(handoff.begin("callback"))
             if (completeBeforeAttach) handoff.complete("done")
-            handoff.attach { results += it }
+            handoff.attach { results += it; true }
             handoff.detach(old)
             if (!completeBeforeAttach) handoff.complete("done")
-            handoff.attach { fail("result replayed") }
+            handoff.attach { fail("result replayed"); false }
             assertEquals(listOf("done"), results)
             assertFalse(handoff.active)
+            assertFalse(handoff.begin("callback"))
         }
     }
 }
