@@ -94,12 +94,12 @@ class EnginesTest {
         fun revoke() = api.revokeGrant("account-access", "engine/id", "grant id")
         revoke()
         revoke() // The server also returns 204 for an already-revoked grant.
-        for (refused in listOf(401, 403, 404, 503)) {
+        for (refused in listOf(200, 401, 403, 404, 503)) {
             status = refused
             val e = assertThrows(AccountRefused::class.java) { revoke() }
             assertEquals(refused, e.status)
         }
-        assertEquals(6, calls)
+        assertEquals(7, calls)
     }
 
     @Test fun refusalsAreTyped() {
