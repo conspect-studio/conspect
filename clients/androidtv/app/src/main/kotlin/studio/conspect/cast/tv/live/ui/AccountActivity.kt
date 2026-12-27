@@ -55,6 +55,7 @@ class AccountActivity : Activity() {
     private val api by lazy { AccountApi(http) }
     private lateinit var body: LinearLayout
     private var resume = false
+    private var callbackAccepted = false
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
@@ -75,7 +76,7 @@ class AccountActivity : Activity() {
         accountLifecycle.execute {
             val result = tokens.startupAccess()
             main.post {
-                if (isFinishing || isDestroyed) return@post
+                if (callbackAccepted || isFinishing || isDestroyed) return@post
                 when (result) {
                     is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable -> afterSignIn()
                     ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
@@ -109,6 +110,7 @@ class AccountActivity : Activity() {
     private fun handleRedirect(i: Intent?): Boolean {
         val uri = i?.data?.toString()
         if (!signIn.isCallback(uri)) return false
+        callbackAccepted = true
         i?.data = null
         body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
         io {
