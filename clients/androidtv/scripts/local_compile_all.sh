@@ -10,10 +10,10 @@ set -uo pipefail
 S=${ANDROID_SHIP_SCRATCH:?local tool dir with kotlinc, cp/*.jar and cp-ext/*.jar}
 export JAVA_HOME=${JAVA_HOME:?}
 W=${1:-$PWD}
-T=$(mktemp -d)
+T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 CP="$(ls $S/cp/*.jar $S/cp-ext/*.jar | tr '\n' ':')"
-python3 - "$W" "$T" <<'PY'
+python3 - "$W" "$T" <<'PY' || exit 1
 import re, sys, pathlib
 w, t = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 kinds = {}
@@ -43,10 +43,15 @@ K=$S/kotlinc/kotlinc/bin/kotlinc
 fail=0
 run() { # name, log, args...
   local name=$1 log=$T/$1.log; shift
-  "$K" -nowarn -jvm-target 17 -module-name app_debug "$@" > "$log" 2>&1
-  local n; n=$(grep -c ': error: ' "$log")
-  echo "compile $name: $n error(s)"
-  [ "$n" = 0 ] || { grep ': error: ' "$log" | sed "s|^.*/app/src/||" | cut -c1-240 | head -40 | sed 's/^/  /'; fail=1; }
+  if "$K" -nowarn -jvm-target 17 -module-name app_debug "$@" > "$log" 2>&1; then
+    echo "compile $name: OK"
+  else
+    local status=$?
+    echo "compile $name: compiler exited $status" >&2
+    # Launcher and JVM failures need not contain a Kotlin diagnostic.
+    sed "s|^.*/app/src/||; s/^/  /; 40q" "$log" >&2
+    fail=1
+  fi
 }
 run main -cp "$CP" -d "$T/main" "$W/main/kotlin" "$W/debug/kotlin" "$T/R.kt" "$T/BuildConfig.kt"
 # The test sets need main's classes: after a main error they would only repeat it.
