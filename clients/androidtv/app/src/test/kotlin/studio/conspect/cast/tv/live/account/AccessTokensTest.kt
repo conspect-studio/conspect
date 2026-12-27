@@ -199,6 +199,29 @@ class AccessTokensTest {
         assertEquals("Sign in again within 4 days to keep connecting to the studio.", c.text)
     }
 
+    @Test fun aRefusedChainAtTheDeadlineRecoversWithANewInteractiveSignIn() {
+        val first = 1_000L
+        val deadline = first + 30L * 86_400_000L
+        var now = deadline - 1
+        val st = store()
+        st.save(Tokens("expired", 0, "old-refresh", null, first))
+        val http = Http(ArrayDeque(listOf(EngineResponse(400, """{"error":"invalid_grant"}""", null))))
+        fun restart() = AccessTokens(http, st, { now }, "https://a/t")
+        val a = restart()
+        assertEquals(1L, a.chain()?.daysLeft)
+        now = deadline
+        assertEquals(0L, a.chain()?.daysLeft)
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, a.get())
+        assertNull(st.loadRefresh())
+        assertEquals(ConnectedPublish.AccessResult.RefreshRefused, restart().get())
+        assertEquals(1, http.forms.size)
+        a.signedIn(Tokens("fresh-access", now + 900_000, "fresh-refresh", null, now))
+        assertEquals(30L, restart().chain()?.daysLeft)
+        assertEquals("fresh-refresh", st.loadRefresh())
+        assertEquals(ConnectedPublish.AccessResult.Token("fresh-access"), a.get())
+        assertEquals(1, http.forms.size)
+    }
+
     @Test fun chainAgeThresholds() {
         val d = 86_400_000L
         assertNull(ChainAge.status(0, 20 * d).text)
