@@ -1579,6 +1579,16 @@ impl AnchorMap {
             .map(|(a, _)| a)
     }
 
+    /// Do not let a wrapped comparison revive an anchor that another anchor
+    /// of the same span superseded on the output timeline more than half a
+    /// cycle ago. Keep that successor (or a more recent one) as a phase reference.
+    fn retired_before(&self, epoch: u64, epochs: &EpochLog, cursor_ns: i128) -> Option<i64> {
+        self.of_epoch(epoch, epochs)
+            .filter(|a| cursor_ns - i128::from(a.out0_ns) > i128::from(TS_WRAP_NS / 2))
+            .map(|a| a.out0_ns)
+            .max()
+    }
+
     /// Fall back to playing `epoch` unlocked: raw `raw_ns` plays at `at_frame`.
     pub fn play_unlocked(&mut self, epoch: u64, raw_ns: i64, at_frame: i64) {
         let out0_ns = i128::from(at_frame) * 1_000_000_000 / i128::from(self.rate.max(1));
@@ -1617,7 +1627,11 @@ impl AnchorMap {
             |a: &PtsAnchor| wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
         let not_far_ahead =
             |a: &PtsAnchor| video_frame(a).saturating_sub(cursor) <= self.far_frames;
-        let mine = || self.of_epoch(epoch, epochs).filter(|a| not_far_ahead(a));
+        let retired_before = self.retired_before(epoch, epochs, cursor_ns);
+        let mine = || {
+            self.of_epoch(epoch, epochs)
+                .filter(|a| retired_before.is_none_or(|out| a.out0_ns >= out) && not_far_ahead(a))
+        };
         let video = mine()
             .filter(|a| a.raw_order(raw_ns).0 <= 0)
             .max_by_key(|a| a.raw_order(raw_ns))
@@ -1657,7 +1671,11 @@ impl AnchorMap {
     fn ahead_by(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Option<i64> {
         let cursor_ns =
             (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
-        let mine = || self.of_epoch(epoch, epochs);
+        let retired_before = self.retired_before(epoch, epochs, cursor_ns);
+        let mine = || {
+            self.of_epoch(epoch, epochs)
+                .filter(|a| retired_before.is_none_or(|out| a.out0_ns >= out))
+        };
         let a = mine()
             .filter(|a| a.raw_order(raw_ns).0 <= 0)
             .max_by_key(|a| a.raw_order(raw_ns))
@@ -3766,6 +3784,22 @@ mod resync_tests {
         assert_eq!(placer.stats.late, 0);
         assert!(queue.is_empty());
         assert_eq!(store.read(4_800).interleaved(), block.interleaved());
+    }
+
+    #[test]
+    fn old_anchor_does_not_reappear_after_a_full_wrap_without_remaps() {
+        let mut epochs = EpochLog::default();
+        let epoch = epochs.push(0, TS_WRAP_NS + 2 * SEC);
+        let mut map = AnchorMap::new(48_000, 30 * RATE);
+        map.observe(Some(anchor(1, 0, 0)));
+        map.settle(&mut epochs, 0);
+        map.observe(Some(anchor(2, 98 * SEC, 100 * SEC)));
+        map.settle(&mut epochs, 98 * RATE);
+
+        let cursor = output_ns_to_frame(TS_WRAP_NS - SEC, 48_000);
+        let raw = TS_WRAP_NS + SEC;
+        assert_eq!(map.map(raw, epoch, &epochs, cursor), Mapped::Video(cursor));
+        assert_eq!(map.ahead_by(raw, epoch, &epochs, cursor), Some(0));
     }
 
     #[test]
