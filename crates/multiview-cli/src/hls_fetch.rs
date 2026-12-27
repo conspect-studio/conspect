@@ -1785,9 +1785,9 @@ fn coordinate(
             self.0.store(true, Ordering::Release);
         }
     }
-    let _cancel_reload = CancelReloadOnExit(&shared.reload_stop);
     static TURNS: OnceLock<Mutex<Turns>> = OnceLock::new();
     static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+    let _cancel_reload = CancelReloadOnExit(&shared.reload_stop);
     let id = origin.id;
     let mut playlist = Some(first);
     let mut sched = Schedule::default();
@@ -3472,8 +3472,8 @@ mod tests {
             let reload_started = Arc::clone(&reload_started);
             let release_reload = Arc::clone(&release_reload);
             let final_reload_started = Arc::clone(&final_reload_started);
-            move |_, path| match path {
-                "/live.m3u8" => {
+            move |_, path| {
+                if path == "/live.m3u8" {
                     let start = match listings.fetch_add(1, Ordering::Relaxed) {
                         0 => 0,
                         1 => {
@@ -3494,8 +3494,7 @@ mod tests {
                         let _ = writeln!(text, "#EXTINF:1,\n/{seq}.ts");
                     }
                     reply("HTTP/1.1 200 OK", text.as_bytes())
-                }
-                _ => {
+                } else {
                     // The first window completes after the next manifest GET
                     // starts, but before that GET returns its advanced window.
                     await_test_event(|| reload_started.load(Ordering::Acquire));
@@ -3557,11 +3556,14 @@ mod tests {
         assert_eq!(stats.segments_skipped.load(Ordering::Relaxed), 2);
         for (local, origin) in [0, 1, 2, 5, 6, 7].into_iter().enumerate() {
             assert_eq!(
-                shared.segment(local as u64).unwrap().as_slice(),
+                shared
+                    .segment(u64::try_from(local).unwrap())
+                    .unwrap()
+                    .as_slice(),
                 format!("/{origin}.ts").as_bytes(),
             );
         }
-        assert!(shared.lock().segments.get(3).unwrap().discontinuity);
+        assert!(shared.lock().segments[3].discontinuity);
         let window = Arc::downgrade(&shared);
         drop(shared);
         assert!(
