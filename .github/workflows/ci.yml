@@ -2395,13 +2395,15 @@ jobs:
               exit 1
             }
           done
-      - uses: actions/cache@v6
+      - name: Restore Android Gradle dependencies
+        id: android-gradle-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
-            ~/.gradle/caches
+            ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
-          key: gradle-androidtv-${{ hashFiles('clients/androidtv/**/*.gradle.kts', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: gradle-androidtv-
+          key: gradle-androidtv-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('clients/androidtv/**/*.gradle*', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-androidtv-deps-v1-${{ runner.os }}-${{ runner.arch }}-
       # Host-only FFmpeg fixtures; nothing is bundled or linked into the app.
       - name: Android ISO host checks
         run: |
@@ -2416,6 +2418,15 @@ jobs:
           PY
       - name: assemble, unit tests, lint
         run: ./gradlew --no-daemon assembleDebug testDebugUnitTest lint
+      # Save a successful debug build's dependencies from main, never from a PR merge ref.
+      - name: Save Android Gradle dependencies from main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.android-gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: ${{ steps.android-gradle-cache.outputs.cache-primary-key }}
       # Upload before the reproducibility check below, whose `clean` deletes the debug APK.
       - name: Upload the debug APK
         uses: actions/upload-artifact@v7
