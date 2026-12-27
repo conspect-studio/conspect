@@ -125,9 +125,15 @@ internal object IsoClipProbe {
                         // Some muxers put the audio first. Seek each selected track independently.
                         extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                         sample.clear()
-                        val readable = extractor.sampleTrackIndex == index && extractor.sampleTime >= 0 &&
-                            (!video || extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) &&
-                            extractor.readSampleData(sample, 0) > 0
+                        val rejection = when {
+                            extractor.sampleTrackIndex != index -> "track_index"
+                            extractor.sampleTime < 0 -> "sample_time"
+                            video && extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC == 0 -> "sync_flag"
+                            extractor.readSampleData(sample, 0) <= 0 -> "sample_read"
+                            else -> null
+                        }
+                        if (rejection != null) reject("sample index=$index video=$video check=$rejection")
+                        val readable = rejection == null
                         extractor.unselectTrack(index)
                         IsoTrack(mime, format.getLong(MediaFormat.KEY_DURATION), readable,
                             if (video) format.getInteger(MediaFormat.KEY_WIDTH) else 0,
