@@ -755,6 +755,7 @@ struct Shared {
     window: Mutex<Window>,
     ready: Condvar,
     stop: AtomicBool,
+    reload_stop: Arc<AtomicBool>,
 }
 
 struct Window {
@@ -823,6 +824,7 @@ impl Shared {
 
     /// Give up on the origin (see [`DEAD_ORIGIN`]).
     fn fail(&self, reason: String) {
+        self.reload_stop.store(true, Ordering::Release);
         self.lock().failed = Some(reason);
         self.ready.notify_all();
     }
@@ -876,6 +878,7 @@ pub(crate) struct HlsFetcher {
 impl Drop for HlsFetcher {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.reload_stop.store(true, Ordering::Release);
         self.shared.ready.notify_all();
         // Only our own entry: a replacement may already have registered.
         let mut map = urls().lock().unwrap_or_else(PoisonError::into_inner);
@@ -1052,6 +1055,7 @@ impl HlsFetcher {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            reload_stop: Arc::default(),
         });
         let listener = TcpListener::bind("[::1]:0").map_err(|e| format!("loopback bind: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -1077,7 +1081,14 @@ impl HlsFetcher {
                     segment_mode,
                     journal: has_observer.then(crate::event_journal::feed).flatten(),
                 };
-                coordinate(&origin, first, &coord_shared, &st, &observation_active);
+                coordinate(
+                    &origin,
+                    first,
+                    &coord_shared,
+                    &st,
+                    &observation_active,
+                    DEAD_ORIGIN,
+                );
             })
             .map_err(|e| {
                 // No fetcher guard exists yet to stop the listener on failure.
@@ -1250,17 +1261,33 @@ fn fetch_playlist(
     url: &str,
     throttle: &Throttle,
 ) -> Result<(OriginPlaylist, String), String> {
+    fetch_playlist_until_stop(agent, url, throttle, &AtomicBool::new(false))
+}
+
+fn fetch_playlist_until_stop(
+    agent: &ureq::Agent,
+    url: &str,
+    throttle: &Throttle,
+    stop: &AtomicBool,
+) -> Result<(OriginPlaylist, String), String> {
     use ureq::ResponseExt as _;
     let mut last = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(300));
         }
+        if stop.load(Ordering::Acquire) {
+            return Err("playlist stopped".to_owned());
+        }
         // Never queue behind a rate limit here: the caller reloads later.
         if !throttle.remaining().is_zero() {
             return Err("rate limited".to_owned());
         }
-        match agent.get(url).call() {
+        let response = agent.get(url).call();
+        if stop.load(Ordering::Acquire) {
+            return Err("playlist stopped".to_owned());
+        }
+        match response {
             Ok(resp) if resp.status().as_u16() == 200 => {
                 let final_url = resp.get_uri().to_string();
                 let body = resp
@@ -1750,7 +1777,15 @@ fn coordinate(
     shared: &Arc<Shared>,
     stats: &Arc<FetchStats>,
     observation_active: &ObservationGate,
+    dead_origin: Duration,
 ) {
+    struct CancelReloadOnExit<'a>(&'a AtomicBool);
+    impl Drop for CancelReloadOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _cancel_reload = CancelReloadOnExit(&shared.reload_stop);
     static TURNS: OnceLock<Mutex<Turns>> = OnceLock::new();
     static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
     let id = origin.id;
@@ -1759,15 +1794,39 @@ fn coordinate(
     let mut in_flight = 0_usize;
     let mut target = 6.0_f64;
     let mut next_reload = Instant::now();
+    let mut reload = None::<mpsc::Receiver<Result<OriginPlaylist, String>>>;
     let mut last_progress = Instant::now();
     let mut ticket = None;
     let mut local_pressure = false;
     let (tx, rx) = mpsc::channel::<(u64, SegmentResult)>();
     while !shared.stop.load(Ordering::Acquire) {
-        // (1) Playlist reload.
-        if playlist.is_none() && Instant::now() >= next_reload {
-            match fetch_playlist(origin.agent, origin.playlist.as_str(), &stats.throttle) {
-                Ok((p, _)) => playlist = Some(p),
+        // (1) Playlist reload. A slow manifest must not block publication of
+        // completed media (or occupy its download slots until HTTP times out).
+        // At most one reload is outstanding per coordinator, outside the media pool.
+        if playlist.is_none() && reload.is_none() && Instant::now() >= next_reload {
+            let (tx, rx) = mpsc::channel();
+            let agent = origin.agent.clone();
+            let url = origin.playlist.clone();
+            let stats = Arc::clone(stats);
+            let stop = Arc::clone(&shared.reload_stop);
+            let _ = std::thread::Builder::new().spawn(move || {
+                let result =
+                    fetch_playlist_until_stop(&agent, url.as_str(), &stats.throttle, &stop)
+                        .map(|(p, _)| p);
+                let _ = tx.send(result);
+            });
+            reload = Some(rx);
+        }
+        if let Some(result) = reload.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("playlist worker stopped".to_owned()))
+            }
+        }) {
+            reload = None;
+            match result {
+                Ok(p) => playlist = Some(p),
                 Err(e) => {
                     if let Some(observer) = observation_active
                         .lock()
@@ -1891,9 +1950,13 @@ fn coordinate(
         // Recheck it promptly instead of leaving a newly free lane idle for
         // a full 200 ms. Normal and idle sources keep the slower poll.
         let poll_ms = if ticket.is_some() { 20 } else { 200 };
-        let wait = next_reload
-            .saturating_duration_since(Instant::now())
-            .clamp(Duration::from_millis(10), Duration::from_millis(poll_ms));
+        let wait = if reload.is_some() {
+            Duration::from_millis(poll_ms)
+        } else {
+            next_reload
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(10), Duration::from_millis(poll_ms))
+        };
         if let Ok((seq, r)) = rx.recv_timeout(wait) {
             in_flight = in_flight.saturating_sub(1);
             sched.done.insert(seq, r);
@@ -1942,7 +2005,7 @@ fn coordinate(
         }
         // (5) Liveness: libav only sees a healthy loopback, so this is the one
         // place a dead origin can surface as a reconnect.
-        if last_progress.elapsed() >= DEAD_ORIGIN {
+        if last_progress.elapsed() >= dead_origin {
             if local_pressure {
                 tracing::warn!(source=%id,"hls fetch: local segment capacity exhausted");
                 shared.fail("local segment capacity exhausted".to_owned());
@@ -2330,6 +2393,7 @@ mod tests {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            reload_stop: Arc::default(),
         })
     }
 
@@ -3054,6 +3118,7 @@ mod tests {
                         }),
                         ready: Condvar::new(),
                         stop: AtomicBool::new(false),
+                        reload_stop: Arc::default(),
                     }),
                     source_id: id.into(),
                     local_url: "http://[::1]:1/live.m3u8".into(),
@@ -3383,6 +3448,140 @@ mod tests {
         let mut v = format!("{head}\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
         v.extend_from_slice(body);
         v
+    }
+
+    #[test]
+    fn moving_origin_manifest_stall_does_not_block_ready_segments() {
+        exercise_manifest_stall(false);
+    }
+
+    #[test]
+    fn dead_origin_cancels_stalled_manifest_before_guard_drops() {
+        exercise_manifest_stall(true);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn exercise_manifest_stall(natural_failure: bool) {
+        let reload_started = Arc::new(AtomicBool::new(false));
+        let release_reload = Arc::new(AtomicBool::new(false));
+        let final_reload_started = Arc::new(AtomicBool::new(false));
+        let release_final_reload = Arc::new(AtomicBool::new(false));
+        let listings = AtomicU64::new(0);
+        let (port, hits) = scripted_path({
+            let reload_started = Arc::clone(&reload_started);
+            let release_reload = Arc::clone(&release_reload);
+            let final_reload_started = Arc::clone(&final_reload_started);
+            let release_final_reload = Arc::clone(&release_final_reload);
+            move |_, path| match path {
+                "/live.m3u8" => {
+                    let start = match listings.fetch_add(1, Ordering::Relaxed) {
+                        0 => 0,
+                        1 => {
+                            reload_started.store(true, Ordering::Release);
+                            await_test_event(|| release_reload.load(Ordering::Acquire));
+                            5
+                        }
+                        _ => {
+                            final_reload_started.store(true, Ordering::Release);
+                            await_test_event(|| release_final_reload.load(Ordering::Acquire));
+                            return reply("HTTP/1.1 500 Internal Server Error", &[]);
+                        }
+                    };
+                    let mut text = format!(
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{start}\n"
+                    );
+                    for seq in start..start + 3 {
+                        let _ = writeln!(text, "#EXTINF:1,\n/{seq}.ts");
+                    }
+                    reply("HTTP/1.1 200 OK", text.as_bytes())
+                }
+                _ => {
+                    // The first window completes after the next manifest GET
+                    // starts, but before that GET returns its advanced window.
+                    await_test_event(|| reload_started.load(Ordering::Acquire));
+                    reply("HTTP/1.1 200 OK", path.as_bytes())
+                }
+            }
+        });
+        let url = url::Url::parse(&format!("http://[::1]:{port}/live.m3u8")).unwrap();
+        let shared = loopback_shared();
+        let stats = Arc::new(FetchStats::default());
+        let agent = agent();
+        let (first, _) = fetch_playlist(&agent, url.as_str(), &stats.throttle).unwrap();
+        let coordinator = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            let stats = Arc::clone(&stats);
+            move || {
+                let origin = super::Origin {
+                    id: "manifest-stall-test",
+                    journal: None,
+                    agent: &agent,
+                    playlist: &url,
+                    segment_mode: SegmentMode::Whole,
+                };
+                let deadline = if natural_failure {
+                    Duration::from_secs(3)
+                } else {
+                    DEAD_ORIGIN
+                };
+                coordinate(&origin, first, &shared, &stats, &Mutex::new(None), deadline);
+            }
+        });
+        let published_during_stall = await_test_event(|| shared.segment(2).is_some());
+        release_reload.store(true, Ordering::Release);
+        let recovered = await_test_event(|| shared.segment(5).is_some());
+        let final_started = await_test_event(|| final_reload_started.load(Ordering::Acquire));
+        let hits_at_stop = hits.load(Ordering::SeqCst);
+        let stopped = if natural_failure {
+            await_test_event(|| coordinator.is_finished())
+        } else {
+            shared.stop.store(true, Ordering::Release);
+            await_test_event_for(Duration::from_secs(1), || coordinator.is_finished())
+        };
+        if !stopped {
+            shared.stop.store(true, Ordering::Release);
+            release_final_reload.store(true, Ordering::Release);
+        }
+        coordinator.join().unwrap();
+        assert_eq!(shared.playlist().is_none(), natural_failure);
+        assert!(shared.reload_stop.load(Ordering::Acquire));
+        assert!(published_during_stall, "the manifest held completed media");
+        assert!(recovered, "the newer origin window did not publish");
+        assert!(final_started && stopped, "shutdown waited on the manifest");
+        assert_eq!(stats.segments_skipped.load(Ordering::Relaxed), 2);
+        for (local, origin) in [0, 1, 2, 5, 6, 7].into_iter().enumerate() {
+            assert_eq!(
+                shared.segment(local as u64).unwrap().as_slice(),
+                format!("/{origin}.ts").as_bytes(),
+            );
+        }
+        assert!(shared.lock().segments.get(3).unwrap().discontinuity);
+        let window = Arc::downgrade(&shared);
+        drop(shared);
+        assert!(
+            window.upgrade().is_none(),
+            "manifest worker pinned the window"
+        );
+        release_final_reload.store(true, Ordering::Release);
+        // The detached worker owns one stats reference while its I/O is in
+        // flight. Its HTTP 500 must not trigger another GET after stop.
+        assert!(await_test_event(|| Arc::strong_count(&stats) == 1));
+        assert_eq!(hits.load(Ordering::SeqCst), hits_at_stop);
+    }
+
+    fn await_test_event(ready: impl Fn() -> bool) -> bool {
+        await_test_event_for(Duration::from_secs(4), ready)
+    }
+
+    fn await_test_event_for(timeout: Duration, ready: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !ready() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     #[test]
@@ -3863,6 +4062,7 @@ mod tests {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            reload_stop: Arc::default(),
         });
         let id = "shared-url-lifecycle-test";
         let a = begin_generation(id);
@@ -3927,6 +4127,7 @@ mod tests {
                 }),
                 ready: Condvar::new(),
                 stop: AtomicBool::new(false),
+                reload_stop: Arc::default(),
             }),
             source_id: id.to_owned(),
             local_url: "http://[::1]:1/live.m3u8".to_owned(),
@@ -4287,6 +4488,7 @@ mod tests {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            reload_stop: Arc::default(),
         });
         for i in 0..(WINDOW + 2) {
             shared.publish(5.6, i == 3, vec![u8::try_from(i).unwrap_or(0); 10]);
