@@ -3896,6 +3896,8 @@ mod tests {
                 time,
                 multiview_engine::CooperativePacer,
             );
+            let stop = multiview_engine::StopSignal::new();
+            let worker_stop = stop.clone();
             let time_control = Arc::clone(&time_source);
             let control = multiview_engine::WithAuxTick {
                 inner: multiview_engine::ClosureControl(
@@ -3913,7 +3915,7 @@ mod tests {
                     .unwrap()
                     .block_on(runtime.run_for_with_frame_control(
                         &publisher,
-                        &multiview_engine::StopSignal::new(),
+                        &worker_stop,
                         300,
                         |frame| frame.tick.index,
                         |frame| Some(frame.pts().as_nanos()),
@@ -3924,9 +3926,14 @@ mod tests {
                     .send((result.ticks, runtime.frames_repeated()))
                     .unwrap();
             });
-            let (ticks, repeats) = result_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("Program runtime stalled while offering aux ticks");
+            let (ticks, repeats) = match result_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(result) => result,
+                Err(error) => {
+                    stop.stop();
+                    program_thread.join().unwrap();
+                    panic!("Program runtime stalled while offering aux ticks: {error}");
+                }
+            };
             program_thread.join().unwrap();
             assert_eq!(ticks, 300);
             assert_eq!(repeats, 0);
@@ -3966,6 +3973,50 @@ mod tests {
             }
             assert!(slot.latest.load().is_none(), "worker publishes no picture");
         }
+    }
+
+    #[test]
+    fn program_watchdog_stop_wakes_cooperative_pacer_and_joins() {
+        let cadence = Rational::new(25, 1);
+        let time: Arc<dyn multiview_engine::TimeSource> =
+            Arc::new(multiview_engine::clock::ManualTimeSource::new());
+        let mut runtime = multiview_engine::EngineRuntime::new(
+            multiview_engine::OutputClock::new(cadence).unwrap(),
+            test_program_drive(cadence),
+            time,
+            multiview_engine::CooperativePacer,
+        );
+        let publisher = multiview_engine::EnginePublisher::<u64, u64>::new(8);
+        let stop = multiview_engine::StopSignal::new();
+        let worker_stop = stop.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(runtime.run_for_with_frame_control(
+                    &publisher,
+                    &worker_stop,
+                    300,
+                    |frame| frame.tick.index,
+                    |_frame| None::<u64>,
+                    multiview_engine::ClosureControl(
+                        |_: &mut multiview_engine::CompositorDrive<Nv12Image>| {},
+                    ),
+                ));
+            done_tx.send(result.map(|outcome| outcome.stop)).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        stop.stop();
+        assert_eq!(
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap(),
+            multiview_engine::RunStop::Stopped
+        );
+        worker.join().unwrap();
     }
 
     fn test_program_drive(cadence: Rational) -> multiview_engine::CompositorDrive<Nv12Image> {
