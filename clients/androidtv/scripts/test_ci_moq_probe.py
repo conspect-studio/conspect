@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import MagicMock as Mock
 from pathlib import Path
@@ -1861,4 +1862,31 @@ class FailedLegDiagnosticsTest(unittest.TestCase):
         device.shell.return_value = 'FAKE_SECRET'
         logs = Mock()
         mp.save_failed_leg_diagnostics(device, logs)
-        self.assertFalse(logs.mock_calls)
+        logs.__truediv__.return_value.write_text.assert_not_called()
+
+    def test_failed_leg_snapshot_survives_clear_and_excludes_raw_info(self):
+        pressure = ('input_pressure n=3 queued=false age_us=923 '
+                    'post_fanout_ingress_delta_us=33231 pts_delta_us=33333 admission_us=100')
+        class Device:
+            buffer = f'123.456 314 315 I LiveStages: {pressure}\n123.457 314 315 I LiveStages: ticket=FAKE_SECRET'
+
+            def raw(self, *args, **kwargs):
+                if '-c' in args:
+                    self.buffer = ''
+                return subprocess.CompletedProcess(args, 0, self.buffer.encode())
+
+            def shell(self, *args):
+                return self.buffer
+
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder)
+            device = Device()
+            with self.assertRaisesRegex(RuntimeError, 'synthetic verdict failure'):
+                try:
+                    mp.leg_logcat(device, 'background', logs)
+                    raise RuntimeError('synthetic verdict failure')
+                finally:
+                    mp.save_failed_leg_diagnostics(device, logs)
+            self.assertFalse(device.buffer)
+            self.assertFalse((logs / 'failed-leg-diagnostics.log').exists())
+            self.assertEqual((logs / 'diagnostics-background.log').read_text(), f'123.456 {pressure}\n')
