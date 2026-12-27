@@ -202,7 +202,7 @@ class AccountActivity : Activity() {
         io {
             val (outcome, person) = runCatching { publish.open() }.getOrElse { RenewOutcome.BACKEND_UNREACHABLE to null }
             main.post {
-                if (outcome == RenewOutcome.OK) {
+                if (publish.canEnterLive(outcome, person)) {
                     LiveConnection.current = publish
                     startActivity(Intent(this, LiveActivity::class.java)
                         .putExtra(LiveActivity.EXTRA_ENGINE, e.engineId)
