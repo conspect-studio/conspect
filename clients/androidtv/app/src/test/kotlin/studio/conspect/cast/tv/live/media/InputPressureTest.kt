@@ -14,8 +14,8 @@ class InputPressureTest {
         trace.flush(200_000_000) { lines.add(it); error("sink failed") }
         trace.flush(200_000_000) { fail("flushed twice") }
         assertEquals(listOf(
-            "input_pressure n=2 queued=true age_us=110000 arrival_us=90000 pts_delta_us=33333 admission_us=1000",
-            "input_pressure n=1 queued=false age_us=200000 arrival_us=0 pts_delta_us=0 admission_us=120000",
+            "input_pressure n=2 queued=true age_us=110000 post_fanout_ingress_delta_us=90000 pts_delta_us=33333 admission_us=1000",
+            "input_pressure n=1 queued=false age_us=200000 post_fanout_ingress_delta_us=0 pts_delta_us=0 admission_us=120000",
         ), lines)
     }
 

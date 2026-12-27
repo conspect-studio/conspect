@@ -54,6 +54,26 @@ def require_publish(summary: dict) -> None:
         raise cc.fail('publish audio below the bar or not monotonic')
 
 
+def save_failed_leg_diagnostics(device, logs: Path) -> None:
+    """Keep only bounded numeric/enum records, never general INFO text from these tags."""
+    text = device.shell('logcat', '-d', '-t', '4000', '-v', 'epoch',
+                        'LiveStages:I', 'IsoClipProbe:W', '*:S')
+    prefix = r'\s*(\d{1,12}\.\d{1,9})\s+\d+\s+\d+\s+'
+    pressure = (r'I LiveStages\s*:\s*(input_pressure n=\d{1,20} queued=(?:true|false) '
+                r'age_us=-?\d{1,20} post_fanout_ingress_delta_us=-?\d{1,20} '
+                r'pts_delta_us=-?\d{1,20} admission_us=-?\d{1,20})')
+    extractor = (r'W IsoClipProbe\s*:\s*(reject reason=sample index=[01] video=(?:true|false) '
+                 r'check=(?:track_index|sample_time|sync_flag|sample_read))')
+    pattern = re.compile(prefix + '(?:' + pressure + '|' + extractor + ')', re.ASCII)
+    records = []
+    for line in text.splitlines():
+        match = pattern.fullmatch(line)
+        if match:
+            records.append(f'{match[1]} {match[2] or match[3]}\n')
+    if records:
+        (logs / 'failed-leg-diagnostics.log').write_text(''.join(records))
+
+
 def redact(text: str) -> str:
     return re.sub(r'(ticket=)[^&\s,"\']*', r'\1<redacted>', text)
 
@@ -2792,6 +2812,11 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
                 (logs / 'logcat.log').write_text(cat)
             except Exception:
                 pass
+            if sys.exc_info()[0] is not None:
+                try:
+                    save_failed_leg_diagnostics(device, logs)
+                except Exception:
+                    pass
         if receiver is not None:
             rtext = receiver.text()
             if rtext:

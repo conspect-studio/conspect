@@ -63,7 +63,7 @@ internal class InputPressure {
         repeat(used) { i ->
             val n = notes[i]
             runCatching { log("input_pressure n=${n.n} queued=${n.queued} age_us=${(nowNs - n.ns) / 1_000} " +
-                "arrival_us=${n.arrivalUs} pts_delta_us=${n.stampUs} admission_us=${n.durationUs}") }
+                "post_fanout_ingress_delta_us=${n.arrivalUs} pts_delta_us=${n.stampUs} admission_us=${n.durationUs}") }
         }
     }
 }

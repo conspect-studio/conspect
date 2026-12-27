@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import unittest
+from unittest.mock import MagicMock as Mock
 from pathlib import Path
 
 import ci_moq_probe as mp
@@ -1826,3 +1827,38 @@ class FullRateTest(unittest.TestCase):
         rows, bad = mp.require_full_rate({}, self.events()[:2])
         self.assertEqual(['thermal-critical: no receiver seconds, the frame rate was not checked',
                           'battery-12: not run, the frame rate was not checked'], bad)
+
+
+class FailedLegDiagnosticsTest(unittest.TestCase):
+    def test_only_typed_records_survive_a_synthetic_instrumentation_failure(self):
+        pressure = ('input_pressure n=3 queued=false age_us=923 '
+                    'post_fanout_ingress_delta_us=33231 pts_delta_us=33333 admission_us=100')
+        verdict = 'reject reason=sample index=0 video=true check=sync_flag'
+        device = Mock()
+        logs = Mock()
+        device.shell.return_value = '\n'.join([
+            f'  123.456  314  315 I LiveStages: {pressure}',
+            f'  123.457  314  315 W IsoClipProbe: {verdict}',
+            f'  123.458  314  315 I LiveStages: {pressure} ticket=FAKE_SECRET',
+            '  123.459  314  315 W IsoClipProbe: reject reason=path FAKE_SECRET',
+            f'  123.460  314  315 I OtherTag: {pressure}',
+        ])
+        try:
+            try:
+                raise RuntimeError('synthetic device failure')
+            finally:
+                mp.save_failed_leg_diagnostics(device, logs)
+        except RuntimeError:
+            pass
+        device.shell.assert_called_once_with('logcat', '-d', '-t', '4000', '-v', 'epoch',
+                                             'LiveStages:I', 'IsoClipProbe:W', '*:S')
+        logs.__truediv__.assert_called_once_with('failed-leg-diagnostics.log')
+        logs.__truediv__.return_value.write_text.assert_called_once_with(
+            f'123.456 {pressure}\n123.457 {verdict}\n')
+
+    def test_no_matching_records_means_no_new_artifact(self):
+        device = Mock()
+        device.shell.return_value = 'FAKE_SECRET'
+        logs = Mock()
+        mp.save_failed_leg_diagnostics(device, logs)
+        self.assertFalse(logs.mock_calls)
