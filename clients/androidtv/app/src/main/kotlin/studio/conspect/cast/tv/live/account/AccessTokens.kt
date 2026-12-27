@@ -69,9 +69,10 @@ internal class AccessTokens(
      */
     @Synchronized fun get(linkBad: Boolean = false): ConnectedPublish.AccessResult {
         saveIfNeeded()
+        // A usable access token in memory does not prove its successor refresh token reached disk.
+        if (unsaved) return ConnectedPublish.AccessResult.Unreachable
         cached?.takeIf { it.accessValid(nowMs()) || (linkBad && it.accessValid(nowMs(), skewMs = 0)) }
             ?.let { return ConnectedPublish.AccessResult.Token(it.access) }
-        if (unsaved) return ConnectedPublish.AccessResult.Unreachable
         val current = cached ?: store.loadRefreshState() ?: return ConnectedPublish.AccessResult.RefreshRefused
         val refresh = current.refresh ?: return ConnectedPublish.AccessResult.RefreshRefused
         val retryId = current.refreshRetryId ?: Base64Url.encodeToString(ByteArray(16).also(random::nextBytes)).also { id ->
@@ -90,6 +91,7 @@ internal class AccessTokens(
             cached = t
             unsaved = true
             saveIfNeeded()
+            if (unsaved) return ConnectedPublish.AccessResult.Unreachable
             return ConnectedPublish.AccessResult.Token(t.access)
         }
         val error = r.body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }

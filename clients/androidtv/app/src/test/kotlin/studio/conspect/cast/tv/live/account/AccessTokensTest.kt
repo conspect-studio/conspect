@@ -141,6 +141,31 @@ class AccessTokensTest {
         assertEquals("ref.2", store.loadRefresh())
     }
 
+    @Test fun aFailedSuccessorWriteWithholdsAccessUntilStorageRecovers() {
+        var writes = 0
+        var diskFull = true
+        val sealer = object : Sealer {
+            override fun seal(plain: ByteArray, aad: ByteArray): ByteArray {
+                if (++writes >= 2 && diskFull) throw java.io.IOException("disk")
+                return plain
+            }
+            override fun open(sealed: ByteArray, aad: ByteArray) = sealed
+        }
+        val s = TokenStore(Files.createTempDirectory("rotation").resolve("a.bin").toFile(), sealer)
+        val http = Http(ArrayDeque(listOf(ok("acc.2", "ref.2"))))
+        val a = AccessTokens(http, s, { 0L }, "https://a/t")
+        a.signedInWithoutStore(Tokens("acc.1", 0, "ref.1", null))
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, a.get())
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, a.get(linkBad = true))
+        assertEquals("ref.1", s.loadRefresh())
+        assertEquals(parseForm(http.forms.single()).getValue("refresh_retry_id").single(), s.loadRefreshState()?.refreshRetryId)
+        diskFull = false
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
+        assertEquals("ref.2", s.loadRefresh())
+        assertNull(s.loadRefreshState()?.refreshRetryId)
+        assertEquals(1, http.forms.size)
+    }
+
     @Test fun screenAndServiceShareOneInstance() {
         val one = AccountSession.shared { AccessTokens(Http(ArrayDeque()), store(), { 0L }, "https://a/t") }
         assertTrue(one === AccountSession.shared { error("second instance") })
