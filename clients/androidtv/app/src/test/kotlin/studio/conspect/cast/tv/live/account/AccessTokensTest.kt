@@ -44,6 +44,24 @@ class AccessTokensTest {
         assertTrue(forms[0]["refresh_retry_id"] != forms[2]["refresh_retry_id"])
     }
 
+    @Test fun aNewSignInDoesNotReuseTheOldGrantIdentityOrExposeItInDiagnostics() {
+        val s = store()
+        val oldId = "AAAAAAAAAAAAAAAAAAAAAA"
+        val old = Tokens("old-access", 0, "old-refresh", null, refreshRetryId = oldId)
+        s.save(old)
+        val diagnostic = s.loadRefreshState().toString()
+        assertFalse(diagnostic.contains(oldId))
+        assertFalse(diagnostic.contains("old-refresh"))
+        assertFalse(old.toString().contains("old-access"))
+        val http = Http(ArrayDeque(listOf(EngineResponse(200, null, null), ok("acc.2", "ref.2"))))
+        val a = AccessTokens(http, s, { 0L }, "https://a/t", "https://a/revoke")
+        a.signedIn(Tokens("x", 0, "new-refresh", null))
+        assertEquals(ConnectedPublish.AccessResult.Token("acc.2"), a.get())
+        val form = parseForm(http.forms.last())
+        assertEquals(listOf("new-refresh"), form["refresh_token"])
+        assertTrue(form.getValue("refresh_retry_id").single() != oldId)
+    }
+
     @Test fun anExpiredAccessTokenIsRefreshedInTheBackground() {
         val s = store(); var now = 0L
         val http = Http(ArrayDeque(listOf(ok("acc.2", "ref.2"))))
