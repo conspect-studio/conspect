@@ -5,6 +5,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReturnPictureTest {
+    @Test fun stalledPictureDetachesButLateDestructionCannotRetireReplacement() {
+        val old = Any()
+        val replacement = Any()
+        assertTrue(shouldDetachPicture(old, old))
+        assertFalse(shouldDetachPicture(replacement, old))
+        assertFalse(shouldDetachPicture(null, old))
+    }
+
+    @Test fun requiredVideoWaitsForRenderEvenBeforeFirstKeyframe() {
+        assertFalse(audioEstablishesLive(optionalPicture = false, expectsPicture = true))
+        assertTrue(audioEstablishesLive(optionalPicture = true, expectsPicture = true))
+        assertTrue(audioEstablishesLive(optionalPicture = false, expectsPicture = false))
+    }
     @Test fun staleDecoderCannotFlushReplacementEvenOnSameSurface() {
         val generation = PictureGeneration()
         val previous = generation.attach()
