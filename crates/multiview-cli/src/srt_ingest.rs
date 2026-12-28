@@ -442,6 +442,7 @@ mod tests {
         acquire, lock, start_with, Spawn, MAX_READERS, MESSAGE_MAX, READER_BACKLOG_BYTES,
         READER_RECV_TIMEOUT,
     };
+    use multiview_clocksys::SpawnAs as _;
     use multiview_srt_sys::parse_listener_url;
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
