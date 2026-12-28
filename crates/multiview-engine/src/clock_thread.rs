@@ -24,7 +24,7 @@
 //! wait is split into steps of at most [`STOP_POLL`] so a raised
 //! [`StopSignal`](crate::StopSignal) is observed promptly.
 //!
-//! The thread optionally lowers its niceness ([`CLOCK_NICE`]) where the process
+//! The thread optionally lowers its niceness to the clock class where the process
 //! is permitted to (`CAP_SYS_NICE`); it never requires it and logs the outcome.
 //! On Linux it also asks the fair scheduler for a short request size
 //! ([`CLOCK_SLICE`], no privilege needed): the measured cause of the wake
@@ -47,12 +47,6 @@ pub const STOP_POLL: Duration = Duration::from_millis(10);
 /// sleeping and busy-spins instead (at most 1.5% of a core at 30 fps). Covers the macOS/Windows sleep
 /// overshoot so the tick is not emitted a whole sleep quantum late.
 pub const SPIN_MARGIN: Duration = Duration::from_micros(500);
-
-/// The niceness the clock thread asks for (Linux, best effort). Only applied if
-/// the process may lower niceness; otherwise the thread runs at the default
-/// priority and says so in the log. Never `SCHED_FIFO`: a real-time policy can
-/// starve the host if a bug ever made the loop spin.
-pub const CLOCK_NICE: i32 = -10;
 
 /// The EEVDF request size the clock thread asks for (Linux 6.12+, no
 /// privilege). With the default ~3 ms request a clock thread waking on a core
@@ -408,9 +402,11 @@ fn tune_current_thread() -> String {
     };
     // Linux niceness is per thread: PRIO_PROCESS with the thread id.
     let tid = rustix::thread::gettid();
-    let nice = match rustix::process::setpriority_process(Some(tid), CLOCK_NICE) {
-        Ok(()) => format!("nice {CLOCK_NICE}"),
-        Err(error) => format!("default priority (nice {CLOCK_NICE} not permitted: {error})"),
+    // Never use SCHED_FIFO: a spinning real-time thread could starve the host.
+    let requested_nice = multiview_clocksys::ThreadClass::Clock.nice();
+    let nice = match rustix::process::setpriority_process(Some(tid), requested_nice) {
+        Ok(()) => format!("nice {requested_nice}"),
+        Err(error) => format!("default priority (nice {requested_nice} not permitted: {error})"),
     };
     // After the niceness: `sched_setattr` keeps whatever nice value is current.
     let slice = multiview_clocksys::set_current_thread_slice(
