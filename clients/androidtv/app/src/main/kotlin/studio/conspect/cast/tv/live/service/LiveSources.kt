@@ -102,6 +102,12 @@ internal object ReturnRoute {
 /** The live screen's return picture-in-picture surface (one process), like [LivePreview]. */
 internal object ReturnPreview {
     @Volatile var surface: android.view.Surface? = null
+        set(value) {
+            val old = field
+            field = value
+            if (old != null && old !== value) detached.get()?.invoke(old)
+        }
+    val detached = java.util.concurrent.atomic.AtomicReference<((android.view.Surface) -> Unit)?>(null)
 }
 
 /**
@@ -129,9 +135,16 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
             val now = st is studio.conspect.cast.tv.live.session.LegState.Live
             if (now != live) { live = now; changed() }
             onState(st)
-        }, picture = { ReturnPreview.surface }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }).also { it.start() }
+        }, picture = { ReturnPreview.surface }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }).also {
+            detach = it::detachPicture
+            ReturnPreview.detached.set(detach)
+            it.start()
+        }
     }
+    private var detach: ((android.view.Surface) -> Unit)? = null
     override fun stop() {
+        ReturnPreview.detached.compareAndSet(detach, null)
+        detach = null
         player?.stop(); player = null
         ReturnRoute.clear(context)
         if (live) { live = false; changed() }

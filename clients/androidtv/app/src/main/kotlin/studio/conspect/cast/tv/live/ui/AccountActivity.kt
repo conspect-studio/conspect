@@ -125,7 +125,11 @@ class AccountActivity : Activity() {
             if (r is SignIn.Result.SignedIn) tokens.signedIn(r.tokens)
             deliver(ticket) {
                 when (r) {
-                    is SignIn.Result.SignedIn -> afterSignIn()
+                    is SignIn.Result.SignedIn -> {
+                        // Sign-out detached the chain warning. The browser can return to this same activity.
+                        LiveConnection.account = tokens
+                        afterSignIn()
+                    }
                     is SignIn.Result.Refused -> signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
                     SignIn.Result.Unreachable -> signedOut("Could not reach Conspect. Check the connection and try again.")
                 }

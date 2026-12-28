@@ -321,17 +321,28 @@ internal class MoqReturnPlayer(
         }
     }
 
+    /** The screen can disappear while the video track is stalled. No new frame is needed to free its codec. */
+    fun detachPicture(old: Surface) {
+        scope.launch {
+            synchronized(pictureLock) {
+                if (shouldDetachPicture(boundSurface, old)) retirePicture()
+            }
+        }
+    }
+
+    private fun retirePicture() {
+        generation.retire()
+        boundSurface = null
+        val previous = video
+        video = null
+        previous?.release()
+    }
+
     // Sample the current view on the media thread, never on the UI thread. The audio and lease stay live.
     private fun pictureFrame(v: MoqVideo, frame: Coded, epoch: Long) = synchronized(pictureLock) {
         if (pictureClosed || epoch != playbackEpoch) return@synchronized
         val surface = target()?.takeIf { it.isValid }
-        if (surface !== boundSurface) {
-            generation.retire()
-            boundSurface = null
-            val previous = video
-            video = null
-            previous?.release()
-        }
+        if (surface !== boundSurface) retirePicture()
         if (surface == null || !pictureReady(boundSurface, surface, frame.key)) return@synchronized
         if (video == null) {
             boundSurface = surface
@@ -537,4 +548,7 @@ internal class PictureGeneration {
     fun current(id: Any) = owner === id
 }
 
-internal fun audioEstablishesLive(optionalPicture: Boolean, decoderExists: Boolean) = optionalPicture || !decoderExists
+internal fun shouldDetachPicture(bound: Any?, retired: Any) = bound === retired
+
+/** Required catalog video must render first, even before its decoder exists. */
+internal fun audioEstablishesLive(optionalPicture: Boolean, expectsPicture: Boolean) = optionalPicture || !expectsPicture

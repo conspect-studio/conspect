@@ -235,6 +235,7 @@ class AccessTokensTest {
         assertEquals(ConnectedPublish.AccessResult.RefreshRefused, AccessTokens(http, st).get())
         assertTrue(http.forms.isEmpty())
         a.signedIn(Tokens("fresh", 900_000, "new-refresh", null))
+        assertEquals(30L, a.chainSnapshot()?.daysLeft)
         assertEquals(ConnectedPublish.AccessResult.Token("fresh"), a.get())
     }
 
