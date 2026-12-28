@@ -1,0 +1,182 @@
+name: Android MoQ probe
+
+# Verification only (#1070): app MoQ player and publisher against the pinned engine interop probe.
+# Opt-in per PR via android-moq-probe. Emulator evidence only; not physical-device, cellular, account or production proof.
+# FFmpeg/libsrt sources and the Debian source-stage base are pinned. Builder uses floating debian:trixie and apt package revisions; cold FFmpeg core compile took ~164s with cached prerequisites.
+# The output is not claimed byte-identical to a GHCR image.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  group: android-moq-probe-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  moq-probe:
+    name: android moq probe (emulator)
+    if: contains(github.event.pull_request.labels.*.name, 'android-moq-probe')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # Pinned to moq-ingest commits; the FFmpeg build below uses a separately pinned trusted recipe.
+      PROBE_SHA: ca3b67c3c2ba7fed310fe06621e68f30b42b51c0
+      RECEIVER_SHA: 9b1034272ec4ff734a199344de856ede5946cb1c
+      FFMPEG_PREFIX: /opt/multiview-ffmpeg
+      FFMPEG_RECIPE_SHA: 48a6dc289903ded47bdfdee7a2132a1c52507e6a
+      FFMPEG_VERSION: 9.0.2
+      LIBSRT_VERSION: 1.5.7
+    defaults:
+      run:
+        shell: bash
+        working-directory: clients/androidtv
+    steps:
+      # Build from the exact trusted recipe commit before checking out PR-controlled code.
+      # No GHCR token, package permission, cache export, registry login, or push is involved.
+      - name: checkout pinned FFmpeg build recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.FFMPEG_RECIPE_SHA }}
+          path: ffmpeg-recipe
+          persist-credentials: false
+      - name: build pinned FFmpeg prefix from trusted source recipe
+        working-directory: .
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/android-moq-docker-config
+          FFMPEG_PREFIX: /opt/multiview-ffmpeg
+        run: |
+          set -euo pipefail
+          docker build --pull --target export \
+            --file "$GITHUB_WORKSPACE/ffmpeg-recipe/deploy/Dockerfile.ffmpeg" \
+            --build-arg FF_HWACCEL=vaapi --build-arg FF_LICENSE=lgpl \
+            --tag android-moq-ffmpeg-prefix:9.0.2-srt1.5.7-r2-lgpl \
+            "$GITHUB_WORKSPACE/ffmpeg-recipe"
+          cid="$(docker create android-moq-ffmpeg-prefix:9.0.2-srt1.5.7-r2-lgpl /nonexistent)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          sudo mkdir -p "$(dirname "$FFMPEG_PREFIX")"
+          sudo docker cp "$cid:$FFMPEG_PREFIX" "$FFMPEG_PREFIX"
+          docker rm "$cid" >/dev/null
+          trap - EXIT
+          test -f "$FFMPEG_PREFIX/lib/pkgconfig/libavcodec.pc"
+          test -d "$FFMPEG_PREFIX/include"
+          test -s "$FFMPEG_PREFIX/lib/libavcodec.so.63"
+          rm -rf -- "$DOCKER_CONFIG"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.PROBE_SHA }}
+          path: probe-src
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RECEIVER_SHA }}
+          path: receiver-src
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: script tests
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_ci_moq_probe.py' -v
+          python3 -m unittest discover -s scripts -p 'test_check_android_resources.py' -v
+          python3 -m unittest discover -s scripts -p 'test_gradle_retry.py' -v
+          python3 -m unittest discover -s scripts -p 'test_moq_workflow_isolation.py' -v
+          python3 -B scripts/check_android_resources.py app/src
+      # The APKs first (~3 min): build mistakes show before the Rust builds. Source FFmpeg build happened before PR checkout.
+      - name: enable KVM on this ephemeral runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+      - name: install official SDK packages under the runner's existing licence acceptance
+        run: |
+          IMAGE="system-images;android-36;google_apis;x86_64"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.0" "build-tools;36.0.0" "platform-tools" "emulator" "$IMAGE" < /dev/null
+          for package in platforms/android-37.0 build-tools/36.0.0 "${IMAGE//;//}"; do
+            test -f "$ANDROID_HOME/$package/source.properties" || { echo "::error::SDK package not installed: $package"; exit 1; }
+          done
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-androidtv-${{ hashFiles('clients/androidtv/**/*.gradle.kts', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-androidtv-
+      - name: build the debug and instrumentation APKs
+        run: python3 -B scripts/gradle_retry.py ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
+      - name: build the engine MoQ probe
+        working-directory: probe-src
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          patch -p1 --forward < "$GITHUB_WORKSPACE/clients/androidtv/scripts/patches/moq-interop-refill.patch"
+          cargo build --locked --release -p multiview-control --features moq-transport --example moq_interop
+          test -x target/release/examples/moq_interop
+      - name: build the moq-ingest receiver
+        working-directory: receiver-src
+        env:
+          FFMPEG_PREFIX: /opt/multiview-ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends pkg-config clang libclang-dev nasm libva2 libva-drm2 libopus0 libvpl2
+          test -f "$FFMPEG_PREFIX/lib/pkgconfig/libavcodec.pc"
+          modver="$(PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" pkg-config --modversion libavcodec)"
+          case "$modver" in 63.*) ;; *) echo "::error::expected libavcodec 63.x, got $modver"; exit 1 ;; esac
+          pc_prefix="$(PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" pkg-config --variable=prefix libavcodec)"
+          test "$pc_prefix" = "$FFMPEG_PREFIX"
+          test -d "$(PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" pkg-config --variable=includedir libavcodec)"
+          test -s "$(PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" pkg-config --variable=libdir libavcodec)/libavcodec.so.63"
+          PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" \
+            cargo build --locked --release -p multiview-cli --features moq-output --example moq_ingest_receiver
+          test -x target/release/examples/moq_ingest_receiver
+          ldd_output="$(LD_LIBRARY_PATH="$FFMPEG_PREFIX/lib" ldd target/release/examples/moq_ingest_receiver)" || {
+            echo "::error::ldd failed for moq_ingest_receiver"; exit 1;
+          }
+          printf '%s\n' "$ldd_output"
+          if printf '%s\n' "$ldd_output" | grep -F 'not found'; then
+            echo "::error::receiver has unresolved shared libraries"; exit 1
+          fi
+          expected_avcodec="$FFMPEG_PREFIX/lib/libavcodec.so.63"
+          resolved_avcodec="$(printf '%s\n' "$ldd_output" | awk '$1 == "libavcodec.so.63" { print $3 }')"
+          if [ "$(realpath -- "$resolved_avcodec")" != "$(realpath -- "$expected_avcodec")" ]; then
+            echo "::error::receiver did not resolve libavcodec from $FFMPEG_PREFIX"; exit 1
+          fi
+          echo "MOQ_RECEIVER_LD_LIBRARY_PATH=$FFMPEG_PREFIX/lib" >> "$GITHUB_ENV"
+      - name: boot, play and publish
+        timeout-minutes: 45
+        env:
+          MOQ_BG_NET_LOSS_S: ${{ contains(github.event.pull_request.labels.*.name, 'android-moq-long-offline') && '600' || '120' }}
+        run: |
+          receiver=("$GITHUB_WORKSPACE/receiver-src/target/release/examples/moq_ingest_receiver")
+          python3 scripts/ci_moq_probe.py "$GITHUB_WORKSPACE/probe-src/target/release/examples/moq_interop" "$RUNNER_TEMP/android-moq-probe" "${receiver[@]}"
+      - name: upload evidence
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-moq-probe-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/android-moq-probe/evidence
+          if-no-files-found: error
+          retention-days: 30
+      - name: upload redacted logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-moq-probe-logs-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/android-moq-probe/logs
+          if-no-files-found: warn
+          retention-days: 14
