@@ -1810,12 +1810,15 @@ fn coordinate(
             let url = origin.playlist.clone();
             let stats = Arc::clone(stats);
             let stop = Arc::clone(&shared.reload_stop);
-            let _ = std::thread::Builder::new().spawn(move || {
-                let result =
-                    fetch_playlist_until_stop(&agent, url.as_str(), &stats.throttle, &stop)
-                        .map(|(p, _)| p);
-                let _ = tx.send(result);
-            });
+            let _ = std::thread::Builder::new().spawn_as(
+                multiview_clocksys::ThreadClass::Media,
+                move || {
+                    let result =
+                        fetch_playlist_until_stop(&agent, url.as_str(), &stats.throttle, &stop)
+                            .map(|(p, _)| p);
+                    let _ = tx.send(result);
+                },
+            );
             reload = Some(rx);
         }
         if let Some(result) = reload.as_ref().and_then(|rx| match rx.try_recv() {
