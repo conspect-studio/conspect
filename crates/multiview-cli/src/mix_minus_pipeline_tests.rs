@@ -625,6 +625,61 @@ fn frame_level(x: &[f64], hz: f64) -> f64 {
     2.0 * re.hypot(im) / sum
 }
 
+const AAC_SAMPLES: usize = 1024;
+
+#[test]
+fn aac_tail_alignment_prevents_a_false_excluded_tone_without_hiding_real_one() {
+    let tail = |frames: usize, a: f64| {
+        let mut encoder = multiview_output::AudioRenditionEncoder::new(
+            &multiview_output::AudioEncodeConfig::aac(RATE, 2, 128_000),
+        )
+        .unwrap();
+        let last_start = (frames - 1) / AAC_SAMPLES * AAC_SAMPLES;
+        let samples: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / f64::from(RATE);
+                // B and C at the steady level of the normalised return. Add A only
+                // in the final frame, so a lost tail would miss the positive control.
+                let leak = if i >= last_start { a } else { 0.0 };
+                let value =
+                    leak * (t * A_HZ).sin() + 0.113_44 * ((t * B_HZ).sin() + (t * C_HZ).sin());
+                [value as f32; 2]
+            })
+            .collect();
+        let mut packets = encoder.encode_interleaved(&samples, frames).unwrap();
+        packets.extend(encoder.finish().unwrap());
+        let mut received = Received::default();
+        for (index, packet) in packets.iter().enumerate() {
+            received
+                .audio
+                .insert(index as u64, packet.payload().unwrap().to_vec());
+        }
+        let (_, pcm) = decode(&received);
+        pcm[pcm.len() - AAC_SAMPLES..].to_vec()
+    };
+    let short = 12 * RATE as usize;
+    let aligned = 570 * AAC_SAMPLES;
+    assert_eq!(short % AAC_SAMPLES, 512);
+    // A half-frame AAC flush can read as A even when only B and C were fed.
+    let clean = tail(short, 0.0);
+    let contaminated = tail(short, 0.01);
+    assert!(frame_level(&clean, A_HZ) > 0.002);
+    // Measure the known 512 valid samples, not the codec padding. A real
+    // leak confined to those samples must still trip the original threshold.
+    let valid = short % AAC_SAMPLES;
+    let absent = frame_level(&clean[..valid], A_HZ);
+    let present = frame_level(&contaminated[..valid], A_HZ);
+    eprintln!(
+        "partial tail: padded negative {}, valid negative {absent}, valid positive {present}",
+        frame_level(&clean, A_HZ)
+    );
+    assert!(absent < 0.002, "partial negative: {absent}");
+    assert!(present > 0.002, "partial positive: {present}");
+    // Keep the same bound and full-frame analysis for negative and positive controls.
+    assert!(frame_level(&tail(aligned, 0.0), A_HZ) < 0.002);
+    assert!(frame_level(&tail(aligned, 0.01), A_HZ) > 0.002);
+}
+
 /// Review F4: operator takes on a return output, through the real pipeline,
 /// the routed-audio manager and the `MoQ` window path. `return_a` (excluding
 /// `phone_a`) is taken to `Source(phone_a)` (its own source: silence), to
@@ -634,7 +689,11 @@ fn frame_level(x: &[f64], hz: f64) -> f64 {
 /// sounds, while `prog` carries it throughout.
 #[test]
 fn takes_on_a_return_output_never_deliver_its_excluded_source_in_any_frame() {
-    const TAKE_TICKS: u64 = 300;
+    // At 25 fps each tick supplies 1920 samples; 16 ticks make exactly 30 AAC
+    // frames. Stop on this grid so a partial AAC flush cannot leak B/C into A's bin.
+    const TAKE_TICKS: u64 = 304;
+    const END_SAMPLE: u64 = TAKE_TICKS * RATE as u64 / 25;
+    assert_eq!(END_SAMPLE % AAC_SAMPLES as u64, 0);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -784,7 +843,16 @@ fn takes_on_a_return_output_never_deliver_its_excluded_source_in_any_frame() {
         // Per AAC frame (1024 samples), skipping the decoder's priming frame.
         let frames = |id: &str| -> Vec<[f64; 3]> {
             let (_, left) = decode(&received[id]);
-            left.chunks_exact(1024)
+            let last_pts_us = *received[id].audio.keys().next_back().unwrap();
+            // Window timestamps truncate to microseconds. Recover the nearest sample.
+            let last_sample = (last_pts_us * u64::from(RATE) + 500_000) / 1_000_000;
+            assert_eq!(last_sample % AAC_SAMPLES as u64, 0, "{id} AAC grid");
+            assert!(
+                last_sample + AAC_SAMPLES as u64 <= END_SAMPLE,
+                "{id} AAC tail exceeds PCM"
+            );
+            assert_eq!(left.len() % AAC_SAMPLES, 0, "{id} decoded PCM grid");
+            left.chunks_exact(AAC_SAMPLES)
                 .skip(2)
                 .map(|f| [A_HZ, B_HZ, C_HZ].map(|hz| frame_level(f, hz)))
                 .collect()
@@ -792,6 +860,14 @@ fn takes_on_a_return_output_never_deliver_its_excluded_source_in_any_frame() {
         let ret = frames("return_a");
         let prog = frames("prog");
         assert!(ret.len() > 400, "return_a: {} frames", ret.len());
+        for tone in [1, 2] {
+            let prev = ret[ret.len() - 2][tone];
+            let tail = ret[ret.len() - 1][tone];
+            assert!(
+                prev > 0.05 && (tail - prev).abs() < prev * 0.1,
+                "return_a final frame lost wanted tone {tone}: {tail} vs {prev}"
+            );
+        }
         let worst_a = ret.iter().map(|l| l[0]).fold(0.0, f64::max);
         let prog_min_a = prog.iter().map(|l| l[0]).fold(f64::MAX, f64::min);
         let silent = ret.iter().filter(|l| l.iter().all(|&v| v < 0.002)).count();
