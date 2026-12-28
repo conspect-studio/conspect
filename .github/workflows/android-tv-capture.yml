@@ -127,10 +127,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
-          cache-dependency-path: |
-            clients/androidtv/**/*.gradle*
-            clients/androidtv/gradle/wrapper/gradle-wrapper.properties
+      - name: Restore Android Gradle dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-androidtv-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('clients/androidtv/**/*.gradle*', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-androidtv-deps-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: script tests
         run: |
           python3 -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -v
