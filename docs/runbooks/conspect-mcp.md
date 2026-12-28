@@ -35,7 +35,7 @@ Home Assistant asks for an OAuth client ID and client secret. An administrator r
 
    The answer has `client_id` and `client_secret`. **The secret is shown only this once.** Keep it until step 5.
 
-2. In Home Assistant, open **Settings > Devices & services**, choose **Add integration** and pick **Model Context Protocol**.
+2. In Home Assistant, open **Settings > Devices & services**, choose **Add integration** and pick **Model Context Protocol Client**.
 3. Enter `https://<your Conspect host>/mcp` as the server URL.
 4. Home Assistant asks for application credentials. If it shows a menu, choose **Set up new credentials**. Do not choose **Use existing credentials** when you saved a wrong client ID before: Home Assistant uses it again without asking.
 5. Enter a name, for example "Conspect", then the client ID and the client secret from step 1. If Home Assistant then shows a list of credentials, select this name. An older one can be selected already.
@@ -58,7 +58,7 @@ curl -fsS -X DELETE "$CONSPECT_ORIGIN/api/v1/registered-apps/<client_id>" -H "Au
 
 To replace a lost secret, or after an app was removed:
 
-1. In Home Assistant, delete the Model Context Protocol entry for Conspect. **Reconfigure** does not help: it uses the old client ID again.
+1. In Home Assistant, delete the Model Context Protocol Client entry for Conspect. **Reconfigure** does not help: it uses the old client ID again.
 2. In **Settings > Devices & services**, open the three-dot menu, choose **Application credentials** and delete the old credentials. Home Assistant refuses this while an entry uses them.
 3. In Conspect, remove the app if it is still registered. Then start again at step 1 above.
 
