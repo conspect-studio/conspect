@@ -42,6 +42,8 @@ internal class SignIn(
     /** True when a redirect is the registered callback (anything else is not ours to handle). */
     fun isCallback(uri: String?): Boolean = uri != null && uri.startsWith(OAuthConfig.REDIRECT_URI + "?")
 
+    fun cancelPending() { pendingFile.delete() }
+
     /** The redirect: take the pending request once, check state, exchange the code. Network: call off the main thread. */
     fun complete(redirect: String): Result {
         val pending = take() ?: return Result.Refused("no_pending_request")

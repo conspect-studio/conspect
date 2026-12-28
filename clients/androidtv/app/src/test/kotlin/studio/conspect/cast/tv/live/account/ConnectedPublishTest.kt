@@ -69,6 +69,15 @@ class ConnectedPublishTest {
         assertEquals("ces1.TOKEN", p.sessionToken())
     }
 
+    @Test fun redemptionRefusalDoesNotEnableNavigation() {
+        val refusal = EngineResponse(410, null, "https://conspect.studio/problems/member-removed")
+        val p = publish(http(EngineResponse(201, grant, null), refusal))
+        val (outcome, person) = p.open()
+        assertEquals(PersonReason.MEMBER_REMOVED, person)
+        assertTrue(!p.canEnterLive(outcome, person))
+        assertNull(p.engineBaseUrl)
+    }
+
     @Test fun noTokenBeforeOpen() {
         val p = publish(http())
         assertNull(runCatching { p.sessionToken() }.getOrNull())

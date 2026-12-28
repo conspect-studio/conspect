@@ -431,7 +431,11 @@ class LiveService : Service() {
             LiveEffect.ClearIntent -> { store.clear(); watch(false) }
             is LiveEffect.StartMedia -> {
                 everSent = false; startedWallMs = fx.intent.startedAtMs
-                if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
+                if (rig == null) {
+                    val factory = rigFactory ?: LiveConnection.sessionFor(fx.intent.engineId, fx.intent.objectId)
+                        ?.let { ConnectedRig.factory(LiveDestination.of(it)) }
+                    rig = factory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
+                }
                 displayRotated()
                 // Audible on screen or off: a recording that stopped reaching storage is never silent (lead).
                 (rig as? LiveRig)?.onIsoStalled = { main.post { post(listOf(OffScreenEvent.ISO_STALLED)) } }

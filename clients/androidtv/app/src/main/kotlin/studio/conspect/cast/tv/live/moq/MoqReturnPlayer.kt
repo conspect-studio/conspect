@@ -103,7 +103,9 @@ internal class MoqReturnPlayer(
     @Volatile private var boundSurface: Surface? = null
     private var pictureClosed = false
     @Volatile private var video: VideoDecoder? = null
-    private var audio: AudioDecoder? = null
+    @Volatile private var audio: AudioDecoder? = null
+    // Full redials have a new decode timeline; overlap renewals keep it.
+    @Volatile private var playbackEpoch = 0L
     @Volatile private var lastMediaMs = 0L
     @Volatile private var flowing = false
     private var renewals = 0
@@ -223,18 +225,20 @@ internal class MoqReturnPlayer(
     }
 
     private fun post(e: LegEvent) {
-        val effects = synchronized(lock) { machine.on(e) }
-        val state = synchronized(lock) { machine.state }
-        onState(state)
+        val (effects, state) = synchronized(lock) { machine.on(e) to machine.state }
+        // The owner may immediately resume a held leg. Finish its teardown before telling the owner.
+        if (LegEffect.Teardown in effects) teardown(final = state.terminal)
+        synchronized(lock) { if (machine.state === state) onState(state) }
         for (fx in effects) when (fx) {
             is LegEffect.Dial -> scope.launch { dial(fx.attempt) }
             is LegEffect.ScheduleRetry -> scope.launch { delay(fx.delayMs); post(LegEvent.RetryDue(fx.attempt)) }
-            LegEffect.Teardown -> teardown(final = state.terminal)
+            LegEffect.Teardown -> Unit
         }
     }
 
     private fun teardown(final: Boolean) {
         synchronized(lock) {
+            playbackEpoch++
             watchdog?.cancel(); watchdog = null
             current?.close(); current = null
             pending?.close(); pending = null
@@ -242,13 +246,14 @@ internal class MoqReturnPlayer(
             gate = null
             flowing = false
         }
-        video?.flush(); audio?.flush()
+        synchronized(pictureLock) {
+            generation.retire()
+            video?.release(); video = null; boundSurface = null
+            if (final) pictureClosed = true
+        }
+        audio?.flush()
         synchronized(clockLock) { clock.reset() }
         if (final) {
-            synchronized(pictureLock) {
-                pictureClosed = true; generation.retire()
-                video?.release(); video = null; boundSurface = null
-            }
             audio?.release(); audio = null
             scope.cancel()
         }
@@ -299,7 +304,10 @@ internal class MoqReturnPlayer(
         val a: Pair<String, MoqAudio>? = (leg.lease.audioTrack?.let { name -> catalog.audio[name]?.let { name to it } }
             ?: catalog.audio.entries.firstOrNull { it.value.codec.startsWith("mp4a.40.") }?.toPair())
         if (v == null && a == null) throw IllegalStateException("catalog has no playable track")
-        if (initial) createDecoders(a?.second)
+        if (initial) synchronized(lock) {
+            if (current !== leg) return
+            createDecoders(a?.second, v != null && wantsPicture)
+        }
         if (v != null && wantsPicture) {
             val avcc = AvcConfig.parse(checkNotNull(v.second.description) { "video without avcC" })
             val c = broadcast.subscribeMedia(v.first, v.second.container, videoSubscription)
@@ -314,8 +322,8 @@ internal class MoqReturnPlayer(
     }
 
     // Sample the current view on the media thread, never on the UI thread. The audio and lease stay live.
-    private fun pictureFrame(v: MoqVideo, frame: Coded) = synchronized(pictureLock) {
-        if (pictureClosed) return@synchronized
+    private fun pictureFrame(v: MoqVideo, frame: Coded, epoch: Long) = synchronized(pictureLock) {
+        if (pictureClosed || epoch != playbackEpoch) return@synchronized
         val surface = target()?.takeIf { it.isValid }
         if (surface !== boundSurface) {
             generation.retire()
@@ -333,11 +341,11 @@ internal class MoqReturnPlayer(
             val h = v.coded?.height?.toInt() ?: 720
             video = VideoDecoder(surface, cfg, w, h, clock, clockLock, object : VideoDecoder.Listener {
                 private fun active(action: () -> Unit) = synchronized(pictureLock) {
-                    if (generation.current(owner) && target() === surface && surface.isValid) action()
+                    if (epoch == playbackEpoch && generation.current(owner) && target() === surface && surface.isValid) action()
                 }
                 override fun onConfigured() = active { reached("decoder-configured") }
                 override fun onFirstDecoded() = active { reached("first-decoded") }
-                override fun onFirstFrame() = active { reached("first-rendered"); mediaFlowing() }
+                override fun onFirstFrame() = active { reached("first-rendered"); mediaFlowing(epoch) }
                 override fun onRendered(ptsUs: Long) {}
                 // A/V offset from two independent clocks only: the system's display time of a frame (not an echo of
                 // the release time we asked for, filtered in VideoDecoder) against the AudioTrack's DAC timestamp.
@@ -360,21 +368,24 @@ internal class MoqReturnPlayer(
         video?.push(frame)
     }
 
-    private fun createDecoders(a: MoqAudio?) {
+    private fun createDecoders(a: MoqAudio?, expectsPicture: Boolean) {
         if (a != null && audio == null) {
             val asc = checkNotNull(a.description) { "audio without AudioSpecificConfig" }
             audio = AudioDecoder(asc, a.sampleRate.toInt(), a.channelCount.toInt(), clock, clockLock, audioUsage,
                 object : AudioDecoder.Listener {
-                    override fun onFirstAudio() { reached("first-audio"); if (audioEstablishesLive(optionalPicture, video != null)) mediaFlowing() }
+                    override fun onFirstAudio() { reached("first-audio"); if (audioEstablishesLive(optionalPicture, expectsPicture)) mediaFlowing(playbackEpoch) }
                     override fun onError(e: Exception) = lost(LegFailure.Codec("audio decoder: ${e.javaClass.simpleName}"))
                 }).also { it.muted = returnMuted; it.volume = returnVolume; it.start() }
         }
     }
 
-    private fun mediaFlowing() {
-        if (flowing) return
-        flowing = true
-        post(LegEvent.Flowing(nowMs()))
+    private fun mediaFlowing(epoch: Long) {
+        synchronized(lock) {
+            if (flowing || epoch != playbackEpoch || current == null || machine.state !is LegState.Connecting) return
+            flowing = true
+            machine.on(LegEvent.Flowing(nowMs()))
+            onState(machine.state)
+        }
     }
 
     /** A rebuilt video decoder: the picture waits for the next keyframe, the sound and its clock go on. */
@@ -397,8 +408,10 @@ internal class MoqReturnPlayer(
                 var admitted = false
                 var sound: List<Any?> = emptyList()
                 val retired: Int?
+                val epoch: Long
                 synchronized(lock) {
                     val g = gate ?: return
+                    epoch = playbackEpoch
                     // Sound and picture switch feeds separately, each at its own matching point (FeedGate).
                     if (isVideo) admitted = g.admitVideo(leg.id, pts, f.keyframe)
                     else sound = g.audio(leg.id, pts, Coded(f.payload, pts, false))
@@ -412,7 +425,7 @@ internal class MoqReturnPlayer(
                 if (!admitted) continue
                 lastMediaMs = nowMs()
                 val annexB = try { Nal.avccToAnnexB(f.payload, prefix) } catch (_: IllegalArgumentException) { continue }
-                pictureFrame(checkNotNull(track), Coded(annexB, pts, f.keyframe))
+                pictureFrame(checkNotNull(track), Coded(annexB, pts, f.keyframe), epoch)
             }
             // Track ended. With a renewal leg ready this is the old lease running out: switch to it now (counted as a
             // renewal failure if the two never overlapped). Otherwise, for the active leg, a drop.

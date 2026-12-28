@@ -110,7 +110,7 @@ open class ShellActivity : Activity() {
         // cannot send. Open the live screen for the same studio instead; it asks to connect again. The persisted
         // intent stays, so the window still counts from the original time.
         if (studio.conspect.cast.tv.live.service.LiveService.rigFactory == null &&
-            !studio.conspect.cast.tv.live.service.LiveConnection.installFor(kept.engineId, kept.objectId)) {
+            studio.conspect.cast.tv.live.service.LiveConnection.sessionFor(kept.engineId, kept.objectId) == null) {
             openLive()
             return
         }

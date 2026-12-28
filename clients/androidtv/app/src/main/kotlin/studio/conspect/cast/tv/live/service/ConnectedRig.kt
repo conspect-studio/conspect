@@ -78,18 +78,15 @@ internal object LiveConnection {
     @Volatile var current: ConnectedPublish? = null
     /** The signed-in account's tokens (set by the sign-in screen), for the 30-day chain warning. */
     @Volatile var account: studio.conspect.cast.tv.live.account.AccessTokens? = null
-    fun chain(): studio.conspect.cast.tv.live.account.ChainAge.Status? = account?.chain()
+    fun chain(): studio.conspect.cast.tv.live.account.ChainAge.Status? = account?.chainSnapshot()
     /** Hooks of the running rig, so a sign-in completed on any screen reaches its supervisor. */
     @Volatile internal var onSignedIn: (() -> Unit)? = null
 
     /** The person signed in again (interactive sign-in finished): renew and resume what was held, no tap. */
     fun signedIn() { onSignedIn?.invoke() }
 
-    /** Install the real rig for [engineId]/[objectId] if the connected flow opened that session. */
-    fun installFor(engineId: String, objectId: String): Boolean {
-        val c = current ?: return false
-        if (c.engine.engineId != engineId || c.publish.id != objectId || c.engineBaseUrl == null) return false
-        LiveService.rigFactory = ConnectedRig.factory(LiveDestination.of(c))
-        return true
+    /** Never cache a selected factory: resolve against the current session, including at service start. */
+    fun sessionFor(engineId: String, objectId: String) = current?.takeIf {
+        it.engine.engineId == engineId && it.publish.id == objectId && it.engineBaseUrl != null
     }
 }

@@ -31,6 +31,7 @@ internal class AccessTokens(
     private val revokeUrl: String = OAuthConfig.REVOKE,
 ) {
     @Volatile private var cached: Tokens? = null
+    @Volatile private var knownFirstAuthMs: Long? = null
     private val random = SecureRandom()
 
     /**
@@ -44,6 +45,7 @@ internal class AccessTokens(
         signOutIncomplete = false
         val old = cached?.refresh ?: store.loadRefresh()
         cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()).withRefreshRetryId(null); unsaved = true; saveIfNeeded()
+        knownFirstAuthMs = cached?.firstAuthMs
         if (old != null && old != t.refresh && !unsaved) {
             runCatching { http.call("POST", revokeUrl, null, revokeForm(old), "application/x-www-form-urlencoded") }
         }
@@ -60,6 +62,7 @@ internal class AccessTokens(
     @Synchronized fun signOut(): Boolean {
         locallySignedOut = true
         cached = null
+        knownFirstAuthMs = null
         unsaved = false
         signOutIncomplete = true
         val cleared = store.clear()
@@ -70,6 +73,9 @@ internal class AccessTokens(
     /** Days left before the server refuses this sign-in chain, for the in-app warning; null when signed out. */
     @Synchronized fun chain(): ChainAge.Status? =
         if (locallySignedOut) null else (cached?.firstAuthMs ?: store.loadFirstAuthMs())?.let { ChainAge.status(it, nowMs()) }
+
+    /** UI reads never wait behind a token HTTP call. Populated by the background account operations. */
+    fun chainSnapshot(): ChainAge.Status? = knownFirstAuthMs?.let { ChainAge.status(it, nowMs()) }
 
     /** Tests: a session whose store write already failed. */
     @Synchronized internal fun signedInWithoutStore(t: Tokens) { cached = t }
@@ -95,6 +101,7 @@ internal class AccessTokens(
         cached?.takeIf { it.accessValid(nowMs()) || (linkBad && it.accessValid(nowMs(), skewMs = 0)) }
             ?.let { return ConnectedPublish.AccessResult.Token(it.access) }
         val current = cached ?: store.loadRefreshState() ?: return ConnectedPublish.AccessResult.RefreshRefused
+        knownFirstAuthMs = current.firstAuthMs
         val refresh = current.refresh ?: return ConnectedPublish.AccessResult.RefreshRefused
         val retryId = current.refreshRetryId ?: Base64Url.encodeToString(ByteArray(16).also(random::nextBytes)).also { id ->
             cached = current.withRefreshRetryId(id)
@@ -118,6 +125,7 @@ internal class AccessTokens(
         val error = r.body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }
         return if ((r.status == 400 || r.status == 401) && error == "invalid_grant") {
             cached = null
+            knownFirstAuthMs = null
             store.clear()
             ConnectedPublish.AccessResult.RefreshRefused
         } else ConnectedPublish.AccessResult.Unreachable

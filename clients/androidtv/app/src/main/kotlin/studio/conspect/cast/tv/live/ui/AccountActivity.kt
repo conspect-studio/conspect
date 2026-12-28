@@ -46,6 +46,7 @@ class AccountActivity : Activity() {
         const val EXTRA_RESUME = "resume"
         // Preserve sign-out/startup order when Android recreates this Activity.
         private val accountLifecycle = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "account-lifecycle") }
+        private val sessionEpoch = java.util.concurrent.atomic.AtomicLong()
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -55,7 +56,11 @@ class AccountActivity : Activity() {
     private val api by lazy { AccountApi(http) }
     private lateinit var body: LinearLayout
     private var resume = false
-    private var callbackAccepted = false
+    private val callbacks = AccountCallbacks(sessionEpoch::get)
+
+    private fun deliver(ticket: AccountCallbacks.Ticket, action: () -> Unit) {
+        main.post { if (!isFinishing && !isDestroyed && callbacks.accepts(ticket)) action() }
+    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
@@ -73,10 +78,10 @@ class AccountActivity : Activity() {
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); handleRedirect(i) }
 
     private fun start() {
+        val ticket = callbacks.begin()
         accountLifecycle.execute {
             val result = tokens.startupAccess()
-            main.post {
-                if (callbackAccepted || isFinishing || isDestroyed) return@post
+            deliver(ticket) {
                 when (result) {
                     is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable -> afterSignIn()
                     ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
@@ -110,14 +115,17 @@ class AccountActivity : Activity() {
     private fun handleRedirect(i: Intent?): Boolean {
         val uri = i?.data?.toString()
         if (!signIn.isCallback(uri)) return false
-        callbackAccepted = true
+        val ticket = callbacks.begin()
         i?.data = null
         body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
-        io {
+        accountLifecycle.execute {
+            if (sessionEpoch.get() != ticket.session) return@execute
             val r = signIn.complete(checkNotNull(uri))
-            main.post {
+            if (sessionEpoch.get() != ticket.session) return@execute
+            if (r is SignIn.Result.SignedIn) tokens.signedIn(r.tokens)
+            deliver(ticket) {
                 when (r) {
-                    is SignIn.Result.SignedIn -> io { tokens.signedIn(r.tokens); main.post { afterSignIn() } }
+                    is SignIn.Result.SignedIn -> afterSignIn()
                     is SignIn.Result.Refused -> signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
                     SignIn.Result.Unreachable -> signedOut("Could not reach Conspect. Check the connection and try again.")
                 }
@@ -138,6 +146,7 @@ class AccountActivity : Activity() {
     // ---- engines ------------------------------------------------------------------------------------------------
 
     private fun loadEngines() {
+        val ticket = callbacks.begin()
         body.removeAllViews(); header("Engines")
         body.addView(text("Loading…", 15f, MUTED))
         io {
@@ -145,13 +154,13 @@ class AccountActivity : Activity() {
                 is ConnectedPublish.AccessResult.Token -> runCatching { api.engines(a.value) }.getOrElse { it }
                 else -> a
             }
-            main.post { showEngines(result) }
+            deliver(ticket) { showEngines(result) }
         }
     }
 
     private fun showEngines(result: Any) {
         body.removeAllViews(); header("Engines")
-        tokens.chain()?.text?.let { body.addView(text(it, 15f, WARN), lp(bottom = 8)) }
+        tokens.chainSnapshot()?.text?.let { body.addView(text(it, 15f, WARN), lp(bottom = 8)) }
         @Suppress("UNCHECKED_CAST")
         when (result) {
             is List<*> -> {
@@ -205,13 +214,14 @@ class AccountActivity : Activity() {
     }
 
     private fun connect(e: EngineEntry, p: PublishObject) {
+        val ticket = callbacks.begin()
         body.removeAllViews(); header(e.name)
         body.addView(text("Connecting…", 15f, MUTED))
         val id = InstallationId.get(File(noBackupFilesDir, "installation-id"))
         val publish = ConnectedPublish(api, { tokens.get() }, e, p, id)
         io {
             val (outcome, person) = runCatching { publish.open() }.getOrElse { RenewOutcome.BACKEND_UNREACHABLE to null }
-            main.post {
+            deliver(ticket) {
                 if (publish.canEnterLive(outcome, person)) {
                     LiveConnection.current = publish
                     startActivity(Intent(this, LiveActivity::class.java)
@@ -237,11 +247,14 @@ class AccountActivity : Activity() {
         // A refresh can hold the shared account lock during HTTP. Never wait for it on the UI thread.
         body.removeAllViews()
         val account = tokens
+        sessionEpoch.incrementAndGet()
+        val ticket = callbacks.begin()
+        LiveConnection.current = null
+        LiveConnection.account = null
         accountLifecycle.execute {
+            signIn.cancelPending()
             val cleared = runCatching { account.signOut() }.getOrDefault(false)
-            main.post {
-                LiveConnection.current = null
-                if (isFinishing || isDestroyed) return@post
+            deliver(ticket) {
                 if (cleared) signedOut(null) else retrySignOut()
             }
         }
@@ -279,4 +292,12 @@ class AccountActivity : Activity() {
 
     private val BG = 0xff0a0c10.toInt(); private val FG = 0xffedf1f7.toInt()
     private val MUTED = 0xffa9b2c3.toInt(); private val WARN = 0xffffc266.toInt()
+}
+
+/** A screen request must still be the newest request and belong to the current account epoch. */
+internal class AccountCallbacks(private val session: () -> Long) {
+    data class Ticket(val request: Long, val session: Long)
+    private var request = 0L
+    fun begin() = Ticket(++request, session())
+    fun accepts(ticket: Ticket) = ticket.request == request && ticket.session == session()
 }
