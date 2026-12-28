@@ -12,6 +12,8 @@ import kotlinx.coroutines.launch
 import studio.conspect.cast.tv.live.adapt.LinkSample
 import studio.conspect.cast.tv.live.adapt.LiveQualityController
 import studio.conspect.cast.tv.live.adapt.QualityDecision
+import studio.conspect.cast.tv.live.media.Avc1Config
+import studio.conspect.cast.tv.live.media.Avc1Gate
 import studio.conspect.cast.tv.live.media.EncodedUnit
 import studio.conspect.cast.tv.live.session.EnginePublishLeases
 import studio.conspect.cast.tv.live.session.IngestStatus
@@ -25,6 +27,7 @@ import studio.conspect.cast.tv.live.session.LegMachine
 import studio.conspect.cast.tv.live.session.LegState
 import studio.conspect.cast.tv.live.session.Transport
 import studio.conspect.cast.tv.live.session.TransportPolicy
+import studio.conspect.cast.tv.live.session.VideoFormat
 import uniffi.moq.MoqAudioFormat
 import uniffi.moq.MoqAudioInit
 import uniffi.moq.MoqBroadcastProducer
@@ -54,6 +57,7 @@ internal data class PublishView(
     val stalled: Boolean = false,
     /** The last lease was refused because another device holds the source ([OtherDevice]); cleared once live. */
     val otherDevice: Boolean = false,
+    val videoConfigBlocked: Boolean = false,
 )
 
 /**
@@ -79,12 +83,12 @@ internal class MoqPublisher(
     private val tls: MoqTls,
     private val wantVideo: Boolean,
     private val wantAudio: Boolean,
-    private val videoHint: Pair<Int, Int>?,
+    private val videoHint: () -> Pair<Int, Int>?,
     /** AVC3 (Annex-B, inline SPS/PPS; the default) or AVC1 (length-prefixed, with [videoConfig]'s avcC): the second
      *  is the alternative tried once when ingest refuses the first as unsupported (lead, #1070). */
     private val videoFormat: studio.conspect.cast.tv.live.session.VideoFormat = studio.conspect.cast.tv.live.session.VideoFormat.AVC3,
     /** The video encoder's avcC; publishing AVC1 waits for it. */
-    private val videoConfig: () -> ByteArray? = { null },
+    private val videoConfig: () -> Avc1Config? = { null },
     /** AudioSpecificConfig from the AAC encoder; publishing waits for it when audio is wanted. */
     private val audioConfig: () -> ByteArray?,
     private val quality: LiveQualityController?,
@@ -110,13 +114,16 @@ internal class MoqPublisher(
     private val machine = LegMachine(TransportPolicy(listOf(Transport.MOQ)))
     private val lock = Any()
     private var leg: Leg? = null
-    @Volatile private var videoOut: MoqMediaProducer? = null
+    private class VideoOut(val producer: MoqMediaProducer, val avc1: Avc1Gate?) {
+        var awaitingKey = true
+        @Volatile var configBlocked = false
+    }
+    @Volatile private var videoOut: VideoOut? = null
+    val videoConfigBlocked: Boolean get() = videoOut?.configBlocked == true
     @Volatile private var audioOut: MoqMediaProducer? = null
     @Volatile private var status: IngestStatus? = null
     @Volatile private var lastQuality: QualityDecision? = quality?.initial()
     private var audioSinceCut = 0
-    /** A new leg sends nothing on video before an IDR (with SPS/PPS), so the engine never waits for the next one. */
-    @Volatile private var awaitingKey = true
     /** Video units held back on a new leg until its first keyframe. */
     @Volatile var droppedBeforeKey = 0L
         private set
@@ -143,19 +150,20 @@ internal class MoqPublisher(
     @Volatile var unconfirmedAudio = 0L
         private set
     @Volatile private var peerSilent = false
-    @Volatile private var avcC: ByteArray? = null
     @Volatile private var otherDevice = false
 
     internal companion object {
         const val AUDIO_FRAMES_PER_GROUP = 5 // 5 x 1024 / 48 kHz = 107 ms
 
         /** What the catalog's video rendition is built from (tested against ingest's rules: [CatalogRulesTest]). */
-        fun videoInit(format: studio.conspect.cast.tv.live.session.VideoFormat, avcC: ByteArray?, hint: Pair<Int, Int>?) =
+        fun videoInit(format: VideoFormat, avcC: ByteArray?, hint: Pair<Int, Int>?) =
             MoqVideoInit(if (format == studio.conspect.cast.tv.live.session.VideoFormat.AVC1) MoqVideoFormat.AVC1 else MoqVideoFormat.AVC3,
                 if (format == studio.conspect.cast.tv.live.session.VideoFormat.AVC1) checkNotNull(avcC) else ByteArray(0),
                 hint = hint?.let { (w, h) -> MoqVideoHint(coded = MoqDimensions(w.toUInt(), h.toUInt())) })
 
         fun audioInit(asc: ByteArray) = MoqAudioInit(MoqAudioFormat.AAC, asc)
+
+        fun sendingMedia(receiving: Boolean, blocked: Boolean, audio: Boolean) = receiving && (!blocked || audio)
     }
     private var pendingV = 0L
     private var pendingA = 0L
@@ -170,6 +178,7 @@ internal class MoqPublisher(
     private inner class Leg(val lease: Lease, val moq: Moq, val broadcast: MoqBroadcastProducer) {
         val jobs = ArrayList<Job>()
         var video = false; var audio = false; var asc: ByteArray? = null
+        var avc1: Avc1Config? = null
         fun close() {
             jobs.forEach { it.cancel() }
             runCatching { broadcast.finish() }
@@ -235,21 +244,31 @@ internal class MoqPublisher(
     fun stop() = post(LegEvent.Stop)
 
     /** Encoder thread. Never blocks: no producer = dropped. */
-    fun video(u: EncodedUnit) {
-        val p = videoOut ?: run { droppedOffline++; return }
-        if (awaitingKey) {
-            if (!u.key) { droppedBeforeKey++; return }
-            awaitingKey = false
+    fun video(u: EncodedUnit): Boolean {
+        val out = videoOut ?: run { droppedOffline++; return false }
+        when (out.avc1?.frame(u.avc1, u.key)) {
+            Avc1Gate.Frame.INCOMPATIBLE -> {
+                if (!out.configBlocked) { out.configBlocked = true; mark("video-config-changed"); view() }
+                return false // Do not replace the track or CONNECT again. Audio can still flow.
+            }
+            Avc1Gate.Frame.WAIT_KEY -> { droppedBeforeKey++; return false }
+            else -> Unit
+        }
+        if (out.awaitingKey) {
+            if (!u.key) { droppedBeforeKey++; return false }
+            out.awaitingKey = false
             legsStartingOnKey++
             mark("first-key")
         }
-        try {
-            val payload = if (videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1)
+        return try {
+            val payload = if (out.avc1 != null)
                 studio.conspect.cast.tv.live.media.Avc1.frame(u.payload) else u.payload
-            p.writeFrame(MoqFrame(payload, u.ptsUs.toULong()))
+            out.producer.writeFrame(MoqFrame(payload, u.ptsUs.toULong()))
+            if (u.key && out.configBlocked) { out.configBlocked = false; view() }
             if (peerSilent) pendingV++ else sentVideo++
             reached("first-video")
-        } catch (e: Throwable) { droppedWrite++; fail(e) }
+            true
+        } catch (e: Throwable) { droppedWrite++; fail(e); false }
     }
 
     fun audio(u: EncodedUnit) {
@@ -274,8 +293,10 @@ internal class MoqPublisher(
         val s = synchronized(lock) { machine.state }
         val st = status
         val stalled = peerStalled
-        onView(PublishView(s, s is LegState.Live && st?.receiving == true && !stalled, st?.video == true, st?.audio == true,
-            st?.tally ?: "unknown", lastQuality, rttMs, stalled, otherDevice))
+        val blocked = videoConfigBlocked
+        onView(PublishView(s, sendingMedia(s is LegState.Live && st?.receiving == true && !stalled, blocked, st?.audio == true),
+            st?.video == true && !blocked, st?.audio == true,
+            st?.tally ?: "unknown", lastQuality, rttMs, stalled, otherDevice, blocked))
     }
 
     private fun mark(name: String) = timeline("$name ${nowMs()}")
@@ -316,10 +337,9 @@ internal class MoqPublisher(
         val asc = if (wantAudio) waitFor(5_000) { audioConfig() } else null
         if (wantAudio && asc == null) return lost(LegFailure.Codec("audio encoder produced no config"))
         if (asc != null) reached("audio-config")
-        val avcC = if (wantVideo && videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1) waitFor(5_000) { videoConfig() } else null
-        if (wantVideo && videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1 && avcC == null)
+        val avc1 = if (wantVideo && videoFormat == VideoFormat.AVC1) waitFor(5_000) { videoConfig() } else null
+        if (wantVideo && videoFormat == VideoFormat.AVC1 && avc1 == null)
             return lost(LegFailure.Codec("video encoder produced no config"))
-        this.avcC = avcC
         val lease = try { leases.acquire() } catch (e: LeaseRefused) { otherDevice = OtherDevice.of(e.failure); view(); return lost(e.failure) }
             catch (e: Throwable) { return lost(LegFailure.Network(e.javaClass.simpleName)) }
         otherDevice = false
@@ -331,16 +351,17 @@ internal class MoqPublisher(
         val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }
-        install(lease, moq, video, audio, asc, switching = false)
+        install(lease, moq, video, audio, asc, avc1, switching = false)
     }
 
     /** Broadcast, tracks and announce on a dialled connection, then make it the live leg. */
-    private fun install(lease: Lease, moq: Moq, video: Boolean, audio: Boolean, asc: ByteArray?, switching: Boolean) {
+    private fun install(lease: Lease, moq: Moq, video: Boolean, audio: Boolean, asc: ByteArray?, avc1: Avc1Config?, switching: Boolean) {
         try {
             reached("dialled"); mark(if (switching) "switch-announce" else "dialled")
             val broadcast = moq.createBroadcast(lease.broadcast)
             reached("broadcast")
-            val v = if (video) broadcast.publishVideo(videoInit(videoFormat, avcC, videoHint)) else null
+            val v = if (video) broadcast.publishVideo(videoInit(videoFormat, avc1?.avcC,
+                avc1?.let { it.width to it.height } ?: videoHint())) else null
             // Publisher max age (TRACK_INFO "Publisher Max Age", the ceiling on any subscriber's max_age): moq-ffi
             // 0.4.27 publishVideo/publishAudio accept the track with hang's container track_info, max_age = 30 s
             // (hang 0.21.24 container::MAX_AGE; moq-net's own default is 5 s), and the Init structs expose no field to
@@ -351,7 +372,7 @@ internal class MoqPublisher(
             broadcast.announce(MoqRoute())
             reached("announced"); mark("announced")
             val l = Leg(lease, moq, broadcast)
-            l.video = video; l.audio = audio; l.asc = asc
+            l.video = video; l.audio = audio; l.asc = asc; l.avc1 = avc1
             var old: Leg? = null
             val accepted = synchronized(lock) {
                 if (switching) {
@@ -370,8 +391,7 @@ internal class MoqPublisher(
                 mark("switched")
             }
             audioSinceCut = 0
-            awaitingKey = true
-            videoOut = v; audioOut = a
+            videoOut = v?.let { VideoOut(it, avc1?.let(::Avc1Gate)) }; audioOut = a
             requestKeyframe() // every new session starts at an IDR with SPS/PPS
             if (!switching) post(LegEvent.Flowing(nowMs())) // transport up; "Sending" still waits for the engine's own status
             else view()
@@ -489,7 +509,7 @@ internal class MoqPublisher(
             runCatching { leases.release(lease) }; lost(LegFailure.Network("no acknowledgements")); return
         }
         if (synchronized(lock) { leg !== l }) { runCatching { moq.close() }; runCatching { leases.release(lease) }; return }
-        install(lease, moq, l.video, l.audio, l.asc, switching = true)
+        install(lease, moq, l.video, l.audio, l.asc, videoConfig().takeIf { videoFormat == VideoFormat.AVC1 } ?: l.avc1, switching = true)
     }
 
     private fun leaseFresh(l: Lease) = nowMs() < l.requestStartedMs + l.expiresInMs - 2_000

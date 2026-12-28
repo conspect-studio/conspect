@@ -24,7 +24,7 @@ internal interface FrameSink {
 }
 
 /** One encoded unit for the network, stamped on the session clock (µs). */
-internal class EncodedUnit(val payload: ByteArray, val ptsUs: Long, val key: Boolean)
+internal class EncodedUnit(val payload: ByteArray, val ptsUs: Long, val key: Boolean, val avc1: Avc1Config? = null)
 
 /** Encoder configuration chosen for live (not ISO). Pure data so the choice is testable. */
 internal data class LiveVideoConfig(val width: Int, val height: Int, val fps: Int, val bitrateBps: Int,
@@ -98,8 +98,12 @@ internal class LiveVideoEncoder(
     private val freeInputs = java.util.concurrent.LinkedBlockingQueue<Int>()
     @Volatile private var released = false
     /** The encoder's SPS/PPS as an avcC, once reported (the AVC1 alternative format needs it before publishing). */
-    @Volatile var avcC: ByteArray? = null
+    @Volatile var avc1: Avc1Config? = null
         private set
+
+    private fun refreshAvc1() {
+        avc1 = packetizer.avcC()?.let { Avc1Config(cfg.width, cfg.height, it) }
+    }
     @Volatile var frames = 0L
         private set
     @Volatile var dropped = 0L
@@ -278,16 +282,16 @@ internal class LiveVideoEncoder(
                 if (buf != null && info.size > 0) {
                     val bytes = ByteArray(info.size)
                     buf.position(info.offset); buf.get(bytes)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { packetizer.config(bytes); avcC = packetizer.avcC() }
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { packetizer.config(bytes); refreshAvc1() }
                     else packetizer.frame(bytes)?.let { unit ->
-                        if (avcC == null) avcC = packetizer.avcC()
+                        if (avc1?.avcC !== packetizer.avcC()) refreshAvc1()
                         packetizer.sent(unit)
                         frames++
                         stalls.output(System.nanoTime())
                         // GL mode: the picture time is the pacer's slot time on the camera clock (ns, set with
                         // eglPresentationTimeANDROID); it goes onto the session clock here, as offer() does in YUV mode.
                         val pts = if (inputSurface == null) info.presentationTimeUs else stamp(info.presentationTimeUs * 1000)
-                        if (pts != null) sink(EncodedUnit(unit.payload, pts, unit.keyframe)) else dropped++
+                        if (pts != null) sink(EncodedUnit(unit.payload, pts, unit.keyframe, avc1)) else dropped++
                     }
                 }
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) queuedAt.remove(info.presentationTimeUs)?.let { t ->
@@ -305,7 +309,7 @@ internal class LiveVideoEncoder(
                 val a = ByteArray(sps.remaining()).also { sps.duplicate().get(it) }
                 val b = ByteArray(pps.remaining()).also { pps.duplicate().get(it) }
                 packetizer.config(a + b)
-                avcC = packetizer.avcC()
+                refreshAvc1()
             }
         }
     }

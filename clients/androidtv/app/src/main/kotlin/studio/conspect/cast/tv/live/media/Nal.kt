@@ -120,12 +120,21 @@ internal class AnnexBPacketizer {
     private var sps: List<ByteArray> = emptyList()
     private var pps: List<ByteArray> = emptyList()
     val hasConfig: Boolean get() = sps.isNotEmpty() && pps.isNotEmpty()
+    private var description: ByteArray? = null
+
+    private fun sets(newSps: List<ByteArray>, newPps: List<ByteArray>) {
+        if (newSps.isNotEmpty()) sps = newSps
+        if (newPps.isNotEmpty()) pps = newPps
+        // AVC1 below describes one SPS/PPS pair. Do not offer it for an ambiguous stream.
+        val next = if (sps.size == 1 && pps.size == 1 && sps.single().size in 4..65535 && pps.single().size <= 65535)
+            Avc1.avcC(sps.single(), pps.single()) else null
+        if (next == null || description?.contentEquals(next) != true) description = next
+    }
 
     /** Feed a `BUFFER_FLAG_CODEC_CONFIG` buffer (or csd-0 + csd-1 concatenated). */
     fun config(data: ByteArray) {
         val nals = Nal.splitAnnexB(data)
-        nals.filter { Nal.type(it[0]) == Nal.SPS }.takeIf { it.isNotEmpty() }?.let { sps = it }
-        nals.filter { Nal.type(it[0]) == Nal.PPS }.takeIf { it.isNotEmpty() }?.let { pps = it }
+        sets(nals.filter { Nal.type(it[0]) == Nal.SPS }, nals.filter { Nal.type(it[0]) == Nal.PPS })
     }
 
     class Unit(val payload: ByteArray, val keyframe: Boolean)
@@ -139,8 +148,7 @@ internal class AnnexBPacketizer {
         if (nals.isEmpty()) return null
         val inlineSps = nals.filter { Nal.type(it[0]) == Nal.SPS }
         val inlinePps = nals.filter { Nal.type(it[0]) == Nal.PPS }
-        if (inlineSps.isNotEmpty()) sps = inlineSps
-        if (inlinePps.isNotEmpty()) pps = inlinePps
+        if (inlineSps.isNotEmpty() || inlinePps.isNotEmpty()) sets(inlineSps, inlinePps)
         val key = nals.any { Nal.type(it[0]) == Nal.IDR }
         if (key) {
             if (!hasConfig) return null
@@ -151,14 +159,39 @@ internal class AnnexBPacketizer {
         return Unit(Nal.joinAnnexB(nals), false)
     }
 
-    /** The current SPS and PPS as an avcC record (AVC1 packaging), or null before the encoder reported them. */
-    fun avcC(): ByteArray? = if (hasConfig) Avc1.avcC(sps.first(), pps.first()) else null
+    /** Cached avcC for one representable pair, or null. Treat the returned array as immutable. */
+    fun avcC(): ByteArray? = description
 
     private var started = false
     /** Call after a keyframe [Unit] was actually written. */
     fun sent(unit: Unit) { if (unit.keyframe) started = true }
     /** After a discontinuity (encoder reset, resolution change) wait for the next IDR again. */
     fun reset() { started = false }
+}
+
+/** An AVC1 frame and its catalog use the same encoder dimensions and parameter sets. */
+internal class Avc1Config(val width: Int, val height: Int, val avcC: ByteArray) {
+    fun matches(other: Avc1Config?): Boolean = this === other ||
+        (other != null && width == other.width && height == other.height && avcC.contentEquals(other.avcC))
+}
+
+/** One producer's AVC1 catalog is immutable. After any mismatch, wait for a matching IDR again. */
+internal class Avc1Gate(val catalog: Avc1Config) {
+    enum class Frame { KEY, DELTA, WAIT_KEY, INCOMPATIBLE }
+    private var keyNeeded = true
+
+    fun frame(config: Avc1Config?, key: Boolean): Frame {
+        if (!catalog.matches(config)) {
+            keyNeeded = true
+            return Frame.INCOMPATIBLE
+        }
+        if (keyNeeded) {
+            if (!key) return Frame.WAIT_KEY
+            keyNeeded = false
+            return Frame.KEY
+        }
+        return Frame.DELTA
+    }
 }
 
 /**
