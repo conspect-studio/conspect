@@ -5,6 +5,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReturnPictureTest {
+    @Test fun optionalPictureFollowsAnAudioFirstLeasePromotion() {
+        val gate = studio.conspect.cast.tv.live.media.FeedGate(hasVideo = false, hasAudio = true)
+        gate.begin(1)
+        assertTrue(gate.admitVideo(1, 10_000, true))
+        assertTrue(gate.admitAudio(1, 20_000))
+        gate.offer(2)
+        assertTrue(gate.admitAudio(2, 41_333))
+        org.junit.Assert.assertEquals(1, gate.switched())
+        assertFalse(gate.admitVideo(1, 50_000, true))
+        assertFalse(gate.admitVideo(2, 50_000, false))
+        assertTrue(gate.admitAudio(2, 62_666))
+        assertTrue(gate.admitVideo(2, 70_000, true))
+        assertTrue(gate.admitVideo(2, 90_000, false))
+    }
     @Test fun optionalVideoFailureDoesNotRedialButRequiredVideoFailsBeforeSound() = kotlinx.coroutines.runBlocking {
         for (problem in listOf("missing", "bad avcC", "subscription")) {
             for (optional in listOf(true, false)) {

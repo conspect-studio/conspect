@@ -134,6 +134,9 @@ internal class FeedGate(private val hasVideo: Boolean, private val hasAudio: Boo
 
     private fun maybeRetire() {
         if (pending == NONE || (hasAudio && audioFeed != pending) || (hasVideo && videoFeed != pending)) return
+        // Best-effort picture does not hold the sound splice. If it has not switched, retire the old
+        // picture feed with the lease and accept only a new keyframe on the promoted feed.
+        if (videoFeed != pending) { videoFeed = pending; resyncVideo() }
         retired = active; active = pending; pending = NONE; held.clear()
     }
 
