@@ -160,6 +160,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: rustfmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -177,6 +179,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
@@ -222,6 +226,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
@@ -284,6 +290,8 @@ jobs:
           df -h /
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # Default features are pure-Rust (no FFmpeg/GPU), so CI needs no native libs.
       # --locked enforces the committed Cargo.lock — cargo ignores the lockfile
       # without it — so check + test are deterministic.
@@ -585,6 +593,7 @@ jobs:
         with:
           # Scope the cache per feature so entries don't collide across matrix legs.
           key: feature-${{ matrix.crate }}-${{ matrix.feature }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: clippy (${{ matrix.feature }})
         # --locked: enforce the committed Cargo.lock for a deterministic build
         # (cargo ignores it otherwise). --all-targets: also lints integration-test binaries under
@@ -655,6 +664,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: acme-pebble
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: download and verify Pebble + challtestsrv
         run: |
           set -euo pipefail
@@ -714,6 +724,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: feature-multiview-overlay-libass
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: clippy (libass)
         # --locked enforces the committed Cargo.lock — cargo ignores it otherwise. --all-targets also
         # lints the test binaries under the feature; -D warnings matches the
@@ -775,6 +786,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: avc-metadata-native-gpl
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: docker/login-action@v4.8.0
         with:
           registry: ghcr.io
@@ -871,6 +883,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: monitor-wall
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: docker/login-action@v4.8.0
         with:
           registry: ghcr.io
@@ -961,6 +974,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: cast-proof
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: docker/login-action@v4.8.0
         with:
           registry: ghcr.io
@@ -1106,6 +1120,7 @@ jobs:
           # Distinct cache key — this leg's graph (ffmpeg-sys + str0m + aws-lc-rs)
           # differs from every libav-free `feature-clippy` leg.
           key: feature-clippy-ffmpeg-webrtc
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - &ffmpeg-login
         name: Log in to GHCR
         # The base image package is read via the workflow token (packages: read).
@@ -1460,6 +1475,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ffmpeg-pipeline-tests
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - *ffmpeg-login
       - *ffmpeg-packages
       - *ffmpeg-extract
@@ -1672,6 +1688,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-ffmpeg
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Build tools (LGPL deps only) + fixture ffmpeg CLI
         # Homebrew's `ffmpeg` is a FIXTURE GENERATOR only (lavfi clips the
         # tests shell out for; the pinned --disable-everything build has no
@@ -1796,6 +1813,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-ffmpeg
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MSYS
@@ -1921,6 +1939,7 @@ jobs:
           # Distinct cache key — this leg builds xtask + the control/events spec
           # graph, not the default workspace check/test graph.
           key: spec-freshness
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: regenerate OpenAPI spec
         # --locked enforces the committed Cargo.lock for a deterministic build
         # (cargo ignores it otherwise), matching the discipline of every other cargo invocation here.
@@ -1990,6 +2009,7 @@ jobs:
         with:
           key: fuzz-h3
           workspaces: crates/multiview-h3/fuzz
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: run fuzz targets
         working-directory: crates/multiview-h3
         run: |
@@ -2030,6 +2050,7 @@ jobs:
           # Distinct cache key — this leg builds xtask + the control feature graph,
           # not the default workspace check/test graph.
           key: release-feature-guard
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: no shipped release preset enables a test-only seam feature
         # Resolves nvidia/apple/linux-vaapi/full + the Docker CARGO_FEATURES combos
         # and fails (exit 1) if any resolves multiview-control/_test-seams (or any
@@ -2127,6 +2148,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: shellcheck the acceptance-soak harness
         # The Ubuntu runner ships shellcheck; lint the harness so a quoting/word-
         # split bug in the real-run scrape/skew path is caught (ADR-R012).
@@ -2203,6 +2226,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: embed-web
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: test the embedded UI serving
         run: >
           cargo test --locked -p multiview-control --features embed-web
@@ -2320,6 +2344,7 @@ jobs:
           workspaces: |
             tools/media-crypto -> target
             tools/native-exchange-runtime -> target
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: install ffmpeg (libx265 + aac test fixtures)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: rustfmt
