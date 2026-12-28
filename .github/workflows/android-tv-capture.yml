@@ -292,6 +292,8 @@ jobs:
       # The receiver links the engine's libav decode (feature moq-output -> ffmpeg), against the same pinned LGPL
       # FFmpeg 9.0.2 prefix as ci.yml's ffmpeg legs (ADR-0031): extracted from the base image, never apt's libav.
       - name: build the moq-ingest receiver
+        # This workflow intentionally has no credential-bearing login. The package must be public for this isolated
+        # read-only verification job; if it is private, the pull fails rather than giving PR code a token.
         if: env.RECEIVER_SHA != ''
         working-directory: receiver-src
         env:

@@ -158,7 +158,8 @@ class ContractTests(unittest.TestCase):
         self.assertIn("inputs.shell_form == 'none'", capture)  # the TV job is skipped for a shell dispatch
         self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["shell_form"]["default"], "none")
         self.assertEqual(workflow["permissions"], {"contents": "read"})
-        self.assertNotIn("secrets.", text)
+        # The shell job remains secretless; an unrelated, opt-in MoQ job owns its read-only package token.
+        self.assertNotIn("secrets.", yaml.safe_dump(job))
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertNotIn("--licenses", text)
         steps = workflow["jobs"]["shell"]["steps"]

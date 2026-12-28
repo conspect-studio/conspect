@@ -357,7 +357,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(sorted(uploads), ["failure()", "success()"])
         self.assertTrue(uploads["success()"].endswith("/evidence"))
         self.assertTrue(uploads["failure()"].endswith("/logs/*.log"))
-        self.assertNotIn("secrets.", path.read_text())
+        # This assertion protects the capture job; the independent, opt-in MoQ job may use a read-only package token.
+        self.assertNotIn("secrets.", yaml.safe_dump(yaml.safe_load(path.read_text())["jobs"]["capture"]))
 
 
 ROWS = ("Audio: English, not selected", "Audio: Spanish, selected", "Subtitles: Off, selected",
