@@ -5,6 +5,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReturnPictureTest {
+    @Test fun optionalVideoFailureDoesNotRedialButRequiredVideoFailsBeforeSound() = kotlinx.coroutines.runBlocking {
+        for (problem in listOf("missing", "bad avcC", "subscription")) {
+            for (optional in listOf(true, false)) {
+                val machine = studio.conspect.cast.tv.live.session.LegMachine(studio.conspect.cast.tv.live.session.TransportPolicy(
+                    listOf(studio.conspect.cast.tv.live.session.Transport.MOQ)))
+                machine.on(studio.conspect.cast.tv.live.session.LegEvent.Start)
+                var soundStarted = false
+                var redials = 0
+                val failure = runCatching {
+                    subscribeReturnTracks(optional, sound = {
+                        soundStarted = true
+                        machine.on(studio.conspect.cast.tv.live.session.LegEvent.Flowing(1))
+                    }, picture = {
+                        when (problem) {
+                            "missing" -> error("video without avcC")
+                            "bad avcC" -> studio.conspect.cast.tv.live.media.AvcConfig.parse(byteArrayOf(0))
+                            else -> throw java.io.IOException("subscribe refused")
+                        }
+                    })
+                }.exceptionOrNull()
+                if (failure != null) redials++
+                assertTrue("$problem required=${!optional}", (failure == null) == optional)
+                assertTrue(soundStarted == optional)
+                assertTrue(machine.state.sending == optional)
+                assertTrue(redials == if (optional) 0 else 1)
+            }
+        }
+    }
     @Test fun stalledPictureDetachesButLateDestructionCannotRetireReplacement() {
         val old = Any()
         val replacement = Any()

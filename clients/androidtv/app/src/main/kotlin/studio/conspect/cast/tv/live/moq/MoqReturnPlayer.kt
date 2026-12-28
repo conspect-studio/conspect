@@ -269,7 +269,7 @@ internal class MoqReturnPlayer(
         val accepted = synchronized(lock) {
             if (machine.state !is LegState.Connecting || current != null) false else {
                 current = leg
-                gate = FeedGate(hasVideo = leg.lease.videoTrack != null && wantsPicture,
+                gate = FeedGate(hasVideo = leg.lease.videoTrack != null && wantsPicture && !optionalPicture,
                     hasAudio = leg.lease.audioTrack != null).also { it.begin(leg.id); if (optionalPicture) it.resyncVideo() }
                 true
             }
@@ -303,22 +303,27 @@ internal class MoqReturnPlayer(
             ?: catalog.video.entries.firstOrNull()?.toPair()
         val a: Pair<String, MoqAudio>? = (leg.lease.audioTrack?.let { name -> catalog.audio[name]?.let { name to it } }
             ?: catalog.audio.entries.firstOrNull { it.value.codec.startsWith("mp4a.40.") }?.toPair())
-        if (v == null && a == null) throw IllegalStateException("catalog has no playable track")
+        if ((v == null || !wantsPicture) && a == null) throw IllegalStateException("catalog has no playable track")
+        if (!optionalPicture && wantsPicture && leg.lease.videoTrack != null && v == null) error("missing required video")
         if (initial) synchronized(lock) {
             if (current !== leg) return
             createDecoders(a?.second, v != null && wantsPicture)
         }
-        if (v != null && wantsPicture) {
-            val avcc = AvcConfig.parse(checkNotNull(v.second.description) { "video without avcC" })
-            val c = broadcast.subscribeMedia(v.first, v.second.container, videoSubscription)
-            leg.consumers += c
-            leg.jobs += scope.launch { pump(leg, c, isVideo = true, prefix = avcc.lengthSize, track = v.second) }
-        }
-        if (a != null) {
-            val c = broadcast.subscribeMedia(a.first, a.second.container, audioSubscription)
-            leg.consumers += c
-            leg.jobs += scope.launch { pump(leg, c, isVideo = false, prefix = 0) }
-        }
+        subscribeReturnTracks(optionalPicture && a != null, sound = {
+            if (a != null) {
+                val c = broadcast.subscribeMedia(a.first, a.second.container, audioSubscription)
+                leg.consumers += c
+                leg.jobs += scope.launch { pump(leg, c, isVideo = false, prefix = 0) }
+            }
+        }, picture = {
+            if (v != null && wantsPicture) {
+                val avcc = AvcConfig.parse(checkNotNull(v.second.description) { "video without avcC" })
+                val c = broadcast.subscribeMedia(v.first, v.second.container, videoSubscription)
+                leg.consumers += c
+                leg.jobs += scope.launch { pump(leg, c, isVideo = true, prefix = avcc.lengthSize, track = v.second,
+                    bestEffort = optionalPicture && a != null) }
+            }
+        })
     }
 
     /** The screen can disappear while the video track is stalled. No new frame is needed to free its codec. */
@@ -404,7 +409,8 @@ internal class MoqReturnPlayer(
         synchronized(lock) { gate?.resyncVideo() }
     }
 
-    private suspend fun pump(leg: Leg, consumer: MoqMediaConsumer, isVideo: Boolean, prefix: Int, track: MoqVideo? = null) {
+    private suspend fun pump(leg: Leg, consumer: MoqMediaConsumer, isVideo: Boolean, prefix: Int, track: MoqVideo? = null,
+        bestEffort: Boolean = false) {
         try {
             while (true) {
                 val f = consumer.next() ?: break
@@ -440,10 +446,10 @@ internal class MoqReturnPlayer(
             }
             // Track ended. With a renewal leg ready this is the old lease running out: switch to it now (counted as a
             // renewal failure if the two never overlapped). Otherwise, for the active leg, a drop.
-            if (oldLegEnded(leg)) return
+            if (bestEffort || oldLegEnded(leg)) return
             if (synchronized(lock) { current?.id == leg.id }) lost(LegFailure.Network("track ended"))
         } catch (e: Throwable) {
-            if (e is kotlinx.coroutines.CancellationException) return
+            if (bestEffort || e is kotlinx.coroutines.CancellationException) return
             if (oldLegEnded(leg)) return
             val isCurrent = synchronized(lock) { current?.id == leg.id }
             if (isCurrent) lost(classifyMoq(e)) else synchronized(lock) {
@@ -549,6 +555,14 @@ internal class PictureGeneration {
 }
 
 internal fun shouldDetachPicture(bound: Any?, retired: Any) = bound === retired
+
+/** The optional monitor must never prevent a valid mix-minus from starting or force a new lease. */
+internal suspend fun subscribeReturnTracks(optional: Boolean, sound: suspend () -> Unit, picture: suspend () -> Unit) {
+    if (!optional) { picture(); sound(); return }
+    sound()
+    try { picture() } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+    catch (_: Exception) { /* Keep audio. The next lease will offer a fresh catalog. */ }
+}
 
 /** Required catalog video must render first, even before its decoder exists. */
 internal fun audioEstablishesLive(optionalPicture: Boolean, expectsPicture: Boolean) = optionalPicture || !expectsPicture
