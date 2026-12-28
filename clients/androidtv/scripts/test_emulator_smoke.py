@@ -521,6 +521,46 @@ class IdentityAndDeviceTests(unittest.TestCase):
             self.assertNotIn("nodaemon", joined)
 
 
+class ProbeTests(unittest.TestCase):
+    """Read-only local preflight uses fixtures only and never installs or launches the app."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.server = SmartSocketFixture({"host:version": b"0029"})
+        self.addCleanup(self.server.close)
+
+    def test_probe_checks_expected_tv_and_app_on_explicit_serial(self):
+        fake = FakeAdb(self.tmp, good_device_replies())
+        with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{self.server.port}"}):
+            es.probe("emulator-5554", "conspect-tv-test", fake.binary)
+        calls = device_calls(fake)
+        self.assertTrue(calls)
+        self.assertTrue(all(c["argv"][:2] == ["-s", "emulator-5554"] for c in calls))
+        joined = [" ".join(c["argv"]) for c in calls]
+        self.assertTrue(any("resolve-activity" in call and es.APP_ID in call for call in joined))
+        self.assertFalse(any(any(word in call for word in ("install", "am start", "am instrument", "emu kill",
+                                                             "kill-server", "start-server")) for call in joined))
+
+    def test_probe_refuses_wrong_application_launcher(self):
+        replies = good_device_replies()
+        replies["resolve-activity"] = (0, "studio.conspect.cast.tv/.Other\n")
+        fake = FakeAdb(self.tmp, replies)
+        with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{self.server.port}"}):
+            with self.assertRaises(es.Fail) as ctx:
+                es.probe("emulator-5554", "conspect-tv-test", fake.binary)
+        self.assertEqual(ctx.exception.code, "app-identity")
+        joined = [" ".join(c["argv"]) for c in device_calls(fake)]
+        self.assertFalse(any("install" in call or "am start" in call or "am instrument" in call for call in joined))
+
+    def test_probe_rejects_non_emulator_serial_before_adb(self):
+        fake = FakeAdb(self.tmp, good_device_replies())
+        with self.assertRaises(es.Fail) as ctx:
+            es.probe("192.0.2.1:5555", "conspect-tv-test", fake.binary)
+        self.assertEqual(ctx.exception.code, "serial")
+        self.assertEqual(fake.calls(), [])
+
+
 class LaunchAndInstrumentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())

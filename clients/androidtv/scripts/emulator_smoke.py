@@ -8,6 +8,8 @@ operator's setup and teardown are in clients/androidtv/README.md.
   container:  build                         assembleDebug + assembleDebugAndroidTest
               pack <dir>                    copies exactly the two debug APKs plus SHA256SUMS
   native:     verify <dir>                  checks the transfer set and checksums
+              probe --serial emulator-<port> --avd <name>
+                                            read-only preflight of the named running TV emulator
               smoke <dir> --serial emulator-<port> --avd <name>
                                             attaches to the operator's server and emulator, then installs,
                                             launches, and runs the instrumented test on that serial only
@@ -278,10 +280,16 @@ class Adb:
 
 def check_identity(adb: Adb, avd: str) -> None:
     """The serial must be a live emulator whose console reports exactly the expected AVD name."""
-    state = adb.run("get-state", timeout=15).stdout.strip()
+    state_result = adb.run("get-state", timeout=15)
+    state = state_result.stdout.strip()
+    if state_result.returncode != 0:
+        raise Fail("serial", f"cannot query state for {adb.serial}: {state_result.stderr.strip() or state!r}")
     if state != "device":
         raise Fail("serial", f"{adb.serial} is not an attached device (state {state!r})")
-    console = adb.run("emu", "avd", "name", timeout=15).stdout.splitlines()
+    console_result = adb.run("emu", "avd", "name", timeout=15)
+    if console_result.returncode != 0:
+        raise Fail("identity", f"cannot read AVD name from {adb.serial}: {console_result.stderr.strip() or 'adb failed'}")
+    console = console_result.stdout.splitlines()
     names = [line.strip() for line in console if line.strip() not in ("", "OK")]
     if not names or names[0] != avd:
         raise Fail("identity", f"{adb.serial} reports AVD {names[:1]!r}, expected {avd!r}")
@@ -289,18 +297,57 @@ def check_identity(adb: Adb, avd: str) -> None:
 
 def check_device(adb: Adb) -> None:
     """Boot completed, Android TV features present (Leanback), and an expected ABI and API level."""
-    boot = adb.run("shell", "getprop", "sys.boot_completed").stdout.strip()
+    boot_result = adb.run("shell", "getprop", "sys.boot_completed")
+    boot = boot_result.stdout.strip()
+    if boot_result.returncode != 0:
+        raise Fail("boot", f"cannot query boot state on {adb.serial}: {boot_result.stderr.strip() or 'adb failed'}")
     if boot != "1":
         raise Fail("boot", f"sys.boot_completed is {boot!r} on {adb.serial}")
-    api = adb.run("shell", "getprop", "ro.build.version.sdk").stdout.strip()
+    api_result = adb.run("shell", "getprop", "ro.build.version.sdk")
+    api = api_result.stdout.strip()
+    if api_result.returncode != 0:
+        raise Fail("identity", f"cannot query Android API on {adb.serial}: {api_result.stderr.strip() or 'adb failed'}")
     if api != API_LEVEL:
         raise Fail("identity", f"device API {api!r} is not {API_LEVEL}")
-    abi = adb.run("shell", "getprop", "ro.product.cpu.abi").stdout.strip()
+    abi_result = adb.run("shell", "getprop", "ro.product.cpu.abi")
+    abi = abi_result.stdout.strip()
+    if abi_result.returncode != 0:
+        raise Fail("identity", f"cannot query ABI on {adb.serial}: {abi_result.stderr.strip() or 'adb failed'}")
     if abi not in EXPECTED_ABIS:
         raise Fail("identity", f"device ABI {abi!r} is not one of {EXPECTED_ABIS}")
-    leanback = adb.run("shell", "pm", "has-feature", "android.software.leanback").stdout.strip()
+    leanback_result = adb.run("shell", "pm", "has-feature", "android.software.leanback")
+    leanback = leanback_result.stdout.strip()
+    if leanback_result.returncode != 0:
+        raise Fail("feature", f"cannot query Leanback feature on {adb.serial}: {leanback_result.stderr.strip() or 'adb failed'}")
     if leanback != "true":
         raise Fail("feature", f"{adb.serial} does not report android.software.leanback")
+
+
+def check_app_identity(adb: Adb) -> None:
+    """Check installed app package and Leanback entry point without launching or modifying it."""
+    result = adb.run("shell", "cmd", "package", "resolve-activity", "--brief",
+                     "-a", MAIN_ACTION, "-c", LEANBACK, "-p", APP_ID)
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode != 0 or not lines or lines[-1] != ACTIVITY:
+        raise Fail("app-identity", f"Leanback launcher resolved to {lines[-1:] or 'nothing'}, expected {ACTIVITY}")
+
+
+def probe(serial: str, avd: str, adb_binary: pathlib.Path) -> None:
+    """Read-only validation of an explicitly selected, already-running Android TV emulator."""
+    match = re.fullmatch(r"emulator-(\d{4,5})", serial)
+    if not match or int(match.group(1)) % 2 != 0:
+        raise Fail("serial", "serial must be emulator-<even console port>, e.g. emulator-5554")
+    host, port = server_endpoint()
+    if not adb_binary.is_file():
+        raise Fail("prereq", f"adb not found at {adb_binary} (set ANDROID_HOME to the SDK root)")
+    protocol = local_protocol(adb_binary)
+    server = require_server(host, port, protocol)
+    log(f"operator-owned adb server at {host}:{port} reports protocol {server}, matching the local client")
+    adb = Adb(adb_binary, (host, port), serial, protocol)
+    check_identity(adb, avd)
+    check_device(adb)
+    check_app_identity(adb)
+    log(f"probe OK: {serial} is AVD {avd}, booted Android API {API_LEVEL}, Leanback present, {ACTIVITY} resolves")
 
 
 def install(adb: Adb, staged: pathlib.Path) -> None:
@@ -398,6 +445,9 @@ def main(argv=None) -> int:
     sub.add_parser("build")
     sub.add_parser("pack").add_argument("dir")
     sub.add_parser("verify").add_argument("dir")
+    probe_parser = sub.add_parser("probe", help="read-only preflight of an already-running local TV emulator")
+    probe_parser.add_argument("--serial", required=True)
+    probe_parser.add_argument("--avd", required=True)
     smoke_parser = sub.add_parser("smoke")
     smoke_parser.add_argument("dir")
     smoke_parser.add_argument("--serial", required=True)
@@ -411,6 +461,9 @@ def main(argv=None) -> int:
         elif args.command == "verify":
             verify_dir(pathlib.Path(args.dir))
             log("transfer verified")
+        elif args.command == "probe":
+            sdk = pathlib.Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "")
+            probe(args.serial, args.avd, sdk / "platform-tools" / "adb")
         else:
             sdk = pathlib.Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "")
             smoke(pathlib.Path(args.dir), args.serial, args.avd, sdk / "platform-tools" / "adb")
