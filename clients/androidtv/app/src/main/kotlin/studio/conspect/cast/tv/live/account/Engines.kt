@@ -159,7 +159,8 @@ internal class AccountApi(private val http: EngineHttp, private val apiBase: Str
     }
 
     fun revokeGrant(access: String, engineId: String, grantId: String) {
-        http.call("DELETE", "$apiBase/engines/${enc(engineId)}/grants/${enc(grantId)}", access)
+        val r = http.call("DELETE", "$apiBase/engines/${enc(engineId)}/grants/${enc(grantId)}", access)
+        if (r.status != 204) throw AccountRefused(r.status, r.problemType)
     }
 
     private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")

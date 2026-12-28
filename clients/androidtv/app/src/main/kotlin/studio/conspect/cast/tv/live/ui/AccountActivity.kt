@@ -44,6 +44,8 @@ class AccountActivity : Activity() {
     companion object {
         /** Return to the running broadcast after sign-in (no engine list, no second tap). */
         const val EXTRA_RESUME = "resume"
+        // Preserve sign-out/startup order when Android recreates this Activity.
+        private val accountLifecycle = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "account-lifecycle") }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -53,6 +55,7 @@ class AccountActivity : Activity() {
     private val api by lazy { AccountApi(http) }
     private lateinit var body: LinearLayout
     private var resume = false
+    private var callbackAccepted = false
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
@@ -70,10 +73,16 @@ class AccountActivity : Activity() {
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); handleRedirect(i) }
 
     private fun start() {
-        when (tokens.get()) {
-            is ConnectedPublish.AccessResult.Token -> afterSignIn()
-            ConnectedPublish.AccessResult.Unreachable -> afterSignIn() // signed in, offline: the list says so
-            ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
+        accountLifecycle.execute {
+            val result = tokens.startupAccess()
+            main.post {
+                if (callbackAccepted || isFinishing || isDestroyed) return@post
+                when (result) {
+                    is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable -> afterSignIn()
+                    ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
+                    null -> retrySignOut()
+                }
+            }
         }
     }
 
@@ -101,6 +110,7 @@ class AccountActivity : Activity() {
     private fun handleRedirect(i: Intent?): Boolean {
         val uri = i?.data?.toString()
         if (!signIn.isCallback(uri)) return false
+        callbackAccepted = true
         i?.data = null
         body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
         io {
@@ -202,7 +212,7 @@ class AccountActivity : Activity() {
         io {
             val (outcome, person) = runCatching { publish.open() }.getOrElse { RenewOutcome.BACKEND_UNREACHABLE to null }
             main.post {
-                if (outcome == RenewOutcome.OK) {
+                if (publish.canEnterLive(outcome, person)) {
                     LiveConnection.current = publish
                     startActivity(Intent(this, LiveActivity::class.java)
                         .putExtra(LiveActivity.EXTRA_ENGINE, e.engineId)
@@ -224,9 +234,23 @@ class AccountActivity : Activity() {
     }
 
     private fun signOut() {
-        KeystoreKey.store(this).clear()
-        LiveConnection.current = null
-        signedOut(null)
+        // A refresh can hold the shared account lock during HTTP. Never wait for it on the UI thread.
+        body.removeAllViews()
+        val account = tokens
+        accountLifecycle.execute {
+            val cleared = runCatching { account.signOut() }.getOrDefault(false)
+            main.post {
+                LiveConnection.current = null
+                if (isFinishing || isDestroyed) return@post
+                if (cleared) signedOut(null) else retrySignOut()
+            }
+        }
+    }
+
+    private fun retrySignOut() {
+        body.removeAllViews()
+        body.addView(text("Could not clear this sign-in. Try again.", 15f, WARN))
+        body.addView(button("Sign out") { signOut() }, lp(top = 24))
     }
 
     // ---- views ---------------------------------------------------------------------------------------------------
