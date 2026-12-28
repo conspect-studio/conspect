@@ -47,6 +47,9 @@ pub enum DeviceDriver {
     /// Cast media targets. Addressed directly: requires [`Device::address`].
     /// Ad-hoc cast sessions are runtime state and never appear in config.
     Cast,
+    /// ONVIF network video transmitter. Addressed directly through its
+    /// operator-confirmed management endpoint.
+    Onvif,
 }
 
 impl DeviceDriver {
@@ -58,7 +61,7 @@ impl DeviceDriver {
     #[must_use]
     pub const fn requires_address(self) -> bool {
         match self {
-            Self::Zowietek | Self::Cast => true,
+            Self::Zowietek | Self::Cast | Self::Onvif => true,
             Self::Displaynode => false,
         }
     }
@@ -78,6 +81,7 @@ impl DeviceDriver {
             Self::Zowietek => "zowietek",
             Self::Displaynode => "displaynode",
             Self::Cast => "cast",
+            Self::Onvif => "onvif",
         }
     }
 }
@@ -199,7 +203,7 @@ pub struct Device {
     /// The compiled-in driver family managing this device.
     pub driver: DeviceDriver,
     /// Management address, IPv6-first (e.g. `http://[fd00:db8::42]`).
-    /// Required for `zowietek`/`cast`; optional for `displaynode`, whose
+    /// Required for `zowietek`/`cast`/`onvif`; optional for `displaynode`, whose
     /// enrolled keypair identity locates the controller instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
@@ -368,7 +372,9 @@ impl Device {
             ConfigError::Validation(format!("device {:?} address {address:?}: {e}", self.id))
         };
         let host = match self.driver {
-            DeviceDriver::Zowietek => net_guard::parse_device_address(address).map_err(wrap)?,
+            DeviceDriver::Zowietek | DeviceDriver::Onvif => {
+                net_guard::parse_device_address(address).map_err(wrap)?
+            }
             DeviceDriver::Cast => net_guard::parse_cast_authority(address)
                 .map(|(host, _port)| host)
                 .map_err(wrap)?,

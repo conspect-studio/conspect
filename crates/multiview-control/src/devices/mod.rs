@@ -45,6 +45,7 @@ pub mod broadcaster;
 pub mod cast;
 pub mod discovery;
 pub mod driver_registry;
+pub mod onvif;
 pub mod projection;
 pub mod registry;
 pub mod state_machine;

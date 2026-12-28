@@ -67,6 +67,9 @@ pub const CAST_SERVICE_TYPE: &str = "_googlecast._tcp.local.";
 /// advertise this (verified on hardware).
 pub const NDI_SERVICE_TYPE: &str = "_ndi._tcp.local.";
 
+/// WS-Discovery is a separate transport; this token labels ONVIF candidates.
+pub const ONVIF_SERVICE_TYPE: &str = "onvif-ws-discovery";
+
 /// The default time budget a single scan browses for before it stops.
 pub const DEFAULT_SCAN_BUDGET: Duration = Duration::from_secs(5);
 
@@ -118,6 +121,8 @@ pub enum DiscoveryDriverKind {
     /// A zowietek control-API service, recognised **only** when the operator
     /// configures the (unverified) service type — never fabricated.
     ZowietekControl,
+    /// An ONVIF network video transmitter found through WS-Discovery.
+    Onvif,
     /// A browsed service we cannot classify into a known family.
     Unknown,
 }
@@ -131,6 +136,7 @@ impl DiscoveryDriverKind {
             Self::Cast => "cast",
             Self::NdiSource => "ndi-source",
             Self::ZowietekControl => "zowietek-control",
+            Self::Onvif => "onvif",
             Self::Unknown => "unknown",
         }
     }
@@ -150,6 +156,9 @@ pub fn infer_driver_kind(
     service_type: &str,
     configured_zowietek: Option<&str>,
 ) -> DiscoveryDriverKind {
+    if service_types_match(service_type, ONVIF_SERVICE_TYPE) {
+        return DiscoveryDriverKind::Onvif;
+    }
     if service_types_match(service_type, CAST_SERVICE_TYPE) {
         return DiscoveryDriverKind::Cast;
     }
@@ -1019,6 +1028,10 @@ mod tests {
 
     #[test]
     fn infer_handles_trailing_local_difference() {
+        assert_eq!(
+            infer_driver_kind(ONVIF_SERVICE_TYPE, None),
+            DiscoveryDriverKind::Onvif
+        );
         // The browse constant carries `.local.`; a configured type without it
         // still matches (tolerant comparison).
         assert_eq!(
