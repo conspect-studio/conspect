@@ -62,20 +62,32 @@ internal interface LeaseSource {
 
 internal class LeaseRefused(val failure: LegFailure) : Exception("lease refused: $failure")
 
-internal class EnginePlayLeases(private val http: EngineHttp, private val baseUrl: String, private val outputId: String,
-    private val sessionToken: () -> String, private val nowMs: () -> Long) : LeaseSource {
-    init { require(baseUrl.startsWith("https://")) }
-    private fun path() = "$baseUrl/api/v1/preview/outputs/${enc(outputId)}/moq"
+internal class LeaseConnection(val baseUrl: String, val token: String)
+
+internal class EnginePlayLeases(private val http: EngineHttp, private val connection: () -> LeaseConnection,
+    private val outputId: String, private val nowMs: () -> Long) : LeaseSource {
+    constructor(http: EngineHttp, baseUrl: String, outputId: String, sessionToken: () -> String, nowMs: () -> Long) :
+        this(http, { LeaseConnection(baseUrl, sessionToken()) }, outputId, nowMs) { require(baseUrl.startsWith("https://")) }
+    private val origins = java.util.Collections.synchronizedMap(java.util.WeakHashMap<Lease, String>())
+    private fun path(baseUrl: String): String {
+        require(baseUrl.startsWith("https://")) { "engine base must be https" }
+        return "$baseUrl/api/v1/preview/outputs/${enc(outputId)}/moq"
+    }
 
     override fun acquire(): Lease {
         val started = nowMs()
-        val r = http.call("POST", path(), sessionToken())
+        val current = connection()
+        val origin = current.baseUrl
+        val r = http.call("POST", path(origin), current.token)
         if (r.status != 201 && r.status != 200) throw LeaseRefused(r.failure())
-        return Lease.parsePlay(checkNotNull(r.body), started)
+        return Lease.parsePlay(checkNotNull(r.body), started).also { origins[it] = origin }
     }
 
     override fun release(lease: Lease) {
-        http.call("DELETE", "${path()}/${enc(lease.id)}?generation=${lease.generation}", sessionToken())
+        val origin = origins.remove(lease) ?: return
+        // Never address an old lease ID to the replacement engine. The old lease expires on its own.
+        val current = connection()
+        if (origin == current.baseUrl) http.call("DELETE", "${path(origin)}/${enc(lease.id)}?generation=${lease.generation}", current.token)
     }
 }
 

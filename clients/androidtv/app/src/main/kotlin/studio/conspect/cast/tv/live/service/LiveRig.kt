@@ -59,7 +59,8 @@ internal interface VideoSource {
  * goes to the screen's picture-in-picture surface when one is shown ([ReturnPreview]).
  */
 internal interface ReturnLeg {
-    fun start()
+    fun start(onState: (LegState) -> Unit)
+    fun resume()
     fun stop()
     fun networkChanged() {}
     /** The return is playing (media flowing). */
@@ -188,6 +189,8 @@ internal class LiveRig(
     /** The mic meter 0..8 (from the mic source when it measures; 0 otherwise). */
     val micLevel: Int get() = audio?.level ?: 0
         /** The publish leg is held for a new session (the engine ended or forgot ours): nothing reaches the studio. */
+    @Volatile var sessionSignInRequired = false
+        private set
     val sessionLost: Boolean get() = (view?.leg as? LegState.Held)?.kind == studio.conspect.cast.tv.live.session.HoldKind.SESSION
     private val thread = HandlerThread("live-rig").apply { start() }
     /** Fault boundary: a throw in one rig step drops that step (logged); the rig thread and every source keep running. */
@@ -248,13 +251,20 @@ internal class LiveRig(
 
     private fun startReturn() {
         if (returnLeg != null) return
-        returnLeg = returnFor?.invoke(onChanged)?.also { it.start() }
+        val leg = returnFor?.invoke(onChanged) ?: return
+        returnLeg = leg
+        leg.start { state -> h.post { if (returnLeg === leg) legChanged(LegId.RETURN, state) } }
     }
 
     /** The person turned the return on or off while live; sending is untouched either way. */
     fun returnOn(on: Boolean) = h.post {
         if (!running) return@post
-        if (on) startReturn() else { returnLeg?.stop(); returnLeg = null }
+        if (on) startReturn() else {
+            val previous = returnLeg
+            returnLeg = null
+            previous?.stop()
+            apply(supervisor.on(SupEvent.LegLive(LegId.RETURN, nowMs())))
+        }
         onChanged()
     }.let {}
 
@@ -273,7 +283,7 @@ internal class LiveRig(
         publisher = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }, { v ->
             val was = view
             view = v
-            h.post { legChanged(v.leg) }
+            h.post { legChanged(LegId.PUBLISH, v.leg) }
             if (was?.sending != v.sending || was?.otherDevice != v.otherDevice) onChanged()
         }, spec).also { it.rotate(sentRotation); it.start() }
     }
@@ -282,11 +292,11 @@ internal class LiveRig(
     /** Interactive sign-in finished: the supervisor renews the held session and resumes (same destination). */
     fun signedIn() = h.post { if (running) apply(supervisor.on(SupEvent.SignedIn(nowMs()))) }.let {}
 
-        private fun legChanged(leg: LegState) {
+    private fun legChanged(id: LegId, leg: LegState) {
         if (!running) return
         val fx = when (leg) {
-            is LegState.Held -> supervisor.on(SupEvent.LegHeld(LegId.PUBLISH, leg.failure, leg.kind, nowMs()))
-            is LegState.Live -> supervisor.on(SupEvent.LegLive(LegId.PUBLISH, nowMs()))
+            is LegState.Held -> supervisor.on(SupEvent.LegHeld(id, leg.failure, leg.kind, nowMs()))
+            is LegState.Live -> supervisor.on(SupEvent.LegLive(id, nowMs()))
             else -> emptyList()
         }
         apply(fx)
@@ -298,12 +308,18 @@ internal class LiveRig(
                 h.post { if (running) apply(supervisor.on(SupEvent.Renewed(outcome, nowMs(), person))) }
             } ?: h.postDelayed({ if (running) apply(supervisor.on(SupEvent.Renewed(RenewOutcome.BACKEND_UNREACHABLE, nowMs()))) }, 0)
             is SupEffect.Reconfigure -> reconfigure(e.encoding)
-            is SupEffect.Resume -> if (e.leg == LegId.PUBLISH) publisher?.resume()
+            is SupEffect.Resume -> when (e.leg) {
+                LegId.PUBLISH -> publisher?.resume()
+                LegId.RETURN -> returnLeg?.resume()
+            }
             is SupEffect.ScheduleTick -> h.postDelayed({ if (running) apply(supervisor.on(SupEvent.Tick(nowMs()))) },
                 maxOf(0L, e.atMs - nowMs()))
         }
         val n = supervisor.notices
-        if (n != notices) { notices = n; onChanged() }
+        val needsSignIn = supervisor.needsInteractiveSessionSignIn
+        if (n != notices || needsSignIn != sessionSignInRequired) {
+            notices = n; sessionSignInRequired = needsSignIn; onChanged()
+        }
     }
 
     /**

@@ -9,6 +9,28 @@ import org.junit.Test
  * and a real [LiveSupervisor]; a dial succeeds unless the injected fault says otherwise.
  */
 class RecoveryTableTest {
+    @Test fun stoppingReturnCancelsItsPendingRenewals() {
+        for (stopBeforeFailure in listOf(false, true)) {
+            val s = LiveSupervisor(emptyList(), wantAudio = true)
+            assertEquals(listOf(SupEffect.RenewSession), s.on(SupEvent.LegHeld(
+                LegId.RETURN, LegFailure.TicketRejected(403), HoldKind.SESSION, 0)))
+            if (stopBeforeFailure) s.on(SupEvent.LegLive(LegId.RETURN, 1))
+            val effects = s.on(SupEvent.Renewed(RenewOutcome.BACKEND_UNREACHABLE, 2))
+            assertEquals(!stopBeforeFailure, effects.any { it is SupEffect.ScheduleTick })
+            if (!stopBeforeFailure) s.on(SupEvent.LegLive(LegId.RETURN, 3))
+            assertTrue(s.on(SupEvent.Tick(600_000)).isEmpty())
+        }
+    }
+
+    @Test fun returnOnlySessionHoldEnablesSignInAction() {
+        val s = LiveSupervisor(emptyList(), wantAudio = true)
+        s.on(SupEvent.LegHeld(LegId.RETURN, LegFailure.TicketRejected(403), HoldKind.SESSION, 0))
+        s.on(SupEvent.Renewed(RenewOutcome.REFRESH_REFUSED, 1))
+        assertTrue(s.needsInteractiveSessionSignIn)
+        s.on(SupEvent.LegLive(LegId.RETURN, 2))
+        assertFalse(s.needsInteractiveSessionSignIn)
+    }
+
     private class World(val faultUntilMs: Long, val fault: (LegId, Encoding?) -> LegFailure?,
         val renew: (Long) -> RenewOutcome = { RenewOutcome.OK }) {
         var now = 0L

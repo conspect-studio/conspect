@@ -107,7 +107,7 @@ internal object ReturnPreview {
 /**
  * The engine's return over MoQ ([MoqReturnPlayer]) as the rig's [ReturnLeg]: the mix-minus output, audio at the live
  * edge (USAGE_VOICE_COMMUNICATION, so the mic's echo canceller hears it as far-end), the picture on the PiP surface
- * when one is shown at start. A held leg (auth, session) is resumed by the rig's supervisor path, never by a stop.
+ * whenever one is available. A held leg (auth, session) is resumed by the rig's supervisor path, never by a stop.
  */
 internal class MoqReturnLeg(private val context: Context, private val leases: studio.conspect.cast.tv.live.session.LeaseSource,
     private val tls: studio.conspect.cast.tv.live.moq.MoqTls, private val changed: () -> Unit) : ReturnLeg {
@@ -117,18 +117,19 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
     /** For the CI evidence: the player's own counters. */
     val player_: studio.conspect.cast.tv.live.moq.MoqReturnPlayer? get() = player
 
-    override fun start() {
+    override fun start(onState: (studio.conspect.cast.tv.live.session.LegState) -> Unit) {
         if (player != null) return
         output = ReturnRoute.apply(context)
         android.util.Log.i("LiveReturn", "return start output=$output")
-        player = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, ReturnPreview.surface?.takeIf { it.isValid }, tls, { st ->
+        player = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, null, tls, { st ->
             // The leg's state by kind and failure class only (never a URL or ticket): the combined round's return
             // never played in run 51862616491 with nothing in logcat to say why.
             android.util.Log.i("LiveReturn", "return state ${st.javaClass.simpleName}" +
                 ((st as? studio.conspect.cast.tv.live.session.LegState.Held)?.let { " failure=${it.failure.javaClass.simpleName}" } ?: ""))
             val now = st is studio.conspect.cast.tv.live.session.LegState.Live
             if (now != live) { live = now; changed() }
-        }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }).also { it.start() }
+            onState(st)
+        }, picture = { ReturnPreview.surface }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }).also { it.start() }
     }
     override fun stop() {
         player?.stop(); player = null
@@ -138,6 +139,7 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
     /** Where the return is heard now (the screen names it). */
     @Volatile var output: ReturnOutput? = null
         private set
+    override fun resume() { player?.resume() }
     override fun networkChanged() { player?.networkChanged() }
 }
 

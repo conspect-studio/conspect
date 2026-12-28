@@ -61,7 +61,7 @@ internal val VIDEO_SUBSCRIPTION = uniffi.moq.MoqSubscription(priority = 1u, maxA
  */
 internal class MoqReturnPlayer(
     private val leases: LeaseSource,
-    private val surface: Surface?,
+    surface: Surface?,
     private val tls: MoqTls,
     private val onState: (LegState) -> Unit,
     private val stats: (PlayerStats) -> Unit = {},
@@ -75,6 +75,7 @@ internal class MoqReturnPlayer(
     private val faults: (CodecFault) -> Unit = {},
     /** KEY_LOW_LATENCY on the video decoder (API 30+). A diagnostic switch for the probe; true in the app. */
     private val videoLowLatency: Boolean = true,
+    picture: (() -> Surface?)? = null,
     /** Delivery budgets; a diagnostic switch for the probe (maxAge 0 for the before/after delay comparison). */
     private val audioSubscription: uniffi.moq.MoqSubscription = AUDIO_SUBSCRIPTION,
     private val videoSubscription: uniffi.moq.MoqSubscription = VIDEO_SUBSCRIPTION,
@@ -94,7 +95,14 @@ internal class MoqReturnPlayer(
     private var gate: FeedGate? = null
     private val clock = PlaybackClock(latencyUs = 150_000)
     private val clockLock = Any()
-    private var video: VideoDecoder? = null
+    private val optionalPicture = picture != null
+    private val generation = PictureGeneration()
+    private val target = picture ?: { surface }
+    private val wantsPicture = picture != null || surface != null
+    private val pictureLock = Any()
+    @Volatile private var boundSurface: Surface? = null
+    private var pictureClosed = false
+    @Volatile private var video: VideoDecoder? = null
     private var audio: AudioDecoder? = null
     @Volatile private var lastMediaMs = 0L
     @Volatile private var flowing = false
@@ -237,7 +245,10 @@ internal class MoqReturnPlayer(
         video?.flush(); audio?.flush()
         synchronized(clockLock) { clock.reset() }
         if (final) {
-            video?.release(); video = null
+            synchronized(pictureLock) {
+                pictureClosed = true; generation.retire()
+                video?.release(); video = null; boundSurface = null
+            }
             audio?.release(); audio = null
             scope.cancel()
         }
@@ -253,8 +264,8 @@ internal class MoqReturnPlayer(
         val accepted = synchronized(lock) {
             if (machine.state !is LegState.Connecting || current != null) false else {
                 current = leg
-                gate = FeedGate(hasVideo = leg.lease.videoTrack != null && surface != null,
-                    hasAudio = leg.lease.audioTrack != null).also { it.begin(leg.id) }
+                gate = FeedGate(hasVideo = leg.lease.videoTrack != null && wantsPicture,
+                    hasAudio = leg.lease.audioTrack != null).also { it.begin(leg.id); if (optionalPicture) it.resyncVideo() }
                 true
             }
         }
@@ -288,12 +299,12 @@ internal class MoqReturnPlayer(
         val a: Pair<String, MoqAudio>? = (leg.lease.audioTrack?.let { name -> catalog.audio[name]?.let { name to it } }
             ?: catalog.audio.entries.firstOrNull { it.value.codec.startsWith("mp4a.40.") }?.toPair())
         if (v == null && a == null) throw IllegalStateException("catalog has no playable track")
-        if (initial) createDecoders(v?.second, a?.second)
-        if (v != null && surface != null) {
+        if (initial) createDecoders(a?.second)
+        if (v != null && wantsPicture) {
             val avcc = AvcConfig.parse(checkNotNull(v.second.description) { "video without avcC" })
             val c = broadcast.subscribeMedia(v.first, v.second.container, videoSubscription)
             leg.consumers += c
-            leg.jobs += scope.launch { pump(leg, c, isVideo = true, prefix = avcc.lengthSize) }
+            leg.jobs += scope.launch { pump(leg, c, isVideo = true, prefix = avcc.lengthSize, track = v.second) }
         }
         if (a != null) {
             val c = broadcast.subscribeMedia(a.first, a.second.container, audioSubscription)
@@ -302,37 +313,59 @@ internal class MoqReturnPlayer(
         }
     }
 
-    private fun createDecoders(v: MoqVideo?, a: MoqAudio?) {
-        if (v != null && surface != null && video == null) {
+    // Sample the current view on the media thread, never on the UI thread. The audio and lease stay live.
+    private fun pictureFrame(v: MoqVideo, frame: Coded) = synchronized(pictureLock) {
+        if (pictureClosed) return@synchronized
+        val surface = target()?.takeIf { it.isValid }
+        if (surface !== boundSurface) {
+            generation.retire()
+            boundSurface = null
+            val previous = video
+            video = null
+            previous?.release()
+        }
+        if (surface == null || !pictureReady(boundSurface, surface, frame.key)) return@synchronized
+        if (video == null) {
+            boundSurface = surface
+            val owner = generation.attach()
             val cfg = AvcConfig.parse(checkNotNull(v.description))
             val w = v.coded?.width?.toInt() ?: 1280
             val h = v.coded?.height?.toInt() ?: 720
             video = VideoDecoder(surface, cfg, w, h, clock, clockLock, object : VideoDecoder.Listener {
-                override fun onConfigured() = reached("decoder-configured")
-                override fun onFirstDecoded() = reached("first-decoded")
-                override fun onFirstFrame() { reached("first-rendered"); mediaFlowing() }
+                private fun active(action: () -> Unit) = synchronized(pictureLock) {
+                    if (generation.current(owner) && target() === surface && surface.isValid) action()
+                }
+                override fun onConfigured() = active { reached("decoder-configured") }
+                override fun onFirstDecoded() = active { reached("first-decoded") }
+                override fun onFirstFrame() = active { reached("first-rendered"); mediaFlowing() }
                 override fun onRendered(ptsUs: Long) {}
                 // A/V offset from two independent clocks only: the system's display time of a frame (not an echo of
                 // the release time we asked for, filtered in VideoDecoder) against the AudioTrack's DAC timestamp.
                 // No independent report: stays null and prints "unmeasured".
-                override fun onDisplayed(ptsUs: Long, systemNs: Long) {
-                    val a = audio ?: return
-                    val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
+                override fun onDisplayed(ptsUs: Long, systemNs: Long) = active {
+                    val a = audio ?: return@active
+                    val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return@active
                     val audibleThen = played + (systemNs - a.lastPlayedAtNs) / 1_000
                     avOffsetMs = (ptsUs - audibleThen) / 1_000
                 }
                 // Video fell behind: resync the picture only; audio keeps playing.
-                override fun onBacklog() { resyncGateOnly(); video?.flush() }
+                override fun onBacklog() = active { resyncGateOnly(); video?.flush() }
                 // The decoder rebuilds itself; playback only resyncs at the next keyframe. Never a leg failure.
-                override fun onFault(fault: CodecFault) { faults(fault); resyncGateOnly() }
-                override fun onError(e: Exception) = lost(LegFailure.Codec("video decoder: ${e.javaClass.simpleName}"))
+                override fun onFault(fault: CodecFault) = active { faults(fault); resyncGateOnly() }
+                override fun onError(e: Exception) = active {
+                    lost(LegFailure.Codec("video decoder: ${e.javaClass.simpleName}"))
+                }
             }, lowLatency = videoLowLatency).also { it.start() }
         }
+        video?.push(frame)
+    }
+
+    private fun createDecoders(a: MoqAudio?) {
         if (a != null && audio == null) {
             val asc = checkNotNull(a.description) { "audio without AudioSpecificConfig" }
             audio = AudioDecoder(asc, a.sampleRate.toInt(), a.channelCount.toInt(), clock, clockLock, audioUsage,
                 object : AudioDecoder.Listener {
-                    override fun onFirstAudio() { reached("first-audio"); if (video == null) mediaFlowing() }
+                    override fun onFirstAudio() { reached("first-audio"); if (audioEstablishesLive(optionalPicture, video != null)) mediaFlowing() }
                     override fun onError(e: Exception) = lost(LegFailure.Codec("audio decoder: ${e.javaClass.simpleName}"))
                 }).also { it.muted = returnMuted; it.volume = returnVolume; it.start() }
         }
@@ -349,7 +382,7 @@ internal class MoqReturnPlayer(
         synchronized(lock) { gate?.resyncVideo() }
     }
 
-    private suspend fun pump(leg: Leg, consumer: MoqMediaConsumer, isVideo: Boolean, prefix: Int) {
+    private suspend fun pump(leg: Leg, consumer: MoqMediaConsumer, isVideo: Boolean, prefix: Int, track: MoqVideo? = null) {
         try {
             while (true) {
                 val f = consumer.next() ?: break
@@ -379,7 +412,7 @@ internal class MoqReturnPlayer(
                 if (!admitted) continue
                 lastMediaMs = nowMs()
                 val annexB = try { Nal.avccToAnnexB(f.payload, prefix) } catch (_: IllegalArgumentException) { continue }
-                video?.push(Coded(annexB, pts, f.keyframe))
+                pictureFrame(checkNotNull(track), Coded(annexB, pts, f.keyframe))
             }
             // Track ended. With a renewal leg ready this is the old lease running out: switch to it now (counted as a
             // renewal failure if the two never overlapped). Otherwise, for the active leg, a drop.
@@ -479,3 +512,16 @@ internal class MoqReturnPlayer(
         }
     }
 }
+
+/** A replacement display cannot consume dependent frames from the previous decoder. */
+internal fun pictureReady(bound: Any?, target: Any?, key: Boolean): Boolean =
+    target != null && (bound === target || key)
+
+internal class PictureGeneration {
+    private var owner: Any? = null
+    fun attach(): Any = Any().also { owner = it }
+    fun retire() { owner = null }
+    fun current(id: Any) = owner === id
+}
+
+internal fun audioEstablishesLive(optionalPicture: Boolean, decoderExists: Boolean) = optionalPicture || !decoderExists

@@ -29,12 +29,12 @@ internal class ConnectedPublish(
         data object Unreachable : AccessResult()
     }
 
-    @Volatile private var session: EngineSession? = null
-    @Volatile var engineBaseUrl: String? = null
-        private set
+    @Volatile private var session: studio.conspect.cast.tv.live.session.LeaseConnection? = null
+    val engineBaseUrl: String? get() = session?.baseUrl
+    fun leaseConnection() = checkNotNull(session) { "no engine session" }
 
     /** The current engine session token for lease calls. Throws before [open] succeeded. */
-    fun sessionToken(): String = checkNotNull(session) { "no engine session" }.token
+    fun sessionToken(): String = leaseConnection().token
 
     /** First connect: the same as a renewal, for the user's Go live. */
     fun open(): Pair<RenewOutcome, PersonReason?> = renew()
@@ -58,8 +58,7 @@ internal class ConnectedPublish(
                 EngineJson.connectBody(engine.orgId, installationId, publish.id, ops, sessionHours))
             // Redeemed exactly once, whatever happens next.
             val s = api.openSession(grant)
-            session = s
-            engineBaseUrl = grant.engineBaseUrl
+            session = studio.conspect.cast.tv.live.session.LeaseConnection(grant.engineBaseUrl, s.token)
             RenewOutcome.OK to null
         } catch (e: AccountRefused) {
             val person = PersonReason.entries.firstOrNull { e.problem?.endsWith("/" + it.code) == true }
