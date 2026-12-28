@@ -11,6 +11,7 @@
 //! really exits, so stuck encoders cannot pile up.
 //!
 //! No session means no thread: the supervisor exists only while a session does.
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -747,7 +748,9 @@ impl Inner {
         let weak = Arc::downgrade(self);
         let spawned = std::thread::Builder::new()
             .name("on-demand-supervisor".to_owned())
-            .spawn(move || supervise(&weak));
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+                supervise(&weak);
+            });
         if let Err(error) = spawned {
             tracing::error!(%error, "could not start the on-demand supervisor");
             return false;
@@ -760,7 +763,7 @@ impl Inner {
         let worker = Arc::clone(run);
         let spawned = std::thread::Builder::new()
             .name("on-demand-session".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let handle = SessionHandle {
                     run: Arc::clone(&worker),
                 };

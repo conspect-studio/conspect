@@ -273,6 +273,7 @@ fn pace(
     own_stop: &StopSignal,
 ) {
     let stopped = || run_stop.is_stopped() || own_stop.is_stopped();
+    clock_thread::tune_before_the_first_tick();
     match pacing {
         LanePacing::Precise => clock_thread::sleep_until_or(deadline, time, &stopped),
         LanePacing::Stepped(step) => {
@@ -372,6 +373,27 @@ mod tests {
     use std::sync::mpsc;
 
     const STEP: LanePacing = LanePacing::Stepped(Duration::from_millis(1));
+
+    /// #1156: a clock thread gets its scheduling when it first waits for a tick, with
+    /// either way of waiting.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lane_is_tuned_with_either_pacing() {
+        for pacing in [STEP, LanePacing::Precise] {
+            let (tx, rx) = mpsc::channel();
+            let time: Arc<dyn TimeSource> = Arc::new(MonotonicTimeSource::new());
+            let cfg = OutputLaneClock {
+                pacing,
+                ..manual_cfg(Rational::new(50, 1), time.now_nanos())
+            };
+            let lane = spawn_output_lane(cfg, time, StopSignal::new(), move |_| {
+                let _ = tx.send(rustix::thread::current_timer_slack().unwrap());
+            })
+            .unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+            lane.stop();
+        }
+    }
 
     fn manual_cfg(cadence: Rational, seed: i64) -> OutputLaneClock {
         let mut cfg = OutputLaneClock::new("test", cadence, seed);

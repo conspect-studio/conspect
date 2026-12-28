@@ -27,6 +27,7 @@
 //! browser merely loses the oldest samples and can never stall the program path
 //! or other sessions. The driver never `.await`s a client.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -997,7 +998,7 @@ fn spawn_encode_pump(
     let owner = Arc::downgrade(state);
     std::thread::Builder::new()
         .name("whep-encode-pump".to_owned())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let mut audio = PreviewOpusEncoder::default();
             let mut return_audio = ReturnOpusEncoders::default();
             while let Some(state) = owner.upgrade() {
@@ -1077,7 +1078,7 @@ fn spawn_driver(
 ) -> bool {
     std::thread::Builder::new()
         .name("whep-egress-driver".to_owned())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let mut buf = [0u8; 2048];
             while state.strong_count() != 0 {
                 let now = Instant::now();

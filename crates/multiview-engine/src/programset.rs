@@ -49,6 +49,7 @@
 //! each program's wait-free `ticks_emitted` counter (a single Acquire load) and
 //! only joins a task on an explicit [`ProgramSet::stop`] / [`ProgramSet::shutdown`].
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -250,7 +251,7 @@ impl<P: Pacer> Program<P> {
         let id = inner.id().clone();
         let egress_thread = std::thread::Builder::new()
             .name(format!("egress-{}", id.as_str()))
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 while let Ok(tick) = egress_rx.recv() {
                     consumer(tick);
                 }

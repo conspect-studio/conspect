@@ -28,6 +28,7 @@
 //! finite/audio-free source rides silence. No decode fault ever crashes or
 //! stalls the program (bulletproof continuous output is the product).
 
+use multiview_clocksys::SpawnAs as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1765,7 +1766,7 @@ where
     let resource = multiview_ffmpeg::current_resource();
     std::thread::Builder::new()
         .name("multiview-source-fetch".to_owned())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let _resource = resource.map(multiview_ffmpeg::ResourceGuard::enter);
             let _ = tx.send(work());
         })

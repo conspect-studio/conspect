@@ -70,6 +70,7 @@
 //! unconditionally; a shed decode-thread's exit is prompt to the extent the implementor makes
 //! its I/O interruptible.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -833,7 +834,9 @@ fn spawn_teardown_worker(
     let rx = Arc::clone(rx);
     std::thread::Builder::new()
         .name(format!("mv-source-teardown-{i}"))
-        .spawn(move || teardown_worker(&rx))
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+            teardown_worker(&rx);
+        })
 }
 
 /// Build the fixed pool of `TEARDOWN_WORKERS` teardown-worker threads, **fail-closed**: each

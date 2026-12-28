@@ -22,6 +22,7 @@
 //! runner. The pure seam ([`super::BoundedPacketQueue`], [`super::RtspServerSink`],
 //! [`super::RtspMount`], [`super::RtspCodec`]) is always compiled and CI-tested.
 
+use multiview_clocksys::SpawnAs as _;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -129,7 +130,7 @@ impl RtspServerHandle {
         let pump_queue = Arc::clone(&queue);
         let thread = std::thread::Builder::new()
             .name("mv-rtsp-server".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 serve(&config, &context, &loop_for_thread, &pump_queue, &ready_tx);
             })
             .map_err(|e| Error::Output(format!("could not spawn rtsp serving thread: {e}")))?;

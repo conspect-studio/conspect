@@ -15,6 +15,7 @@ use crate::output_window_registry::{
     WindowSubscriptionSlot,
 };
 use crate::preview::WallSlot;
+use multiview_clocksys::SpawnAs as _;
 use multiview_compositor::pipeline::Nv12Image;
 use multiview_control::preview::{WallCadence, WallCell, WallGeometry};
 use multiview_core::color::ColorInfo;
@@ -340,7 +341,7 @@ fn spawn_inner(
     let worker_stop = stop.clone();
     std::thread::Builder::new()
         .name("moq-wall".into())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Service, move || {
             let _guard = GeometryGuard(geometry.clone(), picture.clone());
             let cadence = config.cadence(production_cadence);
             let mut run = Run {

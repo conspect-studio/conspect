@@ -16,6 +16,7 @@
 //! it runs entirely on the off-hot-path egress thread and never blocks the output
 //! clock or back-pressures the engine.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -649,7 +650,9 @@ impl BackgroundPublisher {
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("hls-publish".to_owned())
-            .spawn(move || publisher_main(&worker, &playlist_path, &writer))
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+                publisher_main(&worker, &playlist_path, &writer);
+            })
             .map_err(|e| Error::Output(format!("spawning hls-publish thread: {e}")))?;
         Ok(Self {
             shared,

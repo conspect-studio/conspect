@@ -22,6 +22,7 @@
 //!   is never joined, so a hung GPU can never wedge the clock thread or
 //!   program teardown.
 
+use multiview_clocksys::SpawnAs as _;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -467,7 +468,7 @@ impl<C: FrameComposer> Worker<C> {
         }
         std::thread::Builder::new()
             .name(name.to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Clock, move || {
                 // The admission lease lives exactly as long as this thread.
                 let _permit = permit;
                 let built = match std::panic::catch_unwind(AssertUnwindSafe(make)) {
