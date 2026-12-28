@@ -65,8 +65,8 @@ internal class FeedGate(private val hasVideo: Boolean, private val hasAudio: Boo
             videoFeed = pending; needKeyframe = false; videoOnly = false; maybeRetire()
         }
         if (feed != videoFeed) return false
-        if (needKeyframe) { if (!key) return false; needKeyframe = false; videoOnly = false }
         if (ptsUs <= lastVideoUs) return false
+        if (needKeyframe) { if (!key) return false; needKeyframe = false; videoOnly = false }
         lastVideoUs = ptsUs
         return true
     }

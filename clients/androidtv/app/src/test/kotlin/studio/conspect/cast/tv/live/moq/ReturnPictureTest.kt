@@ -14,6 +14,7 @@ class ReturnPictureTest {
         assertTrue(gate.admitAudio(2, 41_333))
         org.junit.Assert.assertEquals(1, gate.switched())
         assertFalse(gate.admitVideo(1, 50_000, true))
+        assertFalse(gate.admitVideo(2, 10_000, true)) // IDR overlaps the old feed, so it cannot unlock the new one.
         assertFalse(gate.admitVideo(2, 50_000, false))
         assertTrue(gate.admitAudio(2, 62_666))
         assertTrue(gate.admitVideo(2, 70_000, true))
