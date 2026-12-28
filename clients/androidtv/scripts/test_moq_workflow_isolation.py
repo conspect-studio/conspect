@@ -26,32 +26,53 @@ class MoqWorkflowIsolationTests(unittest.TestCase):
         self.assertIn("android-moq-probe", self.job["if"])
         self.assertNotIn("pull_request_target", self.text)
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
-        self.assertEqual(self.job["permissions"], {"contents": "read", "packages": "read"})
+        self.assertEqual(self.job["permissions"], {"contents": "read"})
+        self.assertFalse(any("packages:" in line or "secrets." in line for line in self.text.splitlines()))
 
-    def test_login_and_image_pull_precede_all_checkouts_and_code_execution(self):
-        login_i = next(i for i, step in enumerate(self.steps) if "docker/login-action" in step.get("uses", ""))
-        pull_i = next(i for i, step in enumerate(self.steps) if "docker pull" in step.get("run", ""))
-        checkout_is = [i for i, step in enumerate(self.steps) if step.get("uses", "").startswith("actions/checkout")]
-        self.assertLess(login_i, pull_i)
-        self.assertTrue(checkout_is)
-        self.assertLess(pull_i, min(checkout_is))
-        self.assertFalse(any("${{ secrets." in step.get("run", "") for step in self.steps))
+    def test_exact_source_recipe_is_checked_out_and_built_before_pr_code(self):
+        recipe_sha = "48a6dc289903ded47bdfdee7a2132a1c52507e6a"
+        recipe = next(step for step in self.steps if step.get("name") == "checkout pinned FFmpeg build recipe")
+        build = next(step for step in self.steps if step.get("name") == "build pinned FFmpeg prefix from trusted source recipe")
+        pr_checkout_i = next(i for i, step in enumerate(self.steps)
+                             if step.get("uses", "").startswith("actions/checkout")
+                             and step.get("with", {}).get("ref") == "${{ env.HEAD_SHA }}")
+        self.assertEqual(recipe["with"]["ref"], "${{ env.FFMPEG_RECIPE_SHA }}")
+        self.assertEqual(self.job["env"]["FFMPEG_RECIPE_SHA"], recipe_sha)
+        self.assertFalse(recipe["with"]["persist-credentials"])
+        build_i = self.steps.index(build)
+        self.assertLess(self.steps.index(recipe), build_i)
+        self.assertLess(build_i, pr_checkout_i)
+        self.assertIn("--target export", build["run"])
+        self.assertIn("--build-arg FF_HWACCEL=vaapi", build["run"])
+        self.assertIn("--build-arg FF_LICENSE=lgpl", build["run"])
+        self.assertIn("9.0.2-srt1.5.7-r2-lgpl", build["run"])
+        self.assertEqual(self.job["env"]["FFMPEG_VERSION"], "9.0.2")
+        self.assertEqual(self.job["env"]["LIBSRT_VERSION"], "1.5.7")
+        self.assertIn("apt package revisions", self.text)
+        self.assertIn("not claimed byte-identical", self.text)
 
-    def test_pinned_owner_image_fails_closed_and_credentials_are_removed_before_checkout(self):
-        self.assertEqual(self.job["env"]["FFMPEG_IMAGE"],
-                         "ghcr.io/conspect-studio/multiview-ffmpeg:9.0.2-srt1.5.7-r2-lgpl")
-        self.assertNotIn("resolve-ffmpeg-image.sh", self.text)
-        pull_i = next(i for i, step in enumerate(self.steps) if "docker pull" in step.get("run", ""))
-        checkout_i = min(i for i, step in enumerate(self.steps) if step.get("uses", "").startswith("actions/checkout"))
-        pull_step = self.steps[pull_i]
-        self.assertIn("docker logout ghcr.io", pull_step["run"])
-        self.assertIn("rm -rf -- \"$DOCKER_CONFIG\"", pull_step["run"])
-        self.assertLess(pull_i, checkout_i)
-        self.assertFalse(any("DOCKER_CONFIG" in (step.get("env", {}) or {}) for step in self.steps[checkout_i:]))
+    def test_source_prefix_is_installed_at_canonical_path_and_checked_for_real(self):
+        build = next(step for step in self.steps if step.get("name") == "build pinned FFmpeg prefix from trusted source recipe")
+        self.assertIn("docker cp \"$cid:$FFMPEG_PREFIX\" \"$FFMPEG_PREFIX\"", build["run"])
+        receiver = next(step for step in self.steps if step.get("name") == "build the moq-ingest receiver")
+        self.assertEqual(receiver["env"]["FFMPEG_PREFIX"], "/opt/multiview-ffmpeg")
+        self.assertIn('pkg-config --variable=prefix libavcodec', receiver["run"])
+        self.assertIn('pkg-config --variable=includedir libavcodec', receiver["run"])
+        self.assertIn('pkg-config --variable=libdir libavcodec', receiver["run"])
+        self.assertIn("libavcodec.so.63", receiver["run"])
+        self.assertIn("ldd target/release/examples/moq_ingest_receiver", receiver["run"])
+
+    def test_workflow_has_no_registry_credentials_or_writes(self):
+        self.assertNotIn("docker/login-action", self.text)
+        self.assertNotIn("docker pull", self.text)
+        self.assertNotIn("secrets.", self.text)
+        self.assertNotIn("packages:", self.text)
+        self.assertNotIn("cache-to:", self.text)
+        self.assertNotIn("docker push", self.text)
 
     def test_checkouts_do_not_persist_credentials_and_artifacts_never_contain_credentials(self):
         checkouts = [step for step in self.steps if step.get("uses", "").startswith("actions/checkout")]
-        self.assertEqual(len(checkouts), 3)
+        self.assertEqual(len(checkouts), 4)
         self.assertTrue(all(step["with"].get("persist-credentials") is False for step in checkouts))
         for step in self.steps:
             if "upload-artifact" in step.get("uses", ""):

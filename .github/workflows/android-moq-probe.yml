@@ -2,6 +2,8 @@ name: Android MoQ probe
 
 # Verification only (#1070): app MoQ player and publisher against the pinned engine interop probe.
 # Opt-in per PR via android-moq-probe. Emulator evidence only; not physical-device, cellular, account or production proof.
+# Source build inherits floating Debian apt package revisions (cold FFmpeg core compile ~164s with cached prerequisites).
+# Its FFmpeg/libsrt sources and base builder image are pinned; this artifact is not claimed byte-identical to the GHCR image.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -21,40 +23,49 @@ jobs:
     timeout-minutes: 100
     permissions:
       contents: read
-      packages: read
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      # Pinned to moq-ingest commits; never resolve an alternate owner image or fallback to another build.
+      # Pinned to moq-ingest commits; the FFmpeg build below uses a separately pinned trusted recipe.
       PROBE_SHA: ca3b67c3c2ba7fed310fe06621e68f30b42b51c0
       RECEIVER_SHA: 9b1034272ec4ff734a199344de856ede5946cb1c
-      FFMPEG_IMAGE: ghcr.io/conspect-studio/multiview-ffmpeg:9.0.2-srt1.5.7-r2-lgpl
       FFMPEG_PREFIX: /opt/multiview-ffmpeg
-      DOCKER_CONFIG: ${{ runner.temp }}/android-moq-docker-config
+      FFMPEG_RECIPE_SHA: 48a6dc289903ded47bdfdee7a2132a1c52507e6a
+      FFMPEG_VERSION: 9.0.2
+      LIBSRT_VERSION: 1.5.7
     defaults:
       run:
         shell: bash
         working-directory: clients/androidtv
     steps:
-      # The only credential-bearing step runs a pinned action before checking out or executing any PR-controlled code.
-      - name: log in to GHCR for pinned receiver image
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      # Build from the exact trusted recipe commit before checking out PR-controlled code.
+      # No GHCR token, package permission, cache export, registry login, or push is involved.
+      - name: checkout pinned FFmpeg build recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: pull and extract pinned FFmpeg prefix, then destroy registry credentials
+          ref: ${{ env.FFMPEG_RECIPE_SHA }}
+          path: ffmpeg-recipe
+          persist-credentials: false
+      - name: build pinned FFmpeg prefix from trusted source recipe
         working-directory: .
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/android-moq-docker-config
+          FFMPEG_PREFIX: /opt/multiview-ffmpeg
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ffmpeg-prefix"
-          docker pull "$FFMPEG_IMAGE"
-          cid="$(docker create "$FFMPEG_IMAGE" /nonexistent)"
+          docker build --pull --target export \
+            --file "$GITHUB_WORKSPACE/ffmpeg-recipe/deploy/Dockerfile.ffmpeg" \
+            --build-arg FF_HWACCEL=vaapi --build-arg FF_LICENSE=lgpl \
+            --tag android-moq-ffmpeg-prefix:9.0.2-srt1.5.7-r2-lgpl \
+            "$GITHUB_WORKSPACE/ffmpeg-recipe"
+          cid="$(docker create android-moq-ffmpeg-prefix:9.0.2-srt1.5.7-r2-lgpl /nonexistent)"
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
-          docker cp "$cid:$FFMPEG_PREFIX" "$RUNNER_TEMP/ffmpeg-prefix/"
+          sudo mkdir -p "$(dirname "$FFMPEG_PREFIX")"
+          docker cp "$cid:$FFMPEG_PREFIX" "$FFMPEG_PREFIX"
           docker rm "$cid" >/dev/null
           trap - EXIT
-          test -d "$RUNNER_TEMP/ffmpeg-prefix/multiview-ffmpeg/lib/pkgconfig"
-          docker logout ghcr.io >/dev/null 2>&1 || true
+          test -f "$FFMPEG_PREFIX/lib/pkgconfig/libavcodec.pc"
+          test -d "$FFMPEG_PREFIX/include"
+          test -s "$FFMPEG_PREFIX/lib/libavcodec.so.63"
           rm -rf -- "$DOCKER_CONFIG"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -119,13 +130,17 @@ jobs:
       - name: build the moq-ingest receiver
         working-directory: receiver-src
         env:
-          FFMPEG_PREFIX: ${{ runner.temp }}/ffmpeg-prefix/multiview-ffmpeg
+          FFMPEG_PREFIX: /opt/multiview-ffmpeg
         run: |
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends pkg-config clang libclang-dev nasm libva2 libva-drm2 libopus0 libvpl2
           test -f "$FFMPEG_PREFIX/lib/pkgconfig/libavcodec.pc"
           modver="$(PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" pkg-config --modversion libavcodec)"
           case "$modver" in 63.*) ;; *) echo "::error::expected libavcodec 63.x, got $modver"; exit 1 ;; esac
+          pc_prefix="$(PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" pkg-config --variable=prefix libavcodec)"
+          test "$pc_prefix" = "$FFMPEG_PREFIX"
+          test -d "$(PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" pkg-config --variable=includedir libavcodec)"
+          test -s "$(PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" pkg-config --variable=libdir libavcodec)/libavcodec.so.63"
           PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" \
             cargo build --locked --release -p multiview-cli --features moq-output --example moq_ingest_receiver
           test -x target/release/examples/moq_ingest_receiver
