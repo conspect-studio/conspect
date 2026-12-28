@@ -553,6 +553,15 @@ class ProbeTests(unittest.TestCase):
         joined = [" ".join(c["argv"]) for c in device_calls(fake)]
         self.assertFalse(any("install" in call or "am start" in call or "am instrument" in call for call in joined))
 
+    def test_probe_refuses_nonzero_launcher_status_with_expected_stdout(self):
+        replies = good_device_replies()
+        replies["resolve-activity"] = (1, f"priority=0\n{es.ACTIVITY}\n")
+        fake = FakeAdb(self.tmp, replies)
+        with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{self.server.port}"}):
+            with self.assertRaises(es.Fail) as ctx:
+                es.probe("emulator-5554", "conspect-tv-test", fake.binary)
+        self.assertEqual(ctx.exception.code, "app-identity")
+
     def test_probe_rejects_non_emulator_serial_before_adb(self):
         fake = FakeAdb(self.tmp, good_device_replies())
         with self.assertRaises(es.Fail) as ctx:

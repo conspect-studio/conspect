@@ -114,6 +114,21 @@ adb kill-server                             # only if you started this server an
 The harness requires the AVD name you pass with `--avd` to match what the emulator reports on its console
 (`emu avd name`). It requires the serial to be `emulator-<even console port>`.
 
+### Read-only local probe
+
+For a quick preflight without a transfer directory, run this on the dedicated local host with the operator-owned ADB
+server and selected Android TV AVD already running:
+
+```sh
+python3 scripts/emulator_smoke.py probe --serial emulator-5554 --avd <your-tv-avd>
+```
+
+`probe` uses the same protocol-pinned, explicitly serialized ADB checks as `smoke`. It checks the reported AVD name,
+boot completion, API/ABI, Leanback feature, and that the installed `studio.conspect.cast.tv` app resolves to its
+expected MAIN + LEANBACK_LAUNCHER activity. The app must already be installed; probe does not install, launch, or
+otherwise mutate the app or emulator. A successful probe is only a host-side readiness/identity check: it is **not**
+proof that the app launches, reaches foreground, or passes instrumentation on a real AVD. Use `smoke` for those checks.
+
 ### Two-sided flow
 
 1. **Container** builds the two debug APKs and packs exactly them, with `SHA256SUMS`, into a transfer directory.

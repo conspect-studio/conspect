@@ -332,8 +332,8 @@ def check_app_identity(adb: Adb) -> None:
         raise Fail("app-identity", f"Leanback launcher resolved to {lines[-1:] or 'nothing'}, expected {ACTIVITY}")
 
 
-def probe(serial: str, avd: str, adb_binary: pathlib.Path) -> None:
-    """Read-only validation of an explicitly selected, already-running Android TV emulator."""
+def attach(serial: str, avd: str, adb_binary: pathlib.Path) -> Adb:
+    """Validate a local endpoint and explicitly selected emulator, preserving checks before each ADB call."""
     match = re.fullmatch(r"emulator-(\d{4,5})", serial)
     if not match or int(match.group(1)) % 2 != 0:
         raise Fail("serial", "serial must be emulator-<even console port>, e.g. emulator-5554")
@@ -346,6 +346,12 @@ def probe(serial: str, avd: str, adb_binary: pathlib.Path) -> None:
     adb = Adb(adb_binary, (host, port), serial, protocol)
     check_identity(adb, avd)
     check_device(adb)
+    return adb
+
+
+def probe(serial: str, avd: str, adb_binary: pathlib.Path) -> None:
+    """Read-only validation of an explicitly selected, already-running Android TV emulator."""
+    adb = attach(serial, avd, adb_binary)
     check_app_identity(adb)
     log(f"probe OK: {serial} is AVD {avd}, booted Android API {API_LEVEL}, Leanback present, {ACTIVITY} resolves")
 
@@ -401,19 +407,8 @@ def instrument(adb: Adb) -> int:
 
 
 def smoke(transfer: pathlib.Path, serial: str, avd: str, adb_binary: pathlib.Path) -> None:
-    match = re.fullmatch(r"emulator-(\d{4,5})", serial)
-    if not match or int(match.group(1)) % 2 != 0:
-        raise Fail("serial", "serial must be emulator-<even console port>, e.g. emulator-5554")
-    host, port = server_endpoint()
-    if not adb_binary.is_file():
-        raise Fail("prereq", f"adb not found at {adb_binary} (set ANDROID_HOME to the SDK root)")
-    protocol = local_protocol(adb_binary)
-    server = require_server(host, port, protocol)
-    log(f"operator-owned adb server at {host}:{port} reports protocol {server}, matching the local client")
     verify_dir(transfer)
-    adb = Adb(adb_binary, (host, port), serial, protocol)
-    check_identity(adb, avd)
-    check_device(adb)
+    adb = attach(serial, avd, adb_binary)
     log(f"attached {serial}: AVD {avd}, boot completed, Leanback present")
     with tempfile.TemporaryDirectory(prefix="conspect-tv-apks-") as tmp:
         staged = pathlib.Path(tmp) / "apks"
