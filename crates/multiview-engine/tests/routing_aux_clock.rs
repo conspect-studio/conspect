@@ -26,6 +26,9 @@
 //!    control advances the clock exactly one period per compose, as
 //!    `cadence_hold.rs` does), 300 ticks: a wedged and a panicked receiver each
 //!    give exactly 0 `frames_repeated`, every tick fresh and accounted for.
+//!
+//! The runtime unit test for #1156 separately scripts Program deadline misses
+//! and checks that each aux offer is already queued at compose entry.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -356,57 +359,4 @@ fn an_offer_to_a_wedged_or_dead_aux_thread_is_microseconds() {
         u64::try_from(OFFERS).unwrap()
     );
     check("dead", &dead);
-}
-
-/// #1156: a picture that Program misses costs the routed layouts nothing. With a GPU that
-/// is too late for every tick they still get every tick Program tried, once and in order.
-#[test]
-fn the_aux_thread_gets_the_ticks_whose_program_picture_is_missed() {
-    use multiview_compositor::backend::RunBackend;
-    const RUN: u64 = 45;
-    for late in [16, 40] {
-        let cadence = Rational::FPS_29_97;
-        let (backend, _gpu) = RunBackend::simulated_gpu(Duration::from_millis(late)).unwrap();
-        let time: Arc<dyn TimeSource> = Arc::new(MonotonicTimeSource::new());
-        let mut runtime = EngineRuntime::new(
-            OutputClock::new(cadence).unwrap(),
-            drive(cadence).with_backend(backend),
-            time,
-            RealtimePacer,
-        );
-        let missed = runtime.compose_deadline_misses_counter();
-        let repeated = runtime.frames_repeated_counter();
-        let (tx, rx) = aux_tick_channel();
-        tx.active_flag().store(true, Ordering::Release);
-        let (sent, dropped) = (tx.sent_counter(), tx.dropped_counter());
-        let reader = std::thread::spawn(move || rx.iter().map(|t| t.index).collect::<Vec<_>>());
-        let publisher: EnginePublisher<u64, u64> = EnginePublisher::new(8);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        rt.block_on(runtime.run_for_with_frame_control(
-            &publisher,
-            &StopSignal::new(),
-            RUN,
-            |f| f.tick.index,
-            |_| None,
-            WithAuxTick {
-                inner: ClosureControl(|_: &mut CompositorDrive<Nv12Image>| {}),
-                aux: tx,
-            },
-        ))
-        .unwrap();
-        let got = reader.join().unwrap();
-        let missed = missed.load(Ordering::Acquire);
-        // The rest of the repeats are ticks of a burst on a host that fell behind.
-        let burst = repeated.load(Ordering::Acquire) - missed;
-        assert!(missed > RUN / 3, "{late} ms: only {missed} missed");
-        assert_eq!(
-            sent.load(Ordering::Relaxed) + dropped.load(Ordering::Relaxed),
-            RUN - burst,
-            "{late} ms: one offer for every tick Program tried"
-        );
-        assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
-    }
 }
