@@ -49,18 +49,25 @@ class MoqWorkflowIsolationTests(unittest.TestCase):
         self.assertEqual(self.job["env"]["FFMPEG_VERSION"], "9.0.2")
         self.assertEqual(self.job["env"]["LIBSRT_VERSION"], "1.5.7")
         self.assertIn("apt package revisions", self.text)
+        self.assertIn("floating debian:trixie", self.text)
+        self.assertIn("source-stage base are pinned", self.text)
         self.assertIn("not claimed byte-identical", self.text)
 
     def test_source_prefix_is_installed_at_canonical_path_and_checked_for_real(self):
         build = next(step for step in self.steps if step.get("name") == "build pinned FFmpeg prefix from trusted source recipe")
-        self.assertIn("docker cp \"$cid:$FFMPEG_PREFIX\" \"$FFMPEG_PREFIX\"", build["run"])
+        self.assertIn("sudo docker cp \"$cid:$FFMPEG_PREFIX\" \"$FFMPEG_PREFIX\"", build["run"])
         receiver = next(step for step in self.steps if step.get("name") == "build the moq-ingest receiver")
         self.assertEqual(receiver["env"]["FFMPEG_PREFIX"], "/opt/multiview-ffmpeg")
         self.assertIn('pkg-config --variable=prefix libavcodec', receiver["run"])
         self.assertIn('pkg-config --variable=includedir libavcodec', receiver["run"])
         self.assertIn('pkg-config --variable=libdir libavcodec', receiver["run"])
         self.assertIn("libavcodec.so.63", receiver["run"])
-        self.assertIn("ldd target/release/examples/moq_ingest_receiver", receiver["run"])
+        self.assertIn('LD_LIBRARY_PATH="$FFMPEG_PREFIX/lib" ldd target/release/examples/moq_ingest_receiver', receiver["run"])
+        self.assertIn("ldd_output=", receiver["run"])
+        self.assertIn("expected_avcodec=\"$FFMPEG_PREFIX/lib/libavcodec.so.63\"", receiver["run"])
+        self.assertIn('resolved_avcodec=', receiver["run"])
+        self.assertIn("receiver has unresolved shared libraries", receiver["run"])
+        self.assertIn("ldd failed for moq_ingest_receiver", receiver["run"])
 
     def test_workflow_has_no_registry_credentials_or_writes(self):
         self.assertNotIn("docker/login-action", self.text)

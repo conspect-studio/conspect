@@ -2,8 +2,8 @@ name: Android MoQ probe
 
 # Verification only (#1070): app MoQ player and publisher against the pinned engine interop probe.
 # Opt-in per PR via android-moq-probe. Emulator evidence only; not physical-device, cellular, account or production proof.
-# Source build inherits floating Debian apt package revisions (cold FFmpeg core compile ~164s with cached prerequisites).
-# Its FFmpeg/libsrt sources and base builder image are pinned; this artifact is not claimed byte-identical to the GHCR image.
+# FFmpeg/libsrt sources and the Debian source-stage base are pinned. Builder uses floating debian:trixie and apt package revisions; cold FFmpeg core compile took ~164s with cached prerequisites.
+# The output is not claimed byte-identical to a GHCR image.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -60,7 +60,7 @@ jobs:
           cid="$(docker create android-moq-ffmpeg-prefix:9.0.2-srt1.5.7-r2-lgpl /nonexistent)"
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           sudo mkdir -p "$(dirname "$FFMPEG_PREFIX")"
-          docker cp "$cid:$FFMPEG_PREFIX" "$FFMPEG_PREFIX"
+          sudo docker cp "$cid:$FFMPEG_PREFIX" "$FFMPEG_PREFIX"
           docker rm "$cid" >/dev/null
           trap - EXIT
           test -f "$FFMPEG_PREFIX/lib/pkgconfig/libavcodec.pc"
@@ -94,7 +94,7 @@ jobs:
           python3 -m unittest discover -s scripts -p 'test_gradle_retry.py' -v
           python3 -m unittest discover -s scripts -p 'test_moq_workflow_isolation.py' -v
           python3 -B scripts/check_android_resources.py app/src
-      # The APKs first (~3 min): build mistakes show before the Rust builds. Image acquisition happened before any checkout.
+      # The APKs first (~3 min): build mistakes show before the Rust builds. Source FFmpeg build happened before PR checkout.
       - name: enable KVM on this ephemeral runner
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -144,7 +144,18 @@ jobs:
           PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig" \
             cargo build --locked --release -p multiview-cli --features moq-output --example moq_ingest_receiver
           test -x target/release/examples/moq_ingest_receiver
-          if LD_LIBRARY_PATH="$FFMPEG_PREFIX/lib" ldd target/release/examples/moq_ingest_receiver | grep 'not found'; then exit 1; fi
+          ldd_output="$(LD_LIBRARY_PATH="$FFMPEG_PREFIX/lib" ldd target/release/examples/moq_ingest_receiver)" || {
+            echo "::error::ldd failed for moq_ingest_receiver"; exit 1;
+          }
+          printf '%s\n' "$ldd_output"
+          if printf '%s\n' "$ldd_output" | grep -F 'not found'; then
+            echo "::error::receiver has unresolved shared libraries"; exit 1
+          fi
+          expected_avcodec="$FFMPEG_PREFIX/lib/libavcodec.so.63"
+          resolved_avcodec="$(printf '%s\n' "$ldd_output" | awk '$1 == "libavcodec.so.63" { print $3 }')"
+          if [ "$(realpath -- "$resolved_avcodec")" != "$(realpath -- "$expected_avcodec")" ]; then
+            echo "::error::receiver did not resolve libavcodec from $FFMPEG_PREFIX"; exit 1
+          fi
           echo "MOQ_RECEIVER_LD_LIBRARY_PATH=$FFMPEG_PREFIX/lib" >> "$GITHUB_ENV"
       - name: boot, play and publish
         timeout-minutes: 45
