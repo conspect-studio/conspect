@@ -57,7 +57,7 @@ internal object ConnectedRig {
         val camera = if (intent.camera || intent.iso) cameraId?.let { CameraVideoSource(context, it) } else null
         val mic = if (intent.mic) MicAudioSource(context) else null
         LiveRig(camera, mic, cfg, { v, a, asc, key, onView, spec ->
-            MoqPublisher(leases, destination.tls, wantVideo = v, wantAudio = a, videoHint = cfg.width to cfg.height, videoFormat = spec.format, videoConfig = spec.videoConfig,
+            MoqPublisher(leases, destination.tls, wantVideo = v, wantAudio = a, videoHint = spec.videoHint, videoFormat = spec.format, videoConfig = spec.videoConfig,
                 audioConfig = asc, quality = null, requestKeyframe = key, applyQuality = {}, onView = onView)
         }, changed, renewSession = destination.renew?.let { renew -> { done ->
             // Network calls: on their own thread, never the rig's.

@@ -352,7 +352,7 @@ class MoqProbeInstrumentedTest {
         val views = ConcurrentLinkedQueue<String>()
         val live = AtomicBoolean(false)
         publisher = MoqPublisher(FixedLeases(listOf("$base?probe-publish=1"), "android-probe"), tls,
-            wantVideo = true, wantAudio = true, videoHint = 640 to 360, audioConfig = { audio.asc }, quality = null,
+            wantVideo = true, wantAudio = true, videoHint = { 640 to 360 }, audioConfig = { audio.asc }, quality = null,
             requestKeyframe = video::requestKeyframe, applyQuality = {}, stage = { report("moq_publish_stage", it) }, onView = { v ->
                 views += v.leg.toString(); live.set(v.leg is LegState.Live)
             })

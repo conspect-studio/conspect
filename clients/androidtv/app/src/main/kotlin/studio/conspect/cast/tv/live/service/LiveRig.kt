@@ -20,6 +20,7 @@ import studio.conspect.cast.tv.live.session.PersonReason
 import studio.conspect.cast.tv.live.session.RenewOutcome
 import studio.conspect.cast.tv.live.session.SupEffect
 import studio.conspect.cast.tv.live.session.SupEvent
+import studio.conspect.cast.tv.live.session.VideoFormat
 import studio.conspect.cast.tv.live.session.VideoStep
 
 /** A picture source the rig drives (the camera adapter, or a synthetic pattern in tests). */
@@ -195,7 +196,8 @@ internal class LiveRig(
     private val thread = HandlerThread("live-rig").apply { start() }
     /** Fault boundary: a throw in one rig step drops that step (logged); the rig thread and every source keep running. */
     private val h: Handler = studio.conspect.cast.tv.live.media.GuardedHandler(thread.looper, "rig")
-    private var publisher: MoqPublisher? = null
+    @Volatile private var publisher: MoqPublisher? = null
+    private var avc1Pin: LiveVideoConfig? = null // rig thread; never changes within one publisher
     /** The live video encoder going out; during a size step a second one is fed beside it ([swap]). */
     private val venc: LiveVideoEncoder? get() = swap.current
     private val swap = studio.conspect.cast.tv.live.media.EncoderSwap<LiveVideoEncoder>(
@@ -279,12 +281,16 @@ internal class LiveRig(
     }.let {}
 
     private fun startPublisher(wantVideo: Boolean, wantAudio: Boolean) {
-        val spec = PublishSpec(encoding?.format ?: studio.conspect.cast.tv.live.session.VideoFormat.AVC3) { venc?.avcC }
+        val format = encoding?.format ?: VideoFormat.AVC3
+        avc1Pin = if (wantVideo && format == VideoFormat.AVC1) requestedConfig(step) else null
+        val spec = PublishSpec(format, { venc?.avc1 }, { venc?.cfg?.let { it.width to it.height } })
         publisher = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }, { v ->
             val was = view
             view = v
             h.post { legChanged(LegId.PUBLISH, v.leg) }
-            if (was?.sending != v.sending || was?.otherDevice != v.otherDevice) onChanged()
+            if (was?.sending != v.sending || was?.otherDevice != v.otherDevice ||
+                was?.videoConfigBlocked != v.videoConfigBlocked
+            ) onChanged()
         }, spec).also { it.rotate(sentRotation); it.start() }
     }
 
@@ -399,9 +405,10 @@ internal class LiveRig(
         return LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, v.domain)) }, { u: EncodedUnit ->
             val e = self ?: return@LiveVideoEncoder
             swap.output(e, u.ptsUs, u.key) {
-                publisher?.video(u); lastVideoMs = nowMs()
-                // Pictures flow again: a camera failure from before is over (one state for the screen: lead, font 2.0).
-                if (failure?.startsWith("Camera") == true) failure = null
+                if (publisher?.video(u) == true) {
+                    lastVideoMs = nowMs()
+                    if (failure?.startsWith("Camera") == true) failure = null
+                }
             }
         }, onError = { e -> h.post {
             val enc = self
@@ -427,7 +434,9 @@ internal class LiveRig(
         val i = lastIntent ?: return MediaFlow.Stopped(null, null)
         val now = nowMs()
         // Only what should go out now: a heat step to audio only, or a supervisor step without video, is no stop.
-        val camera = MediaFlow.reason(liveVideoWanted(), lastVideoMs, now,
+        val camera = if (liveVideoWanted() && publisher?.videoConfigBlocked == true)
+            "camera format changed; stop and start live to send the picture again"
+        else MediaFlow.reason(liveVideoWanted(), lastVideoMs, now,
             failure?.takeIf { it.startsWith("Camera") } ?: "no picture from the camera")
         val mic = MediaFlow.reason(running && i.mic && audio != null && encoding?.audio != false, lastAudioMs, now,
             failure?.takeIf { it.startsWith("Microphone") } ?: "no sound from the microphone")
@@ -436,6 +445,7 @@ internal class LiveRig(
 
     /** The last camera or mic failure, in plain words ([SourceFailure]). Cleared when media is sent. */
     @Volatile override var failure: String? = null
+        get() = if (publisher?.videoConfigBlocked == true && liveVideoWanted()) "Camera format changed; restart live for video" else field
         private set
 
     private fun videoFailed(e: Exception) {
@@ -672,7 +682,7 @@ internal class LiveRig(
             cur == null || !cameraOn -> startVideo()
             cur.cfg.width == c.width && cur.cfg.height == c.height && cur.cfg.fps == c.fps -> {
                 cur.setBitrate(c.bitrateBps)
-                android.util.Log.i("LiveRig", "step ${step} bitrate ${c.bitrateBps} in place")
+                android.util.Log.i("LiveRig", "step $step bitrate ${c.bitrateBps} in place at ${c.width}x${c.height}")
             }
             encoderInstances(c) < 2 -> breakThenMake(cur.cfg, c)
             else -> handOver(cur, c)
@@ -738,7 +748,9 @@ internal class LiveRig(
         made.requestKeyframe()
     }
 
-    private fun configFor(s: DeviceStep): LiveVideoConfig = supervisedConfig(deviceConfig(cfg, s))
+    private fun configFor(s: DeviceStep): LiveVideoConfig = pinnedConfig(avc1Pin, requestedConfig(s))
+
+    private fun requestedConfig(s: DeviceStep): LiveVideoConfig = supervisedConfig(deviceConfig(cfg, s))
 
     /** The device step and the supervisor's step: the smaller of the two wins; the frame rate is never lowered. */
     private fun supervisedConfig(c: LiveVideoConfig): LiveVideoConfig {
@@ -755,6 +767,10 @@ internal class LiveRig(
     }
 
     internal companion object {
+        /** Change only the bitrate of a pinned AVC1 track; the device can still pause video completely. */
+        fun pinnedConfig(pin: LiveVideoConfig?, target: LiveVideoConfig): LiveVideoConfig =
+            pin?.copy(bitrateBps = target.bitrateBps) ?: target
+
         /** The smallest picture any step sends: 320x180 (or 180x320 held upright), at the full rate. */
         const val LOWEST_SHORT = 180
         /** A size step's overlap: the new encoder's first keyframe is due within one GOP (1 s) at most. */
@@ -838,8 +854,9 @@ internal class LiveRig(
     }
 }
 
-/** How the publisher packages video ([format]) and where the AVC1 avcC comes from ([videoConfig]). */
-internal class PublishSpec(val format: studio.conspect.cast.tv.live.session.VideoFormat, val videoConfig: () -> ByteArray?)
+/** How the publisher packages video, with metadata from the encoder, not the rig's top size. */
+internal class PublishSpec(val format: VideoFormat, val videoConfig: () -> studio.conspect.cast.tv.live.media.Avc1Config?,
+    val videoHint: () -> Pair<Int, Int>?)
 
 /** A source failure as the person reads it (lead, design gate 2: a start that fails says what failed). Pure. */
 internal object SourceFailure {
