@@ -268,10 +268,10 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.gradle/caches
+            ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
-          key: gradle-androidtv-${{ hashFiles('clients/androidtv/**/*.gradle.kts', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: gradle-androidtv-
+          key: gradle-androidtv-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('clients/androidtv/**/*.gradle*', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-androidtv-deps-v1-${{ runner.os }}-${{ runner.arch }}-
       # Run 51932433779: Maven Central answered 429 before anything was tested. Retried only when a repository answered
       # 429 or 5xx (3 attempts, 30 s and 90 s apart); a compile error or any other failure fails on the first attempt.
       # (Not a separate `dependencies` step: that task exits 0 with an unresolved dependency, so it cannot see a 429.)
