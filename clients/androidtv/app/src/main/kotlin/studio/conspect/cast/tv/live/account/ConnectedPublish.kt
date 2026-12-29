@@ -39,6 +39,10 @@ internal class ConnectedPublish(
     /** First connect: the same as a renewal, for the user's Go live. */
     fun open(): Pair<RenewOutcome, PersonReason?> = renew()
 
+    // OK with a person reason is a refusal, not a new session. A previous leg may still have a token.
+    fun canEnterLive(outcome: RenewOutcome, person: PersonReason?): Boolean =
+        outcome == RenewOutcome.OK && person == null && session != null
+
     fun renew(): Pair<RenewOutcome, PersonReason?> {
         val token = when (val a = access()) {
             is AccessResult.Token -> a.value

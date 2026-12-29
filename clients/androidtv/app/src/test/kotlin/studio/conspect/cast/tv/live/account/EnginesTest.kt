@@ -77,6 +77,31 @@ class EnginesTest {
         assertEquals("ces1.TOKEN", s.token)
     }
 
+    @Test fun grantRevokeRequiresAnAcknowledgedDelete() {
+        var status = 204
+        var calls = 0
+        val http = object : EngineHttp {
+            override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse {
+                calls++
+                assertEquals("DELETE", method)
+                assertEquals("https://api.example.net/v0/engines/engine%2Fid/grants/grant%20id", url)
+                assertEquals("account-access", bearer)
+                assertNull(body)
+                return EngineResponse(status, null, "/problems/not-found".takeIf { status == 404 })
+            }
+        }
+        val api = AccountApi(http, "https://api.example.net/v0")
+        fun revoke() = api.revokeGrant("account-access", "engine/id", "grant id")
+        revoke()
+        revoke() // The server also returns 204 for an already-revoked grant.
+        for (refused in listOf(200, 401, 403, 404, 503)) {
+            status = refused
+            val e = assertThrows(AccountRefused::class.java) { revoke() }
+            assertEquals(refused, e.status)
+        }
+        assertEquals(7, calls)
+    }
+
     @Test fun refusalsAreTyped() {
         val http = object : EngineHttp {
             override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String) =

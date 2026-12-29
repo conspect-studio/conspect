@@ -49,6 +49,19 @@ class ConnectedPublishTest {
             publish(http(EngineResponse(410, null, "https://conspect.studio/problems/member-removed"))).renew())
     }
 
+    @Test fun memberRemovalNeverOpensLiveEvenWithAnEarlierSession() {
+        val refusal = EngineResponse(410, null, "https://conspect.studio/problems/member-removed")
+        val p = publish(http(refusal, EngineResponse(201, grant, null), EngineResponse(201, session, null), refusal))
+        fun enter(): Boolean {
+            val (outcome, person) = p.open()
+            return p.canEnterLive(outcome, person)
+        }
+        assertTrue(!enter())
+        assertNull(p.engineBaseUrl)
+        assertTrue(enter())
+        assertTrue(!enter())
+    }
+
     @Test fun aFailedRenewalKeepsTheOldSession() {
         val p = publish(http(EngineResponse(201, grant, null), EngineResponse(201, session, null), EngineResponse(503, null, null)))
         p.open()
