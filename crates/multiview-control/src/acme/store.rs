@@ -14,90 +14,29 @@
 //!   `publish_txt`, the handle after it, the entry removed after `remove_txt`.
 //! * `secrets/<NAME>`: host-written credentials (`multiview tls set-credential`).
 
-use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::dns::TxtHandle;
 use super::AcmeError;
+use crate::private_files;
 
 /// Most entries the pending-TXT ledger holds.
 pub const MAX_LEDGER_ENTRIES: usize = 64;
-/// Largest state file read (account, certificate bundle, metadata, ledger).
-const READ_CAP: u64 = 1024 * 1024;
 
 /// Ensure `path` is an owner-private 0700 directory (created if missing).
 ///
 /// # Errors
 /// [`AcmeError::Storage`] on `..`, a symlink, a foreign owner or wider mode.
 pub fn private_dir(path: &Path) -> Result<(), AcmeError> {
-    use rustix::fs::{FileType, Mode, OFlags};
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(AcmeError::Storage);
-    }
-    crate::web_capture_startup::reject_symlink(path).map_err(|_| AcmeError::Storage)?;
-    create_missing_private(path)?;
-    crate::web_capture_startup::reject_symlink(path).map_err(|_| AcmeError::Storage)?;
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| AcmeError::Storage)?;
-    let stat = rustix::fs::fstat(&fd).map_err(|_| AcmeError::Storage)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
-        || stat.st_uid != rustix::process::geteuid().as_raw()
-        || stat.st_mode & 0o777 != 0o700
-    {
-        return Err(AcmeError::Storage);
-    }
-    Ok(())
-}
-
-/// Create every missing component of `path`, root first, each one 0700 by an
-/// explicit `fchmod` (never trusting the process umask) and owned by the
-/// effective user. Existing ancestors are left exactly as they are.
-fn create_missing_private(path: &Path) -> Result<(), AcmeError> {
-    use rustix::fs::{Mode, OFlags};
-    let mut missing: Vec<&Path> = path
-        .ancestors()
-        .take_while(|p| std::fs::symlink_metadata(p).is_err())
-        .collect();
-    missing.reverse();
-    for dir in missing {
-        match rustix::fs::mkdir(dir, Mode::from_raw_mode(0o700)) {
-            Ok(()) => {}
-            // Created concurrently: the leaf check in `private_dir` judges it.
-            Err(rustix::io::Errno::EXIST) => continue,
-            Err(_) => return Err(AcmeError::Storage),
-        }
-        let fd = rustix::fs::open(
-            dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| AcmeError::Storage)?;
-        let stat = rustix::fs::fstat(&fd).map_err(|_| AcmeError::Storage)?;
-        if stat.st_uid != rustix::process::geteuid().as_raw() {
-            return Err(AcmeError::Storage);
-        }
-        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|_| AcmeError::Storage)?;
-    }
-    Ok(())
+    private_files::private_dir(path).map_err(|_| AcmeError::Storage)
 }
 
 fn plain_name(name: &str) -> Result<(), AcmeError> {
-    if name.is_empty()
-        || name.starts_with('.')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return Err(AcmeError::Storage);
-    }
-    Ok(())
+    private_files::plain_name(name).map_err(|_| AcmeError::Storage)
 }
 
 /// Atomically write `data` to `dir/name` with mode 0600.
@@ -105,20 +44,7 @@ fn plain_name(name: &str) -> Result<(), AcmeError> {
 /// # Errors
 /// [`AcmeError::Storage`] on any I/O or permission failure.
 pub fn write_private(dir: &Path, name: &str, data: &[u8]) -> Result<(), AcmeError> {
-    use std::os::unix::fs::PermissionsExt;
-    plain_name(name)?;
-    private_dir(dir)?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| AcmeError::Storage)?;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|_| AcmeError::Storage)?;
-    temp.write_all(data).map_err(|_| AcmeError::Storage)?;
-    temp.as_file().sync_all().map_err(|_| AcmeError::Storage)?;
-    temp.persist(dir.join(name))
-        .map_err(|_| AcmeError::Storage)?;
-    std::fs::File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|_| AcmeError::Storage)
+    private_files::write_private(dir, name, data).map_err(|_| AcmeError::Storage)
 }
 
 /// Read `dir/name` if it exists: a regular 0600 file owned by the effective
@@ -127,9 +53,7 @@ pub fn write_private(dir: &Path, name: &str, data: &[u8]) -> Result<(), AcmeErro
 /// # Errors
 /// [`AcmeError::Storage`] when the file is insecure or unreadable.
 pub fn read_private(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, AcmeError> {
-    plain_name(name)?;
-    private_dir(dir)?;
-    read_owner_file(&dir.join(name))
+    private_files::read_private(dir, name).map_err(|_| AcmeError::Storage)
 }
 
 /// Open a 0600, euid-owned, regular non-symlink file. `Ok(None)` if absent.
@@ -137,32 +61,7 @@ pub fn read_private(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, AcmeError
 /// # Errors
 /// [`AcmeError::Storage`] when the file is insecure, too large or unreadable.
 pub fn read_owner_file(path: &Path) -> Result<Option<Vec<u8>>, AcmeError> {
-    use rustix::fs::{FileType, Mode, OFlags};
-    let fd = match rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(_) => return Err(AcmeError::Storage),
-    };
-    let stat = rustix::fs::fstat(&fd).map_err(|_| AcmeError::Storage)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_uid != rustix::process::geteuid().as_raw()
-        || stat.st_mode & 0o777 != 0o600
-    {
-        return Err(AcmeError::Storage);
-    }
-    let mut data = Vec::new();
-    std::fs::File::from(fd)
-        .take(READ_CAP + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| AcmeError::Storage)?;
-    if u64::try_from(data.len()).unwrap_or(u64::MAX) > READ_CAP {
-        return Err(AcmeError::Storage);
-    }
-    Ok(Some(data))
+    private_files::read_owner_file(path).map_err(|_| AcmeError::Storage)
 }
 
 /// Most `.bad-*` copies kept per file by [`keep_aside`]; older ones are removed.

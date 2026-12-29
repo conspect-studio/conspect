@@ -109,6 +109,14 @@ pub trait WhepOutputProvider: Send + Sync {
 
     /// The number of live WHEP output-viewer sessions (descriptor/isolation tests).
     fn active_sessions(&self) -> usize;
+
+    /// Whether viewer `session_id` is still live on `output_id` (not released
+    /// or reaped). The account-session sweep uses it to notice a leg that died
+    /// on its own. The default `true` (a provider that cannot tell) never
+    /// drops a leg.
+    fn is_live(&self, _output_id: &str, _session_id: &str) -> bool {
+        true
+    }
 }
 
 /// The default WHEP output provider used when the binary wires no serve transport

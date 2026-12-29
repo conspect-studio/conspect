@@ -913,6 +913,11 @@ The gate:
 | Layout | the canvas exists (each cell holds or slates on its own), **and** for a layout not active yet, at least one composed frame exists |
 | Program, Clean | always |
 
+A routed picture must also be on time at the gate: of the last tick (at the halved cadence, of the last
+two). An aux thread that needs more than one tick per pass publishes late pictures. Such a feed is late, not
+absent: a picture up to 15 ticks old (`TAKE_FRESH_LAG_TICKS`) counts too, if it is of a tick since the take
+began (#745). The last picture of a thread that stopped never counts. Preview takes only pictures on time.
+
 If the feed is not ready, the take is held, and the output keeps its current feed. A take still not
 ready after `TAKE_PRIME_DEADLINE_TICKS` (50) is refused with `feed-not-fresh`. The output never shows
 a stale, held or slate picture from a feed that was not ready, and never black. A take to an
@@ -1608,9 +1613,14 @@ The plan shows the arithmetic. A refused take returns 409 `capacity` with
 - Program is composed on the clock task, before the aux thread is even woken (`after_compose`).
 - The aux thread runs at lower OS priority.
 - On the GPU, aux work is submitted only after Program's tick has been submitted.
-- If the aux thread falls behind, its ticks are dropped at the capacity-4 channel, and aux picture buses
-  hold last-good on their picture bus (counted as `routing.dropped_ticks`). After 60 consecutive held
+- If the aux thread falls behind, it composes the newest waiting tick and skips the older ones, and ticks
+  are dropped at a full capacity-4 channel (both counted as `routing.dropped_ticks`). Aux picture buses
+  hold last-good on their picture bus. While a layout reads its own history, the thread takes every tick
+  in order. After 60 consecutive held
   ticks the alarm `routing.degraded` is raised (§4.2 step 3).
+- A feed that only lingering encoders read is not composed. Its encoder stays open on its last picture, and
+  a take that adopts it composes it again (+0 encoders, one pass later). A layout with history goes on, and so does
+  the picture bridge of a passthrough output, which has no fresh gate (#745).
 - If Program's own lateness p99 over a 10 s window exceeds 50 % of the tick, the aux thread halves
   its cadence (composes every second tick; picture buses hold) until the window recovers. It never
   touches Program.

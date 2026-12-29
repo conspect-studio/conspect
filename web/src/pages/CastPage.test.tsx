@@ -353,6 +353,40 @@ describe('CastPage — from the engine', () => {
     expect(receiver).toBeChecked();
   });
 
+  it.each([
+    ['refused-feed-not-fresh', 409, 'The source has no picture: check it', /The source has no picture yet\. Try again in a few seconds\./],
+    ['cast-no-public-base', 409, 'set control.cast_media_base', /no public https address/],
+    ['cast-feed-changed', 409, 'changed', /changed to another feed/],
+    ['cast-capacity', 409, 'Every cast output is in use: add one', /Every cast output is in use/],
+    ['cast-capacity', 409, 'This display plays 1280x720 at most, and every cast output of that size is in use', /This display plays 1280x720 at most/],
+    ['cast-unavailable', 409, 'This display requires a Cast output at 1280x720 or below', /no usable cast output of that size/],
+    ['cast-unavailable', 409, 'the cast directory is not writable', /no usable cast output\. the cast directory is not writable/],
+    ['conflict', 409, 'The receiver already has an engine session', /The receiver already has an engine session/],
+    ['validation', 422, 'address "tv" did not resolve', /address "tv" did not resolve/],
+    ['too-many-requests', 429, 'too many takes', /Too many cast requests/],
+  ])('shows why a start was refused: %s (%i, %s)', async (reason, status, detail, sentence) => {
+    const user = userEvent.setup();
+    server.use(http.post(`${BASE}/api/v1/cast/sessions`, () =>
+      HttpResponse.json({ type: `/problems/${reason}`, title: 'Cast refused', status, detail }, { status })));
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Start a cast' }));
+    await user.click(await screen.findByRole('checkbox', { name: 'Living Room' }));
+    await user.click(screen.getByRole('button', { name: /^Cast Program to 1 display/ }));
+    const failure = await screen.findByText(/^Living Room: /);
+    expect(failure).toHaveTextContent(sentence);
+    expect(failure).not.toHaveTextContent('Cast refused');
+  });
+
+  it('says that the server was not reached when the start request fails', async () => {
+    const user = userEvent.setup();
+    server.use(http.post(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.error()));
+    renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Start a cast' }));
+    await user.click(await screen.findByRole('checkbox', { name: 'Living Room' }));
+    await user.click(screen.getByRole('button', { name: /^Cast Program to 1 display/ }));
+    expect(await screen.findByText(/Living Room: Could not reach the server/)).toBeInTheDocument();
+  });
+
   it('adds a display by address', async () => {
     const user = userEvent.setup();
     renderWithProviders(<MemoryRouter><CastPage /></MemoryRouter>);

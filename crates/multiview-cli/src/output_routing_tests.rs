@@ -450,7 +450,7 @@ fn dispatcher_following(outputs: usize, follows: &[(usize, usize)]) -> Rendition
 
 fn router(
     outputs: usize,
-    max: usize,
+    _max: usize,
     open: OpenFn,
 ) -> (OutputRouter, OutputRoutingHandle, AuxWiring) {
     let wiring = || AuxWiring {
@@ -484,8 +484,6 @@ fn router(
             gop: 5,
             base_keys: vec![0; outputs],
             base_force: vec![Arc::new(AtomicU64::new(NO_FORCE))],
-            max_encoders: max,
-            max_per_principal: DEFAULT_MAX_PER_PRINCIPAL,
             has_preview: false,
             formats: Vec::new(),
             max_aux_canvases: DEFAULT_MAX_AUX_CANVASES,
@@ -540,7 +538,11 @@ fn take(op: &str, output: usize, bus: PictureBus) -> OutputTake {
 
 #[test]
 fn no_take_means_no_aux_activity_and_no_outcomes() {
-    let (mut r, h, aux) = router(2, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, h, aux) = router(
+        2,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let mut d = dispatcher(2);
     for t in 0..10 {
         r.on_tick(t, MediaTime::from_nanos(0), &mut d, &mut NoDelivery)
@@ -556,7 +558,11 @@ fn no_take_means_no_aux_activity_and_no_outcomes() {
 
 #[test]
 fn unroutable_and_unfresh_takes_are_refused_and_the_mailbox_bounds_floods() {
-    let (mut r, h, aux) = router(2, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, h, aux) = router(
+        2,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let outcomes = h.outcomes().unwrap();
     let mut d = dispatcher(2);
     h.try_take(take("bad", 9, PictureBus::Program)).unwrap();
@@ -884,6 +890,7 @@ struct Harness {
     aux_publishes: bool,
     encoded: Arc<AtomicUsize>,
     store2: Arc<TileStore<Nv12Image>>,
+    store3: Arc<TileStore<Nv12Image>>,
     base_force: Arc<AtomicU64>,
     live: bool,
     max_router: std::time::Duration,
@@ -943,7 +950,7 @@ fn harness_full(
 #[allow(clippy::too_many_arguments)] // One test-harness constructor.
 fn harness_inner(
     outputs: usize,
-    max: usize,
+    _max: usize,
     open: Option<OpenFn>,
     has_preview: bool,
     pass: Option<PassHooks>,
@@ -954,8 +961,10 @@ fn harness_inner(
     let live_reset = vec![reformat.is_some(); outputs];
     let store = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
     let store2 = Arc::new(TileStore::<Nv12Image>::with_defaults("cam2"));
+    let store3 = Arc::new(TileStore::<Nv12Image>::with_defaults("cam3"));
     let lookup = Arc::clone(&store);
     let lookup2 = Arc::clone(&store2);
+    let lookup3 = Arc::clone(&store3);
     let base_force = Arc::new(AtomicU64::new(NO_FORCE));
     let failed = Arc::new(AtomicBool::new(false));
     let encoded = Arc::new(AtomicUsize::new(0));
@@ -986,8 +995,6 @@ fn harness_inner(
             } else {
                 vec![Arc::clone(&base_force), Arc::clone(&base_force)]
             },
-            max_encoders: max,
-            max_per_principal: DEFAULT_MAX_PER_PRINCIPAL,
             has_preview,
             formats: Vec::new(),
             max_aux_canvases: DEFAULT_MAX_AUX_CANVASES,
@@ -1007,6 +1014,7 @@ fn harness_inner(
             stores: Arc::new(move |id: &str| match id {
                 "cam" => Some(Arc::clone(&lookup)),
                 "cam2" => Some(Arc::clone(&lookup2)),
+                "cam3" => Some(Arc::clone(&lookup3)),
                 _ => None,
             }),
             preview_selection: None,
@@ -1026,6 +1034,7 @@ fn harness_inner(
         d: dispatcher(outputs),
         rec: Rec::default(),
         store,
+        store3,
         failed,
         outcomes,
         aux_publishes: true,
@@ -1106,13 +1115,17 @@ impl Harness {
             }
         }
         let frame = Nv12Image::solid(16, 16, 16, 128, 128, CanvasColor::default().output_tag());
-        for store in [&self.store, &self.store2] {
+        for store in [&self.store, &self.store2, &self.store3] {
             if self.live {
                 store.publish(frame.clone().unwrap(), pts(t));
             }
         }
         if self.aux_publishes {
-            for bus in [src(), PictureBus::Source("cam2".to_owned())] {
+            for bus in [
+                src(),
+                PictureBus::Source("cam2".to_owned()),
+                PictureBus::Source("cam3".to_owned()),
+            ] {
                 if let Some(slot) = self.r.slot(&bus) {
                     slot.latest
                         .store(Some(Arc::new(crate::routing_aux::AuxFrame {
@@ -1299,7 +1312,7 @@ fn a_follower_without_an_encoder_never_touches_its_parent() {
         if settings == 1 {
             counting.fetch_add(1, Ordering::Relaxed);
             if refusing.load(Ordering::Relaxed) {
-                return Err("no encoder".to_owned());
+                return Err(OpenError::Failed("no encoder".to_owned()));
             }
         }
         let e: Box<dyn LiveEncoder> = Box::new(FakeEnc {
@@ -1446,7 +1459,7 @@ fn a_hung_follower_open_never_delays_its_parent() {
     let open: OpenFn = Box::new(move |settings| {
         if settings == 1 {
             let _ = wait.lock().unwrap().recv(); // the follower's open hangs
-            return Err("unreachable".to_owned());
+            return Err(OpenError::Failed("unreachable".to_owned()));
         }
         let e: Box<dyn LiveEncoder> = Box::new(FakeEnc {
             forced: false,
@@ -1670,7 +1683,7 @@ fn a_wedged_open_never_delays_program_and_is_refused_at_its_deadline() {
     let wait = Mutex::new(wait);
     let open: OpenFn = Box::new(move |_| {
         let _ = wait.lock().unwrap().recv(); // never returns while the test runs
-        Err("unreachable".to_owned())
+        Err(OpenError::Failed("unreachable".to_owned()))
     });
     let mut x = harness(2, 6, Some(open));
     x.tick(0);
@@ -1704,7 +1717,10 @@ fn a_wedged_open_never_delays_program_and_is_refused_at_its_deadline() {
 
 #[test]
 fn two_takes_against_the_last_free_slot_admit_one() {
+    // The old last-slot count is gone (ADR-0122). A full open queue
+    // refuses both takes and opens nothing.
     let mut x = harness(3, 1, None);
+    x.r.fill_open_queue_for_test();
     x.tick(0);
     x.h.try_take(take("a", 1, src())).unwrap();
     x.tick(1);
@@ -1716,15 +1732,10 @@ fn two_takes_against_the_last_free_slot_admit_one() {
         x.tick(t);
         got.extend(x.outcomes.try_iter().map(|o| (o.operation_id, o.outcome)));
     }
-    assert!(
-        got.contains(&("a".to_owned(), TakeResult::Applied)),
-        "{got:?}"
-    );
-    assert!(
-        got.contains(&("b".to_owned(), TakeResult::Refused(RefuseReason::Capacity))),
-        "{got:?}"
-    );
-    assert_eq!(x.d.video_key_count(), 2, "exactly one encoder opened");
+    let refused = TakeResult::Refused(RefuseReason::Capacity);
+    assert!(got.contains(&("a".to_owned(), refused)), "{got:?}");
+    assert!(got.contains(&("b".to_owned(), refused)), "{got:?}");
+    assert_eq!(x.d.video_key_count(), 1, "a full queue opened nothing");
 }
 
 #[test]
@@ -1946,6 +1957,107 @@ fn a_flapping_source_never_gets_a_take_while_not_fresh() {
         2,
         "one encoder for the bus, re-used (+0)"
     );
+}
+
+/// A source whose open blocks until `open`; counts its video starts and stops.
+#[derive(Default)]
+struct SlowRail {
+    open: AtomicBool,
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+}
+
+impl multiview_engine::RailDriver<Nv12Image> for SlowRail {
+    fn store(&self, _: &str) -> Option<Arc<TileStore<Nv12Image>>> {
+        None
+    }
+    fn transition(
+        &self,
+        _: &str,
+        from: multiview_engine::Rails,
+        to: multiview_engine::Rails,
+        _: Option<multiview_engine::RequestedSize>,
+    ) -> Result<multiview_engine::Rails, multiview_engine::RailFailure> {
+        if to.video && !from.video {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            let end = Instant::now() + std::time::Duration::from_secs(10);
+            while !self.open.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        } else if from.video && !to.video {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(to)
+    }
+    fn resolve(&self, _: &str, asked: multiview_engine::Rails) -> multiview_engine::Rails {
+        asked
+    }
+    fn progress(&self, _: &str, _: multiview_engine::Rails) -> u64 {
+        0
+    }
+}
+
+/// #745: a refused take releases the routed feed and its demand on the source,
+/// but the source keeps opening for its close-after time. So a source that
+/// needs 120 ticks (4 s at 29.97 fps) for its first picture, more than two
+/// prime deadlines, starts once and a re-issued take of it applies.
+#[test]
+fn a_slow_source_keeps_opening_across_refused_takes() {
+    let rail = Arc::new(SlowRail::default());
+    let driver: Arc<dyn multiview_engine::RailDriver<Nv12Image>> = Arc::<SlowRail>::clone(&rail);
+    let manager = multiview_engine::DemandManager::new(
+        multiview_engine::SourceRegistry::new(),
+        driver,
+        multiview_engine::DemandConfig::default(),
+    );
+    manager.start();
+    let wanted = |want: bool| {
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        while manager.status("cam").wanted.video != want {
+            assert!(Instant::now() < end, "demand never became {want}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let mut x = harness(2, 6, None);
+    x.r.attach_route_demand(&manager);
+    x.live = false;
+    x.h.try_take(take("cast:0", 1, src())).unwrap();
+    let mut refused = 0;
+    let mut applied = None;
+    let mut taken = true;
+    for t in 0..400_u64 {
+        // The open returns between the first and the second take's refusal,
+        // the first picture comes later still.
+        if t == 70 {
+            rail.open.store(true, Ordering::SeqCst);
+        }
+        x.live = t >= 120;
+        x.tick(t);
+        if std::mem::take(&mut taken) {
+            wanted(true);
+        }
+        for o in x.outcomes.try_iter().collect::<Vec<_>>() {
+            if o.outcome == TakeResult::Applied {
+                applied = Some(t);
+            } else {
+                assert_eq!(o.outcome, TakeResult::Refused(RefuseReason::FeedNotFresh));
+                refused += 1;
+                assert!(x.r.slot(&src()).is_none(), "the feed is released");
+                wanted(false);
+                x.h.try_take(take(&format!("cast:{refused}"), 1, src()))
+                    .unwrap();
+                taken = true;
+            }
+        }
+        if applied.is_some() {
+            break;
+        }
+    }
+    assert_eq!(refused, 2, "two takes ended before the first picture");
+    assert!(applied.is_some_and(|t| t >= 120), "applied at {applied:?}");
+    assert_eq!(rail.starts.load(Ordering::SeqCst), 1, "opened once");
+    assert_eq!(rail.stops.load(Ordering::SeqCst), 0, "never closed");
+    manager.shutdown();
 }
 
 /// A live encoder whose `finish()` blocks until the test releases it (test
@@ -2257,7 +2369,11 @@ fn inject(
 #[test]
 fn closes_beyond_the_reaper_queue_never_leave_a_worker_thread_running() {
     let live = Arc::new(AtomicUsize::new(0));
-    let (mut r, _h, _aux) = router(1, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, _h, _aux) = router(
+        1,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let mut d = dispatcher(1);
     let mut worst = std::time::Duration::ZERO;
     for i in 0..12 {
@@ -2297,7 +2413,11 @@ fn closes_beyond_the_reaper_queue_never_leave_a_worker_thread_running() {
 #[test]
 fn an_undrained_live_worker_drops_its_events_and_never_blocks() {
     let live = Arc::new(AtomicUsize::new(0));
-    let (mut r, h, _aux) = router(1, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, h, _aux) = router(
+        1,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let mut d = dispatcher(1);
     let key = inject(&mut r, &mut d, src(), Counted::boxed(&live, 0));
     let started = Instant::now();
@@ -2345,7 +2465,11 @@ fn an_undrained_live_worker_drops_its_events_and_never_blocks() {
 #[test]
 fn two_hundred_open_close_cycles_reuse_retired_slots() {
     let live = Arc::new(AtomicUsize::new(0));
-    let (mut r, _h, _aux) = router(1, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, _h, _aux) = router(
+        1,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let mut d = dispatcher(1);
     for i in 0..200 {
         let key = inject(&mut r, &mut d, src(), Counted::boxed(&live, 0));
@@ -2394,7 +2518,11 @@ fn two_hundred_open_close_cycles_reuse_retired_slots() {
 #[test]
 fn an_event_whose_generation_and_key_disagree_is_dropped() {
     let live = Arc::new(AtomicUsize::new(0));
-    let (mut r, _h, _aux) = router(1, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, _h, _aux) = router(
+        1,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let mut d = dispatcher(1);
     let first = inject(&mut r, &mut d, src(), Counted::boxed(&live, 0));
     let other = inject(&mut r, &mut d, src(), Counted::boxed(&live, 0));
@@ -2628,7 +2756,10 @@ fn untrusted_ids_are_bounded_and_a_held_key_is_never_re_attributed() {
         x.r.dynamic[0].principal, holder,
         "attribution stays with the holder"
     );
-    assert!(x.r.has_capacity("q"), "the newcomer is not charged");
+    assert!(
+        x.r.has_capacity(),
+        "a second caller is not refused while the open queue has room"
+    );
 }
 
 /// PR #352 review (MEDIUM, media): an audio take on a `routable: false`
@@ -2639,7 +2770,11 @@ fn the_control_adapter_refuses_audio_takes_on_an_unroutable_output() {
     use multiview_control::output_routing::{
         OutputRouting, OutputTakeRequest, PlanRefusal, RoutedAudio, TakeSubmitError,
     };
-    let (mut r, h, _aux) = router(2, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, h, _aux) = router(
+        2,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let h = h.with_outputs(vec![
         RunOutput {
             id: Some("ok".into()),
@@ -2716,7 +2851,11 @@ fn the_control_adapter_refuses_audio_takes_on_an_unroutable_output() {
 #[test]
 fn the_control_adapter_maps_renamed_ids_to_their_own_index() {
     use multiview_control::output_routing::{OutputRouting, OutputTakeRequest, RoutedFeed};
-    let (mut r, h, _aux) = router(3, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, h, _aux) = router(
+        3,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let h = h.with_outputs(vec![
         RunOutput {
             id: None,
@@ -3144,14 +3283,17 @@ fn clean_without_a_switcher_is_refused() {
     );
 }
 
-/// Slice 1 limit fixed: the plan counts a lingering live encoder for the
-/// same (bus, settings) as +0 (the take reuses it), and +1 once it closed.
+/// ADR-0122: the plan admits from the GPU sample, not from a compiled
+/// count. A sample at its ceiling refuses a new picture and still admits
+/// the picture that is already encoded. No sample admits. The physical
+/// worker count is readback only.
 #[test]
 fn a_retiring_codec_still_counts_in_plan_and_live_capacity() {
     use multiview_control::output_routing::{OutputRouting, RoutedFeed};
     use std::sync::atomic::AtomicUsize;
-    let mut x = harness(1, DEFAULT_MAX_ENCODERS, None);
-    let physical = Arc::new(AtomicUsize::new(DEFAULT_MAX_ENCODERS));
+    let _clear = GpuSampleGuard;
+    let mut x = harness(1, 6, None);
+    let physical = Arc::new(AtomicUsize::new(1));
     let h =
         x.h.clone()
             .with_physical_encoders(Arc::clone(&physical))
@@ -3173,23 +3315,21 @@ fn a_retiring_codec_still_counts_in_plan_and_live_capacity() {
     let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
     x.tick(0);
     let cam = RoutedFeed::Source("cam".into());
-    assert!(!adapter.plan("a", &cam).unwrap().fits());
-    assert!(adapter.plan("a", &RoutedFeed::Program).unwrap().fits());
-    assert_eq!(
-        adapter.snapshot().unwrap().sessions_in_use,
-        DEFAULT_MAX_ENCODERS
-    );
-    // No new tick: a reaper can finish between two calls.
-    physical.store(1, std::sync::atomic::Ordering::Release);
+    // No sample: a new encode is admitted, and the open result stands.
     assert!(adapter.plan("a", &cam).unwrap().fits());
+    crate::system_metrics::store_gpu_sample(vec![gpu_at_ceiling()]);
+    let full = adapter.plan("a", &cam).unwrap();
+    assert!(!full.fits(), "every reporting GPU is at its ceiling");
+    assert!(full.encoder_full);
+    assert_eq!(full.sessions_max, Some(1));
+    assert!(adapter.plan("a", &RoutedFeed::Program).unwrap().fits());
+    // No new tick: a reaper can finish between two calls. The count is
+    // readback, not the admit decision.
+    physical.store(1, std::sync::atomic::Ordering::Release);
     x.h.try_take(take("to-src", 0, src())).unwrap();
     let _ = apply(&mut x, 1, "to-src");
-    assert_eq!(
-        adapter.snapshot().unwrap().sessions_in_use,
-        1,
-        "no double billing"
-    );
-    physical.store(DEFAULT_MAX_ENCODERS, std::sync::atomic::Ordering::Release);
+    assert_eq!(adapter.snapshot().unwrap().sessions_in_use, 1);
+    // The live key is shared, so it fits even while the sample is full.
     assert!(
         adapter.plan("a", &cam).unwrap().fits(),
         "the live key still shares"
@@ -3198,6 +3338,154 @@ fn a_retiring_codec_still_counts_in_plan_and_live_capacity() {
         .plan("a", &RoutedFeed::Source("cam2".into()))
         .unwrap()
         .fits());
+    // One GPU with room is enough, even when another is at its ceiling.
+    let mut room = gpu_at_ceiling();
+    room.id = "room".to_owned();
+    room.encoder_sessions = Some(0);
+    room.encoder_session_ceiling = Some(8);
+    crate::system_metrics::store_gpu_sample(vec![gpu_at_ceiling(), room]);
+    assert!(adapter
+        .plan("a", &RoutedFeed::Source("cam2".into()))
+        .unwrap()
+        .fits());
+}
+
+/// A GPU sample whose only encoder session is in use.
+fn gpu_at_ceiling() -> multiview_events::GpuMetrics {
+    multiview_events::GpuMetrics {
+        id: "full".to_owned(),
+        vendor: multiview_events::GpuVendor::Nvidia,
+        name: None,
+        compute_util: 0.0,
+        mem_used_bytes: 0,
+        mem_total_bytes: 0,
+        encoder_util: None,
+        decoder_util: None,
+        encoder_sessions: Some(1),
+        encoder_session_ceiling: Some(1),
+        self_compute_util: None,
+        self_encoder_util: None,
+        self_decoder_util: None,
+        self_mem_used_bytes: None,
+        self_encoder_sessions: None,
+    }
+}
+
+/// Clears the process-wide GPU sample when the test ends, so a later
+/// test still sees "no sample" and admits.
+struct GpuSampleGuard;
+
+impl Drop for GpuSampleGuard {
+    fn drop(&mut self) {
+        crate::system_metrics::store_gpu_sample(Vec::new());
+    }
+}
+
+/// ADR-0122: three different callers each open one encode while the
+/// injected opener allows it. The next open is refused when the opener
+/// says the encoder is full, and that refusal is capacity, not
+/// encoder-not-ready. A caller who already holds an encode is not the
+/// reason a later caller is refused.
+#[test]
+fn three_callers_open_while_the_encoder_has_room_and_the_next_is_refused() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&opens);
+    let open: OpenFn = Box::new(move |_| {
+        let n = counted.fetch_add(1, Ordering::SeqCst);
+        if n >= 3 {
+            return Err(OpenError::GpuFull);
+        }
+        let enc: Box<dyn LiveEncoder> = Box::new(FakeEnc {
+            forced: false,
+            encoded: Arc::new(AtomicUsize::new(0)),
+        });
+        Ok(enc)
+    });
+    // Clean needs the switcher. It is always fresh and takes its own
+    // encoder, unlike Program, which rides the base key.
+    let mut x = harness_with(4, 6, Some(open), true);
+    let callers = ["boot", "cast", "office"];
+    let pictures = [src(), cam2(), PictureBus::Clean];
+    let mut t = 0_u64;
+    for (i, (who, bus)) in callers.iter().zip(pictures).enumerate() {
+        let mut take = take(who, i, bus);
+        take.principal = (*who).to_owned();
+        x.h.try_take(take).unwrap();
+        let mut applied = false;
+        for _ in 0..80 {
+            x.tick(t);
+            t += 1;
+            if x.results().contains(&TakeResult::Applied) {
+                applied = true;
+                break;
+            }
+        }
+        assert!(
+            applied,
+            "{who} did not apply; results {:?} opens {}",
+            x.results(),
+            opens.load(Ordering::SeqCst)
+        );
+    }
+    assert_eq!(opens.load(Ordering::SeqCst), 3, "three distinct encodes");
+    assert_eq!(x.r.dynamic.len(), 3);
+    let mut fourth = take("fourth", 3, PictureBus::Source("cam3".to_owned()));
+    fourth.principal = "fourth".to_owned();
+    x.h.try_take(fourth).unwrap();
+    let mut refused = None;
+    for _ in 0..80 {
+        x.tick(t);
+        t += 1;
+        refused = x
+            .results()
+            .into_iter()
+            .find(|r| *r == TakeResult::Refused(RefuseReason::Capacity));
+        if refused.is_some() {
+            break;
+        }
+    }
+    assert!(
+        refused.is_some(),
+        "a full encoder is capacity, not encoder-not-ready"
+    );
+    assert_eq!(x.r.dynamic.len(), 3, "the refused open added no key");
+}
+
+/// The driver names a full encoder in the open error. Current drivers report
+/// no session ceiling, so that text is the capacity decision (ADR-0122). A
+/// missing codec uses neither string and stays encoder-not-ready.
+#[test]
+fn the_drivers_own_refusal_is_capacity_and_a_missing_codec_is_not() {
+    let memory = "failed to open encoder: Cannot allocate memory";
+    let device = "failed to open encoder: Generic error in an external library";
+    let missing = "failed to open encoder: codec not found";
+    assert_eq!(OpenError::classify(memory), OpenError::GpuFull);
+    assert_eq!(OpenError::classify(device), OpenError::GpuFull);
+    assert!(matches!(OpenError::classify(missing), OpenError::Failed(_)));
+    // The same words through the opener's string boundary.
+    assert_eq!(OpenError::from(memory.to_owned()), OpenError::GpuFull);
+
+    let reason = Arc::new(memory.to_owned());
+    let open: OpenFn = Box::new(move |_| Err(OpenError::classify(&reason)));
+    let mut x = harness(1, 6, Some(open));
+    x.h.try_take(take("cast", 0, src())).unwrap();
+    let mut refused = None;
+    for t in 0..80 {
+        x.tick(t);
+        refused = x
+            .results()
+            .into_iter()
+            .find(|r| *r == TakeResult::Refused(RefuseReason::Capacity));
+        if refused.is_some() {
+            break;
+        }
+    }
+    assert!(
+        refused.is_some(),
+        "the driver's out-of-memory answer is capacity, got {:?}",
+        x.results()
+    );
+    assert!(x.r.dynamic.is_empty(), "the refused open added no key");
 }
 
 #[test]
@@ -3287,6 +3575,11 @@ fn prog(n: u64) -> f32 {
     0.3 * (std::f32::consts::TAU * 440.0 * t).sin()
 }
 
+/// A program that carries `bars` (for a mix-minus return excluding it).
+fn prog_and_bars(n: u64) -> f32 {
+    prog(n) + bars(n)
+}
+
 /// The `bars` source: a stationary 1 kHz tone at 0.5.
 fn bars(n: u64) -> f32 {
     let t = f32::from(u16::try_from(n % 48_000).unwrap()) / 48_000.0;
@@ -3331,6 +3624,9 @@ struct AudioHarness {
     base_force: Arc<AtomicU64>,
     tap: crate::routing_audio::AudioTapCell,
     others: Vec<TakeOutcome>,
+    /// #1070: with a return output, the program block is `prog + bars` and
+    /// return 0 is `prog` alone (bars excluded).
+    with_return: bool,
 }
 
 fn audio_harness(outputs: usize, cadence: Rational, open: OpenFn) -> AudioHarness {
@@ -3346,8 +3642,6 @@ fn audio_harness(outputs: usize, cadence: Rational, open: OpenFn) -> AudioHarnes
             gop: 5,
             base_keys: vec![0; outputs],
             base_force: vec![Arc::clone(&base_force)],
-            max_encoders: 6,
-            max_per_principal: DEFAULT_MAX_PER_PRINCIPAL,
             has_preview: false,
             formats: Vec::new(),
             max_aux_canvases: DEFAULT_MAX_AUX_CANVASES,
@@ -3431,6 +3725,7 @@ fn audio_harness(outputs: usize, cadence: Rational, open: OpenFn) -> AudioHarnes
         base_force,
         tap,
         others: Vec::new(),
+        with_return: false,
     }
 }
 
@@ -3490,7 +3785,11 @@ impl AudioHarness {
         self.r
             .on_tick(t, self.media(t), &mut self.d, &mut self.rec)
             .unwrap();
-        let program = self.block(t, prog);
+        let program = if self.with_return {
+            self.block(t, prog_and_bars)
+        } else {
+            self.block(t, prog)
+        };
         let tone = self.block(t, bars);
         let inputs: Vec<(&str, &AudioBlock)> = if self.bars_live {
             vec![("bars", &tone)]
@@ -3498,7 +3797,10 @@ impl AudioHarness {
             Vec::new()
         };
         let started = Instant::now();
-        self.r.feed_audio(t, &program, &inputs, &mut self.d);
+        let returns = self.returns_of(t);
+        let returns: Vec<&[f32]> = returns.iter().map(Vec::as_slice).collect();
+        self.r
+            .feed_audio(t, &program, &inputs, &returns, &mut self.d);
         self.feed_max = self.feed_max.max(started.elapsed());
         self.r.tap_program_audio(t, &program);
         let packets = self
@@ -3539,6 +3841,15 @@ impl AudioHarness {
             }
         }
         panic!("no outcome for {op} within {max} ticks");
+    }
+
+    /// This tick's mix-minus returns: return 0 is `prog` (bars excluded).
+    fn returns_of(&self, t: u64) -> Vec<Vec<f32>> {
+        if self.with_return {
+            vec![self.block(t, prog).interleaved().to_vec()]
+        } else {
+            Vec::new()
+        }
     }
 
     fn run(&mut self, from: u64, n: u64) -> u64 {
@@ -3633,7 +3944,11 @@ fn tone_and_back(x: &mut AudioHarness) -> (u64, u64, u64) {
 /// `boot:audio:1`.
 #[test]
 fn a_given_up_combined_boot_take_still_applies_its_audio() {
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let t = x.run(0, 6);
     // Preview on a run without a switcher: refused `unroutable` for good. The
     // operation id is a long, unrelated string (as a truncated HLS path
@@ -3681,7 +3996,11 @@ fn a_given_up_combined_boot_take_still_applies_its_audio() {
 /// 1024 samples.
 #[test]
 fn an_audio_only_crossfade_is_sample_continuous_and_one_tick_long() {
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let (_, back_tick, _) = tone_and_back(&mut x);
     let fades: Vec<(u64, u64)> = x
         .tap
@@ -3774,7 +4093,11 @@ fn decode(packets: &[&EncodedPacket]) -> Vec<(i64, Vec<f32>)> {
 /// within one 16-bit LSB once both decoders receive the same packets.
 #[test]
 fn a_private_bus_back_on_program_returns_to_the_shared_stream() {
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let (_, back_tick, _) = tone_and_back(&mut x);
     let snap = x.h.snapshot();
     assert_eq!(snap.audio_buses_live, 0, "{snap:?}");
@@ -3840,7 +4163,11 @@ fn a_private_bus_back_on_program_returns_to_the_shared_stream() {
 /// outputs; every output's audio stays one frame per 1024 samples.
 #[test]
 fn an_audio_take_flood_never_disturbs_program_and_stays_bounded() {
-    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        3,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let mut t = x.run(0, 8);
     let choices = [bars_src(), AudioChoice::Program, AudioChoice::Silence];
     let (mut sent, mut busy) = (0_usize, 0_usize);
@@ -3914,7 +4241,11 @@ impl AudioHarness {
 /// silence, §5.1); every stream stays continuous.
 #[test]
 fn a_routed_source_dying_mid_take_and_mid_fade_carries_silence() {
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let t = x.run(0, 12);
     // Mid-take: the strip goes away the tick the take is drained, before G.
     x.h.try_take(audio_only("die-a", 1, bars_src())).unwrap();
@@ -3991,7 +4322,11 @@ fn a_routed_source_dying_mid_take_and_mid_fade_carries_silence() {
 }
 
 fn stalled_or_crashing_worker(panic_worker: bool) {
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let (release, wait) = std::sync::mpsc::channel::<()>();
     let wait = Arc::new(Mutex::new(wait));
     let wedged = Arc::new(AtomicBool::new(false));
@@ -4200,7 +4535,11 @@ fn a_superseded_combined_take_restores_the_audio_choice() {
 /// Track choice carries its input's block without the route gain.
 #[test]
 fn an_explicit_source_follows_the_live_route_gain_and_a_track_does_not() {
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     x.gain.store(0.5_f32.to_bits(), Ordering::Release);
     let t = x.run(0, 12);
     x.h.try_take(audio_only("gain", 1, bars_src())).unwrap();
@@ -4241,7 +4580,11 @@ fn an_explicit_source_follows_the_live_route_gain_and_a_track_does_not() {
 #[test]
 fn fabric_audio_does_not_claim_scheduled_sources_or_returns_to_program() {
     use multiview_control::output_routing::OutputRouting;
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let slot = output_routing_slot();
     let outputs = ["a", "b"].map(|id| RunOutput {
         id: Some(id.to_owned()),
@@ -4294,9 +4637,110 @@ fn fabric_audio_does_not_claim_scheduled_sources_or_returns_to_program() {
     }
 }
 
+/// Source-tally review item 3: once a fade is staged the carried label
+/// already names its destination, so the source it fades from is published
+/// as `audio_outgoing` (still heard) until the fade lands, then cleared.
+#[test]
+fn a_staged_audio_fade_publishes_its_outgoing_source_until_it_lands() {
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
+    let mut t = x.run(0, 12);
+    assert_eq!(
+        x.h.snapshot().outputs[1].audio_outgoing,
+        Vec::<String>::new()
+    );
+    for (op, choice, from, to) in [
+        ("source", bars_src(), "program", "src:bars"),
+        ("return", AudioChoice::Program, "src:bars", "program"),
+    ] {
+        x.h.try_take(audio_only(op, 1, choice)).unwrap();
+        x.tick(t);
+        let view = &x.h.snapshot().outputs[1];
+        assert_eq!(view.audio, to);
+        assert!(!view.audio_settled, "{op}: the fade is in flight");
+        assert_eq!(view.audio_outgoing, vec![from.to_owned()], "{op}");
+        let (outcome, next) = x.until(t + 1, op, 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+        assert_eq!(
+            x.h.snapshot().outputs[1].audio_outgoing,
+            Vec::<String>::new(),
+            "{op}"
+        );
+    }
+}
+
+/// Lead review item 4: the outgoing label of a real staged fade reaches the
+/// tally. The engine fades output `b` from `src:bars` back to `program`;
+/// through the control adapter and `routed_outputs`, `bars` stays audible
+/// while the fade lands, and only then is no longer heard on `b`.
+#[test]
+fn a_real_fade_keeps_its_outgoing_source_audible_in_the_tally() {
+    use multiview_control::output_routing::OutputRouting;
+    use multiview_control::source_tally::{routed_outputs, StoredCells, NOT_IN_LIBRARY};
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
+    let slot = output_routing_slot();
+    let outputs = ["a", "b"].map(|id| RunOutput {
+        id: Some(id.to_owned()),
+        settings: 0,
+        feed_format: None,
+        base_format: None,
+        routable: true,
+        program_audio: true,
+        audio_capability: multiview_config::OutputAudioCapability::new(
+            multiview_config::TrackDelivery::None,
+            multiview_config::TrackCapacity::AtMost(0),
+        ),
+        codec_name: String::new(),
+    });
+    slot.store(Some(Arc::new(x.h.clone().with_outputs(outputs.into()))));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+    let heard = |adapter: &crate::output_routing_control::OutputRoutingAdapter| {
+        let live = adapter.snapshot().unwrap();
+        routed_outputs(&live, None, &std::collections::BTreeMap::new(), &|_| {
+            StoredCells::Unreadable(NOT_IN_LIBRARY)
+        })["b"]
+            .audio
+            .clone()
+    };
+    let t = x.run(0, 12);
+    x.h.try_take(audio_only("source", 1, bars_src())).unwrap();
+    x.tick(t);
+    let (outcome, next) = x.until(t + 1, "source", 60);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    let t = x.run(next, 12);
+    assert!(heard(&adapter).contains("bars"));
+    x.h.try_take(audio_only("return", 1, AudioChoice::Program))
+        .unwrap();
+    x.tick(t);
+    assert!(
+        !x.h.snapshot().outputs[1].audio_settled,
+        "the fade is in flight"
+    );
+    assert!(
+        heard(&adapter).contains("bars"),
+        "the outgoing source is heard while the fade lands"
+    );
+    let (outcome, next) = x.until(t + 1, "return", 60);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    x.run(next, 12);
+    assert!(heard(&adapter).is_empty(), "program adds no direct source");
+}
+
 #[test]
 fn discrete_track_owner_is_published_only_after_the_fade_settles() {
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let t = x.run(0, 12);
     x.h.try_take(audio_only(
         "track",
@@ -4329,7 +4773,11 @@ fn discrete_track_owner_is_published_only_after_the_fade_settles() {
 /// applies at once.
 #[test]
 fn audio_takes_without_a_program_audio_slot_are_unroutable() {
-    let (mut rt, handle, _) = router(2, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut rt, handle, _) = router(
+        2,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let outcomes = handle.outcomes().unwrap();
     let mut disp = dispatcher(2);
     handle
@@ -4354,7 +4802,11 @@ fn audio_takes_without_a_program_audio_slot_are_unroutable() {
             TakeResult::Refused(RefuseReason::Unroutable)
         ]
     );
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let t = x.run(0, 3);
     x.h.try_take(audio_only("same", 1, AudioChoice::Program))
         .unwrap();
@@ -4368,7 +4820,11 @@ fn audio_takes_without_a_program_audio_slot_are_unroutable() {
 /// grid boundary after that fade ends; the PCM stays continuous.
 #[test]
 fn a_take_during_a_running_fade_is_queued_after_it() {
-    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let mut t = x.run(0, 12);
     x.h.try_take(audio_only("first", 1, bars_src())).unwrap();
     // Tick until the first fade has started being fed.
@@ -4455,7 +4911,7 @@ fn a_superseded_wedged_open_releases_its_session_at_the_deadline() {
     let wait = Mutex::new(wait);
     let open: OpenFn = Box::new(move |_| {
         let _ = wait.lock().unwrap().recv(); // wedged while the test runs
-        Err("unreachable".to_owned())
+        Err(OpenError::Failed("unreachable".to_owned()))
     });
     let mut x = harness(2, 6, Some(open));
     x.tick(0);
@@ -5042,7 +5498,11 @@ fn a_transient_offer_stall_within_the_gap_fill_horizon_never_degrades() {
 /// boot take is superseded and never re-issued).
 #[test]
 fn an_operator_take_ends_a_boot_take_retry_window() {
-    let (mut r, h, _aux) = router(2, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, h, _aux) = router(
+        2,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let outcomes = h.outcomes().unwrap();
     let mut d = dispatcher(2);
     let boot = OutputTake {
@@ -5443,8 +5903,10 @@ fn cell_edit_after_clock_commit_keeps_landed_owner_without_overlap_capacity() {
 
 fn exercise_committed_cell_edit(cap: usize) {
     let mut x = harness(3, 6, None);
-    // Two distinct encoders in the set, plus the make-before-break candidate.
-    x.r.cfg.max_per_principal = cap;
+    // The old per-caller count is gone (ADR-0122). `cap == 2` is the
+    // no-room case: the open queue is full, so the make-before-break
+    // candidate cannot open and the landed picture stays.
+    let queue_full = cap < 3;
     let arm = Arc::new(SetArm::new());
     assert!(arm.switcher_ready());
     let address = Arc::new(multiview_config::CellFeed {
@@ -5486,6 +5948,9 @@ fn exercise_committed_cell_edit(cap: usize) {
     );
     let target = binding("cam2");
     let new = PictureBus::Cell(target.clone());
+    if queue_full {
+        x.r.fill_open_queue_for_test();
+    }
     x.h.try_layout_change(LayoutChange::CellsOnly {
         id: "show".into(),
         revision: target.revision,
@@ -5504,12 +5969,12 @@ fn exercise_committed_cell_edit(cap: usize) {
         && o.outcome == TakeResult::Applied));
     assert_eq!(x.r.outputs[2].bus, src());
     assert_eq!(x.h.snapshot().set_partial, 0);
-    if cap == 3 {
-        assert_eq!(x.r.outputs[1].bus, new);
-        assert!(x.r.outputs[1].since > arm.tick());
-    } else {
+    if queue_full {
         assert_eq!(x.r.outputs[1].bus, old);
         assert_eq!(x.r.outputs[1].since, arm.tick());
+    } else {
+        assert_eq!(x.r.outputs[1].bus, new);
+        assert!(x.r.outputs[1].since > arm.tick());
     }
     program_is_contiguous(&x, t - 1);
 }
@@ -5792,15 +6257,14 @@ fn the_plan_counts_a_different_format_as_plus_one() {
     );
 }
 
-/// #342 review A2: the format-keyed feed set is bounded by the dynamic-key
-/// caps (live keys + opens <= `max_encoders`) plus pending takes, whatever the
-/// number of distinct formats requested.
+/// #342 review A2, amended by ADR-0122: distinct formats still open
+/// distinct encodes, and the open queue (not a compiled count) bounds how
+/// many of those opens are in flight at once. Every take lands, because
+/// the queue drains as each open finishes.
 #[test]
 fn format_keyed_feeds_are_bounded_by_the_encoder_cap() {
     const OUTPUTS: usize = 6;
-    const MAX: usize = 2;
-    let mut x = harness(OUTPUTS, MAX, None);
-    x.r.cfg.max_per_principal = OUTPUTS;
+    let mut x = harness(OUTPUTS, OPEN_QUEUE, None);
     x.r.cfg.formats = (0..OUTPUTS)
         .map(|i| {
             Some(crate::routing_aux::AuxFormat::new(
@@ -5816,19 +6280,22 @@ fn format_keyed_feeds_are_bounded_by_the_encoder_cap() {
     for i in 0..OUTPUTS {
         x.h.try_take(take(&i.to_string(), i, src())).unwrap();
     }
-    let mut max_feeds = 0;
+    let mut max_in_flight = 0;
     for t in 5..5 + OPEN_DEADLINE_TICKS {
         x.tick(t);
-        max_feeds = max_feeds.max(x.r.feed_keys().len());
-        assert!(x.r.dynamic_keys().len() <= MAX, "encoder cap holds");
+        max_in_flight = max_in_flight.max(x.r.opens.len());
+        assert!(
+            x.r.opens.len() <= OPEN_QUEUE,
+            "opens in flight stay inside the open queue"
+        );
     }
     assert!(
-        max_feeds <= MAX + OUTPUTS,
-        "feeds <= max_encoders + pending takes: {max_feeds}"
+        max_in_flight <= OPEN_QUEUE,
+        "never more than the open queue in flight: {max_in_flight}"
     );
-    // Once the takes settle (refused beyond the cap), only live keys hold feeds.
-    assert!(x.r.feed_keys().len() <= MAX, "{:?}", x.r.feed_keys());
-    assert_eq!(x.r.dynamic_keys().len(), MAX);
+    // No compiled count refused a take: six distinct formats, six keys.
+    assert_eq!(x.r.dynamic_keys().len(), OUTPUTS, "{:?}", x.r.feed_keys());
+    assert_eq!(x.r.feed_keys().len(), OUTPUTS);
 }
 
 /// #342 B2 (+ review M1/M2/M4): the plan's §12.4 path through the adapter,
@@ -6064,7 +6531,7 @@ enum OpenMode {
     Wedge,
 }
 
-fn reformat_harness(outputs: usize, max: usize, mode: OpenMode) -> ReformatHarness {
+fn reformat_harness(outputs: usize, _max: usize, mode: OpenMode) -> ReformatHarness {
     let base_force = Arc::new(AtomicU64::new(NO_FORCE));
     let opened = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&opened);
@@ -6089,11 +6556,11 @@ fn reformat_harness(outputs: usize, max: usize, mode: OpenMode) -> ReformatHarne
                 let enc: Box<dyn LiveEncoder> = Box::new(ReformatEnc { forced: false });
                 Ok(enc)
             }
-            OpenMode::Fail => Err("injected open failure".to_owned()),
+            OpenMode::Fail => Err(OpenError::Failed("injected open failure".to_owned())),
             OpenMode::Wedge => {
                 // Blocks the opener forever (the sender is leaked).
                 let _ = wedge_rx.lock().unwrap().recv();
-                Err("unreachable".to_owned())
+                Err(OpenError::Failed("unreachable".to_owned()))
             }
         }
     });
@@ -6103,8 +6570,6 @@ fn reformat_harness(outputs: usize, max: usize, mode: OpenMode) -> ReformatHarne
             gop: 5,
             base_keys: vec![0; outputs],
             base_force: vec![Arc::clone(&base_force)],
-            max_encoders: max,
-            max_per_principal: DEFAULT_MAX_PER_PRINCIPAL,
             has_preview: false,
             formats: Vec::new(),
             boot_retry: BootRetryPolicy::default(),
@@ -6520,8 +6985,9 @@ fn reformat_refusals_restart_required_and_capacity() {
             0
         )]
     );
-    // Capacity: the global encoder cap is 0.
+    // Capacity: the open queue is full, so the reformat cannot open.
     let mut x = reformat_harness(1, 0, OpenMode::Ok);
+    x.r.fill_open_queue_for_test();
     x.reformat("cap", 0);
     x.tick(0);
     assert_eq!(
@@ -6536,10 +7002,9 @@ fn reformat_refusals_restart_required_and_capacity() {
     assert_eq!(x.d.binding_video_key(0), Some(0));
 }
 
-/// Review X1: reformats count against the principal's own encoder budget
-/// (`max_per_principal`, 2) like takes, and a landed reformat key stays
-/// charged to it: one principal cannot pin more encoders than its budget by
-/// resetting several outputs.
+/// Review X1, amended by ADR-0122: a landed reformat key stays charged to
+/// its principal, and a caller count does not refuse the next one. A full
+/// open queue does.
 #[test]
 fn reformats_count_against_the_principals_budget() {
     let mut x = reformat_harness(3, 6, OpenMode::Ok);
@@ -6558,7 +7023,9 @@ fn reformats_count_against_the_principals_budget() {
     };
     assert_eq!(outcome(&mut x, "a", 0, &mut t), TakeResult::ResetApplied);
     assert_eq!(outcome(&mut x, "b", 1, &mut t), TakeResult::ResetApplied);
-    // Two pinned reformat keys: the principal's budget (2) is spent.
+    // Two landed reformat keys do not spend a caller budget. The third
+    // is refused only because the open queue is full.
+    x.r.fill_open_queue_for_test();
     assert_eq!(
         outcome(&mut x, "c", 2, &mut t),
         TakeResult::ResetRefused(ReformatRefusal::Capacity)
@@ -7777,6 +8244,349 @@ fn a_deleted_layout_falls_its_outputs_back_to_program() {
     );
 }
 
+/// #745: an aux thread that needs more than one tick per pass (it still
+/// composes the picture the output just left, whose encoder lingers) publishes
+/// late, but it does publish. Such a layout is late, not absent: the take
+/// applies. A canvas that stopped publishing is still refused.
+#[test]
+fn a_take_of_a_late_but_composing_layout_applies() {
+    for (stops, want) in [
+        (false, TakeResult::Applied),
+        (true, TakeResult::Refused(RefuseReason::FeedNotFresh)),
+    ] {
+        let mut x = harness(2, 6, None);
+        let l1 = layout_bus("L1");
+        x.tick(0);
+        x.h.try_take(take("late", 1, l1.clone())).unwrap();
+        x.tick(1);
+        let mut outcome = None;
+        for t in 2..TAKE_PRIME_DEADLINE_TICKS + 40 {
+            // A pass takes 2 ticks, so its picture is 2 to 3 ticks old when
+            // the router sees it. The stopped canvas shows tick 4 for ever,
+            // seen first when it is over the limit.
+            let from = if stops { 5 + TAKE_FRESH_LAG_TICKS } else { 8 };
+            if t >= from && t % 2 == 0 {
+                if let Some(slot) = x.r.slot(&l1) {
+                    slot.latest
+                        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+                            tick: if stops { 4 } else { t - 2 },
+                            generation: 1,
+                            frame: canvas(),
+                        })));
+                }
+            }
+            x.tick(t);
+            if let Some(o) = x.outcomes.try_iter().next() {
+                outcome = Some(o.outcome);
+                break;
+            }
+        }
+        assert_eq!(outcome, Some(want), "stops: {stops}");
+    }
+}
+
+/// #745: an aux thread that stopped (wedged) is refused also when its last
+/// picture is recent: only a picture of a tick since the take began counts.
+#[test]
+fn a_take_of_a_layout_that_just_froze_is_refused() {
+    for age in [2, 5, 10] {
+        let mut x = harness(3, 6, None);
+        let l1 = layout_bus("L1");
+        let mut t = on_layout(&mut x, &l1);
+        for _ in 1..age {
+            t += 1;
+            x.tick(t);
+        }
+        x.h.try_take(take("frozen", 2, l1.clone())).unwrap();
+        for _ in 0..=TAKE_PRIME_DEADLINE_TICKS + 1 {
+            t += 1;
+            x.tick(t);
+        }
+        assert_eq!(
+            x.results(),
+            vec![TakeResult::Refused(RefuseReason::FeedNotFresh)],
+            "age {age}"
+        );
+        assert_eq!(x.d.binding_video_key(2), Some(0), "stays on Program");
+    }
+}
+
+/// #745: the aux thread skips ticks, the outputs never do. A layout published
+/// only every third tick still gives its output one window per tick, before,
+/// across and after the move, and Program is untouched.
+#[test]
+fn a_layout_composed_every_third_tick_gives_one_window_per_tick() {
+    let mut x = harness(2, 6, None);
+    let l1 = layout_bus("L1");
+    x.tick(0);
+    x.h.try_take(take("late", 1, l1.clone())).unwrap();
+    let last = 60;
+    for t in 1..=last {
+        if t % 3 == 0 {
+            if let Some(slot) = x.r.slot(&l1) {
+                slot.latest
+                    .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+                        tick: t - 2,
+                        generation: 1,
+                        frame: canvas(),
+                    })));
+            }
+        }
+        x.tick(t);
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    let pts: Vec<i64> = x
+        .windows_of(1)
+        .iter()
+        .filter_map(|w| w.first().map(|p| p.0))
+        .collect();
+    assert!(pts.len() > 50, "{pts:?}");
+    assert!(pts.windows(2).all(|w| w[1] == w[0] + 1), "{pts:?}");
+    program_is_contiguous(&x, last);
+}
+
+/// #745: a refused take drops its feed. The next take of the same layout starts
+/// with an empty slot: a picture of the dropped feed, however recent, and one
+/// that a slow pass still publishes there, never count for it.
+#[test]
+fn a_retake_never_sees_a_picture_from_before_the_feed_was_released() {
+    let mut x = harness(2, 6, None);
+    let l1 = layout_bus("L1");
+    x.tick(0);
+    x.h.try_take(take("first", 1, l1.clone())).unwrap();
+    x.tick(1);
+    let old = x.r.slot(&l1).unwrap();
+    let mut t = 1;
+    while x.r.slot(&l1).is_some() {
+        t += 1;
+        x.tick(t);
+        assert!(t < TAKE_PRIME_DEADLINE_TICKS + 10);
+    }
+    assert_eq!(
+        x.results(),
+        vec![TakeResult::Refused(RefuseReason::FeedNotFresh)]
+    );
+    x.h.try_take(take("again", 1, l1.clone())).unwrap();
+    for _ in 0..=TAKE_PRIME_DEADLINE_TICKS {
+        t += 1;
+        old.latest
+            .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+                tick: t,
+                generation: 1,
+                frame: canvas(),
+            })));
+        x.tick(t);
+    }
+    assert_eq!(
+        x.results(),
+        vec![TakeResult::Refused(RefuseReason::FeedNotFresh)]
+    );
+}
+
+/// #745: a layout that no output shows or takes is not composed during its
+/// linger, but its encoder stays open. A take of it composes it again and
+/// adopts that encoder: no open, no gap, and never the picture from before.
+#[test]
+fn a_lingering_layout_is_not_composed_until_it_is_taken_again() {
+    let mut x = harness(2, 6, None);
+    let l1 = layout_bus("L1");
+    let composed = |x: &Harness| !x.r.aux.feeds.load().is_empty();
+    let mut t = on_layout(&mut x, &l1);
+    assert!(composed(&x));
+    let before = x.r.slot(&l1).unwrap();
+    x.h.try_take(take("back", 1, PictureBus::Program)).unwrap();
+    while x.r.dynamic[0].linger_deadline.is_none() {
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&l1));
+        assert!(t < 120);
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    assert!(!composed(&x) && !x.r.aux.active.load(Ordering::Acquire));
+    // Longer than the fallback limit: an idle feed is not a failed one.
+    for _ in 0..FALLBACK_AFTER_TICKS + 10 {
+        t += 1;
+        x.tick(t);
+        assert!(!composed(&x));
+    }
+    assert_eq!(x.h.snapshot().dynamic_encoders_live, 1, "still open");
+    // A pass that was running when the feed went idle publishes late.
+    before
+        .latest
+        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+            tick: t,
+            generation: 1,
+            frame: canvas(),
+        })));
+    x.h.try_take(take("again", 1, l1.clone())).unwrap();
+    for _ in 0..5 {
+        t += 1;
+        x.tick(t);
+        assert!(composed(&x), "composed again at once");
+    }
+    assert!(x.results().is_empty(), "waits for a new picture");
+    for _ in 0..20 {
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&l1));
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    assert_eq!(x.d.video_key_count(), 2, "+0 encoders");
+    let pts: Vec<i64> = x
+        .windows_of(1)
+        .iter()
+        .filter_map(|w| w.first().map(|p| p.0))
+        .collect();
+    assert!(pts.windows(2).all(|w| w[1] == w[0] + 1), "{pts:?}");
+    program_is_contiguous(&x, t);
+}
+
+/// A live encoder whose submitted pictures can be read back (a formatted tap).
+struct TapEnc {
+    inner: FakeEnc,
+    meter: Arc<FormattedMeter>,
+}
+
+impl VideoEncodeWorker for TapEnc {
+    fn encode(&mut self, item: BakedTick) -> Result<Vec<EncodedPacket>, PipelineError> {
+        self.meter.record(&item);
+        self.inner.encode(item)
+    }
+    fn reorder_bound(&self) -> ReorderBound {
+        self.inner.reorder_bound()
+    }
+    fn finish(&mut self) -> Result<Vec<EncodedPacket>, PipelineError> {
+        self.inner.finish()
+    }
+    fn force_keyframe(&mut self) {
+        self.inner.force_keyframe();
+    }
+}
+
+impl LiveEncoder for TapEnc {
+    fn formatted_tap(&self) -> FormattedTap {
+        FormattedTap::new(&self.meter)
+    }
+    fn start_at(&mut self, t0: u64) {
+        self.inner.start_at(t0);
+    }
+    fn time_base(&self) -> Rational {
+        self.inner.time_base()
+    }
+    fn move_gate(&self) -> MoveGate {
+        self.inner.move_gate()
+    }
+}
+
+/// #745: an idle feed starves no delayed reader. A reader is bound to the
+/// output it was opened on: when that output leaves the encoder, the return
+/// cell is retired and the reader gives nothing, before the feed goes idle.
+#[test]
+fn no_formatted_reader_outlives_the_output_that_left_its_encoder() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let open: OpenFn = Box::new(|_| {
+        let enc: Box<dyn LiveEncoder> = Box::new(TapEnc {
+            inner: FakeEnc {
+                forced: false,
+                encoded: Arc::default(),
+            },
+            meter: Arc::default(),
+        });
+        Ok(enc)
+    });
+    let mut x = harness(2, 6, Some(open));
+    let PictureBus::Layout(mut wall) = layout_bus("wall") else {
+        panic!("layout fixture")
+    };
+    let body = Arc::get_mut(&mut wall.body).unwrap();
+    body.layout.cells[0].source = None;
+    body.cell_indices.insert("empty".into(), 0);
+    let bus = PictureBus::Layout(wall);
+    let mut t = on_layout(&mut x, &bus);
+    x.h.try_take(take("cam", 0, src())).unwrap();
+    let mut run = |x: &mut Harness, ticks: u64| {
+        for _ in 0..ticks {
+            t += 1;
+            x.tick_layouts(t, std::slice::from_ref(&bus));
+        }
+        t
+    };
+    let now = run(&mut x, 40);
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    let (_keys, epoch) = return_authority();
+    let format = PictureFormat {
+        width: 16,
+        height: 16,
+        color: CanvasColor::default().output_tag(),
+        alpha: false,
+    };
+    let reviewed = x.h.snapshot();
+    let lease =
+        x.h.try_formatted_return(
+            &reviewed,
+            FormattedReturn {
+                epoch,
+                upstream: 0,
+                source: "cam",
+                destination: 1,
+                layout: "wall",
+                cell: "empty",
+                format,
+                delay: 2,
+                budget: usize::MAX,
+                window: now..now + 1_000,
+            },
+        )
+        .unwrap();
+    let reader = reviewed.outputs[0]
+        .formatted
+        .subscribe_delay(format, 2, usize::MAX)
+        .unwrap();
+    let now = run(&mut x, 10);
+    assert!(lease.applied_tick().is_some());
+    let PictureBus::Layout(active) = x.r.outputs[1].bus.clone() else {
+        panic!("layout fixture")
+    };
+    assert!(active.delayed_picture(0, now, &[]).is_some(), "on air");
+    assert!(reader.at(now).is_some());
+    x.h.try_take(take("away", 0, PictureBus::Program)).unwrap();
+    let idle = |x: &Harness| x.r.health.get(&(src(), None)).is_some_and(|h| h.idle);
+    for _ in 0..60 {
+        let now = run(&mut x, 1);
+        if idle(&x) {
+            assert!(lease.finished(), "the return is retired first");
+            for at in now..now + 3 {
+                assert!(active.delayed_picture(0, at, &[]).is_none());
+                assert!(reader.at(at).is_none(), "nothing to starve");
+            }
+        }
+    }
+    assert!(idle(&x), "the encoder lingers");
+}
+
+/// #745: a layout that reads its own history is composed during its linger too:
+/// a pause would be a gap in it.
+#[test]
+fn a_lingering_layout_with_history_is_still_composed() {
+    let mut x = harness(2, 6, None);
+    let PictureBus::Layout(mut layout) = layout_bus("L1") else {
+        panic!("layout fixture")
+    };
+    let body = Arc::make_mut(&mut layout.body);
+    body.layout.cells = vec![multiview_core::layout::Cell::default()];
+    body.cell_indices.insert("back".to_owned(), 0);
+    let layout = layout
+        .with_clean_feedback([("back", 1)], usize::MAX)
+        .unwrap();
+    let l1 = PictureBus::Layout(layout);
+    let mut t = on_layout(&mut x, &l1);
+    x.h.try_take(take("back", 1, PictureBus::Program)).unwrap();
+    while x.r.dynamic[0].linger_deadline.is_none() {
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&l1));
+        assert!(t < 120);
+    }
+    assert_eq!(x.r.aux.feeds.load().len(), 1);
+}
+
 /// PR 2 (#306, §7): while the aux cadence is halved, a routed picture one
 /// tick old is still fresh and a skipped tick is not a hold, so a layout
 /// composed every second tick neither degrades nor falls back.
@@ -8451,7 +9261,11 @@ fn a_subtitle_take_repoints_the_route_table_for_the_next_sampler_tick() {
         OutputRouting, SubtitleTakeError, SubtitleTakeRequest,
     };
     use multiview_output::hls::subtitle::subtitle_feed_with_capacity;
-    let (_r, h, _aux) = router(1, 6, Box::new(|_| Err("never".to_owned())));
+    let (_r, h, _aux) = router(
+        1,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let routes = subtitle_routes(vec![Some("cam_a".to_owned()), None]);
     let tick = Arc::new(AtomicU64::new(0));
     let h = h
@@ -8544,7 +9358,11 @@ fn subtitle_run_handle() -> (
     crate::subtitle_slots::SubtitleRoutes,
     Arc<AtomicU64>,
 ) {
-    let (_r, h, _aux) = router(1, 6, Box::new(|_| Err("never".to_owned())));
+    let (_r, h, _aux) = router(
+        1,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let routes = crate::subtitle_slots::subtitle_routes(vec![Some("cam_a".to_owned()), None]);
     let tick = Arc::new(AtomicU64::new(0));
     let h = h.with_subtitles(
@@ -9215,7 +10033,7 @@ fn a_failed_member_open_refuses_the_whole_set_and_nothing_moves() {
     let (c, e) = (Arc::clone(&calls), Arc::clone(&encoded));
     let open: OpenFn = Box::new(move |_| {
         if c.fetch_add(1, Ordering::Relaxed) == 1 {
-            return Err("device lost".to_owned());
+            return Err(OpenError::Failed("device lost".to_owned()));
         }
         let enc: Box<dyn LiveEncoder> = Box::new(FakeEnc {
             forced: false,
@@ -9243,7 +10061,8 @@ fn a_failed_member_open_refuses_the_whole_set_and_nothing_moves() {
 fn a_set_over_the_principal_cap_is_refused_at_drain_and_never_starves_another() {
     let mut x = harness(5, 6, None);
     x.tick(0);
-    // `p` holds one encoder (cap 2).
+    // `p` holds one encoder. A caller count is not a cap (ADR-0122);
+    // the open queue is what refuses the set below.
     x.h.try_take(take("held", 1, src())).unwrap();
     let mut t = 1;
     while x.d.binding_video_key(1) == Some(0) && t < 60 {
@@ -9251,7 +10070,9 @@ fn a_set_over_the_principal_cap_is_refused_at_drain_and_never_starves_another() 
         t += 1;
     }
     let _ = x.results();
-    // Two new encoders more: over p's cap, refused whole at the drain tick.
+    // The open queue is full before the set is admitted, so the whole
+    // set is refused at that tick and nothing is reserved.
+    x.r.fill_open_queue_for_test();
     x.h.try_take_set(take_set(
         "salvo",
         "p",
@@ -9267,8 +10088,14 @@ fn a_set_over_the_principal_cap_is_refused_at_drain_and_never_starves_another() 
         .collect();
     let refused = TakeResult::Refused(RefuseReason::Capacity);
     assert_eq!(got, vec![(2, t, refused), (3, t, refused)]);
-    assert_eq!(x.h.snapshot().opens_in_flight, 0, "nothing reserved");
-    // Another principal's single take is admitted.
+    assert_eq!(
+        x.h.snapshot().opens_in_flight,
+        OPEN_QUEUE,
+        "the fillers hold the queue and the set reserved nothing"
+    );
+    // The fillers leave, so another principal's single take is admitted.
+    // A caller count is not what let it through.
+    x.r.drain_open_queue_for_test();
     let mut other = take("other", 4, cam2());
     other.principal = "q".to_owned();
     x.h.try_take(other).unwrap();
@@ -9283,6 +10110,11 @@ fn a_set_over_the_principal_cap_is_refused_at_drain_and_never_starves_another() 
     assert!(applied, "q's take was never starved");
     assert_eq!(x.d.binding_video_key(1), Some(1), "p's session unchanged");
     assert_eq!(x.h.snapshot().dynamic_encoders_live, 2);
+    assert_eq!(
+        x.d.binding_video_key(2),
+        Some(0),
+        "the refused set never moved"
+    );
 }
 
 #[test]
@@ -9377,7 +10209,7 @@ fn a_wedged_member_open_never_delays_program_and_refuses_the_set() {
     let wait = Mutex::new(wait);
     let open: OpenFn = Box::new(move |_| {
         let _ = wait.lock().unwrap().recv();
-        Err("unreachable".to_owned())
+        Err(OpenError::Failed("unreachable".to_owned()))
     });
     let mut x = harness(3, 6, Some(open));
     x.tick(0);
@@ -9481,7 +10313,11 @@ fn the_control_adapter_maps_a_set_onto_its_members_and_refuses_it_whole() {
     use multiview_control::output_routing::{
         OutputRouting, OutputTakeRequest, OutputTakeSet, RoutedFeed, TakeSubmitError,
     };
-    let (mut r, h, _aux) = router(3, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, h, _aux) = router(
+        3,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let run_output = |id: &str, routable: bool| RunOutput {
         id: Some(id.into()),
         codec_name: String::new(),
@@ -9601,7 +10437,11 @@ fn the_control_adapter_refuses_clean_with_a_dsk_on_single_takes_and_every_set_me
         arm: None,
     };
     let adapter_with = |dsk: bool| {
-        let (r, h, aux) = router(3, 6, Box::new(|_| Err("never".to_owned())));
+        let (r, h, aux) = router(
+            3,
+            6,
+            Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+        );
         let h = h
             .with_outputs(vec![run_output("a"), run_output("b")])
             .with_dsk_defined(dsk);
@@ -10063,9 +10903,9 @@ fn a_set_whose_staying_member_audio_cannot_be_prepared_is_refused_whole() {
     assert!(x.d.binding_audio_key(2).is_none(), "audio unchanged");
 }
 
-/// B-1: adopting another principal's unheld lingering key moves it onto the
-/// adopter's cap: `p` at its cap is refused Capacity and its count is
-/// unchanged; `q`'s key keeps its attribution.
+/// B-1, amended by ADR-0122: adopting another principal's unheld lingering
+/// key is +0. A full open queue does not refuse it, and it does not open
+/// an encoder. The key keeps its holder's attribution.
 #[test]
 fn adopting_another_principals_linger_counts_against_the_cap() {
     let mut x = harness(5, 6, None);
@@ -10082,7 +10922,7 @@ fn adopting_another_principals_linger_counts_against_the_cap() {
     let mut back = take("q-back", 3, PictureBus::Program);
     back.principal = "q".to_owned();
     x.h.try_take(back).unwrap();
-    // `p` holds one encoder; its cap is one.
+    // `p` holds one encoder. A caller count is not a cap (ADR-0122).
     x.h.try_take(take("p1", 1, src())).unwrap();
     let start = t;
     while (x.d.binding_video_key(1) == Some(0) || x.d.binding_video_key(3) != Some(0))
@@ -10091,10 +10931,11 @@ fn adopting_another_principals_linger_counts_against_the_cap() {
         x.tick(t);
         t += 1;
     }
-    x.r.cfg.max_per_principal = 1;
+    x.r.fill_open_queue_for_test();
     let held = |x: &Harness, who: &str| x.r.dynamic.iter().filter(|d| d.principal == who).count();
-    assert_eq!(held(&x, "p"), 1, "p at its cap");
+    assert_eq!(held(&x, "p"), 1);
     assert_eq!(held(&x, "q"), 1, "q's lingering cam2");
+    let keys_before = x.r.dynamic.len();
     assert!(x
         .r
         .dynamic
@@ -10103,22 +10944,32 @@ fn adopting_another_principals_linger_counts_against_the_cap() {
     let _ = x.results();
     x.h.try_take_set(take_set("adopt", "p", &[(4, cam2())], None))
         .unwrap();
-    x.tick(t);
-    let got: Vec<_> = x
-        .outcomes
-        .try_iter()
-        .map(|o| (o.output_index, o.outcome))
-        .collect();
-    assert_eq!(got, vec![(4, TakeResult::Refused(RefuseReason::Capacity))]);
-    assert_eq!(held(&x, "p"), 1, "p's count unchanged");
-    assert_eq!(held(&x, "q"), 1, "q keeps its attribution");
-    assert_eq!(x.d.binding_video_key(4), Some(0));
+    let mut adopted = false;
+    for _ in 0..40 {
+        x.tick(t);
+        t += 1;
+        if x.results().contains(&TakeResult::Applied) {
+            adopted = true;
+            break;
+        }
+    }
+    assert!(adopted, "a full open queue does not refuse a +0 adoption");
+    assert_eq!(x.r.dynamic.len(), keys_before, "no encoder opened");
+    // A +0 adoption of an unheld key moves it to the adopter. A key
+    // another output still subscribes is not moved; this one is unheld.
+    assert_eq!(held(&x, "q"), 0, "the unheld key left q");
+    assert_eq!(held(&x, "p"), 2, "p holds its own key and the adopted one");
+    assert_ne!(x.d.binding_video_key(4), Some(0), "output 4 rides the key");
 }
 
 /// B-3: the handle drops the members' own id strings before the enqueue.
 #[test]
 fn a_queued_set_retains_no_member_id_strings() {
-    let (mut r, h, _aux) = router(2, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, h, _aux) = router(
+        2,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let mut set = take_set(
         "salvo",
         "p",
@@ -10186,7 +11037,11 @@ fn the_control_adapter_bounds_a_set_before_converting_it() {
 fn a_producer_refilling_the_mailbox_never_starves_a_tick() {
     let budget = u64::try_from(TAKE_MAILBOX).unwrap();
     let total = 10 * budget;
-    let (mut r, h, _aux) = router(2, 6, Box::new(|_| Err("never".to_owned())));
+    let (mut r, h, _aux) = router(
+        2,
+        6,
+        Box::new(|_| Err(OpenError::Failed("never".to_owned()))),
+    );
     let _outcomes = h.outcomes().unwrap();
     let mut d = dispatcher(2);
     // A take whose freshness deadline must fire on time despite the flood.
@@ -10269,7 +11124,11 @@ fn silence_on_private_bus(x: &mut AudioHarness) -> (usize, u64) {
 /// both are settled, they must read one actual encoder and dispatcher stage.
 #[test]
 fn steady_aac_shares_one_worker_after_independent_fades() {
-    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        3,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let (first_key, t) = silence_on_private_bus(&mut x);
     x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
         .unwrap();
@@ -10287,7 +11146,11 @@ fn steady_aac_shares_one_worker_after_independent_fades() {
 /// Their `AudioSpecificConfig` is equal, so only the bit rate tells them apart.
 #[test]
 fn steady_aac_never_joins_outputs_at_different_bit_rates() {
-    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        3,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     x.r.set_audio_bit_rates(&[128_000, 64_000, 128_000]);
     let (first_key, t) = silence_on_private_bus(&mut x);
     x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
@@ -10305,7 +11168,11 @@ fn steady_aac_never_joins_outputs_at_different_bit_rates() {
 
 #[test]
 fn steady_aac_churn_retires_only_the_final_subscriber() {
-    let mut x = audio_harness(4, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        4,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let mut t = x.run(0, 8);
     for (output, id) in [(1, "bars-1"), (2, "bars-2"), (3, "bars-3")] {
         x.h.try_take(audio_only(id, output, bars_src())).unwrap();
@@ -10365,7 +11232,11 @@ fn steady_aac_churn_retires_only_the_final_subscriber() {
 
 #[test]
 fn steady_aac_worker_failure_does_not_touch_an_incompatible_feed() {
-    let mut x = audio_harness(4, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        4,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let mut t = x.run(0, 8);
     x.h.try_take(audio_only("unlike", 3, bars_src())).unwrap();
     let (unlike, next) = x.until(t, "unlike", 60);
@@ -10443,7 +11314,11 @@ fn saturate_audio(d: &mut RenditionDispatcher) -> Vec<usize> {
 
 #[test]
 fn steady_aac_operator_take_refuses_without_fade_capacity() {
-    let mut x = audio_harness(4, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut x = audio_harness(
+        4,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
     let (key, mut t) = silence_on_private_bus(&mut x);
     for output in [1, 3] {
         x.h.try_take(audio_only("join", output, AudioChoice::Silence))
@@ -10880,7 +11755,7 @@ fn steady_aac_warming_refuses_after_reserved_worker_fails_and_slot_is_taken() {
     error.store(true, Ordering::Release);
     for t in t..t + 3 {
         let block = x.block(t, prog);
-        x.r.feed_audio(t, &block, &[], &mut x.d);
+        x.r.feed_audio(t, &block, &[], &[], &mut x.d);
         settle_workers(&x.r, SETTLE_BOUND);
     }
     assert!(x.r.audio.as_ref().unwrap().counters().failed > failed);
@@ -11827,4 +12702,198 @@ fn an_unregistered_boot_or_set_re_take_never_clears_a_minted_label() {
         assert_eq!(audio, "src:bars", "{how:?} restored the layout's audio");
         assert!(!minted.is_empty(), "{how:?} must not clear: {minted:?}");
     }
+}
+
+/// #1070 review F1: a mix-minus return output (return 0, excluding `bars`)
+/// that gets a private bus never carries the excluded source by any route.
+/// Its Program, before, during and after a take and on the way back to its
+/// shared stage, is its return (`prog`), never the program (`prog + bars`);
+/// an explicit `Source(bars)` choice is silence. Every private-bus sample is
+/// checked, crossfades included.
+#[test]
+fn a_return_output_never_carries_its_excluded_source_through_a_take() {
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
+    x.with_return = true;
+    x.r.set_audio_mix_minus(1, 0, vec!["bars".to_owned()]);
+    let mut t = x.run(0, 12);
+    for (op, choice) in [
+        ("to-bars", bars_src()),
+        ("to-program", AudioChoice::Program),
+        ("to-silence", AudioChoice::Silence),
+        ("to-follow", AudioChoice::Follow),
+    ] {
+        x.h.try_take(audio_only(op, 1, choice.clone())).unwrap();
+        let (o, next) = x.until(t, op, 60);
+        assert_eq!(o.outcome, TakeResult::Applied, "{op}: {o:?}");
+        t = x.run(next, 15);
+    }
+    // Long enough to return to the shared (return) stage and close.
+    x.run(t, 20);
+    let pcm = x.private_left(1);
+    assert!(
+        pcm.len() > 20_000,
+        "the private bus carried audio: {}",
+        pcm.len()
+    );
+    // Every choice here is the return (`prog`), silence, or an equal-power
+    // fade between them, so each sample is `g·prog(n)` with 0 <= g <= 1. Any
+    // `bars` (0.5 at 1 kHz) breaks that: |v| <= |prog(n)| fails wherever
+    // prog is small and bars is not.
+    let mut worst = 0.0_f32;
+    let mut probed = 0;
+    for (&n, &v) in &pcm {
+        let excess = v.abs() - prog(n).abs();
+        worst = worst.max(excess);
+        if prog(n).abs() < 0.01 && bars(n).abs() > 0.3 {
+            probed += 1;
+        }
+        assert!(
+            excess <= 1e-6,
+            "sample {n}: {v} exceeds the return {} (bars {}): the excluded source leaked",
+            prog(n),
+            bars(n)
+        );
+    }
+    eprintln!("max |v| - |return|: {worst}; {probed} samples where only bars could sound");
+    assert!(
+        probed > 100,
+        "the probe covered quiet-return samples: {probed}"
+    );
+    assert_eq!(
+        x.r.audio.as_ref().unwrap().private_buses(),
+        0,
+        "returned to its stage"
+    );
+}
+
+/// #1070 follow-up (operator visibility): a return output that carries a
+/// source its mix-minus excludes is silent, and the readback says so
+/// (`audio_silenced: excluded:<id>`) instead of only `src:<id>`. A missing
+/// return bus is `no_return`. Leaving the excluded source clears it.
+#[test]
+fn a_silenced_return_output_reports_why() {
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
+    x.with_return = true;
+    x.r.set_audio_mix_minus(1, 0, vec!["bars".to_owned()]);
+    let mut t = x.run(0, 12);
+    let silenced = |x: &AudioHarness| x.h.snapshot().outputs[1].audio_silenced.clone();
+    assert_eq!(silenced(&x), None, "its return carries audio");
+    assert_eq!(x.h.snapshot().outputs[0].audio_silenced, None);
+
+    x.h.try_take(audio_only("to-bars", 1, bars_src())).unwrap();
+    let (o, next) = x.until(t, "to-bars", 60);
+    assert_eq!(o.outcome, TakeResult::Applied, "{o:?}");
+    t = x.run(next, 5);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "src:bars");
+    assert_eq!(silenced(&x).as_deref(), Some("excluded:bars"));
+
+    x.h.try_take(audio_only("to-program", 1, AudioChoice::Program))
+        .unwrap();
+    let (o, next) = x.until(t, "to-program", 60);
+    assert_eq!(o.outcome, TakeResult::Applied, "{o:?}");
+    t = x.run(next, 5);
+    assert_eq!(silenced(&x), None, "back on its return");
+
+    // The return bus goes missing: the output fails closed and says why.
+    x.with_return = false;
+    x.run(t, 3);
+    assert_eq!(silenced(&x).as_deref(), Some("no_return"));
+}
+
+/// #1070 follow-up (tally): a return output that its mix-minus silences does
+/// not make the source its `audio` names heard: it carries silence. The
+/// outgoing end of a fade still counts while the fade lands. Through a real
+/// return output, the control adapter and `routed_outputs`.
+#[test]
+fn a_silenced_return_output_does_not_count_its_source_as_heard() {
+    use multiview_control::output_routing::OutputRouting;
+    use multiview_control::source_tally::{routed_outputs, StoredCells, NOT_IN_LIBRARY};
+    let mut x = audio_harness(
+        2,
+        NTSC,
+        Box::new(|_| Err(OpenError::Failed("no video".to_owned()))),
+    );
+    x.with_return = true;
+    let slot = output_routing_slot();
+    let outputs = ["a", "b"].map(|id| RunOutput {
+        id: Some(id.to_owned()),
+        settings: 0,
+        feed_format: None,
+        base_format: None,
+        routable: true,
+        program_audio: true,
+        audio_capability: multiview_config::OutputAudioCapability::new(
+            multiview_config::TrackDelivery::None,
+            multiview_config::TrackCapacity::AtMost(0),
+        ),
+        codec_name: String::new(),
+    });
+    slot.store(Some(Arc::new(x.h.clone().with_outputs(outputs.into()))));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+    let heard = |adapter: &crate::output_routing_control::OutputRoutingAdapter| {
+        let live = adapter.snapshot().unwrap();
+        routed_outputs(&live, None, &std::collections::BTreeMap::new(), &|_| {
+            StoredCells::Unreadable(NOT_IN_LIBRARY)
+        })["b"]
+            .audio
+            .clone()
+    };
+    let silenced = |x: &AudioHarness| x.h.snapshot().outputs[1].audio_silenced.clone();
+
+    // Excluded: `b` names `src:bars`, but its return leaves bars out.
+    x.r.set_audio_mix_minus(1, 0, vec!["bars".to_owned()]);
+    let t = x.run(0, 12);
+    x.h.try_take(audio_only("to-bars", 1, bars_src())).unwrap();
+    let (o, next) = x.until(t, "to-bars", 60);
+    assert_eq!(o.outcome, TakeResult::Applied, "{o:?}");
+    let t = x.run(next, 12);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "src:bars");
+    assert_eq!(silenced(&x).as_deref(), Some("excluded:bars"));
+    assert!(
+        !heard(&adapter).contains("bars"),
+        "a silenced output does not make bars heard: {:?}",
+        heard(&adapter)
+    );
+
+    // Not excluded: bars is heard on `b`.
+    x.r.set_audio_mix_minus(1, 0, Vec::new());
+    let t = x.run(t, 3);
+    assert_eq!(silenced(&x), None);
+    assert!(heard(&adapter).contains("bars"));
+
+    // A fade from bars to Program while the return bus is missing: the
+    // destination is silenced (`no_return`), but the outgoing bars is still
+    // heard until the fade lands.
+    x.with_return = false;
+    x.h.try_take(audio_only("to-program", 1, AudioChoice::Program))
+        .unwrap();
+    let mut t = t;
+    while silenced(&x).is_none() {
+        assert!(t < 200, "the fade toward a missing return never started");
+        x.tick(t);
+        t += 1;
+    }
+    assert_eq!(silenced(&x).as_deref(), Some("no_return"));
+    assert!(
+        !x.h.snapshot().outputs[1].audio_settled,
+        "the fade is in flight"
+    );
+    let snap = x.h.snapshot();
+    assert_eq!(snap.outputs[1].audio_outgoing, ["src:bars"], "{snap:?}");
+    assert!(
+        heard(&adapter).contains("bars"),
+        "the outgoing source is heard while the fade lands"
+    );
+    let (o, next) = x.until(t, "to-program", 60);
+    assert_eq!(o.outcome, TakeResult::Applied, "{o:?}");
+    x.run(next, 12);
+    assert!(heard(&adapter).is_empty(), "{:?}", heard(&adapter));
 }

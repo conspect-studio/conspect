@@ -96,6 +96,9 @@ http-body = "1.0.1"
 bytes = "1.10.1"
 async-stream = "0.3.6"
 uuid = { version = "1.23.2", features = ["v4"] }
+# 256-bit sign-in codes and tokens straight from the OS CSPRNG (#1072). Already
+# in the lock through `uuid`.
+getrandom = { version = "0.4", default-features = false }
 # RFC 3339 rendering of the telemetry-consent `changed_at` instant (Conspect,
 # ADR-0052). Pure Rust, no native deps, on the deny.toml allowlist, and already
 # in the CI-green default build (pulled by multiview-licence / multiview-overlay).
@@ -112,6 +115,8 @@ sha2 = "0.11.0"
 sha1 = "0.11.0"
 hmac = "0.13.0"
 subtle = "2.6.1"
+# Verify-only Ed25519 for backend account grants (account_grant.rs).
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
 base64 = "0.23.1"
 
 # OpenAPI 3.1 (utoipa) + Scalar try-it-out, behind the default `openapi` feature.
@@ -177,7 +182,7 @@ serde_path_to_error = "0.1"
 # IPTV guide passthrough (epg-playlist): bounded streaming XMLTV filter and
 # gzip guide snapshots. quick-xml >= 0.41 (RUSTSEC-2026-0194/0195 fixed);
 # flate2 (MIT/Apache-2.0, pure-Rust miniz backend) was already in the lock.
-quick-xml = "0.42"
+quick-xml = "0.43"
 flate2 = "1.1"
 
 # The live HTTP transport for the `zowietek` managed-device driver: OFF by
@@ -205,9 +210,9 @@ multiview-ffmpeg = { workspace = true, optional = true }
 # `zowietek` transport's SSRF screen (SEC-02, CWE-918) canonicalizes a device
 # URL's host to the exact `IpAddr` reqwest will dial (incl. alt-encoded IPv4
 # like `2130706433` and IPv4-mapped IPv6). Already in the lock via reqwest;
-# off-by-default (behind `zowietek`) so it stays out of the scanned default
-# graph (`deny.toml [graph] all-features = false`).
-url = { version = "2", optional = true }
+# always built because browser sign-in (`oauth`, #1072) parses client and redirect
+# URLs with it, and `multiview-config` already has it in the default graph.
+url = "2"
 
 # Certificate facts (subject / issuer / expiry) for the network-path diagnostics
 # (docs/io/iptv-org.md §3a). Pure Rust, already in the lock via rcgen; only built
@@ -376,7 +381,7 @@ x509-parser = "0.18"
 # External Chrome/FFmpeg proof runs in its required Linux CI leg.
 capture-browser-integration = []
 # Authenticated QUIC transport remains opt-in until a production feed factory is wired.
-moq-transport = ["dep:multiview-moq", "dep:url"]
+moq-transport = ["dep:multiview-moq"]
 # #382: a real headless Chrome plays MoQ from the HTTP/3 front door
 # (`tests/h3_chrome_moq.rs`). Needs node + web/ deps, Chrome and ffmpeg/libvpx;
 # run by the `h3-browser-webtransport` CI job.
@@ -418,14 +423,14 @@ moq-browser-integration = ["moq-transport"]
 # scripted transport seam; only the real reqwest-backed transport
 # (`ReqwestTransport`) needs this feature, so the default build stays
 # pure-Rust/socket-free and CI-green.
-"zowietek" = ["dep:reqwest", "dep:url"]
+"zowietek" = ["dep:reqwest"]
 # Off-by-default IPTV-ORG source browser network I/O (ADR-M015, docs/io/iptv-org.md):
 # the catalogue sync HTTP client (fixed iptv-org host) and the deep probe's guarded
 # client + HLS/SCTE parsing. The model/join/index/store/link-tracker/routes are
 # pure Rust and ALWAYS compiled (so the OpenAPI document lists them in every build
 # and `xtask` needs no TLS stack); without this feature refresh/probe answer an
 # honest 503. Pure Rust (reqwest + rustls, no native lib).
-"catalogue" = ["iptv-net", "dep:reqwest", "dep:url", "dep:x509-parser", "dep:hickory-resolver", "dep:tokio-rustls"]
+"catalogue" = ["iptv-net", "dep:reqwest", "dep:x509-parser", "dep:hickory-resolver", "dep:tokio-rustls"]
 # The probe's stage-4 media check (demux + decode via the safe `multiview-ffmpeg`
 # wrappers). Without it the probe honestly reports stage 4 as `skipped`.
 "catalogue-ffmpeg" = ["catalogue", "dep:multiview-ffmpeg", "multiview-ffmpeg/ffmpeg"]
@@ -445,7 +450,7 @@ moq-browser-integration = ["moq-transport"]
 # the SSRF-screened reqwest fetcher. Off by default (the pure parser/filter and
 # the routes are always compiled; without it, URL import/refresh report an
 # honest "no transport" error and pasted M3U text still imports).
-"iptv-net" = ["dep:reqwest", "dep:url"]
+"iptv-net" = ["dep:reqwest"]
 # TEST-ONLY seam — do NOT enable in a shipped build. Exposes the config-watch
 # post-probe interpose hook (`WatchOptions::with_post_probe_interpose`) the
 # probe→apply TOCTOU regression test uses to WRITE the watched file mid-poll.
@@ -475,7 +480,6 @@ moq-browser-integration = ["moq-transport"]
     "tls",
     "dep:instant-acme",
     "dep:reqwest",
-    "dep:url",
     "dep:hickory-resolver",
     "dep:x509-parser",
     "dep:http",

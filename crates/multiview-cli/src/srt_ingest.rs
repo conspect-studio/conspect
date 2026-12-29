@@ -30,6 +30,7 @@
 //! SRT-02). One caller is served at a time; a later caller waits in the
 //! backlog until it ends.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -314,7 +315,7 @@ type Spawn<'a> = dyn Fn(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<()> +
 fn spawn_thread(name: &str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name(name.to_owned())
-        .spawn(body)
+        .spawn_as(multiview_clocksys::ThreadClass::Media, body)
         .map(drop)
 }
 
@@ -441,6 +442,7 @@ mod tests {
         acquire, lock, start_with, Spawn, MAX_READERS, MESSAGE_MAX, READER_BACKLOG_BYTES,
         READER_RECV_TIMEOUT,
     };
+    use multiview_clocksys::SpawnAs as _;
     use multiview_srt_sys::parse_listener_url;
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
@@ -539,7 +541,7 @@ mod tests {
                 }
                 let handle = std::thread::Builder::new()
                     .name(name.to_owned())
-                    .spawn(body)?;
+                    .spawn_as(multiview_clocksys::ThreadClass::Media, body)?;
                 started.lock().unwrap().push(handle);
                 Ok(())
             };

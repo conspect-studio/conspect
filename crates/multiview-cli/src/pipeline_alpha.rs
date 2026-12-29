@@ -711,6 +711,7 @@ mod player_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             live: false,

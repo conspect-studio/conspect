@@ -145,6 +145,12 @@ impl<P: Pacer> MultiviewProgram<P> {
         })
     }
 
+    /// Emit every tick, however late, for a bounded run that waits for its encoder
+    /// (see [`EngineRuntime::keep_every_tick`]). Never for a live program.
+    pub fn keep_every_tick(&mut self) {
+        self.runtime.keep_every_tick();
+    }
+
     /// This program's identity.
     #[must_use]
     pub const fn id(&self) -> &ProgramId {

@@ -236,6 +236,15 @@ pub struct OpusEncoder {
     next_pts: i64,
 }
 
+/// Whether the linked `FFmpeg` has an Opus encoder ([`OpusEncoder::new`]
+/// tries `libopus`, then the native `opus`).
+#[must_use]
+pub fn opus_encoder_available() -> bool {
+    ensure_initialized().is_ok()
+        && (ffmpeg::encoder::find_by_name("libopus").is_some()
+            || ffmpeg::encoder::find(ffmpeg::codec::Id::OPUS).is_some())
+}
+
 impl OpusEncoder {
     /// Open the program Opus encoder at `bit_rate` bits/sec (see
     /// [`PROGRAM_OPUS_BIT_RATE`]): `libopus` (packed `FLT`, 20 ms frames,

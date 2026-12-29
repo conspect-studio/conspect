@@ -508,6 +508,14 @@ impl Limiters {
         self.enabled
     }
 
+    /// Charge one request to `key_id`'s bucket; the `429` when it is over.
+    pub(crate) fn per_key_refusal(&self, key_id: &str) -> Option<Response> {
+        match self.per_api_key.as_ref()?.check(key_id, self.now_ns()) {
+            Decision::Allowed => None,
+            Decision::Limited { retry_after } => Some(too_many(retry_after)),
+        }
+    }
+
     /// The current monotonic time in nanoseconds since construction (saturating).
     fn now_ns(&self) -> u64 {
         (self.clock)()

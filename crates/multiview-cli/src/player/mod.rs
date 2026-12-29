@@ -43,6 +43,8 @@ mod control;
 mod detach;
 mod handle;
 #[cfg(feature = "ffmpeg")]
+mod held;
+#[cfg(feature = "ffmpeg")]
 mod journal;
 mod load;
 mod mailbox;
@@ -75,6 +77,8 @@ pub use transport::{
 
 #[cfg(feature = "ffmpeg")]
 pub use handle::{publish_status, PlayerRuntime, PlayerTelemetry};
+#[cfg(feature = "ffmpeg")]
+pub(crate) use held::HeldPictures;
 #[cfg(feature = "ffmpeg")]
 pub use journal::BindingJournal;
 #[cfg(all(test, feature = "ffmpeg"))]

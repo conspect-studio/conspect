@@ -85,7 +85,7 @@ use crate::verify::{PinnedKey, SignedLease};
 
 /// Append a CBOR head (major type + argument) using the shortest encoding
 /// (preferred serialization, RFC 8949 §4.2.1). `n` is the unsigned argument.
-fn cbor_head(out: &mut Vec<u8>, major: u8, n: u64) {
+pub(crate) fn cbor_head(out: &mut Vec<u8>, major: u8, n: u64) {
     let mt = major << 5;
     if n < 24 {
         out.push(mt | u8::try_from(n).unwrap_or(0));
@@ -112,13 +112,13 @@ fn len_arg(len: usize) -> u64 {
 }
 
 /// Append a CBOR text string (major 3).
-fn cbor_tstr(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn cbor_tstr(out: &mut Vec<u8>, s: &str) {
     cbor_head(out, 3, len_arg(s.len()));
     out.extend_from_slice(s.as_bytes());
 }
 
 /// Append a CBOR byte string (major 2).
-fn cbor_bstr(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn cbor_bstr(out: &mut Vec<u8>, b: &[u8]) {
     cbor_head(out, 2, len_arg(b.len()));
     out.extend_from_slice(b);
 }
@@ -126,7 +126,7 @@ fn cbor_bstr(out: &mut Vec<u8>, b: &[u8]) {
 /// Append a CBOR unsigned integer (major 0). The pre-image times are epoch-ms
 /// (always non-negative); a negative input clamps to 0 (it cannot occur for a
 /// valid timestamp and is never silently mis-encoded as a different number).
-fn cbor_uint(out: &mut Vec<u8>, n: i64) {
+pub(crate) fn cbor_uint(out: &mut Vec<u8>, n: i64) {
     cbor_head(out, 0, u64::try_from(n).unwrap_or(0));
 }
 
@@ -218,6 +218,10 @@ pub enum PopError {
     /// well-formed pre-image, but the guardrails forbid `unwrap`/`expect`).
     #[error("device-PoP COSE_Sign1 could not be built: {0}")]
     Cose(String),
+    /// A device-link proof was asked for a target that is not the uplink
+    /// (`device_pop::DeviceLinkTarget`).
+    #[error("device-PoP target is not the device link: {0}")]
+    Target(String),
 }
 
 /// The device key seam: the bound Ed25519 device keypair the PoP proof is signed
@@ -239,7 +243,7 @@ pub trait DeviceSigner: Send + Sync {
 /// Decode a `^[0-9a-f]{64}$` nonce to its 32 raw bytes, rejecting anything else
 /// (fail closed — never a truncated/zero-padded pre-image). Lower-case only, to
 /// match the server's canonical form exactly.
-fn nonce_hex_to_raw(nonce_hex: &str) -> Result<[u8; 32], PopError> {
+pub(crate) fn nonce_hex_to_raw(nonce_hex: &str) -> Result<[u8; 32], PopError> {
     if nonce_hex.len() != 64 || !nonce_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(PopError::Nonce(format!(
             "expected 64 hex chars, got {} chars",
@@ -264,7 +268,7 @@ fn nonce_hex_to_raw(nonce_hex: &str) -> Result<[u8; 32], PopError> {
 }
 
 /// The SHA-256 of the request body — the `sha256(body)` term of the pre-image.
-fn sha256_body(body: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_body(body: &[u8]) -> [u8; 32] {
     use sha2::{Digest as _, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(body);
@@ -281,7 +285,7 @@ fn sha256_body(body: &[u8]) -> [u8; 32] {
 ///
 /// # Errors
 /// [`PopError::Nonce`] if `nonce_hex` is not 64 lower-case hex.
-pub fn canonical_pop_preimage(
+pub(crate) fn unverified_licensing_pop_preimage(
     htm: &str,
     htu: &str,
     body: &[u8],
@@ -308,8 +312,16 @@ pub fn canonical_pop_preimage(
     Ok(out)
 }
 
+/// **Known not to match the backend; kept on purpose for the licensing loop
+/// (conspect#1104).**
+/// The backend's wire is [`crate::device_pop`] (detached
+/// payload, canonical key order, `body_sha256`, unprotected `iat`). The licensing
+/// calls keep this older encoding until the engine can also install the lease the
+/// backend returns: a proof that succeeds while the install fails leaves the server
+/// advanced and the engine behind (permanent `lease-stale`). See ADR-I007.
+///
 /// Build the `Conspect-Device-PoP` header value: a **standard-base64** (RFC 4648
-/// §4) `COSE_Sign1` the `signer` signs over the [`canonical_pop_preimage`]. The
+/// §4) `COSE_Sign1` the `signer` signs over the [`unverified_licensing_pop_preimage`]. The
 /// protected header pins `alg = EdDSA`; the payload is the pre-image (attached), so
 /// the server recomputes the same pre-image and verifies the signature against the
 /// bound device key. The result is the untagged 4-element `COSE_Sign1` array.
@@ -317,7 +329,7 @@ pub fn canonical_pop_preimage(
 /// # Errors
 /// [`PopError::Nonce`] if `nonce_hex` is malformed; [`PopError::Cose`] if the
 /// `COSE_Sign1` fails to serialise (not expected for a well-formed pre-image).
-pub fn pop_header_value(
+pub(crate) fn unverified_licensing_pop_header(
     signer: &dyn DeviceSigner,
     htm: &str,
     htu: &str,
@@ -328,7 +340,7 @@ pub fn pop_header_value(
 ) -> Result<String, PopError> {
     use coset::{iana, CborSerializable as _, CoseSign1Builder, HeaderBuilder};
 
-    let preimage = canonical_pop_preimage(htm, htu, body, instance_id, nonce_hex, iat)?;
+    let preimage = unverified_licensing_pop_preimage(htm, htu, body, instance_id, nonce_hex, iat)?;
     let protected = HeaderBuilder::new()
         .algorithm(iana::Algorithm::EdDSA)
         .build();
@@ -1205,7 +1217,7 @@ pub fn build_activate_request(
 /// Build the `Conspect-Device-PoP` header for an **activate** request: the base64
 /// `COSE_Sign1` over the canonical pre-image (`htm | htu | sha256(body) |
 /// instance_id | nonce | iat`) with `htm = "POST"`. Identical machinery to
-/// [`pop_header_value`]; the load-bearing difference (ADR-I008) is that `instance_id`
+/// [`unverified_licensing_pop_header`]; the load-bearing difference (ADR-I008) is that `instance_id`
 /// is the **server-assigned** [`DeviceChallenge::instance_id`] (echoed into the
 /// request), so the proof binds the binding the server reserved. `body` is the exact
 /// serialised [`ActivateRequest`] bytes the transport sends; `iat` is epoch seconds.
@@ -1213,7 +1225,7 @@ pub fn build_activate_request(
 /// # Errors
 /// [`PopError`] on a COSE/nonce failure (the caller maps it to a fail-closed
 /// `HeartbeatError::Pop` — no activate is sent without a valid proof).
-pub fn pop_activate_header_value(
+pub(crate) fn unverified_licensing_pop_activate_header(
     signer: &dyn DeviceSigner,
     htu: &str,
     body: &[u8],
@@ -1221,7 +1233,7 @@ pub fn pop_activate_header_value(
     nonce_hex: &str,
     iat: i64,
 ) -> Result<String, PopError> {
-    pop_header_value(signer, "POST", htu, body, instance_id, nonce_hex, iat)
+    unverified_licensing_pop_header(signer, "POST", htu, body, instance_id, nonce_hex, iat)
 }
 
 // ===========================================================================
@@ -1439,14 +1451,15 @@ pub fn build_deactivate_request(binding_id: &str, nonce: &str) -> DeactivateRequ
 
 /// Build the `Conspect-Device-PoP` header for a **rebind** request (ADR-I009): the
 /// base64 `COSE_Sign1` over the canonical pre-image with `htm = "POST"`. Identical
-/// machinery to [`pop_header_value`]; `instance_id` is the device's **OWN** durable
+/// machinery to [`unverified_licensing_pop_header`]; `instance_id` is the device's **OWN** durable
 /// id (continuity — the server verifies the STORED key). `body` is the exact
 /// serialised [`RebindRequest`] bytes the transport sends; `iat` is epoch seconds.
 ///
 /// # Errors
 /// [`PopError`] on a COSE/nonce failure (the caller maps it to a fail-closed
 /// `HeartbeatError::Pop` — no rebind is sent without a valid proof).
-pub fn pop_rebind_header_value(
+#[cfg(test)]
+pub(crate) fn unverified_licensing_pop_rebind_header(
     signer: &dyn DeviceSigner,
     htu: &str,
     body: &[u8],
@@ -1454,7 +1467,7 @@ pub fn pop_rebind_header_value(
     nonce_hex: &str,
     iat: i64,
 ) -> Result<String, PopError> {
-    pop_header_value(signer, "POST", htu, body, instance_id, nonce_hex, iat)
+    unverified_licensing_pop_header(signer, "POST", htu, body, instance_id, nonce_hex, iat)
 }
 
 /// Build the `Conspect-Device-PoP` header for a **deactivate** request (ADR-I009):
@@ -1465,7 +1478,8 @@ pub fn pop_rebind_header_value(
 /// # Errors
 /// [`PopError`] on a COSE/nonce failure (the caller maps it to a fail-closed
 /// `HeartbeatError::Pop` — no deactivate is sent without a valid proof).
-pub fn pop_deactivate_header_value(
+#[cfg(test)]
+pub(crate) fn unverified_licensing_pop_deactivate_header(
     signer: &dyn DeviceSigner,
     htu: &str,
     body: &[u8],
@@ -1473,7 +1487,7 @@ pub fn pop_deactivate_header_value(
     nonce_hex: &str,
     iat: i64,
 ) -> Result<String, PopError> {
-    pop_header_value(signer, "POST", htu, body, instance_id, nonce_hex, iat)
+    unverified_licensing_pop_header(signer, "POST", htu, body, instance_id, nonce_hex, iat)
 }
 
 // ===========================================================================
@@ -2600,7 +2614,7 @@ impl<S: LicenceServer> HeartbeatClient<S> {
             self.config.org_id
         );
         let iat = (self.now_ms)() / 1000; // epoch seconds (server checks ±60s)
-        let header = pop_header_value(
+        let header = unverified_licensing_pop_header(
             signer.as_ref(),
             "POST",
             &htu,
@@ -3083,7 +3097,7 @@ impl<S: LicenceServer> HeartbeatClient<S> {
             self.config.org_id
         );
         let iat = (self.now_ms)() / 1000; // epoch seconds (server checks ±60s)
-        let header = pop_activate_header_value(
+        let header = unverified_licensing_pop_activate_header(
             signer.as_ref(),
             &htu,
             body,
@@ -3301,7 +3315,7 @@ impl<S: LicenceServer> HeartbeatClient<S> {
             self.config.org_id
         );
         let iat = (self.now_ms)() / 1000; // epoch seconds (server checks ±60s)
-        let header = pop_header_value(
+        let header = unverified_licensing_pop_header(
             signer.as_ref(),
             "POST",
             &htu,
@@ -3650,3 +3664,7 @@ mod tests {
         assert!(serde_json::from_str::<Transport>("\"direct\"").is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "heartbeat_unverified_pop_tests.rs"]
+mod unverified_pop_tests;

@@ -112,7 +112,25 @@ fn submit_for_existing_player(
     // The op id is minted inside the idempotency reservation and threaded into
     // the command so the 202 body and the engine command share one id (so
     // `CorrKey::for_command` correlates the realtime outcome).
-    submit_accepted(state, idem, build)
+    //
+    // `submitted` stays `None` on an idempotent replay (`build` does not run),
+    // so each operation is audited once.
+    let mut submitted = None;
+    let response = submit_accepted(state, idem, |op| {
+        let command = build(op.clone());
+        submitted = Some((op, command.kind()));
+        command
+    })?;
+    if let Some((op, kind)) = submitted {
+        state.audit(
+            &principal.key_id,
+            crate::audit::AuditAction::Command,
+            "media-player",
+            id,
+            Some(serde_json::json!({"command": kind, "operation_id": op.to_string()})),
+        );
+    }
+    Ok(response)
 }
 
 /// Submit a [`Command::MediaTransport`] for an existing player.

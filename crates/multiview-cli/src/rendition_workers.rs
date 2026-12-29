@@ -17,6 +17,7 @@
 //! protocol exists to prevent: an encoder may emit zero to many packets per
 //! call, may hold packets back, and may return them on later calls.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -396,7 +397,7 @@ impl RenditionWorker {
         let worker_progress = Arc::clone(&progress);
         let thread = thread::Builder::new()
             .name(format!("multiview-video-rendition-{key_index}"))
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::OnAir, move || {
                 let proof = encoder.reorder_bound();
                 let mut watermarks = WatermarkTracker::new();
                 while let Ok(item) = receiver.recv() {
@@ -577,6 +578,9 @@ pub struct AudioJob {
     pub program: Vec<f32>,
     /// Per selected discrete track: interleaved samples, or `None` for silence.
     pub tracks: Vec<Option<Vec<f32>>>,
+    /// Per mix-minus return (#1070): its post-loudnorm interleaved samples,
+    /// `frames` long. Empty when no output declares a return.
+    pub returns: Vec<Vec<f32>>,
 }
 
 /// The encode side of the audio worker: encode one job's streams, flush at EOF.
@@ -620,7 +624,7 @@ impl AudioEncodeWorker {
         let (input, receiver) = mpsc::sync_channel::<AudioJob>(AUDIO_WORKER_QUEUE_TICKS);
         let thread = thread::Builder::new()
             .name("multiview-audio-encode".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::OnAir, move || {
                 while let Ok(job) = receiver.recv() {
                     let packets = work.encode(&job)?;
                     on_packets(job.tick, packets)?;
@@ -722,6 +726,7 @@ mod audio_worker_tests {
             frames: 1602,
             program: vec![0.0; 1602 * 2],
             tracks: vec![Some(vec![0.0; 1602 * 2]), None],
+            returns: Vec::new(),
         }
     }
 

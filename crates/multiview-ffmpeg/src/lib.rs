@@ -324,7 +324,7 @@ pub use decode::{ensure_initialized, DecodedFrameInfo, VideoDecoder};
 
 #[cfg(feature = "ffmpeg")]
 pub use decode_stream::{
-    in_band_headers, DecodedAudioFrame, DecodedVideoFrame, StreamAudioDecoder, StreamVideoDecoder,
+    DecodedAudioFrame, DecodedVideoFrame, StreamAudioDecoder, StreamVideoDecoder,
 };
 
 #[cfg(feature = "ffmpeg")]
@@ -350,8 +350,8 @@ pub use mux::{IoBudget, Muxer, PacketWriter};
 
 #[cfg(feature = "ffmpeg")]
 pub use opus::{
-    OpusDecoder, OpusEncoder, OPUS_CHANNELS, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE,
-    PROGRAM_OPUS_BIT_RATE,
+    opus_encoder_available, OpusDecoder, OpusEncoder, OPUS_CHANNELS, OPUS_FRAME_SAMPLES,
+    OPUS_SAMPLE_RATE, PROGRAM_OPUS_BIT_RATE,
 };
 
 #[cfg(feature = "ffmpeg")]

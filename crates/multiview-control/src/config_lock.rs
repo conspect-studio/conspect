@@ -73,6 +73,10 @@ fn is_operational_or_recovery(path: &str) -> bool {
     if p == "/licence" || p.starts_with("/licence/") {
         return true;
     }
+    // Disconnecting an app removes access; a lapsed lease must not keep it in.
+    if p.starts_with("/connected-apps/") || p.starts_with("/registered-apps/") {
+        return true;
+    }
     // Operational commands (program start/stop/swap) are continuity, not config.
     if matches!(p, "/commands/start" | "/commands/stop" | "/commands/swap") {
         return true;
@@ -171,6 +175,10 @@ mod tests {
         assert!(is_operational_or_recovery("/api/v1/licence/lease"));
         assert!(is_operational_or_recovery("/licence/lease"));
         assert!(is_operational_or_recovery("/api/v1/licence"));
+        assert!(is_operational_or_recovery("/api/v1/connected-apps/x"));
+        assert!(is_operational_or_recovery("/api/v1/registered-apps/app-x"));
+        // Adding an app is not removing one.
+        assert!(!is_operational_or_recovery("/api/v1/registered-apps"));
         // Operational continuity.
         assert!(is_operational_or_recovery("/api/v1/commands/start"));
         assert!(is_operational_or_recovery("/api/v1/commands/stop"));

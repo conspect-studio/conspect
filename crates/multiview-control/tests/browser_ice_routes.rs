@@ -91,15 +91,16 @@ async fn empty_relay_and_rate_bounds() {
     let response = send(&app, request(path, Some(ADMIN_TOKEN))).await;
     assert_eq!(response.status(), 429);
     assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(
-        send(
-            &app,
-            request("/api/v1/preview/program/ice-config", Some(ADMIN_TOKEN))
-        )
-        .await
-        .status(),
-        200
-    );
+    // Another source has a budget of its own. Two sources can share a cell of the
+    // limiter, by design and once in 4096 runs (#1107); four others cannot all.
+    let mut admitted = 0;
+    for other in ["program", "inputs/a", "inputs/b", "inputs/c"] {
+        let path = format!("/api/v1/preview/{other}/ice-config");
+        let status = send(&app, request(&path, Some(ADMIN_TOKEN))).await.status();
+        assert!(status == 200 || status == 429, "{other}: {status}");
+        admitted += u32::from(status == 200);
+    }
+    assert!(admitted > 0, "one source used up the budget of all");
 }
 
 #[tokio::test]

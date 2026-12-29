@@ -577,3 +577,32 @@ async fn failed_load_operation_reports_typed_reason() {
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+/// Every transport write is audited once, under the caller's id; a replay adds
+/// nothing (#1072: an MCP sign-in must be traceable on every write).
+#[tokio::test]
+async fn transport_writes_are_audited_once_per_operation() {
+    let (h, _store) = harness_with_players(&["vt-1"]);
+    for _ in 0..2 {
+        let mut request = post_if_match("/api/v1/media/players/vt-1/pause", OPERATOR_TOKEN, None);
+        request
+            .headers_mut()
+            .insert("idempotency-key", "pause-once".parse().unwrap());
+        assert_eq!(
+            send(&h.router, request).await.status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    let entries = body_json(
+        send(
+            &h.router,
+            get("/api/v1/audit?object_id=vt-1", OPERATOR_TOKEN),
+        )
+        .await,
+    )
+    .await;
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["actor"], "operator-key");
+    assert_eq!(entries[0]["object_kind"], "media-player");
+}

@@ -189,6 +189,7 @@ pub(super) async fn resolve(
                 .principal_for_key(&owner.key_id)
                 .filter(|current| current.role.require(Action::Write).is_ok()),
             AuthOrigin::Jwt | AuthOrigin::LocalAdmin => Some(owner.clone()),
+            AuthOrigin::ConnectedApp => None,
         };
         let (scanner, policy, id) = (scanner.clone(), Arc::clone(&policy), id.clone());
         Box::pin(async move {

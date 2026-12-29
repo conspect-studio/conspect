@@ -49,6 +49,23 @@ function renderSettings(): void {
 }
 
 describe("SettingsPage configuration-file card", () => {
+  it("gives every section title the same heading level", async () => {
+    renderSettings();
+    await screen.findByRole("heading", { name: /configuration file/i });
+    for (const name of [
+      "Appearance",
+      "Language",
+      "API access",
+      "Connected apps",
+      "Configuration file",
+      "Integrations — Windy",
+      "Configuration export",
+      "Notifications",
+    ]) {
+      expect(screen.getByRole("heading", { name, level: 2 })).toBeInTheDocument();
+    }
+  });
+
   it("shows the watched path and the watch-active state", async () => {
     renderSettings();
     // The card exists…

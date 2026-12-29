@@ -61,6 +61,7 @@ use crate::output_window_registry::{
     SubscribeError, Subscription, SubscriptionFactory, SubscriptionRevokeHandle,
     SubscriptionWindow, VideoDescriptor,
 };
+use multiview_clocksys::SpawnAs as _;
 use multiview_control::cast_streams::identity::{CastAttachment, Component, GateRefusal};
 use multiview_control::{
     auth::Principal,
@@ -676,6 +677,26 @@ impl AuthorizedFeedFactory for RegistryFeedFactory {
             })
             .cloned()
             .collect::<Vec<_>>();
+        // Authorise the selected output first: a principal that may not see it
+        // is refused. A sibling rung it may not see is left out, never a
+        // refusal of its own output and never a widening (review finding 6:
+        // an account play session or an output-scoped key sees only its
+        // permitted rungs; with fewer than two the single-output path serves).
+        let permitted = |binding: &EffectiveBinding| -> Result<(), MoqReject> {
+            let dependencies = binding
+                .dependencies
+                .iter()
+                .map(typed_dependency)
+                .collect::<Vec<_>>();
+            metadata::authorize_dependencies(principal, &dependencies)?;
+            let sources = binding
+                .source_dependencies()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            metadata::authorize_binding(principal, scope, &binding.output_id, &sources)
+        };
+        permitted(&selected)?;
+        family.retain(|binding| permitted(binding).is_ok());
         if family.len() < 2 {
             return Ok(None);
         }
@@ -693,17 +714,8 @@ impl AuthorizedFeedFactory for RegistryFeedFactory {
             return Ok(None);
         }
         for binding in &family {
-            let dependencies = binding
-                .dependencies
-                .iter()
-                .map(typed_dependency)
-                .collect::<Vec<_>>();
-            metadata::authorize_dependencies(principal, &dependencies)?;
-            let sources = binding
-                .source_dependencies()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            metadata::authorize_binding(principal, scope, &binding.output_id, &sources)?;
+            // Re-checked (cheap) so the admission boundary stays explicit.
+            permitted(binding)?;
             factory_video(&binding.video)?;
             if binding.video.cadence != selected.video.cadence {
                 return Err(MoqReject::Codec);
@@ -1001,7 +1013,7 @@ fn spawn_group_worker(
     let worker_stop = stop.clone();
     let join = thread::Builder::new()
         .name("moq-family-convert".into())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
             run_group(&sink, &worker_stop, generation, &mut rungs);
         })
         .map_err(|_| MoqReject::Unavailable)?;
@@ -1712,8 +1724,9 @@ impl OffClockWorker {
         });
         let join = match thread::Builder::new()
             .name("moq-window-convert".to_owned())
-            .spawn(move || state.run(&thread_stop, &cancelled_rx))
-        {
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
+                state.run(&thread_stop, &cancelled_rx);
+            }) {
             Ok(join) => join,
             Err(error) => {
                 observer.abort();
@@ -2974,6 +2987,71 @@ mod tests {
             .attach_shared(&denied, &WhepScope::Output("rung-0".into()), sink)
             .is_err());
         assert_eq!(registry.active_subscriptions(), 0);
+    }
+    /// Review finding 6: a principal scoped to ONE output of a rendition family
+    /// (an account play session, an output-scoped API key) is never refused its
+    /// own output because a sibling rung is outside its scope, and never gains
+    /// the sibling: the grouped path steps aside (`None`) and the single-output
+    /// path serves it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_principal_scoped_to_one_rung_falls_back_to_its_own_output() {
+        let bindings = (0..3)
+            .map(|index| {
+                let mut binding = binding(&format!("rung-{index}"), index, GENERATION, 640, 360);
+                binding.audio.clear();
+                binding.video.bitrate_bps = Some(250_000 * (u64::try_from(index).unwrap() + 1));
+                binding
+            })
+            .collect::<Vec<_>>();
+        let registry = FeedRegistry::new(&bindings).unwrap();
+        let factory = registry.factory();
+        let scoped = operator(None, Some(vec!["rung-0".into(), "program:program".into()]));
+        let (sink, _) = Fence::ladder_channel(4);
+        assert!(
+            matches!(
+                factory.attach_shared(&scoped, &WhepScope::Output("rung-0".into()), sink.clone()),
+                Ok(None)
+            ),
+            "no grouped feed (it would carry rungs outside the scope), and no refusal"
+        );
+        sink.revoke();
+        assert_eq!(
+            registry.active_subscriptions(),
+            0,
+            "nothing of the family attached"
+        );
+        let (fence, _) = Fence::channel(4);
+        let single = factory
+            .attach(&scoped, &WhepScope::Output("rung-0".into()), fence.clone())
+            .unwrap();
+        assert_eq!(registry.active_subscriptions(), 1, "only its own output");
+        fence.revoke();
+        drop(single);
+        // A principal scoped to two of the three rungs gets exactly those two
+        // as its ladder: never the third.
+        let two = operator(
+            None,
+            Some(vec![
+                "rung-0".into(),
+                "rung-1".into(),
+                "program:program".into(),
+            ]),
+        );
+        let (sink, _) = Fence::ladder_channel(4);
+        let feed = factory
+            .attach_shared(&two, &WhepScope::Output("rung-0".into()), sink.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(feed.alternatives.len(), 2);
+        assert_eq!(registry.active_subscriptions(), 2, "rung-2 is not attached");
+        sink.revoke();
+        drop(feed);
+        // A principal that may not see its own output is still refused.
+        let other = operator(None, Some(vec!["rung-9".into(), "program:program".into()]));
+        let (sink, _) = Fence::ladder_channel(4);
+        assert!(factory
+            .attach_shared(&other, &WhepScope::Output("rung-0".into()), sink)
+            .is_err());
     }
     #[test]
     fn dynamic_factory_follows_run_slot_without_stale_global_state() {

@@ -102,6 +102,7 @@ async fn unknown_machine_paths_are_not_the_ui() {
     let h = harness();
     for path in [
         "/.well-known",
+        "/oauth/authorize",
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/mcp",
         "/.well-known/oauth-authorization-server",

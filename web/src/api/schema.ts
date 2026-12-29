@@ -369,7 +369,8 @@ export interface paths {
          * `POST /api/v1/cast/streams` — mint a cast stream token (role: write; no
          *     `Idempotency-Key`). `output` uses that cast output as it is (the caller
          *     must be authorized for the output on both axes AND for the feed it
-         *     shows); `feed` picks an output already showing it, else takes a free one
+         *     shows); `feed` picks the best size for the feed (never enlarged when that
+         *     can be avoided), then an output already showing it, else takes a free one
          *     to it (operation `cast:<uuid>`, never persisted); neither = Program.
          */
         post: operations["create_cast_stream"];
@@ -803,6 +804,40 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connected-apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/connected-apps` — apps connected by browser sign-in (role: admin). */
+        get: operations["list_connected_apps"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connected-apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** `DELETE /api/v1/connected-apps/{id}` — disconnect an app (role: admin). */
+        delete: operations["disconnect_app"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3031,6 +3066,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/registered-apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/registered-apps` — registered apps (role: admin). */
+        get: operations["list_registered_apps"];
+        put?: never;
+        /** `POST /api/v1/registered-apps` — register an app (role: admin). */
+        post: operations["add_registered_app"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/registered-apps/{client_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/v1/registered-apps/{client_id}` — remove an app and disconnect
+         *     it (role: admin).
+         */
+        delete: operations["remove_registered_app"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/routing": {
         parameters: {
             query?: never;
@@ -3356,6 +3429,62 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sources/{id}/recording": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the recording of a source (role: read; per-object authz). */
+        get: operations["get_recording"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sources/{id}/recording/arm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Arm the recording of a source (role: write; per-object authz; audited).
+         * @description Uses the source's own recording settings. A source that is idle is started for as
+         *     long as the recording is armed. The body is the state right after the request,
+         *     normally `waiting`: a file begins at the next key frame.
+         */
+        post: operations["arm_recording"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sources/{id}/recording/disarm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** End the recording of a source (role: write; per-object authz; audited). */
+        post: operations["disarm_recording"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sources/{id}/start": {
         parameters: {
             query?: never;
@@ -3411,6 +3540,32 @@ export interface paths {
          *     `on_demand` to let it stop.
          */
         post: operations["stop_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sources/{id}/tally": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/sources/{id}/tally`: a server-sent-event stream of the
+         *     source's tally. On connect (with or without `Last-Event-ID`) a `tally`
+         *     snapshot; then a `tally` event on every change, a `: hb` comment every
+         *     second. The credential is re-checked every [`REAUTH_EVERY`]: an ended
+         *     contributor session sends `ended {reason}` and closes; a revoked
+         *     credential sends `ended {"reason":"revoked"}` and closes; an unavailable
+         *     authority ([`UNAVAILABLE_LIMIT`] times in a row) reads `unknown` and keeps
+         *     the stream.
+         */
+        get: operations["stream_tally"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4299,6 +4454,11 @@ export interface components {
             operation_id: string;
         };
         /**
+         * @description What the operator allowed the app to do. Admin is never issued.
+         * @enum {string}
+         */
+        Access: "view" | "operate";
+        /**
          * @description One immutable account-audit entry: who did what, and when.
          *
          *     The four spec fields (brief §11: `{at, actor, kind, detail}`) plus a
@@ -4387,6 +4547,14 @@ export interface components {
          * @enum {string}
          */
         ActivationMode: "activate_immediate" | "activate_scheduled_absolute" | "activate_scheduled_relative";
+        /** @description The new app, with its secret. */
+        AddedApp: components["schemas"]["RegisteredApp"] & {
+            /**
+             * @description The OAuth client secret. It is shown only here. To get another one,
+             *     remove the app and add it again.
+             */
+            client_secret: string;
+        };
         /**
          * @description `OpenAPI` mirror of [`multiview_core::alarm::AlarmKind`] (probe/fault taxonomy).
          *
@@ -4598,6 +4766,11 @@ export interface components {
             object_id: string;
             /** @description The resource collection the object belongs to (e.g. `layout`). */
             object_kind: string;
+            /**
+             * @description The key whose holder connected the app that acted, when `actor` (or the
+             *     object) is a connected app, `oauth:<id>`.
+             */
+            parent_key_id?: string | null;
             /**
              * @description Server-issued X-Request-Id for the originating API write, when known.
              *     Absent for background work without an HTTP request context.
@@ -5414,6 +5587,57 @@ export interface components {
             revision: components["schemas"]["RevisionId"];
             /** @description The stable target key this revision belongs to (e.g. `layout:wall`). */
             target: string;
+        };
+        /** @description One connected app. */
+        ConnectedApp: {
+            /** @description What the operator allowed. The app never exceeds its key's current role. */
+            access: components["schemas"]["Access"];
+            /**
+             * @description The name the app claims; any app can claim any name. For a registered
+             *     app: the name an administrator gave it.
+             */
+            claimed_name: string;
+            /**
+             * @description The host of that address, which is the verified identity. For a
+             *     registered app: the host its sign-in returned to, which nothing verified.
+             */
+            client_host: string;
+            /**
+             * @description The app's client id: the web address of its description, or the id of a
+             *     registered app.
+             */
+            client_id: string;
+            /**
+             * Format: int64
+             * @description When it connected, Unix seconds.
+             */
+            connected_at: number;
+            /**
+             * Format: int64
+             * @description When it is disconnected at the latest, Unix seconds.
+             */
+            expires_at: number;
+            /** @description Its id. Audit entries name the app as `oauth:<id>`. */
+            id: string;
+            /**
+             * Format: int64
+             * @description When it last called or renewed its access, Unix seconds.
+             */
+            last_used_at?: number | null;
+            /** @description The Conspect key the operator signed in with. */
+            parent_key_id: string;
+            /** @description Only for a registered app: its client id in `/api/v1/registered-apps`. */
+            registered_app_id?: string | null;
+        };
+        /** @description The connected apps, and where to connect another. */
+        ConnectedApps: {
+            /** @description Every connected app, oldest first. */
+            apps: components["schemas"]["ConnectedApp"][];
+            /**
+             * @description The address to add in an MCP client, from the configured public origin.
+             *     `null` when the front door does not serve browser sign-in.
+             */
+            sign_in_url: string | null;
         };
         /** @description An IS-05 connection request `PATCH`ed to a `/staged` endpoint. */
         ConnectionRequest: {
@@ -7692,6 +7916,29 @@ export interface components {
              */
             udp443_steering: components["schemas"]["Udp443Steering"];
         };
+        /** @description The app to add. */
+        NewRegisteredApp: {
+            /**
+             * @description Leave out to return through My Home Assistant, as Home Assistant
+             *     does by default. Without My Home Assistant: the start of the address
+             *     that opens Home Assistant, for example `https://home.example.com`.
+             */
+            address?: string | null;
+            /** @enum {string} */
+            app: "home_assistant";
+            /** @description The name to show, at most 80 characters. Default: Home Assistant. */
+            name?: string | null;
+        } | {
+            /** @enum {string} */
+            app: "other";
+            /** @description The name to show, at most 80 characters. */
+            name: string;
+            /**
+             * @description 1 to 8 addresses that a sign-in may return to. Each is HTTPS with a
+             *     host name, or HTTP to `localhost`, `127.0.0.1` or `[::1]` (any port).
+             */
+            redirect_uris: string[];
+        };
         /**
          * @description [`NetworkCapability::nft_floor`] (design note, "Slice 3 as built, part B").
          * @enum {string}
@@ -7742,6 +7989,12 @@ export interface components {
         OriginFollowDoc: "manual" | "notify" | "auto";
         /** @description `OpenAPI` mirror of `multiview_config::audio::OutputAudio`. */
         OutputAudioDoc: {
+            /**
+             * @description Mix-minus return: declared source ids this output's program leaves out
+             *     (at most 8 distinct sets per document; needs the program bus; not with
+             *     `slots.audio`). Omitted or empty = the ordinary program.
+             */
+            exclude?: string[];
             /**
              * @description `auto` (program + every declared track), `program` (mixed bus) or
              *     `tracks` (explicit selection).
@@ -8167,6 +8420,15 @@ export interface components {
         OutputRouteState: {
             /** @description The configured audio feed (`"follow"` unless set). */
             audio: Record<string, never>;
+            /**
+             * @description Why a mix-minus return output is silent although its audio names a
+             *     feed (`effective_audio` is then `"none"`): `{"reason": "excluded",
+             *     "source": id}` (the routed source is one its return leaves out;
+             *     `{"reason": "excluded", "redacted": true}` when the caller may not
+             *     read that source) or `{"reason": "no_return"}` (its return bus is
+             *     missing). Absent otherwise (#1070).
+             */
+            audio_silenced?: Record<string, never> | null;
             /**
              * @description The configured (persisted) video feed, redacted by the same rule. It
              *     differs from `video` after a refused start-up take or a fallback: the
@@ -9220,6 +9482,11 @@ export interface components {
              */
             max_ms: number;
         };
+        /**
+         * @description What the recording of a source is doing.
+         * @enum {string}
+         */
+        RecordingState: "idle" | "waiting" | "recording" | "disk_full" | "failing" | "stuck" | "refused";
         /** @description Owner-scoped recording metadata. No path, credentials or owner identity. */
         RecordingView: {
             /** @description Immutable recording identity. */
@@ -9407,6 +9674,30 @@ export interface components {
             start_now?: boolean;
             /** @description Landing intent of each scheduled load (default resume). */
             then?: components["schemas"]["LoadThen"];
+        };
+        /** @description One registered app. Its client secret is not stored and cannot be shown. */
+        RegisteredApp: {
+            /**
+             * Format: int64
+             * @description When it was added, Unix seconds.
+             */
+            added_at: number;
+            /** @description The OAuth client ID. */
+            client_id: string;
+            /** @description The name an administrator gave it. */
+            name: string;
+            /** @description Where a sign-in may return to. */
+            redirect_uris: string[];
+        };
+        /** @description Every registered app. */
+        RegisteredApps: {
+            /** @description The apps, oldest first. */
+            apps: components["schemas"]["RegisteredApp"][];
+            /**
+             * @description Whether apps can be added. `false` when browser sign-in is off, or when
+             *     the stored list cannot be used.
+             */
+            available: boolean;
         };
         /**
          * @description An IS-04 **registration request**: the `{type, data}` body posted to a
@@ -10053,7 +10344,7 @@ export interface components {
             new_encoders: number;
             /** @description Live-opened encoder sessions in use (whole-system principals only). */
             sessions_in_use?: number | null;
-            /** @description The session limit (whole-system principals only). */
+            /** @description Sampled GPU encoder ceiling, if the driver reported one. Not a cap. */
             sessions_max?: number | null;
         };
         /**
@@ -10482,6 +10773,36 @@ export interface components {
             /** @description The managed source id to bind into the cell. */
             input_id: string;
         };
+        /** @description The recording of one source. */
+        SourceRecordingView: {
+            /**
+             * Format: int32
+             * @description Sound tracks in the current recording; absent before the source has sent
+             *     anything. 0 when the source has its sound in a connection of its own.
+             */
+            audio_tracks?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes in those files.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Finished files since it was armed.
+             */
+            files: number;
+            /** @description The source id. */
+            id: string;
+            /** @description The last error. Never a path or an address. */
+            last_error?: string | null;
+            /**
+             * Format: int64
+             * @description Packets that were not recorded because the disk was too slow.
+             */
+            lost_packets: number;
+            /** @description What it is doing. */
+            state: components["schemas"]["RecordingState"];
+        };
         /** @description The request envelope for `POST`/`PUT /api/v1/sources/{id}` (`name` + body). */
         SourceResourceInputDoc: {
             /** @description The source document. */
@@ -10494,6 +10815,28 @@ export interface components {
          * @enum {string}
          */
         SourceStartingPhase: "queued" | "opening" | "awaiting_media";
+        /** @description One source's tally, as the stream delivers it. */
+        SourceTally: {
+            /**
+             * @description Heard in programme `main`'s mix (or a routed output's own audio);
+             *     always `false` when `state` is `unknown`.
+             */
+            audible: boolean;
+            /**
+             * @description The programmes / outputs carrying its picture (`main`, `output:<id>`),
+             *     names only; empty unless `on_programme`.
+             */
+            programmes: string[];
+            /** @description The source id (echoed so a client can assert it). */
+            source_id: string;
+            /** @description The state. */
+            state: components["schemas"]["SourceTallyState"];
+        };
+        /**
+         * @description A contributor's tally state.
+         * @enum {string}
+         */
+        SourceTallyState: "on_programme" | "on_preview" | "not_used" | "unknown";
         /** @description `OpenAPI` mirror of `multiview_config::SourceWallClock` (ADR-0038 verb). */
         SourceWallClockDoc: {
             /** @description `use` (rebase when Trusted) or `discard` (reclock-to-house). */
@@ -12725,7 +13068,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `engine-busy`: the take onto the cast output did not settle within 3 s. */
+            /** @description `engine-busy`: the take onto the cast output did not settle in time (at most 12 s). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -13056,7 +13399,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused:*`). */
+            /** @description `cast-unavailable` (no usable cast output, the engine is not running, or the output's own error), `cast-capacity` (every cast output in use, or 32 streams / 8 for this caller), `cast-no-encoder` (no free encoder session for the take), `cast-feed-changed` (the output's feed kept changing while the stream was being created: retry), or a routing refusal of the take passed through (`switcher-required`, `aux-capacity`, `output-kind-unroutable`, `routing-unavailable`, `refused-*`; `refused-feed-not-fresh`: the feed had no picture for about 10 s). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13083,7 +13426,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `engine-busy`: the take could not be enqueued or did not settle within 3 s. */
+            /** @description `engine-busy`: the take could not be enqueued or did not settle in time (at most 12 s). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -14073,6 +14416,101 @@ export interface operations {
             };
             /** @description Authenticated but not authorized to read. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_connected_apps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every connected app, and the address to connect another. The answer is the same on every listener. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectedApps"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disconnect_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connected-app id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Disconnected. Its tokens are refused from now on, also after a restart. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app is connected: it was already disconnected, or it expired. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `connected-app-storage`: the change could not be saved. The app is refused now but may be able to connect again after a restart. Try again. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -21328,6 +21766,170 @@ export interface operations {
             };
         };
     };
+    list_registered_apps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every registered app, without its secret. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegisteredApps"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator with a Conspect key. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_registered_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewRegisteredApp"];
+            };
+        };
+        responses: {
+            /** @description Added. The only answer that has the client secret. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddedApp"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator with a Conspect key. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `registered-apps-full`: 64 apps are registered. Also `config_locked`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name or an address cannot be used. The detail starts with the field. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `connected-app-storage`: the app could not be saved and was not added; try again. `registered-apps-unavailable`: browser sign-in is off, or the stored list cannot be used. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_registered_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The app's client ID. */
+                client_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed, with all its connections. Its secret and tokens are refused from now on, also after a restart. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an unscoped administrator with a Conspect key. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app is registered. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `connected-app-storage`: the change could not be saved. The app is refused now but may be able to connect again after a restart. Try again. `registered-apps-unavailable`: browser sign-in is off, or the stored list cannot be used; no registered app has access. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_routing: {
         parameters: {
             query?: never;
@@ -22525,6 +23127,174 @@ export interface operations {
             };
         };
     };
+    get_recording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the recording is doing. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceRecordingView"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authorized to read this source. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such source. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    arm_recording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Armed; the body is what the recording is doing. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceRecordingView"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authorized to operate this source. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such source. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It cannot be recorded; the detail says why. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disarm_recording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The recording ends; the body is what it is doing. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceRecordingView"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authorized to operate this source. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such source. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This run cannot record sources. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     start_source: {
         parameters: {
             query?: never;
@@ -22684,6 +23454,74 @@ export interface operations {
             };
             /** @description Still in use; the detail names every consumer. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    stream_tally: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-sent events: `tally` (a SourceTally; snapshot on connect, then on change), `: hb` every second, `ended {reason}` when the contributor session ends (reason slug: user-stopped, operator-ended, member-removed, engine-unlinked, organisation-ended, account-ended, taken-over, session-ended) or the credential is revoked (`revoked`), or a newer stream of the same credential and source replaced this one (`replaced`; terminal: the client must not reconnect automatically). `on_programme` and `audible` are held for at least 1 s; `unknown` means not certain. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["SourceTally"];
+                };
+            };
+            /** @description Missing, invalid or revoked credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not this session's source, or not authorized to read it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The contributor session ended; `detail` is the reason slug. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many open tally streams for this credential or this node. At the credential's limit, a stream for a source it already streams replaces its oldest one (which ends with `replaced`) instead, unless that one is younger than 10 s. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The session authority is unavailable. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

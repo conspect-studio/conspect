@@ -223,6 +223,9 @@ pub mod source_event_test_inject;
 /// (invariant #10).
 pub mod system_capabilities;
 pub mod system_metrics;
+/// The engine uplink client (Android connect): revoke sync over the backend hub.
+#[cfg(feature = "heartbeat")]
+pub mod uplink;
 /// Live WHEP preview egress provider (ADR-P006), gated behind `webrtc-native`:
 /// wires the native `multiview-webrtc` `WhepEgress` into the control plane so a
 /// browser can WHEP-play a preview tap over real DTLS/SRTP, with audio, on all
@@ -294,6 +297,12 @@ mod binding_delivery;
 pub mod cast_output;
 /// Bounded process exit after a fatal fault or a stop signal (#309).
 pub mod exit_watchdog;
+/// ISO recording: one source on its own, as received (#95).
+#[cfg(feature = "ffmpeg")]
+pub mod iso_recorder;
+/// Which sources are being recorded, for the control API (#95).
+#[cfg(feature = "ffmpeg")]
+pub mod iso_recording;
 /// Existing encoded output conversion and authorized MoQ family adapter.
 #[cfg(feature = "moq-output")]
 pub mod moq_outputs;
@@ -421,6 +430,10 @@ pub mod cast_webrtc;
 /// reqwest WHIP signaller).
 #[cfg(feature = "webrtc-native")]
 pub mod webrtc_outputs;
+/// Mix-minus return audio on a `webrtc` / `whip_push` output (#1070
+/// follow-up 2): a per-output Opus pump onto the output's egress feed.
+#[cfg(feature = "webrtc-native")]
+pub mod webrtc_return_audio;
 
 /// The network front door (ADR-0107 slice 1): one dual-stack UDP socket for
 /// MoQ and WebRTC, on its own runtime, when `[network]` is configured.

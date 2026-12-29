@@ -105,7 +105,27 @@ video.m3u8 / audio.m3u8
 
 Token rules, limits, expiry and the redaction guarantees are in ADR-0111 decision 5. A take issued by the cast
 API has an operation id that starts with `cast:` and is not written to `[[routing.output]]`; when the last
-stream of an output ends, the output goes back to Program after a 10 s linger.
+stream of an output ends, the output goes back to Program after a 10 s linger, but only while it shows (or is
+being taken to) a feed that the cast API put there. A take by someone else stays.
+
+**Size of a new cast.** Without a named output, the engine decides the size first. It uses only the display's limit
+(1280x720 for a Nest Hub, else none) and the feed's own size: a layout's canvas, a source's probed size, or the
+running canvas when the size is not known. Casts that already play have no part in it. The picture is fitted
+whole into the output, so the scale decides: the best size is the one with the largest picture that is not enlarged,
+else the one that enlarges it least. A 1440x1080 source gets a 1920x1080 output (1:1, with bars at the sides). Inside
+that size, an
+output that already casts the feed is shared, then a free output is used. A different size is used only when no output
+of the best size can be used: each one casts another feed, no encoder is free, or the feed gives no picture there in
+time. The log then has one line, `cast: not the best size`, with `wanted`, `given` and `reason`. After each
+refusal the engine chooses again from the state at that moment. When only the take was the problem (for example no
+picture in time), it tries only outputs that already show the feed, so there is no second long wait. A sharper picture next
+to a smaller one of the same feed costs a second encoder. Sessions that play are never moved.
+
+**Slow feeds.** The router refuses each take whose feed has no fresh picture after 50 ticks. A stream creation
+then issues a new take, for 10 s in total, and answers within 12 s (`lifecycle::take_when_fresh`). Only the HTTP
+request waits; the router and the output clock do not. The creation stops when another take moves the output. It
+releases its claim on each exit, also when the client disconnects. The reconnect loop of maintained sessions does
+not wait: it has its own retries.
 
 **Takes re-authorize tokens.** Every path that changes what a cast output carries (routing and patch takes, the
 cast API's own take and take-back, a layout edit or delete, the audio-routing PUT) checks each live token on that

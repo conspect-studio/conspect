@@ -219,6 +219,8 @@ The **production-switcher layer** — M/E (mix/effects) stages with program/prev
 - [ADR-W033](ADR-W033.md) — Operator-armed visual routing from fresh input stills (#804).
 - [ADR-W034](ADR-W034.md) — Local visual metadata, embedding search and ISO time mapping (#816).
 - [ADR-W035](ADR-W035.md) — Explicit disposable Windy preview retention (#817).
+- [ADR-W036](ADR-W036.md) — Browser sign-in for MCP clients: Conspect as its own OAuth 2.1 server for `/mcp`, with authority from an existing key (#1072).
+- [ADR-W037](ADR-W037.md) — Registered apps for browser sign-in: a client ID and secret for clients without a metadata document, first Home Assistant (#1139).
 
 ## Dev Container
 
@@ -306,6 +308,7 @@ Decisions from the 2026-06-13 operator feature-request intake (all **Proposed**)
 - [ADR-0116](ADR-0116-vt-observation.md) — Selected VT telemetry, held seeks and staged Windy review (#806)
 - [ADR-0120](ADR-0120-gpu-demand-reservations.md) — GPU stage reservations require measured host evidence (#791)
 - [ADR-0121](ADR-0121-clocked-media-buses.md) — Separate clocked bus identity from worker ownership (#768)
+- [ADR-0122](ADR-0122-encoder-admission-from-gpu-capacity.md) — Admit a routed encode from probed GPU encoder capacity, not the fixed counts 6 and 2; the output clock does not call NVML (#1093)
 - [ADR-0100](ADR-0100.md) — VT clip jobs (web capture and URL fetch fill media assets; slot storage on Disk or Memory)
 - [ADR-0101](ADR-0101.md) — Web site templates (declarative site definitions, Windy first, operator acceptance of site terms)
 - [ADR-0102](ADR-0102.md) — Explicit disposable Windy preview retention (opt-in, durable evidence, bounded cleanup)

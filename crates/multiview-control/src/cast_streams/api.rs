@@ -115,19 +115,21 @@ impl CastStreams {
     /// ([`Self::sweep_with`]).
     pub fn sweep(&self) -> Vec<Ended> {
         let now = self.now_ms();
-        self.lock().sweep(now, None)
+        self.lock().sweep(now, None, None)
     }
 
     /// [`Self::sweep`] with `sinks`, the engine status of every cast
     /// output (`None`: unavailable): a superseded grant set is forgotten
     /// only once its output's sink provably replaced its media (#418 review
-    /// ABUSE-HISTORY-R4).
+    /// ABUSE-HISTORY-R4). `routing`: the engine's readback, loaded before the
+    /// lock; an output that someone else is moving lingers once more.
     pub(crate) fn sweep_with(
         &self,
         sinks: Option<&std::collections::HashMap<String, SinkMark>>,
+        routing: Option<&crate::output_routing::RoutingLive>,
     ) -> Vec<Ended> {
         let now = self.now_ms();
-        self.lock().sweep(now, sinks)
+        self.lock().sweep(now, sinks, routing)
     }
 
     /// Admit one stream creation by `principal` (burst [`CREATE_BURST`],
@@ -200,7 +202,7 @@ impl CastStreams {
     ) -> Result<Claim, ClaimError> {
         let now = self.now_ms();
         let mut inner = self.lock();
-        inner.sweep(now, None);
+        inner.expire(now);
         if inner.entries.len() >= MAX_STREAMS {
             return Err(ClaimError::Capacity);
         }
@@ -217,6 +219,7 @@ impl CastStreams {
             Some(slot) => {
                 slot.feed = feed.clone();
                 slot.empty_since = None;
+                slot.deferred = 0;
             }
             None => {
                 inner.slots.insert(
@@ -224,8 +227,9 @@ impl CastStreams {
                     Slot {
                         api_id: output.to_owned(),
                         feed: feed.clone(),
-                        moved: false,
+                        moved: Vec::new(),
                         empty_since: None,
+                        deferred: 0,
                     },
                 );
             }
@@ -254,11 +258,24 @@ impl CastStreams {
         Ok(Claim { id, token, first })
     }
 
-    /// Record that the cast API took `config_id` to its feed (so its end
-    /// takes it back to Program).
-    pub fn mark_moved(&self, config_id: &str) {
+    /// The cast API took the output to `feed`; `landed`: the engine applied
+    /// it (nothing earlier can still be on it), else it may still land.
+    pub fn mark_moved(&self, config_id: &str, feed: &RoutedFeed, landed: bool) {
         if let Some(slot) = self.lock().slots.get_mut(config_id) {
-            slot.moved = true;
+            if landed {
+                slot.moved.clear();
+            }
+            if !slot.moved.contains(feed) {
+                slot.moved.push(feed.clone());
+            }
+        }
+    }
+
+    /// Someone else's take to `feed` applied on the output: that feed is
+    /// theirs now, also when the cast API had put it there before.
+    pub(crate) fn release_moved(&self, config_id: &str, feed: &RoutedFeed) {
+        if let Some(slot) = self.lock().slots.get_mut(config_id) {
+            slot.moved.retain(|ours| ours != feed);
         }
     }
 

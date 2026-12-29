@@ -2,6 +2,8 @@
 use crate::Flush;
 use std::{collections::VecDeque, fs, path::Path, process::Command};
 const CAP: usize = 4;
+/// The fewest decoded frames that show the media advancing.
+pub const MIN_FRAMES: usize = 3;
 #[derive(Default)]
 pub struct Output {
     encoded: VecDeque<u64>,
@@ -76,6 +78,9 @@ impl<T> ParkQueue<T> {
     }
     pub fn len(&self) -> usize {
         self.queue.len()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.queue.iter()
     }
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
@@ -274,7 +279,7 @@ pub fn decode(
         .windows(2)
         .position(|w| w[1].pts_ms <= w[0].pts_ms)
         .map(|i| i + 1);
-    if times.len() < 3 || first_nonadvancing.is_some() {
+    if times.len() < MIN_FRAMES || first_nonadvancing.is_some() {
         diagnostic!(
             "decode advancement: frames={} first_nonadvancing={first_nonadvancing:?}",
             times.len()

@@ -176,7 +176,8 @@ impl OutputRouting for Fake {
         Ok(PlanCost {
             needs_encoder: false,
             sessions_in_use: 0,
-            sessions_max: 6,
+            sessions_max: None,
+            encoder_full: false,
             needs_aux_canvas: false,
         })
     }
@@ -793,12 +794,14 @@ async fn track_impact_requires_the_settled_owner_not_a_name_or_pending_target() 
                         audio: Some("track:eng".into()),
                         pending_audio: Some("track:deu".into()),
                         private_audio: true,
+                        audio_outgoing: Vec::new(),
+                        audio_silenced: None,
                     },
                 )]
                 .into(),
                 encoders: 1,
                 sessions_in_use: 0,
-                sessions_max: 6,
+                sessions_max: Some(6),
                 dropped_ticks: 0,
                 passthrough: multiview_control::output_routing::PassthroughTotals::default(),
             });
@@ -846,13 +849,15 @@ async fn readback_effective_audio_is_the_live_audio_redacted_per_object() {
             audio: Some("src:secret-cam".into()),
             pending_audio: Some("track:eng".into()),
             private_audio: true,
+            audio_outgoing: Vec::new(),
+            audio_silenced: None,
         },
     );
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
         outputs,
         encoders: 1,
         sessions_in_use: 0,
-        sessions_max: 6,
+        sessions_max: Some(6),
         dropped_ticks: 0,
         passthrough: multiview_control::output_routing::PassthroughTotals::default(),
     });

@@ -33,10 +33,9 @@
 #![cfg(feature = "heartbeat")]
 
 use base64::Engine as _;
-use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer as _, SigningKey};
 use multiview_licence::heartbeat::{
-    build_activate_request, canonical_pop_preimage, pop_activate_header_value, ActivateRequest,
-    DeviceChallenge, DeviceIdentity, DeviceSigner,
+    build_activate_request, ActivateRequest, DeviceChallenge, DeviceIdentity, DeviceSigner,
 };
 
 /// A fixed, deterministic device signer over a known Ed25519 seed (mirrors
@@ -50,9 +49,6 @@ impl FixedDeviceSigner {
         Self {
             key: SigningKey::from_bytes(&seed),
         }
-    }
-    fn verifying_key(&self) -> VerifyingKey {
-        self.key.verifying_key()
     }
 }
 
@@ -229,66 +225,4 @@ fn activate_request_omits_claim_code_for_the_free_tier() {
         json_paid.contains("\"claimCode\":\"K7M3PQ\""),
         "a present claim code must serialize: {json_paid}"
     );
-}
-
-#[test]
-fn the_activate_pop_proof_binds_the_server_instance_id() {
-    // THE correctness keystone: on first contact the PoP pre-image's `instance_id`
-    // must be the SERVER-assigned challenge.instanceId — so the proof, the binding,
-    // and the lease share one server id. (A proof bound to the device's own
-    // instance_id would not match the binding the server reserved → pop-invalid.)
-    let signer = FixedDeviceSigner::from_seed([42u8; 32]);
-    let htu = "https://api.conspect.studio/v0/organisations/org_test/activate";
-    // The activate body bytes the transport will send (the proof binds sha256 of these).
-    let challenge = DeviceChallenge::new(
-        NONCE_HEX.to_owned(),
-        i64::MAX,
-        SERVER_INSTANCE_ID.to_owned(),
-    );
-    let req = build_activate_request(
-        &enrolling_identity(),
-        signer.public_key_raw(),
-        &challenge,
-        None,
-    );
-    let body = serde_json::to_vec(&req).expect("serialize");
-    let iat: i64 = 1_790_000_000;
-
-    // The header is base64(COSE_Sign1) over the canonical pre-image, with the
-    // server-assigned instance id bound in.
-    let header =
-        pop_activate_header_value(&signer, htu, &body, SERVER_INSTANCE_ID, NONCE_HEX, iat).unwrap();
-    let cose_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&header)
-        .expect("standard base64");
-    use coset::{CborSerializable as _, CoseSign1};
-    let sign1 = CoseSign1::from_slice(&cose_bytes).expect("valid COSE_Sign1");
-
-    // The payload IS the canonical pre-image bound to the SERVER instance id.
-    let expected_server =
-        canonical_pop_preimage("POST", htu, &body, SERVER_INSTANCE_ID, NONCE_HEX, iat).unwrap();
-    assert_eq!(
-        sign1.payload.as_deref(),
-        Some(expected_server.as_slice()),
-        "the activate proof must bind the SERVER-assigned instance_id"
-    );
-    // And NOT the device's own instance id.
-    let with_device_id =
-        canonical_pop_preimage("POST", htu, &body, DEVICE_INSTANCE_ID, NONCE_HEX, iat).unwrap();
-    assert_ne!(
-        sign1.payload.as_deref(),
-        Some(with_device_id.as_slice()),
-        "the activate proof must NOT bind the device's own instance_id"
-    );
-
-    // The produced COSE_Sign1 verifies against the device PUBLIC key (self-check).
-    let vk = signer.verifying_key();
-    sign1
-        .verify_signature(b"", |sig, tbs| {
-            let signature = ed25519_dalek::Signature::from_slice(sig)
-                .map_err(|e| format!("bad sig bytes: {e}"))?;
-            vk.verify_strict(tbs, &signature)
-                .map_err(|e| format!("verify failed: {e}"))
-        })
-        .expect("the activate COSE_Sign1 must verify against the device public key");
 }

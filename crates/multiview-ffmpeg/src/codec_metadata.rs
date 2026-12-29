@@ -700,10 +700,20 @@ pub struct PictureShape {
 }
 
 impl PictureShape {
+    /// The widths and heights that count. A header outside them is damaged or
+    /// hostile: the engine allocates no larger frame.
+    const SIDES: std::ops::RangeInclusive<u32> = 1..=16_384;
+
     /// The shape an Annex-B H.264 or HEVC access unit, or an MPEG-2 one,
     /// declares. `None` when it carries no (readable) sequence header.
     #[must_use]
     pub fn of(au: &[u8], codec: ShapeCodec) -> Option<Self> {
+        Self::declared(au, codec).filter(|shape| {
+            Self::SIDES.contains(&shape.width) && Self::SIDES.contains(&shape.height)
+        })
+    }
+
+    fn declared(au: &[u8], codec: ShapeCodec) -> Option<Self> {
         match codec {
             ShapeCodec::H264 => {
                 h264_shape(crate::idr::h264_nal_of_type(au, NalFraming::AnnexB, 7)?)
@@ -734,6 +744,10 @@ impl PictureShape {
         }
     }
 }
+
+// The same limit, which this module cannot name in a build without `ffmpeg`.
+#[cfg(feature = "ffmpeg")]
+const _: () = assert!(*PictureShape::SIDES.end() == crate::frame::MAX_FRAME_DIMENSION);
 
 /// The codecs [`PictureShape`] can read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -927,6 +941,28 @@ mod tests {
             |refs| PictureShape::of(&sps_au((80, 45), false, false, refs), ShapeCodec::H264);
         assert!(shape(1).is_some());
         assert_eq!(shape(1), shape(4));
+    }
+
+    /// A damaged or hostile header can claim any size. It must not cost a new
+    /// decoder, or be taken for the size of the source.
+    #[test]
+    fn picture_shape_refuses_a_size_no_frame_has() {
+        let of = |mbs| size(&sps_au(mbs, false, false, 1), ShapeCodec::H264);
+        assert_eq!(of((1_024, 1_024)), Some((16_384, 16_384)));
+        for mbs in [(1_025, 45), (80, 1_025), (60_000, 60_000)] {
+            assert_eq!(of(mbs), None, "{mbs:?} macroblocks");
+        }
+        let mpeg2 = |sides: [u8; 3]| {
+            let header = [
+                0, 0, 1, 0xb3, sides[0], sides[1], sides[2], 0x33, 0, 0, 1, 0,
+            ];
+            size(&header, ShapeCodec::Mpeg2)
+        };
+        assert_eq!(mpeg2([0, 0, 0]), None);
+        // A strip one macroblock high or wide is small, but real.
+        assert_eq!(of((80, 1)), Some((1_280, 16)));
+        assert_eq!(of((1, 45)), Some((16, 720)));
+        assert_eq!(mpeg2([0x2d, 0x00, 0x10]), Some((720, 16)));
     }
 
     #[test]

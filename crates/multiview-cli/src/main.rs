@@ -14,6 +14,8 @@
     // the terminal surface, not engine or data-plane code.
 )]
 
+#[cfg(feature = "ffmpeg")]
+use multiview_clocksys::SpawnAs as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -270,7 +272,12 @@ fn main() -> ExitCode {
     // (mutating the environment is not thread-safe). The front door claims
     // them when `run` starts it; without activation this is a no-op.
     multiview_cli::frontdoor::set_inherited_sockets(multiview_frontdoor::ListenSockets::from_env());
+    multiview_clocksys::remember_service_nice();
     match tokio::runtime::Builder::new_multi_thread()
+        // A pool thread starts with the niceness of whoever needed it first (#1156).
+        .on_thread_start(|| {
+            let _ = multiview_clocksys::enter(multiview_clocksys::ThreadClass::Service);
+        })
         .enable_all()
         .build()
     {
@@ -721,6 +728,10 @@ struct ControlPlaneWiring {
     /// video-only). Only under `webrtc-native`.
     #[cfg(feature = "webrtc-native")]
     program_audio: Option<multiview_cli::preview::ProgramAudioSlot>,
+    /// The mix-minus return taps (#1070) the run publishes and the WHEP
+    /// provider reads. Only under `webrtc-native`.
+    #[cfg(feature = "webrtc-native")]
+    return_audio: multiview_cli::preview::ReturnAudioTaps,
 }
 
 /// Bring up the management control plane for a run (one wiring for BOTH run
@@ -871,6 +882,8 @@ async fn serve_control_plane(
         egress_registry,
         #[cfg(feature = "webrtc-native")]
         program_audio,
+        #[cfg(feature = "webrtc-native")]
+        return_audio,
     } = wiring;
     let (commands, command_rx) = command_bus(64);
     // The honesty keystone (ADR-W018): network kinds are declared live-appliable
@@ -985,6 +998,7 @@ async fn serve_control_plane(
             Arc::clone(&program_slot),
             Arc::clone(&shared_stores),
             program_audio,
+            return_audio,
             webrtc_registry,
             &egress_registry,
             multiview_cli::source_demand::installed_control_demand(),
@@ -1235,6 +1249,14 @@ async fn run_pipeline_until_ctrl_c(
             pipeline.set_program_audio_preview(slot.clone());
             slot
         });
+    // #1070: the WHEP fallback's mix-minus return taps, shared the same way.
+    // Empty unless an output declares `exclude`.
+    #[cfg(feature = "webrtc-native")]
+    let return_audio = {
+        let taps = multiview_cli::preview::ReturnAudioTaps::default();
+        pipeline.set_return_audio_previews(taps.clone());
+        taps
+    };
     // This program's cadence (the legacy single program's canvas fps) for the
     // engine `ProgramSet` member metadata.
     let cadence = pipeline.cadence();
@@ -1326,6 +1348,8 @@ async fn run_pipeline_until_ctrl_c(
         multiview_cli::source_demand::install_control_demand(Some(Arc::new(
             multiview_cli::source_demand::ControlDemand::new(demand, pipeline.catalogue()),
         )));
+        // Recording sources (#95): needs the demand provider, which keeps them running.
+        begin_recordings(config);
         // The declared first-slice M/E is attached HERE, after the demand
         // provider is installed, so its boot lease warms the configured PVW
         // source through the manager this run actually serves. A durable
@@ -1387,6 +1411,8 @@ async fn run_pipeline_until_ctrl_c(
                 egress_registry: pipeline.egress_registry(),
                 #[cfg(feature = "webrtc-native")]
                 program_audio: program_audio.clone(),
+                #[cfg(feature = "webrtc-native")]
+                return_audio: return_audio.clone(),
             },
             shutdown_rx,
         )
@@ -1484,7 +1510,7 @@ async fn run_pipeline_until_ctrl_c(
     let decided_stop_flag = Arc::clone(&decided_stop);
     let decided = std::thread::Builder::new()
         .name("multiview-exit-durable".to_owned())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Service, move || {
             while multiview_cli::exit_watchdog::armed().is_none() {
                 if decided_stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                     return;
@@ -1642,6 +1668,9 @@ async fn run_pipeline_until_ctrl_c(
         config_watch.as_ref(),
         running_persist.as_ref().map(|p| &p.state),
     );
+    if config.control.is_none() {
+        begin_recordings(config);
+    }
     let report =
         drive_main_program_in_set(pipeline, cadence, &stop, &publisher, &preview_slot, drain).await;
     // #367: the drive loop returned (a stop, a fatal fault, or an error): the
@@ -1649,6 +1678,7 @@ async fn run_pipeline_until_ctrl_c(
     // from here on, whatever made it return. The settle (bounded) lets a
     // rename decided before the freeze finish before the teardown.
     exit_freeze.freeze_and_settle_async().await;
+    end_recordings().await;
     let report = report?;
     let tenants_start = std::time::Instant::now();
 
@@ -1708,6 +1738,26 @@ fn spawn_last_good_recorder(
         move || publisher.state.sequence(),
         stop.clone(),
     ))
+}
+
+/// Start the recordings the configuration arms (#95) and offer them to the control API.
+#[cfg(feature = "ffmpeg")]
+fn begin_recordings(config: &MultiviewConfig) {
+    let recordings = multiview_cli::iso_recording::Recordings::from_environment();
+    recordings.start_armed(&config.sources);
+    multiview_cli::iso_recording::install(Some(recordings));
+}
+
+/// End every recording. Waits a bounded time for the last files.
+#[cfg(feature = "ffmpeg")]
+async fn end_recordings() {
+    if let Some(recordings) = multiview_cli::iso_recording::installed() {
+        multiview_cli::iso_recording::install(None);
+        let ended = tokio::task::spawn_blocking(move || recordings.stop_all()).await;
+        if ended.is_err() {
+            tracing::warn!("iso recording: the recordings did not end cleanly");
+        }
+    }
 }
 
 /// Drive the single legacy `"main"` program through an engine
@@ -1962,6 +2012,8 @@ async fn run_software_until_ctrl_c(
                 // PCM is produced — a WHEP peer on this path is video-only.
                 #[cfg(feature = "webrtc-native")]
                 program_audio: None,
+                #[cfg(feature = "webrtc-native")]
+                return_audio: multiview_cli::preview::ReturnAudioTaps::default(),
             },
             shutdown_rx,
         )

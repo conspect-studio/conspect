@@ -61,6 +61,7 @@ pub fn spawn_unified_webrtc(
     program_slot: crate::preview::ProgramSlot,
     shared_stores: crate::live_sources::SharedStores,
     program_audio: Option<crate::preview::ProgramAudioSlot>,
+    return_audio: crate::preview::ReturnAudioTaps,
     webrtc_registry: WhipRegistry,
     egress_registry: &EgressRegistry,
     demand: Option<multiview_control::SharedSourceDemand>,
@@ -175,6 +176,7 @@ pub fn spawn_unified_webrtc(
         program_slot,
         shared_stores,
         program_audio,
+        return_audio,
     )
     .with_demand(demand)
     .with_wall({
@@ -200,7 +202,7 @@ pub fn spawn_unified_webrtc(
         else {
             continue;
         };
-        builder = builder.with_push(spec.feed, spec.audio, signaller);
+        builder = builder.with_push(spec.feed, signaller);
         tracing::info!(output = %spec.id, url = %spec.url, "whip_push lane on the shared socket");
     }
 

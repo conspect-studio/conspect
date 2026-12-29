@@ -110,6 +110,14 @@ pub trait WhipProvider: Send + Sync {
 
     /// The number of live WHIP ingest sessions (descriptor / isolation tests).
     fn active_sessions(&self) -> usize;
+
+    /// Whether `session_id` is still the live publisher of `source_id` (not
+    /// released, reaped or replaced). The account-session sweep uses it to
+    /// notice a leg that died on its own. The default `true` (a provider that
+    /// cannot tell) never drops a leg.
+    fn is_live(&self, _source_id: &str, _session_id: &str) -> bool {
+        true
+    }
 }
 
 /// The default WHIP provider used when the binary wires no ingest transport (the

@@ -65,3 +65,7 @@ e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proo
 # Issue #797 BLOCKED note: literal 797-live-measurement is a work item label, not a credential.
 # One specific historical line on the #803 branch; no new occurrence is exempt.
 c3ea0c1d97af82cd2432950d6d0d0a5221960e76:docs/operations/web-capture-startup.md:generic-api-key:196
+
+# Issue #1139: a made-up client secret in a web test, never issued by any server.
+# Exact finding in the merge commit of #1152; the test now uses a plain value.
+066cf523201981b804fb6144b279dd60af528a34:web/src/pages/AddedApps.test.tsx:generic-api-key:21

@@ -56,6 +56,10 @@ pub const TAKE_MAILBOX: usize = 64;
 pub const OUTCOME_CAPACITY: usize = 64;
 /// A take whose feed is not fresh is refused after this many ticks (§4.5).
 pub const TAKE_PRIME_DEADLINE_TICKS: u64 = 50;
+/// The oldest routed picture a take accepts (500 ms at 30 fps, like a source's
+/// live hold). An aux thread that needs more than one tick per pass publishes
+/// pictures that are a few ticks old: late, not absent (#745).
+const TAKE_FRESH_LAG_TICKS: u64 = 15;
 /// A live open must deliver within this many ticks of admission (§4.3).
 pub const OPEN_DEADLINE_TICKS: u64 = 90;
 /// At most one forced IDR per this many ticks per encoder (§4.2).
@@ -66,10 +70,6 @@ pub const DEGRADED_AFTER_TICKS: u64 = 60;
 pub const FALLBACK_AFTER_TICKS: u64 = 150;
 /// A 0-subscriber encoder closes this many ticks later (10 s).
 pub const LINGER_TICKS: u64 = 300;
-/// Default `routing.max_encoders` (dynamic keys) and per-principal cap.
-pub const DEFAULT_MAX_ENCODERS: usize = 6;
-/// Default `routing.max_encoders_per_principal`.
-pub const DEFAULT_MAX_PER_PRINCIPAL: usize = 2;
 /// Default `routing.max_aux_canvases`: routed layouts composing at once
 /// (design §7 admission rule 1). One-cell feeds are not counted: they are
 /// the identity or a single blit.
@@ -673,6 +673,8 @@ pub struct OutputRouteView {
     pub formatted: FormattedTap,
     pub(crate) work_slot: WorkSlot,
     pub(crate) audio_settled: bool,
+    /// Sources still heard besides `audio` while a crossfade lands (labels).
+    pub(crate) audio_outgoing: Vec<String>,
     pub(crate) settled_track_input: Option<String>,
     /// Current bus name (`program`, `preview`, `clean`, `src:<id>`,
     /// `aux:<layout>`).
@@ -694,6 +696,9 @@ pub struct OutputRouteView {
     /// Whether the output runs a private encoded audio bus now (a take that
     /// changes its audio then costs no new audio encode).
     pub private_audio: bool,
+    /// Why a mix-minus return output carries silence (`excluded:<id>`,
+    /// `no_return`), when it does.
+    pub audio_silenced: Option<String>,
     /// The §12.4 path the engine knows by itself: `Some("P0")` while the
     /// output is on a passthrough key (#344 D2b); `None` = an encoded path
     /// (the control plane tells P1/P2/P3).
@@ -783,12 +788,11 @@ pub struct RoutingSnapshot {
     pub passthrough: PassthroughCounters,
     /// Encoder sessions charged per principal (live keys, opens in flight
     /// and set reservations), sorted by principal; principals holding none
-    /// are absent. Read by the control plane's set admission (§12.8 rule 1).
+    /// are absent. Attribution for the readback, not an admit gate
+    /// (ADR-0122): a caller is not refused because of this count.
     /// Shared with the router's cache: republished without a copy while
     /// holdings are unchanged.
     pub principals_held: Arc<Vec<(String, usize)>>,
-    /// `routing.max_encoders_per_principal`.
-    pub max_per_principal: usize,
 }
 
 /// The control-plane handle (clone freely).
@@ -990,11 +994,9 @@ impl OutputRoutingHandle {
             .dynamic_encoders_live
             .saturating_add(snapshot.opens_in_flight);
         let physical = self.physical_encoders.as_ref().map_or(0, |slots| {
-            // A failed fetch-add can transiently exceed the physical cap
-            // before the rejected slot drops; no codec is opened for it.
-            slots
-                .load(std::sync::atomic::Ordering::Acquire)
-                .min(DEFAULT_MAX_ENCODERS)
+            // A failed open drops its slot on the open thread. The count is
+            // the live physical workers, not a compiled encoder cap (ADR-0122).
+            slots.load(std::sync::atomic::Ordering::Acquire)
         });
         logical.max(physical)
     }
@@ -1489,19 +1491,70 @@ pub trait LiveEncoder: VideoEncodeWorker {
     }
 }
 
+/// Why an encoder open on the `routing-open` thread failed.
+///
+/// [`OpenError::GpuFull`] is the only failure the clock maps to a capacity
+/// refusal (ADR-0122). A missing codec, a lost device, or a panicking open
+/// stays [`OpenError::Failed`] and the take is `encoder-not-ready`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// The GPU encoder check refused: no free encoder on the sampled card.
+    GpuFull,
+    /// The open failed for a reason that is not a full GPU encoder.
+    Failed(String),
+}
+
+impl OpenError {
+    /// The operator sentence for a GPU encoder that has no free session.
+    /// The same words as [`multiview_control::output_routing::GPU_ENCODER_FULL`].
+    pub const GPU_FULL: &'static str = multiview_control::output_routing::GPU_ENCODER_FULL;
+
+    /// An NVENC open that the driver refused for lack of a session.
+    ///
+    /// `FFmpeg` maps `NV_ENC_ERR_OUT_OF_MEMORY` to `Cannot allocate memory` and
+    /// `NV_ENC_ERR_NO_ENCODE_DEVICE` to `Generic error in an external library`.
+    /// `OpenError::classify` matches those two strings.
+    /// Those two strings are the driver's own refusal. A missing codec, a lost
+    /// device, or a bad setting does not contain them, so it stays a failed
+    /// open. The NVML session ceiling is not used: current drivers report none.
+    #[must_use]
+    pub fn classify(reason: &str) -> Self {
+        if reason.contains("Cannot allocate memory")
+            || reason.contains("Generic error in an external library")
+        {
+            Self::GpuFull
+        } else {
+            Self::Failed(reason.to_owned())
+        }
+    }
+}
+
+impl From<String> for OpenError {
+    fn from(reason: String) -> Self {
+        Self::classify(&reason)
+    }
+}
+
+impl From<&str> for OpenError {
+    fn from(reason: &str) -> Self {
+        Self::classify(reason)
+    }
+}
+
 /// Opens one encoder for a rendition settings index, on the opener thread.
-pub type OpenFn = Box<dyn FnMut(usize) -> Result<Box<dyn LiveEncoder>, String> + Send>;
+pub type OpenFn = Box<dyn FnMut(usize) -> Result<Box<dyn LiveEncoder>, OpenError> + Send>;
 
 /// An opener that also learns the bus (#342): a Program/Clean key at a
 /// non-canvas format converts on its own worker.
 pub type BusOpenFn =
-    Box<dyn FnMut(usize, &PictureBus) -> Result<Box<dyn LiveEncoder>, String> + Send>;
+    Box<dyn FnMut(usize, &PictureBus) -> Result<Box<dyn LiveEncoder>, OpenError> + Send>;
 
 /// An opener for a live format reset's ad-hoc settings (#342 B3), run on
 /// the same `routing-open` thread. Absent: every reformat is refused
 /// `restart-required`.
-pub type ReformatOpenFn =
-    Box<dyn FnMut(&ReformatSettings, &PictureBus) -> Result<Box<dyn LiveEncoder>, String> + Send>;
+pub type ReformatOpenFn = Box<
+    dyn FnMut(&ReformatSettings, &PictureBus) -> Result<Box<dyn LiveEncoder>, OpenError> + Send,
+>;
 
 /// Resolve a source id to its store (wait-free, sees runtime-added sources).
 pub type StoreLookup = crate::routing_aux::StoreLookup;
@@ -1623,10 +1676,6 @@ pub struct RouterConfig {
     pub base_keys: Vec<usize>,
     /// Per base key: the forced-IDR request cell of its worker.
     pub base_force: Vec<Arc<AtomicU64>>,
-    /// `routing.max_encoders` (dynamic keys).
-    pub max_encoders: usize,
-    /// Per-principal cap.
-    pub max_per_principal: usize,
     /// Whether an M/E exists (Preview is routable).
     pub has_preview: bool,
     /// `routing.max_aux_canvases` (routed layouts composing at once).
@@ -1730,7 +1779,7 @@ pub struct OpenRequest {
 
 struct OpenResult {
     id: u64,
-    encoder: Result<Box<dyn LiveEncoder>, String>,
+    encoder: Result<Box<dyn LiveEncoder>, OpenError>,
     /// A passthrough key's status (its open only).
     status: Option<Arc<crate::passthrough_live::PassthroughStatus>>,
 }
@@ -1960,6 +2009,9 @@ struct BusHealth {
     last_publication: Option<u64>,
     held: u64,
     fallen: bool,
+    /// Nobody shows or takes this feed (only lingering encoders read it), so
+    /// the aux thread does not compose it: its holds are no fault (#745).
+    idle: bool,
 }
 
 /// The per-run router (lives on the bake consumer).
@@ -2372,6 +2424,20 @@ impl OutputRouter {
         }
     }
 
+    /// #1070: output `output` carries mix-minus return `index`, which leaves
+    /// out the bus strips `excluded`. Its routed audio then reads that return
+    /// as its Program and never carries an excluded strip by any route.
+    pub(crate) fn set_audio_mix_minus(
+        &mut self,
+        output: usize,
+        index: usize,
+        excluded: Vec<String>,
+    ) {
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_mix_minus(output, index, excluded);
+        }
+    }
+
     /// Resolve `media_player` source aliases on routed feeds (ADR-M012).
     pub(crate) fn set_audio_aliases(&mut self, aliases: crate::routing_audio::ChannelAliases) {
         if let Some(audio) = self.audio.as_mut() {
@@ -2438,6 +2504,7 @@ impl OutputRouter {
         tick: u64,
         program: &multiview_audio::format::AudioBlock,
         inputs: &[(&str, &multiview_audio::format::AudioBlock)],
+        returns: &[&[f32]],
         dispatcher: &mut RenditionDispatcher,
     ) {
         // #344 D2b: an output on a passthrough key with `follow` audio reads
@@ -2451,8 +2518,9 @@ impl OutputRouter {
                 audio.set_source_delay(i, d.filter(|_| follow));
             }
             let before = (audio.private_buses(), audio.counters());
-            audio.feed(tick, program, inputs, dispatcher);
-            if (audio.private_buses(), audio.counters()) != before {
+            audio.feed(tick, program, inputs, returns, dispatcher);
+            if audio.take_silenced_changed() || (audio.private_buses(), audio.counters()) != before
+            {
                 self.dirty = true;
             }
         }
@@ -3826,20 +3894,32 @@ impl OutputRouter {
                         self.reap(Reap::Encoder(encoder));
                         None
                     }
-                    Err(_) => None,
+                    // A full GPU keeps the bridge on the slate. Any other
+                    // open failure does too: the key returns by itself.
+                    Err(OpenError::GpuFull | OpenError::Failed(_)) => None,
                 };
                 self.bridge_opened(index, key, tick);
                 continue;
             }
             let waiter = open.waiter;
-            let refuse = |router: &mut Self, dispatcher: &mut RenditionDispatcher| {
-                if let Some(index) = waiter {
-                    router.refuse_pending(index, tick, RefuseReason::EncoderNotReady, dispatcher);
+            let refuse =
+                |router: &mut Self, dispatcher: &mut RenditionDispatcher, reason: RefuseReason| {
+                    if let Some(index) = waiter {
+                        router.refuse_pending(index, tick, reason, dispatcher);
+                    }
+                };
+            let encoder = match result.encoder {
+                Ok(encoder) => encoder,
+                // Only a full GPU encoder is capacity. A missing codec, a
+                // lost device, or a panicking open stays encoder-not-ready.
+                Err(OpenError::GpuFull) => {
+                    refuse(self, dispatcher, RefuseReason::Capacity);
+                    continue;
                 }
-            };
-            let Ok(encoder) = result.encoder else {
-                refuse(self, dispatcher);
-                continue;
+                Err(OpenError::Failed(_)) => {
+                    refuse(self, dispatcher, RefuseReason::EncoderNotReady);
+                    continue;
+                }
             };
             // Register the key only while the take still waits for exactly
             // this open within its deadline; otherwise the encoder never
@@ -3853,12 +3933,14 @@ impl OutputRouter {
             let Some(index) = waiting.filter(|_| tick < open.deadline) else {
                 self.reap(Reap::Encoder(encoder));
                 if waiting.is_some() {
-                    refuse(self, dispatcher);
+                    // The open landed after the take's deadline. That is a
+                    // failed open, not a full GPU.
+                    refuse(self, dispatcher, RefuseReason::EncoderNotReady);
                 }
                 continue;
             };
             let Some(key) = self.register_live_key(&open, encoder, tick, dispatcher) else {
-                refuse(self, dispatcher);
+                refuse(self, dispatcher, RefuseReason::EncoderNotReady);
                 continue;
             };
             // The first offer (frame T, an IDR) is made by `feed` this same
@@ -4280,6 +4362,12 @@ impl OutputRouter {
         self.cfg.gop.saturating_add(3)
     }
 
+    /// The tick and the age of the feed's newest picture.
+    fn slot_age(&self, feed: &FeedKey, tick: u64) -> Option<(u64, u64)> {
+        let frame = self.feeds.get(feed)?.slot.latest.load()?;
+        Some((frame.tick, tick.checked_sub(frame.tick)?))
+    }
+
     fn slot_fresh(&self, feed: &FeedKey, tick: u64) -> bool {
         // A halved aux cadence (§7 back-off) composes every second tick: a
         // picture one tick older is still on time.
@@ -4288,14 +4376,26 @@ impl OutputRouter {
         } else {
             1
         };
-        self.feeds
-            .get(feed)
-            .and_then(|f| f.slot.latest.load())
-            .is_some_and(|frame| frame.tick <= tick && tick - frame.tick <= lag)
+        self.slot_age(feed, tick).is_some_and(|(_, age)| age <= lag)
     }
 
-    fn feed_fresh(&self, feed: &FeedKey, tick: u64, pts: MediaTime) -> bool {
+    /// Whether the feed composes, only late (#745): its picture is of a tick
+    /// since the take began. The last picture of an aux thread that stopped
+    /// never is, however recent. Not for Preview: a late picture there can be
+    /// of the selection before.
+    fn slot_late(&self, feed: &FeedKey, tick: u64, started: u64) -> bool {
+        feed.0 != PictureBus::Preview
+            && self
+                .slot_age(feed, tick)
+                .is_some_and(|(of, age)| of >= started && age <= TAKE_FRESH_LAG_TICKS)
+    }
+
+    fn feed_fresh(&self, feed: &FeedKey, tick: u64, pts: MediaTime, started: u64) -> bool {
         let bus = &feed.0;
+        let composing = || {
+            !self.aux.failed.load(Ordering::Acquire)
+                && (self.slot_fresh(feed, tick) || self.slot_late(feed, tick, started))
+        };
         let source: Option<Arc<str>> = match bus {
             // Program and Clean are always fresh (§4.5): both come from the
             // bake consumer's own Program canvas.
@@ -4306,13 +4406,13 @@ impl OutputRouter {
             // A layout is fresh once its canvas is composing: a dead cell
             // shows its slate, so a layout never waits on one source.
             PictureBus::Layout(_) => {
-                return !self.aux.failed.load(Ordering::Acquire) && self.slot_fresh(feed, tick);
+                return composing();
             }
         };
         let live = source
             .and_then(|id| (self.aux.stores)(&id))
             .is_some_and(|store: Arc<TileStore<Nv12Image>>| store.state_at(pts).is_live());
-        live && !self.aux.failed.load(Ordering::Acquire) && self.slot_fresh(feed, tick)
+        live && composing()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4466,7 +4566,7 @@ impl OutputRouter {
                         continue;
                     }
                     let feed = self.feed_key(index, &bus);
-                    if !self.feed_fresh(&feed, tick, pts) {
+                    if !self.feed_fresh(&feed, tick, pts, started) {
                         if tick.saturating_sub(started) >= TAKE_PRIME_DEADLINE_TICKS {
                             self.refuse_pending(
                                 index,
@@ -4646,13 +4746,10 @@ impl OutputRouter {
             }
             return;
         }
-        // Admission: global and per-principal, after closing 0-subscriber lingers.
-        while !self.has_capacity(principal) {
-            if !self.close_oldest_linger(dispatcher, None) {
-                break;
-            }
-        }
-        if !self.has_capacity(principal) {
+        // Admission is the open queue (ADR-0122). Live keys and the caller's
+        // other encoders are not a count the clock refuses on. A full GPU is
+        // refused by the open thread, which is the only place that reads it.
+        if !self.has_capacity() {
             self.refuse_pending(index, tick, RefuseReason::Capacity, dispatcher);
             return;
         }
@@ -4724,23 +4821,56 @@ impl OutputRouter {
         self.dynamic.push(key);
     }
 
-    fn has_capacity(&self, principal: &str) -> bool {
-        // Opens an admitted set reserved and has not issued yet count too
-        // (#308): a single take never takes a set's reserved slot.
-        let (set_all, set_mine) = self.set_reservations(principal);
-        let total = self.dynamic.len() + self.opens.len() + set_all;
-        let mine = self
-            .dynamic
+    /// Test seam: drop the opens [`fill_open_queue_for_test`] inserted,
+    /// through the same path as a finished open, so the holdings cache
+    /// stays honest.
+    #[cfg(test)]
+    pub(super) fn drain_open_queue_for_test(&mut self) {
+        let ids: Vec<u64> = self
+            .opens
             .iter()
-            .filter(|d| d.principal == principal)
-            .count()
-            + self
-                .opens
-                .values()
-                .filter(|o| o.principal == principal)
-                .count()
-            + set_mine;
-        total < self.cfg.max_encoders && mine < self.cfg.max_per_principal
+            .filter(|(_, o)| o.principal == "queue-fill")
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.remove_open(id);
+        }
+    }
+
+    /// Test seam: fill the open queue so the next admit is a capacity
+    /// refusal. The GPU check is not available in this build, so a full
+    /// queue is the capacity refusal the clock can make (ADR-0122).
+    #[cfg(test)]
+    pub(super) fn fill_open_queue_for_test(&mut self) {
+        for n in 0..OPEN_QUEUE {
+            self.insert_open(
+                900_000 + u64::try_from(n).unwrap_or(0),
+                PendingOpen {
+                    bus: PictureBus::Program,
+                    format: None,
+                    settings: 0,
+                    reset: None,
+                    reformat: false,
+                    principal: "queue-fill".to_owned(),
+                    // Far past any test tick, so the filler is not reaped
+                    // as a late open before the test reads the refusal.
+                    deadline: u64::MAX,
+                    waiter: None,
+                    bridge_for: None,
+                },
+            );
+        }
+    }
+
+    /// Room for one more open on the `routing-open` queue.
+    ///
+    /// Opens in flight plus unissued set reservations plus this open must
+    /// fit in [`OPEN_QUEUE`]. Live keys are not counted: the GPU encoder
+    /// check on the open thread is the capacity decision (ADR-0122), and a
+    /// caller is not refused because another caller already holds encoders.
+    fn has_capacity(&self) -> bool {
+        let (set_all, _) = self.set_reservations("");
+        self.opens.len() + set_all < OPEN_QUEUE
     }
 
     fn subscribers(&self, key: usize) -> usize {
@@ -4848,7 +4978,7 @@ impl OutputRouter {
                 health.last_publication = published;
             }
             let before = health.held >= DEGRADED_AFTER_TICKS;
-            if fresh || on_time {
+            if fresh || on_time || health.idle {
                 health.held = 0;
                 health.fallen = false;
             } else {
@@ -4949,11 +5079,14 @@ impl OutputRouter {
 
     /// Keep the feed set equal to the buses in use.
     ///
-    /// Bounded (#342 review A2): every feed is wanted by a live key, an open
-    /// or a pending take, so the set holds at most `max_encoders` (live keys
-    /// plus opens, which `has_capacity` caps) plus one per output with a
-    /// pending take, whatever the formats; layout buses are further bounded
-    /// by `routing.max_aux_canvases` at admission. The aux thread is handed
+    /// Bounded (#342 review A2, ADR-0122): every feed is wanted by a live
+    /// key, an open or a pending take. Opens in flight plus unissued set
+    /// reservations stay within [`OPEN_QUEUE`]. Live keys are no longer
+    /// capped at a compiled count: each admitted open may become one, and a
+    /// second output on the same picture shares that key. The set therefore
+    /// holds the live keys, at most [`OPEN_QUEUE`] opens, plus one pending
+    /// take per output. Layout buses are further bounded by
+    /// `routing.max_aux_canvases` at admission. The aux thread is handed
     /// (and the clock's send gate raised for) only the buses it composes
     /// (Preview, sources): routing only Clean never wakes it.
     fn sync_feeds(&mut self) {
@@ -4985,9 +5118,10 @@ impl OutputRouter {
         }
         wanted.sort_unstable_by_key(feed_order);
         wanted.dedup();
+        let idle_changed = self.sync_idle(&wanted);
         let unchanged = wanted.iter().all(|b| self.feeds.contains_key(b))
             && self.feeds.keys().all(|b| wanted.contains(b));
-        if unchanged {
+        if unchanged && !idle_changed {
             return;
         }
         self.feeds.retain(|b, _| wanted.contains(b));
@@ -5003,7 +5137,7 @@ impl OutputRouter {
         let list: Vec<AuxFeed> = self
             .feeds
             .values()
-            .filter(|f| aux_composed(&f.bus))
+            .filter(|f| self.composing(f))
             .cloned()
             .collect();
         let active = !list.is_empty();
@@ -5011,6 +5145,54 @@ impl OutputRouter {
         self.aux.active.store(active, Ordering::Release);
         self.publish_sizing();
         self.dirty = true;
+    }
+
+    /// Whether the aux thread composes `feed` now.
+    fn composing(&self, feed: &AuxFeed) -> bool {
+        aux_composed(&feed.bus)
+            && !self
+                .health
+                .get(&(feed.bus.clone(), feed.format))
+                .is_some_and(|h| h.idle)
+    }
+
+    /// Mark each aux feed read only by lingering encoders as idle; `true` when
+    /// a mark changed. Its encoder stays open on its last picture and its
+    /// sources stay up, so a take adopts it at +0 encoders after one pass.
+    /// A layout with history goes on: a pause would be a gap in it. So does
+    /// the picture a passthrough output may move back to without a fresh gate.
+    /// A formatted reader needs no exception: it ends with its output's move.
+    fn sync_idle(&mut self, wanted: &[FeedKey]) -> bool {
+        let mut changed = false;
+        for key in wanted.iter().filter(|(bus, _)| aux_composed(bus)) {
+            let on = |bus: &PictureBus, format: Option<AuxFormat>| *bus == key.0 && format == key.1;
+            let used = self
+                .dynamic
+                .iter()
+                .any(|d| d.linger_deadline.is_none() && on(&d.bus, d.format))
+                || self.opens.values().any(|o| on(&o.bus, o.format))
+                || self.outputs.iter().enumerate().any(|(i, o)| {
+                    let taken = o.pending.as_ref().and_then(|p| p.take.bus.as_ref());
+                    taken.is_some_and(|bus| self.feed_key(i, bus) == *key)
+                });
+            let history =
+                |f: &AuxFeed| matches!(&f.bus, PictureBus::Layout(l) if l.has_private_history());
+            let idle = !used && !self.may_bridge(key) && !self.feeds.get(key).is_some_and(history);
+            let health = self.health.entry(key.clone()).or_default();
+            if health.idle == idle {
+                continue;
+            }
+            health.idle = idle;
+            changed = true;
+            if idle {
+                // Empty now, not at the next take: neither the last picture nor
+                // one that a running pass still publishes can count as fresh.
+                if let Some(feed) = self.feeds.get_mut(key) {
+                    feed.slot = Arc::default();
+                }
+            }
+        }
+        changed
     }
 
     pub(crate) fn attach_route_demand(
@@ -5169,12 +5351,22 @@ impl OutputRouter {
                         .as_ref()
                         .map_or_else(|| "program".to_owned(), |a| a.carried_label(i)),
                     audio_settled,
+                    audio_outgoing: self
+                        .audio
+                        .as_ref()
+                        .map(|a| a.outgoing_labels(i))
+                        .unwrap_or_default(),
                     settled_track_input: owner.map(str::to_owned),
                     audio_choice: self
                         .audio
                         .as_ref()
                         .map_or_else(|| "follow".to_owned(), |a| a.choice(i).label()),
                     private_audio: self.audio.as_ref().is_some_and(|a| a.has_private_bus(i)),
+                    audio_silenced: self
+                        .audio
+                        .as_ref()
+                        .and_then(|a| a.silenced(i))
+                        .map(crate::routing_audio::Silenced::label),
                     path: self.pass.on_key(i, o.key).then(|| "P0".to_owned()),
                     passthrough: self.pass.view(i),
                     reset: o.reset.clone(),
@@ -5220,7 +5412,6 @@ impl OutputRouter {
             set_partial: self.sets.partial,
             passthrough: self.pass.counters(),
             principals_held: self.held_by_principal(),
-            max_per_principal: self.cfg.max_per_principal,
         };
         if *self.snapshot.load() != next {
             self.snapshot.store(Arc::new(next));
@@ -5308,7 +5499,7 @@ impl OutputRouter {
         let list: Vec<AuxFeed> = self
             .feeds
             .values()
-            .filter(|f| aux_composed(&f.bus))
+            .filter(|f| self.composing(f))
             .cloned()
             .collect();
         self.aux.feeds.store(Arc::new(list));
@@ -5605,14 +5796,18 @@ fn spawn_opener(
                 if let Some(pass) = req.passthrough.as_ref() {
                     let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         pass_open.as_mut().map_or_else(
-                            || Err("no passthrough opener".to_owned()),
+                            || Err(OpenError::Failed("no passthrough opener".to_owned())),
                             |open| open(pass),
                         )
                     }))
-                    .unwrap_or_else(|_| Err("passthrough open panicked".to_owned()));
+                    .unwrap_or_else(|_| {
+                        Err(OpenError::Failed("passthrough open panicked".to_owned()))
+                    });
                     let (encoder, status) = match opened {
                         Ok((encoder, status)) => (Ok(encoder), Some(status)),
-                        Err(e) => (Err(e), None),
+                        // A full GPU stays GpuFull. The clock maps only that
+                        // variant to a capacity refusal (ADR-0122).
+                        Err(error) => (Err(error), None),
                     };
                     if open_res_tx
                         .send(OpenResult {
@@ -5629,11 +5824,11 @@ fn spawn_opener(
                 let encoder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     match (&req.reformat, reformat_open.as_mut()) {
                         (Some(settings), Some(reformat_open)) => reformat_open(settings, &req.bus),
-                        (Some(_), None) => Err("no reformat opener".to_owned()),
+                        (Some(_), None) => Err(OpenError::Failed("no reformat opener".to_owned())),
                         (None, _) => open(req.settings, &req.bus),
                     }
                 }))
-                .unwrap_or_else(|_| Err("encoder open panicked".to_owned()));
+                .unwrap_or_else(|_| Err(OpenError::Failed("encoder open panicked".to_owned())));
                 if open_res_tx
                     .send(OpenResult {
                         id: req.id,

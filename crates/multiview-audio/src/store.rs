@@ -910,30 +910,44 @@ pub fn audio_decode_loop_with_headers(
     );
 }
 
-/// [`audio_decode_loop`] for a LIVE source with no video to lock to. A stalled
-/// open or read aborts instead of hanging this thread, so a stop stays prompt.
+/// Why one connection of a live audio rail ended.
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveEnd {
+    /// The input opened and has no audio stream.
+    NoAudioStream,
+    /// A stop, a fault, or the end of the input.
+    Other,
+}
+
+/// [`audio_decode_loop`] for a LIVE source with no video to lock to, opened with
+/// the operator's HTTP `headers`. A stalled open or read aborts instead of
+/// hanging this thread, so a stop stays prompt.
 #[cfg(feature = "ffmpeg")]
 pub fn audio_decode_loop_live(
     path: impl AsRef<std::path::Path>,
     layout: crate::format::ChannelLayout,
     store: &AudioStore,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+    headers: &multiview_ffmpeg::HttpHeaders,
+) -> LiveEnd {
     if stop.load(Ordering::Acquire) {
-        return;
+        return LiveEnd::Other;
     }
     let mut decoder = match crate::decode::AudioFileDecoder::open_live_stoppable(
         path.as_ref(),
         layout,
-        &multiview_ffmpeg::HttpHeaders::default(),
+        headers,
         stop,
     ) {
         Ok(decoder) => decoder,
         // A stop aborted the open: not a fault of the source.
-        Err(_) if stop.load(Ordering::Acquire) => return,
+        Err(_) if stop.load(Ordering::Acquire) => return LiveEnd::Other,
+        // The caller says so once, not on every connection.
+        Err(AudioError::NoAudioStream) => return LiveEnd::NoAudioStream,
         Err(error) => {
             tracing::warn!(%error, "audio decode loop: open failed; source rides silence");
-            return;
+            return LiveEnd::Other;
         }
     };
     paced_publish_loop(
@@ -947,6 +961,7 @@ pub fn audio_decode_loop_live(
         PUBLISH_LEAD,
         MAX_QUEUED_AUDIO,
     );
+    LiveEnd::Other
 }
 
 /// One 33-bit MPEG-TS PTS wrap period (2^33 ticks at 90 kHz) in ns.
@@ -1065,9 +1080,9 @@ pub fn audio_decode_loop_anchored(
     log: Option<std::sync::Arc<crate::sync_log::SyncLog>>,
     source: &str,
     headers: &multiview_ffmpeg::HttpHeaders,
-) {
+) -> LiveEnd {
     if stop.load(Ordering::Acquire) {
-        return;
+        return LiveEnd::Other;
     }
     let mut decoder = match crate::decode::AudioFileDecoder::open_live_stoppable(
         path.as_ref(),
@@ -1077,10 +1092,12 @@ pub fn audio_decode_loop_anchored(
     ) {
         Ok(decoder) => decoder,
         // A stop aborted the open: not a fault of the source.
-        Err(_) if stop.load(Ordering::Acquire) => return,
+        Err(_) if stop.load(Ordering::Acquire) => return LiveEnd::Other,
+        // The caller says so once, not on every connection.
+        Err(AudioError::NoAudioStream) => return LiveEnd::NoAudioStream,
         Err(error) => {
             tracing::warn!(%error, "audio decode loop: open failed; source rides silence");
-            return;
+            return LiveEnd::Other;
         }
     };
     anchored_publish_loop(
@@ -1098,6 +1115,7 @@ pub fn audio_decode_loop_anchored(
         source,
         true,
     );
+    LiveEnd::Other
 }
 
 /// A raw-PTS jump larger than this is a splice (the video `PtsNormalizer`
@@ -1170,6 +1188,8 @@ impl Epoch {
 pub struct EpochLog {
     epochs: VecDeque<Epoch>,
     next_end_ns: Option<i64>,
+    /// The output time when audio last arrived.
+    arrived_ns: Option<i128>,
 }
 
 use std::collections::VecDeque;
@@ -1242,6 +1262,7 @@ impl EpochLog {
             if e.max_ns <= e.edge_at_ns {
                 continue;
             }
+            self.arrived_ns = Some(cursor_ns);
             e.edge_at_ns = e.max_ns;
             let edge = cursor_ns - i128::from(e.max_ns);
             let kept = e
@@ -1288,6 +1309,54 @@ impl EpochLog {
         picked.map(|(_, owner)| owner)
     }
 
+    /// The span whose picture `anchor` is when it came back nearer the live edge
+    /// than the pictures before it, as after a reconnect: one that holds its raw
+    /// time, at a delay a live picture has, but a shorter one than `usual_ns`.
+    /// The latest such span, because a new connection starts near the edge.
+    ///
+    /// A longer delay is not taken. With the audio of this ad still to come, the
+    /// ad before it looks like that.
+    fn nearer(&self, anchor: &PtsAnchor, usual_ns: Option<i128>) -> Option<Owner> {
+        let usual = usual_ns?;
+        self.epochs
+            .iter()
+            .filter(|e| e.holds(anchor.raw_pts0_ns))
+            .filter_map(|e| {
+                Some(Owner {
+                    epoch: e.id,
+                    delay_ns: e.delay_ns(anchor)?,
+                })
+            })
+            .filter(|owner| owner.typical() && owner.delay_ns < usual)
+            .min_by_key(|owner| owner.delay_ns)
+    }
+
+    /// The newest span, when `anchor` is a picture of it that shows later than the
+    /// ones before it, as when a reconnect took long. With the audio of this ad
+    /// still to come, the ad before it looks the same. So the span must not have
+    /// had a picture yet (`shown` are those that have), and audio must still be
+    /// arriving.
+    fn later(
+        &self,
+        anchor: &PtsAnchor,
+        usual_ns: Option<i128>,
+        now_ns: i128,
+        shown: &[u64],
+    ) -> Option<Owner> {
+        let usual = usual_ns?;
+        if now_ns - self.arrived_ns? > i128::from(ARRIVING_NS) {
+            return None;
+        }
+        let e = self.epochs.back().filter(|e| !shown.contains(&e.id))?;
+        let owner = Owner {
+            epoch: e.id,
+            delay_ns: e.delay_ns(anchor)?,
+        };
+        let believable = usual..=i128::from(MAX_DELAY_NS);
+        (e.holds(anchor.raw_pts0_ns) && owner.typical() && believable.contains(&owner.delay_ns))
+            .then_some(owner)
+    }
+
     /// The span [`epoch_of`](Self::epoch_of) gives this anchor, unless the
     /// anchor is on another clock altogether.
     fn by_raw_time(&self, anchor: &PtsAnchor) -> Option<Owner> {
@@ -1317,6 +1386,10 @@ const MAX_DELAY_NS: i64 = 45_000_000_000;
 
 /// How far the delay of one picture may be from the one before it.
 const STEADY_NS: i64 = 9_000_000_000;
+
+/// Audio that has not arrived for this long has stopped: longer than the usual
+/// segment of a live playlist.
+const ARRIVING_NS: i64 = 8_000_000_000;
 
 /// How long after its picture showed an anchor may still move to audio that
 /// arrived later.
@@ -1409,6 +1482,8 @@ impl AnchorMap {
         }
         let mut usual = None;
         let mut before: Option<(PtsAnchor, Option<u64>)> = None;
+        // The spans the anchors so far go with.
+        let mut shown = Vec::new();
         for (anchor, placing) in &mut self.anchors {
             // A picture well before the previous one on the output is not in
             // playing order, so there only the raw time is left to go by.
@@ -1442,11 +1517,16 @@ impl AnchorMap {
                         },
                     )
                 };
-                let found = epochs.owner(anchor, usual).or_else(carries_on).or_else(|| {
-                    // Nothing fits, and it is not that the audio is still to
-                    // come: go by raw time alone.
-                    (!settling).then(|| epochs.by_raw_time(anchor)).flatten()
-                });
+                let found = epochs
+                    .owner(anchor, usual)
+                    .or_else(carries_on)
+                    .or_else(|| epochs.nearer(anchor, usual))
+                    .or_else(|| epochs.later(anchor, usual, cursor_ns, &shown))
+                    .or_else(|| {
+                        // Nothing fits, and it is not that the audio is still to
+                        // come: go by raw time alone.
+                        (!settling).then(|| epochs.by_raw_time(anchor)).flatten()
+                    });
                 match (found, &placing) {
                     (Some(owner), _) => *placing = Placing::Of(owner),
                     (None, Placing::New) => *placing = Placing::Waiting,
@@ -1466,6 +1546,7 @@ impl AnchorMap {
                 Placing::Of(owner) => Some(owner.epoch),
                 Placing::New | Placing::Waiting => None,
             };
+            shown.extend(epoch);
             before = Some((*anchor, epoch));
         }
     }
@@ -1487,6 +1568,40 @@ impl AnchorMap {
                 of == Some(epoch)
             })
             .map(|(a, _)| a)
+    }
+
+    /// Resolve the block near playout, never the anchor: its output stamp is
+    /// absolute. Measure the anchor's position against the resolved block so
+    /// wrap reduction cannot move an old anchor past its successor.
+    fn candidates<'a>(
+        &'a self,
+        raw_ns: i64,
+        epoch: u64,
+        epochs: &'a EpochLog,
+        cursor: i64,
+    ) -> impl Iterator<Item = (&'a PtsAnchor, i128, i64)> {
+        let cursor_ns =
+            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
+        self.of_epoch(epoch, epochs).map(move |a| {
+            let at = a.output_ns_near(raw_ns, cursor_ns);
+            (
+                a,
+                i128::from(a.out0_ns) - at,
+                wide_output_ns_to_frame(at, self.rate),
+            )
+        })
+    }
+
+    fn select<'a>(
+        candidates: impl Iterator<Item = (&'a PtsAnchor, i128, i64)>,
+    ) -> Option<(&'a PtsAnchor, i128, i64)> {
+        candidates.min_by_key(|(a, delta, _)| {
+            if *delta <= 0 {
+                (false, -*delta, std::cmp::Reverse(a.generation))
+            } else {
+                (true, *delta, std::cmp::Reverse(a.generation))
+            }
+        })
     }
 
     /// Fall back to playing `epoch` unlocked: raw `raw_ns` plays at `at_frame`.
@@ -1519,31 +1634,18 @@ impl AnchorMap {
     /// on time when resolved near the cursor.
     #[must_use]
     pub fn map(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Mapped {
-        // A retained anchor can be older than half a wrap. Resolve its clock
-        // phase near playout, but still select only anchors in this raw epoch.
-        let cursor_ns =
-            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
-        let video_frame =
-            |a: &PtsAnchor| wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
-        let not_far_ahead =
-            |a: &PtsAnchor| video_frame(a).saturating_sub(cursor) <= self.far_frames;
-        let mine = || self.of_epoch(epoch, epochs).filter(|a| not_far_ahead(a));
-        let video = mine()
-            .filter(|a| a.raw_pts0_ns <= raw_ns)
-            .max_by_key(|a| (a.raw_pts0_ns, a.generation))
-            .or_else(|| mine().min_by_key(|a| (a.raw_pts0_ns, a.generation)));
-        if let Some(a) = video {
-            let at = video_frame(a);
+        let mine = || {
+            self.candidates(raw_ns, epoch, epochs, cursor)
+                .filter(|(_, _, at)| at.saturating_sub(cursor) <= self.far_frames)
+        };
+        if let Some((a, _, at)) = Self::select(mine()) {
             // A generation covers output only up to where the next one starts:
             // audio it maps past that point is media video skipped (a gap close
             // or a dropped frame) and must not overwrite what the next shows.
             let superseded = mine()
-                .filter(|n| n.raw_pts0_ns > raw_ns && n.generation > a.generation)
-                .min_by_key(|n| (n.raw_pts0_ns, n.generation))
-                .is_some_and(|n| {
-                    let cutoff = n.output_ns_near(n.raw_pts0_ns, cursor_ns);
-                    at >= wide_output_ns_to_frame(cutoff, self.rate)
-                });
+                .filter(|(n, delta, _)| *delta > 0 && n.generation > a.generation)
+                .min_by_key(|(n, delta, _)| (*delta, n.generation))
+                .is_some_and(|(n, _, _)| at >= output_ns_to_frame(n.out0_ns, self.rate));
             return if superseded {
                 Mapped::Skipped
             } else {
@@ -1565,14 +1667,7 @@ impl AnchorMap {
     /// the cursor advances; `None` means no anchor of this span exists.
     #[must_use]
     fn ahead_by(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Option<i64> {
-        let cursor_ns =
-            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
-        let mine = || self.of_epoch(epoch, epochs);
-        let a = mine()
-            .filter(|a| a.raw_pts0_ns <= raw_ns)
-            .max_by_key(|a| (a.raw_pts0_ns, a.generation))
-            .or_else(|| mine().min_by_key(|a| (a.raw_pts0_ns, a.generation)))?;
-        let at = wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
+        let (_, _, at) = Self::select(self.candidates(raw_ns, epoch, epochs, cursor))?;
         Some(at.saturating_sub(cursor))
     }
 
@@ -1627,6 +1722,8 @@ pub struct DecodedQueue {
     pub decoded_frames: u64,
     /// Frames dropped because the queue was full (telemetry).
     pub overflow_frames: u64,
+    /// The raw time of a picture that waits for its audio (set by the placer).
+    wanted_ns: Option<i64>,
 }
 
 impl DecodedQueue {
@@ -1665,6 +1762,20 @@ impl DecodedQueue {
     pub fn is_empty(&self) -> bool {
         self.units.is_empty()
     }
+
+    /// Whether a picture waits for audio that is not queued: no queued span holds
+    /// its raw time. That audio is still to come, so a full queue must not stop the
+    /// decoder (#734).
+    fn lacks_wanted(&self) -> bool {
+        let (Some(raw_ns), Some(front)) = (self.wanted_ns, self.units.front()) else {
+            return false;
+        };
+        !self
+            .epochs
+            .epochs
+            .iter()
+            .any(|e| e.id >= front.epoch && e.holds(raw_ns))
+    }
 }
 
 /// The placer's state: the anchor map plus the placed blocks that may still be
@@ -1691,6 +1802,8 @@ pub struct Placer {
     held_since: Option<std::time::Instant>,
     /// Distance (frames) the held head was ahead of the cursor last step.
     last_ahead: Option<i64>,
+    /// The span and delay last logged by [`Self::log_match`].
+    matched: Option<Owner>,
 }
 
 /// How often the placer logs its per-source summary.
@@ -1727,6 +1840,7 @@ impl Placer {
             late_dropped: 0,
             held_since: None,
             last_ahead: None,
+            matched: None,
             stats: PlacerStats {
                 since: None,
                 placed: 0,
@@ -1778,6 +1892,7 @@ impl Placer {
     ) {
         let changed = self.map.observe(latest);
         self.map.settle(&mut queue.epochs, cursor);
+        self.log_match(cursor);
         if changed {
             self.stats.generations = self.stats.generations.saturating_add(1);
         }
@@ -1926,6 +2041,16 @@ impl Placer {
         })
     }
 
+    /// The raw time of the newest picture while it waits for its audio and nothing
+    /// queued can be placed.
+    fn waiting_picture(&self) -> Option<i64> {
+        self.held_since?;
+        match self.map.anchors.back() {
+            Some((anchor, Placing::Waiting)) => Some(anchor.raw_pts0_ns),
+            _ => None,
+        }
+    }
+
     /// Account for an unmappable old head superseded by a video-locked epoch.
     fn discard_unmapped_head(&mut self, queue: &mut DecodedQueue) {
         if let Some(unit) = queue.units.pop_front() {
@@ -1948,6 +2073,34 @@ impl Placer {
                 ))
             .then_some(unit.epoch)
         })
+    }
+
+    /// Log which audio span the newest picture goes with, when that is another
+    /// span or its delay moved by over a second. `waited_ms` counts from when the
+    /// picture was due: negative when it was matched before that.
+    fn log_match(&mut self, cursor: i64) {
+        let Some((anchor, Placing::Of(owner))) = self.map.anchors.back() else {
+            return;
+        };
+        let same = self.matched.is_some_and(|last| {
+            last.epoch == owner.epoch
+                && (last.delay_ns - owner.delay_ns).unsigned_abs() <= 1_000_000_000
+        });
+        if same {
+            return;
+        }
+        self.matched = Some(*owner);
+        let due = output_ns_to_frame(anchor.out0_ns, self.map.rate);
+        let waited_ms =
+            cursor.saturating_sub(due).saturating_mul(1_000) / i64::from(self.map.rate.max(1));
+        tracing::info!(
+            source = %self.source,
+            generation = anchor.generation,
+            span = owner.epoch,
+            delay_ms = i64::try_from(owner.delay_ns / 1_000_000).unwrap_or(i64::MAX),
+            waited_ms,
+            "live audio: picture matched to its audio"
+        );
     }
 
     /// Log the window's frame counts every [`STATS_PERIOD`] and start a new one.
@@ -2119,6 +2272,7 @@ pub fn anchored_publish_loop_with_stall(
                     }
                     let now = Instant::now();
                     placer.step(store, &mut q, anchor(), store.read_cursor(), now);
+                    q.wanted_ns = placer.waiting_picture();
                     let ended = producer_done.load(Ordering::Acquire);
                     if ended && placer.held_for(now) >= ENDED_HOLD {
                         // Placed audio stays: its picture is on the way.
@@ -2151,7 +2305,13 @@ pub fn anchored_publish_loop_with_stall(
             // (evicting the front threw away the audio due NOW). This waits on
             // the audio decode thread only; the output clock never waits, and
             // libav's per-read timeout is armed only inside a read.
-            if lock(&queue).frames >= max_queued_frames {
+            // The exception is a picture whose audio is not queued: waiting would
+            // keep it out (#734), so the oldest goes until it is here.
+            let wait = {
+                let q = lock(&queue);
+                q.frames >= max_queued_frames && !q.lacks_wanted()
+            };
+            if wait {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -2635,6 +2795,79 @@ mod resync_tests {
         );
     }
 
+    /// Programme shown 11 s after its audio arrived, then the audio of an ad on
+    /// the clock from 10 s, whose start arrives 23 s in and more until 32 s.
+    fn ad_after_a_programme() -> (super::EpochLog, super::AnchorMap, u64) {
+        const S: i64 = 1_000_000_000;
+        let mut epochs = super::EpochLog::default();
+        let mut anchors = super::AnchorMap::new(48_000, 30 * 48_000);
+        let _ = epochs.push(7_000 * S, 7_020 * S);
+        anchors.observe(Some(super::PtsAnchor {
+            generation: 1,
+            out0_ns: 11 * S,
+            raw_pts0_ns: 7_000 * S,
+        }));
+        anchors.settle(&mut epochs, 20 * 48_000);
+        let ad = epochs.push(10 * S, 20 * S);
+        anchors.settle(&mut epochs, 23 * 48_000);
+        for (start, at) in [(20, 28), (25, 32)] {
+            assert_eq!(epochs.push(start * S, (start + 5) * S), ad);
+            anchors.settle(&mut epochs, at * 48_000);
+        }
+        (epochs, anchors, ad)
+    }
+
+    /// A picture that shows 22 s after its audio arrived, where the one before it
+    /// took 11 s: more than `STEADY_NS` apart. Made-up times, not a recording. In
+    /// production (#734) six holds ended 12 s after the picture's decoder opened,
+    /// which is its 2 s hold and `SETTLE_NS`: nothing had matched until then. The
+    /// logs do not show the delays, so not whether this is why.
+    #[test]
+    fn a_picture_much_later_than_usual_gets_the_audio_that_waits_for_it() {
+        const S: i64 = 1_000_000_000;
+        let (mut epochs, mut anchors, ad) = ad_after_a_programme();
+        anchors.observe(Some(super::PtsAnchor {
+            generation: 2,
+            out0_ns: 34 * S,
+            raw_pts0_ns: 10 * S,
+        }));
+        let cursor = 32 * 48_000;
+        anchors.settle(&mut epochs, cursor);
+        assert_eq!(
+            anchors.map(10 * S, ad, &epochs, cursor),
+            super::Mapped::Video(34 * 48_000)
+        );
+    }
+
+    /// The same delay is not believed while the audio has stopped arriving: the
+    /// picture can be that of the next ad, with its audio still to come.
+    #[test]
+    fn a_picture_much_later_than_usual_waits_while_no_audio_arrives() {
+        const S: i64 = 1_000_000_000;
+        let (mut epochs, mut anchors, ad) = ad_after_a_programme();
+        anchors.observe(Some(super::PtsAnchor {
+            generation: 2,
+            out0_ns: 44 * S,
+            raw_pts0_ns: 10 * S,
+        }));
+        let cursor = 42 * 48_000;
+        anchors.settle(&mut epochs, cursor);
+        assert_eq!(
+            anchors.map(10 * S, ad, &epochs, cursor),
+            super::Mapped::None
+        );
+        let next = epochs.push(10 * S, 15 * S);
+        anchors.settle(&mut epochs, cursor);
+        assert_eq!(
+            anchors.map(10 * S, next, &epochs, cursor),
+            super::Mapped::Video(44 * 48_000)
+        );
+        assert_eq!(
+            anchors.map(10 * S, ad, &epochs, cursor),
+            super::Mapped::None
+        );
+    }
+
     /// The end of a recorded break (#734): the programme's clock runs on through
     /// it, 90 s for 93 s of ads, so both sides of it fit the picture that comes
     /// back. The audio's first seconds are missing, so neither has its raw time.
@@ -2725,6 +2958,59 @@ mod resync_tests {
             let heard = heard_with_picture_after(&spans, 10, &[(1, stall), (5, stall)]);
             let after = if stall > 10 { 50 } else { 60 };
             assert_eq!(heard, [60, after, 30, 30, 60, after], "{stall} s");
+        }
+    }
+
+    /// #734, production on 24 December: the picture reconnects into a break and
+    /// comes back much nearer the live edge than it was. The audio of the ad it
+    /// shows has long arrived, so it plays at once and not after a long silence.
+    #[test]
+    fn a_picture_that_comes_back_nearer_the_live_edge_has_its_audio_at_once() {
+        const S: i64 = 1_000_000_000;
+        // Audio arrives 1 s at a time: the programme, then ads on a clock that
+        // starts at 10 s again. `(output second it starts to arrive, raw, length)`.
+        let spans = [(0, 7_000, 60), (60, 10, 30), (90, 10, 15), (105, 10, 30)];
+        // Each picture: `(output second it shows, raw time, audio span)`. The
+        // first is 17 s behind the live edge, the others `delay` s.
+        for delay in [3, 6, 7] {
+            let pictures = [
+                (17, 7_000, 0_usize),
+                (77 + delay, 10 + 17, 1),
+                (90 + delay, 10, 2),
+                (105 + delay, 10, 3),
+            ];
+            let mut epochs = EpochLog::default();
+            let mut map = super::AnchorMap::new(48_000, 3 * 48_000);
+            let mut ids = Vec::new();
+            for now in 0..130_i64 {
+                for (start, raw, len) in spans {
+                    if (start..start + len).contains(&now) {
+                        let at = (raw + now - start) * S;
+                        let id = epochs.push(at, at + S);
+                        if ids.last() != Some(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+                let shown = pictures.iter().enumerate().rev().find(|(_, p)| p.0 <= now);
+                let Some((index, (out, raw, span))) = shown else {
+                    continue;
+                };
+                map.observe(Some(PtsAnchor {
+                    generation: u64::try_from(index).unwrap() + 1,
+                    out0_ns: out * S,
+                    raw_pts0_ns: raw * S,
+                }));
+                map.settle(&mut epochs, now * 48_000);
+                let (_, placing) = map.anchors.back().unwrap();
+                let super::Placing::Of(owner) = placing else {
+                    panic!("{delay} s: at {now} s picture {index} still waits for its audio");
+                };
+                assert_eq!(
+                    owner.epoch, ids[*span],
+                    "{delay} s: at {now} s, picture {index}"
+                );
+            }
         }
     }
 
@@ -3448,6 +3734,67 @@ mod resync_tests {
         assert_eq!(placer.locked, Some(true));
         assert!(queue.is_empty());
         assert_eq!(store.read(4_800).interleaved(), block.interleaved());
+    }
+
+    #[test]
+    fn placer_uses_new_video_mapping_after_demux_changes_wrap_cycle() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 20 * 48_000);
+        let mut queue = DecodedQueue::default();
+        let mut placer = Placer::new(48_000, 3 * RATE, ANCHOR_WAIT).require_video_anchor();
+        let now = std::time::Instant::now();
+        let raw = 9_538 * SEC;
+        let old = anchor(1, 0, raw + TS_WRAP_NS);
+        let new = anchor(2, 3 * SEC, raw + 5 * SEC);
+        // Video skips two seconds and returns on a lower demux wrap cycle.
+        // Audio continues to use the higher cycle, in the original audio span.
+        queue.push(
+            stamped(format, 0),
+            old.raw_pts0_ns,
+            48_000,
+            DECODED_QUEUE_CAP,
+        );
+        placer.step(&store, &mut queue, Some(old), 0, now);
+        let cursor = 3 * RATE;
+        store.seek_to(cursor);
+        let skipped = raw + TS_WRAP_NS + 4 * SEC;
+        let kept = raw + TS_WRAP_NS + 5 * SEC;
+        let block = stamped(format, 5 * SEC);
+        queue.push(stamped(format, 4 * SEC), skipped, 48_000, DECODED_QUEUE_CAP);
+        queue.push(block.clone(), kept, 48_000, DECODED_QUEUE_CAP);
+        placer.step(&store, &mut queue, Some(new), cursor, now);
+        assert_eq!(
+            placer.stats.skipped, 4_800,
+            "only the missing picture's audio is skipped"
+        );
+        assert_eq!(placer.stats.placed, 9_600);
+        assert_eq!(placer.stats.late, 0);
+        assert!(queue.is_empty());
+        assert_eq!(store.read(4_800).interleaved(), block.interleaved());
+    }
+
+    #[test]
+    fn old_anchor_does_not_reappear_after_a_full_wrap_without_remaps() {
+        let mut epochs = EpochLog::default();
+        let epoch = epochs.push(0, TS_WRAP_NS + 2 * SEC);
+        let mut map = AnchorMap::new(48_000, 30 * RATE);
+        map.observe(Some(anchor(1, 0, 0)));
+        map.settle(&mut epochs, 0);
+        map.observe(Some(anchor(2, 98 * SEC, 100 * SEC)));
+        map.settle(&mut epochs, 98 * RATE);
+
+        let cursor = output_ns_to_frame(TS_WRAP_NS - SEC, 48_000);
+        let raw = TS_WRAP_NS + SEC;
+        assert_eq!(map.map(raw, epoch, &epochs, cursor), Mapped::Video(cursor));
+        assert_eq!(map.ahead_by(raw, epoch, &epochs, cursor), Some(0));
+
+        let cursor = output_ns_to_frame(TS_WRAP_NS / 2 + 97 * SEC, 48_000);
+        let raw = TS_WRAP_NS / 2 + 101 * SEC;
+        assert_eq!(
+            map.map(raw, epoch, &epochs, cursor),
+            Mapped::Video(cursor + 2 * RATE)
+        );
+        assert_eq!(map.ahead_by(raw, epoch, &epochs, cursor), Some(2 * RATE));
     }
 
     #[test]
@@ -4292,6 +4639,72 @@ mod resync_tests {
             std::time::Duration::from_millis(400),
         );
         assert!(start.elapsed() >= std::time::Duration::from_millis(1500));
+    }
+
+    /// #734, production on 25 December at 21:57: the queue was full of audio from
+    /// before the picture moved, so the audio of the new picture was never decoded.
+    #[test]
+    fn a_full_queue_makes_room_for_the_audio_of_the_picture_that_is_there() {
+        use std::sync::atomic::AtomicBool;
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let stop = AtomicBool::new(false);
+        let mut n: i64 = 0;
+        anchored_publish_loop_with_stall(
+            || {
+                // 3 s of the programme, then 0.5 s of an ad on another clock.
+                let (level, raw) = match n {
+                    0..=29 => (0.25, 7_000 * SEC + n * SEC / 10),
+                    30..=34 => (0.5, 10 * SEC + (n - 30) * SEC / 10),
+                    _ => return Ok(None),
+                };
+                n += 1;
+                let block = AudioBlock::from_interleaved(format, vec![level; 9_600])?;
+                Ok(Some((
+                    block,
+                    multiview_core::time::MediaTime::from_nanos(raw),
+                )))
+            },
+            &store,
+            &stop,
+            &|| Some(anchor(1, 0, 10 * SEC)),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(1),
+            None,
+            "test",
+            true,
+            std::time::Duration::from_secs(3),
+        );
+        assert_eq!(raw_at(&store, 0), 0.5);
+    }
+
+    /// Audio is dropped only for a picture whose own audio is not queued. Without a
+    /// picture, or when its raw time is queued but not matched yet, a full queue
+    /// waits.
+    #[test]
+    fn a_full_queue_drops_only_for_audio_it_does_not_have() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let mut queue = DecodedQueue::default();
+        let block = || AudioBlock::from_interleaved(format, vec![0.5; 9_600]).unwrap();
+        queue.push(block(), 7_000 * SEC, 48_000, DECODED_QUEUE_CAP);
+        let mut placer =
+            Placer::new(48_000, 144_000, std::time::Duration::from_secs(15)).require_video_anchor();
+        let now = std::time::Instant::now();
+        let mut step = |queue: &mut DecodedQueue, latest| {
+            placer.step(&store, queue, latest, 0, now);
+            queue.wanted_ns = placer.waiting_picture();
+            queue.lacks_wanted()
+        };
+        assert!(!step(&mut queue, None));
+        // A picture 60 s later than its audio is not matched, but that is queued.
+        assert!(!step(&mut queue, Some(anchor(1, 60 * SEC, 7_000 * SEC))));
+        assert_eq!(queue.wanted_ns, Some(7_000 * SEC));
+        // An ad on another clock: its audio is still to come.
+        assert!(step(&mut queue, Some(anchor(2, 60 * SEC, 10 * SEC))));
+        // The first block that has its raw time ends that, before any placing.
+        queue.push(block(), 10 * SEC, 48_000, DECODED_QUEUE_CAP);
+        assert!(!queue.lacks_wanted());
     }
 
     /// A finite stream still drains audio that already has a video mapping.

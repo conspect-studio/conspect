@@ -348,55 +348,76 @@ pub(crate) struct SlateCache {
 }
 
 impl SlateCache {
-    pub(crate) fn get_or_bake(
-        &mut self,
-        settings: usize,
-        codec: CodecKind,
-        bake: impl FnOnce() -> Result<FormatSlate, String>,
-    ) -> Result<FormatSlate, String> {
+    /// The stored slate, moved to the back of the cache. `None` when this
+    /// settings index and codec were never baked. A hit opens no encoder.
+    pub(crate) fn recall(&mut self, settings: usize, codec: CodecKind) -> Option<FormatSlate> {
         let hit = self
             .entries
             .iter()
             .position(|entry| entry.settings == settings && entry.codec == codec);
-        if let Some(entry) = hit.and_then(|i| self.entries.remove(i)) {
-            let slate = entry.slate.clone();
-            tracing::debug!(
-                settings,
-                bytes = entry.bytes,
-                packets = slate.packets.len(),
-                "reused passthrough slate without opening an encoder"
-            );
-            self.entries.push_back(entry);
-            return Ok(slate);
-        }
-        let slate = bake()?;
+        let entry = hit.and_then(|i| self.entries.remove(i))?;
+        let slate = entry.slate.clone();
+        tracing::debug!(
+            settings,
+            bytes = entry.bytes,
+            packets = slate.packets.len(),
+            "reused passthrough slate without opening an encoder"
+        );
+        self.entries.push_back(entry);
+        Some(slate)
+    }
+
+    /// Store a slate that was just baked. A slate over the byte or packet
+    /// cap is returned unstored, so one oversized bake cannot fill the cache.
+    pub(crate) fn store(
+        &mut self,
+        settings: usize,
+        codec: CodecKind,
+        slate: FormatSlate,
+    ) -> FormatSlate {
         let bytes = slate
             .packets
             .iter()
-            .fold(0usize, |sum, p| sum.saturating_add(p.len()));
+            .fold(0usize, |sum, packet| sum.saturating_add(packet.len()));
         if bytes > SLATE_CACHE_BYTES || slate.packets.len() > MAX_SLATE_PACKETS {
-            return Ok(slate);
+            return slate;
         }
         while self.entries.len() >= SLATE_CACHE_KEYS || self.bytes + bytes > SLATE_CACHE_BYTES {
             let Some(old) = self.entries.pop_front() else {
-                return Ok(slate);
+                return slate;
             };
             self.bytes -= old.bytes;
         }
         self.bytes += bytes;
-        self.entries.push_back(CachedSlate {
-            settings,
-            codec,
-            slate: slate.clone(),
-            bytes,
-        });
         tracing::debug!(
             settings,
             bytes,
             retained = self.bytes,
             "cached passthrough slate"
         );
-        Ok(slate)
+        self.entries.push_back(CachedSlate {
+            settings,
+            codec,
+            bytes,
+            slate: slate.clone(),
+        });
+        slate
+    }
+
+    /// Test seam: recall a slate, or bake and store one. Production uses
+    /// [`Self::recall`] and [`Self::store`] so a full GPU is known before
+    /// the bake text reaches the cache.
+    #[cfg(test)]
+    pub(crate) fn get_or_bake(
+        &mut self,
+        settings: usize,
+        codec: CodecKind,
+        bake: impl FnOnce() -> Result<FormatSlate, String>,
+    ) -> Result<FormatSlate, String> {
+        if let Some(slate) = self.recall(settings, codec) {
+            return Ok(slate);
+        }
+        Ok(self.store(settings, codec, bake()?))
     }
 }
 

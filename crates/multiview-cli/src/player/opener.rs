@@ -54,6 +54,7 @@
 //! thread. Lazy creation can return when a non-ingest control-path bootstrap
 //! exists; it cannot be moved into the ingest drain without risking cadence.
 
+use multiview_clocksys::SpawnAs as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -139,6 +140,8 @@ pub struct StagedClip {
     /// and moved with the decoder, so every published frame of an alpha clip
     /// carries its straight alpha plane and an opaque clip pays nothing.
     pub(crate) alpha: Option<crate::pipeline::MediaAlpha>,
+    /// The pictures of a short loop, shown again without decoding (#1156).
+    pub(crate) held: super::HeldPictures,
     /// Descriptor capability outlives demuxer/decoder destruction (field drop order).
     pub artifact_lease: Option<super::clip::ImmutableArtifactLease>,
 }
@@ -392,9 +395,12 @@ impl PlayerOpener {
         let status = Arc::clone(&self.status);
         let config = self.config;
         let name = format!("multiview-player-open-{}", self.id);
-        let join = thread::Builder::new()
-            .name(name)
-            .spawn(move || open_loop(&coordinator, &stop, &status, config))?;
+        let join = thread::Builder::new().name(name).spawn_as(
+            multiview_clocksys::ThreadClass::Media,
+            move || {
+                open_loop(&coordinator, &stop, &status, config);
+            },
+        )?;
         // Publish the handle before the ingest producer can receive any load.
         if self.thread.set(join.thread().clone()).is_err() {
             // A second publish is impossible while `join` is locked and the
@@ -748,6 +754,7 @@ fn open_one(
         audio_lease,
         scaler,
         alpha,
+        held: super::HeldPictures::default(),
         artifact_lease: request.spec.artifact_lease.clone(),
     })
 }
@@ -779,6 +786,10 @@ fn first_tile_image(
     Ok((scaler, alpha, Arc::new(image)))
 }
 
+/// Threads that decode the slices of one picture together. Every picture still comes out
+/// with its own packet, which threads that decode several pictures at once would not do.
+const SLICE_THREADS: usize = 4;
+
 /// The clip's software video decoder. VP9 with alpha (`WebM` `alpha_mode=1`)
 /// opens `libvpx-vp9`, the only libav decoder that merges the alpha side
 /// stream (ADR-0112 §5); without it the asset plays opaque with a warning,
@@ -797,7 +808,7 @@ fn open_video_decoder(
     }) {
         return Ok(decoder);
     }
-    StreamVideoDecoder::new(parameters, time_base)
+    StreamVideoDecoder::new_with_slice_threads(parameters, time_base, SLICE_THREADS)
         .map_err(|error| failed(LoadFailureReason::DecoderOpen, error))
 }
 

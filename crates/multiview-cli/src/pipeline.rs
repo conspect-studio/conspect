@@ -61,6 +61,7 @@
 //!   `libx264` path is reachable only when the crate is built with
 //!   `gpl-codecs`. No FFI lives here — the crate stays `unsafe_code = forbid`.
 
+use multiview_clocksys::SpawnAs as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
@@ -2913,6 +2914,11 @@ pub struct Pipeline {
     /// `webrtc-native`.
     #[cfg(feature = "webrtc-native")]
     egress_registry: crate::webrtc_outputs::EgressRegistry,
+    /// Each `webrtc` / `whip_push` output's egress sink, by output id: an
+    /// output declaring `exclude` gets its mix-minus return as Opus pushed
+    /// here (#1070 follow-up 2), next to the video its runner pushes.
+    #[cfg(feature = "webrtc-native")]
+    egress_sinks: std::collections::HashMap<String, multiview_webrtc::egress::EgressSink>,
     /// Per-source last-good **audio** stores (AUD-2), keyed by source id. Shared
     /// (`Arc`) between each source's audio decode thread (writer) and the
     /// [`ProgramBus`](multiview_audio::program::ProgramBus) the bake consumer
@@ -3017,6 +3023,9 @@ pub struct Pipeline {
     /// Per runnable output (same order): the program-audio bit rate it
     /// selects in kbit/s (`None` = the run's program setting, #151).
     output_program_kbps: Vec<Option<u32>>,
+    /// Per runnable output (same order): its mix-minus exclusion set (#1070),
+    /// canonical order; `None` = the ordinary program.
+    output_return_sets: Vec<Option<Vec<String>>>,
     /// Per runnable output (same order): the language and label of each
     /// carried audio stream (the cast SRT rung's PMT descriptors and menu).
     output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>>,
@@ -3095,6 +3104,12 @@ pub struct Pipeline {
     /// the bake consumer thread — never the output-clock loop; a slow/absent WHEP
     /// consumer only loses the oldest blocks (inv #1/#10).
     program_audio_preview: Option<crate::preview::ProgramAudioSlot>,
+    /// The WHEP fallback's mix-minus return taps (#1070), shared with the
+    /// WHEP provider; `None` when no WHEP egress is wired.
+    return_audio_previews: Option<crate::preview::ReturnAudioTaps>,
+    /// Configured output ids with their declared exclusion set, in config
+    /// order (the WHEP `Output(id)` scope names the config id).
+    output_return_ids: Vec<(String, Option<Vec<String>>)>,
     /// The **effective-output subscription rendezvous** (t65): the bake consumer
     /// publishes this run's
     /// [`SubscriptionFactory`](crate::output_window_registry::SubscriptionFactory)
@@ -3229,6 +3244,11 @@ struct IngestPlan {
     /// or reconnected. Unset (no run yet, tests, bounded drives) falls back to
     /// the source-relative stamp. Read lock-free (a `SwapCell` load).
     output_origin: crate::timing_status::EpochAnchorSlot,
+    /// How far the output of a bounded run has got, in output media nanoseconds.
+    /// Such a run can be late, and a file then waits for it (#1123). `None` in a
+    /// live run, where the output never waits and nothing waits for it, and for a
+    /// source started during a run. A media player paces itself and ignores it.
+    output_reached: Option<Arc<AtomicI64>>,
     /// Where a live decode publishes its per-connection output anchor (see
     /// [`LiveAnchor`]) for the audio rail; [`live_anchor_slot`] of the source id
     /// for config sources.
@@ -3330,6 +3350,27 @@ struct IngestPlan {
     /// `None` ⇒ `yt-dlp` is resolved on `PATH` (the resolver's default).
     #[cfg(feature = "youtube")]
     youtube_yt_dlp_path: Option<String>,
+}
+
+impl IngestPlan {
+    /// How far a file is decoded ahead of a late bounded run. It has to be less
+    /// than a tile keeps: [`TileStore::RING_CAPACITY`] pictures, just over 1 s at
+    /// 240 a second.
+    const FILE_LEAD: Duration = Duration::from_secs(1);
+
+    /// Wait until the output of a bounded run is close to `at`, so that no picture
+    /// is dropped before its tick (#1123). At once in a live run.
+    fn wait_for_output(&self, at: MediaTime, stop: &AtomicBool) {
+        let Some(reached) = &self.output_reached else {
+            return;
+        };
+        let lead = i64::try_from(Self::FILE_LEAD.as_nanos()).unwrap_or(i64::MAX);
+        while !stop.load(Ordering::Acquire)
+            && at.as_nanos() > reached.load(Ordering::Acquire).saturating_add(lead)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[cfg(feature = "overlay")]
@@ -4085,7 +4126,7 @@ impl Pipeline {
             discrete_tracks.iter().map(|t| t.input_id.clone()).collect();
         let discrete_track_names: Vec<String> =
             discrete_tracks.iter().map(|t| t.name.clone()).collect();
-        apply_output_audio_selections(&mut outputs, &config.outputs, &discrete_tracks);
+        apply_output_audio_selections(&mut outputs, config, &discrete_tracks);
         // #343: an output at a rate other than Program's leaves the Program
         // egress (its runner, key and binding) and runs in a rate lane.
         let (outputs, rate_runnables) = output_lanes::split_rate_outputs(outputs, config);
@@ -4105,6 +4146,8 @@ impl Pipeline {
         let mut output_passthrough = Vec::with_capacity(outputs.len());
         let mut output_audio_tracks = Vec::with_capacity(outputs.len());
         let mut output_program_kbps = Vec::with_capacity(outputs.len());
+        let mut output_return_sets = Vec::with_capacity(outputs.len());
+        let mut output_return_ids = Vec::with_capacity(outputs.len());
         let mut output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>> =
             Vec::with_capacity(outputs.len());
         let mut output_audio_capabilities = Vec::with_capacity(outputs.len());
@@ -4222,6 +4265,11 @@ impl Pipeline {
             output_audio_tracks.push(tracks.clone());
             output_program_kbps
                 .push(declared.and_then(multiview_config::Output::program_audio_bitrate_kbps));
+            let return_set = declared
+                .and_then(multiview_config::Output::audio)
+                .and_then(multiview_config::OutputAudio::exclusion_set);
+            output_return_ids.push((output.id().to_owned(), return_set.clone()));
+            output_return_sets.push(return_set);
             // The language and label each carried stream advertises (the cast
             // SRT rung maps them onto PMT language descriptors and the app's
             // track menu).
@@ -4392,7 +4440,7 @@ impl Pipeline {
             .filter(|(_, pins)| !pins.is_empty())
             .collect();
         let boot_audio_routes = crate::source_demand::audio_route_items(config.audio.as_ref());
-        Ok(Self {
+        let pipeline = Self {
             catalogue,
             demand: None,
             demand_config,
@@ -4433,6 +4481,8 @@ impl Pipeline {
             webrtc_registry,
             #[cfg(feature = "webrtc-native")]
             egress_registry,
+            #[cfg(feature = "webrtc-native")]
+            egress_sinks,
             audio_stores,
             player_aliases,
             audio_routing: config.audio.clone(),
@@ -4485,6 +4535,7 @@ impl Pipeline {
             output_passthrough,
             output_audio_tracks,
             output_program_kbps,
+            output_return_sets,
             output_audio_meta,
             output_audio_capabilities,
             declared_audio_outputs,
@@ -4524,6 +4575,8 @@ impl Pipeline {
             epoch,
             epoch_anchor: crate::timing_status::anchor_slot(),
             program_audio_preview: None,
+            return_audio_previews: None,
+            output_return_ids,
             window_subscriptions: crate::output_window_registry::window_subscription_slot(),
             output_routing: crate::output_routing::output_routing_slot(),
             boot_output_feeds: boot_output_feeds(config),
@@ -4535,7 +4588,10 @@ impl Pipeline {
             window_dependencies: Arc::new(window_dependency_axes(config)),
             #[cfg(test)]
             consumer_stall_for_test: None,
-        })
+        };
+        #[cfg(feature = "webrtc-native")]
+        pipeline.declare_webrtc_return_audio();
+        Ok(pipeline)
     }
 
     /// Attach the Conspect tile-watermark signal (S3, ADR-0050 §5): the wait-free
@@ -4921,6 +4977,7 @@ impl Pipeline {
         let aux = crate::routing_aux::spawn_routing_aux(crate::routing_aux::AuxInputs {
             cadence: self.encode_cfg.cadence,
             rx: aux_rx,
+            dropped: aux_tx.dropped_counter(),
             feeds: Arc::clone(&feeds),
             stores: Arc::clone(&stores),
             preview_selection: preview_selection.clone(),
@@ -4995,8 +5052,6 @@ impl Pipeline {
                 gop: self.encode_cfg.gop.max(1),
                 base_keys,
                 base_force: base_force.clone(),
-                max_encoders: crate::output_routing::DEFAULT_MAX_ENCODERS,
-                max_per_principal: crate::output_routing::DEFAULT_MAX_PER_PRINCIPAL,
                 has_preview,
                 max_aux_canvases: self.max_aux_canvases,
                 formats,
@@ -5084,6 +5139,9 @@ impl Pipeline {
                 base_formats: self.rendition_formats.clone(),
                 convert_hook: self.convert_hook.clone(),
                 lane_taps: output_lanes::ProgramTaps::default(),
+                return_previews: Vec::new(),
+                #[cfg(feature = "webrtc-native")]
+                webrtc_returns: Vec::new(),
                 subtitles: Box::new(
                     self.subtitle_run(subtitle_stores)
                         .with_tick_cell(subtitle_tick),
@@ -5486,6 +5544,43 @@ impl Pipeline {
                 }
             }
         }
+        #[cfg(feature = "webrtc-native")]
+        self.declare_webrtc_return_audio();
+    }
+
+    /// The WebRTC outputs that will have a mix-minus return pump, with the
+    /// return set each hears (on-bus form). The ONE predicate both the
+    /// registration-time `produces_audio` flag and the `drive_streaming`
+    /// spawn read, so they cannot disagree: an exclusion set, an egress
+    /// sink, program audio enabled, and an Opus encoder in this build.
+    #[cfg(feature = "webrtc-native")]
+    fn webrtc_return_outputs(&self) -> Vec<(String, Vec<String>)> {
+        if self.encode_cfg.audio.is_none() || !multiview_ffmpeg::opus_encoder_available() {
+            return Vec::new();
+        }
+        self.output_return_ids
+            .iter()
+            .filter(|(id, _)| self.egress_sinks.contains_key(id))
+            .filter_map(|(id, set)| {
+                Some((
+                    id.clone(),
+                    bus_exclusion_set(set.as_deref(), &self.player_aliases)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Set each WebRTC output's `produces_audio` flag from
+    /// [`Self::webrtc_return_outputs`], before any endpoint is served: a WHEP
+    /// viewer or WHIP push negotiating before the engine starts already
+    /// advertises the return it will carry (#1070 review). The pump clears
+    /// it only if it cannot start or its encoder fails.
+    #[cfg(feature = "webrtc-native")]
+    fn declare_webrtc_return_audio(&self) {
+        let returns = self.webrtc_return_outputs();
+        for (id, sink) in &self.egress_sinks {
+            sink.set_produces_audio(returns.iter().any(|(r, _)| r == id));
+        }
     }
 
     /// The audio of each source as it is now. With a program bus that is the
@@ -5554,6 +5649,15 @@ impl Pipeline {
     /// slow/absent WHEP consumer can never back-pressure the engine (inv #1/#10).
     pub fn set_program_audio_preview(&mut self, slot: crate::preview::ProgramAudioSlot) {
         self.program_audio_preview = Some(slot);
+    }
+
+    /// Attach the WHEP fallback's **mix-minus return taps** (#1070): at run
+    /// start the pipeline publishes one bounded drop-oldest slot per distinct
+    /// exclusion set into `taps` (and which output reads which), and the bake
+    /// consumer pushes each return's post-loudnorm block into its slot next to
+    /// the program tap push. No return declared = nothing published or pushed.
+    pub fn set_return_audio_previews(&mut self, taps: crate::preview::ReturnAudioTaps) {
+        self.return_audio_previews = Some(taps);
     }
 
     /// Opt in with an explicit finite platform-measured reservation request.
@@ -5632,6 +5736,18 @@ impl Pipeline {
     #[must_use]
     pub fn program_metrics(&self) -> ProgramMetricsSlot {
         Arc::clone(&self.program_metrics)
+    }
+
+    /// Test seam (#1070): give source `id` this audio store before the run,
+    /// so a test drives a known signal (a distinct tone per contributor)
+    /// through the real bus, encoder, dispatcher and window registry.
+    #[cfg(all(test, feature = "moq-output", feature = "gpl-codecs"))]
+    pub(crate) fn set_test_audio_store(
+        &mut self,
+        id: &str,
+        store: Arc<multiview_audio::store::AudioStore>,
+    ) {
+        self.audio_stores.insert(id.to_owned(), store);
     }
 
     /// The control-plane adapter for this exact run's canonical registry slot.
@@ -6040,6 +6156,8 @@ impl Pipeline {
                 self.output_audio_tracks
                     .insert(0, hls_audio.unwrap_or_default());
                 self.output_program_kbps.insert(0, hls_program_kbps);
+                // The internal anchor records the program, never a return.
+                self.output_return_sets.insert(0, None);
                 self.output_audio_capabilities.insert(
                     0,
                     multiview_config::OutputAudioCapability::new(
@@ -6587,8 +6705,11 @@ impl Pipeline {
             .collect();
         // Every decode stamps its frames on the run's output timeline once the
         // program seeds (see `IngestPlan::output_origin`).
+        let output_reached =
+            matches!(policy, SendPolicy::BlockForExact).then(|| Arc::new(AtomicI64::new(0)));
         for plan in &mut plans {
             plan.output_origin = Arc::clone(&self.epoch_anchor);
+            plan.output_reached.clone_from(&output_reached);
         }
         // Native caption readers exist only under `overlay` (they feed the
         // per-tile burn-in renderer); without it there are none.
@@ -6775,13 +6896,77 @@ impl Pipeline {
             })
             .transpose()?
             .unwrap_or_default();
+        // #1070: one program-shaped return stream per distinct mix-minus
+        // exclusion set, after the bit-rate stages; outputs naming the set read
+        // its stage as their program slot. None declared = nothing opened.
+        // A `media_player` alias rides the bus under its player id, so sets
+        // are compared in their on-bus form.
+        let aliases = &self.player_aliases;
+        let on_bus = |set: &Option<Vec<String>>| bus_exclusion_set(set.as_deref(), aliases);
+        let output_on_bus: Vec<Option<Vec<String>>> =
+            self.output_return_sets.iter().map(on_bus).collect();
+        let lane_on_bus: Vec<Option<Vec<String>>> = self
+            .rate_outputs
+            .iter()
+            .map(|lane| on_bus(&lane.return_set))
+            .collect();
+        let return_sets = distinct_return_sets(output_on_bus.iter().chain(&lane_on_bus));
+        if !return_sets.is_empty() {
+            let encoder = audio_encoder
+                .as_mut()
+                .ok_or_else(|| PipelineError::Output {
+                    kind: "encode-audio",
+                    reason: "a mix-minus return needs program audio".to_owned(),
+                })?;
+            encoder
+                .open_program_returns(return_sets.len())
+                .map_err(|e| PipelineError::Output {
+                    kind: "encode-audio",
+                    reason: e.to_string(),
+                })?;
+        }
+        let first_return_stage = track_inputs.len() + 1 + program_rates.extra.len();
+        // The WHEP fallback's per-return taps, keyed by configured output id
+        // (fixed and rate-lane outputs alike). Published even when empty, so a
+        // rebuilt run never leaves a previous run's taps in place.
+        let return_previews: Vec<crate::preview::ProgramAudioSlot> = self
+            .return_audio_previews
+            .as_ref()
+            .map_or_else(Vec::new, |taps| {
+                let outputs = self
+                    .output_return_ids
+                    .iter()
+                    .map(|(id, set)| (id.clone(), on_bus(set)))
+                    .chain(
+                        self.rate_outputs
+                            .iter()
+                            .zip(&lane_on_bus)
+                            .map(|(lane, set)| (lane.id.clone(), set.clone())),
+                    )
+                    .filter_map(|(id, set)| {
+                        let set = set?;
+                        return_sets.iter().position(|s| *s == set).map(|i| (id, i))
+                    });
+                taps.publish(return_sets.len(), outputs)
+            });
         let output_program_stages: Vec<usize> = self
             .output_program_kbps
             .iter()
-            .map(|&kbps| program_rates.stage(kbps))
+            .zip(&output_on_bus)
+            .map(|(&kbps, set)| {
+                set.as_ref()
+                    .and_then(|set| return_sets.iter().position(|s| s == set))
+                    .map_or_else(|| program_rates.stage(kbps), |i| first_return_stage + i)
+            })
             .collect();
-        for lane in &mut self.rate_outputs {
-            lane.program_stage = program_rates.stage(lane.program_kbps);
+        for (lane, set) in self.rate_outputs.iter_mut().zip(&lane_on_bus) {
+            lane.program_stage = set
+                .as_ref()
+                .and_then(|set| return_sets.iter().position(|s| s == set))
+                .map_or_else(
+                    || program_rates.stage(lane.program_kbps),
+                    |i| first_return_stage + i,
+                );
         }
 
         // Truthful program-audio binding (t62 finding: silent drop → explicit
@@ -6836,6 +7021,11 @@ impl Pipeline {
         let route_demand = self.demand_sets.as_ref().map(|(_, audio)| audio.clone());
         let audio_bus = self.encode_cfg.audio.as_ref().map(|cfg| {
             let mut bus = program_audio_bus(cfg, self.cadence);
+            // #1070: return `i` of the bus is encoder return `i` (the sets
+            // are distinct and bounded, so each appends in order).
+            for set in &return_sets {
+                let _ = bus.add_return(set);
+            }
             // Route every per-source store onto the program bus at unity gain. The
             // route key is the source id; per-source gains / breakaways are a
             // control-plane concern (AUD-7) that re-points/re-gains these routes at
@@ -7013,6 +7203,36 @@ impl Pipeline {
             },
             *std::mem::take(&mut self.lane_hooks),
         );
+        consumer_routing.return_previews = return_previews;
+        // #1070 follow-up 2: a WebRTC output naming a set hears that return
+        // as Opus on its own egress feed (it carries no AAC stage).
+        #[cfg(feature = "webrtc-native")]
+        {
+            let mut pumps = Vec::new();
+            for (id, set) in self.webrtc_return_outputs() {
+                let Some(sink) = self.egress_sinks.get(&id) else {
+                    continue;
+                };
+                let Some(index) = return_sets.iter().position(|s| *s == set) else {
+                    sink.set_produces_audio(false);
+                    continue;
+                };
+                // A return failure never ends the run: the output stays
+                // video-only (and stops advertising audio).
+                match crate::webrtc_return_audio::spawn_return_egress(&id, index, sink.clone()) {
+                    Ok((pump, _thread)) => pumps.push(pump),
+                    Err(e) => {
+                        sink.set_produces_audio(false);
+                        tracing::warn!(
+                            output = %id,
+                            error = %e,
+                            "webrtc return pump did not start; output video-only"
+                        );
+                    }
+                }
+            }
+            consumer_routing.webrtc_returns = pumps;
+        }
         let prepared_lanes = lanes.map(|(prepared, taps)| {
             consumer_routing.lane_taps = taps;
             let links = prepared.push_links();
@@ -7094,6 +7314,11 @@ impl Pipeline {
                     program: self.program_spec.id.clone(),
                     reason: e.to_string(),
                 })?;
+        // A bounded run waits for its encoder, so it is late whenever the encoder is
+        // slow, and must still deliver every tick (ADR-0025, #1118).
+        if matches!(policy, SendPolicy::BlockForExact) {
+            program.keep_every_tick();
+        }
         // Publish the Program's wait-free counters for the metrics route
         // (one store per run, never per tick).
         program_lateness.store(Some(program.lateness()));
@@ -7270,6 +7495,9 @@ impl Pipeline {
             };
             if let Some(obs) = hot_tick_observer.as_ref() {
                 obs.fetch_add(1, Ordering::Release);
+            }
+            if let Some(reached) = output_reached.as_ref() {
+                reached.store(frame.pts().as_nanos(), Ordering::Release);
             }
             // The composited canvas, shared (never copied on the clock thread,
             // #311) by the bake/encode fan-out AND the live-preview slot (a
@@ -8434,6 +8662,9 @@ struct StreamEgress {
     /// at the full boundary), while the channel itself never buffers more than
     /// `cap`. So a reader must bound it by `cap + 1`, not `cap`.
     peak_occupancy: Arc<AtomicUsize>,
+    /// Bounded run only: counts every tick and packet the consumer has handled, so
+    /// that [`Self::join`] can tell a slow encoder from one that has stopped.
+    progress: Option<Arc<AtomicU64>>,
 }
 
 /// The folded outcome of joining the egress threads: the report lines (in sink
@@ -8491,6 +8722,7 @@ impl StreamEgress {
         routing: ConsumerRouting,
     ) -> (Self, SyncSender<StreamItem>) {
         let in_flight = Arc::new(AtomicI64::new(0));
+        let progress = Arc::new(AtomicU64::new(0));
         let peak_occupancy = Arc::new(AtomicUsize::new(0));
 
         // Opened codec metadata belongs to the selected video key, never the
@@ -8604,6 +8836,23 @@ impl StreamEgress {
             generation: window_generation,
         };
         let mut opened_bindings = opened.bindings();
+        // #1070: an output carrying a mix-minus return is a different audio
+        // bus. Name it, so a MoQ family (grouped by bus) never ladders a return
+        // with the program and Program never resolves to one.
+        let first_return_stage = audio_encoder.as_ref().map_or(usize::MAX, |encoder| {
+            encoder.track_streams().len() + encoder.program_streams().len() - encoder.return_count()
+        });
+        for binding in &mut opened_bindings {
+            if let Some(&stage) = output_program_stages.get(binding.output_index) {
+                if stage >= first_return_stage {
+                    binding.bus_id = format!(
+                        "{}/return-{}",
+                        multiview_config::MAIN_PROGRAM,
+                        stage - first_return_stage
+                    );
+                }
+            }
+        }
         // An alternative is authorized as its parent output: the parent's id
         // is one of its dependencies.
         for binding in &mut opened_bindings {
@@ -8693,7 +8942,9 @@ impl StreamEgress {
             };
             let audio = program_audio.get(i).cloned();
             let tracks = track_streams.clone();
-            match builder.spawn(move || runner(rx, params, time_base, audio, tracks)) {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+                runner(rx, params, time_base, audio, tracks)
+            }) {
                 Ok(handle) => sinks.push(handle),
                 Err(e) => {
                     // A sink thread that cannot spawn is a real failure (we cannot
@@ -8718,6 +8969,7 @@ impl StreamEgress {
             crate::exit_watchdog::outputs_opened();
         }
         let consumer_in_flight = Arc::clone(&in_flight);
+        let consumer_progress = Arc::clone(&progress);
         let fatal = Arc::new(AtomicBool::new(false));
         let consumer_fatal = Arc::clone(&fatal);
         // Keep a guard outside the spawn closure too: a failed thread spawn
@@ -8726,7 +8978,7 @@ impl StreamEgress {
         let builder = std::thread::Builder::new().name("multiview-bake-consumer".to_owned());
         let window_slot_guard = WindowSlotGuard(window_subscriptions);
         let consumer = builder
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::OnAir, move || {
                 let _window_slot_guard = window_slot_guard;
                 let _consumer_guard = consumer_guard;
                 // The hot receive end the consumer pulls: the real bounded queue,
@@ -8746,7 +8998,7 @@ impl StreamEgress {
                             std::sync::mpsc::sync_channel::<StreamItem>(policy.queue_cap());
                         let forwarder = std::thread::Builder::new()
                             .name("multiview-bake-fault".to_owned())
-                            .spawn(move || {
+                            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                                 let mut forwarded = 0u64;
                                 while let Ok(item) = hot_rx.recv() {
                                     // Frame-substitution seam: DETERMINISTICALLY
@@ -8807,6 +9059,7 @@ impl StreamEgress {
                     #[cfg(feature = "aes67")]
                     aes67_send_handles,
                     &consumer_in_flight,
+                    &consumer_progress,
                     routing,
                 );
                 // The seam's fault fires only when the consumer itself finished
@@ -8860,6 +9113,7 @@ impl StreamEgress {
                 sinks,
                 in_flight,
                 peak_occupancy,
+                progress: matches!(policy, SendPolicy::BlockForExact).then_some(progress),
             },
             hot_tx,
         )
@@ -8900,9 +9154,24 @@ impl StreamEgress {
         // deadline). With a deadline armed, every phase therefore ends at that
         // same instant, so the join never outlives the bound; without one
         // (offline/library runs) each phase keeps its full grace.
-        let deadline = Instant::now() + join_budget();
+        // A bounded run waits for its encoder (ADR-0025), so there the grace starts
+        // again with every tick and packet (#1127). What is queued is bounded, and
+        // so is the wait. An armed exit deadline still holds: `join_budget` is
+        // never past it.
+        let handled = || {
+            self.progress
+                .as_ref()
+                .map_or(0, |count| count.load(Ordering::Acquire))
+        };
+        let mut seen = handled();
+        let mut deadline = Instant::now() + join_budget();
         while !self.consumer.is_finished() && Instant::now() < deadline {
             std::thread::park_timeout(Duration::from_millis(10));
+            let now = handled();
+            if now != seen {
+                seen = now;
+                deadline = Instant::now() + join_budget();
+            }
         }
         if !self.consumer.is_finished() {
             open_guard.keep_open();
@@ -9108,7 +9377,7 @@ fn spawn_failed_sink(reason: String) -> JoinHandle<Result<SinkRunOutcome, Pipeli
 mod egress_fatal_tests {
     use super::{stop_on_egress_failure, PipelineError, StreamEgress, SINK_WEDGE_GRACE};
     use multiview_engine::StopSignal;
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -9127,6 +9396,41 @@ mod egress_fatal_tests {
             sinks: Vec::new(),
             in_flight: Arc::new(AtomicI64::new(0)),
             peak_occupancy: Arc::new(AtomicUsize::new(0)),
+            progress: None,
+        }
+    }
+
+    /// #1127: at the end of a bounded run a slow encoder may take longer than the
+    /// grace as long as it gets on. One that stops is still given up after it.
+    #[test]
+    fn join_waits_for_a_slow_encoder_that_gets_on() {
+        const STEPS: u32 = 10;
+        for (stops, patient) in [(false, true), (true, true), (false, false)] {
+            let handled = Arc::new(AtomicU64::new(0));
+            let count = Arc::clone(&handled);
+            let consumer = std::thread::spawn(move || {
+                for _ in 0..STEPS {
+                    std::thread::sleep(SINK_WEDGE_GRACE / 4);
+                    count.fetch_add(1, Ordering::Release);
+                }
+                if stops {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+                Ok(Vec::new())
+            });
+            let mut egress = egress_with_consumer(consumer, false);
+            egress.progress = patient.then_some(handled);
+            let started = Instant::now();
+            let outcome = egress.join();
+            let took = started.elapsed();
+            let bound = SINK_WEDGE_GRACE / 4 * STEPS;
+            if patient {
+                assert_eq!(outcome.is_ok(), !stops, "{outcome:?}");
+                assert!(took >= bound, "{took:?}");
+                assert!(took < bound + SINK_WEDGE_GRACE * 4, "{took:?}");
+            } else {
+                assert!(outcome.is_err(), "a live run keeps its 2 s: {outcome:?}");
+            }
         }
     }
 
@@ -9508,6 +9812,13 @@ struct ConsumerRouting {
     /// The rate lanes' Program taps (#343): the latch the bake consumer
     /// publishes to and the audio fan-out. Empty = zero work.
     lane_taps: output_lanes::ProgramTaps,
+    /// The WHEP fallback's mix-minus return taps (#1070), in return order.
+    /// Empty = no return or no WHEP egress: nothing is pushed.
+    return_previews: Vec<crate::preview::ProgramAudioSlot>,
+    /// The `webrtc` / `whip_push` outputs' mix-minus return pumps (#1070
+    /// follow-up 2). Empty = none declared: no work.
+    #[cfg(feature = "webrtc-native")]
+    webrtc_returns: Vec<crate::webrtc_return_audio::ReturnEgress>,
     /// The subtitle-slot cue sampler (slice F #345), ticked once per item.
     /// Boxed for `clippy::large_futures`, like the router.
     subtitles: Box<crate::subtitle_slots::SubtitleRun>,
@@ -9541,7 +9852,8 @@ fn reformat_opener(
         cfg.bit_rate = settings.bit_rate;
         cfg.audio = None;
         let slot = gate.reserve(&cfg)?;
-        let encoder = VideoRenditionEncoder::new(&cfg).map_err(|e| e.to_string())?;
+        let encoder = VideoRenditionEncoder::new(&cfg)
+            .map_err(|e| crate::output_routing::OpenError::classify(&e.to_string()))?;
         let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(PipelineVideoWorker {
             encoder,
             pictures: None,
@@ -9692,18 +10004,26 @@ fn passthrough_opener(
     use multiview_ffmpeg::idr::CodecKind;
     let mut slates = crate::passthrough_live::SlateCache::default();
     Box::new(move |req| {
-        let cfg = configs
-            .get(req.settings)
-            .ok_or_else(|| "unknown rendition settings".to_owned())?;
-        let tap = crate::passthrough_tap::lookup(&req.source)
-            .ok_or_else(|| "source has no compressed tap".to_owned())?;
+        let cfg = configs.get(req.settings).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("unknown rendition settings".to_owned())
+        })?;
+        let tap = crate::passthrough_tap::lookup(&req.source).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("source has no compressed tap".to_owned())
+        })?;
         let codec = match req.slot.codec {
             multiview_output::passthrough::match_rules::PassCodec::H264 => CodecKind::H264,
             multiview_output::passthrough::match_rules::PassCodec::Hevc => CodecKind::Hevc,
-            _ => return Err("slot codec has no passthrough".to_owned()),
+            _ => {
+                return Err(crate::output_routing::OpenError::Failed(
+                    "slot codec has no passthrough".to_owned(),
+                ))
+            }
         };
-        let slate = slates.get_or_bake(req.settings, codec, || {
-            // Only a cold bake needs a slot. Release after the encoder closes.
+        // A cached slate opens nothing. A cold bake reserves first, so a
+        // full GPU is capacity before the cache stores the slate.
+        let slate = if let Some(slate) = slates.recall(req.settings, codec) {
+            slate
+        } else {
             let _slot = gate.reserve(cfg)?;
             let black = Nv12Image::solid(
                 cfg.width,
@@ -9713,13 +10033,16 @@ fn passthrough_opener(
                 128,
                 multiview_core::color::ColorInfo::default(),
             )
-            .map_err(|e| e.to_string())?;
-            crate::passthrough_live::bake_slate(cfg, &black, codec)
+            .map_err(|e| crate::output_routing::OpenError::Failed(e.to_string()))?;
+            let baked = crate::passthrough_live::bake_slate(cfg, &black, codec)
+                .map_err(|reason| crate::output_routing::OpenError::classify(&reason))?;
+            slates.store(req.settings, codec, baked)
+        };
+        let reader = tap.tap().subscribe().ok_or_else(|| {
+            crate::output_routing::OpenError::Failed(
+                "the source's tap has no free consumer".to_owned(),
+            )
         })?;
-        let reader = tap
-            .tap()
-            .subscribe()
-            .ok_or_else(|| "the source's tap has no free consumer".to_owned())?;
         let origin = Arc::clone(&origin);
         let now: crate::passthrough_live::NowNs = Box::new(move || {
             origin
@@ -9738,7 +10061,7 @@ fn passthrough_opener(
             &slate,
             now,
         )
-        .ok_or_else(|| "empty slate".to_owned())?
+        .ok_or_else(|| crate::output_routing::OpenError::Failed("empty slate".to_owned()))?
         .with_matcher(
             req.slot.clone(),
             Box::new(move || traits_tap.stream().map(|s| s.traits.clone())),
@@ -9844,7 +10167,11 @@ fn cuda_resident_lease_matches_one_picture_and_evicts_without_pinning_host() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn retiring_encoders_hold_physical_slots_across_openers() {
-    use crate::output_routing::{ReformatSettings, DEFAULT_MAX_ENCODERS};
+    use crate::output_routing::ReformatSettings;
+    // This test proves a retiring codec still occupies its physical slot
+    // across a replacement open. The count is the test's own overlap, not
+    // an admit cap (ADR-0122 removed the compiled encoder count).
+    const OVERLAP: usize = 6;
     use crate::routing_aux::PictureBus;
     let cfg = EncodeConfig::mpeg2(160, 120);
     let gate = LiveEncoderGate::default();
@@ -9854,7 +10181,7 @@ fn retiring_encoders_hold_physical_slots_across_openers() {
         Arc::new(|_| None),
         gate.clone(),
     );
-    let mut reset = reformat_opener(cfg.clone(), vec![cfg.clone()], gate);
+    let mut reset = reformat_opener(cfg.clone(), vec![cfg.clone()], gate.clone());
     let settings = ReformatSettings {
         codec_name: cfg.codec_name,
         width: cfg.width,
@@ -9865,20 +10192,24 @@ fn retiring_encoders_hold_physical_slots_across_openers() {
     let bus = PictureBus::Program;
     // The router may have forgotten every key while a reaper or a driver is
     // still holding these workers. A format replacement overlaps them too.
-    let mut retiring: Vec<_> = (0..DEFAULT_MAX_ENCODERS)
-        .map(|_| open(0, &bus).unwrap())
-        .collect();
-    assert!(reset(&settings, &bus).is_err());
-    drop(retiring.pop());
+    let mut retiring: Vec<_> = (0..OVERLAP).map(|_| open(0, &bus).unwrap()).collect();
+    assert_eq!(gate.occupied(), OVERLAP);
+    // A retiring codec stays charged, and it does not refuse the next open.
+    // The GPU encoder check is the capacity decision, not this count.
+    let replacement = reset(&settings, &bus).unwrap();
+    assert_eq!(gate.occupied(), OVERLAP + 1);
     let invalid = ReformatSettings {
         codec_name: "no_such_encoder".into(),
         ..settings.clone()
     };
     assert!(reset(&invalid, &bus).is_err());
-    let replacement = reset(&settings, &bus).unwrap();
-    assert!(open(0, &bus).is_err());
+    assert_eq!(gate.occupied(), OVERLAP + 1, "a failed open drops its slot");
+    drop(retiring.pop());
+    assert_eq!(gate.occupied(), OVERLAP);
     drop(replacement);
+    assert_eq!(gate.occupied(), OVERLAP - 1);
     let _next = open(0, &bus).unwrap();
+    assert_eq!(gate.occupied(), OVERLAP);
 }
 
 /// Shared only by the serial routing-open thread. Neither the output clock
@@ -9903,19 +10234,29 @@ impl Drop for EncoderSlot {
 }
 
 impl LiveEncoderGate {
-    fn reserve(&self, config: &EncodeConfig) -> Result<EncoderSlot, String> {
+    #[cfg(test)]
+    fn occupied(&self) -> usize {
+        self.occupied.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    // The `Result` is a full GPU. A build without `gpu` cannot return that
+    // error, but both builds share this signature.
+    #[cfg_attr(not(feature = "gpu"), allow(clippy::unnecessary_wraps))]
+    fn reserve(
+        &self,
+        config: &EncodeConfig,
+    ) -> Result<EncoderSlot, crate::output_routing::OpenError> {
         use std::sync::atomic::Ordering;
         let previous = self.occupied.fetch_add(1, Ordering::AcqRel);
         let slot = EncoderSlot(Arc::clone(&self.occupied));
-        if previous >= crate::output_routing::DEFAULT_MAX_ENCODERS {
-            return Err("dynamic encoder capacity still occupied".to_owned());
-        }
+        let _ = previous;
         #[cfg(feature = "gpu")]
         if config.codec_name.ends_with("_nvenc") {
-            let island = self
-                .island
-                .as_ref()
-                .ok_or_else(|| "NVENC: no admitted island for a live open".to_owned())?;
+            let island = self.island.as_ref().ok_or_else(|| {
+                crate::output_routing::OpenError::Failed(
+                    "NVENC: no admitted island for a live open".to_owned(),
+                )
+            })?;
             let source = self
                 .source
                 .get_or_init(crate::system_metrics::default_load_source);
@@ -9932,7 +10273,7 @@ fn check_live_encoder(
     cfg: &EncodeConfig,
     island: &LiveIsland,
     source: &dyn multiview_hal::LoadSource,
-) -> Result<(), String> {
+) -> Result<(), crate::output_routing::OpenError> {
     if !cfg.codec_name.ends_with("_nvenc") {
         return Ok(());
     }
@@ -9940,19 +10281,27 @@ fn check_live_encoder(
         .poll()
         .into_iter()
         .find(|load| load.device_id == island.device)
-        .ok_or_else(|| "NVENC: admitted device unavailable".to_owned())?;
+        .ok_or_else(|| {
+            crate::output_routing::OpenError::Failed(
+                "NVENC: admitted device unavailable".to_owned(),
+            )
+        })?;
     let ordinal = source
         .device_target(&load.device_id)
         .and_then(|info| info.cuda_ordinal);
     if ordinal.is_none() || ordinal != island.cuda_ordinal || ordinal != cfg.cuda_ordinal {
-        return Err("NVENC: admitted device identity changed".into());
+        return Err(crate::output_routing::OpenError::Failed(
+            "NVENC: admitted device identity changed".into(),
+        ));
     }
     if !crate::placement::live_encode_fits(
         &load,
         multiview_hal::Resolution::new(cfg.width, cfg.height),
         cfg.cadence,
     ) {
-        return Err("NVENC: not enough verified GPU headroom for a live encoder".into());
+        // The GPU encoder check is the capacity decision (ADR-0122). A
+        // missing device or a changed identity above stays a failed open.
+        return Err(crate::output_routing::OpenError::GpuFull);
     }
     Ok(())
 }
@@ -9968,9 +10317,9 @@ fn live_opener(
     gate: LiveEncoderGate,
 ) -> crate::output_routing::BusOpenFn {
     Box::new(move |settings, bus| {
-        let cfg = configs
-            .get(settings)
-            .ok_or_else(|| "unknown rendition settings".to_owned())?;
+        let cfg = configs.get(settings).ok_or_else(|| {
+            crate::output_routing::OpenError::Failed("unknown rendition settings".to_owned())
+        })?;
         let slot = gate.reserve(cfg)?;
         let resident = match bus {
             crate::routing_aux::PictureBus::Source(id)
@@ -10004,7 +10353,8 @@ fn live_opener(
         let (encoder, pictures) = match resident {
             Some((encoder, pictures)) => (encoder, Some(Arc::downgrade(&pictures))),
             None => (
-                VideoRenditionEncoder::new(cfg).map_err(|e| e.to_string())?,
+                VideoRenditionEncoder::new(cfg)
+                    .map_err(|e| crate::output_routing::OpenError::classify(&e.to_string()))?,
                 None,
             ),
         };
@@ -10203,12 +10553,14 @@ fn program_audio_job(
     item: &StreamItem,
     block: &multiview_audio::format::AudioBlock,
     tracks: Vec<Option<Vec<f32>>>,
+    returns: Vec<Vec<f32>>,
 ) -> crate::rendition_workers::AudioJob {
     crate::rendition_workers::AudioJob {
         tick: item.tick_index,
         frames: block.frame_count(),
         program: block.interleaved().to_vec(),
         tracks,
+        returns,
     }
 }
 
@@ -10472,7 +10824,7 @@ mod switcher_shed_audio_tests {
                     .expect("audio");
             worker
                 .offer_until(
-                    program_audio_job(&survivor, &block, Vec::new()),
+                    program_audio_job(&survivor, &block, Vec::new(), Vec::new()),
                     std::time::Instant::now() + std::time::Duration::from_secs(5),
                     || {},
                 )
@@ -10682,6 +11034,7 @@ fn consumer_main<D: WindowDelivery>(
     track_inputs: &multiview_framestore::SwapCell<Arc<Vec<String>>>,
     #[cfg(feature = "aes67")] aes67_send_handles: Vec<multiview_output::aes67::Aes67SenderHandle>,
     in_flight: &AtomicI64,
+    progress: &AtomicU64,
     routing: ConsumerRouting,
 ) -> Result<Vec<crate::binding_delivery::BindingStatus>, PipelineError> {
     let ConsumerRouting {
@@ -10693,6 +11046,9 @@ fn consumer_main<D: WindowDelivery>(
         base_formats,
         convert_hook,
         lane_taps,
+        return_previews,
+        #[cfg(feature = "webrtc-native")]
+        mut webrtc_returns,
         mut subtitles,
         subtitle_exit,
     } = routing;
@@ -10907,24 +11263,39 @@ fn consumer_main<D: WindowDelivery>(
             encoder.codec_params().codec_config_bytes(),
             route_gain,
         );
-        // Stage 0 is the encoder's own rate, later stages the extra ones.
-        let bit_rates = encoder.program_bit_rates();
-        let tracks = encoder.track_streams().len();
+        // Each output's private buses open at the rate of the program-shaped
+        // stage it reads: the primary, a #151 bit-rate rendition, or its #1070
+        // mix-minus return (#1070 review F2: explicit, no fallback).
         router.set_audio_bit_rates(
             &output_program_stages
                 .iter()
-                .map(|stage| {
-                    bit_rates
-                        .get(stage.saturating_sub(tracks))
-                        .copied()
-                        .unwrap_or(encoder.config().bit_rate)
-                })
+                .map(|&stage| program_stage_bit_rate(encoder, stage))
                 .collect::<Vec<_>>(),
         );
+        // #1070 review F1: a return output's routed audio reads its return as
+        // its Program and never carries an excluded strip by any route.
+        let return_bus = audio_bus.as_ref();
+        for (output, &stage) in output_program_stages.iter().enumerate() {
+            if let Some(index) = return_index(encoder, stage) {
+                let excluded = return_bus
+                    .and_then(|bus| bus.return_exclusion(index))
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default();
+                router.set_audio_mix_minus(output, index, excluded);
+            }
+        }
         if let Some(handle) = audio_route.clone() {
             router.set_audio_aliases(Arc::new(move || handle.aliases()));
         }
     }
+    // #1070: one loudness normaliser per mix-minus return (state per bus), so
+    // a return equal in PCM to the program stays equal after normalisation.
+    let mut return_loudnorm: Vec<Option<multiview_audio::LoudnormProcessor>> =
+        audio_encoder.as_ref().map_or_else(Vec::new, |encoder| {
+            (0..encoder.return_count())
+                .map(|_| program_loudnorm(encoder.config()))
+                .collect()
+        });
     let mut audio_worker = match audio_encoder.take() {
         Some(encoder) => {
             let tx = event_tx.clone();
@@ -10996,6 +11367,7 @@ fn consumer_main<D: WindowDelivery>(
     while let Ok(item) = hot_rx.recv() {
         // One frame left the queue.
         in_flight.fetch_sub(1, Ordering::AcqRel);
+        progress.fetch_add(1, Ordering::Release);
         #[cfg(feature = "_chaos-test-seams")]
         chaos_stall.maybe_stall(item.tick_index);
         #[cfg(test)]
@@ -11319,6 +11691,59 @@ fn consumer_main<D: WindowDelivery>(
                 // intentionally ignore here (drop-oldest; inv #10).
                 let _ = slot.push(block.clone());
             }
+            if audio_worker.is_none() {
+                return Err(PipelineError::Output {
+                    kind: "encode-audio",
+                    reason: "audio bus has no encoder".to_owned(),
+                });
+            }
+            // #1070: this tick's mix-minus returns, fitted to the program
+            // block's frames (catch-up included), each through its own
+            // normaliser. None configured = empty, no work.
+            let returns: Vec<Vec<f32>> = {
+                #[cfg(feature = "overlay")]
+                let return_bus = audio_bus
+                    .as_mut()
+                    .ok_or_else(|| PipelineError::Engine("audio return bus missing".to_owned()))?;
+                #[cfg(not(feature = "overlay"))]
+                let return_bus = &mut *bus;
+                // The returns' first frame on the output timeline: the bus
+                // has advanced through this tick, catch-up included.
+                #[cfg(feature = "webrtc-native")]
+                let return_start = return_bus
+                    .position_at(item.tick_index.saturating_add(1))
+                    .saturating_sub(i64::try_from(block.frame_count()).unwrap_or(i64::MAX));
+                return_bus
+                    .take_returns(block.frame_count())
+                    .into_iter()
+                    .zip(return_loudnorm.iter_mut())
+                    .enumerate()
+                    .map(|(index, (mixed, norm))| {
+                        let block = match norm.as_mut() {
+                            Some(norm) => norm.process(mixed),
+                            None => mixed,
+                        };
+                        let interleaved = block.interleaved().to_vec();
+                        // A WebRTC return output hears it as Opus (bounded
+                        // try_send; a behind pump drops, inv #10).
+                        #[cfg(feature = "webrtc-native")]
+                        if block.frame_count() > 0 {
+                            for pump in webrtc_returns
+                                .iter_mut()
+                                .filter(|p| p.return_index() == index)
+                            {
+                                pump.offer(return_start, block.clone());
+                            }
+                        }
+                        // The WHEP fallback hears this exact return block
+                        // (bounded drop-oldest; inv #10).
+                        if let Some(slot) = return_previews.get(index) {
+                            let _ = slot.push(block);
+                        }
+                        interleaved
+                    })
+                    .collect()
+            };
             // ADR-0108 §5.2: feed routed outputs' private audio buses from
             // this same tick's program block and per-source clean blocks
             // (no second store read). Never blocks; no take = no work.
@@ -11329,18 +11754,16 @@ fn consumer_main<D: WindowDelivery>(
                 let feed_bus = audio_bus
                     .as_ref()
                     .ok_or_else(|| PipelineError::Engine("audio bus missing".to_owned()))?;
+                // #1070 review F1: a mix-minus return output's Program is
+                // its own return, never this program block.
+                let return_pcm: Vec<&[f32]> = returns.iter().map(Vec::as_slice).collect();
                 router.feed_audio(
                     item.tick_index,
                     &block,
                     &feed_bus.input_tracks(),
+                    &return_pcm,
                     &mut dispatcher,
                 );
-            }
-            if audio_worker.is_none() {
-                return Err(PipelineError::Output {
-                    kind: "encode-audio",
-                    reason: "audio bus has no encoder".to_owned(),
-                });
             }
             // #152: discrete tracks, same tick, same sample budget (inv #3). The
             // per-track blocks are copied into the owned job; the encode runs on
@@ -11366,7 +11789,7 @@ fn consumer_main<D: WindowDelivery>(
                 Err(crate::rendition_workers::OfferRejection::Ended),
                 |worker| {
                     worker.offer_until(
-                        program_audio_job(&item, &block, tracks),
+                        program_audio_job(&item, &block, tracks, returns),
                         audio_deadline(
                             offer_deadline,
                             Instant::now(),
@@ -11437,20 +11860,24 @@ fn consumer_main<D: WindowDelivery>(
     drop(event_tx);
     let joiner = std::thread::Builder::new()
         .name("multiview-worker-join".to_owned())
-        .spawn(move || -> Result<(), PipelineError> {
-            for (worker, _) in workers {
-                worker.join()?;
-            }
-            if let Some(worker) = audio_worker {
-                worker.join()?;
-            }
-            Ok(())
-        })
+        .spawn_as(
+            multiview_clocksys::ThreadClass::Media,
+            move || -> Result<(), PipelineError> {
+                for (worker, _) in workers {
+                    worker.join()?;
+                }
+                if let Some(worker) = audio_worker {
+                    worker.join()?;
+                }
+                Ok(())
+            },
+        )
         .map_err(|e| PipelineError::Output {
             kind: "worker-join",
             reason: e.to_string(),
         })?;
     for event in waiting_events.into_iter().chain(event_rx.iter()) {
+        progress.fetch_add(1, Ordering::Release);
         if let Err(e) = dispatcher.dispatch(event, Instant::now(), &mut delivery) {
             if !e.is_contained() {
                 return Err(PipelineError::Output {
@@ -11538,6 +11965,17 @@ impl crate::rendition_workers::AudioEncodeWork for ProgramAudioWork {
                     })?,
             );
         }
+        for (index, samples) in job.returns.iter().enumerate() {
+            packets.append(
+                &mut self
+                    .encoder
+                    .encode_return_interleaved(index, samples, job.frames)
+                    .map_err(|e| PipelineError::Output {
+                        kind: "encode-audio-return",
+                        reason: e.to_string(),
+                    })?,
+            );
+        }
         Ok(packets)
     }
 
@@ -11602,6 +12040,66 @@ mod program_audio_rates_tests {
         let unused = ProgramAudioRates::new(128_000, 2, [None, None].into_iter());
         assert_eq!(unused.extra, Vec::<usize>::new());
     }
+}
+
+/// A configured exclusion set in its on-bus form: each `media_player` alias
+/// replaced by its player id (the channel its audio rides), sorted, unique.
+fn bus_exclusion_set(
+    set: Option<&[String]>,
+    aliases: &std::collections::HashMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut on_bus: Vec<String> = set?
+        .iter()
+        .map(|id| aliases.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .collect();
+    on_bus.sort();
+    on_bus.dedup();
+    Some(on_bus)
+}
+
+/// The program-shaped stage a binding's program slot reads, as an index into
+/// [`AudioRenditionEncoder::program_streams`]: stage 0 is the primary; the
+/// discrete tracks (`1..=tracks`) are not program-shaped.
+fn program_shaped_index(encoder: &AudioRenditionEncoder, stage: usize) -> Option<usize> {
+    let tracks = encoder.track_streams().len();
+    match stage {
+        0 => Some(0),
+        s if s > tracks => Some(s - tracks),
+        _ => None,
+    }
+}
+
+/// The AAC bit rate the program-shaped `stage` was opened at (#151 renditions
+/// and #1070 returns included). A routed output's private buses open at this
+/// rate so their stream matches the one the output reads (#1070 review F2).
+/// An unknown stage keeps the encoder's own rate.
+fn program_stage_bit_rate(encoder: &AudioRenditionEncoder, stage: usize) -> usize {
+    program_shaped_index(encoder, stage)
+        .and_then(|i| encoder.program_bit_rates().get(i).copied())
+        .unwrap_or(encoder.config().bit_rate)
+}
+
+/// The mix-minus return a binding's program `stage` is, if any (#1070).
+fn return_index(encoder: &AudioRenditionEncoder, stage: usize) -> Option<usize> {
+    let program = encoder.program_streams().len();
+    let first = program.checked_sub(encoder.return_count())?;
+    program_shaped_index(encoder, stage)
+        .and_then(|i| i.checked_sub(first))
+        .filter(|&i| i < encoder.return_count())
+}
+
+/// The distinct mix-minus exclusion sets (#1070) in first-declared order:
+/// return `i` of the bus and encoder is set `i`.
+fn distinct_return_sets<'a>(
+    per_output: impl Iterator<Item = &'a Option<Vec<String>>>,
+) -> Vec<Vec<String>> {
+    let mut sets: Vec<Vec<String>> = Vec::new();
+    for set in per_output.flatten() {
+        if !sets.contains(set) {
+            sets.push(set.clone());
+        }
+    }
+    sets
 }
 
 /// The opened program stream of dispatcher stage `stage`, from
@@ -13154,7 +13652,7 @@ impl IngestSupervisor {
                     let rr_thread_stop = Arc::clone(&rr_stop);
                     let rr_builder =
                         std::thread::Builder::new().name(format!("multiview-yt-reresolve-{id}"));
-                    match rr_builder.spawn(move || {
+                    match rr_builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                         let _exit = rr_exit_guard;
                         youtube_reresolve_thread(
                             &watch_url,
@@ -13208,7 +13706,7 @@ impl IngestSupervisor {
             let exit_guard = crate::live_sources::ExitGuard::new(&exited);
             let thread_stop = Arc::clone(&stop);
             let builder = std::thread::Builder::new().name(format!("multiview-audio-{id}"));
-            match builder.spawn(move || {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let _exit = exit_guard;
                 crate::audio::audio_ingest_loop(&plan, &store, &thread_stop);
             }) {
@@ -13234,7 +13732,7 @@ impl IngestSupervisor {
             let exit_guard = crate::live_sources::ExitGuard::new(&exited);
             let thread_stop = Arc::clone(&stop);
             let builder = std::thread::Builder::new().name(format!("multiview-tone-{id}"));
-            match builder.spawn(move || {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let _exit = exit_guard;
                 crate::audio::tone_publish_loop(&plan, &store, &thread_stop);
             }) {
@@ -13268,7 +13766,7 @@ impl IngestSupervisor {
                 let builder =
                     std::thread::Builder::new().name(format!("multiview-player-audio-{id}"));
                 let slot_on_failure = plan.commit.clone();
-                match builder.spawn(move || {
+                match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                     let _exit = exit_guard;
                     crate::audio::player_audio_loop(&plan, &store, &thread_stop);
                 }) {
@@ -13304,7 +13802,7 @@ impl IngestSupervisor {
             let exit_guard = crate::live_sources::ExitGuard::new(&exited);
             let thread_stop = Arc::clone(&stop);
             let builder = std::thread::Builder::new().name(format!("multiview-captions-{id}"));
-            match builder.spawn(move || {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Background, move || {
                 let _exit = exit_guard;
                 crate::captions::caption_loop(&plan, &thread_stop);
             }) {
@@ -13492,7 +13990,7 @@ impl IngestSupervisor {
             let exit_guard = crate::live_sources::ExitGuard::new(&exited);
             let thread_stop = Arc::clone(&stop);
             let builder = std::thread::Builder::new().name(format!("multiview-aes67-rx-{id}"));
-            match builder.spawn(move || {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let _exit = exit_guard;
                 drive_aes67_rx(&plan, &thread_stop);
             }) {
@@ -13533,7 +14031,7 @@ fn spawn_player_producer(
     let thread_stop = Arc::clone(&stop);
     match std::thread::Builder::new()
         .name(format!("multiview-ingest-{id}"))
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let _exit = exit_guard;
             let handle = plan.player.as_ref()?;
             player_runtime_loop(&plan, handle, &thread_stop)
@@ -13560,7 +14058,7 @@ fn spawn_ingest_producer(
     let exit_guard = crate::live_sources::ExitGuard::new(&exited);
     let thread_stop = Arc::clone(&stop);
     let builder = std::thread::Builder::new().name(format!("multiview-ingest-{id}"));
-    match builder.spawn(move || {
+    match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
         let _exit = exit_guard;
         ingest_loop(&plan, &thread_stop);
     }) {
@@ -13878,7 +14376,7 @@ fn spawn_live_audio(
     let thread_store = Arc::clone(&store);
     match std::thread::Builder::new()
         .name(format!("multiview-audio-{id}"))
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let _exit = exit_guard;
             crate::audio::audio_ingest_loop(&plan, &thread_store, &thread_stop);
         }) {
@@ -14015,12 +14513,14 @@ impl LiveIngestSpawner {
                 let guard = crate::live_sources::ExitGuard::new(&exited);
                 let thread_stop = Arc::clone(&stop);
                 let builder = std::thread::Builder::new().name(format!("multiview-captions-{id}"));
-                if let Err(error) = builder.spawn(move || {
-                    let _exit = guard;
-                    if let Some(captions) = caption_plan {
-                        crate::captions::caption_loop(&captions, &thread_stop);
-                    }
-                }) {
+                if let Err(error) =
+                    builder.spawn_as(multiview_clocksys::ThreadClass::Background, move || {
+                        let _exit = guard;
+                        if let Some(captions) = caption_plan {
+                            crate::captions::caption_loop(&captions, &thread_stop);
+                        }
+                    })
+                {
                     tracing::warn!(%id, %error, "caption reader spawn failed; video continues");
                 }
             } else if plan.embedded_cc.is_none() && plan.caption_route.is_none() {
@@ -14119,7 +14619,7 @@ fn spawn_live_youtube_reresolve(
     let thread_stop = Arc::clone(stop);
     if let Err(e) = std::thread::Builder::new()
         .name(format!("multiview-yt-reresolve-{id}"))
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let _exit = exit_guard;
             youtube_reresolve_thread(
                 &watch_url,
@@ -14213,7 +14713,7 @@ impl crate::source_rails::RailSpawner for DemandSpawner {
         let thread_store = Arc::clone(&store);
         let handle = std::thread::Builder::new()
             .name(format!("multiview-audio-{}", source.id))
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let stop = stop;
                 crate::audio::audio_ingest_loop(&plan, &thread_store, &stop.stop);
                 drop(stop.exit);
@@ -14284,7 +14784,7 @@ impl DemandSpawner {
         let thread_id = id.clone();
         let handle = std::thread::Builder::new()
             .name(format!("multiview-synth-{id}"))
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let stop = stop;
                 crate::synth::generator_loop_fenced(
                     kind,
@@ -17315,13 +17815,18 @@ fn declared_discrete_tracks(
 fn output_audio_selection(
     output: &Output,
     tracks: &[DeclaredTrack],
+    excluded: &[&str],
 ) -> multiview_output::AudioSelection {
     // `slots.audio`, when declared, is the output's selection (#342); the
     // resolution is shared with the control plane's cast-token authorization
     // (#418 review ABUSE-2), so both agree on what an output carries.
     // No selection resolves to the program only (the default).
     let names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
-    let (program, chosen) = output.carried_audio(&names);
+    let (program, mut chosen) = output.carried_audio(&names);
+    // #1070 review F3: a mix-minus return never carries a track fed by one of
+    // its excluded sources (`auto` omits it; an explicit one is refused at
+    // validation). Same rule as `MultiviewConfig::carried_audio`.
+    chosen.retain(|t| !excluded.contains(t));
     let slots = output.slots().map_or(&[][..], |s| s.audio.as_slice());
     multiview_output::AudioSelection {
         program,
@@ -17353,8 +17858,9 @@ fn output_audio_selection(
 fn cast_audio_selection(
     output: &Output,
     tracks: &[DeclaredTrack],
+    excluded: &[&str],
 ) -> (multiview_output::AudioSelection, Option<String>) {
-    let mut selection = output_audio_selection(output, tracks);
+    let mut selection = output_audio_selection(output, tracks, excluded);
     let slots = output.slots().map_or(&[][..], |s| s.audio.as_slice());
     for slot in slots.iter().skip(1) {
         let (Some(name), Some(language)) = (slot.track.as_deref(), slot.language.as_ref()) else {
@@ -17377,9 +17883,10 @@ fn cast_audio_selection(
 /// (matched by stable output id).
 fn apply_output_audio_selections(
     runnable: &mut [RunnableOutput],
-    outputs: &[Output],
+    config: &MultiviewConfig,
     tracks: &[DeclaredTrack],
 ) {
+    let outputs = &config.outputs;
     for r in runnable {
         let (id, sink) = match r {
             RunnableOutput::File { id, sink, .. }
@@ -17394,7 +17901,8 @@ fn apply_output_audio_selections(
                 ..
             } => {
                 if let Some(output) = outputs.iter().find(|o| o.id() == *id) {
-                    (*audio, *program_language) = cast_audio_selection(output, tracks);
+                    (*audio, *program_language) =
+                        cast_audio_selection(output, tracks, &config.excluded_tracks(output));
                 }
                 continue;
             }
@@ -17406,7 +17914,11 @@ fn apply_output_audio_selections(
             RunnableOutput::Aes67 { .. } => continue,
         };
         if let Some(output) = outputs.iter().find(|o| o.id() == id) {
-            sink.set_audio_selection(output_audio_selection(output, tracks));
+            sink.set_audio_selection(output_audio_selection(
+                output,
+                tracks,
+                &config.excluded_tracks(output),
+            ));
         }
     }
 }
@@ -17988,6 +18500,7 @@ fn ingest_plan_for(
         display: None,
         store,
         output_origin: crate::timing_status::anchor_slot(),
+        output_reached: None,
         live_anchor: live_anchor_slot(&source.id),
         lifecycle: 0,
         tap: Some(crate::passthrough_tap::source_tap(&source.id)),
@@ -18405,6 +18918,7 @@ fn build_media_player_boot_with_state(
             display: None,
             store,
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -18870,7 +19384,7 @@ fn open_device_bounded_with<T: Send + 'static>(
     let key = device.to_owned();
     let spawned = std::thread::Builder::new()
         .name("multiview-device-open".to_owned())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             let result = open();
             DEVICE_OPENS_IN_FLIGHT
                 .lock()
@@ -19778,6 +20292,8 @@ fn player_runtime_body(
     let mut active_generation = 0_u64;
     // Pending frame-accurate seek target (decode-and-discard after a seek).
     let mut preroll = SeekPreroll::default();
+    // The decoder stands somewhere else: pictures were shown from memory.
+    let mut decoder_behind = false;
     let mut eof_draining = false;
     let mut eof_drained_frames = 0_u64;
     let mut first = true;
@@ -19942,6 +20458,7 @@ fn player_runtime_body(
                             .demuxer
                             .phase_deadline(crate::player::OpenerConfig::READ_TIMEOUT);
                         if clip.demuxer.seek(micros).is_ok() && clip.decoder.flush().is_ok() {
+                            decoder_behind = false;
                             eof_draining = false;
                             eof_drained_frames = 0;
                             warmup_packets = 0;
@@ -19982,6 +20499,7 @@ fn player_runtime_body(
                             .demuxer
                             .phase_deadline(crate::player::OpenerConfig::READ_TIMEOUT);
                         if clip.demuxer.seek(micros).is_ok() && clip.decoder.flush().is_ok() {
+                            decoder_behind = false;
                             eof_draining = false;
                             eof_drained_frames = 0;
                             warmup_packets = 0;
@@ -20243,11 +20761,20 @@ fn player_runtime_body(
                             *pending_retire = coordinator.retire(old).err();
                             opener.wake();
                         }
-                        if let Some(clip) = current.as_ref() {
+                        if let Some(clip) = current.as_mut() {
                             last = Arc::clone(&clip.first_image);
+                            let first = clip.geometry.in_point();
+                            // The tests with limits are about the seek of a lap, which
+                            // only a clip that is not held has.
+                            #[cfg(test)]
+                            if runtime.preroll_limits.is_some() {
+                                clip.held.refuse();
+                            }
+                            clip.held.keep(&player, handle.eof_policy, first, &last);
                             frame_index = clip.geometry.in_point();
                             // The opener primed exactly the in-point frame.
                             preroll.clear();
+                            decoder_behind = false;
                             eof_draining = false;
                             eof_drained_frames = 0;
                             warmup_packets = 0;
@@ -20383,7 +20910,48 @@ fn player_runtime_body(
             held_target = None;
         }
         let held_seek = held_target.is_some();
-        let action = if current.is_none() {
+        let shown = match current.as_mut() {
+            Some(clip) if !held_seek => {
+                clip.held
+                    .next(&mut player, handle.eof_policy, &mut frame_index)
+            }
+            _ => None,
+        };
+        if decoder_behind && shown.is_none() && player.is_playing_state() {
+            if let Some(clip) = current.as_mut() {
+                decoder_behind = false;
+                let micros = runtime_seek_micros(frame_index, cadence, clip.source_origin_ns);
+                let _seek_budget = clip
+                    .demuxer
+                    .phase_deadline(crate::player::OpenerConfig::READ_TIMEOUT);
+                if clip.demuxer.seek(micros).is_ok() && clip.decoder.flush().is_ok() {
+                    preroll.arm(
+                        frame_index,
+                        preroll_budget(runtime, clip.geometry.out_point()),
+                    );
+                } else {
+                    tracing::warn!(player = %plan.id, frame_index, "player seek failed; held until next load");
+                    player.pause();
+                    let epoch = handle.control_bus.load().clip_epoch.0;
+                    crate::player::publish_status(&runtime.status, |status| {
+                        status.after_seek_failure(epoch, frame_index)
+                    });
+                }
+            }
+        }
+        let action = if let Some(shown) = shown {
+            decoder_behind = true;
+            preroll.clear();
+            eof_draining = false;
+            eof_drained_frames = 0;
+            warmup_packets = 0;
+            warmup_started = None;
+            if let Some((index, image)) = shown.picture {
+                displayed = index;
+                last = image;
+            }
+            shown.action
+        } else if current.is_none() {
             player.on_heartbeat_n(na_n)
         } else if player.is_playing_state() || held_seek {
             if let Some(clip) = current.as_mut() {
@@ -20445,6 +21013,12 @@ fn player_runtime_body(
                                                     ) {
                                                         displayed = index;
                                                         last = Arc::new(image);
+                                                        clip.held.keep(
+                                                            &player,
+                                                            handle.eof_policy,
+                                                            index,
+                                                            &last,
+                                                        );
                                                     }
                                                     PlayerAction::Publish { at }
                                                 }
@@ -20555,6 +21129,12 @@ fn player_runtime_body(
                                                 ) {
                                                     displayed = index;
                                                     last = Arc::new(image);
+                                                    clip.held.keep(
+                                                        &player,
+                                                        handle.eof_policy,
+                                                        index,
+                                                        &last,
+                                                    );
                                                 }
                                                 PlayerAction::Publish { at }
                                             }
@@ -20562,6 +21142,11 @@ fn player_runtime_body(
                                         }
                                     }
                                 }
+                            }
+                            // The end of the clip is the end of the vamp: the exit is due,
+                            // as at a vamp that ends earlier.
+                            Ok(None) if player.exit_armed() => {
+                                player.on_decoded(clip.geometry.vamp_out())
                             }
                             Ok(None) if player.is_playing_state() => {
                                 // All delayed frames drained, now safe to seek a new lap.
@@ -20677,6 +21262,12 @@ fn player_runtime_body(
                                                         ) {
                                                             displayed = index;
                                                             last = Arc::new(image);
+                                                            clip.held.keep(
+                                                                &player,
+                                                                handle.eof_policy,
+                                                                index,
+                                                                &last,
+                                                            );
                                                         }
                                                         PlayerAction::Publish { at }
                                                     }
@@ -20900,7 +21491,7 @@ fn ingest_loop(plan: &IngestPlan, stop: &Arc<AtomicBool>) {
         // How long THIS connection streamed (before any backoff) — feeds the
         // healthy-reset decision below.
         let ran_for = started.elapsed();
-        timeline.ended(ended.as_ref().err().map(String::as_str), ran_for);
+        timeline.ended(ended.as_ref().err().map(String::as_str));
         if !plan.live || stop.load(Ordering::Acquire) {
             // A finite source has played out (its tile now holds its last-good
             // frame forever); a stop was requested. Either way, this thread ends.
@@ -21801,13 +22392,13 @@ impl SourceTimeline {
     /// Longer than a caption can lie ahead of the picture it arrived beside.
     const GAP: MediaTime = MediaTime::from_nanos(60_000_000_000);
 
-    /// A connection ended for `reason` after `ran_for`. libav opens a live HLS
-    /// playlist three segments back, which can be before the point where the
-    /// picture moved (#734): the source would play up to it and reconnect again.
-    /// So when a connection made shortly before ends that way, the next one opens
-    /// at the newest segment, which is past that point.
-    fn ended(&mut self, reason: Option<&str>, ran_for: Duration) {
-        self.at_edge = reason == Some(MovedPicture::REASON) && ran_for < INGEST_RECONNECT_HEALTHY;
+    /// A connection ended for `reason`. libav opens a live HLS playlist three
+    /// segments back. After a picture that moved, that is before the point where it
+    /// moved, which the reader notices near the live edge (#734): the source would
+    /// play up to it and reconnect again, without a picture and so without sound
+    /// all the while. So the next connection opens at the newest segment.
+    fn ended(&mut self, reason: Option<&str>) {
+        self.at_edge = reason == Some(MovedPicture::REASON);
     }
 
     /// A new connection is opening.
@@ -22514,13 +23105,14 @@ fn open_and_stream(
     // The compressed passthrough tap (output-routing §12.5, #344 D2a): one
     // writer per connection, fed on the demux thread. Without a consumer it
     // costs one atomic load per video packet; it never blocks this thread.
-    let tap = plan.tap.clone();
-    let tap_origin = Arc::clone(&plan.output_origin);
-    let open_tap = move |input: &ffmpeg::format::context::Input, stream_index| {
-        tap_writer_for(tap.as_ref()?, &tap_origin, input, stream_index)
-    };
-    let tapped = plan.tap.clone();
-    let mut tap_writer = open_tap(&input, stream_index);
+    let mut tap_writer = tap_writer_for(plan, &input, stream_index, declared_fps);
+    // ISO recording (#95) takes every packet of this connection, before the choice
+    // below. One atomic load without a recording, and never a wait.
+    let mut iso = crate::iso_recorder::Connection::new(
+        crate::iso_recorder::tap(&plan.id),
+        &input,
+        Some(stream_index),
+    );
     let mut managed = if plan.live {
         live_playout::Worker::selected(&plan.id, hls_fetcher.as_ref(), declared_fps)
     } else {
@@ -22528,30 +23120,17 @@ fn open_and_stream(
     };
     let track_arrival = managed.is_some();
     let live = plan.live;
-    let mut picture = PictureFollower::new(MovedPicture::beside(
-        &multiview_ffmpeg::program_streams(&input),
-        stream_index,
-    ));
-    let mut ours = stream_index;
-    let opened_with = input.streams().count();
+    let mut moved = MovedPicture::beside(&multiview_ffmpeg::program_streams(&input), stream_index);
     let reader = spawn_packet_reader(
         &plan.id,
         READ_AHEAD_PACKETS,
         move || {
-            if let Some((arrival, packet, first)) = picture.next_held() {
-                video_fence = video_fence.saturating_add(1);
-                if let (Some(writer), Some(bytes)) = (tap_writer.as_mut(), packet.data()) {
-                    writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
-                }
-                return Some(ReadItem::Packet(RoutedPacket {
-                    fence: video_fence,
-                    arrival: track_arrival.then_some(arrival),
-                    packet,
-                    moved: first,
-                }));
-            }
             let mut packet = ffmpeg::codec::packet::Packet::empty();
-            match packet.read(&mut input) {
+            let read = packet.read(&mut input);
+            if read.is_ok() {
+                iso.offer(&packet);
+            }
+            match read {
                 Err(ffmpeg::Error::Other { errno })
                     if is_device && errno == ffmpeg::util::error::EAGAIN =>
                 {
@@ -22566,55 +23145,24 @@ fn open_and_stream(
                     std::thread::sleep(Duration::from_millis(2));
                     None
                 }
-                Ok(()) if packet.stream() == ours || Some(packet.stream()) == sub_index => {
+                Ok(()) if packet.stream() == stream_index || Some(packet.stream()) == sub_index => {
                     last_device_frame = Instant::now();
-                    if packet.stream() == ours {
-                        picture.ours();
+                    if packet.stream() == stream_index {
+                        moved.ours();
                         video_fence = video_fence.saturating_add(1);
                         if let (Some(writer), Some(bytes)) = (tap_writer.as_mut(), packet.data()) {
                             writer.on_packet(bytes, packet.dts(), packet.pts(), packet.is_key());
                         }
                     }
-                    Some(ReadItem::Packet(RoutedPacket {
-                        fence: video_fence,
-                        arrival: track_arrival.then_some(last_device_frame),
+                    Some(ReadItem::Packet((
+                        video_fence,
+                        track_arrival.then_some(last_device_frame),
                         packet,
-                        moved: false,
-                    }))
+                    )))
                 }
                 Ok(()) => {
-                    if live && is_video(&input, &packet) {
-                        let index = packet.stream();
-                        let at = packet_time(&input, &packet);
-                        // Only a new connection chooses a caption track, reads
-                        // metadata streams that appeared since, and reads all a
-                        // passthrough output must know about what it copies.
-                        let copied = || tapped.as_ref().is_some_and(|t| t.tap().has_consumers());
-                        let same = || {
-                            sub_index.is_none()
-                                && !copied()
-                                && !side_stream_since(&input, opened_with)
-                                && same_kind(&input, ours, index)
-                        };
-                        let (key, size) = (packet.is_key(), packet.size());
-                        let held = (Instant::now(), packet);
-                        match picture.other(index, at, key, size, held, same) {
-                            Moved::NotYet => {}
-                            Moved::Follow => {
-                                tracing::info!(
-                                    source = %journal_source,
-                                    from = ours,
-                                    to = index,
-                                    "the picture moved to another stream; following it"
-                                );
-                                ours = index;
-                                tap_writer = open_tap(&input, index);
-                            }
-                            Moved::Reconnect => {
-                                return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
-                            }
-                        }
-                        return None;
+                    if live && moved.other(&input, &packet) {
+                        return Some(ReadItem::Error(MovedPicture::REASON.to_owned()));
                     }
                     if let Some(&(kind, tb, pid)) = metadata_streams.get(&packet.stream()) {
                         if let Some(bytes) = packet.data() {
@@ -22639,7 +23187,7 @@ fn open_and_stream(
                 Err(other) => Some(ReadItem::Error(other.to_string())),
             }
         },
-        |routed| routed.packet.size(),
+        |(_, _, packet)| packet.size(),
     )?;
     // A live source queues about a segment before pacing starts (see
     // `LIVE_PREBUFFER`); a file/VOD starts at once.
@@ -22648,14 +23196,14 @@ fn open_and_stream(
         let tb_den = i128::from(time_base.den);
         prebuffer(
             &reader,
-            |RoutedPacket { packet: p, .. }| {
-                if Some(p.stream()) == sub_index || tb_den <= 0 {
+            |(_, _, p)| {
+                if p.stream() != stream_index || tb_den <= 0 {
                     return None;
                 }
                 let ts = p.pts().or_else(|| p.dts())?;
                 i64::try_from(i128::from(ts) * 1_000_000_000 * tb_num / tb_den).ok()
             },
-            |routed| routed.packet.size(),
+            |(_, _, packet)| packet.size(),
             LIVE_PREBUFFER,
             LIVE_PREBUFFER_DEADLINE,
             stop,
@@ -22666,7 +23214,7 @@ fn open_and_stream(
 
     if let Some(worker) = managed.as_mut() {
         worker.prebuffer(pending.iter().filter_map(|item| match item {
-            ReadItem::Packet(RoutedPacket { packet: p, .. }) if Some(p.stream()) != sub_index => {
+            ReadItem::Packet((_, _, p)) if p.stream() == stream_index => {
                 ticks_to_ns(p.pts().or_else(|| p.dts())?, time_base)
             }
             _ => None,
@@ -22680,9 +23228,6 @@ fn open_and_stream(
     let mut carried = std::collections::VecDeque::new();
     let mut skip = SkipThrough::default();
     let mut last_raw_pts: Option<i64> = None;
-    // After the picture moved to another stream: how many frames of the old one
-    // are still to come.
-    let mut old_frames: Option<usize> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
@@ -22693,9 +23238,6 @@ fn open_and_stream(
                 .receive_frame_with_cuda(|surface| surface)
                 .map_err(|e| e.to_string())?,
         } {
-            if starts_new_stream(&mut old_frames) {
-                normalizer.mark_discontinuity();
-            }
             if skip.drops(decoded.raw_pts) {
                 continue;
             }
@@ -22785,6 +23327,9 @@ fn open_and_stream(
             let scheduled = match decision {
                 live_playout::Decision::Legacy => {
                     pacer.wait_for(pts, stop);
+                    if !plan.live {
+                        plan.wait_for_output(pacer.publish_time(pts), stop);
+                    }
                     None
                 }
                 live_playout::Decision::Stop => return Ok(()),
@@ -22906,22 +23451,12 @@ fn open_and_stream(
             continue;
         };
         match item {
-            ReadItem::Packet(RoutedPacket {
-                fence,
-                arrival,
-                packet,
-                moved,
-            }) => {
-                let of_picture = Some(packet.stream()) != sub_index;
-                if of_picture {
+            ReadItem::Packet((fence, arrival, packet)) => {
+                if packet.stream() == stream_index {
                     if let (Some(worker), Some(arrival)) = (managed.as_mut(), arrival) {
                         worker.arrivals.submit(packet.pts(), arrival);
                     }
                     packet_gate.submitted(fence, packet.pts());
-                    if moved {
-                        let left = decoder.start_stream(&packet);
-                        old_frames = Some(left.map_err(|e| e.to_string())?);
-                    }
                     decoder.send_packet(&packet).map_err(|e| e.to_string())?;
                     if let Some(driver) = display.as_mut() {
                         driver.on_packet(&packet);
@@ -23683,11 +24218,12 @@ fn heartbeat_player_hold(
 /// the run's monotonic time source (wait-free); before a run seeds the writer
 /// skips packets (counted), so a passthrough clock never sees a mixed base.
 fn tap_writer_for(
-    tap: &Arc<crate::passthrough_tap::SourceTap>,
-    origin: &crate::timing_status::EpochAnchorSlot,
+    plan: &IngestPlan,
     input: &ffmpeg::format::context::Input,
     stream_index: usize,
+    declared_fps: Rational,
 ) -> Option<crate::passthrough_tap::TapWriter> {
+    let tap = plan.tap.as_ref()?;
     let stream = input.stream(stream_index)?;
     let params = stream.parameters();
     let (codec, framing) = multiview_ffmpeg::stream_framing(&params)?;
@@ -23696,7 +24232,7 @@ fn tap_writer_for(
         codec,
         framing,
         time_base: multiview_ffmpeg::from_ff_rational(stream.time_base()),
-        frame_rate: multiview_ffmpeg::from_ff_rational(stream.avg_frame_rate()),
+        frame_rate: declared_fps,
         profile: facts.profile,
         level: facts.level,
         width: facts.width,
@@ -23710,7 +24246,7 @@ fn tap_writer_for(
         extradata: facts.extradata,
         extradata_oversize: facts.extradata_oversize,
     };
-    let origin = Arc::clone(origin);
+    let origin = Arc::clone(&plan.output_origin);
     let now_ns = Box::new(move || {
         origin
             .load()
@@ -24007,8 +24543,8 @@ impl PtsWallClock {
 
 /// Notices when a live stream stops sending the picture on the video stream it
 /// opened with and sends it on another, as an ad break with its own PIDs does
-/// (#734). [`PictureFollower`] then carries on with that stream, or ends the
-/// connection so the reconnect opens it.
+/// (#734). The decoder, scaler and timeline are all bound to one stream, so the
+/// connection ends and the reconnect opens the stream that is there.
 #[derive(Debug, Default)]
 struct MovedPicture {
     /// Media time other video streams have sent since ours last did, in ns.
@@ -24054,6 +24590,26 @@ impl MovedPicture {
         self.last.clear();
     }
 
+    /// A packet of another stream arrived: whether the picture has moved.
+    fn other(
+        &mut self,
+        input: &ffmpeg::format::context::Input,
+        packet: &ffmpeg::codec::packet::Packet,
+    ) -> bool {
+        let Some(stream) = input
+            .stream(packet.stream())
+            .filter(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
+        else {
+            return false;
+        };
+        let time_base = multiview_ffmpeg::from_ff_rational(stream.time_base());
+        packet
+            .dts()
+            .or_else(|| packet.pts())
+            .and_then(|ticks| ticks_to_ns(ticks, time_base))
+            .is_some_and(|at| self.video(packet.stream(), at))
+    }
+
     /// Another video stream reached `at_ns`: whether the picture has moved.
     fn video(&mut self, index: usize, at_ns: i64) -> bool {
         if self.others.contains(&index) {
@@ -24070,181 +24626,6 @@ impl MovedPicture {
         }
         self.span_ns >= Self::AFTER_NS
     }
-}
-
-/// A packet on its way from the read-ahead thread to the decode loop.
-struct RoutedPacket {
-    /// Video packets read up to and including this one.
-    fence: u64,
-    /// When it was read, for a source that tracks arrivals.
-    arrival: Option<Instant>,
-    packet: ffmpeg::codec::packet::Packet,
-    /// The first of another video stream than the ones before it.
-    moved: bool,
-}
-
-/// What a packet of another video stream means for ours.
-#[derive(Debug, PartialEq, Eq)]
-enum Moved {
-    /// Ours may still come back.
-    NotYet,
-    /// The picture is on that stream now: its packets so far come from
-    /// [`PictureFollower::next_held`].
-    Follow,
-    /// The picture is on another stream, and only a new connection can show it.
-    Reconnect,
-}
-
-/// Follows the picture onto another video stream of the same connection (#734).
-///
-/// Until it is certain that ours stopped, the packets of the other stream are
-/// held from its first keyframe on. Then they are handed out, so nothing after
-/// that keyframe is lost. A live source is read ahead of the picture on screen,
-/// so the wait does not show.
-struct PictureFollower<P> {
-    watch: MovedPicture,
-    held: std::collections::VecDeque<P>,
-    bytes: usize,
-    /// More came than may be held.
-    overflowed: bool,
-    /// The held packets are the picture now.
-    following: bool,
-    /// The next one handed out is the first of its stream.
-    first: bool,
-}
-
-impl<P> PictureFollower<P> {
-    /// Well over [`MovedPicture::AFTER_NS`] at any usual bit rate.
-    const MAX_BYTES: usize = 32 * 1024 * 1024;
-
-    fn new(watch: MovedPicture) -> Self {
-        Self {
-            watch,
-            held: std::collections::VecDeque::new(),
-            bytes: 0,
-            overflowed: false,
-            following: false,
-            first: false,
-        }
-    }
-
-    /// Our own video stream sent a packet.
-    fn ours(&mut self) {
-        self.watch.ours();
-        self.held.clear();
-        self.bytes = 0;
-        self.overflowed = false;
-    }
-
-    /// Video stream `index`, not ours, sent `packet` of `size` bytes, which ends
-    /// at `at_ns`. `same` says whether the decode loop can carry on with it.
-    fn other(
-        &mut self,
-        index: usize,
-        at_ns: Option<i64>,
-        key: bool,
-        size: usize,
-        packet: P,
-        same: impl FnOnce() -> bool,
-    ) -> Moved {
-        if self.watch.others.contains(&index) {
-            return Moved::NotYet;
-        }
-        if key || !self.held.is_empty() {
-            self.bytes = self.bytes.saturating_add(size);
-            if self.bytes > Self::MAX_BYTES {
-                self.overflowed = true;
-                self.held.clear();
-            }
-            if !self.overflowed {
-                self.held.push_back(packet);
-            }
-        }
-        if !at_ns.is_some_and(|at| self.watch.video(index, at)) {
-            return Moved::NotYet;
-        }
-        // Two other streams at once: which one is ours is for a new connection.
-        let only = matches!(self.watch.last.as_slice(), [(one, _)] if *one == index);
-        if !only || self.held.is_empty() || !same() {
-            return Moved::Reconnect;
-        }
-        self.watch.ours();
-        self.bytes = 0;
-        self.following = true;
-        self.first = true;
-        Moved::Follow
-    }
-}
-
-impl PictureFollower<(Instant, ffmpeg::codec::packet::Packet)> {
-    /// The next held packet of the stream just followed, when it was read, and
-    /// whether it is the first.
-    fn next_held(&mut self) -> Option<(Instant, ffmpeg::codec::packet::Packet, bool)> {
-        if !self.following {
-            return None;
-        }
-        let next = self.held.pop_front();
-        self.following = next.is_some();
-        let (arrival, packet) = next?;
-        Some((arrival, packet, std::mem::take(&mut self.first)))
-    }
-}
-
-/// Whether the frame about to be shown is the first of another stream, on a clock
-/// of its own. `old_frames` counts the frames of the old stream still before it.
-fn starts_new_stream(old_frames: &mut Option<usize>) -> bool {
-    match old_frames.take() {
-        Some(0) => true,
-        left => {
-            *old_frames = left.map(|left| left.saturating_sub(1));
-            false
-        }
-    }
-}
-
-/// Whether `packet` is of a video stream.
-fn is_video(
-    input: &ffmpeg::format::context::Input,
-    packet: &ffmpeg::codec::packet::Packet,
-) -> bool {
-    input
-        .stream(packet.stream())
-        .is_some_and(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
-}
-
-/// The time of `packet` in ns, if it has one.
-fn packet_time(
-    input: &ffmpeg::format::context::Input,
-    packet: &ffmpeg::codec::packet::Packet,
-) -> Option<i64> {
-    let time_base = multiview_ffmpeg::from_ff_rational(input.stream(packet.stream())?.time_base());
-    ticks_to_ns(packet.dts().or_else(|| packet.pts())?, time_base)
-}
-
-/// Whether a caption or metadata stream appeared after the first `opened_with`.
-fn side_stream_since(input: &ffmpeg::format::context::Input, opened_with: usize) -> bool {
-    input.streams().skip(opened_with).any(|stream| {
-        let parameters = stream.parameters();
-        parameters.medium() == ffmpeg::media::Type::Subtitle
-            || matches!(
-                parameters.id(),
-                ffmpeg::codec::Id::SCTE_35 | ffmpeg::codec::Id::TIMED_ID3
-            )
-    })
-}
-
-/// Whether the decode loop of video stream `ours` can take the packets of
-/// `theirs`: the same clock rate and codec, one whose packets describe the
-/// picture themselves.
-fn same_kind(input: &ffmpeg::format::context::Input, ours: usize, theirs: usize) -> bool {
-    let (Some(a), Some(b)) = (input.stream(ours), input.stream(theirs)) else {
-        return false;
-    };
-    a.time_base() == b.time_base()
-        && a.parameters().id() == b.parameters().id()
-        && [a, b]
-            .iter()
-            .all(|stream| multiview_ffmpeg::in_band_headers(&stream.parameters()))
 }
 
 /// Packets a source's read-ahead queue holds (video + routed subtitle packets
@@ -24440,7 +24821,7 @@ where
     });
     let thread = std::thread::Builder::new()
         .name(format!("multiview-read-{source_id}"))
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
             // Attribute libav's log lines on this thread to the source (ADR-0060).
             let _resource = ingest_resource_scope(&id);
             while !thread_cancel.load(Ordering::Acquire) {
@@ -28135,109 +28516,17 @@ mod eng2_timeline_tests {
         }
     }
 
-    /// #734: the packets of the stream the picture moved to are handed out from
-    /// its first keyframe, once it is certain, and none is lost after that.
     #[test]
-    fn a_picture_that_moved_is_followed_from_its_first_keyframe() {
-        use super::{Moved, MovedPicture, PictureFollower};
-        const MS: i64 = 1_000_000;
-        // One stream at 25 fps with a keyframe each second, from frame 5 on.
-        let run = |follower: &mut PictureFollower<i64>, size: usize, same: bool| {
-            (0..200)
-                .find_map(|n| {
-                    let at = Some(n * 40 * MS);
-                    match follower.other(3, at, n % 25 == 5, size, n, || same) {
-                        Moved::NotYet => None,
-                        end => Some((n, end)),
-                    }
-                })
-                .expect("the move is noticed")
-        };
-        let new = || PictureFollower::new(MovedPicture::default());
-
-        let mut follower = new();
-        assert_eq!(run(&mut follower, 1_000, true), (100, Moved::Follow));
-        assert!(follower.following && follower.first);
-        assert_eq!(follower.held, (5..=100).collect::<Vec<_>>());
-
-        // A stream the decoder cannot carry on with, or more than may be held.
-        assert_eq!(run(&mut new(), 1_000, false), (100, Moved::Reconnect));
-        let mut follower = new();
-        assert_eq!(run(&mut follower, 1 << 20, true), (100, Moved::Reconnect));
-        assert!(follower.held.is_empty());
-
-        // Ours came back: nothing of the other stream is kept.
-        let mut follower = new();
-        for n in 0..50 {
-            let moved = follower.other(3, Some(n * 40 * MS), n == 0, 1_000, n, || true);
-            assert_eq!(moved, Moved::NotYet);
-        }
-        follower.ours();
-        assert!(follower.held.is_empty() && !follower.following);
-
-        // Two other streams at once, and another channel of the multiplex.
-        let mut follower = new();
-        let mut end = Moved::NotYet;
-        for n in 0..200 {
-            for index in [3, 4] {
-                if end == Moved::NotYet {
-                    end = follower.other(index, Some(n * 40 * MS), true, 1_000, n, || true);
-                }
-            }
-        }
-        assert_eq!(end, Moved::Reconnect);
-        let programs = [vec![0, 1], vec![3, 4]];
-        let mut follower = PictureFollower::new(MovedPicture::beside(&programs, 0));
-        for n in 0..500 {
-            let moved = follower.other(3, Some(n * 40 * MS), true, 1_000, n, || true);
-            assert_eq!(moved, Moved::NotYet);
-        }
-        assert!(follower.held.is_empty());
-    }
-
-    /// #734: the stream the picture moved to has its own clock. A small step
-    /// between the two is no pause and no repeat, like a large one.
-    #[test]
-    fn a_picture_that_moved_continues_whatever_the_new_clock_says() {
-        const FRAME: i64 = 3_600;
-        let cadence = Rational::new(25, 1);
-        for step in [-9 * 90_000, -FRAME, 5 * 90_000, 9_000 * 90_000] {
-            let mut normalizer =
-                PtsNormalizer::new(WrapBits::Mpeg33, Rational::new(1, 90_000), cadence);
-            let mut old_frames = None;
-            let mut shown = Vec::new();
-            // Ten frames of ours, of which three come out after the move.
-            for n in 0..20_i64 {
-                if n == 7 {
-                    old_frames = Some(3);
-                }
-                let raw = 1_000_000 + n * FRAME + if n < 10 { 0 } else { step };
-                if super::starts_new_stream(&mut old_frames) {
-                    normalizer.mark_discontinuity();
-                }
-                let at = timeline_pts(&mut normalizer, MediaTime::ZERO, Some(raw), MediaTime::ZERO);
-                shown.push(at.as_nanos());
-            }
-            let expected: Vec<i64> = (0..20).map(|n| n * 40_000_000).collect();
-            assert_eq!(shown, expected, "a step of {step} ticks");
-        }
-    }
-
-    #[test]
-    fn only_a_picture_that_moved_again_soon_reopens_at_the_live_edge() {
-        use std::time::Duration;
-        let moved = Some(super::MovedPicture::REASON);
-        let (soon, long) = (Duration::from_secs(5), Duration::from_secs(300));
+    fn only_a_picture_that_moved_reopens_at_the_live_edge() {
         let mut timeline = super::SourceTimeline::default();
-        for (reason, ran_for, at_edge) in [
-            (moved, long, false),
-            (moved, soon, true),
-            (moved, long, false),
-            (Some("connection refused"), soon, false),
-            (None, soon, false),
+        for (reason, at_edge) in [
+            (Some(super::MovedPicture::REASON), true),
+            (Some("connection refused"), false),
+            (Some(super::MovedPicture::REASON), true),
+            (None, false),
         ] {
-            timeline.ended(reason, ran_for);
-            assert_eq!(timeline.at_edge, at_edge, "{reason:?} after {ran_for:?}");
+            timeline.ended(reason);
+            assert_eq!(timeline.at_edge, at_edge, "{reason:?}");
         }
     }
 
@@ -30188,6 +30477,7 @@ mod media_player_loop_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -30363,6 +30653,7 @@ mod media_player_loop_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -30482,6 +30773,7 @@ mod media_player_loop_tests {
             display: None,
             store: Arc::clone(&store),
             output_origin: crate::timing_status::anchor_slot(),
+            output_reached: None,
             live_anchor: Arc::new(multiview_framestore::SwapCell::empty()),
             lifecycle: 0,
             tap: None,
@@ -34354,6 +34646,148 @@ segment_ms = 1000
         });
     }
 
+    /// #1123: in a bounded run that is late, a file waits for the output. Here the
+    /// output takes three times as long as real time.
+    #[test]
+    fn a_file_does_not_run_ahead_of_a_late_bounded_run() {
+        const TICKS: u64 = 75;
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.ts");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("testsrc=size=64x64:rate=25:duration=12")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "mpeg2video", "-f", "mpegts"])
+            .arg(&clip)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(made.success());
+        let text = three_outputs_two_encodes().replace(
+            "kind = \"test\"",
+            &format!("kind = \"file\"\npath = \"{}\"", clip.display()),
+        );
+        let config = MultiviewConfig::load_from_toml(&text).expect("config");
+        let mut pipeline = Pipeline::build(&config).expect("pipeline");
+        let store = Arc::clone(&pipeline.stores["in_a"]);
+
+        let clock = Arc::new(ManualTimeSource::new());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver = {
+            let (clock, done) = (Arc::clone(&clock), Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    clock.advance(Duration::from_millis(40));
+                }
+            })
+        };
+        let count = || -> TestSinkRunner {
+            Box::new(|rx| TestSinkOutcome {
+                frames: rx.iter().count(),
+            })
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(pipeline.drive_streaming_for_test(
+            StreamTestParams {
+                time: clock,
+                pacer: CooperativePacer,
+                max_ticks: Some(TICKS),
+                policy: SendPolicy::BlockForExact,
+                runners: vec![count(), count(), count()],
+                hot_tick_observer: None,
+                consumer_fault_after_ticks: None,
+                shed_at_tick: None,
+            },
+            &StopSignal::new(),
+        ));
+        done.store(true, Ordering::Release);
+        driver.join().unwrap();
+        assert_eq!(result.expect("the run completes").report.frames, TICKS);
+
+        // The output stopped at 3 s, so the file must not be much past 4 s (its lead is 1 s).
+        let newest = store
+            .read_at_with_source_time(MediaTime::from_nanos(i64::MAX))
+            .1
+            .expect("a picture")
+            .pts
+            .as_nanos();
+        let second = 1_000_000_000;
+        assert!(newest > second, "the file was not shown: {newest}");
+        assert!(newest <= 5 * second, "the file ran ahead: {newest}");
+    }
+
+    /// ADR-0025, #1118: a bounded run has every tick, also when it falls far
+    /// behind the clock, as it does behind a slow encoder. It used to jump to the
+    /// present, and the encoder ended the run because of the missing ticks.
+    #[test]
+    fn a_bounded_run_that_falls_far_behind_still_has_every_tick() {
+        const TICKS: u64 = 300;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut pipeline = build_pipeline();
+            let clock = Arc::new(ManualTimeSource::new());
+            let emitted = Arc::new(AtomicU64::new(0));
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let driver = {
+                let (clock, emitted, done) =
+                    (Arc::clone(&clock), Arc::clone(&emitted), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let mut jumped = false;
+                    while !done.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                        // Once, 250 ticks at a time: more than are repeated in one go.
+                        let ticks = if !jumped && emitted.load(Ordering::Acquire) >= 5 {
+                            jumped = true;
+                            250
+                        } else {
+                            1
+                        };
+                        clock.advance(Duration::from_millis(40 * ticks));
+                    }
+                    jumped
+                })
+            };
+            let count = || -> TestSinkRunner {
+                Box::new(|rx| TestSinkOutcome {
+                    frames: rx.iter().count(),
+                })
+            };
+            let result = pipeline
+                .drive_streaming_for_test(
+                    StreamTestParams {
+                        time: clock,
+                        pacer: CooperativePacer,
+                        max_ticks: Some(TICKS),
+                        policy: SendPolicy::BlockForExact,
+                        runners: vec![count(), count(), count()],
+                        hot_tick_observer: Some(emitted),
+                        consumer_fault_after_ticks: None,
+                        shed_at_tick: None,
+                    },
+                    &StopSignal::new(),
+                )
+                .await;
+            done.store(true, Ordering::Release);
+            assert!(driver.join().unwrap(), "the clock never jumped");
+            let result = result.expect("a late bounded run completes");
+            assert_eq!(result.report.frames, TICKS);
+            assert_eq!(result.report.dropped, 0);
+        });
+    }
+
     /// Q (output-routing.md §4.2 step 4): only MPEG-TS muxers take a changed
     /// decoder configuration in band; FLV, MP4/MKV files are out of band.
     #[test]
@@ -36125,6 +36559,97 @@ loop_default = true
         assert!(rig.shutdown().is_none());
     }
 
+    /// The next `count` published pictures, moving the clock on until they are there.
+    fn next_lumas(rig: &Rig, rx: &Observed, count: usize) -> Vec<u8> {
+        let period = MediaTime::from_tick(1, rig.cadence).as_nanos();
+        let mut now = rig.clock.now_nanos();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut out = Vec::new();
+        while out.len() < count {
+            assert!(Instant::now() < deadline, "hang deadline: got {out:?}");
+            now += period;
+            rig.clock.set(now);
+            while let Ok((_, _, image)) = rx.recv_timeout(Duration::from_millis(5)) {
+                out.push(centre_luma(&image));
+            }
+        }
+        out.truncate(count);
+        out
+    }
+
+    /// #1156: after the first lap nothing of a short loop is read or decoded again. The
+    /// file is emptied to prove it. Every tick has the next picture, over the seam too.
+    #[test]
+    fn a_short_loop_is_decoded_once_and_then_shown_from_memory() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "loop.mov", 10, 7);
+        let (rig, rx) = start_with_clip(ClipSpec::new(&path, LoadThen::Cue));
+        rig.handle.mailbox.submit(TransportVerb::Vamp);
+        let lap: Vec<u8> = (0_u32..40).map(|i| spec.luma_of(i)).collect();
+        assert_eq!(published_lumas(&rig, &rx, lap[0], 45)[..40], lap);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        // Every published picture is the next one, none twice.
+        let shown = next_lumas(&rig, &rx, 130);
+        let start = lap.iter().position(|y| *y == shown[0]).unwrap();
+        let want: Vec<u8> = lap.iter().copied().cycle().skip(start).take(130).collect();
+        assert_eq!(shown, want);
+        assert!(rig.runtime.status.load().fault.is_none());
+        assert!(rig.shutdown().is_none());
+    }
+
+    /// #1156: the decoder takes over again at the right picture when playing leaves the
+    /// part that was shown from memory.
+    #[test]
+    fn leaving_a_held_vamp_goes_on_with_the_exact_next_picture() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "leave.mov", 10, 7);
+        let mut clip = ClipSpec::new(&path, LoadThen::Cue);
+        clip.vamp_in = Some(13);
+        clip.vamp_out = Some(17);
+        let (rig, rx) = start_with_clip(clip);
+        rig.handle.mailbox.submit(TransportVerb::Vamp);
+        let _ = published_lumas(&rig, &rx, spec.luma_of(0), 17 + 12);
+        rig.handle.mailbox.submit(TransportVerb::Play);
+        let mut got = next_lumas(&rig, &rx, 40);
+        got.dedup();
+        let left = got
+            .iter()
+            .position(|y| *y == spec.luma_of(17))
+            .expect("it plays on past the vamp");
+        let want: Vec<u8> = (17_u32..30).map(|i| spec.luma_of(i)).collect();
+        assert_eq!(got[left..left + 13], want);
+        // The vamp may have ended with the last picture that was read above.
+        assert!(got[..left].last().is_none_or(|y| *y == spec.luma_of(16)));
+        assert!(rig.runtime.status.load().fault.is_none());
+        assert!(rig.shutdown().is_none());
+    }
+
+    /// An armed exit is taken at the end of a vamp that ends with the clip.
+    #[test]
+    fn an_armed_exit_is_taken_where_the_clip_ends() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "exit.mov", 10, 0);
+        let mut clip = ClipSpec::new(&path, LoadThen::Cue);
+        clip.vamp_in = Some(35);
+        let (rig, rx) = start_with_clip(clip);
+        rig.handle.mailbox.submit(TransportVerb::Vamp);
+        let _ = published_lumas(&rig, &rx, spec.luma_of(0), 5);
+        rig.handle.mailbox.submit(TransportVerb::ArmExit);
+        let shown = next_lumas(&rig, &rx, 60);
+        let held = &shown[shown.len() - 15..];
+        assert!(held.iter().all(|y| *y == spec.luma_of(39)), "{shown:?}");
+        assert_eq!(rig.runtime.telemetry.sample(1).unwrap().1, 6, "holding");
+        assert!(rig.shutdown().is_none());
+    }
+
     /// Finding A: nonzero source PTS origin. Seek and the EOF lap (`vamp_out`
     /// = clip end) both land on the exact non-keyframe source frame, measured
     /// from the clip's first presentation time, not from PTS zero.
@@ -37287,6 +37812,54 @@ mod media_url_for_log_tests {
     }
 }
 
+#[cfg(all(test, feature = "ffmpeg"))]
+mod program_stage_bit_rate_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{program_stage_bit_rate, return_index, AudioRenditionEncoder};
+
+    /// #1070 review F2: stages are [program, track 1, rendition 64k, return].
+    /// Each program-shaped stage reports the rate it was opened at, a return
+    /// reports the primary's (it opens at it) and is identified as return 0;
+    /// a discrete track is no program stage.
+    #[test]
+    fn every_program_shaped_stage_reports_its_own_rate_and_kind() {
+        let config = multiview_output::AudioEncodeConfig::aac(48_000, 2, 128_000);
+        let mut encoder = AudioRenditionEncoder::new(&config).unwrap();
+        encoder.open_tracks(1).unwrap();
+        encoder.open_program_renditions(&[64_000]).unwrap();
+        encoder.open_program_returns(1).unwrap();
+        assert_eq!(program_stage_bit_rate(&encoder, 0), 128_000);
+        assert_eq!(program_stage_bit_rate(&encoder, 2), 64_000);
+        assert_eq!(program_stage_bit_rate(&encoder, 3), 128_000);
+        // The review's question: the former `bit_rates[stage - tracks]`
+        // lookup indexed the same list, so a return got its own (primary)
+        // rate, not by a fallback. Recorded so the two never diverge.
+        let rates = encoder.program_bit_rates();
+        assert_eq!(rates, vec![128_000, 64_000, 128_000]);
+        for stage in [2_usize, 3] {
+            assert_eq!(
+                rates.get(stage - 1).copied(),
+                Some(program_stage_bit_rate(&encoder, stage))
+            );
+        }
+        assert_eq!(return_index(&encoder, 3), Some(0));
+        for stage in [0, 1, 2, 4] {
+            assert_eq!(return_index(&encoder, stage), None, "stage {stage}");
+        }
+        // The stage it reads and the private bus opened at its rate share
+        // one AudioSpecificConfig (a move needs it byte for byte).
+        let program_asc = encoder.codec_params().codec_config_bytes();
+        let return_params = &encoder.program_streams()[2].0;
+        assert_eq!(return_params.codec_config_bytes(), program_asc);
+        let private = AudioRenditionEncoder::new(&multiview_output::AudioEncodeConfig {
+            bit_rate: program_stage_bit_rate(&encoder, 3),
+            ..config
+        })
+        .unwrap();
+        assert_eq!(private.codec_params().codec_config_bytes(), program_asc);
+    }
+}
+
 #[cfg(test)]
 mod audio_slot_name_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -37313,19 +37886,33 @@ mod audio_slot_name_tests {
         let out = output(
             r#"[{"language":"en","name":"Main mix"},{"track":"eng","language":"en","name":"Commentary"}]"#,
         );
-        let (sel, _) = cast_audio_selection(&out, &tracks());
+        let (sel, _) = cast_audio_selection(&out, &tracks(), &[]);
         assert_eq!(sel.program_name.as_deref(), Some("Main mix"));
         assert_eq!(sel.tracks[0].title.as_deref(), Some("Commentary"));
         // Plain HLS resolves the same names.
-        let hls = output_audio_selection(&out, &tracks());
+        let hls = output_audio_selection(&out, &tracks(), &[]);
         assert_eq!(hls.program_name.as_deref(), Some("Main mix"));
         assert_eq!(hls.tracks[0].title.as_deref(), Some("Commentary"));
+    }
+
+    /// #1070 review F3: a return's muxer never opens a track fed by one of
+    /// its excluded sources, even under `auto`.
+    #[test]
+    fn a_return_never_opens_an_excluded_sources_track() {
+        let out: Output = serde_json::from_str(
+            r#"{"kind":"hls","id":"r","path":"/tmp/r/index.m3u8","codec":"h264","segment_ms":1000,"audio":{"mode":"auto","exclude":["a"]}}"#,
+        )
+        .unwrap();
+        let open = output_audio_selection(&out, &tracks(), &["eng"]);
+        assert!(open.program);
+        assert!(open.tracks.is_empty(), "excluded track opened");
+        assert_eq!(output_audio_selection(&out, &tracks(), &[]).tracks.len(), 1);
     }
 
     #[test]
     fn absent_names_fall_back_to_existing_behaviour() {
         let out = output(r#"[{"language":"en"},{"track":"eng"}]"#);
-        let (sel, _) = cast_audio_selection(&out, &tracks());
+        let (sel, _) = cast_audio_selection(&out, &tracks(), &[]);
         assert_eq!(sel.program_name, None);
         assert_eq!(sel.tracks[0].title.as_deref(), Some("Route title"));
     }
@@ -37571,3 +38158,7 @@ mod follower_state_tests {
         assert_eq!(f.observe(true, 701 + FOLLOWER_GRACE_TICKS), None);
     }
 }
+
+#[cfg(all(test, feature = "moq-output", feature = "gpl-codecs"))]
+#[path = "mix_minus_pipeline_tests.rs"]
+mod mix_minus_pipeline_tests;

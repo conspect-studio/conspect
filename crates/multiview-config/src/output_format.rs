@@ -653,6 +653,7 @@ impl Output {
                 Some(OutputAudio {
                     mode: OutputAudioMode::Tracks,
                     tracks,
+                    exclude: Vec::new(),
                 })
             }
             _ => self.audio().cloned(),

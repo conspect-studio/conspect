@@ -248,15 +248,21 @@ pub struct OutputTakeAccepted {
     pub tick: Option<u64>,
 }
 
-/// Operator text of a capacity refusal (§6.3): counts only for whole-system
-/// principals; never names a group or a shared encoder.
-pub(crate) fn capacity_text(principal: &Principal, in_use: usize, max: usize) -> String {
-    if principal.is_global() {
-        format!(
-            "This output needs its own encoder and the GPU has no free encoder session ({in_use} of {max} in use)"
-        )
-    } else {
-        "No free encoder session for this output".to_owned()
+/// Operator text of a GPU-encoder capacity refusal (ADR-0122). The same
+/// sentence for every principal: it names the GPU and carries no fleet count,
+/// so a scoped principal still sees no session numbers.
+pub(crate) fn capacity_text(principal: &Principal) -> String {
+    let _ = principal;
+    crate::output_routing::GPU_ENCODER_FULL.to_owned()
+}
+
+/// Live encoder sessions for a global principal. "N in use" when the driver
+/// reported no ceiling. "N of M in use" only when a ceiling was sampled.
+/// Never a stand-in for 6.
+pub(crate) fn encoder_sessions_text(in_use: usize, max: Option<usize>) -> String {
+    match max {
+        Some(max) => format!("{in_use} of {max} in use"),
+        None => format!("{in_use} in use"),
     }
 }
 
@@ -1280,15 +1286,15 @@ fn plan_video(
             cost.new_aux_canvases = u8::from(planned.needs_aux_canvas);
             cost.fits = planned.fits();
             if principal.is_global() {
-                cost.encoder_sessions = Some(format!(
-                    "{} of {} in use",
-                    planned.sessions_in_use, planned.sessions_max
+                cost.encoder_sessions = Some(encoder_sessions_text(
+                    planned.sessions_in_use,
+                    planned.sessions_max,
                 ));
             }
             if !cost.fits {
                 refusals.push(OutputPlanRefusal {
                     kind: "capacity".to_owned(),
-                    detail: capacity_text(principal, planned.sessions_in_use, planned.sessions_max),
+                    detail: capacity_text(principal),
                 });
             }
         }
@@ -1436,11 +1442,9 @@ fn plan_gate(
             "aux-capacity",
             aux_capacity_text(principal, active, max),
         )),
-        Ok(cost) if !cost.fits() => Some(refusal_problem(
-            409,
-            "capacity",
-            capacity_text(principal, cost.sessions_in_use, cost.sessions_max),
-        )),
+        Ok(cost) if !cost.fits() => {
+            Some(refusal_problem(409, "capacity", capacity_text(principal)))
+        }
         Ok(_) => None,
     }
 }

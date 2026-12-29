@@ -165,20 +165,34 @@ export function problemReason(error: unknown): string | undefined {
 }
 
 /**
- * An operator sentence for a failed cast-stream call: every documented
- * 403/409/422/429/503 of `POST /cast/streams`. Unknown refusals fall back to
- * the server's own `detail`.
+ * An operator sentence for a failed cast-stream or cast-session call: every
+ * documented 403/409/422/429/503 of `POST /cast/streams`. Unknown refusals
+ * fall back to the server's own `detail`.
  */
 export function castRefusalSentence(error: unknown): string {
   const reason = problemReason(error);
   const status = error instanceof OperationApiError ? error.status : undefined;
+  // Such a display can be refused while a larger cast output is free.
+  const limitedTo720p = error instanceof OperationApiError && error.detail?.includes('1280x720') === true;
   switch (reason) {
     case 'cast-unavailable':
+      if (limitedTo720p) {
+        return t`This display plays 1280x720 at most, and there is no usable cast output of that size. Add one and try again.`;
+      }
       return t`Casting is not available right now: the engine has no usable cast output.`;
     case 'cast-capacity':
+      if (limitedTo720p) {
+        return t`This display plays 1280x720 at most, and every cast output of that size is in use. Stop the cast on it and try again.`;
+      }
       return t`Every cast output is in use, or you have too many casts. Stop a cast and try again.`;
     case 'cast-no-encoder':
       return t`No free encoder is left for this cast. Stop another output or cast what a cast output already shows.`;
+    case 'cast-no-public-base':
+      return t`Displays cannot reach this engine: it has no public https address for casts. Set cast_media_base in the control settings and restart the engine.`;
+    case 'cast-feed-changed':
+      return t`The cast output changed to another feed while the cast was starting. Try again.`;
+    case 'refused-feed-not-fresh':
+      return t`The source has no picture yet. Try again in a few seconds.`;
     case 'switcher-required':
       return t`Preview and Clean need a switcher in this run. Cast Program or a source instead.`;
     case 'aux-capacity':
@@ -210,6 +224,10 @@ export function castRefusalSentence(error: unknown): string {
   }
   if (error instanceof OperationApiError) {
     return error.detail ?? error.message;
+  }
+  if (error instanceof TypeError) {
+    // `fetch` rejects with a TypeError, whose text differs per browser.
+    return t`Could not reach the server. Check the connection and try again.`;
   }
   return error instanceof Error ? error.message : t`Could not prepare the cast stream.`;
 }

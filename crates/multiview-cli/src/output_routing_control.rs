@@ -8,6 +8,7 @@
 //! follows the handle of whichever run is live and answers `Busy` between
 //! runs. Nothing here blocks: `try_take` is a bounded `try_send`.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -21,8 +22,8 @@ use multiview_control::output_routing::{
 
 use crate::output_routing::{
     FallbackReason, OutputRoutingHandle, OutputRoutingSlot, OutputTake, ReformatRefusal,
-    RefuseReason, SubtitleRepoint, TakeOutcome, TakeResult, TakeSet, DEFAULT_MAX_ENCODERS,
-    MAX_SET_MEMBERS, MAX_TAKE_ID_BYTES,
+    RefuseReason, SubtitleRepoint, TakeOutcome, TakeResult, TakeSet, MAX_SET_MEMBERS,
+    MAX_TAKE_ID_BYTES,
 };
 use crate::routing_audio::AudioChoice;
 use crate::routing_aux::PictureBus;
@@ -263,7 +264,6 @@ const RELAY_CAPACITY: usize = 64;
 pub struct OutputRoutingAdapter {
     slot: OutputRoutingSlot,
     windows: Option<crate::output_window_registry::WindowSubscriptionSlot>,
-    max_encoders: usize,
     outcome_tx: SyncSender<OutputOutcome>,
     outcome_rx: Mutex<Option<Receiver<OutputOutcome>>>,
     /// The handle whose outcome stream the pump already took.
@@ -285,7 +285,6 @@ impl OutputRoutingAdapter {
         Self {
             slot,
             windows: None,
-            max_encoders: DEFAULT_MAX_ENCODERS,
             outcome_tx,
             outcome_rx: Mutex::new(Some(outcome_rx)),
             pumped: Mutex::new(None),
@@ -322,7 +321,9 @@ impl OutputRoutingAdapter {
         let tx = self.outcome_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("route-outcome-map".to_owned())
-            .spawn(move || pump(&rx, &ids, &tx));
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
+                pump(&rx, &ids, &tx);
+            });
         if let Err(error) = spawned {
             tracing::warn!(%error, "output routing: outcome pump did not start");
         }
@@ -474,10 +475,14 @@ impl OutputRouting for OutputRoutingAdapter {
         }
         let shared = *feed == RoutedFeed::Program
             || carried_by_live_key(&handle, &snapshot, run_output, feed);
+        let needs_encoder = !shared;
         Ok(PlanCost {
-            needs_encoder: !shared,
+            needs_encoder,
             sessions_in_use: handle.sessions_in_use(&snapshot),
-            sessions_max: self.max_encoders,
+            sessions_max: crate::system_metrics::sampled_encoder_ceiling(),
+            // A shared encode is +0 and fits even when the sample is full.
+            // A missing sample, or a sample with no ceiling, is not full.
+            encoder_full: needs_encoder && !self.encode_fits(1),
             needs_aux_canvas,
         })
     }
@@ -852,10 +857,11 @@ impl OutputRouting for OutputRoutingAdapter {
             .iter()
             .find(|(p, _)| p == principal)
             .map_or(0, |(_, held)| *held);
-        Some(PrincipalSessions {
-            held,
-            max: snapshot.max_per_principal,
-        })
+        Some(PrincipalSessions { held, max: None })
+    }
+
+    fn encode_fits(&self, extra: usize) -> bool {
+        crate::system_metrics::gpu_encode_fits(extra)
     }
 
     fn snapshot(&self) -> Option<RoutingLive> {
@@ -958,7 +964,13 @@ impl OutputRoutingAdapter {
                             }
                         }),
                         pending_audio: view.pending.as_ref().and_then(|p| p.audio.clone()),
+                        audio_outgoing: if run_output.program_audio {
+                            view.audio_outgoing.clone()
+                        } else {
+                            Vec::new()
+                        },
                         private_audio: view.private_audio,
+                        audio_silenced: view.audio_silenced.clone(),
                     },
                 );
             }
@@ -967,7 +979,7 @@ impl OutputRoutingAdapter {
             outputs,
             encoders: snapshot.video_keys,
             sessions_in_use: handle.sessions_in_use(&snapshot),
-            sessions_max: self.max_encoders,
+            sessions_max: crate::system_metrics::sampled_encoder_ceiling(),
             dropped_ticks: snapshot.dropped_aux_ticks,
             passthrough: {
                 let p = snapshot.passthrough;
@@ -1152,6 +1164,7 @@ mod tests {
             formatted: crate::output_routing::FormattedTap::default(),
             work_slot: crate::output_routing::WorkSlot::default(),
             audio_settled: true,
+            audio_outgoing: Vec::new(),
             settled_track_input: None,
             bus: bus.to_owned(),
             key: String::new(),
@@ -1161,6 +1174,7 @@ mod tests {
             audio: audio.to_owned(),
             audio_choice: choice.to_owned(),
             private_audio: private,
+            audio_silenced: None,
             path: None,
             passthrough: None,
             reset: None,

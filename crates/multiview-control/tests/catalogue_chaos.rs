@@ -252,12 +252,14 @@ async fn slow_drip_body_is_cut_at_the_wall_clock() {
         "reactor stalled for {worst:?} during a slow drip"
     );
     // The dripping connection is gone (the probe future was dropped).
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(
-        h.active.load(Ordering::SeqCst),
-        0,
-        "hostile connection released"
-    );
+    // The server sees that only when a write fails: it writes every 400 ms, and the
+    // first write after the close can still succeed (#1111).
+    let released = tokio::time::timeout(Duration::from_secs(5), async {
+        while h.active.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    assert!(released.await.is_ok(), "hostile connection released");
 }
 
 #[tokio::test]

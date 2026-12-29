@@ -16,6 +16,7 @@
 //! FIFO) and the engine never notices — exactly the display-sink isolation
 //! shape, applied to audio.
 
+use multiview_clocksys::SpawnAs as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -248,7 +249,7 @@ impl DisplayAudioSink {
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name(format!("display-audio-{}", config.output_id))
-                .spawn(move || {
+                .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                     drain_loop(
                         &config,
                         eld,

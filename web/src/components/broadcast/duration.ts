@@ -227,7 +227,7 @@ export function describeDurationPrecision(
     return null;
   }
   const base = describeGrid(format.grid);
-  if (format.boundary !== null && format.boundary.kind === 'samples') {
+  if (format.boundary?.kind === 'samples') {
     return `${base} · SMP ${groupThousands(format.boundary.index)}`;
   }
   return base;

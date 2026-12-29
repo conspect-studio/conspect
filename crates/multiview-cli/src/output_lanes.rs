@@ -92,6 +92,8 @@ pub(super) struct LaneOutputSpec {
     pub(super) audio_tracks: Vec<usize>,
     /// The program-audio bit rate it selects, in kbit/s (#151).
     pub(super) program_kbps: Option<u32>,
+    /// Its mix-minus exclusion set (#1070); `None` = the ordinary program.
+    pub(super) return_set: Option<Vec<String>>,
     /// The audio stage of that rate; set once the run's encoders are open.
     pub(super) program_stage: usize,
     /// Its muxer reads decoder configuration in band.
@@ -284,6 +286,9 @@ pub(super) fn rate_output_specs(
             format,
             audio_tracks,
             program_kbps: declared.program_audio_bitrate_kbps(),
+            return_set: declared
+                .audio()
+                .and_then(multiview_config::OutputAudio::exclusion_set),
             program_stage: 0,
             inband,
         });

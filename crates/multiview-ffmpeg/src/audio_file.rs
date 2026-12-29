@@ -286,6 +286,10 @@ impl AudioFileDecoder {
             .with_http_headers(headers.clone());
         if is_hls {
             options = options.with_options(&[
+                // Replaces `LIVE_READ_TIMEOUT` as the limit for one request that
+                // gets no data. That one still ends the whole read, so it leaves
+                // time for about three attempts at a segment (#734).
+                ("rw_timeout", "8000000"),
                 ("strict", "normal"),
                 ("seg_max_retry", "8"),
                 ("protocol_whitelist", "file,http,https,tcp,tls,crypto,data"),

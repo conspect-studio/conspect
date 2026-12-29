@@ -155,9 +155,12 @@ enum Slot {
         session_id: u64,
         bi_tx: mpsc::Sender<QueuedBi>,
         uni_tx: mpsc::Sender<QueuedUni>,
+        state: Arc<webtransport::SessionState>,
     },
     /// The session ended; the connection never carries another (429).
-    Ended,
+    /// Keeps the session's state so a stream arriving while its local close
+    /// lingers is stopped only after the close capsule (see `abandon`).
+    Ended(Option<Arc<webtransport::SessionState>>),
 }
 
 /// A WebTransport stream that arrived before its session was installed.
@@ -231,10 +234,21 @@ impl Router {
         let mut state = self.lock();
         let early_len = state.early.len();
         match &state.slot {
+            // A session closing locally reads no new stream; it is stopped
+            // only once the peer could read the close (see `abandon`).
+            Slot::Active {
+                session_id: id,
+                state,
+                ..
+            } if *id == session_id && state.is_closing() => {
+                Counters::inc(&self.counters.wt_streams_rejected);
+                state.abandon(move || reject_early(early, SESSION_GONE));
+            }
             Slot::Active {
                 session_id: id,
                 bi_tx,
                 uni_tx,
+                ..
             } if *id == session_id => match early {
                 Early::Bi(_, bi) => self.deliver_bi(bi_tx, bi),
                 Early::Uni(_, uni) => self.deliver_uni(uni_tx, uni),
@@ -244,7 +258,11 @@ impl Router {
                 Counters::inc(&self.counters.wt_streams_rejected);
                 reject_early(early, BUFFERED_STREAM_REJECTED);
             }
-            Slot::Active { .. } | Slot::Ended => {
+            Slot::Ended(Some(state)) => {
+                Counters::inc(&self.counters.wt_streams_rejected);
+                state.abandon(move || reject_early(early, SESSION_GONE));
+            }
+            Slot::Active { .. } | Slot::Ended(None) => {
                 Counters::inc(&self.counters.wt_streams_rejected);
                 reject_early(early, SESSION_GONE);
             }
@@ -275,9 +293,10 @@ impl Router {
         session_id: u64,
         bi_tx: mpsc::Sender<QueuedBi>,
         uni_tx: mpsc::Sender<QueuedUni>,
+        state: Arc<webtransport::SessionState>,
     ) {
-        let mut state = self.lock();
-        let early = std::mem::take(&mut state.early);
+        let mut guard = self.lock();
+        let early = std::mem::take(&mut guard.early);
         for item in early {
             match item {
                 Early::Bi(id, bi) if id == session_id => self.deliver_bi(&bi_tx, bi),
@@ -288,16 +307,21 @@ impl Router {
                 }
             }
         }
-        state.slot = Slot::Active {
+        guard.slot = Slot::Active {
             session_id,
             bi_tx,
             uni_tx,
+            state,
         };
     }
 
     fn end(&self) {
         let mut state = self.lock();
-        state.slot = Slot::Ended;
+        let session = match std::mem::replace(&mut state.slot, Slot::Ended(None)) {
+            Slot::Active { state, .. } => Some(state),
+            _ => None,
+        };
+        state.slot = Slot::Ended(session);
         for item in std::mem::take(&mut state.early) {
             reject_early(item, SESSION_GONE);
         }
@@ -656,6 +680,7 @@ async fn handle_request(shared: Arc<Shared>, req: http::Request<()>, mut stream:
         session_id,
         parts_for_session.bi_tx,
         parts_for_session.uni_tx,
+        Arc::clone(&parts_for_session.state),
     );
     Counters::inc(&shared.counters.wt_sessions);
     let session: WtSession = parts_for_session.session;

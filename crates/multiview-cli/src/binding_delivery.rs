@@ -20,6 +20,7 @@
 //! [`BatchLease`], both counted by the carrier; the handoff to the existing
 //! per-sink packet channel is one packet deep.
 
+use multiview_clocksys::SpawnAs as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -513,7 +514,7 @@ impl BindingDelivery {
             };
             let pump = thread::Builder::new()
                 .name("multiview-binding-pump".to_owned())
-                .spawn(move || {
+                .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                     // Only a `DropCounted` binding survives a stalled sink.
                     let mut stalled = false;
                     while let Ok(lease) = lease_rx.recv() {
@@ -1325,6 +1326,11 @@ mod tests {
         assert_eq!(delivery.statuses()[1].admitted_batches, 2);
         assert_eq!(delivery.statuses()[0].reserved_packets, 2);
         drop(held); // slow mux completes; later packet remains outstanding
+                    // As above: the pump may still hold the first lease (#1141).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while delivery.statuses()[0].reserved_packets != 1 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         assert_eq!(delivery.statuses()[0].reserved_packets, 1);
         drop(healthy);
         drop(slow);

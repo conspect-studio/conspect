@@ -20,9 +20,13 @@ grants retain the existing policy. A maintained start saves the ceiling, not the
 discovery record. Recovery honors it even before the first scan. Older assignments
 default to no saved ceiling and can still use fresh discovery.
 
-Filter authorized outputs **before** reuse or routing. Prefer a compatible output
-already serving that feed, then a free compatible output already showing it, then
-a free compatible output to route. Prefer the larger picture within each tier.
+Filter authorized outputs **before** reuse or routing. Choose the size first, from
+the display's limit and the feed's own size only: the largest compatible output that
+does not enlarge the picture (changed 2026-12-26; before, any output already serving
+the feed came first, so a TV could get a Nest Hub's 720p picture while a 1080p output
+was free). Within one size prefer an output already serving that feed, then a free
+output already showing it, then a free output to route. Use another size only when no
+output of the best size can be used.
 Refuse an unavailable profile instead of repeatedly loading a known oversized one.
 The bounded, configured encoder pool avoids per-session transcodes or new work
 on the output clock. A distinct picture format may cost one warm encoder even

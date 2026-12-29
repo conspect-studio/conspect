@@ -18,6 +18,11 @@ const PROBLEM_TYPE_BASE: &str = "/problems/";
 /// The `application/problem+json` media type (RFC 9457 §3).
 pub const PROBLEM_JSON: &str = "application/problem+json";
 
+/// The `type` of the problem a response carries (a response extension, so a
+/// caller can log why it refused without reading the body back).
+#[derive(Debug, Clone)]
+pub(crate) struct ProblemType(pub String);
+
 /// An RFC 9457 problem-details document.
 ///
 /// Serialized as `application/problem+json`. The `status` field is authoritative
@@ -88,11 +93,15 @@ impl IntoResponse for Problem {
             br#"{"type":"/problems/repository","title":"serialization failed","status":500}"#
                 .to_vec()
         });
-        (
+        let mut response = (
             status,
             [(header::CONTENT_TYPE, PROBLEM_JSON)],
             axum::body::Body::from(body),
         )
-            .into_response()
+            .into_response();
+        response
+            .extensions_mut()
+            .insert(ProblemType(self.problem_type));
+        response
     }
 }

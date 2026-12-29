@@ -39,7 +39,10 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    must match an endpoint discovered within 120 seconds; a hostname does not match
    the model. Maintained assignments save the ceiling on creation. For an
    older assignment, stop it, scan and create it again to retain the HD limit.
-   A later unrestricted viewer may share an active HD picture for the same feed.
+   A viewer without a limit gets the largest output that does not enlarge the feed,
+   also when an HD output already casts the same feed. It uses the HD output for an HD
+   source, or when no larger output can be used; the log then says
+   `cast: not the best size`.
    Match the session output ID to the resource `id` in `GET /api/v1/outputs`.
    Check `body.id` and `body.format` for the configured name and picture size.
    For a discovered Nest Hub or Hub Max, check that `GET /api/v1/cast/sessions`
@@ -150,6 +153,8 @@ Read `GET /api/v1/cast/config` and the stream (`GET /api/v1/cast/streams/{id}`),
 | Playlists fetched, no `playing` report, report `error` set | Playback fault | The report's sentence and codes (`shaka 1001` = HTTP status, `3016` = decode) |
 | "The cast stream has ended or its link expired" on the TV | The token was revoked (Stop, or a take moved the cast output to a feed the cast's owner may not see) or expired (60 s without a playlist fetch, or 12 h) | Start the cast again; `GET /api/v1/cast/streams/{id}` shows `cast-stream-revoked` and the reason |
 | `409 cast-capacity` | Every cast output is in use with other pictures | Stop a cast or declare another cast output |
+| `409 refused-feed-not-fresh` | The feed had no picture for about 10 s. A start waits that long for a source that opens slowly | Check the source. If it plays, try again in a few seconds |
+| You want to know why a cast did not start | The engine log has one line for each refused start | Find `cast: start refused`: it gives `output`, `feed`, `outcome` and `waited_ms` |
 | `409 capacity` (routing) | No encoder free for that picture | Stop another routed feed |
 | You want to know why a transport was left | The engine log, one stream at a time | `cast ladder verdict` names the rung offered. `cast rung failed on the receiver` gives the stage, the time and what the player saw: `on screen after N ms` means that its picture was attached, `never on screen` that it was not. `the player did not attach it within 5000 ms` means that the Cast SDK kept the previous item. `cast rung shows its first frame` names the rung that plays and its time |
 | You want to know what the TV can do, or its latency | The receiver's probe and figures | `GET /api/v1/cast/streams/{id}`: `receiver.caps` (what the device's browser supports), `transport.rung`, `transport.first_frame_ms`, `transport.latency_ms` (tick to present; `null` when `latency_method` is `unavailable`, for example with no engine clock yet), `transport.stalled` (no frame presented for 2 s) |

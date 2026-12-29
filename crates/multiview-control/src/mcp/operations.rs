@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tower::ServiceExt as _;
 
+use super::Caller;
 use crate::auth::{authorize_output, Principal};
 
 const MAX_REST_BYTES: usize = 512 * 1024;
@@ -332,7 +333,7 @@ fn fail(message: &str) -> Value {
 
 pub(super) async fn call(
     control: &Router,
-    auth: &str,
+    caller: &Caller<'_>,
     principal: &Principal,
     params: &Value,
 ) -> Option<Value> {
@@ -368,7 +369,7 @@ pub(super) async fn call(
                 |op| result(&describe(op), false),
             ),
         "invoke_operation" => match serde_json::from_value::<Invoke>(std::mem::take(&mut args)) {
-            Ok(args) => invoke(control, auth, principal, args).await,
+            Ok(args) => invoke(control, caller, principal, args).await,
             Err(_) => fail("Invalid arguments. Use describe_operation to check accepted fields."),
         },
         _ => return None,
@@ -384,7 +385,11 @@ fn safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-fn build(op: &Operation, auth: &str, args: &Invoke) -> Result<Request<Body>, &'static str> {
+fn build(
+    op: &Operation,
+    caller: &Caller<'_>,
+    args: &Invoke,
+) -> Result<Request<Body>, &'static str> {
     let path = match (op.suffix.contains("{id}"), args.id.as_deref()) {
         (true, Some(id)) if safe_id(id) => op.suffix.replace("{id}", id),
         (false, None) => op.suffix.to_owned(),
@@ -398,8 +403,11 @@ fn build(op: &Operation, auth: &str, args: &Invoke) -> Result<Request<Body>, &'s
     let mut req = Request::builder()
         .method(op.verb)
         .uri(format!("/api/v1{path}"))
-        .header(header::AUTHORIZATION, auth)
         .header(header::ACCEPT, "application/json");
+    req = match caller {
+        Caller::Bearer(auth) => req.header(header::AUTHORIZATION, *auth),
+        Caller::App(app) => req.extension(app.clone()),
+    };
     match (op.idem, args.idempotency_key.as_deref()) {
         (true, Some(key)) if safe_id(key) => req = req.header("idempotency-key", key),
         (false, None) => {}
@@ -445,7 +453,12 @@ fn valid_body(op: &Operation, body: &Value) -> bool {
     clippy::too_many_lines,
     reason = "one bounded REST request and its response projection"
 )]
-async fn invoke(control: &Router, auth: &str, principal: &Principal, args: Invoke) -> Value {
+async fn invoke(
+    control: &Router,
+    caller: &Caller<'_>,
+    principal: &Principal,
+    args: Invoke,
+) -> Value {
     let Some(op) = find(&args.operation) else {
         return fail("Unknown operation. Use search_operations.");
     };
@@ -457,7 +470,7 @@ async fn invoke(control: &Router, auth: &str, principal: &Principal, args: Invok
             true,
         );
     }
-    let request = match build(op, auth, &args) {
+    let request = match build(op, caller, &args) {
         Ok(request) => request,
         Err(reason) => return fail(reason),
     };

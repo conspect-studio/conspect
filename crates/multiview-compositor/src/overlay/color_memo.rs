@@ -32,6 +32,7 @@
 //!   entries × 16 bytes = 1 MiB each, at most [`ENCODE_CACHE_POOL`] of them
 //!   (9 MiB), allocated on first use and reused across frames.
 
+use multiview_clocksys::SpawnAs as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -166,7 +167,7 @@ pub fn decode_table(tile: ColorInfo, canvas: CanvasColor) -> Option<&'static Dec
     if !DECODE_BUILD_STARTED.swap(true, Ordering::AcqRel) {
         let spawned = std::thread::Builder::new()
             .name("multiview-overlay-decode-table".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
                 DECODE_TABLE.get_or_init(|| DecodeTable::build(tile, canvas, build_workers()));
             });
         if spawned.is_err() {

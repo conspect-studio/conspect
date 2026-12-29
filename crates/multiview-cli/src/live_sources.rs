@@ -16,6 +16,7 @@
 //! exactly one producer — a startup generator, a startup ingest thread (the
 //! ffmpeg path registers its per-plan flags too), or a hub-owned thread.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -521,16 +522,17 @@ impl LiveSourceHub {
     ) -> Self {
         let (tx, rx) = sync_channel(HUB_QUEUE_DEPTH);
         let builder = std::thread::Builder::new().name("multiview-live-sources".to_owned());
-        let worker =
-            match builder.spawn(move || worker_loop(&rx, &registry, &preview, ingest.as_deref())) {
-                Ok(handle) => Some(handle),
-                Err(e) => {
-                    // Without a worker every request is shed (the channel fills) and
-                    // live adds degrade to slate tiles — logged loudly, never a panic.
-                    tracing::error!(error = %e, "could not spawn the live-source hub worker");
-                    None
-                }
-            };
+        let worker = match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+            worker_loop(&rx, &registry, &preview, ingest.as_deref());
+        }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                // Without a worker every request is shed (the channel fills) and
+                // live adds degrade to slate tiles — logged loudly, never a panic.
+                tracing::error!(error = %e, "could not spawn the live-source hub worker");
+                None
+            }
+        };
         Self { tx, worker }
     }
 
@@ -787,7 +789,7 @@ fn spawn_synth(
     #[cfg(feature = "ffmpeg")]
     let thread_id = id.clone();
     let builder = std::thread::Builder::new().name(format!("multiview-synth-live-{id}"));
-    match builder.spawn(move || {
+    match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
         let _exit = exit_guard;
         #[cfg(feature = "ffmpeg")]
         crate::synth::generator_loop_fenced(

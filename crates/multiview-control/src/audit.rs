@@ -27,6 +27,27 @@ use crate::error::ControlResult;
 tokio::task_local! {
     // Scope follows the handler future across awaits, never a runtime thread.
     static REQUEST_ID: String;
+    // The key that approved the connected app now acting (#1072).
+    static PARENT_KEY: String;
+}
+
+/// Record entries made by `record` as actions of an app connected with
+/// `parent_key_id`.
+pub(crate) fn for_connected_app(parent_key_id: &str, record: impl FnOnce()) {
+    PARENT_KEY.sync_scope(parent_key_id.to_owned(), record);
+}
+
+/// Run `work` to its end, also when the client goes away, so that what it did
+/// is audited. Entries keep the request's id.
+pub(crate) async fn detached<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> ControlResult<T> {
+    let task = match REQUEST_ID.try_with(Clone::clone) {
+        Ok(id) => tokio::spawn(REQUEST_ID.scope(id, work)),
+        Err(_) => tokio::spawn(work),
+    };
+    task.await
+        .map_err(|_| crate::error::ControlError::Repository("the change did not finish".to_owned()))
 }
 
 /// Issue a server-owned receipt for API writes. Never persist or reflect an
@@ -93,6 +114,10 @@ pub struct AuditEntry {
     /// Absent for background work without an HTTP request context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// The key whose holder connected the app that acted, when `actor` (or the
+    /// object) is a connected app, `oauth:<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_key_id: Option<String>,
     /// An optional structured detail (e.g. the new resource body, or command
     /// parameters). Never contains secrets.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,6 +220,7 @@ impl AuditLog for InMemoryAuditLog {
             object_id: object_id.to_owned(),
             at_nanos: at.as_nanos(),
             request_id: REQUEST_ID.try_with(Clone::clone).ok(),
+            parent_key_id: PARENT_KEY.try_with(Clone::clone).ok(),
             detail,
         };
         let mut guard = self.lock();

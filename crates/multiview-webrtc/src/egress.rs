@@ -204,6 +204,7 @@ impl EgressRing {
 #[derive(Debug, Clone)]
 pub struct EgressSink {
     inner: Arc<Mutex<EgressRing>>,
+    audio: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The consumer end of a bounded, drop-oldest egress feed.
@@ -214,6 +215,7 @@ pub struct EgressSink {
 #[derive(Debug, Clone)]
 pub struct EgressFeed {
     inner: Arc<Mutex<EgressRing>>,
+    audio: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Build a bounded, drop-oldest egress feed, returning the
@@ -221,11 +223,13 @@ pub struct EgressFeed {
 #[must_use]
 pub fn egress_feed() -> (EgressSink, EgressFeed) {
     let ring = Arc::new(Mutex::new(EgressRing::default()));
+    let audio = Arc::new(std::sync::atomic::AtomicBool::new(false));
     (
         EgressSink {
             inner: Arc::clone(&ring),
+            audio: Arc::clone(&audio),
         },
-        EgressFeed { inner: ring },
+        EgressFeed { inner: ring, audio },
     )
 }
 
@@ -279,6 +283,13 @@ impl EgressSink {
         evicted
     }
 
+    /// Declare whether this output's producer really sends audio now (the
+    /// single source of truth negotiation reads: a WHEP answer or WHIP offer
+    /// advertises audio only while it is `true`). Starts `false`.
+    pub fn set_produces_audio(&self, on: bool) {
+        self.audio.store(on, std::sync::atomic::Ordering::Release);
+    }
+
     /// Signal end-of-stream: the WebRTC output stopped (its packet channel closed
     /// at end-of-program). The driver drains the remaining samples, then tears the
     /// sessions down.
@@ -296,6 +307,13 @@ impl EgressSink {
 }
 
 impl EgressFeed {
+    /// Whether the producer really sends audio now
+    /// ([`EgressSink::set_produces_audio`]).
+    #[must_use]
+    pub fn produces_audio(&self) -> bool {
+        self.audio.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Remove and return the oldest buffered sample, or `None` if empty.
     ///
     /// Non-blocking. Draining slowly only causes the producer to drop the oldest

@@ -469,6 +469,35 @@ impl Mixer {
     /// mix is taken.
     #[must_use]
     pub fn mix_program(&self) -> Option<AudioBlock> {
+        self.mix_where(|_| true)
+    }
+
+    /// Mix the program bus **minus** every strip whose input id is in
+    /// `exclude` (a mix-minus return, #1070).
+    ///
+    /// The same pass as [`mix_program`](Self::mix_program): the same submitted
+    /// blocks, steady gains, per-sample ramp envelopes and cross-fade strips
+    /// (both strips of a hot-swap carry the channel's input id), summed in the
+    /// same strip order and hard-limited the same way. The block length is the
+    /// program's (the longest routed block, excluded strips included), so a
+    /// return always matches the program block of the same tick. Excluding no
+    /// routed id yields exactly the program mix, bit for bit.
+    #[must_use]
+    pub fn mix_program_excluding(&self, exclude: &[String]) -> Option<AudioBlock> {
+        self.mix_where(|id| !exclude.iter().any(|excluded| excluded.as_str() == id))
+    }
+
+    /// Whether any program-routed strip carries one of `ids`.
+    #[must_use]
+    pub fn routes_any(&self, ids: &[String]) -> bool {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref())
+            .filter(|s| s.routed_to_program)
+            .any(|s| ids.contains(&s.id))
+    }
+
+    fn mix_where(&self, include: impl Fn(&str) -> bool) -> Option<AudioBlock> {
         let channels = self.format.channel_count();
         if channels == 0 {
             return None;
@@ -489,7 +518,7 @@ impl Mixer {
             .slots
             .iter()
             .filter_map(|slot| slot.as_ref())
-            .filter(|s| s.routed_to_program)
+            .filter(|s| s.routed_to_program && include(&s.id))
         {
             let Some(block) = strip.latest.as_ref() else {
                 continue; // dropout => contributes silence

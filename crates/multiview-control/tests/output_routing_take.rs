@@ -170,11 +170,18 @@ fn keys() -> ApiKeyStore {
 
 /// A scriptable engine seam.
 #[derive(Default)]
+// The fourth bool is the GPU-full sample (ADR-0122). Folding it into one of
+// the other flags would make a full GPU look like a busy mailbox, a missing
+// encoder, or a full aux canvas, which are different refusals.
+#[allow(clippy::struct_excessive_bools)]
 struct FakeState {
     takes: Vec<OutputTakeRequest>,
     busy: bool,
     needs_encoder: bool,
     in_use: usize,
+    /// The latest GPU sample says the encoder is full (ADR-0122). A count of
+    /// sessions is not this flag.
+    encoder_full: bool,
     live: Option<RoutingLive>,
     /// Plan a layout as over `routing.max_aux_canvases`.
     aux_full: bool,
@@ -256,7 +263,8 @@ impl OutputRouting for Fake {
         Ok(PlanCost {
             needs_encoder: s.needs_encoder,
             sessions_in_use: s.in_use,
-            sessions_max: 6,
+            sessions_max: None,
+            encoder_full: s.encoder_full,
             needs_aux_canvas: layout,
         })
     }
@@ -756,6 +764,7 @@ async fn plan_reports_cost_and_redacts_sessions_for_scoped_principals() {
         let mut s = rig.fake.state.lock().unwrap();
         s.needs_encoder = true;
         s.in_use = 6;
+        s.encoder_full = true;
     }
     let plan = |token: &str| {
         post(
@@ -768,20 +777,20 @@ async fn plan_reports_cost_and_redacts_sessions_for_scoped_principals() {
     let whole = body_json(send(&rig.router, plan(OPERATOR_TOKEN)).await).await;
     assert_eq!(whole["class"], "class1");
     assert_eq!(whole["cost"]["new_encoders"], 1);
-    assert_eq!(whole["cost"]["encoder_sessions"], "6 of 6 in use");
+    assert_eq!(whole["cost"]["encoder_sessions"], "6 in use");
     assert_eq!(whole["cost"]["fits"], false);
     assert_eq!(whole["refusals"][0]["type"], "capacity");
-    assert!(whole["refusals"][0]["detail"]
-        .as_str()
-        .unwrap()
-        .contains("6 of 6"));
+    assert_eq!(
+        whole["refusals"][0]["detail"],
+        "This output needs its own encoder and the GPU has no free encoder."
+    );
     let scoped = body_json(send(&rig.router, plan(SCOPED_ROUTER_TOKEN)).await).await;
     let text = scoped.to_string();
     assert!(scoped["cost"].get("encoder_sessions").is_none(), "{text}");
     assert_eq!(scoped["cost"]["fits"], false);
     assert_eq!(
         scoped["refusals"][0]["detail"],
-        "No free encoder session for this output"
+        "This output needs its own encoder and the GPU has no free encoder."
     );
     assert!(!text.contains("of 6"), "{text}");
     // The 409 capacity body is redacted the same way.
@@ -799,7 +808,7 @@ async fn plan_reports_cost_and_redacts_sessions_for_scoped_principals() {
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let problem = body_json(resp).await;
     assert!(!problem.to_string().contains("in use"), "{problem}");
-    assert!(problem.to_string().contains("No free encoder session"));
+    assert!(problem.to_string().contains("the GPU has no free encoder"));
     // Preview without an M/E.
     let resp = send(
         &rig.router,
@@ -874,13 +883,15 @@ async fn readback_carries_live_state_and_redacts_unreadable_pending_feeds() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
+            audio_silenced: None,
         },
     );
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
         outputs,
         encoders: 2,
         sessions_in_use: 1,
-        sessions_max: 6,
+        sessions_max: Some(6),
         dropped_ticks: 0,
         passthrough: multiview_control::output_routing::PassthroughTotals {
             keys: 1,
@@ -1341,13 +1352,15 @@ async fn readback_reports_the_live_bus_and_the_configured_feed_separately() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
+            audio_silenced: None,
         },
     );
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
         outputs,
         encoders: 1,
         sessions_in_use: 0,
-        sessions_max: 6,
+        sessions_max: Some(6),
         dropped_ticks: 0,
         passthrough: multiview_control::output_routing::PassthroughTotals::default(),
     });
@@ -1794,13 +1807,15 @@ async fn readback_redacts_live_and_configured_video_independently() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
+            audio_silenced: None,
         },
     );
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
         outputs,
         encoders: 1,
         sessions_in_use: 0,
-        sessions_max: 6,
+        sessions_max: Some(6),
         dropped_ticks: 0,
         passthrough: multiview_control::output_routing::PassthroughTotals::default(),
     });
@@ -2344,6 +2359,8 @@ async fn cell_only_refresh_does_not_depend_on_wall_opacity_or_canvas() {
         audio: None,
         pending_audio: None,
         private_audio: false,
+        audio_outgoing: Vec::new(),
+        audio_silenced: None,
     };
     rig.fake.state.lock().unwrap().live = Some(RoutingLive {
         outputs: HashMap::from([(OUT_B_CONFIG_ID.to_owned(), output)]),
@@ -2405,12 +2422,14 @@ async fn a_live_or_pending_cell_protects_its_output_during_layout_edits() {
             audio: None,
             pending_audio: None,
             private_audio: false,
+            audio_outgoing: Vec::new(),
+            audio_silenced: None,
         };
         rig.fake.state.lock().unwrap().live = Some(RoutingLive {
             outputs: HashMap::from([(OUT_B_CONFIG_ID.to_owned(), output)]),
             encoders: 2,
             sessions_in_use: 1,
-            sessions_max: 6,
+            sessions_max: Some(6),
             dropped_ticks: 0,
             passthrough: multiview_control::output_routing::PassthroughTotals::default(),
         });
@@ -2532,13 +2551,15 @@ async fn layout_audio_and_live_edits_of_a_routed_layout() {
                 audio: None,
                 pending_audio: None,
                 private_audio: false,
+                audio_outgoing: Vec::new(),
+                audio_silenced: None,
             },
         );
         s.live = Some(RoutingLive {
             outputs,
             encoders: 2,
             sessions_in_use: 1,
-            sessions_max: 6,
+            sessions_max: Some(6),
             dropped_ticks: 0,
             passthrough: multiview_control::output_routing::PassthroughTotals::default(),
         });

@@ -166,7 +166,6 @@ impl Default for PushBackoff {
 pub struct WhipPushClient {
     endpoint: WebRtcEndpoint,
     feed: EgressFeed,
-    audio: bool,
 }
 
 /// The remote answer + session resource the WHIP `POST` resolved.
@@ -203,14 +202,12 @@ pub trait WhipSignaller: Send + Sync {
 
 /// What one `whip_push` output needs to publish on the **shared** socket via the
 /// [`UnifiedEndpoint`](crate::transport::UnifiedEndpoint) (ADR-0048 §4): the program
-/// egress feed, whether it carries audio, and the host candidates (the one shared
+/// egress feed (whose producer says whether it sends audio), and the host candidates (the one shared
 /// socket's reachable addresses, IPv6-first) the sendonly offer advertises.
 #[derive(Debug, Clone)]
 pub struct WhipPushSpec {
     /// The bounded drop-oldest program egress feed the client publishes.
     pub feed: EgressFeed,
-    /// Whether the output carries the shared program Opus rendition.
-    pub audio: bool,
     /// The host candidates the sendonly offer advertises (IPv6-first).
     pub host_candidates: Vec<SocketAddr>,
     /// Passive ICE-TCP candidates the offer advertises after the UDP ones
@@ -257,7 +254,7 @@ impl std::fmt::Debug for PushLane {
             PushState::Connected { .. } => "connected",
         };
         f.debug_struct("PushLane")
-            .field("audio", &self.spec.audio)
+            .field("audio", &self.spec.feed.produces_audio())
             .field("phase", &phase)
             .finish_non_exhaustive()
     }
@@ -377,13 +374,23 @@ impl PushLane {
         }
     }
 
-    /// Build a sendonly offer and dispatch the (blocking) WHIP `POST` off-thread.
-    fn begin_connect(&mut self, now: Instant) -> PushState {
-        let Ok(offer) = WhipPushOffer::create_with_tcp(
+    /// The sendonly offer this lane posts now: an Opus `m=audio` line only
+    /// while the output's producer really sends audio
+    /// ([`EgressFeed::produces_audio`], #1070 review finding A).
+    ///
+    /// # Errors
+    /// As [`WhipPushOffer::create_with_tcp`].
+    pub fn offer(&self) -> Result<WhipPushOffer> {
+        WhipPushOffer::create_with_tcp(
             &self.spec.host_candidates,
             &self.spec.tcp_candidates,
-            self.spec.audio,
-        ) else {
+            self.spec.feed.produces_audio(),
+        )
+    }
+
+    /// Build a sendonly offer and dispatch the (blocking) WHIP `POST` off-thread.
+    fn begin_connect(&mut self, now: Instant) -> PushState {
+        let Ok(offer) = self.offer() else {
             return PushState::Idle {
                 retry_at: now + self.backoff.next_delay(),
             };
@@ -445,22 +452,15 @@ impl PushLane {
 
 impl WhipPushClient {
     /// Bind the dual-stack socket and create the client over the program egress
-    /// `feed`. `audio` is whether the output carries the program Opus rendition.
+    /// `feed`. The offer carries audio only while the feed's producer sends
+    /// it ([`EgressFeed::produces_audio`]).
     ///
     /// # Errors
     ///
     /// [`WebRtcError::Socket`] / [`WebRtcError::Config`] if the bind fails.
-    pub fn bind(
-        config: crate::config::EndpointConfig,
-        feed: EgressFeed,
-        audio: bool,
-    ) -> Result<Self> {
+    pub fn bind(config: crate::config::EndpointConfig, feed: EgressFeed) -> Result<Self> {
         let endpoint = WebRtcEndpoint::bind(config)?;
-        Ok(Self {
-            endpoint,
-            feed,
-            audio,
-        })
+        Ok(Self { endpoint, feed })
     }
 
     /// The host candidates the publish offer advertises (IPv6-first).
@@ -505,7 +505,8 @@ impl WhipPushClient {
 
         while !stop.load(Ordering::Acquire) {
             // Build a fresh sendonly offer + negotiate with the remote origin.
-            let Ok(offer) = WhipPushOffer::create(&host_candidates, self.audio) else {
+            let Ok(offer) = WhipPushOffer::create(&host_candidates, self.feed.produces_audio())
+            else {
                 tokio::time::sleep(backoff.next_delay()).await;
                 continue;
             };
@@ -621,5 +622,35 @@ mod tests {
         }
         b.reset();
         assert_eq!(b.next_delay(), PushBackoff::MIN_DELAY);
+    }
+
+    struct NoSignal;
+    impl WhipSignaller for NoSignal {
+        fn post_offer(&self, _offer_sdp: &str) -> Result<WhipPushAnswer> {
+            Err(crate::error::WebRtcError::Transport("unused".to_owned()))
+        }
+        fn delete_resource(&self, _resource_url: &str) {}
+    }
+
+    /// Review finding A (#1070): a push lane offers audio only while its
+    /// output's producer really sends it (an output with `mode = program`
+    /// and no return pump sends none), and follows the flag on the next
+    /// connect.
+    #[test]
+    fn the_push_offer_carries_audio_only_while_the_output_produces_it() {
+        let (sink, feed) = crate::egress::egress_feed();
+        let lane = PushLane::new(
+            WhipPushSpec {
+                feed,
+                host_candidates: vec!["[2001:db8::1]:8189".parse().unwrap()],
+                tcp_candidates: Vec::new(),
+            },
+            Box::new(NoSignal),
+        );
+        let sdp = lane.offer().unwrap().sdp;
+        assert!(sdp.contains("m=video") && !sdp.contains("m=audio"), "{sdp}");
+        sink.set_produces_audio(true);
+        let sdp = lane.offer().unwrap().sdp;
+        assert!(sdp.contains("m=audio"), "{sdp}");
     }
 }

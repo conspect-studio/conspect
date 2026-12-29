@@ -22,6 +22,7 @@
 //!   is never joined, so a hung GPU can never wedge the clock thread or
 //!   program teardown.
 
+use multiview_clocksys::SpawnAs as _;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -32,12 +33,20 @@ use crate::error::{Error, Result};
 use crate::key::{KeyKind, KeyMask, TileGroup, TileKey};
 use crate::mask::WipeMask;
 use crate::pipeline::{CanvasColor, Nv12Image, Tile};
-use crate::readback::{GpuHealth, STALL_HOLD, UNCLOCKED_READBACK_DEADLINE};
+use crate::readback::{GpuHealth, MissCause, STALL_HOLD, UNCLOCKED_READBACK_DEADLINE};
 
 /// The longest the clock waits for one GPU frame job (upload + submit +
 /// bounded readback) on a clocked output: 15 ms. The readback inside the job
 /// keeps its own `min(10 ms, period / 2)` deadline from submit (#395).
 pub const MAX_GPU_JOB_WAIT: Duration = Duration::from_millis(15);
+
+/// The scheduler request size a compose worker asks for: the clock waits for this
+/// thread, so it must not queue behind another thread's slice (ADR-0109 §8). As on the
+/// clock thread it takes no more CPU time than before and needs no privilege.
+const WORKER_SLICE: Duration = Duration::from_micros(300);
+
+/// A late frame is logged at most this often.
+const LATE_LOG_EVERY: Duration = Duration::from_secs(1);
 
 /// The whole per-frame compose budget of a compositor whose frame period was
 /// never set (an off-clock caller: a test, a one-shot render): twice the
@@ -354,6 +363,8 @@ struct Slot {
     running: Option<JobTag>,
     /// When the job now running (or queued) was handed over.
     busy_since: Option<Instant>,
+    /// How long the caller waited for that job before it gave up.
+    given_up_after: Option<Duration>,
     seq: u64,
     /// Bumped by [`Worker::invalidate`]: results of older generations are
     /// never adopted.
@@ -457,7 +468,7 @@ impl<C: FrameComposer> Worker<C> {
         }
         std::thread::Builder::new()
             .name(name.to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Clock, move || {
                 // The admission lease lives exactly as long as this thread.
                 let _permit = permit;
                 let built = match std::panic::catch_unwind(AssertUnwindSafe(make)) {
@@ -475,6 +486,11 @@ impl<C: FrameComposer> Worker<C> {
                         drop(slot);
                         thread_shared.job_done.notify_all();
                         let marks = panic_marks.as_deref().and_then(std::sync::OnceLock::get);
+                        // After the build: threads of the driver do not inherit it.
+                        let slice = multiview_clocksys::set_current_thread_slice(
+                            u64::try_from(WORKER_SLICE.as_nanos()).unwrap_or(u64::MAX),
+                        );
+                        tracing::info!(%slice, "compose worker scheduling");
                         worker_loop(&thread_shared, composer, marks.map(Arc::as_ref));
                     }
                     // The spawner gave up waiting: drop it here.
@@ -600,11 +616,14 @@ impl<C: FrameComposer> Worker<C> {
             meta: job.meta.clone(),
         });
         slot.busy_since = Some(Instant::now());
+        slot.given_up_after = None;
         self.shared.job_ready.notify_one();
-        match self.wait_for(slot, seq, due).0 {
-            Some((_, outcome)) => outcome,
-            None => Outcome::TimedOut,
+        let (result, mut slot) = self.wait_for(slot, seq, due);
+        if let Some((_, outcome)) = result {
+            return outcome;
         }
+        slot.given_up_after = Some(wait);
+        Outcome::TimedOut
     }
 
     /// Wait until `due` for the result of job `seq`; `None` on timeout.
@@ -797,6 +816,8 @@ fn worker_loop<C: FrameComposer>(
     composer: Arc<C>,
     panic_marks: Option<&GpuHealth>,
 ) {
+    let mut logged: Option<Instant> = None;
+    let mut not_logged = 0_u64;
     loop {
         let mut slot = shared.lock();
         let (seq, job) = loop {
@@ -815,7 +836,10 @@ fn worker_loop<C: FrameComposer>(
                 .unwrap_or_else(PoisonError::into_inner);
         };
         drop(slot);
+        let started = Instant::now();
         let outcome = guarded(|| job.run(composer.as_ref()));
+        let ran = started.elapsed();
+        let missed_readback = matches!(&outcome, Outcome::Done(Err(Error::GpuDeadline(_))));
         drop(job);
         // A panic out of a GPU call loses the device for good, recorded here
         // on the worker: whether or not the clock still waits for this job.
@@ -826,10 +850,47 @@ fn worker_loop<C: FrameComposer>(
         if let Some(tag) = slot.running.take().filter(|t| t.seq == seq) {
             slot.result = Some((tag, outcome));
         }
-        slot.busy_since = None;
+        let handed_over = slot.busy_since.take();
+        let given_up_after = slot.given_up_after.take();
         drop(slot);
         shared.job_done.notify_all();
+        if missed_readback || given_up_after.is_some() {
+            if logged.is_none_or(|at| at.elapsed() >= LATE_LOG_EVERY) {
+                logged = Some(Instant::now());
+                let start_wait =
+                    handed_over.map_or(Duration::ZERO, |at| started.saturating_duration_since(at));
+                log_late_frame(start_wait, ran, not_logged, panic_marks);
+                not_logged = 0;
+            } else {
+                not_logged = not_logged.saturating_add(1);
+            }
+        }
     }
+}
+
+/// Say where the time of a frame went that came too late. On the worker, once the frame
+/// is done. `start_wait` is the time from the hand-over until this thread had the job: a
+/// long one means that it had to wait for a CPU. `ran` is everything after that: the GPU,
+/// its driver, and any wait for a CPU in between.
+fn log_late_frame(
+    start_wait: Duration,
+    ran: Duration,
+    not_logged: u64,
+    health: Option<&GpuHealth>,
+) {
+    let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    // The CPU fallback has no counts of its own: the fields are left out.
+    let missed = |cause| health.map(|h| h.misses_for(cause));
+    tracing::warn!(
+        start_wait_us = us(start_wait),
+        ran_us = us(ran),
+        not_logged,
+        missed_readback = missed(MissCause::Readback),
+        missed_job_wait = missed(MissCause::JobWait),
+        missed_busy = missed(MissCause::Busy),
+        missed_cpu_fallback = missed(MissCause::CpuFallback),
+        "a composed picture was too late for its tick; the last one is repeated"
+    );
 }
 
 /// A GPU backend composited off the clock thread with a CPU fallback worker
@@ -988,16 +1049,11 @@ impl<G: GpuComposer> OffClockGpu<G> {
         self.health.cpu_fallback_frames()
     }
 
-    fn clock_miss(why: String) -> Error {
+    /// A miss of the clock, counted with its cause. Every [`Error::GpuDeadline`] this
+    /// backend returns comes from here exactly once.
+    fn miss(&self, cause: MissCause, why: String) -> Error {
+        self.health.record_deadline_return(cause);
         Error::GpuDeadline(why)
-    }
-
-    /// Count every [`Error::GpuDeadline`] handed back to the caller.
-    fn counted<T>(&self, result: Result<T>) -> Result<T> {
-        if matches!(result, Err(Error::GpuDeadline(_))) {
-            self.health.record_deadline_return();
-        }
-        result
     }
 
     fn lost(&self, reason: &str) {
@@ -1018,11 +1074,6 @@ impl<G: GpuComposer> OffClockGpu<G> {
     /// engine repeats last-good under the tick), or a request error the CPU
     /// reference would reject too.
     pub fn composite_job(&self, job: &Arc<FrameJob>) -> Result<JobOutput> {
-        let result = self.composite_job_uncounted(job);
-        self.counted(result)
-    }
-
-    fn composite_job_uncounted(&self, job: &Arc<FrameJob>) -> Result<JobOutput> {
         let start = Instant::now();
         let period = self.period();
         let budget = frame_budget(period);
@@ -1044,7 +1095,7 @@ impl<G: GpuComposer> OffClockGpu<G> {
                 Ok(JobOutput::fresh(image))
             }
             Outcome::Adopted(image, _) => Ok(JobOutput::fresh(image)),
-            Outcome::Done(Err(err @ Error::GpuDeadline(_))) => Err(err),
+            Outcome::Done(Err(Error::GpuDeadline(why))) => Err(self.miss(MissCause::Readback, why)),
             Outcome::Done(Err(Error::GpuLost(why))) => {
                 self.lost(&why);
                 self.cpu_frame(job, start, budget, &why)
@@ -1057,20 +1108,26 @@ impl<G: GpuComposer> OffClockGpu<G> {
                 self.cpu_frame(job, start, budget, &err.to_string())
             }
             Outcome::Done(Err(other)) => Err(other),
-            Outcome::TimedOut => Err(Self::clock_miss(format!(
-                "GPU frame not ready within the clock's {} us wait",
-                wait.as_micros()
-            ))),
+            Outcome::TimedOut => Err(self.miss(
+                MissCause::JobWait,
+                format!(
+                    "GPU frame not ready within the clock's {} us wait",
+                    wait.as_micros()
+                ),
+            )),
             Outcome::Busy(held) if held >= STALL_HOLD => self.cpu_frame(
                 job,
                 start,
                 budget,
                 &format!("GPU busy for {} ms", held.as_millis()),
             ),
-            Outcome::Busy(held) => Err(Self::clock_miss(format!(
-                "GPU still busy with an earlier frame after {} ms",
-                held.as_millis()
-            ))),
+            Outcome::Busy(held) => Err(self.miss(
+                MissCause::Busy,
+                format!(
+                    "GPU still busy with an earlier frame after {} ms",
+                    held.as_millis()
+                ),
+            )),
         }
     }
 
@@ -1092,19 +1149,28 @@ impl<G: GpuComposer> OffClockGpu<G> {
             },
             Outcome::Done(Err(err)) => return Err(err),
             Outcome::Panicked(why) => {
-                return Err(Self::clock_miss(format!("CPU fallback panicked: {why}")));
+                return Err(self.miss(
+                    MissCause::CpuFallback,
+                    format!("CPU fallback panicked: {why}"),
+                ));
             }
             Outcome::TimedOut => {
-                return Err(Self::clock_miss(format!(
-                    "CPU fallback not ready within the clock's {} us wait",
-                    remaining.as_micros()
-                )));
+                return Err(self.miss(
+                    MissCause::CpuFallback,
+                    format!(
+                        "CPU fallback not ready within the clock's {} us wait",
+                        remaining.as_micros()
+                    ),
+                ));
             }
             Outcome::Busy(held) => {
-                return Err(Self::clock_miss(format!(
-                    "CPU fallback still busy with an earlier frame after {} ms",
-                    held.as_millis()
-                )));
+                return Err(self.miss(
+                    MissCause::CpuFallback,
+                    format!(
+                        "CPU fallback still busy with an earlier frame after {} ms",
+                        held.as_millis()
+                    ),
+                ));
             }
         };
         let frames = self.health.record_cpu_fallback();
@@ -1138,11 +1204,10 @@ impl<G: GpuComposer> OffClockGpu<G> {
         let job = Arc::new(FrameJob::from_tiles(
             canvas_w, canvas_h, canvas, background, tiles,
         ));
-        let result = self.composite_inline_uncounted(&job);
-        self.counted(result)
+        self.composite_unclocked(&job)
     }
 
-    fn composite_inline_uncounted(&self, job: &Arc<FrameJob>) -> Result<Nv12Image> {
+    fn composite_unclocked(&self, job: &Arc<FrameJob>) -> Result<Nv12Image> {
         let on_cpu = |why: &str| -> Result<Nv12Image> {
             let image = match self.cpu.run(job, UNCLOCKED_FRAME_BUDGET) {
                 Outcome::Done(result) => result?,
@@ -1150,7 +1215,9 @@ impl<G: GpuComposer> OffClockGpu<G> {
                     return Err(Error::GpuRuntime(format!("CPU fallback panicked: {why}")))
                 }
                 Outcome::Adopted(..) | Outcome::TimedOut | Outcome::Busy(_) => {
-                    return Err(Error::GpuDeadline("CPU fallback not ready".to_owned()))
+                    return Err(
+                        self.miss(MissCause::CpuFallback, "CPU fallback not ready".to_owned())
+                    )
                 }
             };
             let frames = self.health.record_cpu_fallback();
@@ -1183,17 +1250,22 @@ impl<G: GpuComposer> OffClockGpu<G> {
                 on_cpu(&why)
             }
             Outcome::Done(Err(err)) if is_gpu_failure(&err) => on_cpu(&err.to_string()),
+            Outcome::Done(Err(Error::GpuDeadline(why))) => Err(self.miss(MissCause::Readback, why)),
             Outcome::Done(Err(other)) => Err(other),
-            Outcome::Adopted(..) | Outcome::TimedOut => Err(Error::GpuDeadline(
+            Outcome::Adopted(..) | Outcome::TimedOut => Err(self.miss(
+                MissCause::JobWait,
                 "GPU frame not ready within the unclocked budget".to_owned(),
             )),
             Outcome::Busy(held) if held >= STALL_HOLD => {
                 on_cpu(&format!("GPU busy for {} ms", held.as_millis()))
             }
-            Outcome::Busy(held) => Err(Error::GpuDeadline(format!(
-                "GPU still busy with an earlier frame after {} ms",
-                held.as_millis()
-            ))),
+            Outcome::Busy(held) => Err(self.miss(
+                MissCause::Busy,
+                format!(
+                    "GPU still busy with an earlier frame after {} ms",
+                    held.as_millis()
+                ),
+            )),
         }
     }
 }
@@ -1310,6 +1382,54 @@ mod tests {
             Duration::from_millis(30)
         );
         assert_eq!(frame_budget(Duration::ZERO), UNCLOCKED_FRAME_BUDGET);
+    }
+
+    /// Misses by cause: readback, whole job, busy worker, CPU fallback.
+    fn causes(backend: &OffClockGpu<crate::readback::SimulatedGpu>) -> [u64; 4] {
+        [
+            MissCause::Readback,
+            MissCause::JobWait,
+            MissCause::Busy,
+            MissCause::CpuFallback,
+        ]
+        .map(|cause| backend.health().misses_for(cause))
+    }
+
+    #[test]
+    fn every_miss_is_counted_once_with_its_cause() {
+        let sim = crate::readback::SimulatedGpu::new(Duration::ZERO);
+        let gpu = crate::readback::SimulatedGpuControl::new(&sim);
+        let backend = OffClockGpu::build(&Arc::new(Admission::new(1)), move || Ok(sim)).unwrap();
+        // No period set: the readback deadline (2 s) is far below the wait for the job
+        // (4 s), so a loaded host cannot turn the one cause into the other.
+        gpu.set_latency(Duration::from_secs(600));
+        assert!(matches!(
+            backend.composite_job(&job()),
+            Err(Error::GpuDeadline(_))
+        ));
+        assert_eq!(causes(&backend), [1, 0, 0, 0]);
+
+        // A submit that does not return: the clock gives up on the whole job, and the
+        // next frame finds the worker busy.
+        let sim = crate::readback::SimulatedGpu::new(Duration::ZERO);
+        let gpu = crate::readback::SimulatedGpuControl::new(&sim);
+        let backend = OffClockGpu::build(&Arc::new(Admission::new(1)), move || Ok(sim)).unwrap();
+        backend.set_frame_period(Duration::from_nanos(33_366_667));
+        gpu.block_submit();
+        let handed_over = Instant::now();
+        assert!(backend.composite_job(&job()).is_err());
+        assert_eq!(causes(&backend), [0, 1, 0, 0]);
+        let second = backend.composite_job(&job());
+        // On a host so slow that the stall hold is over, the frame goes to the CPU.
+        if handed_over.elapsed() < STALL_HOLD {
+            assert!(second.is_err());
+            assert_eq!(causes(&backend), [0, 1, 1, 0]);
+        }
+        assert_eq!(
+            causes(&backend).iter().sum::<u64>(),
+            backend.deadline_misses()
+        );
+        gpu.unblock_submit();
     }
 
     #[test]

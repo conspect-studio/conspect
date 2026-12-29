@@ -224,6 +224,8 @@ impl Routing {
                     audio: None,
                     pending_audio: None,
                     private_audio: false,
+                    audio_outgoing: Vec::new(),
+                    audio_silenced: None,
                 },
             );
             RoutingLive {

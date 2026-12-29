@@ -100,6 +100,28 @@ fn caps_total_and_per_principal() {
     );
 }
 
+/// A claim never ends the linger of an output: only the sweep that finishes
+/// it (deactivate, take back) does.
+#[test]
+fn a_claim_never_loses_an_output_whose_linger_is_over() {
+    let (now, streams) = clocked();
+    let feed = RoutedFeed::Source("s".into());
+    let a = streams.claim("p", "o", "c1", &feed, false).unwrap();
+    streams.mark_moved("c1", &feed, true);
+    streams.remove(&a.id).unwrap();
+    assert_eq!(streams.sweep(), Vec::<Ended>::new(), "linger starts");
+    advance(&now, LINGER);
+    streams.claim("p", "o2", "c2", &feed, false).unwrap();
+    assert_eq!(
+        streams.sweep(),
+        vec![Ended {
+            output: "o".into(),
+            config_id: "c1".into(),
+            moved: vec![feed],
+        }]
+    );
+}
+
 #[test]
 fn first_shared_then_linger_and_end() {
     let (now, streams) = clocked();
@@ -111,7 +133,7 @@ fn first_shared_then_linger_and_end() {
         .claim("q", "o", "c1", &RoutedFeed::Source("s".into()), false)
         .unwrap();
     assert!(!b.first);
-    streams.mark_moved("c1");
+    streams.mark_moved("c1", &RoutedFeed::Source("s".into()), true);
     // Another feed on a used output with expect_free loses.
     assert_eq!(
         streams
@@ -133,7 +155,7 @@ fn first_shared_then_linger_and_end() {
         vec![Ended {
             output: "o".into(),
             config_id: "c1".into(),
-            moved: true
+            moved: vec![RoutedFeed::Source("s".into())],
         }]
     );
     assert_eq!(streams.sizes().1, 0);

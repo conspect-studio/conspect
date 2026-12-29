@@ -135,6 +135,79 @@ impl ProgramAudioSlot {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Whether `other` is this very ring (a clone of the same slot).
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ring, &other.ring)
+    }
+}
+
+/// The run's mix-minus return taps (#1070) for the WHEP fallback: one bounded
+/// drop-oldest [`ProgramAudioSlot`] per distinct exclusion set, and which
+/// configured output reads which. The bake consumer pushes each return's
+/// post-loudnorm block into its slot exactly as it pushes the program into
+/// the program tap; the WHEP provider encodes each slot once (lazily, only
+/// while a peer listens) and gives an `Output(id)` session its output's
+/// return instead of the program. Empty (the default) = no return declared:
+/// nothing is pushed or drained. Cloneable; every clone is the same registry.
+#[derive(Clone, Debug, Default)]
+pub struct ReturnAudioTaps {
+    current: Arc<Mutex<Arc<ReturnTapTable>>>,
+}
+
+#[derive(Debug, Default)]
+struct ReturnTapTable {
+    /// One slot per return, in the run's return order.
+    slots: Vec<ProgramAudioSlot>,
+    /// Configured output id -> index into `slots`.
+    outputs: std::collections::HashMap<String, usize>,
+}
+
+impl ReturnAudioTaps {
+    /// Publish a run's returns: `count` fresh slots, and each output's index.
+    /// Returns the slots in return order (the consumer's push targets). A
+    /// previous run's slots are released; a session already holding one
+    /// simply stops receiving audio.
+    #[must_use]
+    pub fn publish(
+        &self,
+        count: usize,
+        outputs: impl IntoIterator<Item = (String, usize)>,
+    ) -> Vec<ProgramAudioSlot> {
+        let slots: Vec<ProgramAudioSlot> = (0..count).map(|_| ProgramAudioSlot::new()).collect();
+        let table = ReturnTapTable {
+            slots: slots.clone(),
+            outputs: outputs.into_iter().filter(|(_, i)| *i < count).collect(),
+        };
+        if let Ok(mut current) = self.current.lock() {
+            *current = Arc::new(table);
+        }
+        slots
+    }
+
+    fn table(&self) -> Arc<ReturnTapTable> {
+        self.current
+            .lock()
+            .map_or_else(|_| Arc::default(), |table| Arc::clone(&table))
+    }
+
+    /// The return slot output `id` carries, if it declares one.
+    #[must_use]
+    pub fn for_output(&self, id: &str) -> Option<ProgramAudioSlot> {
+        let table = self.table();
+        table
+            .outputs
+            .get(id)
+            .and_then(|&index| table.slots.get(index))
+            .cloned()
+    }
+
+    /// Every current return slot, in return order.
+    #[must_use]
+    pub fn slots(&self) -> Vec<ProgramAudioSlot> {
+        self.table().slots.clone()
+    }
 }
 
 /// Engine-backed [`PreviewProvider`]: encodes the latest program + per-input

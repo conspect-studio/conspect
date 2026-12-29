@@ -19,6 +19,8 @@ import {
   useStopCastSession,
 } from '../api/cast-sessionsQueries';
 import type { CastSession } from '../api/cast-sessionsQueries';
+import { castRefusalSentence, problemReason } from '../api/castStreams';
+import { OperationApiError } from '../api/operations';
 import { feedFromKey } from '../api/outputRouting';
 import { BrowserCastSection } from '../cast/BrowserCastSection';
 import { CastFeedPicker, useFeedOptions } from '../cast/CastFeedPicker';
@@ -332,7 +334,9 @@ function StartView({
         await start.mutateAsync({ address: candidate.address, ...(candidate.receiverId === undefined ? {} : { receiver_id: candidate.receiverId }), name: candidate.name, feed, ...(maintain ? { maintain: true } : {}) });
       } catch (error) {
         retry.push(candidate.key);
-        errors.push(`${candidate.name}: ${error instanceof Error ? error.message : t`Could not start`}`);
+        // The server knows why no cast output is usable (for example its directory).
+        const why = problemReason(error) === 'cast-unavailable' && error instanceof OperationApiError ? error.detail : undefined;
+        errors.push([`${candidate.name}: ${castRefusalSentence(error)}`, ...(why === undefined ? [] : [why])].join(' '));
       }
     }
     setPending(false);

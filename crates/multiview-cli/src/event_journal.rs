@@ -5,6 +5,7 @@
 //! IO happen on the dedicated `multiview-event-journal` thread. Nothing here
 //! feeds a splice boundary, an overlay or automation: the source-event gate
 //! keeps its own trust rules, and these times are labelled predictions.
+use multiview_clocksys::SpawnAs as _;
 use multiview_control::event_journal::{
     dedupe_key, rfc3339_ns, DedupeKey, JournalClockSource, JournalCounters, JournalLimits,
     JournalOrigin, JournalReader, JournalRecord, JournalStore, JournalTiming, JournalTimingClass,
@@ -1045,7 +1046,9 @@ pub fn start(root: PathBuf, limits: JournalLimits) {
     let live = Arc::clone(&worker.live);
     let spawned = std::thread::Builder::new()
         .name("multiview-event-journal".to_owned())
-        .spawn(move || run(worker, &rx));
+        .spawn_as(multiview_clocksys::ThreadClass::Service, move || {
+            run(worker, &rx);
+        });
     if let Err(error) = spawned {
         tracing::warn!(%error, "event journal not started");
         return;

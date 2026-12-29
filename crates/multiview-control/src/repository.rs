@@ -105,6 +105,13 @@ pub trait Repository: Send + Sync + 'static {
     /// [`ControlError::NotFound`] if no layout has that id;
     /// [`ControlError::Repository`] on a backing-store fault.
     fn delete_layout(&self, id: &str) -> ControlResult<()>;
+
+    /// A counter that moves after every committed layout write through this
+    /// store, so a reader can prove a cached copy current without a query.
+    /// `None` (the default): no such proof; a reader must not cache.
+    fn revision(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// An in-memory [`Repository`] backed by a `Mutex<HashMap>`.
@@ -115,6 +122,7 @@ pub trait Repository: Send + Sync + 'static {
 #[derive(Debug, Default)]
 pub struct InMemoryRepository {
     layouts: Mutex<HashMap<String, VersionedLayout>>,
+    revision: std::sync::atomic::AtomicU64,
 }
 
 impl InMemoryRepository {
@@ -126,6 +134,12 @@ impl InMemoryRepository {
 
     /// Lock the inner map, recovering from a poisoned lock (a panic in another
     /// request must not wedge the whole control plane).
+    /// Move [`Repository::revision`] after a committed write.
+    fn bump(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, VersionedLayout>> {
         match self.layouts.lock() {
             Ok(g) => g,
@@ -168,6 +182,7 @@ impl Repository for InMemoryRepository {
             },
         };
         guard.insert(id.to_owned(), versioned.clone());
+        self.bump();
         Ok(versioned)
     }
 
@@ -186,12 +201,14 @@ impl Repository for InMemoryRepository {
             },
         };
         guard.insert(id.to_owned(), next.clone());
+        self.bump();
         Ok(next)
     }
 
     fn delete_layout(&self, id: &str) -> ControlResult<()> {
         let mut guard = self.lock();
         if guard.remove(id).is_some() {
+            self.bump();
             Ok(())
         } else {
             Err(ControlError::NotFound {
@@ -199,5 +216,9 @@ impl Repository for InMemoryRepository {
                 id: id.to_owned(),
             })
         }
+    }
+
+    fn revision(&self) -> Option<u64> {
+        Some(self.revision.load(std::sync::atomic::Ordering::Acquire))
     }
 }

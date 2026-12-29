@@ -153,6 +153,99 @@ pub struct EngineTick {
     pub height: u32,
     /// The state of every source on the canvas at this tick.
     pub sources: Arc<std::collections::HashMap<String, multiview_core::traits::SourceState>>,
+    /// The source pictures recently drawn (#1070 tally): every distinct
+    /// drawn set, so a reader that samples less often than the clock still
+    /// sees a one-frame appearance.
+    pub drawn: Arc<DrawnHistory>,
+    /// The last tick the compositor actually composed (a last-good repeat
+    /// re-emits an older picture under a new `tick` and does not advance it).
+    pub composed_tick: u64,
+}
+
+/// How many drawn-set changes an [`EngineTick`] remembers. A reader that
+/// falls further behind sees a gap and must not trust what it missed.
+pub const DRAWN_HISTORY: usize = 16;
+
+/// The recent drawn sets of the programme canvas: `changes` counts every
+/// change since the run started; `recent` holds the last
+/// [`DRAWN_HISTORY`] sets with their change numbers, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawnHistory {
+    /// Number of drawn-set changes so far (the newest entry's number).
+    pub changes: u64,
+    /// `(change number, set)`, oldest first; the last is the current set.
+    pub recent: std::collections::VecDeque<(u64, Arc<multiview_engine::Drawn>)>,
+}
+
+impl DrawnHistory {
+    /// The current drawn set (empty before the first frame).
+    #[must_use]
+    pub fn current(&self) -> Option<&multiview_engine::Drawn> {
+        self.recent.back().map(|(_, d)| d.as_ref())
+    }
+
+    /// Every set current at some point after change `seen` (exclusive),
+    /// and whether some of them were lost (the reader fell more than
+    /// [`DRAWN_HISTORY`] changes behind).
+    #[must_use]
+    pub fn since(&self, seen: u64) -> (Vec<&multiview_engine::Drawn>, bool) {
+        let oldest = self.recent.front().map_or(self.changes, |(n, _)| *n);
+        let gap = seen.saturating_add(1) < oldest;
+        let sets = self
+            .recent
+            .iter()
+            .filter(|(n, _)| *n > seen)
+            .map(|(_, d)| d.as_ref())
+            .collect();
+        (sets, gap)
+    }
+}
+
+/// Turns each composited frame into the [`EngineTick`] the clock publishes.
+/// Copies the source states and the drawn history only when they changed,
+/// so a steady tick allocates nothing (#769, invariant #1).
+#[derive(Debug, Default)]
+pub struct TickRecorder {
+    sources: Arc<std::collections::HashMap<String, multiview_core::traits::SourceState>>,
+    drawn: Arc<DrawnHistory>,
+    composed_tick: u64,
+}
+
+impl TickRecorder {
+    /// A recorder that has seen no frame.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The tick of `frame`.
+    pub fn record(&mut self, frame: &multiview_engine::CompositedFrame) -> EngineTick {
+        if *self.sources != frame.source_states {
+            self.sources = Arc::new(frame.source_states.clone());
+        }
+        if self.drawn.current() != Some(&frame.drawn) {
+            let mut next = (*self.drawn).clone();
+            next.changes = next.changes.saturating_add(1);
+            next.recent
+                .push_back((next.changes, Arc::new(frame.drawn.clone())));
+            while next.recent.len() > DRAWN_HISTORY {
+                next.recent.pop_front();
+            }
+            self.drawn = Arc::new(next);
+        }
+        if !frame.repeat {
+            self.composed_tick = frame.tick.index;
+        }
+        EngineTick {
+            tick: frame.tick.index,
+            pts_ns: frame.pts().as_nanos(),
+            width: frame.canvas.width(),
+            height: frame.canvas.height(),
+            sources: Arc::clone(&self.sources),
+            drawn: Arc::clone(&self.drawn),
+            composed_tick: self.composed_tick,
+        }
+    }
 }
 
 /// Builds the state document of a tick, on the thread of whoever reads it.
@@ -810,6 +903,12 @@ pub struct AppState {
     pub salvos: Arc<dyn SalvoRepository>,
     /// The resolved-tally mirror (latest-wins, fed from the engine event stream).
     pub tally: Arc<TallyMirror>,
+    /// Per-source contributor tally (#1070), derived off the clock from what
+    /// the engine composites and mixes (`source_tally::run_sampler`).
+    pub source_tally: Arc<crate::source_tally::SourceTallyBoard>,
+    /// The contributor-session check for the tally stream; `None`: only
+    /// control-plane principals may read it.
+    pub contributor_authority: Option<Arc<dyn crate::source_tally::ContributorAuthority>>,
     /// The operator manual-tally-override registry (the control-plane record of
     /// override requests submitted to the engine).
     pub tally_overrides: Arc<OverrideRegistry>,
@@ -842,6 +941,9 @@ pub struct AppState {
     /// API name the claim's grant is read against when mapping to a role. Unused
     /// when [`AppState::jwt`] is `None`.
     pub jwt_api_name: String,
+    /// Browser sign-in for MCP clients (#1072). `None` keeps it off: every
+    /// OAuth path is then 404. Control plane only (invariant #10).
+    pub oauth: Option<Arc<crate::oauth::OAuth>>,
     /// The change audit log: every successful mutation is recorded here
     /// (who/what/when) and queryable read-only over HTTP.
     pub audit: Arc<dyn AuditRepository>,
@@ -931,6 +1033,8 @@ pub struct AppState {
     /// Source demand status and preview leases. `None` on run paths with no
     /// demand manager: every source then reports as running at boot did.
     pub source_demand: Option<crate::source_demand::SharedSourceDemand>,
+    /// Records sources (#95). `None` on run paths that cannot.
+    pub source_recorder: Option<crate::source_recording::SharedSourceRecorder>,
     /// Optional raw marker journal reader; absent until wired by the binary.
     pub event_journal: Option<crate::event_journal::JournalReader>,
     /// Optional operator test-injection adapter (ADR-0183 item 5); absent
@@ -961,6 +1065,9 @@ pub struct AppState {
     /// Isolation-safe (invariant #10): a WHIP publisher is an ingest source that
     /// can never back-pressure the engine.
     pub whip: crate::whip::SharedWhip,
+    /// Backend account grants and engine sessions (Android connect). Disabled by
+    /// default: every `cgr1`/`ces1` bearer is refused `503` until trust is set.
+    pub account_grants: Arc<crate::account_grant::AccountGrants>,
     /// The WHEP **output-viewer** transport seam (ADR-0049 §5.1): a browser
     /// `POST`s an SDP offer to `/api/v1/whep/{output_id}` to play the real encoded
     /// program rendition. The default ([`NoWhepOutput`](crate::whep_output::NoWhepOutput))
@@ -1233,6 +1340,8 @@ impl AppState {
             warnings: Arc::new(InMemoryWarningStore::new()),
             salvos: Arc::new(InMemorySalvoStore::new()),
             tally: Arc::new(TallyMirror::new()),
+            source_tally: Arc::new(crate::source_tally::SourceTallyBoard::new()),
+            contributor_authority: None,
             tally_overrides: Arc::new(OverrideRegistry::new()),
             tally_profiles: Arc::new(InMemoryProfileStore::new()),
             nmos: Arc::new(NmosRegistry::new()),
@@ -1244,6 +1353,7 @@ impl AppState {
             limiters: Arc::new(Limiters::disabled()),
             jwt: None,
             jwt_api_name: "multiview".to_owned(),
+            oauth: None,
             audit: Arc::new(InMemoryAuditLog::new()),
             account_audit: Arc::new(InMemoryAccountAudit::new()),
             pending_actions: Arc::new(InMemoryPendingActions::new()),
@@ -1273,6 +1383,7 @@ impl AppState {
             speech: None,
             source_events: None,
             source_demand: None,
+            source_recorder: None,
             event_journal: None,
             source_event_test_injector: None,
             automation: None,
@@ -1286,6 +1397,7 @@ impl AppState {
             #[cfg(all(feature = "acme", unix))]
             tls: None,
             whip: crate::whip::no_whip(),
+            account_grants: Arc::new(crate::account_grant::AccountGrants::disabled()),
             whep_output: crate::whep_output::no_whep_output(),
             cast_webrtc: std::sync::Arc::new(crate::cast_webrtc::NoCastWebRtc),
             cast_srt: std::sync::Arc::new(crate::cast_srt::NoCastSrt),
@@ -1585,6 +1697,16 @@ impl AppState {
         self
     }
 
+    /// Install the contributor-session check of the source tally stream.
+    #[must_use]
+    pub fn with_contributor_authority(
+        mut self,
+        authority: Arc<dyn crate::source_tally::ContributorAuthority>,
+    ) -> Self {
+        self.contributor_authority = Some(authority);
+        self
+    }
+
     /// Declare which source kinds the running engine can apply live
     /// (ADR-W018): the binary sets this per run path so the
     /// `X-Multiview-Apply` header answers from the engine's real runtime
@@ -1634,6 +1756,16 @@ impl AppState {
         provider: crate::source_events::SharedSourceEvents,
     ) -> Self {
         self.source_events = Some(provider);
+        self
+    }
+
+    /// Attach what records sources.
+    #[must_use]
+    pub fn with_source_recorder(
+        mut self,
+        recorder: crate::source_recording::SharedSourceRecorder,
+    ) -> Self {
+        self.source_recorder = Some(recorder);
         self
     }
 
@@ -1869,6 +2001,16 @@ impl AppState {
         self
     }
 
+    /// Install the account-grant store (Android connect).
+    #[must_use]
+    pub fn with_account_grants(mut self, grants: Arc<crate::account_grant::AccountGrants>) -> Self {
+        // Its sessions are also the source-tally contributor authority.
+        let authority: Arc<dyn crate::source_tally::ContributorAuthority> = grants.clone();
+        self.contributor_authority = Some(authority);
+        self.account_grants = grants;
+        self
+    }
+
     /// Replace the WHIP ingest transport provider (the binary wires a
     /// `multiview-webrtc`-backed one; the default refuses every publish `503`).
     #[must_use]
@@ -1973,6 +2115,15 @@ impl AppState {
         !self.auth_disabled
     }
 
+    /// Turn on browser sign-in for MCP clients (#1072). It is served on the
+    /// front door only, and only with a trusted HTTPS origin and
+    /// authentication enabled.
+    #[must_use]
+    pub fn with_oauth(mut self, oauth: Arc<crate::oauth::OAuth>) -> Self {
+        self.oauth = Some(oauth);
+        self
+    }
+
     /// Replace the audit log (e.g. to share one store with a test or a
     /// persistent backend).
     #[must_use]
@@ -1999,14 +2150,16 @@ impl AppState {
         object_id: &str,
         detail: Option<serde_json::Value>,
     ) {
-        self.audit.record(
-            actor,
-            action,
-            object_kind,
-            object_id,
-            self.ack_now(),
-            detail,
-        );
+        let at = self.ack_now();
+        let record = || {
+            self.audit
+                .record(actor, action, object_kind, object_id, at, detail);
+        };
+        // Here, not at the MCP endpoint: some handlers audit from another task.
+        match self.oauth.as_ref().and_then(|o| o.parent_key_of(actor)) {
+            Some(parent) => crate::audit::for_connected_app(&parent, record),
+            None => record(),
+        }
         // ADR-W024 §3: this is the ONE choke point every successful control-
         // plane mutation passes through, so fire the coalescing Running-changed
         // signal here — the debounced `active.toml` persister waits on it. One
@@ -2470,6 +2623,10 @@ impl AppState {
         let claims = validator
             .validate(token, now_secs)
             .map_err(|_| crate::error::ControlError::Unauthenticated)?;
+        // The grant namespace is not a JWT subject's to claim (#1072).
+        if claims.sub.starts_with(crate::auth::GRANT_KEY_PREFIX) {
+            return Err(crate::error::ControlError::Unauthenticated);
+        }
         // The subject is the audit/authz identity; the NMOS grant for the
         // configured API maps to a role. A token granting no usable access is
         // forbidden (authenticated but unauthorized).

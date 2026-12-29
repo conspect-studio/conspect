@@ -34,39 +34,10 @@
 )]
 #![cfg(feature = "heartbeat")]
 
-use base64::Engine as _;
-use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use multiview_licence::heartbeat::{
-    build_deactivate_request, build_rebind_request, canonical_pop_preimage,
-    pop_deactivate_header_value, pop_rebind_header_value, DeactivateRequest, DeviceChallenge,
-    DeviceIdentity, DeviceSigner, RebindRequest, RebindResponse,
+    build_deactivate_request, build_rebind_request, DeactivateRequest, DeviceChallenge,
+    DeviceIdentity, RebindRequest, RebindResponse,
 };
-
-/// A fixed, deterministic device signer over a known Ed25519 seed (mirrors
-/// `heartbeat_activate.rs`): build a proof AND verify it against the public key.
-struct FixedDeviceSigner {
-    key: SigningKey,
-}
-
-impl FixedDeviceSigner {
-    fn from_seed(seed: [u8; 32]) -> Self {
-        Self {
-            key: SigningKey::from_bytes(&seed),
-        }
-    }
-    fn verifying_key(&self) -> VerifyingKey {
-        self.key.verifying_key()
-    }
-}
-
-impl DeviceSigner for FixedDeviceSigner {
-    fn public_key_raw(&self) -> [u8; 32] {
-        self.key.verifying_key().to_bytes()
-    }
-    fn sign(&self, message: &[u8]) -> [u8; 64] {
-        self.key.sign(message).to_bytes()
-    }
-}
 
 /// The device's OWN established binding id (the seat-consuming, lease-bearing unit
 /// it already holds — rebind/deactivate act on THIS, continuity).
@@ -170,89 +141,6 @@ fn build_deactivate_request_carries_only_binding_and_nonce() {
         "deactivate must NOT carry devicePublicKey (continuity): {json}"
     );
     assert!(json.contains("bindingId") && json.contains("nonce"));
-}
-
-#[test]
-fn the_rebind_pop_proof_binds_the_devices_own_instance_id() {
-    // THE correctness keystone for rebind: the PoP pre-image's `instance_id` must be
-    // the device's OWN durable id (continuity) — NOT the challenge's server-assigned
-    // id (which is for first-contact activate). A proof bound to the wrong id is
-    // pop-invalid against the existing binding.
-    let signer = FixedDeviceSigner::from_seed([42u8; 32]);
-    let htu = "https://api.conspect.studio/v0/organisations/org_test/rebind";
-    let req = build_rebind_request(&bound_identity(), LICENCE_ID, &challenge());
-    let body = serde_json::to_vec(&req).expect("serialize");
-    let iat: i64 = 1_790_000_000;
-
-    let header = pop_rebind_header_value(&signer, htu, &body, DEVICE_INSTANCE_ID, NONCE_HEX, iat)
-        .expect("rebind pop header");
-    let cose_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&header)
-        .expect("standard base64");
-    use coset::{CborSerializable as _, CoseSign1};
-    let sign1 = CoseSign1::from_slice(&cose_bytes).expect("valid COSE_Sign1");
-
-    let expected_own =
-        canonical_pop_preimage("POST", htu, &body, DEVICE_INSTANCE_ID, NONCE_HEX, iat).unwrap();
-    assert_eq!(
-        sign1.payload.as_deref(),
-        Some(expected_own.as_slice()),
-        "the rebind proof must bind the device's OWN instance_id"
-    );
-    let with_challenge_id =
-        canonical_pop_preimage("POST", htu, &body, CHALLENGE_INSTANCE_ID, NONCE_HEX, iat).unwrap();
-    assert_ne!(
-        sign1.payload.as_deref(),
-        Some(with_challenge_id.as_slice()),
-        "the rebind proof must NOT bind the server-assigned challenge instanceId"
-    );
-
-    // The produced COSE_Sign1 verifies against the device PUBLIC key (self-check).
-    let vk = signer.verifying_key();
-    sign1
-        .verify_signature(b"", |sig, tbs| {
-            let signature = ed25519_dalek::Signature::from_slice(sig)
-                .map_err(|e| format!("bad sig bytes: {e}"))?;
-            vk.verify_strict(tbs, &signature)
-                .map_err(|e| format!("verify failed: {e}"))
-        })
-        .expect("the rebind COSE_Sign1 must verify against the device public key");
-}
-
-#[test]
-fn the_deactivate_pop_proof_binds_the_devices_own_instance_id_and_verifies() {
-    let signer = FixedDeviceSigner::from_seed([7u8; 32]);
-    let htu = "https://api.conspect.studio/v0/organisations/org_test/deactivate";
-    let req = build_deactivate_request(DEVICE_BINDING_ID, NONCE_HEX);
-    let body = serde_json::to_vec(&req).expect("serialize");
-    let iat: i64 = 1_790_000_000;
-
-    let header =
-        pop_deactivate_header_value(&signer, htu, &body, DEVICE_INSTANCE_ID, NONCE_HEX, iat)
-            .expect("deactivate pop header");
-    let cose_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&header)
-        .expect("standard base64");
-    use coset::{CborSerializable as _, CoseSign1};
-    let sign1 = CoseSign1::from_slice(&cose_bytes).expect("valid COSE_Sign1");
-
-    let expected_own =
-        canonical_pop_preimage("POST", htu, &body, DEVICE_INSTANCE_ID, NONCE_HEX, iat).unwrap();
-    assert_eq!(
-        sign1.payload.as_deref(),
-        Some(expected_own.as_slice()),
-        "the deactivate proof must bind the device's OWN instance_id"
-    );
-
-    let vk = signer.verifying_key();
-    sign1
-        .verify_signature(b"", |sig, tbs| {
-            let signature = ed25519_dalek::Signature::from_slice(sig)
-                .map_err(|e| format!("bad sig bytes: {e}"))?;
-            vk.verify_strict(tbs, &signature)
-                .map_err(|e| format!("verify failed: {e}"))
-        })
-        .expect("the deactivate COSE_Sign1 must verify against the device public key");
 }
 
 #[test]

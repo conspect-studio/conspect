@@ -105,6 +105,20 @@ msgstr ""
 msgid "{0} · {1} issued {2}"
 msgstr ""
 
+#. placeholder {0}: app.claimed_name
+#. placeholder {1}: app.client_host
+#. placeholder {2}: connectedAt(app)
+#: src/pages/ConnectedAppsSection.tsx
+msgid "{0} ({1}), connected {2}, is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page. If it still fails, ask the person who manages the server."
+msgstr ""
+
+#. placeholder {0}: done.app.claimed_name
+#. placeholder {1}: done.app.client_host
+#. placeholder {2}: connectedAt(done.app)
+#: src/pages/ConnectedAppsSection.tsx
+msgid "{0} ({1}), connected {2}, was disconnected."
+msgstr ""
+
 #. placeholder {0}: rungName(live.rung)
 #: src/cast/TransportLadder.tsx
 msgid "{0} (auto)"
@@ -162,6 +176,11 @@ msgstr ""
 msgid "{0} completed; saved reference remains attached."
 msgstr ""
 
+#. placeholder {0}: announced.label
+#: src/pages/SecretStep.tsx
+msgid "{0} copied."
+msgstr ""
+
 #. placeholder {0}: formatDb(draftDb)
 #: src/pages/AudioPage.tsx
 msgid "{0} dB"
@@ -196,6 +215,11 @@ msgstr ""
 #. placeholder {0}: draft.forecast / 60
 #: src/pages/WindyFillDialog.tsx
 msgid "{0} h total"
+msgstr ""
+
+#. placeholder {0}: dialog.app.claimed_name
+#: src/pages/ConnectedAppsSection.tsx
+msgid "{0} is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page. If it still fails, ask the person who manages the server."
 msgstr ""
 
 #. placeholder {0}: row.id
@@ -259,6 +283,16 @@ msgstr ""
 msgid "{0} today weather"
 msgstr ""
 
+#. placeholder {0}: done.name
+#: src/pages/AddedApps.tsx
+msgid "{0} was removed."
+msgstr ""
+
+#. placeholder {0}: done.name
+#: src/pages/AddedApps.tsx
+msgid "{0} was removed. Its connections have ended."
+msgstr ""
+
 #. placeholder {0}: clip.steps_kept
 #. placeholder {1}: clip.frame_ms
 #. placeholder {2}: clip.end_hold_ms
@@ -270,6 +304,11 @@ msgstr ""
 #. placeholder {1}: preset.height
 #: src/pages/OutputFormatFields.tsx
 msgid "{0}×{1} cover centre"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+#: src/pages/ConnectedAppsSection.tsx
+msgid "{base} ({position} of {total})"
 msgstr ""
 
 #: src/pages/OutputAudioRow.tsx
@@ -349,6 +388,18 @@ msgstr ""
 
 #: src/pages/WindyWeather.tsx
 msgid "{n} min"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "{name} is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page. If it still fails, ask the person who manages the server."
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "{name} was added"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "{name}, added {time}, is blocked for now, but this could not be saved. It may get access back if the server restarts. Try again before you leave this page. If it still fails, ask the person who manages the server."
 msgstr ""
 
 #: src/events/SourceEventsButton.tsx
@@ -624,6 +675,10 @@ msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "● Red — PROGRAM"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "✓ Copied"
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
@@ -1001,6 +1056,10 @@ msgstr ""
 msgid "Accept the Windy terms, then capture and review a preview."
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Access"
+msgstr ""
+
 #: src/pages/LayoutsPage.tsx
 msgid "Accessible editing path: Cells form + Inspector in the editor"
 msgstr ""
@@ -1070,8 +1129,10 @@ msgstr ""
 msgid "Action/graphics safe-area guide lines."
 msgstr ""
 
+#: src/pages/AddedApps.tsx
 #: src/pages/AlarmsPage.tsx
 #: src/pages/approved/SourcesSurface.tsx
+#: src/pages/ConnectedAppsSection.tsx
 #: src/pages/DevicesPage.tsx
 #: src/pages/graphics/DataView.tsx
 #: src/pages/LayoutsPage.tsx
@@ -1154,8 +1215,21 @@ msgstr ""
 msgid "Add a source — opens the New source dialog"
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+#: src/pages/AddedApps.tsx
+msgid "Add an app"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Add an app if it asks for a client ID and client secret, as Home Assistant does."
+msgstr ""
+
 #: src/pages/IptvPage.tsx
 msgid "Add an output or source"
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Add app"
 msgstr ""
 
 #: src/iptv/AddSourceDialog.tsx
@@ -1238,11 +1312,40 @@ msgid "Add to rundown"
 msgstr ""
 
 #: src/iptv/IptvOrgPage.tsx
+#: src/pages/AddedApps.tsx
 msgid "Added"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Added apps"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Added by an administrator"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Adding apps is not available on this server. Ask the person who manages the server."
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Adding the app…"
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Adding…"
 msgstr ""
 
 #: src/cast/DisplaySettingsDialog.tsx
 msgid "Address"
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Address {number}, “{value}”, must use a name, not a number address."
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Address {number}, “{value}”, must use https://. http:// works only for this computer."
 msgstr ""
 
 #: src/pages/docs/DevicesAdoptHelpPage.tsx
@@ -1688,13 +1791,22 @@ msgstr ""
 msgid "API token saved"
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+#: src/pages/ConnectedAppsSection.tsx
+msgid "App"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "App sign-in is not available"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "App web address"
+msgstr ""
+
 #: src/layout/components/CellPropertiesPanel.tsx
 #: src/pages/SettingsPage.tsx
 msgid "Appearance"
-msgstr ""
-
-#: src/pages/SettingsPage.tsx
-msgid "Appearance and language preferences."
 msgstr ""
 
 #: src/pages/SystemPage.tsx
@@ -1753,8 +1865,28 @@ msgstr ""
 msgid "Applying resets this output (about 1 s); Program and other outputs are not affected."
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Approved with key"
+msgstr ""
+
 #: src/pages/approved/BusInspector.tsx
 msgid "Approximate totals since this feed opened, before encoder conversion. Outputs can share a feed. Do not add their counts."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Apps that can sign in to this server. Disconnect or remove any you no longer use or do not recognise. Apps that use a Conspect key directly are not listed here."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Apps that have access now."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Apps that signed in to this server. Apps that use a Conspect key directly are not listed here."
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Apps you gave a client ID and secret. Removing one also ends its connections."
 msgstr ""
 
 #: src/layout/components/GridLayoutEditor.tsx
@@ -1827,6 +1959,10 @@ msgstr ""
 
 #: src/pages/SupportPage.tsx
 msgid "Ask in the community discussions"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Ask the person who manages the server."
 msgstr ""
 
 #: src/pages/DataPage.tsx
@@ -2300,6 +2436,11 @@ msgstr ""
 msgid "Blocked by guard"
 msgstr ""
 
+#: src/pages/AddedApps.tsx
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Blocked for now"
+msgstr ""
+
 #: src/pages/SupportPage.tsx
 msgid "Blocking"
 msgstr ""
@@ -2530,6 +2671,14 @@ msgstr ""
 msgid "cadence unknown"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Calls itself"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Calls itself “<0>{name}</0>”"
+msgstr ""
+
 #: src/pages/AudioPage.tsx
 msgid "Camera 1"
 msgstr ""
@@ -2549,8 +2698,11 @@ msgstr ""
 #: src/iptv/SourceLinks.tsx
 #: src/layout/components/GridLayoutEditor.tsx
 #: src/layout/components/LayoutEditor.tsx
+#: src/pages/AddAppDialog.tsx
+#: src/pages/AddedApps.tsx
 #: src/pages/approved/PatchMatrix.tsx
 #: src/pages/CastPage.tsx
+#: src/pages/ConnectedAppsSection.tsx
 #: src/pages/DeviceDetailPage.tsx
 #: src/pages/FillRefreshStatus.tsx
 #: src/pages/graphics/DataView.tsx
@@ -3189,6 +3341,14 @@ msgstr ""
 msgid "Choose light, dark, or follow the system."
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "Choose Model Context Protocol Client."
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "Choose View only unless Home Assistant must change what is on air."
+msgstr ""
+
 #: src/cast/ActiveCastCard.tsx
 msgid "Choosing a device…"
 msgstr ""
@@ -3447,6 +3607,11 @@ msgstr ""
 
 #: src/iptv/BulkAddDialog.tsx
 #: src/iptv/SourceLinks.tsx
+#: src/pages/AddAppDialog.tsx
+#: src/pages/AddedApps.tsx
+#: src/pages/ConnectedAppsSection.tsx
+#: src/pages/connectedAppsShared.tsx
+#: src/pages/SecretStep.tsx
 msgid "Close"
 msgstr ""
 
@@ -3456,6 +3621,10 @@ msgstr ""
 
 #: src/pages/VtMonitor.tsx
 msgid "Close preview"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "Close without copying the client secret?"
 msgstr ""
 
 #: src/iptv/Badges.tsx
@@ -3770,12 +3939,18 @@ msgstr ""
 #: src/app/AppLayout.tsx
 #: src/components/ConnectionStatus.tsx
 #: src/iptv/NetworkDialog.tsx
+#: src/pages/AddedApps.tsx
+#: src/pages/ConnectedAppsSection.tsx
 msgid "Connected"
 msgstr ""
 
 #. placeholder {0}: link.clients
 #: src/pages/OutputsPage.tsx
 msgid "Connected ({0})"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Connected apps"
 msgstr ""
 
 #: src/app/AppLayout.tsx
@@ -3800,6 +3975,10 @@ msgstr ""
 msgid "Connection timed out. The network cause is unknown."
 msgstr ""
 
+#: src/pages/AddedApps.tsx
+msgid "Connections"
+msgstr ""
+
 #: src/pages/LayoutsPage.tsx
 msgid "Connections changed. Review the affected consumers before applying again."
 msgstr ""
@@ -3812,12 +3991,20 @@ msgstr ""
 msgid "Conspect"
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "Conspect cannot use these addresses. Give up to 8 different addresses that start with https:// and a name, or http:// for this computer."
+msgstr ""
+
 #: src/pages/docs/concepts/CodecsPage.tsx
 msgid "Conspect composites the canvas <0>once</0> per tick, encodes it <1>once per rendition</1>, and fans the same encoded packets out to every output that wants that rendition. Writing the wall to HLS while pushing it to an RTMP and an SRT destination at the same codec, resolution, and bitrate costs one encode — not three. A second encode is created only when an output genuinely needs a different codec, resolution, or bitrate."
 msgstr ""
 
 #: src/components/broadcast/BroadcastShell.tsx
 msgid "CONSPECT Control — Desk"
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Conspect could not confirm that the app was added. Close this and check Added apps. If it is there, remove it, then add it again. If it is not there, add it again."
 msgstr ""
 
 #: src/pages/DevicesPage.tsx
@@ -3930,8 +4117,13 @@ msgid "Converted to free-form (not yet saved). Save to keep the absolute placeme
 msgstr ""
 
 #: src/cast/StatsForNerds.tsx
+#: src/pages/SecretStep.tsx
 #: src/resources/FormControls.tsx
 msgid "Copied"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "Copied {label}"
 msgstr ""
 
 #: src/pages/IptvPage.tsx
@@ -3954,11 +4146,16 @@ msgstr ""
 msgid "Copies avoided"
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "Copy"
+msgstr ""
+
 #. placeholder {0}: row.label
 #: src/pages/IptvPage.tsx
 msgid "Copy {0}"
 msgstr ""
 
+#: src/pages/SecretStep.tsx
 #: src/resources/FormControls.tsx
 msgid "Copy {label}"
 msgstr ""
@@ -4024,6 +4221,10 @@ msgstr ""
 msgid "Could not acknowledge alarm"
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "Could not add the app. Try again."
+msgstr ""
+
 #: src/pages/LayoutsPage.tsx
 msgid "Could not apply layout"
 msgstr ""
@@ -4080,6 +4281,10 @@ msgstr ""
 msgid "Could not copy diagnostics. Select the safe technical details and copy them manually."
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "Could not copy the {label}. It is selected: copy it now."
+msgstr ""
+
 #: src/pages/OutputsPage.tsx
 #: src/resources/CrudPage.tsx
 msgid "Could not create"
@@ -4122,6 +4327,18 @@ msgstr ""
 msgid "Could not delete the item"
 msgstr ""
 
+#. placeholder {0}: app.claimed_name
+#. placeholder {1}: app.client_host
+#. placeholder {2}: connectedAt(app)
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Could not disconnect {0} ({1}), connected {2}. It may still have access. Try again. If it still fails, ask the person who manages the server."
+msgstr ""
+
+#. placeholder {0}: dialog.app.claimed_name
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Could not disconnect. {0} may still have access. Try again. If it still fails, ask the person who manages the server."
+msgstr ""
+
 #: src/resources/FormControls.tsx
 msgid "Could not export configuration"
 msgstr ""
@@ -4136,6 +4353,10 @@ msgstr ""
 
 #: src/pages/LicencePage.tsx
 msgid "Could not install the lease"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Could not load added apps"
 msgstr ""
 
 #: src/pages/AlarmsPage.tsx
@@ -4198,6 +4419,10 @@ msgstr ""
 
 #: src/pages/SalvosPage.tsx
 msgid "Could not load salvos:"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Could not load signed-in apps"
 msgstr ""
 
 #: src/pages/SourcesPage.tsx
@@ -4311,6 +4536,10 @@ msgstr ""
 msgid "Could not reach the control plane. Is it running?"
 msgstr ""
 
+#: src/api/castStreams.ts
+msgid "Could not reach the server. Check the connection and try again."
+msgstr ""
+
 #: src/pages/WindyRecording.tsx
 msgid "Could not read recording details."
 msgstr ""
@@ -4321,6 +4550,14 @@ msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Could not reboot"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Could not remove {name}, added {time}. It may still have access. Try again. If it still fails, ask the person who manages the server."
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Could not remove {name}. It may still have access. Try again. If it still fails, ask the person who manages the server."
 msgstr ""
 
 #: src/pages/IptvPage.tsx
@@ -4383,10 +4620,6 @@ msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Could not show the test pattern"
-msgstr ""
-
-#: src/pages/CastPage.tsx
-msgid "Could not start"
 msgstr ""
 
 #: src/pages/DevicesPage.tsx
@@ -5216,6 +5449,22 @@ msgstr ""
 msgid "Discard the source wall-clock"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnect"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnect {name} from {host}, key {key}, connected {time}"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnect {name}, key {key}, connected {time}"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnect this app?"
+msgstr ""
+
 #: src/app/AppLayout.tsx
 #: src/components/ConnectionStatus.tsx
 #: src/pages/approved/PatchMatrix.tsx
@@ -5224,6 +5473,23 @@ msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Disconnected: takes are disabled until the connection is back"
+msgstr ""
+
+#. placeholder {0}: dialog.app.claimed_name
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnecting {0}…"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnecting {name} from {host}, key {key}, connected {time}"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnecting {name}, key {key}, connected {time}"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Disconnecting…"
 msgstr ""
 
 #: src/devices/DeviceStateBadge.tsx
@@ -5322,6 +5588,10 @@ msgstr ""
 msgid "Displays · {0, plural, one {# selected} other {# selected}}"
 msgstr ""
 
+#: src/api/castStreams.ts
+msgid "Displays cannot reach this engine: it has no public https address for casts. Set cast_media_base in the control settings and restart the engine."
+msgstr ""
+
 #: src/pages/CastPage.tsx
 msgid "Displays on the network"
 msgstr ""
@@ -5355,6 +5625,10 @@ msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "does not fit"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "Done"
 msgstr ""
 
 #: src/events/JournalPanel.tsx
@@ -5916,12 +6190,20 @@ msgstr ""
 msgid "Enter a local date and time as YYYY-MM-DDTHH:MM:SS, e.g. 2026-07-01T09:00:00."
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "Enter a name."
+msgstr ""
+
 #: src/resources/FormControls.tsx
 msgid "Enter a number (decibels may be negative, e.g. -3)."
 msgstr ""
 
 #: src/resources/FormControls.tsx
 msgid "Enter a number (decimals allowed, e.g. -23.5)."
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Enter a return address."
 msgstr ""
 
 #: src/layout/components/AreaMatrixEditor.tsx
@@ -5949,6 +6231,10 @@ msgstr ""
 msgid "Enter a whole number."
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "Enter an address that starts with https:// and uses a name, not a number. If yours does not, turn on My Home Assistant and use the link above."
+msgstr ""
+
 #: src/auth/LoginPage.tsx
 msgid "Enter an API key."
 msgstr ""
@@ -5957,8 +6243,16 @@ msgstr ""
 msgid "Enter an exact rational rate like 60000/1001, or a whole number like 50 — never a decimal."
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "Enter the Conspect server address. Conspect could not show it here. Ask the person who manages the server."
+msgstr ""
+
 #: src/pages/CastPage.tsx
 msgid "Enter the display’s address"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "Enter this server address."
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -6744,6 +7038,14 @@ msgstr ""
 msgid "Glossary: PTP"
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "Go back"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Go to signed-in apps"
+msgstr ""
+
 #: src/pages/WelcomePage.tsx
 msgid "Go to the dashboard"
 msgstr ""
@@ -6941,6 +7243,10 @@ msgstr ""
 msgid "Have an online neighbour relay the exchange over the local mesh — no file to carry (see the Mesh screen)."
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "Have your Conspect key ready."
+msgstr ""
+
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/ColorPage.tsx
 msgid "HDR"
@@ -7118,6 +7424,10 @@ msgstr ""
 msgid "Hold on VT: {0} s"
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "Home Assistant address"
+msgstr ""
+
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Horizontal wipe"
 msgstr ""
@@ -7275,6 +7585,14 @@ msgstr ""
 msgid "IEEE 1588 — distributing time over Ethernet from a grandmaster clock so every device agrees on \"now\" to about a microsecond. Under the SMPTE ST 2059 broadcast profile, frame boundaries are computable from the time itself, making PTP the IP facility's replacement for both genlock and timecode distribution."
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "If Home Assistant offers saved credentials, do not use an old one. Choose “Set up new credentials”."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "If the app asks for a client ID, use Add an app first."
+msgstr ""
+
 #: src/pages/MeshPage.tsx
 msgid "If this machine is isolated — no internet path and no relaying neighbour — you can still license it offline:"
 msgstr ""
@@ -7325,6 +7643,10 @@ msgstr ""
 #: src/components/broadcast/library/TranscriptRangeEditor.tsx
 #: src/pages/AudioPage.tsx
 msgid "IN"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "In “Add application credentials”, paste the name, OAuth client ID and OAuth client secret. Do not enter a Conspect key or “admin” in Home Assistant."
 msgstr ""
 
 #: src/components/broadcast/library/Chips.tsx
@@ -7617,12 +7939,24 @@ msgstr ""
 msgid "Issued"
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "It loses access now. To use it again, connect from the app."
+msgstr ""
+
 #: src/pages/approved/ShowPage.tsx
 msgid "Item"
 msgstr ""
 
 #: src/pages/graphics/LibraryView.tsx
 msgid "Item id"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Its client ID and secret stop working. To use it again, add it again."
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Its connections end now, and its client ID and secret stop working. To use it again, add it again."
 msgstr ""
 
 #: src/pages/LayoutEditorPage.tsx
@@ -7657,6 +7991,10 @@ msgstr ""
 
 #: src/cast/DisplaySettingsDialog.tsx
 msgid "Keep this display"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "Keep this open until the app is connected. The client secret is not shown again. If you lose it, remove this app and add it again."
 msgstr ""
 
 #: src/pages/CastPage.tsx
@@ -7873,6 +8211,10 @@ msgstr ""
 
 #: src/cast/StatsForNerds.tsx
 msgid "Last TV report"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Last used"
 msgstr ""
 
 #: src/docs/registry.ts
@@ -8355,6 +8697,10 @@ msgstr ""
 msgid "Loading"
 msgstr ""
 
+#: src/pages/AddedApps.tsx
+msgid "Loading added apps…"
+msgstr ""
+
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Loading alarm summary"
 msgstr ""
@@ -8386,6 +8732,10 @@ msgstr ""
 
 #: src/pages/CapabilitiesPage.tsx
 msgid "Loading capabilities…"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Loading connected apps…"
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -9256,9 +9606,20 @@ msgstr ""
 msgid "MUTED"
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "My Home Assistant link (usual)"
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "My own address"
+msgstr ""
+
 #: src/components/broadcast/library/MetadataInspector.tsx
 #: src/events/JournalPanel.tsx
+#: src/pages/AddAppDialog.tsx
+#: src/pages/AddedApps.tsx
 #: src/pages/approved/MediaSurface.tsx
+#: src/pages/ConnectedAppsSection.tsx
 #: src/pages/DeviceDetailPage.tsx
 #: src/pages/DevicesPage.tsx
 #: src/pages/graphics/LibraryView.tsx
@@ -9270,6 +9631,7 @@ msgstr ""
 #: src/pages/OverlaysPage.tsx
 #: src/pages/ProbesPage.tsx
 #: src/pages/SalvosPage.tsx
+#: src/pages/SecretStep.tsx
 #: src/pages/SourcesPage.tsx
 #: src/pages/SyncGroupsPage.tsx
 #: src/pages/TallyPage.tsx
@@ -9482,6 +9844,10 @@ msgstr ""
 msgid "Next transition"
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "Next, in {target}"
+msgstr ""
+
 #: src/cast/StatsForNerds.tsx
 msgid "no"
 msgstr ""
@@ -9526,6 +9892,14 @@ msgstr ""
 
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "No analysis for this mode — no analysis service supplied it."
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "No apps added"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "No apps have signed in"
 msgstr ""
 
 #: src/pages/MediaPlayersPage.tsx
@@ -10126,12 +10500,20 @@ msgstr ""
 msgid "Not casting"
 msgstr ""
 
+#: src/pages/AddedApps.tsx
+msgid "Not connected"
+msgstr ""
+
 #: src/iptv/BulkAddDialog.tsx
 msgid "Not created"
 msgstr ""
 
 #: src/pages/OutputsPage.tsx
 msgid "not currently declared"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Not disconnected"
 msgstr ""
 
 #: src/pages/OutputsPage.tsx
@@ -10180,12 +10562,21 @@ msgstr ""
 msgid "Not referenced by any slot"
 msgstr ""
 
+#: src/pages/AddedApps.tsx
+msgid "Not removed"
+msgstr ""
+
 #: src/cast/TransportLadder.tsx
 msgid "Not reported yet"
 msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Not routed"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Not saved"
 msgstr ""
 
 #: src/pages/AudioPage.tsx
@@ -10218,6 +10609,10 @@ msgstr ""
 
 #: src/pages/SettingsPage.tsx
 msgid "Not tested yet"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Not used yet"
 msgstr ""
 
 #: src/pages/SettingsPage.tsx
@@ -10307,6 +10702,14 @@ msgstr ""
 #: src/pages/docs/ContainerPage.tsx
 #: src/pages/SystemPage.tsx
 msgid "NVIDIA"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "OAuth client ID"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "OAuth client secret"
 msgstr ""
 
 #: src/pages/AuditPage.tsx
@@ -10514,8 +10917,16 @@ msgstr ""
 msgid "Only admins can enroll or forget speakers. Use a clean recording of one consenting speaker. Enrolling sends the audio to this server to create a voice profile. Matches are estimates, not proof of identity."
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Only an administrator can see or disconnect connected apps."
+msgstr ""
+
 #: src/pages/SettingsPage.tsx
 msgid "Only an administrator can view or change the Windy account."
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Only an administrator with a Conspect key can add or remove apps."
 msgstr ""
 
 #: src/pages/SourcesPage.tsx
@@ -10583,6 +10994,10 @@ msgstr ""
 msgid "Open preview of input {0}"
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "Open Settings, then Devices & services. Select Add integration."
+msgstr ""
+
 #: src/pages/docs/ApiPage.tsx
 msgid "Open the API playground"
 msgstr ""
@@ -10609,6 +11024,10 @@ msgstr ""
 
 #: src/preview/SourcePreviewButton.tsx
 msgid "Opening this preview starts the source if it was idle; closing it lets the source stop again. WebRTC is used only when the server supports it. Source previews are video-only."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Operate"
 msgstr ""
 
 #. placeholder {0}: pendingOperation.operationId
@@ -10702,6 +11121,10 @@ msgstr ""
 
 #: src/pages/SystemPage.tsx
 msgid "Other"
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Other app"
 msgstr ""
 
 #: src/pages/SystemPage.tsx
@@ -10882,6 +11305,10 @@ msgstr ""
 
 #: src/pages/SettingsPage.tsx
 msgid "Paste the control-plane bearer token. Set it from the MULTIVIEW_CONTROL_TOKEN environment variable, or copy the bootstrap token the server logs once at startup. Stored in this browser only and sent as a Bearer token to the same-origin API."
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "Paste the OAuth client ID and OAuth client secret. Do not enter a Conspect key or “admin” in the app."
 msgstr ""
 
 #: src/resources/FormControls.tsx
@@ -11331,6 +11758,10 @@ msgstr ""
 
 #: src/vision/Inspector.tsx
 msgid "Predictions can be wrong. Check attributes and labels against the frozen picture."
+msgstr ""
+
+#: src/pages/SettingsPage.tsx
+msgid "Preferences and connected apps."
 msgstr ""
 
 #: src/pages/WindyRecording.tsx
@@ -12260,6 +12691,7 @@ msgstr ""
 
 #: src/layout/components/CellsForm.tsx
 #: src/layout/components/GridLayoutEditor.tsx
+#: src/pages/AddedApps.tsx
 #: src/pages/CastPage.tsx
 #: src/pages/OutputFormatFields.tsx
 #: src/pages/SettingsPage.tsx
@@ -12275,6 +12707,10 @@ msgstr ""
 #. placeholder {0}: nameOf(id)
 #: src/pages/graphics/PlayoutView.tsx
 msgid "Remove {0} from the rundown"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Remove {name}, added {time}"
 msgstr ""
 
 #: src/pages/CastPage.tsx
@@ -12315,6 +12751,10 @@ msgstr ""
 msgid "Remove subtitle slot {0}"
 msgstr ""
 
+#: src/pages/AddedApps.tsx
+msgid "Remove this app?"
+msgstr ""
+
 #: src/cast/DisplayList.tsx
 msgid "Remove: {name}"
 msgstr ""
@@ -12346,6 +12786,18 @@ msgstr ""
 
 #: src/pages/SourcesPage.tsx
 msgid "Removed. The running engine drops the source immediately (the response header confirms) — tiles bound to it show the no-signal slate until re-routed."
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Removing {name}, added {time}"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Removing {name}…"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Removing…"
 msgstr ""
 
 #: src/layout/components/GridLayoutEditor.tsx
@@ -12689,6 +13141,10 @@ msgstr ""
 msgid "Retry window expired. Verify the output before planning another return."
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "Return addresses"
+msgstr ""
+
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Return not applied. The router rejected it or the lease ended before acceptance."
 msgstr ""
@@ -12699,6 +13155,15 @@ msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Return unavailable. Check that the wall is exclusive, the cell is empty and both outputs are settled."
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Returns to"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "Returns to <0/>"
 msgstr ""
 
 #: src/resources/FormControls.tsx
@@ -13612,6 +14077,10 @@ msgstr ""
 msgid "Serve the playlist and guide"
 msgstr ""
 
+#: src/pages/SecretStep.tsx
+msgid "Server address"
+msgstr ""
+
 #: src/vision/FastMonitor.tsx
 msgid "Server monitor active"
 msgstr ""
@@ -13825,6 +14294,10 @@ msgstr ""
 
 #: src/pages/approved/SourcesSurface.tsx
 msgid "Signal unknown"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Signed-in apps"
 msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
@@ -14273,6 +14746,7 @@ msgid "Stats for nerds"
 msgstr ""
 
 #: src/components/routing/SubtitlePatchPanel.tsx
+#: src/pages/AddedApps.tsx
 #: src/pages/DataPage.tsx
 #: src/pages/graphics/DataView.tsx
 #: src/pages/MeshPage.tsx
@@ -15136,6 +15610,10 @@ msgstr ""
 msgid "The achieved tier shown on devices and groups comes from measurements (and is absent until one exists). Program output timing is never paced by any device: sync alignment is applied at the presentation edge. This separation is designed to protect program timing from failed or drifting members."
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "The address you open Home Assistant with, such as https://ha.example.com"
+msgstr ""
+
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "The amount of data a stream uses per second, usually in megabits per second (Mb/s). For a given codec, more bitrate means better picture quality and more bandwidth used. Encoders trade bitrate against quality and resolution; a multiview canvas is typically encoded at one fixed bitrate per rendition."
 msgstr ""
@@ -15146,6 +15624,10 @@ msgstr ""
 
 #: src/pages/OutputsPage.tsx
 msgid "The API exposes no per-output restart readback."
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "the app"
 msgstr ""
 
 #: src/pages/MediaPlayersPage.tsx
@@ -15182,6 +15664,10 @@ msgstr ""
 
 #: src/cast/castDisplays.ts
 msgid "The cast ended because its stream expired."
+msgstr ""
+
+#: src/api/castStreams.ts
+msgid "The cast output changed to another feed while the cast was starting. Try again."
 msgstr ""
 
 #: src/cast/castLoad.ts
@@ -15506,6 +15992,11 @@ msgstr ""
 msgid "The lease is long past contact, so starting a new engine instance is blocked; any running program stays on air."
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+#: src/pages/AddedApps.tsx
+msgid "The list is full: 64 of 64 apps. Remove one to add another."
+msgstr ""
+
 #: src/docs/registry.ts
 msgid "The LIVE / STALE / RECONNECTING / NO SIGNAL ladder, last-good frames, and the continuous-output design objective."
 msgstr ""
@@ -15752,6 +16243,10 @@ msgstr ""
 msgid "The source has been quiet long enough that the engine is actively re-establishing it. The tile still shows the last good frame, now with a reconnect indicator, so an operator can tell a frozen feed from a live one."
 msgstr ""
 
+#: src/api/castStreams.ts
+msgid "The source has no picture yet. Try again in a few seconds."
+msgstr ""
+
 #: src/iptv/SourceLinks.tsx
 msgid "The source keeps its URL and settings but stops following upstream changes."
 msgstr ""
@@ -15966,6 +16461,14 @@ msgstr ""
 
 #: src/resources/FormControls.tsx
 msgid "This device is already a member of the group."
+msgstr ""
+
+#: src/api/castStreams.ts
+msgid "This display plays 1280x720 at most, and every cast output of that size is in use. Stop the cast on it and try again."
+msgstr ""
+
+#: src/api/castStreams.ts
+msgid "This display plays 1280x720 at most, and there is no usable cast output of that size. Add one and try again."
 msgstr ""
 
 #: src/pages/SyncGroupsPage.tsx
@@ -16293,6 +16796,14 @@ msgstr ""
 msgid "To"
 msgstr ""
 
+#: src/pages/AddedApps.tsx
+msgid "To connect Home Assistant again later: in Home Assistant, open Model Context Protocol Client and delete the entry for this server and its old application credential. Then add the app again here."
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "To connect one, add this address in the app:"
+msgstr ""
+
 #: src/pages/OutputsPage.tsx
 msgid "To let callers pull the program, use srt://[::]:7001?mode=listener: one socket serves up to 16 IPv6 and IPv4 callers. 0.0.0.0 is IPv4 only."
 msgstr ""
@@ -16517,8 +17028,16 @@ msgstr ""
 msgid "Try a broader phrase or select All dates."
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+#: src/pages/AddedApps.tsx
 #: src/pages/CastPage.tsx
+#: src/pages/ConnectedAppsSection.tsx
 msgid "Try again"
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+#: src/pages/ConnectedAppsSection.tsx
+msgid "Try again. If it still fails, check the server."
 msgstr ""
 
 #: src/pages/CastPage.tsx
@@ -16643,6 +17162,7 @@ msgstr ""
 #: src/components/broadcast/library/MetadataInspector.tsx
 #: src/components/broadcast/ProducerStatus.tsx
 #: src/components/broadcast/ProductionDesk.tsx
+#: src/pages/AddedApps.tsx
 #: src/pages/approved/RoutingSurface.tsx
 #: src/pages/approved/SourcesSurface.tsx
 #: src/pages/OutputFeedRow.tsx
@@ -16788,6 +17308,10 @@ msgstr ""
 msgid "unverified — supply the URL yourself"
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "Up to 8, one per line, exactly as the app gives them. Use https://, or http:// for an app on your own computer."
+msgstr ""
+
 #: src/events/SourceEventsButton.tsx
 msgid "Upcoming"
 msgstr ""
@@ -16876,12 +17400,20 @@ msgstr ""
 msgid "Use a name of 1–64 UTF-8 bytes without control characters."
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "Use a name of at most 80 visible characters."
+msgstr ""
+
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Use a positive whole delay and allow at least two more ticks for duration, up to 9000."
 msgstr ""
 
 #: src/pages/LayoutsPage.tsx
 msgid "Use a whole number from 1 to 65535, or clear the field."
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Use at most 8 addresses."
 msgstr ""
 
 #: src/devices/FromDevice.tsx
@@ -16902,6 +17434,14 @@ msgstr ""
 
 #: src/pages/SourcesPage.tsx
 msgid "Use the source wall-clock when trusted"
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Use this only if My Home Assistant is turned off. It must start with https:// and use a name, not a number address."
+msgstr ""
+
+#: src/pages/AddAppDialog.tsx
+msgid "Use this unless My Home Assistant is turned off."
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -17044,6 +17584,10 @@ msgstr ""
 
 #: src/pages/WelcomePage.tsx
 msgid "View licence details"
+msgstr ""
+
+#: src/pages/ConnectedAppsSection.tsx
+msgid "View only"
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
@@ -17483,6 +18027,10 @@ msgstr ""
 msgid "WHEP play endpoint"
 msgstr ""
 
+#: src/pages/AddAppDialog.tsx
+msgid "Where Home Assistant returns after sign-in"
+msgstr ""
+
 #: src/iptv/Controls.tsx
 msgid "Where is it happening?"
 msgstr ""
@@ -17694,6 +18242,14 @@ msgstr ""
 msgid "You can also run the binary directly against a config file with <0>multiview run path/to/multiview.toml</0>. See the sections below for the container, compose, config, and API details."
 msgstr ""
 
+#: src/pages/ConnectedAppsSection.tsx
+msgid "You can close this. Disconnecting will continue."
+msgstr ""
+
+#: src/pages/AddedApps.tsx
+msgid "You can close this. Removing will continue."
+msgstr ""
+
 #: src/events/SourceEventsButton.tsx
 msgid "You do not have permission to read this source's events."
 msgstr ""
@@ -17716,6 +18272,10 @@ msgstr ""
 
 #: src/pages/WelcomePage.tsx
 msgid "You're set"
+msgstr ""
+
+#: src/pages/SecretStep.tsx
+msgid "Your browser opens a Conspect page. Paste your Conspect key there, and only there. Then choose what {target} can do."
 msgstr ""
 
 #: src/cast/DisplayList.tsx
