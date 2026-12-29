@@ -80,6 +80,16 @@ internal object LiveConnection {
     fun chain(): studio.conspect.cast.tv.live.account.ChainAge.Status? = account?.chain()
     /** Hooks of the running rig, so a sign-in completed on any screen reaches its supervisor. */
     @Volatile internal var onSignedIn: (() -> Unit)? = null
+    @Volatile private var connectedFactory: ((Context, LiveIntent, () -> Unit) -> MediaRig)? = null
+
+    /** Resolve the destination for a new broadcast without displacing an existing, running broadcast's rig. */
+    fun installForStart(engineId: String, objectId: String): Boolean {
+        val active = LiveService.activeRig
+        if (LiveService.activeBroadcast) return LiveService.rigFactory != null
+        val current = LiveService.rigFactory
+        if (current != null && current !== connectedFactory) return true // deliberate lab/test factory
+        return installFor(engineId, objectId)
+    }
 
     /** The person signed in again (interactive sign-in finished): renew and resume what was held, no tap. */
     fun signedIn() { onSignedIn?.invoke() }
@@ -88,7 +98,9 @@ internal object LiveConnection {
     fun installFor(engineId: String, objectId: String): Boolean {
         val c = current ?: return false
         if (c.engine.engineId != engineId || c.publish.id != objectId || c.engineBaseUrl == null) return false
-        LiveService.rigFactory = ConnectedRig.factory(LiveDestination.of(c))
+        val factory = ConnectedRig.factory(LiveDestination.of(c))
+        connectedFactory = factory
+        LiveService.rigFactory = factory
         return true
     }
 }

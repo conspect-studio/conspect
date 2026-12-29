@@ -59,6 +59,8 @@ class LiveService : Service() {
         /** "You left the app" waits this long, so a rotation or a lab move never raises it. */
         const val LEFT_ALERT_DELAY_MS = 2_000L
         @Volatile internal var rigFactory: ((Context, LiveIntent, onChanged: () -> Unit) -> MediaRig)? = null
+        @Volatile internal var activeRig: MediaRig? = null
+        @Volatile internal var activeBroadcast = false
 
         /** Called from the app's start: a persisted intent means the last process died while live. */
         internal fun checkInterrupted(context: Context, by: String = "app-start", exitKnown: ExitKind? = null) {
@@ -286,6 +288,7 @@ class LiveService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeRig === rig) { activeRig = null; activeBroadcast = false }
         runCatching { getSystemService(android.hardware.display.DisplayManager::class.java)?.unregisterDisplayListener(displays) }
         // Destroyed while live only when the system kills us; the persisted intent stays for "tap to resume".
         watch(false)
@@ -428,10 +431,17 @@ class LiveService : Service() {
                 store.save(fx.intent.copy(sent = fx.intent.sent || (everSent && fx.intent.startedAtMs == startedWallMs))); watch(true)
             }
             // Cleared first, then unbound: the watchdog sees no intent and stays silent.
-            LiveEffect.ClearIntent -> { store.clear(); watch(false) }
+            LiveEffect.ClearIntent -> {
+                activeBroadcast = false
+                activeRig = null
+                rig = null
+                store.clear(); watch(false)
+            }
             is LiveEffect.StartMedia -> {
                 everSent = false; startedWallMs = fx.intent.startedAtMs
+                activeBroadcast = true
                 if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
+                activeRig = rig
                 displayRotated()
                 // Audible on screen or off: a recording that stopped reaching storage is never silent (lead).
                 (rig as? LiveRig)?.onIsoStalled = { main.post { post(listOf(OffScreenEvent.ISO_STALLED)) } }

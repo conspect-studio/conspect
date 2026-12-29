@@ -56,6 +56,13 @@ class AccountActivity : Activity() {
     private lateinit var body: LinearLayout
     private var resume = false
     private var callbackAccepted = false
+    @Volatile private var destroyed = false
+    private val alive get() = !destroyed && !isFinishing && !isDestroyed
+
+    override fun onDestroy() {
+        destroyed = true
+        super.onDestroy()
+    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
@@ -76,7 +83,7 @@ class AccountActivity : Activity() {
         accountLifecycle.execute {
             val result = tokens.startupAccess()
             main.post {
-                if (callbackAccepted || isFinishing || isDestroyed) return@post
+                if (callbackAccepted || !alive) return@post
                 when (result) {
                     is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable -> afterSignIn()
                     ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
@@ -116,8 +123,9 @@ class AccountActivity : Activity() {
         io {
             val r = signIn.complete(checkNotNull(uri))
             main.post {
+                if (!alive) return@post
                 when (r) {
-                    is SignIn.Result.SignedIn -> io { tokens.signedIn(r.tokens); main.post { afterSignIn() } }
+                    is SignIn.Result.SignedIn -> io { tokens.signedIn(r.tokens); main.post { if (alive) afterSignIn() } }
                     is SignIn.Result.Refused -> signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
                     SignIn.Result.Unreachable -> signedOut("Could not reach Conspect. Check the connection and try again.")
                 }
@@ -145,7 +153,7 @@ class AccountActivity : Activity() {
                 is ConnectedPublish.AccessResult.Token -> runCatching { api.engines(a.value) }.getOrElse { it }
                 else -> a
             }
-            main.post { showEngines(result) }
+            main.post { if (alive) showEngines(result) }
         }
     }
 
@@ -212,6 +220,7 @@ class AccountActivity : Activity() {
         io {
             val (outcome, person) = runCatching { publish.open() }.getOrElse { RenewOutcome.BACKEND_UNREACHABLE to null }
             main.post {
+                if (!alive) return@post
                 if (publish.canEnterLive(outcome, person)) {
                     LiveConnection.current = publish
                     startActivity(Intent(this, LiveActivity::class.java)
