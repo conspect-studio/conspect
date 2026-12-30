@@ -601,6 +601,8 @@ def publish(
     boot = ledger.bootstrap_row(pkg)
     if boot is None:
         raise Refused(f"no verified bootstrap ledger row for {pkg}: complete runbook step 5 and seed-ledger first")
+    if boot.get("state") != "committed":
+        raise Refused("verified bootstrap must be in the committed state")
     if boot.get("tvSameCode") != "accepted" or boot.get("tracks") not in (["qa", "tv:qa"], ["tv:qa", "qa"]):
         raise Refused("verified bootstrap must record same-code acceptance on both tracks: qa,tv:qa")
     if version_for_tag(boot["tag"])[0] != boot["versionCode"]:

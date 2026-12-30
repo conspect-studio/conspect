@@ -231,6 +231,14 @@ class ManifestContract(unittest.TestCase):
 
 
 class Publish(Base):
+    def test_refuses_verified_but_uncommitted_bootstrap_before_play_calls(self):
+        ledger = pr.Ledger(self.dir / "uncommitted")
+        ledger.put({**self.ledger.get(PKG, self.boot_code), "state": "uploaded"})
+        play = self.boot_play()
+        with self.assertRaisesRegex(pr.Refused, "bootstrap.*committed"):
+            pr.publish(self.manifest, self.aab, ledger, play)
+        self.assertEqual(play.calls, [])
+
     def test_refuses_incomplete_bootstrap_evidence_before_play_calls(self):
         cases = ((None, None), (["qa"], "accepted"), (["qa", "tv:qa"], "shared-track"))
         for index, (tracks, acceptance) in enumerate(cases):
