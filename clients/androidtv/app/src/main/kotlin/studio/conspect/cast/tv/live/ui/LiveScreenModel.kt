@@ -73,6 +73,7 @@ internal data class ScreenFacts(
     val isoProblem: String? = null,
     /** The running service still owns an ISO take, including while opening, retrying, or stalled. */
     val isoWanted: Boolean = iso,
+    val interruptionPreview: Boolean = false,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -208,7 +209,7 @@ internal object LiveScreenModel {
             else -> null
         }
         val live = f.phase != LivePhase.IDLE
-        val cameraOk = f.camera && f.cameraProblem == null
+        val cameraOk = f.camera && f.cameraProblem == null && !f.interruptionPreview
         val canSend = cameraOk || f.micWanted
         val micOff = !f.micWanted || f.muted || f.inCall
         val buttons = listOf(
@@ -219,10 +220,10 @@ internal object LiveScreenModel {
                 else -> "ISO needs the camera"
             }, enabled = !live && cameraOk, icon = Icon.RECORD),
             Button(Slot.MIC, when { !f.micWanted -> "Mic off"; f.inCall -> "Mic in call"; f.muted -> "Mic muted"; else -> "Mic on" },
-                enabled = f.micAvailable && !f.inCall, amber = f.muted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
+                enabled = f.micAvailable && !f.inCall && !f.interruptionPreview, amber = f.muted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
             when (f.phase) {
                 LivePhase.IDLE -> Button(Slot.GO_LIVE, if (f.isoWanted) "Stop ISO to go live" else "Go live",
-                    enabled = canSend && !f.isoWanted, icon = Icon.ARROW_UP, primary = true)
+                    enabled = (canSend || f.interruptionPreview) && !f.isoWanted, icon = Icon.ARROW_UP, primary = true)
                 // Capture can already be active during Connecting. Keep Stop available before the first send.
                 else -> Button(Slot.STOP_LIVE, "Hold to stop live", hold = true, icon = Icon.STOP, primary = true)
             },
@@ -232,7 +233,7 @@ internal object LiveScreenModel {
                 enabled = live || !f.isoWanted, icon = Icon.HEADPHONES, active = f.returnOn),
             // Lead (#1070): with one camera nothing to switch to; during an ISO take the file keeps one camera's
             // orientation and size, so the switch waits and the button says why.
-            when {
+                when {
                 f.cameraCount < 2 -> Button(Slot.SWITCH, ONE_CAMERA, enabled = false, icon = Icon.SWITCH)
                 f.iso -> Button(Slot.SWITCH, NOT_DURING_ISO, enabled = false, icon = Icon.SWITCH)
                 f.switching -> Button(Slot.SWITCH, SWITCHING, enabled = false, icon = Icon.SPINNER)
@@ -242,6 +243,7 @@ internal object LiveScreenModel {
         val idle = f.phase == LivePhase.IDLE
         val n2 = n
         val right: Triple<String?, Icon?, Boolean> = when {
+            idle && f.interruptionPreview -> Triple("Check your studio connection before you go live", Icon.HELP, false)
             idle && !canSend -> Triple("Camera and mic off · turn one on to go live", Icon.WARNING, true)
             idle && !f.camera -> Triple("Ready: mic only", Icon.CHECK, false)
             idle && f.cameraProblem != null -> Triple("Mic only: ${f.cameraProblem.replaceFirstChar { it.lowercase() }}", Icon.WARNING, true)
@@ -261,6 +263,7 @@ internal object LiveScreenModel {
         }
         val rec = if (f.iso && f.sinceMs != null) "REC " + clock(f.nowMs - f.sinceMs) else null
         val noPicture = when {
+            f.interruptionPreview -> "Camera preview is off after interruption"
             !f.camera -> "Camera off"
             f.cameraProblem != null -> f.cameraProblem
             else -> null

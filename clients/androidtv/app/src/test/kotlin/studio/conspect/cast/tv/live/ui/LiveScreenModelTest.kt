@@ -25,6 +25,14 @@ class LiveScreenModelTest {
         assertTrue(slot(video, Slot.GO_LIVE).enabled)
     }
 
+    @Test fun interruptionPreviewExplainsClosedCameraAndKeepsGoLiveAvailable() {
+        val s = LiveScreenModel.screen(idle.copy(interruptionPreview = true))
+        assertEquals("Camera preview is off after interruption", s.noPicture)
+        assertEquals("Check your studio connection before you go live", s.info?.right)
+        for (control in listOf(Slot.RECORD_ISO, Slot.SWITCH, Slot.MIC)) assertFalse(slot(s, control).enabled)
+        assertTrue(slot(s, Slot.GO_LIVE).enabled)
+    }
+
     @Test fun goLiveIsAlwaysOneTapAndReadinessIsOnlyAChip() {
         val s = LiveScreenModel.screen(idle)
         assertEquals("3 to check", s.readinessChip)

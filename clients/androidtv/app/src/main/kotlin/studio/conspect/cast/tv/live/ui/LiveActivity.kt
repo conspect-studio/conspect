@@ -100,6 +100,7 @@ class LiveActivity : Activity() {
     }?.publish
     private val wantCamera get() = selectedSource?.camera != false
     private val useMic get() = wantMic && selectedSource?.mic != false
+    private val interruptionPreview get() = intent.getBooleanExtra(EXTRA_INTERRUPTED, false)
     private var returnOn = true
     private var ended: EndReason? = null
     private var awayNote: String? = null
@@ -251,8 +252,7 @@ class LiveActivity : Activity() {
     // The service can own the camera even before binding completes or while its camera is temporarily closed.
     private fun syncPreview(running: Boolean = service?.state()?.mode is LiveMode.Running) {
         // The interruption route has no trustworthy track selection until the studio is reconnected.
-        val interrupted = intent.getBooleanExtra(EXTRA_INTERRUPTED, false)
-        if (interrupted || !wantCamera || running || LiveService.activeBroadcast) previewCamera.detach()
+        if (interruptionPreview || !wantCamera || running || LiveService.activeBroadcast) previewCamera.detach()
         else if (resumed && previewSurface != null) previewCamera.attach()
     }
 
@@ -584,7 +584,8 @@ class LiveActivity : Activity() {
             lowLight = if (r != null) rig?.lowLight else null,
             refusal = if (r != null) rig?.notices?.filterIsInstance<studio.conspect.cast.tv.live.session.Notice.Refused>()
                 ?.firstOrNull()?.let(studio.conspect.cast.tv.live.session.RefusalWords::line) else null,
-            isoProblem = if (r != null) rig?.isoProblem else null)
+            isoProblem = if (r != null) rig?.isoProblem else null,
+            interruptionPreview = r == null && interruptionPreview)
     }
 
     private var paintedTally: Chip? = null
@@ -982,6 +983,7 @@ class LiveActivity : Activity() {
         previewCamera.detach()
         val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START).putExtra(LiveService.EXTRA_INTENT, i.toJson())
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+        intent.removeExtra(EXTRA_INTERRUPTED)
         bindService(Intent(this, LiveService::class.java), conn, 0)
         if (ReadinessProbe.takeShownOnce(this, "first_check")) shownOnce()
     }
