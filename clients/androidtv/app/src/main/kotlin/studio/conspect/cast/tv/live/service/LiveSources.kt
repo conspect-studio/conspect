@@ -207,9 +207,14 @@ internal class CameraVideoSource(private val context: Context, initialId: String
     override fun select(id: String) { if (cameras.any { it.id == id }) cameraId = id }
 
     private var thread: HandlerThread? = null
-    private var device: CameraDevice? = null
+    @Volatile private var device: CameraDevice? = null
     private var reader: ImageReader? = null
     private val token = Any()
+    private val openLock = Any()
+    // Camera2 can deliver onOpened after stop has retired the image reader's handler.
+    private val openCallbacks = GuardedHandler(android.os.Looper.getMainLooper(), "camera open") { e ->
+        android.util.Log.w("LiveCamera", "camera callback failed: ${e.javaClass.simpleName}")
+    }
     private val active = AtomicBoolean()
     /** Bumped by each [stop]: a callback of an earlier start (a device closing late) can never fail the current one. */
     @Volatile private var run = 0
@@ -289,13 +294,15 @@ internal class CameraVideoSource(private val context: Context, initialId: String
         try {
             manager.openCamera(openId, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) { guard("camera", fail) {
-                    if (!active.get()) { d.close(); return@guard }
-                    device = d
-                    session()
+                    val adopted = synchronized(openLock) {
+                        if (!active.get() || run != myRun) false else { device = d; true }
+                    }
+                    if (!adopted) { d.close(); return@guard }
+                    h.post { if (active.get() && run == myRun && device === d) session() }
                 } }
                 override fun onDisconnected(d: CameraDevice) { guard("camera", fail) { d.close(); fail(IllegalStateException("disconnected")) } }
                 override fun onError(d: CameraDevice, error: Int) { guard("camera", fail) { d.close(); fail(IllegalStateException("camera error $error")) } }
-            }, h)
+            }, openCallbacks)
         } catch (e: Exception) { fail(e) }
     }
 
@@ -359,14 +366,17 @@ internal class CameraVideoSource(private val context: Context, initialId: String
     }
 
     override fun stop() {
-        active.set(false)
+        val d = synchronized(openLock) {
+            active.set(false)
+            run++
+            device.also { device = null }
+        }
         LivePreview.unlisten(previewChanged)
         LivePreview.liveCameraOpen = false
-        run++
         // On the camera thread, after any frame callback in progress (lead, run 51959080246): closing the reader closes
         // its images, and a plane buffer read after that is a native crash no catch can hold.
-        val s = session; val d = device; val r = reader; val t = thread; val h = handler
-        session = null; device = null; reader = null; thread = null; handler = null
+        val s = session; val r = reader; val t = thread; val h = handler
+        session = null; reader = null; thread = null; handler = null
         val closed = java.util.concurrent.CountDownLatch(1)
         val close = { runCatching { s?.close() }; runCatching { d?.close() }; runCatching { r?.close() }; closed.countDown() }
         // The rig thread waits (bounded) so the next start opens the camera only after this device is closed: no
