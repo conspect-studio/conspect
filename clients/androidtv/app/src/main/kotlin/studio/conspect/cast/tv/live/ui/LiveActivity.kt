@@ -930,6 +930,15 @@ class LiveActivity : Activity() {
 
     private fun goLive() {
         if ((service?.state()?.mode as? LiveMode.Running)?.iso == true) return
+        val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return
+        val obj = intent.getStringExtra(EXTRA_OBJECT) ?: return
+        // Recheck on every entry, including permission callbacks. A restored screen has no publish session.
+        if (!studio.conspect.cast.tv.live.service.LiveConnection.installForStart(engine, obj)) {
+            AlertDialog.Builder(this).setMessage("Connect to the studio again to go live.")
+                .setPositiveButton("Connect") { _, _ -> startActivity(Intent(this, AccountActivity::class.java)); finish() }
+                .setNegativeButton("Not now", null).show()
+            return
+        }
         val cameraGranted = checkSelfPermission(Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val cameraAsked = ReadinessProbe.askedBefore(this, Manifest.permission.CAMERA)
         // After a camera denial, Go live can honor the screen's mic-only offer rather than ask again.
@@ -961,19 +970,9 @@ class LiveActivity : Activity() {
                 .setNegativeButton("Not now", null).show()
             return
         }
+        if (!sendCamera && !useMic) return
         ended = null; awayNote = null; outcomeNote = null
         OutcomeStore(LiveService.outcomeFile(this)).clear()
-        val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return
-        val obj = intent.getStringExtra(EXTRA_OBJECT) ?: return
-        // The real rig from the connected flow's open session. Without one (signed out, process restarted) nothing
-        // can send: say so instead of starting a broadcast that cannot reach the studio.
-        if (!studio.conspect.cast.tv.live.service.LiveConnection.installForStart(engine, obj)) {
-            AlertDialog.Builder(this).setMessage("Connect to the studio again to go live.")
-                .setPositiveButton("Connect") { _, _ -> startActivity(Intent(this, AccountActivity::class.java)); finish() }
-                .setNegativeButton("Not now", null).show()
-            return
-        }
-        if (!sendCamera && !useMic) return
         val i = LiveIntent(engine, obj, camera = sendCamera, mic = useMic, iso = sendCamera && wantIso, returnOn = returnOn,
             startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION), cameraId = chosenCamera.takeIf { sendCamera })
         // The preview camera hands the device (and the camera gate) to the live camera, which shows on the same surface.
