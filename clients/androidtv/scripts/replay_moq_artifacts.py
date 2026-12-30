@@ -31,7 +31,7 @@ def replay(art: Path, log: Path | None) -> dict:
         if p is None:
             continue
         try:
-            result[leg] = mp.parse_status(p.read_text(), key)
+            result[leg] = mp.parse_status(p.read_text(), key, mp.TEST_METHODS[leg])
         except Exception as exc:
             result[leg] = f'{type(exc).__name__}: {exc}'
     bg = found.get('background-instrumentation.log')
