@@ -124,7 +124,8 @@ class Base(unittest.TestCase):
         self.digest = hashlib.sha256(self.aab.read_bytes()).hexdigest()
         self.boot_code, _ = pr.version_for_tag("android/v0.1.0")
         self.ledger.put(
-            {"package": PKG, "versionCode": self.boot_code, "sha256": "0" * 64, "tag": "android/v0.1.0", "state": "committed", "bootstrap": True, "verified": True}
+            {"package": PKG, "versionCode": self.boot_code, "sha256": "0" * 64, "tag": "android/v0.1.0", "state": "committed", "bootstrap": True, "verified": True,
+             "tracks": ["qa", "tv:qa"], "tvSameCode": "accepted"}
         )
 
     def tearDown(self):
@@ -230,6 +231,17 @@ class ManifestContract(unittest.TestCase):
 
 
 class Publish(Base):
+    def test_refuses_incomplete_bootstrap_evidence_before_play_calls(self):
+        cases = ((None, None), (["qa"], "accepted"), (["qa", "tv:qa"], "shared-track"))
+        for index, (tracks, acceptance) in enumerate(cases):
+            with self.subTest(tracks=tracks, acceptance=acceptance):
+                ledger = pr.Ledger(self.dir / f"incomplete-{index}")
+                ledger.put({**self.ledger.get(PKG, self.boot_code), "tracks": tracks, "tvSameCode": acceptance})
+                play = self.boot_play()
+                with self.assertRaisesRegex(pr.Refused, "bootstrap.*both tracks"):
+                    pr.publish(self.manifest, self.aab, ledger, play)
+                self.assertEqual(play.calls, [])
+
     def test_requires_bootstrap_row(self):
         empty = pr.Ledger(self.dir / "empty")
         with self.assertRaises(pr.Refused):

@@ -476,7 +476,8 @@ class Repo(Tmp):
         self.git(self.dir, "init", "-q", "--bare", "-b", BRANCH, str(self.remote))
         seed = self.clone("seed")
         self.git(seed, "checkout", "-q", "-B", BRANCH)
-        boot = row(self.boot_code, "committed", tag="android/v0.1.0", bootstrap=True, verified=True)
+        boot = row(self.boot_code, "committed", tag="android/v0.1.0", bootstrap=True, verified=True,
+                   tracks=["qa", "tv:qa"], tvSameCode="accepted")
         self.commit(seed, {f"ledger/{PKG}/{self.boot_code}.json": pr.Ledger.encode(boot).decode()})
         self.co = self.clone("co")
         # The packaged helper trusts only the remote pinned beside it: run a copy that pins the fixture remote.
