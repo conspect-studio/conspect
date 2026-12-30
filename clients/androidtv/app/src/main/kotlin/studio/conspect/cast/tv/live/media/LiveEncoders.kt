@@ -116,8 +116,29 @@ internal class LiveVideoEncoder(
     val encoderName: String get() = runCatching { codec.name }.getOrDefault("?")
 
     init {
-        val name = pickAvcEncoder(cfg)
-        codec = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec = try {
+            val name = pickAvcEncoder(cfg)
+            if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        } catch (failure: Throwable) {
+            thread.quitSafely()
+            throw failure
+        }
+        var surface: android.view.Surface? = null
+        try {
+            configureVideo()
+            surface = if (surfaceInput) codec.createInputSurface() else null
+            inputSurface = surface
+            codec.start()
+        } catch (failure: Throwable) {
+            released = true
+            runCatching { codec.release() }
+            runCatching { surface?.release() }
+            thread.quitSafely()
+            throw failure
+        }
+    }
+
+    private fun configureVideo() {
         android.util.Log.i("LiveCamera", "encoder ${codec.name} ${cfg.width}x${cfg.height}@${cfg.fps} software=${codecIsSoftware(codec)}")
         fun format(strict: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, cfg.width, cfg.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, if (surfaceInput) MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
@@ -148,8 +169,6 @@ internal class LiveVideoEncoder(
             codec.setCallback(guarded("video-encoder", { e -> if (!released) onError(e) }, Callback()), handler)
             codec.configure(format(strict = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
-        inputSurface = if (surfaceInput) codec.createInputSurface() else null
-        codec.start()
     }
 
     /** Consumer thread. Borrow [image] only until return. False = dropped (no free input, wrong shape, stopped). */
@@ -344,7 +363,7 @@ internal class LiveAudioEncoder(
     private val thread = HandlerThread("live-audio-enc", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
     /** Fault boundary: every codec callback and post runs guarded; a throw is this encoder failing (the rig rebuilds it). */
     private val handler: Handler = GuardedHandler(thread.looper, "audio-encoder") { e -> if (!released) onError(e) }
-    private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+    private val codec: MediaCodec
     private val freeInputs = ArrayDeque<Int>()
     private val pending = ArrayDeque<Pair<ShortArray, Long>>()
     @Volatile private var released = false
@@ -352,6 +371,24 @@ internal class LiveAudioEncoder(
         private set
 
     init {
+        codec = try {
+            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        } catch (failure: Throwable) {
+            thread.quitSafely()
+            throw failure
+        }
+        try {
+            configureAudio()
+            codec.start()
+        } catch (failure: Throwable) {
+            released = true
+            runCatching { codec.release() }
+            thread.quitSafely()
+            throw failure
+        }
+    }
+
+    private fun configureAudio() {
         val f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, 1)
         f.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
@@ -379,7 +416,6 @@ internal class LiveAudioEncoder(
             }
         }), handler)
         codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.start()
     }
 
     /** One block of mono PCM16 stamped on the session clock. Bounded: older blocks are dropped first. */
