@@ -394,6 +394,7 @@ class LiveActivity : Activity() {
         // handed to the return player when it starts (ReturnPreview).
         pip = android.view.TextureView(this).apply {
             contentDescription = "Return picture"
+            isOpaque = false
             // No background here: TextureView throws on any non-null background (targetSdk >= 24), which crashed
             // this screen on open (run 51856589238). pipBox draws the outline.
             surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
@@ -409,8 +410,10 @@ class LiveActivity : Activity() {
                 override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {}
             }
         }
-        pipLabel = label(13f, WHITE, true).apply { text = "Return"; setPadding(dp(8), dp(4), dp(8), dp(4)) }
-        val pipBox = FrameLayout(this).apply { background = outline(0xff000000.toInt(), WHITE, 8) }
+        pipLabel = label(13f, WHITE, true).apply {
+            text = "Return"; visibility = View.INVISIBLE; setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        val pipBox = FrameLayout(this)
         pipBox.addView(pip, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         pipBox.addView(pipLabel, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END))
         picture.addView(pipBox, FrameLayout.LayoutParams(dp(168), dp(96), Gravity.BOTTOM or Gravity.END)
@@ -633,7 +636,13 @@ class LiveActivity : Activity() {
         }
         // The PiP only while the return plays: no picture is drawn that is not the engine's (no placeholder).
         val rigNow = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
-        pipFrame.visibility = if (rigNow?.returnPlaying == true) View.VISIBLE else View.INVISIBLE
+        val showReturn = rigNow?.returnPlaying == true && pipSurface != null
+        // An undrawn TextureView cannot supply its initial SurfaceTexture. Keep it drawable until
+        // the surface exists, but leave the frame and label transparent until return plays.
+        pip.alpha = if (showReturn || pipSurface == null) 1f else 0f
+        pip.importantForAccessibility = if (showReturn) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        pipLabel.visibility = if (showReturn) View.VISIBLE else View.INVISIBLE
+        pipFrame.background = if (showReturn) outline(0xff000000.toInt(), WHITE, 8) else null
         paintMeter()
         slots.removeAllViews()
         shownControls.clear(); shownLabels.clear()
