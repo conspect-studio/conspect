@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReturnSurfaceLeaseTest {
+    @Test fun oldWithdrawalKeepsReplacementAndClosedObservationStopsUpdates() {
+        val slot = ReturnSurfaceSlot<String>()
+        val old = ReturnSurfaceLease("old") {}
+        val next = ReturnSurfaceLease("new") {}
+        slot.publish(old)
+        val targets = mutableListOf<String?>()
+        val observation = slot.observe { targets += it?.target }
+        slot.publish(next)
+        slot.withdraw(old)
+        slot.withdraw(next)
+        observation.close()
+        slot.publish(next)
+        assertEquals(listOf("old", "new", null), targets)
+    }
+
     @Test fun retirementWaitsForCodecAndFreesExactlyOnce() {
         var freed = 0
         val lease = ReturnSurfaceLease(Unit) { freed++ }
