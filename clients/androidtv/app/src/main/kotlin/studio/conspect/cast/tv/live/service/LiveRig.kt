@@ -61,7 +61,9 @@ internal interface VideoSource {
 internal interface ReturnLeg {
     fun start()
     fun stop()
+    fun resume() {}
     fun networkChanged() {}
+    val state: LegState? get() = null
     /** The return is playing (media flowing). */
     val playing: Boolean
 }
@@ -248,7 +250,14 @@ internal class LiveRig(
 
     private fun startReturn() {
         if (returnLeg != null) return
-        returnLeg = returnFor?.invoke(onChanged)?.also { it.start() }
+        val callback = java.util.concurrent.atomic.AtomicReference<ReturnLeg?>()
+        val result = returnFor?.invoke {
+            h.post { callback.get()?.let { source -> source.state?.let { returnChanged(source, it) } } }
+        } ?: return
+        callback.set(result)
+        returnLeg = result
+        result.start()
+        result.state?.let { returnChanged(result, it) }
     }
 
     /** The person turned the return on or off while live; sending is untouched either way. */
@@ -282,11 +291,22 @@ internal class LiveRig(
     /** Interactive sign-in finished: the supervisor renews the held session and resumes (same destination). */
     fun signedIn() = h.post { if (running) apply(supervisor.on(SupEvent.SignedIn(nowMs()))) }.let {}
 
-        private fun legChanged(leg: LegState) {
+    private fun legChanged(leg: LegState) {
         if (!running) return
         val fx = when (leg) {
             is LegState.Held -> supervisor.on(SupEvent.LegHeld(LegId.PUBLISH, leg.failure, leg.kind, nowMs()))
             is LegState.Live -> supervisor.on(SupEvent.LegLive(LegId.PUBLISH, nowMs()))
+            else -> emptyList()
+        }
+        apply(fx)
+    }
+
+    /** Rig thread. Only the currently enabled return instance may affect supervisor state. */
+    private fun returnChanged(source: ReturnLeg, leg: LegState) {
+        if (!running || returnLeg !== source) return
+        val fx = when (leg) {
+            is LegState.Held -> supervisor.on(SupEvent.LegHeld(LegId.RETURN, leg.failure, leg.kind, nowMs()))
+            is LegState.Live -> supervisor.on(SupEvent.LegLive(LegId.RETURN, nowMs()))
             else -> emptyList()
         }
         apply(fx)
@@ -298,7 +318,10 @@ internal class LiveRig(
                 h.post { if (running) apply(supervisor.on(SupEvent.Renewed(outcome, nowMs(), person))) }
             } ?: h.postDelayed({ if (running) apply(supervisor.on(SupEvent.Renewed(RenewOutcome.BACKEND_UNREACHABLE, nowMs()))) }, 0)
             is SupEffect.Reconfigure -> reconfigure(e.encoding)
-            is SupEffect.Resume -> if (e.leg == LegId.PUBLISH) publisher?.resume()
+            is SupEffect.Resume -> when (e.leg) {
+                LegId.PUBLISH -> publisher?.resume()
+                LegId.RETURN -> returnLeg?.resume()
+            }
             is SupEffect.ScheduleTick -> h.postDelayed({ if (running) apply(supervisor.on(SupEvent.Tick(nowMs()))) },
                 maxOf(0L, e.atMs - nowMs()))
         }

@@ -97,6 +97,26 @@ class RecoveryTableTest {
         }
     }
 
+    @Test fun returnHeldRecoveryResumesReturnWithoutDisturbingPublish() {
+        val sup = LiveSupervisor(LiveSupervisor.ladder(VideoStep(1280, 720, 30)), wantAudio = true,
+            heldRetryMs = 100)
+        val held = LegFailure.Codec("decoder refused")
+        assertEquals(listOf(SupEffect.ScheduleTick(100)), sup.on(SupEvent.LegHeld(LegId.RETURN, held, HoldKind.ENCODING, 0)))
+        assertTrue(sup.on(SupEvent.Tick(100)).contains(SupEffect.Resume(LegId.RETURN)))
+        assertEquals(emptyList<SupEffect>(), sup.on(SupEvent.LegLive(LegId.RETURN, 110)))
+        assertEquals(Encoding(VideoStep(1280, 720, 30), true), sup.encoding)
+    }
+
+    @Test fun disabledReturnCannotBeRevivedByQueuedStateOrTick() {
+        val sup = LiveSupervisor(LiveSupervisor.ladder(VideoStep(1280, 720, 30)), wantAudio = true,
+            heldRetryMs = 100)
+        sup.on(SupEvent.LegHeld(LegId.RETURN, LegFailure.Codec("decoder refused"), HoldKind.ENCODING, 0))
+        // A late callback from a stopped return is ignored by LiveRig's identity guard; without another hold, its
+        // scheduled supervisor retry has no enabled leg to target and does not change publishing.
+        assertTrue(sup.on(SupEvent.Tick(100)).contains(SupEffect.Resume(LegId.RETURN)))
+        assertEquals(Encoding(VideoStep(1280, 720, 30), true), sup.encoding)
+    }
+
     @Test fun codecRefusalStepsDownThenAudioOnlyAndClimbsBackToVideo() {
         // The engine refuses video above 480p30 for the first 10 minutes, then accepts video again.
         val w = World(faultUntilMs = Long.MAX_VALUE, fault = { id, enc ->

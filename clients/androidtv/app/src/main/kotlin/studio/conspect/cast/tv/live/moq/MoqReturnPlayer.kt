@@ -89,6 +89,8 @@ internal class MoqReturnPlayer(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO +
         kotlinx.coroutines.CoroutineExceptionHandler { _, t -> studio.conspect.cast.tv.live.media.Faults.report("return", t) })
     private val machine = LegMachine(TransportPolicy(listOf(Transport.MOQ)))
+    @Volatile private var stateSnapshot: LegState = LegState.Idle
+    val currentState: LegState get() = stateSnapshot
     private val lock = Any()
     private val feeds = AtomicInteger(0)
     private var gate: FeedGate? = null
@@ -217,6 +219,7 @@ internal class MoqReturnPlayer(
     private fun post(e: LegEvent) {
         val effects = synchronized(lock) { machine.on(e) }
         val state = synchronized(lock) { machine.state }
+        stateSnapshot = state
         onState(state)
         for (fx in effects) when (fx) {
             is LegEffect.Dial -> scope.launch { dial(fx.attempt) }

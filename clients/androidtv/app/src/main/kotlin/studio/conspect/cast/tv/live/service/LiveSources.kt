@@ -114,6 +114,9 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
     private var player: studio.conspect.cast.tv.live.moq.MoqReturnPlayer? = null
     @Volatile private var live = false
     override val playing: Boolean get() = live
+    @Volatile override var state: studio.conspect.cast.tv.live.session.LegState? = null
+        private set
+    @Volatile private var generation = 0L
     /** For the CI evidence: the player's own counters. */
     val player_: studio.conspect.cast.tv.live.moq.MoqReturnPlayer? get() = player
 
@@ -121,19 +124,31 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
         if (player != null) return
         output = ReturnRoute.apply(context)
         android.util.Log.i("LiveReturn", "return start output=$output")
-        player = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, ReturnPreview.surface?.takeIf { it.isValid }, tls, { st ->
+        val mine = ++generation
+        val next = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, ReturnPreview.surface?.takeIf { it.isValid }, tls, { st ->
             // The leg's state by kind and failure class only (never a URL or ticket): the combined round's return
             // never played in run 51862616491 with nothing in logcat to say why.
             android.util.Log.i("LiveReturn", "return state ${st.javaClass.simpleName}" +
                 ((st as? studio.conspect.cast.tv.live.session.LegState.Held)?.let { " failure=${it.failure.javaClass.simpleName}" } ?: ""))
-            val now = st is studio.conspect.cast.tv.live.session.LegState.Live
-            if (now != live) { live = now; changed() }
-        }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }).also { it.start() }
+            if (generation == mine) {
+                state = st
+                live = st is studio.conspect.cast.tv.live.session.LegState.Live
+                changed()
+            }
+        }, stage = { android.util.Log.i("LiveReturn", "return stage $it") })
+        player = next
+        next.start()
+        state = next.currentState
+        live = state is studio.conspect.cast.tv.live.session.LegState.Live
+        changed()
     }
+    override fun resume() { player?.resume() }
     override fun stop() {
+        generation++
         player?.stop(); player = null
+        state = null
         ReturnRoute.clear(context)
-        if (live) { live = false; changed() }
+        if (live) { live = false }
     }
     /** Where the return is heard now (the screen names it). */
     @Volatile var output: ReturnOutput? = null
