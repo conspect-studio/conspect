@@ -96,8 +96,8 @@
     <string name="live_stop">Stop live</string>
     <string name="live_stop_confirm">Stop live now</string>
     <string name="live_keep_sending">Keep sending</string>
-    <string name="live_interrupted_title">Broadcast interrupted · tap to resume</string>
-    <string name="live_interrupted_text">Android closed Conspect. Nothing is sent until you tap.</string>
+    <string name="live_interrupted_title">Broadcast interrupted · open Conspect</string>
+    <string name="live_interrupted_text">Android closed Conspect. Open the app to check your connection before you go live again.</string>
     <string name="live_signin_title">Sign in again</string>
     <string name="live_signin_text">Sending continues. Sign in when you can.</string>
     <string name="connected_sign_in">Sign in to go live</string>

@@ -1272,7 +1272,7 @@ class NotificationTapTest(unittest.TestCase):
     """Lead (run 9e82f26c): the late tap goes through the notification's own PendingIntent, from the shade."""
     SHADE = ('<?xml version=\'1.0\' ?><hierarchy rotation="0">'
              '<node index="0" text="" class="android.widget.FrameLayout" package="com.android.systemui" bounds="[0,0][1080,2400]">'
-             '<node index="1" text="Broadcast interrupted · tap to resume" resource-id="android:id/title" '
+              '<node index="1" text="Broadcast interrupted · open Conspect" resource-id="android:id/title" '
              'class="android.widget.TextView" package="com.android.systemui" bounds="[189,640][700,700]"/>'
              '</node></hierarchy>')
 
