@@ -169,6 +169,7 @@ internal class VideoDecoder(
             // our PlaybackClock. Used only for the A/V offset diagnostic. Not every surface reports it.
             if (Build.VERSION.SDK_INT >= 23) runCatching {
                 c.setOnFrameRenderedListener({ _, ptsUs, systemNs ->
+                    if (released || gen != generation || codec !== c) return@setOnFrameRenderedListener
                     // An echo: the reported time is the release time we asked for (within 0.5 ms), i.e. our own
                     // audio-following schedule, not a display clock. Run c217e77b: every frame on the emulator.
                     val asked = requested.remove(ptsUs)
