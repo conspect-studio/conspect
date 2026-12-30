@@ -311,7 +311,7 @@ class AccessTokensTest {
             }
         }
         val a = AccessTokens(http, st, { 0L }, "https://a/t", "https://a/revoke")
-        a.signedIn(Tokens("acc.new", 900_000, "ref.new", null))
+        assertTrue(a.signedIn(Tokens("acc.new", 900_000, "ref.new", null)))
         assertEquals(1, calls.size)
         assertTrue(calls[0], calls[0].startsWith("https://a/revoke stored=ref.new ") && "token=ref.old" in calls[0])
         a.get(); a.get()
@@ -327,7 +327,9 @@ class AccessTokensTest {
         }
         val st = TokenStore(dir.resolve("a.bin").toFile(), sealer); st.save(Tokens("x", 0, "ref.old", null)); fail = true
         val http = Http(ArrayDeque())
-        AccessTokens(http, st, { 0L }, "https://a/t", "https://a/revoke").signedIn(Tokens("acc.new", 900_000, "ref.new", null))
+        val account = AccessTokens(http, st, { 0L }, "https://a/t", "https://a/revoke")
+        assertFalse(account.signedIn(Tokens("acc.new", 900_000, "ref.new", null)))
+        assertEquals("ref.old", st.loadRefresh())
         assertTrue(http.forms.isEmpty())
     }
 }

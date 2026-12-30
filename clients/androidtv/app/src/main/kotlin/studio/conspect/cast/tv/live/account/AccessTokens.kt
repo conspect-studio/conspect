@@ -40,15 +40,20 @@ internal class AccessTokens(
      * token signs the person out of the whole family. Not revoked when the new ones could not be stored (the old
      * one may still be the only token on disk). Network: call off the main thread.
      */
-    @Synchronized fun signedIn(t: Tokens) {
+    @Synchronized fun signedIn(t: Tokens): Boolean {
+        val old = cached?.refresh ?: store.loadRefresh()
+        val next = t.withFirstAuth(t.firstAuthMs ?: nowMs()).withRefreshRetryId(null)
+        // An interactive account switch must not leave memory and disk on different accounts.
+        if (runCatching { store.save(next) }.isFailure) return false
         locallySignedOut = false
         signOutIncomplete = false
-        val old = cached?.refresh ?: store.loadRefresh()
-        cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()).withRefreshRetryId(null); unsaved = true; saveIfNeeded()
+        cached = next
+        unsaved = false
         updateChainSnapshot()
-        if (old != null && old != t.refresh && !unsaved) {
+        if (old != null && old != t.refresh) {
             runCatching { http.call("POST", revokeUrl, null, revokeForm(old), "application/x-www-form-urlencoded") }
         }
+        return true
     }
 
     private var locallySignedOut = false

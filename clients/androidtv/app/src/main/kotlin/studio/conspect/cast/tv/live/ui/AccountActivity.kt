@@ -143,7 +143,7 @@ class AccountActivity : Activity() {
             main.post {
                 when (r) {
                     is SignIn.Result.SignedIn -> io {
-                        val saved = runCatching { tokens.signedIn(r.tokens) }.isSuccess
+                        val saved = runCatching { tokens.signedIn(r.tokens) }.getOrDefault(false)
                         main.post {
                             if (saved) {
                                 if (shouldNotifyLiveResume(resume)) LiveConnection.signedIn()
