@@ -56,7 +56,7 @@ class LiveScreenModelTest {
     }
 
     @Test fun mutedAndInCallShareTheAmberPillAndThePictureStillGoes() {
-        val muted = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, muted = true, iso = true))
+        val muted = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, muted = true, iso = true, isoWanted = true))
         assertEquals(Chip("Sending camera", ChipStyle.FILLED, "MIC MUTED", Icon.ARROW_UP), muted.chip)
         assertEquals("Muted for live · still recording to ISO", muted.banner)
         assertEquals("ISO only", muted.micLabel)
@@ -114,7 +114,7 @@ class LiveScreenModelTest {
         assertEquals(Chip("Sending mic · camera stopped", ChipStyle.FILLED, null, Icon.ARROW_UP), camDead.chip)
         assertEquals("Camera stopped: camera could not start", camDead.banner)
         val unconfirmed = sending.copy(cameraCount = 2, cameraStopped = "not confirmed by the studio")
-        val withIso = LiveScreenModel.screen(unconfirmed.copy(iso = true))
+        val withIso = LiveScreenModel.screen(unconfirmed.copy(iso = true, isoWanted = true))
         assertEquals("Live video not sent: not confirmed by the studio", withIso.banner)
         assertTrue(slot(LiveScreenModel.screen(unconfirmed), Slot.SWITCH).enabled)
         val micDead = LiveScreenModel.screen(sending.copy(micStopped = "no sound from the microphone"))
@@ -212,7 +212,7 @@ class LiveScreenModelTest {
 
     @Test fun readinessLineQualityAndRec() {
         assertEquals("Ready: camera + mic", LiveScreenModel.screen(idle).info!!.right)
-        val sending = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, rttMs = 38, iso = true, sinceMs = 0, nowMs = 252_000))
+        val sending = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, rttMs = 38, iso = true, isoWanted = true, sinceMs = 0, nowMs = 252_000))
         assertEquals("Round trip 38 ms", sending.info!!.right) // a number, no quality word from rtt alone
         assertEquals("REC 00:04:12", sending.rec)
         assertNull(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING)).rec)
@@ -241,7 +241,7 @@ class LiveScreenModelTest {
         assertFalse(one.enabled); assertEquals(LiveScreenModel.ONE_CAMERA, one.label)
         val live = idle.copy(phase = LivePhase.SENDING)
         assertTrue(slot(LiveScreenModel.screen(live), Slot.SWITCH).enabled)
-        val iso = slot(LiveScreenModel.screen(live.copy(iso = true)), Slot.SWITCH)
+        val iso = slot(LiveScreenModel.screen(live.copy(iso = true, isoWanted = true)), Slot.SWITCH)
         assertFalse(iso.enabled); assertEquals(LiveScreenModel.NOT_DURING_ISO, iso.label)
         assertEquals("After ISO", LiveLayout.shortLabel(iso.label))
     }
