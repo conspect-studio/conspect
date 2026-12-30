@@ -515,10 +515,11 @@ internal class LiveRig(
     fun stopped(): MediaFlow.Stopped {
         val i = lastIntent ?: return MediaFlow.Stopped(null, null)
         val now = nowMs()
-        // Only what should go out now: a heat step to audio only, or a supervisor step without video, is no stop.
-        val camera = MediaFlow.reason(liveVideoWanted(), lastVideoMs, now,
-            failure?.takeIf { it.startsWith("Camera") } ?: "no picture from the camera")
-        val mic = MediaFlow.reason(running && i.mic && audio != null && encoding?.audio != false, lastAudioMs, now,
+        val status = view
+        val camera = MediaFlow.confirmedReason(i.camera, liveVideoWanted(), status?.sending == true && status.video,
+            lastVideoMs, now, failure?.takeIf { it.startsWith("Camera") } ?: "no picture from the camera")
+        val mic = MediaFlow.confirmedReason(i.mic, running && audio != null && encoding?.audio != false,
+            status?.sending == true && status.audio, lastAudioMs, now,
             failure?.takeIf { it.startsWith("Microphone") } ?: "no sound from the microphone")
         return MediaFlow.Stopped(camera, mic)
     }
@@ -1037,6 +1038,14 @@ internal object SourceFailure {
 internal object MediaFlow {
     const val STALE_MS = 2_000L
     data class Stopped(val camera: String?, val mic: String?)
+
+    fun confirmedReason(requested: Boolean, enabled: Boolean, receiving: Boolean, lastMs: Long?,
+        nowMs: Long, why: String): String? = when {
+        !requested -> null
+        !enabled -> "not enabled for this live stream"
+        lastMs == null -> why
+        else -> reason(true, lastMs, nowMs, why) ?: if (receiving) null else "not confirmed by the studio"
+    }
     /** Null while [wanted] media flows (or before its first unit); else [why]. */
     fun reason(wanted: Boolean, lastMs: Long?, nowMs: Long, why: String): String? =
         if (!wanted || lastMs == null || nowMs - lastMs <= STALE_MS) null else why

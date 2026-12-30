@@ -405,8 +405,15 @@ class LiveService : Service() {
         val r = controller.mode as? LiveMode.Running
         val live = r?.live ?: true
         val now = SystemClock.elapsedRealtime()
-        val sending = when { !live -> Sending.NOTHING_LIVE; rig?.sending == true -> Sending.SENDING; else -> Sending.NOT_SENDING }
-        val facts = OffScreenFacts(sending, camera = i.camera, micOn = controller.micSending, micWanted = i.mic,
+        val stopped = (rig as? LiveRig)?.stopped()
+        val camera = i.camera && stopped?.camera == null
+        val mic = controller.micSending && stopped?.mic == null
+        val sending = when {
+            !live -> Sending.NOTHING_LIVE
+            rig?.sending == true && (camera || mic) -> Sending.SENDING
+            else -> Sending.NOT_SENDING
+        }
+        val facts = OffScreenFacts(sending, camera = camera, micOn = mic, micWanted = i.mic,
             muted = controller.muted, inCall = controller.inCall, iso = r?.iso ?: i.iso,
             notSendingS = offScreen.notSendingS(now), qualityLowered = lastStep != DeviceStep.FULL)
         val since = System.currentTimeMillis() - (r?.let { now - it.sinceMs } ?: 0)
