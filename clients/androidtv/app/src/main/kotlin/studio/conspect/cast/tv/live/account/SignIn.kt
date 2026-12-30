@@ -89,6 +89,8 @@ internal object IdToken {
 
     fun subject(tokenResponse: String): String? {
         val payload = claims(tokenResponse) ?: return null
+        // The issuer is the origin, not the /api/auth path. Compare literally, without URL normalisation.
+        if (payload.opt("iss") != OAuthConfig.AUTH_BASE) return null
         // The native client expects one audience. Do not bind a broadcast to another client's identity.
         val audience = payload.opt("aud")
         val single = if (audience is org.json.JSONArray) audience.takeIf { it.length() == 1 }?.opt(0) else audience

@@ -19,11 +19,24 @@ class SignInTest {
 
     private fun file() = Files.createTempDirectory("si").resolve("pending.json").toFile()
     private fun idToken(claims: String) = "h." + Base64Url.encodeToString(
-        org.json.JSONObject(claims).put("aud", OAuthConfig.CLIENT_ID).toString().toByteArray()) + ".sig"
+        org.json.JSONObject(claims).put("aud", OAuthConfig.CLIENT_ID).put("iss", OAuthConfig.AUTH_BASE).toString().toByteArray()) + ".sig"
+
+    @Test fun onlyTheExactIssuerCanSupplyTheBroadcastSubject() {
+        fun subject(issuer: String?): String? {
+            val claims = org.json.JSONObject().put("sub", "u").put("aud", OAuthConfig.CLIENT_ID).put("iss", issuer)
+            val payload = Base64Url.encodeToString(claims.toString().toByteArray())
+            return IdToken.subject("""{"id_token":"h.$payload.sig"}""")
+        }
+        assertEquals("u", subject("https://auth.conspect.studio"))
+        for (issuer in listOf(null, "https://auth.conspect.studio/", "https://auth.conspect.studio/api/auth",
+            "https://www.auth.conspect.studio", "https://other.example", "http://auth.conspect.studio")) {
+            assertNull(subject(issuer))
+        }
+    }
 
     @Test fun onlyTheNativeClientCanSupplyTheBroadcastSubject() {
         fun subject(fields: String): String? {
-            val payload = Base64Url.encodeToString("""{"sub":"u",$fields}""".toByteArray())
+            val payload = Base64Url.encodeToString("""{"iss":"https://auth.conspect.studio","sub":"u",$fields}""".toByteArray())
             return IdToken.subject("""{"id_token":"h.$payload.sig"}""")
         }
         assertEquals("u", subject(""""aud":["studio.conspect.cast.tv"]"""))
@@ -54,7 +67,7 @@ class SignInTest {
     /** The chain deadline comes from the ID token's auth_time, not from when the app received the tokens. */
     @Test fun theChainStartIsTheIdTokensAuthTime() {
         fun b64(s: String) = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray())
-        val idt = b64("{\"alg\":\"RS256\"}") + "." + b64("{\"aud\":\"studio.conspect.cast.tv\",\"sub\":\"u\",\"auth_time\":1700000000}") + ".sig"
+        val idt = b64("{\"alg\":\"RS256\"}") + "." + b64("{\"iss\":\"https://auth.conspect.studio\",\"aud\":\"studio.conspect.cast.tv\",\"sub\":\"u\",\"auth_time\":1700000000}") + ".sig"
         val resp = EngineResponse(200, """{"token_type":"Bearer","access_token":"acc","expires_in":900,"refresh_token":"ref","id_token":"$idt"}""", null)
         val s = SignIn(Http(ArrayDeque(listOf(resp))), file(), { 1_800_000_000_000L })
         val state = params(s.begin())["state"]!!
