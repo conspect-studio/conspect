@@ -3,6 +3,7 @@ package studio.conspect.cast.tv.live.service
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.os.SystemClock
 import studio.conspect.cast.tv.live.media.LiveVideoConfig
 import studio.conspect.cast.tv.live.moq.MoqPublisher
 import studio.conspect.cast.tv.live.moq.MoqTls
@@ -49,8 +50,9 @@ internal object ConnectedRig {
     fun factory(destination: LiveDestination, cfg: LiveVideoConfig = DEFAULT):
         (Context, LiveIntent, () -> Unit) -> MediaRig = { context, intent, changed ->
         // The base URL is read at each call: a renewal may land on the engine's new address.
+        // Lease receipt times must share the publisher and return player's monotonic time base.
         val leases = EnginePublishLeases(HttpsEngineHttp(null), destination.engineBaseUrl, destination.sourceId,
-            destination.sessionToken, System::currentTimeMillis)
+            destination.sessionToken, SystemClock::elapsedRealtime)
         val cams = cameraList(context.getSystemService(CameraManager::class.java))
         val cameraId = intent.cameraId?.takeIf { id -> cams.any { it.id == id } } ?: CameraChoice.initial(cams)
         val camera = if (intent.camera || intent.iso) cameraId?.let { CameraVideoSource(context, it) } else null
@@ -63,7 +65,7 @@ internal object ConnectedRig {
             Thread({ val (o, p) = renew(); done(o, p) }, "live-renew").start()
         } }, returnFor = destination.returnOutputId?.let { out -> { changed2 ->
             MoqReturnLeg(context, EnginePlayLeases(HttpsEngineHttp(null), destination.engineBaseUrl(), out, destination.sessionToken,
-                System::currentTimeMillis), destination.tls, changed2)
+                SystemClock::elapsedRealtime), destination.tls, changed2)
         } }, isoFor = cameraId?.let { id -> RigIso(context) { camera?.cameraId ?: id } }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
 }
