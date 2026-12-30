@@ -146,6 +146,16 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("Fixture", (ROOT / "clients/androidtv/app/src/main/AndroidManifest.xml").read_text())
         self.assertTrue(cs.SHELL.endswith(".link.ShellActivity"))
 
+    def test_live_lab_requires_privileged_shell_permission(self):
+        from xml.etree import ElementTree
+
+        manifest = ElementTree.parse(ROOT / "clients/androidtv/app/src/debug/AndroidManifest.xml")
+        android = "{http://schemas.android.com/apk/res/android}"
+        lab, = [activity for activity in manifest.findall("./application/activity")
+                if activity.get(android + "name") == ".live.lab.LiveLabActivity"]
+        self.assertEqual(lab.get(android + "permission"), "android.permission.DUMP")
+        self.assertEqual(lab.get(android + "exported"), "true")
+
     @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_workflow_is_manual_secretless_and_uploads_only_on_success(self):
         path = ROOT / ".github/workflows/android-tv-capture.yml"

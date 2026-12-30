@@ -112,16 +112,21 @@ class MoqProbeInstrumentedTest {
                 val underruns0 = player.audioUnderruns
                 val stalls0 = player.audioStalls()
                 val reconnects0 = states.count { it.startsWith("Reconnecting") }
+                val played0 = player.audioPlayedFrames
                 val t0 = SystemClock.elapsedRealtime(); val m0 = System.nanoTime() / 1_000_000
                 // A renewal lands within one lease life; a failed one shows as a failure plus a redial.
                 while (SystemClock.elapsedRealtime() - t0 < 75_000 &&
                     player.renewalCount < target && player.renewalFailures == failures0) Thread.sleep(250)
+                val playedAtSwitch = player.audioPlayedFrames
                 Thread.sleep(2_000) // the switch's after-window
+                val playedAfter = player.audioPlayedFrames
+                val redials = states.count { it.startsWith("Reconnecting") } - reconnects0
                 val silent = player.audioSilentMs - lastSilent; val gaps = player.audioSilentGaps - lastGaps
                 lastSilent = player.audioSilentMs; lastGaps = player.audioSilentGaps
                 val line = "n=$renewal,faults=${faults.joinToString("+").ifEmpty { "none" }},renewed=${player.renewalCount >= target}," +
                     "failed=${player.renewalFailures > failures0},silent_ms=$silent,silent_gaps=$gaps," +
-                    "redials=${states.count { it.startsWith("Reconnecting") } - reconnects0},before_window_ms=$betweenMs,before_window_gaps=$betweenGaps," +
+                    "redials=$redials,played_frames=${playedAfter - played0},played_after_switch=${playedAfter - playedAtSwitch}," +
+                    "before_window_ms=$betweenMs,before_window_gaps=$betweenGaps," +
                     studio.conspect.cast.tv.live.media.splitGaps(player.audioRecentGaps(), player.switchTimes.toList(), m0, System.nanoTime() / 1_000_000)
                         .let { (sm, sn, tm, tn) -> "splice_gap_ms=$sm,splice_gaps=$sn,stall_gap_ms=$tm,stall_gaps=$tn," } +
                     player.renewalReport()
@@ -138,6 +143,8 @@ class MoqProbeInstrumentedTest {
                     check(player.renewalFailures > failures0) { "renewal failure not counted: $line" }
                 } else {
                     check(player.renewalCount >= target) { "renewal did not happen: $line" }
+                    check(redials == 0) { "renewal redialed: $line" }
+                    check(playedAtSwitch > played0 && playedAfter > playedAtSwitch) { "playback did not advance through renewal: $line" }
                     check(gaps == 0) { "audible gap at renewal: $line" }
                 }
             }
