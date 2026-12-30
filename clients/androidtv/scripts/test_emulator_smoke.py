@@ -282,6 +282,26 @@ class EndpointTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "endpoint")
 
 
+class BuildTests(unittest.TestCase):
+    def test_successful_gradle_exit_still_requires_each_apk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            apks = {name: root / name for name in es.APKS}
+            with mock.patch.object(es, "APKS", apks), mock.patch.object(es.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                for missing in apks:
+                    for name, path in apks.items():
+                        if name == missing:
+                            path.unlink(missing_ok=True)
+                        else:
+                            path.touch()
+                    with self.assertRaisesRegex(es.Fail, "missing after build"):
+                        es.build()
+                run.assert_called_with([es.sys.executable, "-B", str(es.ROOT / "scripts" / "gradle_retry.py"),
+                                        str(es.ROOT / "gradlew"), "--no-daemon", "assembleDebug", "assembleDebugAndroidTest"],
+                                       cwd=es.ROOT, check=False)
+
+
 class TransferTests(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
