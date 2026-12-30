@@ -459,7 +459,7 @@ class LiveService : Service() {
                 if (!fx.terminal && controller.mode is LiveMode.Running) {
                     notifyLive()
                     getSystemService(NotificationManager::class.java)?.notify(
-                        LiveNotifications.ID_EVENT, LiveNotifications.notStarted(this, fx.reason))
+                        LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, fx.reason))
                 } else if (fx.terminal) terminalIsoFailure = fx.reason
             }
             is LiveEffect.RecordOutcome -> {
@@ -498,7 +498,7 @@ class LiveService : Service() {
                 terminalIsoFailure?.also { reason ->
                     terminalIsoFailure = null
                     getSystemService(NotificationManager::class.java)?.notify(
-                        LiveNotifications.ID_EVENT, LiveNotifications.notStarted(this, reason))
+                        LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, reason))
                 }
                 stopSelf()
             }

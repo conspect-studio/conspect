@@ -50,4 +50,11 @@ class LiveNotificationsBuildTest {
     @Test fun theFallbackAlertBuilds() {
         assertFalse(texts(LiveNotifications.fallbackEvent(ctx)).any { it.isNullOrBlank() })
     }
+
+    @Test fun isoFailureNotificationNamesOnlyTheRecordingFailureAndReason() {
+        val n = LiveNotifications.isoFailed(ctx, "Camera unavailable")
+        assertTrue(texts(n).first().toString().contains("ISO recording failed"))
+        assertTrue(texts(n).last().toString().contains("Camera unavailable"))
+        assertFalse(texts(n).first().toString().contains("Not live"))
+    }
 }

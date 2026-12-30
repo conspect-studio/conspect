@@ -211,6 +211,15 @@ internal object LiveNotifications {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .build()
 
+    /** ISO alone failed; live may still be active, so never describe this as a failed live start. */
+    fun isoFailed(context: Context, why: String): Notification =
+        builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
+            .setContentTitle(context.getString(R.string.live_iso_failed_title)).setContentText(why)
+            .setStyle(Notification.BigTextStyle().bigText(why))
+            .setContentIntent(open(context, resume = false)).setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_ERROR)
+            .build()
+
     private fun alert(context: Context, title: String, text: String, tap: PendingIntent, by: String? = null): Notification =
         builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
             .setOnlyAlertOnce(true) // a second poster (sticky restart, app start) updates silently
