@@ -265,6 +265,8 @@ internal class LiveRig(
     @Volatile private var micGate = true
     @Volatile private var running = false
     @Volatile private var view: PublishView? = null
+    // Access only on the rig thread, including inside posted publisher callbacks.
+    private var publisherOwner: Any? = null
     @Volatile var step: DeviceStep = DeviceStep.FULL
         private set
     private var clock: PublishClock? = null
@@ -346,12 +348,30 @@ internal class LiveRig(
 
     private fun startPublisher(wantVideo: Boolean, wantAudio: Boolean) {
         val spec = PublishSpec(encoding?.format ?: studio.conspect.cast.tv.live.session.VideoFormat.AVC3) { venc?.avcC }
-        publisher = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }, { v ->
-            val was = view
-            view = v
-            h.post { legChanged(v.leg) }
-            if (was?.sending != v.sending || was?.otherDevice != v.otherDevice) onChanged()
-        }, spec).also { it.rotate(sentRotation); it.start() }
+        val owner = Any()
+        val next = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }, { v ->
+            h.post {
+                if (!running || publisherOwner !== owner) return@post
+                val was = view
+                view = v
+                if (was?.leg != v.leg) legChanged(v.leg)
+                if (publisherOwner === owner && (was?.sending != v.sending || was?.otherDevice != v.otherDevice ||
+                        was?.video != v.video || was?.audio != v.audio)) onChanged()
+            }
+        }, spec)
+        publisherOwner = owner
+        view = null
+        publisher = next
+        next.rotate(sentRotation)
+        next.start()
+    }
+
+    private fun stopPublisher() {
+        publisherOwner = null
+        view = null
+        val old = publisher
+        publisher = null
+        old?.stop()
     }
 
     /** Rig thread. The publish leg's state into the supervisor; its effects back onto the rig. */
@@ -960,10 +980,9 @@ internal class LiveRig(
      */
     override fun stopLive() = h.post {
         cancelStepRetry()
-        publisher?.stop(); publisher = null
+        stopPublisher()
         returnLeg?.stop(); returnLeg = null
         swap.set(null)
-        view = null
         if (!isoLifecycle.wanted) stopAll() else {
             lastIntent = lastIntent?.copy(camera = false, mic = false)
             aenc?.release(); aenc = null
@@ -1005,7 +1024,7 @@ internal class LiveRig(
             isoFaultRetry.cancel()
             h.removeCallbacks(watchIsoRunnable)
             take?.let { Thread({ it.close(IsoClipStore.Status.INTERRUPTED) }, "rig-iso-close").start() }
-            publisher?.stop(); publisher = null
+            stopPublisher()
             returnLeg?.stop(); returnLeg = null
             swap.set(null)
             stopAll()
