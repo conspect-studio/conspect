@@ -318,8 +318,18 @@ The tag workflow only verified unsigned bundles. Do not repeat the phone upload 
    upload certificate in **Test and release → App integrity**. Under **Testing → Internal testing**, select the existing
    bundle for the TV form factor only. Read back both tracks. Stop unless both show `100001001` on `qa` and `tv:qa`.
    The phone-only readback does not qualify. `seed-ledger` trusts the operator's evidence and writes a verified row;
-   it does not query Play. Use only an isolated ledger checkout with the approved repository-scoped credential and
-   no personal Git credentials. Run from the source repository root with all four evidence variables set:
+    it does not query Play. Use only an isolated ledger checkout with the approved repository-scoped credential and
+    no personal Git credentials. From the source repository root, check the existing row first:
+
+    ```sh
+    python3 clients/androidtv/release/play_release.py ledger-status --ledger "${LEDGER_CHECKOUT:?}/ledger" \
+      --package studio.conspect.cast.tv --tag android/v0.1.1
+    ```
+
+    Proceed with the seed only if the command succeeds and returns `null`. If it returns a row, do not seed again.
+    Check that the row is committed and verified and matches the Play evidence. If it does not, stop and send
+    the discrepancy to the ledger owner for a reviewed correction. Do not delete the row, rewrite ledger history,
+    or allocate a new code to get past this check. Run the seed with all four evidence variables set:
 
    ```sh
    python3 clients/androidtv/release/play_release.py seed-ledger --ledger "${LEDGER_CHECKOUT:?}/ledger" \
