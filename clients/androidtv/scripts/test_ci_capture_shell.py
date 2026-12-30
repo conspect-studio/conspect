@@ -25,6 +25,21 @@ APP = cs.es.APP_ID
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
+@unittest.skipIf(yaml is None, "PyYAML is required for workflow wiring checks")
+class MoqSchedulingTests(unittest.TestCase):
+    def test_only_applying_probe_label_queues_moq_in_an_isolated_group(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/android-tv-capture.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        label_event = "github.event.action == 'labeled' && github.event.label.name == 'android-moq-probe'"
+        self.assertIn("labeled", workflow["on"]["pull_request"]["types"])
+        self.assertNotIn("unlabeled", workflow["on"]["pull_request"]["types"])
+        self.assertEqual(workflow["jobs"]["moq-probe"]["if"], "github.event_name == 'pull_request' && " + label_event)
+        self.assertIn("${{ " + label_event + " && 'moq' || 'capture' }}", workflow["concurrency"]["group"])
+        self.assertIn("!(" + label_event + ") &&", workflow["jobs"]["capture"]["if"])
+
+
 class MoqProbeProvenanceTests(unittest.TestCase):
     def test_revision_mismatch_stops_probe_and_failure_retains_log(self):
         workflow = (ROOT / ".github/workflows/android-tv-capture.yml").read_text()
