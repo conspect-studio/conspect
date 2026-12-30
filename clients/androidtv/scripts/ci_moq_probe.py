@@ -2691,6 +2691,15 @@ def leg_log(device, name: str, logs: Path) -> list[str]:
         return []
 
 
+def network_command_failures(events: list[dict]) -> list[str]:
+    bad = []
+    for label in ('network-off', 'network-on'):
+        matches = [e for e in events if e['event'] == label]
+        if len(matches) != 1 or not matches[0].get('exit') or any(code != 0 for code in matches[0]['exit']):
+            bad.append(f'{label}: command success not recorded')
+    return bad
+
+
 def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settle: float = 2.0, background=None,
              renew_refill: Path | None = None) -> tuple:
     """Play then publish on one booted device. Publish runs whatever play did, and both results are reported;
@@ -2741,6 +2750,7 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
     if background is not None:
         try:
             bg = background(fingerprint)
+            failures.extend(network_command_failures((bg or {}).get('events', [])))
         except es.Fail as exc:
             failures.append(f'background: {exc}')
     print('results:', json.dumps(dict(play=play, publish=publish, renew=renew if renew_refill is not None else None,
@@ -2896,10 +2906,7 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
     off = next((dev_ms(e) for e in events if e['event'] == 'network-off'), None)
     on = next((dev_ms(e) for e in events if e['event'] == 'network-on'), None)
     bad = [p for p in (clock_problem(e) for e in events) if p]
-    for label in ('network-off', 'network-on'):
-        matches = [e for e in events if e['event'] == label]
-        if len(matches) != 1 or not matches[0].get('exit') or any(code != 0 for code in matches[0]['exit']):
-            bad.append(f'{label}: command success not recorded')
+    bad.extend(network_command_failures(events))
     def window(t):
         ms = int(t.get('unix_ms', 0))
         return 'before' if off is None or ms < off else 'cut' if on is None or ms < on else 'after'

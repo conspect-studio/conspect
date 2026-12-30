@@ -136,6 +136,17 @@ class LegsTest(unittest.TestCase):
         self.assertIsNone(exc)
         self.assertEqual(result[3], commands)
 
+    def test_background_requires_one_successful_command_per_network_transition(self):
+        off = dict(event='network-off', exit=[0], started_ms=1000, applied_ms=1020)
+        on = dict(off, event='network-on', started_ms=121000, applied_ms=121020)
+        for events, label in [([on], 'network-off'), ([off, on, on], 'network-on'),
+                              ([dict(off, exit=[1]), on], 'network-off'), ([off, dict(on, exit=[])], 'network-on')]:
+            with self.subTest(events=events):
+                _, result, exc, _ = self.run_legs({'play': self.PLAY_OK, 'publish': self.PUBLISH_OK}, self.SUMMARY_OK,
+                                                 background=lambda _: dict(events=events))
+                self.assertIsNone(result)
+                self.assertIn(f'{label}: command success not recorded', str(exc))
+
     def test_probe_starts_after_boot_right_before_play_and_publish_uses_no_ticket(self):
         calls, result, exc, _ = self.run_legs({'play': self.PLAY_OK, 'publish': self.PUBLISH_OK}, self.SUMMARY_OK)
         self.assertIsNone(exc)
