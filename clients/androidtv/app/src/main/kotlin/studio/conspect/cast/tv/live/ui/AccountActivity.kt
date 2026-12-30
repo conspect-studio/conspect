@@ -56,7 +56,7 @@ class AccountActivity : Activity() {
     private val tokens: AccessTokens by lazy { AccountSession.shared { AccessTokens(http, KeystoreKey.store(this)) } }
     private val api by lazy { AccountApi(http) }
     private lateinit var body: LinearLayout
-    private var resume = false
+    private val resume get() = exchange.handoff.resumeRequested
     private enum class Outcome { SAVED, SAVE_FAILED, CANCELLED, REFUSED, UNREACHABLE }
     private class Exchange {
         val handoff = RedirectHandoff<Outcome>()
@@ -101,11 +101,11 @@ class AccountActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        resume = intent.getBooleanExtra(EXTRA_RESUME, false) || (state?.getBoolean("resume") ?: false)
+        exchange = lastNonConfigurationInstance as? Exchange ?: Exchange()
+        exchange.handoff.requestResume(intent.getBooleanExtra(EXTRA_RESUME, false) || (state?.getBoolean("resume") ?: false))
         LiveConnection.account = tokens
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(24), dp(24), dp(24)) }
         setContentView(ScrollView(this).apply { setBackgroundColor(BG); fitsSystemWindows = true; addView(body) })
-        exchange = lastNonConfigurationInstance as? Exchange ?: Exchange()
         if (!handleRedirect(intent)) {
             if (exchange.handoff.active) showExchange() else start()
         }
@@ -120,7 +120,7 @@ class AccountActivity : Activity() {
     override fun onNewIntent(i: Intent) {
         super.onNewIntent(i); setIntent(i)
         val asked = i.getBooleanExtra(EXTRA_RESUME, false)
-        if (asked) resume = true
+        exchange.handoff.requestResume(asked)
         if (handleRedirect(i) || !asked || exchange.handoff.active) return
         screen++
         preparingSignIn = null

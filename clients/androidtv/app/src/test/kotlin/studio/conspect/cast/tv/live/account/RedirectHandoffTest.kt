@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RedirectHandoffTest {
+    @Test fun lateResumeSurvivesRecreationWithAnOlderSavedState() {
+        val handoff = RedirectHandoff<String>()
+        assertFalse(handoff.resumeRequested)
+        assertTrue(handoff.begin("callback"))
+        handoff.requestResume(true) // Live intent after the old screen saved its state.
+        handoff.complete("saved")
+        handoff.requestResume(false) // Replacement has only the original callback intent.
+        handoff.attach { assertTrue(handoff.resumeRequested); true }
+        assertFalse(handoff.active)
+    }
+
     @Test fun competingCallbackCannotReplaceRunningOrUndeliveredExchange() {
         val handoff = RedirectHandoff<String>()
         assertTrue(handoff.begin("first"))
