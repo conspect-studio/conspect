@@ -89,8 +89,15 @@ internal class ConnectedPublish(
             throw e
         }
         val play = api.openSession(grant)
-        require(play.objectId == output && play.operations == listOf(Operation.PLAY_RETURN.wire) &&
-            play.excludes?.contains(publish.id) == true) { "Return session does not match the requested mix-minus" }
+        if (play.objectId != output || play.operations != listOf(Operation.PLAY_RETURN.wire) ||
+            play.excludes?.contains(publish.id) != true) {
+            val live = session
+            if (play.sessionId != live?.sessionId && play.token != live?.token) {
+                // Best effort, on the lease worker. Cleanup must not mask the validation failure.
+                runCatching { api.closeSession(grant, play) }
+            }
+            throw IllegalArgumentException("Return session does not match the requested mix-minus")
+        }
         return grant.engineBaseUrl to play
     }
 

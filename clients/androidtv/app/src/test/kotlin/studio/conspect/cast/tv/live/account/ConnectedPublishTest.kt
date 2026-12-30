@@ -68,10 +68,13 @@ class ConnectedPublishTest {
             "operations":["play_return"],"excludes":["cam-1"]}"""
         for (bad in listOf(play.replace("out-1", "out-2"), play.replace("play_return", "publish_camera"),
             play.replace("cam-1", "cam-2"), play.replace("[\"cam-1\"]", "null"))) {
-            val h = http(EngineResponse(201, grant, null), EngineResponse(201, bad, null))
+            val calls = mutableListOf<String>()
+            val h = http(EngineResponse(201, grant, null), EngineResponse(201, bad, null),
+                EngineResponse(204, null, null), calls = calls)
             val p = ConnectedPublish(AccountApi(h, "https://api.example.net/v0"),
                 { ConnectedPublish.AccessResult.Token("acc.X") }, target, target.publishObjects.first(), install)
             assertTrue(runCatching { p.openReturn("out-1") }.exceptionOrNull() is IllegalArgumentException)
+            assertEquals("DELETE https://studio-a.example.net/api/v1/account/sessions/ses_2 ces1.", calls.last())
         }
     }
 
