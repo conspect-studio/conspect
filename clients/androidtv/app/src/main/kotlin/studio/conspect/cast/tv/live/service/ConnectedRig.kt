@@ -17,6 +17,7 @@ import studio.conspect.cast.tv.live.session.HttpsEngineHttp
 import studio.conspect.cast.tv.live.session.PersonReason
 import studio.conspect.cast.tv.live.session.RenewOutcome
 import studio.conspect.cast.tv.live.account.ConnectedPublish
+import studio.conspect.cast.tv.live.account.AccountRefused
 
 /**
  * What the connected flow hands the live service for one broadcast: where to publish and with which session
@@ -46,7 +47,16 @@ internal class LiveDestination(
                     private var current: EnginePlayLeases? = null
                     @Synchronized override fun acquire(): Lease {
                         val source = current ?: run {
-                            val (base, play) = publish.openReturn(output.id)
+                            val (base, play) = try {
+                                publish.openReturn(output.id)
+                            } catch (e: AccountRefused) {
+                                val failure = LegFailure.fromHttp(e.status, e.problem)
+                                // An unnamed account refusal must not renew the live publish session.
+                                throw LeaseRefused(when (failure) {
+                                    is LegFailure.SessionAuth, LegFailure.SessionEnded -> LegFailure.Network("Return access unavailable")
+                                    else -> failure
+                                })
+                            }
                             EnginePlayLeases(HttpsEngineHttp(null), base, output.id, { play.token }, SystemClock::elapsedRealtime)
                                 .also { current = it }
                         }
