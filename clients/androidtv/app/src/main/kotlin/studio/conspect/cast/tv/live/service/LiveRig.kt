@@ -408,8 +408,12 @@ internal class LiveRig(
         val wantAudio = intent.mic && audio != null && e.audio
         stopVideo()
         startPublisher(wantVideo, wantAudio)
-        if (wantVideo) startVideo()
-        old?.stop()
+        try {
+            if (wantVideo) startVideo()
+        } finally {
+            // Once replaced, the old publisher has no owner even if codec construction throws.
+            old?.stop()
+        }
     }
 
     /**
