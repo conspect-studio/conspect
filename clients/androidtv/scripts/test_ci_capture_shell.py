@@ -158,8 +158,14 @@ class ContractTests(unittest.TestCase):
         self.assertIn("inputs.shell_form == 'none'", capture)  # the TV job is skipped for a shell dispatch
         self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["shell_form"]["default"], "none")
         self.assertEqual(workflow["permissions"], {"contents": "read"})
-        self.assertNotIn("secrets.", text)
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", yaml.safe_dump({
+            **workflow, "jobs": {name: value for name, value in workflow["jobs"].items() if name != "moq-probe"},
+        }))
+        moq = workflow["jobs"]["moq-probe"]
+        login = next(s for s in moq["steps"] if s.get("uses", "").startswith("docker/login-action@"))
+        self.assertEqual(login["with"]["registry"], "ghcr.io")
+        self.assertEqual(login["with"]["password"], "${{ secrets.GITHUB_TOKEN }}")
+        self.assertEqual(text.count("secrets."), 1)
         self.assertNotIn("--licenses", text)
         steps = workflow["jobs"]["shell"]["steps"]
         uploads = {s["if"]: s["with"]["path"] for s in steps if "upload-artifact" in s.get("uses", "")}
