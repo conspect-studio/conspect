@@ -930,21 +930,28 @@ class LiveActivity : Activity() {
 
     private fun goLive() {
         if ((service?.state()?.mode as? LiveMode.Running)?.iso == true) return
+        val cameraGranted = checkSelfPermission(Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val cameraAsked = ReadinessProbe.askedBefore(this, Manifest.permission.CAMERA)
+        // After a camera denial, Go live can honor the screen's mic-only offer rather than ask again.
+        val sendCamera = PermissionAsk.cameraForStart(wantCamera, cameraGranted, cameraAsked, useMic)
         val missing = buildList {
-            if (wantCamera && checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.CAMERA)
+            if (sendCamera && !cameraGranted) add(Manifest.permission.CAMERA)
             if (useMic && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
-                add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (missing.any { it != Manifest.permission.POST_NOTIFICATIONS }) {
-            // Camera and mic are asked at the tap; the tap still counts once they are granted.
+        if (missing.isNotEmpty()) {
+            if (missing.any { PermissionAsk.of(false, ReadinessProbe.askedBefore(this, it), shouldShowRequestPermissionRationale(it)) == Ask.SETTINGS }) {
+                settings(appDetails())
+                return
+            }
             ReadinessProbe.markAsked(this, missing.toTypedArray())
             requestPermissions(missing.toTypedArray(), REQ_PERMS); return
         }
-        if (missing.isNotEmpty() && !notificationsAnswered) {
+        if (!notificationsAnswered && Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             // Asked at the tap, before going live: the interrupted alert and the shade's Stop depend on it.
-            ReadinessProbe.markAsked(this, missing.toTypedArray())
-            requestPermissions(missing.toTypedArray(), REQ_NOTIF); return
+            val notifications = arrayOf(Manifest.permission.POST_NOTIFICATIONS)
+            ReadinessProbe.markAsked(this, notifications)
+            requestPermissions(notifications, REQ_NOTIF); return
         }
         val chain = studio.conspect.cast.tv.live.service.LiveConnection.chain()
         if (chain != null && chain.nearForGoLive && !chainAnswered) {
@@ -966,9 +973,9 @@ class LiveActivity : Activity() {
                 .setNegativeButton("Not now", null).show()
             return
         }
-        if (!wantCamera && !useMic) return
-        val i = LiveIntent(engine, obj, camera = wantCamera, mic = useMic, iso = wantCamera && wantIso, returnOn = returnOn,
-            startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION), cameraId = chosenCamera)
+        if (!sendCamera && !useMic) return
+        val i = LiveIntent(engine, obj, camera = sendCamera, mic = useMic, iso = sendCamera && wantIso, returnOn = returnOn,
+            startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION), cameraId = chosenCamera.takeIf { sendCamera })
         // The preview camera hands the device (and the camera gate) to the live camera, which shows on the same surface.
         previewCamera.detach()
         val svc = Intent(this, LiveService::class.java).setAction(LiveService.ACTION_START).putExtra(LiveService.EXTRA_INTENT, i.toJson())

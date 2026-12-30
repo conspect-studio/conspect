@@ -46,6 +46,10 @@ internal data class Facts(
 internal enum class Ask { PROMPT, SETTINGS }
 
 internal object PermissionAsk {
+    /** A new Go live tap after camera denial can start with the selected mic instead. */
+    fun cameraForStart(wantCamera: Boolean, granted: Boolean, askedBefore: Boolean, wantMic: Boolean): Boolean =
+        wantCamera && (granted || !askedBefore || !wantMic)
+
     fun of(granted: Boolean, askedBefore: Boolean, rationale: Boolean): Ask? = when {
         granted -> null
         !askedBefore || rationale -> Ask.PROMPT

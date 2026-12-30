@@ -32,6 +32,14 @@ class ReadinessFixTest {
         assertEquals(CheckState.OK, Readiness.rows(f).single { it.check == Check.CAMERA }.state)
     }
 
+    @Test fun cameraDenialOffersMicOnlyOnlyWhenMicIsSelected() {
+        assertEquals(true, PermissionAsk.cameraForStart(true, false, false, true))
+        assertEquals(false, PermissionAsk.cameraForStart(true, false, true, true))
+        assertEquals(true, PermissionAsk.cameraForStart(true, false, true, false))
+        assertEquals(true, PermissionAsk.cameraForStart(true, true, true, true))
+        assertEquals(false, PermissionAsk.cameraForStart(false, true, true, true))
+    }
+
     @Test fun belowThirteenNotificationsOffInSettingsIsARowWithSettings() {
         val off = Readiness.rows(f.copy(notificationsShown = false))
         val row = off.single { it.check == Check.NOTIFICATIONS }
