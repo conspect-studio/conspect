@@ -381,7 +381,8 @@ def smoke(transfer: pathlib.Path, serial: str, avd: str, adb_binary: pathlib.Pat
 
 def build() -> None:
     gradlew = ROOT / "gradlew"
-    result = subprocess.run([str(gradlew), "--no-daemon", "assembleDebug", "assembleDebugAndroidTest"],
+    result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "gradle_retry.py"),
+                             str(gradlew), "--no-daemon", "assembleDebug", "assembleDebugAndroidTest"],
                             cwd=ROOT, check=False)
     if result.returncode != 0:
         raise Fail("build", "gradle assembleDebug assembleDebugAndroidTest failed")

@@ -82,7 +82,7 @@ jobs:
           "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: build the debug, instrumentation and unsigned release APKs
         run: |
-          python3 -B scripts/gradle_retry.py ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
+          python3 -B scripts/emulator_smoke.py build
           ./gradlew --no-daemon assembleRelease
       - name: boot, smoke and capture
         timeout-minutes: 40
