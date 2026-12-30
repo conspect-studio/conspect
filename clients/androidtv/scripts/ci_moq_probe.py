@@ -2335,6 +2335,20 @@ RECV_MAX_GAP_S = 3  # outside the network loss, no event may silence the receive
 RECV_RECOVER_S = 30  # after the network returns, media must arrive again within this
 
 
+def network_gap_failures(recv: dict[int, tuple[int, int]], events: list[dict]) -> list[str]:
+    """Require a receiver gap, not just successful commands. This does not establish outage duration."""
+    off = next((e for e in events if e['event'] == 'network-off'), None)
+    on = next((e for e in events if e['event'] == 'network-on'), None)
+    if off is None or on is None:
+        return ['network cut: missing command timing']
+    # Only whole host seconds after enable returned and before disable started. A closed session emits no row.
+    start = (off['applied_ms'] + 999) // 1000
+    end = on['started_ms'] // 1000
+    if not any(recv.get(s, (0, 0)) == (0, 0) for s in range(start, end)):
+        return ['network-off: no full second without both audio and video at receiver']
+    return []
+
+
 def require_receiver(rows: list[dict]) -> list[str]:
     """The owner's rule, judged where it matters: at the receiver. Returns the failures. The network-off window is
     the one gap allowed; at network-on, media must be back within RECV_RECOVER_S."""
@@ -2656,6 +2670,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     print('size steps (make before break): ' + json.dumps(verdict['size_handoffs']), file=sys.stderr)
     kill_bad += handoff_bad
     if recv:
+        receiver_bad += network_gap_failures(recv, done)
         verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS + SAVER_EVENTS, app_log=app_log)
         verdict['steps'] = step_report(app_log, recv)
         for row in verdict['steps']:

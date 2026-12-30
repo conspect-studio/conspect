@@ -259,6 +259,18 @@ class BackgroundTest(unittest.TestCase):
 
 
 class ReceiverTest(unittest.TestCase):
+    def test_network_cut_requires_both_streams_absent_inside_command_bounds(self):
+        for duration in (120, 600):
+            events = [dict(event='network-off', applied_ms=1500), dict(event='network-on', started_ms=1500 + duration * 1000)]
+            for media in ((30, 47), (0, 47), (30, 0), (0, 0)):
+                with self.subTest(duration=duration, media=media):
+                    # Partial seconds at both edges are absent and must not count as a cut.
+                    recv = {s: (30, 47) for s in range(2, duration + 1)}
+                    recv[10] = media
+                    self.assertEqual(bool(mp.network_gap_failures(recv, events)), media != (0, 0))
+                    del recv[10]  # A disconnected session emits no per-second line.
+                    self.assertEqual(mp.network_gap_failures(recv, events), [])
+
     def test_export_removes_receiver_token_even_outside_ready_line(self):
         with tempfile.TemporaryDirectory() as d:
             receiver = mp.Receiver(None)
