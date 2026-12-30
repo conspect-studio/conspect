@@ -11,20 +11,26 @@ export JAVA_HOME=${JAVA_HOME:?}
 W=${1:-$PWD}
 OTHER=$(ls $S/cp/*.jar | grep -v android-all | tr '\n' ':')
 SRC="$W/main/kotlin/studio/conspect/cast/tv/live $W/main/kotlin/studio/conspect/cast/tv/iso/camera $W/main/kotlin/studio/conspect/cast/tv/iso/store $(ls $W/main/kotlin/studio/conspect/cast/tv/iso/*.kt) $W/main/kotlin/studio/conspect/cast/tv/Passphrase.kt /tmp/rstub /tmp/stubs3"
-rm -rf /tmp/apiL /tmp/apiH
-$S/kotlinc/kotlinc/bin/kotlinc -no-jdk -nowarn -jvm-target 1.8 -cp "$S/android-24-sdk.jar:$OTHER" -d /tmp/apiL $SRC > /tmp/apiL.log 2>&1
-$S/kotlinc/kotlinc/bin/kotlinc -nowarn -jvm-target 17 -cp "$(ls $S/cp/*.jar | tr '\n' ':')" -d /tmp/apiH $SRC > /tmp/apiH.log 2>&1
-python3 - <<'PY'
+ROOT=$(git rev-parse --show-toplevel) || exit 1
+RUN=$(mktemp -d "$ROOT/.android-api24.XXXXXXXX") || exit 1
+case "$RUN" in "$ROOT"/.android-api24.????????) ;; *) exit 1 ;; esac
+trap 'if [[ -d "$RUN" && ! -L "$RUN" ]]; then rm -rf -- "$RUN"; fi' EXIT
+"$S/kotlinc/kotlinc/bin/kotlinc" -no-jdk -nowarn -jvm-target 1.8 -cp "$S/android-24-sdk.jar:$OTHER" -d "$RUN/apiL" $SRC > "$RUN/apiL.log" 2>&1
+"$S/kotlinc/kotlinc/bin/kotlinc" -nowarn -jvm-target 17 -cp "$(ls $S/cp/*.jar | tr '\n' ':')" -d "$RUN/apiH" $SRC > "$RUN/apiH.log" 2>&1
+HIGH_STATUS=$?
+python3 - "$RUN" "$HIGH_STATUS" <<'PY'
 import re, sys
+from pathlib import Path
+run = Path(sys.argv[1])
 def errs(p):
     out = {}
     for m in re.finditer(r'^(\S+?\.kt):(\d+):\d+: error: (.*)$', open(p).read(), re.M):
         out.setdefault((m.group(1), int(m.group(2))), m.group(3))
     return out
-low, high = errs('/tmp/apiL.log'), errs('/tmp/apiH.log')
+low, high = errs(run / 'apiL.log'), errs(run / 'apiH.log')
 plain = [f'{f.split("/src/")[-1]}:{line}: {msg}' for (f, line), msg in sorted(high.items())]
-if not any(True for _ in re.finditer(r'\S', open('/tmp/apiH.log').read())) and not __import__('os').path.isdir('/tmp/apiH'):
-    plain.append('full-API compile produced no output')
+if int(sys.argv[2]) and not plain:
+    plain.append('full-API compiler failed: ' + (run / 'apiH.log').read_text().strip())
 bad = []
 for (f, line), msg in sorted(low.items()):
     if (f, line) in high or 'cannot infer' in msg:
