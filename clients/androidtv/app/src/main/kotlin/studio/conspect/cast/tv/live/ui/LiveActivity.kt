@@ -23,6 +23,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import studio.conspect.cast.tv.live.service.CheckRow
 import studio.conspect.cast.tv.live.service.LiveIntent
 import studio.conspect.cast.tv.live.service.LiveMode
 import studio.conspect.cast.tv.live.service.LiveService
@@ -137,7 +138,7 @@ class LiveActivity : Activity() {
                 val flow = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)
                     ?.takeIf { service?.state()?.mode is LiveMode.Running }?.stopped()
                 if (flow != lastFlow) { lastFlow = flow; render() }
-                else if (service?.state()?.mode is LiveMode.Running) paintLiveStatus(LiveScreenModel.screen(facts()))
+                else if (service?.state()?.mode is LiveMode.Running) paintLiveStatus(LiveScreenModel.screen(facts(statusOnly = true)))
             }
             root.postDelayed(this, 100)
         }
@@ -496,7 +497,8 @@ class LiveActivity : Activity() {
         if (micRow.contentDescription?.toString() != said) micRow.contentDescription = said
     }
 
-    private fun facts(): ScreenFacts {
+    private var readinessRows: List<CheckRow> = emptyList()
+    private fun facts(statusOnly: Boolean = false): ScreenFacts {
         val c = service?.state()
         val r = c?.mode as? LiveMode.Running
         val phase = when {
@@ -505,7 +507,7 @@ class LiveActivity : Activity() {
             service?.everSent == true -> LivePhase.NOT_SENDING
             else -> LivePhase.CONNECTING
         }
-        val rows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = true, wantMic = wantMic, wantIso = wantIso))
+        if (!statusOnly) readinessRows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = true, wantMic = wantMic, wantIso = wantIso))
         val rig = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
         val flow = if (phase == LivePhase.SENDING) rig?.stopped() else null
         // One state (lead, run 51904479070, font 2.0: "Camera could not start" over a live picture while the chip
@@ -521,7 +523,7 @@ class LiveActivity : Activity() {
             // REC only while the rig's file is really being written (a take that could not start shows no timer).
             muted = c?.muted == true, inCall = c?.inCall == true, iso = r?.iso == true && rig?.isoRecording == true,
             isoWanted = r?.iso == true,
-            returnOn = r?.intent?.returnOn ?: returnOn, readiness = rows, ended = if (r == null) ended else null,
+            returnOn = r?.intent?.returnOn ?: returnOn, readiness = readinessRows, ended = if (r == null) ended else null,
             fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
             sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown",
             cameraStopped = flow?.camera, micStopped = flow?.mic, returnAvailable = if (r != null) rig?.returnAvailable else null,
@@ -536,8 +538,11 @@ class LiveActivity : Activity() {
             isoProblem = if (r != null) rig?.isoProblem else null)
     }
 
+    private var paintedTally: Chip? = null
+    private var paintedInfo: InfoRow? = null
     private fun paintLiveStatus(s: Screen) {
-        s.tally?.let { t ->
+        s.tally?.takeIf { it != paintedTally }?.let { t ->
+            paintedTally = t
             tally.text = t.text
             val ink = if (t.style == ChipStyle.FILLED) BG else WHITE
             tally.setTextColor(ink)
@@ -545,8 +550,9 @@ class LiveActivity : Activity() {
             tally.setCompoundDrawablesRelative(t.icon?.let { icon(res(it), 20, ink) }, null, null, null)
         }
         rec.visibility = if (s.rec != null) View.VISIBLE else View.GONE
-        rec.text = s.rec
-        s.info?.let { info ->
+        if (rec.text.toString() != s.rec.orEmpty()) rec.text = s.rec
+        s.info?.takeIf { it != paintedInfo }?.let { info ->
+            paintedInfo = info
             infoRight.text = info.right
             infoRight.setTextColor(if (info.rightWarn) AMBER else WHITE)
             infoRight.setCompoundDrawablesRelative(info.rightIcon?.let { icon(res(it), 20, if (info.rightWarn) AMBER else WHITE) }, null, null, null)
