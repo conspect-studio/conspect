@@ -194,6 +194,7 @@ class AccessTokensTest {
         now = 2_000; a.get()
         assertEquals(1_000L, st.loadFirstAuthMs())
         val restarted = AccessTokens(Http(ArrayDeque()), st, { 1_000L + 26L * 86_400_000 }, "https://a/t")
+        restarted.refreshChainSnapshot()
         val c = checkNotNull(restarted.chain())
         assertEquals(4L, c.daysLeft); assertTrue(c.warn); assertFalse(c.nearForGoLive)
         assertEquals("Sign in again within 4 days to keep connecting to the studio.", c.text)
