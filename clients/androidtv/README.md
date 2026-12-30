@@ -144,6 +144,15 @@ python3 scripts/emulator_smoke.py verify /path/to/transfer
 python3 scripts/emulator_smoke.py smoke /path/to/transfer --serial emulator-5554 --avd <your-tv-avd>
 ```
 
+### Reuse a CI build instead of building in the container
+
+Choose one successful Android job for the intended PR head. Record the run URL, PR head and **Built revision** from
+the `Android smoke APKs` summary (normally a synthetic merge commit on PRs). Extract `conspect-cast-tv-debug.apk`
+and `conspect-cast-tv-debug-androidTest.apk` from that same job into an empty transfer directory. Keep just
+`app-debug.apk` and `app-debug-androidTest.apk`. Copy the two checksum lines from the job summary verbatim into
+`SHA256SUMS` there, without the code fences. Do not regenerate checksums from the downloads. Run `verify` and
+`smoke` as above; reject a mismatch or missing summary. Record both digests with the local result.
+
 ### What `smoke` checks
 
 1. The local `adb version` (no server, no host request) gives the client protocol: `1.0.41` maps to `0029`. The operator's

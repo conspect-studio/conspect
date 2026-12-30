@@ -2464,10 +2464,12 @@ jobs:
       - name: Record APK build revision and digests
         run: |
           revision=$(git rev-parse HEAD)
-          digests=$(sha256sum app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk)
+          # Use the transfer filenames expected by emulator_smoke.py verify.
+          app=$(cd app/build/outputs/apk/debug && sha256sum app-debug.apk)
+          tests=$(cd app/build/outputs/apk/androidTest/debug && sha256sum app-debug-androidTest.apk)
           {
             printf '### Android smoke APKs\n\nBuilt revision: `%s`\n\n' "$revision"
-            printf '```text\n%s\n```\n' "$digests"
+            printf '```text\n%s\n%s\n```\n' "$app" "$tests"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the debug APK
         uses: actions/upload-artifact@v7
