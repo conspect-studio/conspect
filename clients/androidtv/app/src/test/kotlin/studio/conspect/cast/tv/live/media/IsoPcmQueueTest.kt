@@ -22,25 +22,51 @@ class IsoPcmQueueTest {
         }
     }
 
-    @Test fun finishDrainConsumesAdmittedBlocksInOrderBeforeEndMarker() {
+    @Test fun drainWaitsForInputsAndOrdersPcmBeforeEos() {
         val q = IsoPcmQueue<Int>()
-        repeat(4) { assertFalse(q.offer(it)) }
         val encoded = mutableListOf<Int>()
-        val eos = mutableListOf("eos")
-        val drained = q.drainTo { block -> encoded += block; true }
-        assertTrue(drained)
-        assertEquals(listOf(0, 1, 2, 3), encoded)
-        assertFalse(q.isNotEmpty())
-        eos += "after-drain"
-        assertEquals(listOf("eos", "after-drain"), eos)
+        val eos = mutableListOf<Int>()
+        val drain = IsoAudioDrain(q, { block, _ -> if (block != null) encoded += block }, { eos += it })
+
+        drain.inputAvailable(10) // codec callback arrives before finish barrier
+        q.offer(1)
+        q.offer(2)
+        drain.pcmPosted()
+        assertEquals(listOf(1, 2), encoded)
+
+        drain.finish() // no spare input remains: EOS waits for a later callback
+        assertTrue(eos.isEmpty())
+        drain.inputAvailable(11)
+        assertEquals(listOf(11), eos)
+        assertTrue(drain.complete)
+        drain.inputAvailable(12)
+        assertEquals(listOf(11), eos)
     }
 
-    @Test fun finishDrainLeavesUnconsumedBlocksForExplicitDiscardAccounting() {
+    @Test fun spareInputQueuesEosAfterPendingPcm() {
         val q = IsoPcmQueue<Int>()
-        repeat(3) { assertFalse(q.offer(it)) }
-        val drained = q.drainTo { it < 1 }
-        assertFalse(drained)
-        assertEquals(2, q.discardAll())
+        val encoded = mutableListOf<Int>()
+        val eos = mutableListOf<Int>()
+        val drain = IsoAudioDrain(q, { block, _ -> if (block != null) encoded += block }, { eos += it })
+        q.offer(5)
+        drain.inputAvailable(1)
+        drain.inputAvailable(2)
+        drain.finish()
+        assertEquals(listOf(5), encoded)
+        assertEquals(listOf(2), eos)
+    }
+
+    @Test fun timeoutCountsAndDiscardsPendingBlocksWithoutEos() {
+        val q = IsoPcmQueue<Int>()
+        val eos = mutableListOf<Int>()
+        val drain = IsoAudioDrain(q, { _, _ -> error("no input was available") }, { eos += it })
+        repeat(3) { q.offer(it) }
+        drain.finish()
+        assertEquals(3, drain.timeout())
+        assertEquals(3, drain.discarded)
         assertFalse(q.isNotEmpty())
+        assertTrue(eos.isEmpty())
+        drain.inputAvailable(9)
+        assertEquals(listOf(9), eos)
     }
 }
