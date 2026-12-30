@@ -99,7 +99,6 @@ internal class LiveSupervisor(
     private var renewing = false
     private var renewAttempts = 0
     private var nextRenewAllowedAt = 0L
-    private var retryOldSession = false
     private var renewAt: Long? = null
     private var signInNeeded = false
     private var videoRetryAt: Long? = null
@@ -160,7 +159,7 @@ internal class LiveSupervisor(
             HoldKind.SESSION -> when {
                 signInNeeded -> later(e.leg, e.nowMs + heldRetryMs)
                 renewing || renewAt != null -> emptyList() // one renewal serves every leg
-                e.nowMs < nextRenewAllowedAt -> scheduleRenew(nextRenewAllowedAt, retryOld = false)
+                e.nowMs < nextRenewAllowedAt -> scheduleRenew(nextRenewAllowedAt)
                 else -> renew()
             }
             HoldKind.ENCODING -> when {
@@ -286,9 +285,8 @@ internal class LiveSupervisor(
 
     private fun renew(): List<SupEffect> { renewing = true; renewAt = null; return listOf(SupEffect.RenewSession) }
 
-    private fun scheduleRenew(at: Long, retryOld: Boolean): List<SupEffect> {
+    private fun scheduleRenew(at: Long): List<SupEffect> {
         renewAt = at
-        retryOldSession = retryOld
         return listOf(SupEffect.ScheduleTick(at))
     }
 
@@ -313,8 +311,8 @@ internal class LiveSupervisor(
                 } else sessionHeld().map { held.remove(it); SupEffect.Resume(it) }
             }
             RenewOutcome.BACKEND_UNREACHABLE -> {
-                // Keep retrying the engine too: the old session may still be good (a proxy 401, a blip).
-                scheduleRenew(nextRenewAllowedAt, retryOld = true)
+                // Do not resume the old credential in parallel: opening a new session can end it as taken over.
+                scheduleRenew(nextRenewAllowedAt)
             }
             RenewOutcome.REFRESH_REFUSED -> {
                 signInNeeded = true
@@ -336,7 +334,6 @@ internal class LiveSupervisor(
             renewAt = null
             if (sessionHeld().isNotEmpty()) {
                 fx += renew()
-                if (retryOldSession) sessionHeld().forEach { leg -> fx += SupEffect.Resume(leg) }
             }
         } }
         for ((leg, at) in retryAt.entries.toList()) {

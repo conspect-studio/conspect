@@ -103,6 +103,15 @@ class RefusalTest {
         assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.PersonDecided(LegId.PUBLISH, 120_001)))
     }
 
+    @Test fun backendRetryDoesNotResumeTheOldCredentialAlongsideRenewal() {
+        val s = sup()
+        assertEquals(listOf(SupEffect.RenewSession),
+            s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.SessionEnded, HoldKind.SESSION, 0)))
+        assertEquals(listOf(SupEffect.ScheduleTick(2_010)), s.on(SupEvent.Renewed(RenewOutcome.BACKEND_UNREACHABLE, 10)))
+        assertEquals(listOf(SupEffect.RenewSession), s.on(SupEvent.Tick(2_010)))
+        assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.Renewed(RenewOutcome.OK, 2_020)))
+    }
+
     @Test fun freshSessionsThatCannotAcquireALeaseBackOffUntilPublishRecovers() {
         val s = sup()
         fun denied(at: Long) = s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.fromHttp(401), HoldKind.SESSION, at))
