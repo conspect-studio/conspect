@@ -219,7 +219,8 @@ by default, and the dialog only lists them).
 ### Tests
 
 `python3 -m unittest discover -s scripts` also runs the capture script's checks.
-`python3 -m unittest -q scripts/test_emulator_smoke.py` runs 42 protocol-fixture cases with a loopback smart-socket fixture and
+From `clients/androidtv`, run `python3 -B -m unittest discover -s scripts -p 'test_emulator_smoke.py' -q`.
+The suite uses a loopback smart-socket fixture and
 a recording fake `adb`. No SDK, emulator or device is used. The cases cover transfer verification (including symlink, FIFO,
 oversize and checksum refusals), private staging, endpoint validation, the no-server path, the no-kill/no-start guarantee,
 serial and AVD identity, boot, feature and API checks, the launch resolve and start path, and instrumentation pass and fail
