@@ -17,11 +17,12 @@ Deploy the compatible engine before releasing connected Android publishing. A la
 | Hold-to-stop in the app, or the notification's Stop and its confirm | Live stops. The ISO keeps recording until its own stop. |
 | "Stop all" in the app | Live and the ISO stop. |
 | Android's Stop (task manager) or force-stop | Ends everything. The next launch shows "Stopped by you". |
-| Battery about 5 % and not charging | Warns, closes the ISO safely, ends. The next launch shows "Ended: battery". |
+| Low battery, not charging | At 15 %, use half-size video; at 10 %, use the lowest resolution. Warn at 15 %, 10 %, and 5 %. Battery level alone does not stop the broadcast or turn off video. |
+| Android shuts down the phone | The broadcast ends. A battery shutdown can show "Ended: battery" on the next launch. |
 | Lock, Home, app switch, recents swipe, rotation, activity death, low memory | Nothing stops. |
 | Swiping the notification away | Re-posted at once; nothing stops. |
 | Phone call, or another app takes the mic | If video is already flowing, it can continue. A connected mic-only broadcast sends silence. The mic returns when available unless the user muted it. |
-| Heat, low battery | Lower the bitrate, then the frame rate, then the resolution, then audio only. Nothing stops. |
+| Heat | Reduce bitrate at moderate heat and resolution at severe or critical heat. Video keeps its configured frame rate. At Android's emergency or shutdown thermal status, the app switches to audio only. |
 | Storage full | The ISO closes. Live continues. |
 | Encoder, camera or audio error | Only that part restarts, at once and then with backoff, for as long as live runs. |
 | Network loss, engine restart, refused sign-in refresh | Retried for ever. A refused refresh is only a "Sign in again" notice. |
