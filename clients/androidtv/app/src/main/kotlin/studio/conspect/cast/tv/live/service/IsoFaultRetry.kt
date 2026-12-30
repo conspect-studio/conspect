@@ -20,3 +20,6 @@ internal class IsoFaultRetry {
 
     val pending: Boolean get() = generation != null
 }
+
+/** A video encoder/step transition must keep a camera required by a pending ISO, even before a take exists. */
+internal fun cameraRequiredForIso(isoPresent: Boolean, isoWanted: Boolean): Boolean = isoPresent || isoWanted

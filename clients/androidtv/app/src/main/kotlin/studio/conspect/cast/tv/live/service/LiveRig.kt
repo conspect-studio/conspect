@@ -570,7 +570,7 @@ internal class LiveRig(
 
     /** Live video only: the camera stays on while the ISO records. */
     private fun stopVideo() {
-        if (iso == null) stopCamera()
+        if (!cameraRequiredForIso(iso != null, isoLifecycle.wanted)) stopCamera()
         swap.set(null)
     }
 
@@ -752,7 +752,7 @@ internal class LiveRig(
         val cur = venc
         val c = configFor(step)
         when {
-            !liveVideoWanted() -> { swap.set(null); if (iso == null) stopCamera() }
+            !liveVideoWanted() -> { swap.set(null); if (!cameraRequiredForIso(iso != null, isoLifecycle.wanted)) stopCamera() }
             cur == null || !cameraOn -> startVideo()
             cur.cfg.width == c.width && cur.cfg.height == c.height && cur.cfg.fps == c.fps -> {
                 cur.setBitrate(c.bitrateBps)

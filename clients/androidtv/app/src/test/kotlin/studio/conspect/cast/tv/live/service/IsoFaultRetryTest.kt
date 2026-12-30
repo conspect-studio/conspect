@@ -4,6 +4,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class IsoFaultRetryTest {
+    @Test fun pendingIsoKeepsCameraAcrossLiveVideoTransitions() {
+        assertTrue(cameraRequiredForIso(isoPresent = false, isoWanted = true))
+        assertTrue(cameraRequiredForIso(isoPresent = true, isoWanted = true))
+        assertFalse(cameraRequiredForIso(isoPresent = false, isoWanted = false))
+    }
+
     @Test fun delayedRetryWaitsForCameraThenCanRunIsoOnly() {
         val retry = IsoFaultRetry()
         retry.schedule(41L, mic = true)
