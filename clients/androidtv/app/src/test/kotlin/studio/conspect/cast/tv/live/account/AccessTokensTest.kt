@@ -206,7 +206,7 @@ class AccessTokensTest {
         val st = store()
         st.save(Tokens("expired", 0, "old-refresh", null, first))
         val http = Http(ArrayDeque(listOf(EngineResponse(400, """{"error":"invalid_grant"}""", null))))
-        fun restart() = AccessTokens(http, st, { now }, "https://a/t")
+        fun restart() = AccessTokens(http, st, { now }, "https://a/t").also { it.refreshChainSnapshot() }
         val a = restart()
         assertEquals(1L, a.chain()?.daysLeft)
         now = deadline
