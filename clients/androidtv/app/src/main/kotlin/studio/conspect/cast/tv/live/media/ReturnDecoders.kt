@@ -343,7 +343,7 @@ internal class AudioDecoder(
     internal class Pcm(val buf: java.nio.ByteBuffer, val ptsUs: Long) { var started = false }
     private val pendingQueue = PendingPcmQueue()
     private val pending get() = pendingQueue.blocks
-    @Volatile private var pendingBytes = 0
+    private val pendingBytes get() = pendingQueue.bytes
     /** Live-edge trims: AAC frames dropped from the input queue and ms of PCM dropped before the track. */
     @Volatile var edgeDroppedUnits = 0L
         private set
@@ -481,8 +481,9 @@ internal class AudioDecoder(
         while (it.hasNext() && n > 0) {
             val p = it.next()
             if (skip > 0) { skip--; continue }
-            it.remove(); pendingBytes -= p.buf.remaining(); n--
-            edgeDroppedPcmMs += p.buf.remaining() * 1000L / (sampleRate * channels * 2)
+            val bytes = pendingQueue.remove(p)
+            n--
+            edgeDroppedPcmMs += bytes * 1000L / (sampleRate * channels * 2)
         }
         repeat(plan.inputCount) { if (input.size > 1 && input.poll() != null) edgeDroppedUnits++ }
         // Whole coded frames and whole decoded buffers only; the PCM after the splice fades in over a few ms, so
@@ -528,7 +529,7 @@ internal class AudioDecoder(
         input.clear(); freeInputs.clear()
         runCatching { codec?.flush(); codec?.start() }
         runCatching { track?.pause(); track?.flush(); track?.play() }
-        pendingQueue.clear(); pendingBytes = 0
+        pendingQueue.clear()
         written = 0; firstMediaUs = Long.MIN_VALUE; runs.clear()
         reportFirst = true
         // A new leg: what was audible belongs to the old timeline.
@@ -571,7 +572,6 @@ internal class AudioDecoder(
                     // The started head cannot be discarded, but it must not exempt the rest of the queue from its cap.
                     val limit = sampleRate * channels * 2 * MAX_PENDING_MS / 1000
                     droppedFrames += pendingQueue.trim(limit) / (2 * channels)
-                    pendingBytes = pendingQueue.bytes
                     drain()
                 }
                 c.releaseOutputBuffer(index, false)
@@ -604,10 +604,9 @@ internal class AudioDecoder(
             }
             val want = b.remaining()
             val n = t.write(b, want, AudioTrack.WRITE_NON_BLOCKING)
-            if (n < 0) { pendingQueue.clear(); pendingBytes = 0; return }
+            if (n < 0) { pendingQueue.clear(); return }
             if (n > 0) {
                 pendingQueue.consumed(n)
-                pendingBytes = pendingQueue.bytes
                 written += n / (2 * channels); playedFrames += n / (2 * channels)
                 if (reportFirst) { reportFirst = false; listener.onFirstAudio() }
             }
@@ -675,6 +674,19 @@ internal class PendingPcmQueue {
             dropped += size
         }
         return dropped
+    }
+
+    fun remove(block: AudioDecoder.Pcm): Int {
+        val iterator = blocks.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next() === block) {
+                val size = block.buf.remaining()
+                iterator.remove()
+                bytes -= size
+                return size
+            }
+        }
+        return 0
     }
 
     fun consumed(count: Int) { bytes -= count }

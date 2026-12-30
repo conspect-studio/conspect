@@ -58,5 +58,19 @@ class LiveEdgeTest {
         assertTrue(q.blocks.isEmpty())
     }
 
+    @Test fun liveEdgeEvictionUpdatesAccountingBeforeNextAdmission() {
+        val q = PendingPcmQueue()
+        val started = pcm(8).apply { started = true }
+        val trimmed = pcm(8)
+        q.add(started); q.add(trimmed)
+
+        assertEquals(8, q.remove(trimmed))
+        assertEquals(8, q.bytes)
+        q.add(pcm(8))
+        assertEquals(16, q.bytes)
+        assertEquals(0, q.trim(16))
+        assertEquals(2, q.blocks.size)
+    }
+
     private fun pcm(bytes: Int) = AudioDecoder.Pcm(ByteBuffer.allocate(bytes), 0)
 }
