@@ -353,6 +353,7 @@ internal class LiveRig(
             h.post {
                 if (!running || publisherOwner !== owner) return@post
                 val was = view
+                if (was != null && v.sequence <= was.sequence) return@post
                 view = v
                 if (was?.leg != v.leg) legChanged(v.leg)
                 if (publisherOwner === owner && (was?.sending != v.sending || was?.otherDevice != v.otherDevice ||

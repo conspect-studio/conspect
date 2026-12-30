@@ -42,6 +42,7 @@ import uniffi.moq.MoqVideoInit
  * (moq-ingest status `state == "receiving"`), never because the local socket is open.
  */
 internal data class PublishView(
+    val sequence: Long,
     val leg: LegState,
     val sending: Boolean,
     val video: Boolean,
@@ -271,12 +272,17 @@ internal class MoqPublisher(
 
     @Volatile private var rttMs: Long? = null
 
+    private var viewSequence = 0L // under lock
+
     private fun view() {
-        val s = synchronized(lock) { machine.state }
-        val st = status
-        val stalled = peerStalled
-        onView(PublishView(s, s is LegState.Live && st?.receiving == true && !stalled, st?.video == true, st?.audio == true,
-            st?.tally ?: "unknown", lastQuality, rttMs, stalled, otherDevice))
+        val snapshot = synchronized(lock) {
+            val s = machine.state
+            val st = status
+            val stalled = peerStalled
+            PublishView(++viewSequence, s, s is LegState.Live && st?.receiving == true && !stalled,
+                st?.video == true, st?.audio == true, st?.tally ?: "unknown", lastQuality, rttMs, stalled, otherDevice)
+        }
+        onView(snapshot)
     }
 
     private fun mark(name: String) = timeline("$name ${nowMs()}")
