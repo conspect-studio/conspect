@@ -2447,7 +2447,9 @@ jobs:
               raise SystemExit(1)
           PY
       - name: assemble, unit tests, lint
-        run: ./gradlew --no-daemon assembleDebug testDebugUnitTest lint
+        run: |
+          python3 -B -m unittest discover -s scripts -p 'test_gradle_retry.py' -v
+          python3 -B scripts/gradle_retry.py ./gradlew --no-daemon assembleDebug testDebugUnitTest lint
       # Save a successful debug build's dependencies from main, never from a PR merge ref.
       - name: Save Android Gradle dependencies from main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.android-gradle-cache.outputs.cache-hit != 'true'
