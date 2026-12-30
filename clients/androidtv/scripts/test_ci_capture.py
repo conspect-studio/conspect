@@ -352,12 +352,15 @@ class ReleaseBuildTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def test_evidence_uploads_on_success_and_only_logs_on_failure(self):
         path = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows/android-tv-capture.yml"
-        steps = yaml.safe_load(path.read_text())["jobs"]["capture"]["steps"]
+        workflow = yaml.safe_load(path.read_text())
+        capture = workflow["jobs"]["capture"]
+        steps = capture["steps"]
         uploads = {s["if"]: s["with"]["path"] for s in steps if "upload-artifact" in s.get("uses", "")}
         self.assertEqual(sorted(uploads), ["failure()", "success()"])
         self.assertTrue(uploads["success()"].endswith("/evidence"))
         self.assertTrue(uploads["failure()"].endswith("/logs/*.log"))
-        self.assertNotIn("secrets.", path.read_text())
+        # This job and its inherited settings are secretless; the separate MoQ job has its own token contract.
+        self.assertNotIn("secrets.", yaml.safe_dump({**workflow, "jobs": {"capture": capture}}))
 
 
 ROWS = ("Audio: English, not selected", "Audio: Spanish, selected", "Subtitles: Off, selected",
