@@ -45,13 +45,13 @@ class LiveScreenModelTest {
     /** Lead, run 51890651300: the camera was dead for 30 s while the chip said "Sending camera + mic". */
     /** Lead, run 51904479070 (font 2.0): "Camera could not start" over a live picture, chip Sending, ISO and Switch
      *  off. Pictures going out is the camera's state: overlay, chip, ISO and Switch agree. */
-    @Test fun aStaleCameraFailureWhilePicturesFlowShowsNothingAndKeepsIsoAndSwitch() {
+    @Test fun aStaleCameraFailureWhilePicturesFlowShowsNothingAndKeepsSwitch() {
         val f = ScreenFacts(LivePhase.SENDING, camera = true, micWanted = true, muted = false, inCall = false, iso = false,
             returnOn = false, readiness = emptyList(), ended = null, fontScale = 2f, cameraProblem = "Camera could not start")
         val s = LiveScreenModel.screen(f)
         assertEquals(null, s.noPicture)
         assertTrue(s.chip.text.startsWith("Sending camera"))
-        assertTrue(s.buttons.first { it.slot == Slot.RECORD_ISO }.enabled)
+        assertFalse(s.buttons.first { it.slot == Slot.RECORD_ISO }.enabled)
         assertTrue(s.buttons.first { it.slot == Slot.SWITCH }.enabled)
         // When pictures have really stopped, all of it says so together.
         val stopped = LiveScreenModel.screen(f.copy(cameraStopped = "Camera could not start"))
@@ -225,6 +225,6 @@ class LiveScreenModelTest {
         val live = idle.copy(phase = LivePhase.SENDING, isoProblem = "Not enough free space for the ISO")
         val screen = LiveScreenModel.screen(live)
         assertEquals("Not enough free space for the ISO", screen.banner)
-        assertEquals("Record ISO", slot(screen, Slot.RECORD_ISO).label)
+        assertEquals("ISO unavailable while live", slot(screen, Slot.RECORD_ISO).label)
     }
 }

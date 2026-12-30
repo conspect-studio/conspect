@@ -190,7 +190,8 @@ internal object LiveScreenModel {
             f.phase != LivePhase.IDLE && f.personHold != null -> studio.conspect.cast.tv.live.session.PersonWords.line(f.personHold, f.isoWanted)
             f.phase != LivePhase.IDLE && f.otherDevice -> studio.conspect.cast.tv.live.session.PersonWords.OTHER_DEVICE
             f.phase != LivePhase.IDLE && f.refusal != null -> f.refusal
-            f.isoWanted && !f.iso -> f.isoProblem ?: "ISO opening, retrying or stalled"
+            !f.iso && f.isoProblem != null -> f.isoProblem
+            f.isoWanted && !f.iso -> "ISO opening, retrying or stalled"
             cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
             f.phase != LivePhase.IDLE && f.switchNotice != null -> f.switchNotice
             f.phase != LivePhase.IDLE && f.batteryWarning != null -> f.batteryWarning
