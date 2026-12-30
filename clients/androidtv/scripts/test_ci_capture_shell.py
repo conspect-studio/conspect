@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,47 @@ import ci_capture_shell as cs  # noqa: E402
 
 APP = cs.es.APP_ID
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+
+
+@unittest.skipIf(yaml is None, "PyYAML not installed")
+class MoqProbeProvenanceTests(unittest.TestCase):
+    def test_revision_mismatch_stops_probe_and_failure_retains_log(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/android-tv-capture.yml").read_text())
+        step = next(s for s in workflow["jobs"]["moq-probe"]["steps"] if s.get("name") == "boot, play and publish")
+        fixture = '''
+git() {
+  case "$*" in
+    *probe-src*) echo probe ;;
+    *receiver-src*) echo receiver ;;
+    *) echo app ;;
+  esac
+}
+python3() {
+  touch "$RUNNER_TEMP/probe-called"
+  if [ "$FAIL_PROBE" = 1 ]; then return 9; fi
+  mkdir -p "$RUNNER_TEMP/android-moq-probe/evidence"
+}
+'''
+        for revision, fail, expected in (("wrong", "0", 1), ("receiver", "1", 9), ("", "0", 0)):
+            with self.subTest(revision=revision, fail=fail), tempfile.TemporaryDirectory() as d:
+                run = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", fixture + step["run"]], cwd=ROOT,
+                    env=dict(os.environ, GITHUB_WORKSPACE=str(ROOT), RUNNER_TEMP=d,
+                             HEAD_SHA="app", PROBE_SHA="probe", RECEIVER_SHA=revision, FAIL_PROBE=fail),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+                self.assertEqual((pathlib.Path(d) / "probe-called").exists(), expected != 1)
+                out = pathlib.Path(d) / "android-moq-probe"
+                log = out / "logs/source-revisions.txt"
+                evidence = out / "evidence/source-revisions.txt"
+                self.assertEqual(log.exists(), expected != 1)
+                self.assertEqual(evidence.exists(), expected == 0)
+                if log.exists():
+                    self.assertIn(f"receiver={revision}\n", log.read_text())
+                    self.assertRegex(log.read_text(), r"probe_patch_sha256=[0-9a-f]{64}\n")
+                if evidence.exists():
+                    self.assertEqual(log.read_bytes(), evidence.read_bytes())
 
 
 def dump(*nodes, package=APP):
