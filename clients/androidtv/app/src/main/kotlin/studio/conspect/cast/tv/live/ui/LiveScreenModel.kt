@@ -200,7 +200,8 @@ internal object LiveScreenModel {
             f.phase != LivePhase.IDLE && f.switchNotice != null -> f.switchNotice
             f.phase != LivePhase.IDLE && f.batteryWarning != null -> f.batteryWarning
             f.phase != LivePhase.IDLE && f.lowLight != null -> f.lowLight
-            f.inCall && f.phase != LivePhase.IDLE -> "Mic in call · the picture is still being sent"
+            f.inCall && f.phase != LivePhase.IDLE -> if (f.phase == LivePhase.SENDING && f.camera && f.cameraStopped == null)
+                "Mic in call · the picture is still being sent" else "Mic in call · no mic sound is sent"
             f.muted && f.iso && f.phase != LivePhase.IDLE -> "Muted for live · still recording to ISO"
             else -> null
         }

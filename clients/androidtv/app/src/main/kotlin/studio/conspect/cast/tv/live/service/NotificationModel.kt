@@ -74,6 +74,9 @@ internal enum class Text(val namesEngine: Boolean = false) {
     LIVE_ALERT_MIC_BACK,
     LIVE_ALERT_MIC_BACK_TEXT,
     LIVE_ALERT_MIC_TAKEN,
+    LIVE_ALERT_CALL_ENDED,
+    LIVE_ALERT_CALL_ENDED_TEXT,
+    LIVE_ALERT_MIC_TAKEN_NO_PICTURE,
     LIVE_ALERT_ON_AIR_AGAIN,
     LIVE_ALERT_ON_AIR_CAMERA,
     LIVE_ALERT_ON_AIR_CAMERA_MIC,
@@ -142,8 +145,12 @@ internal object NotificationModel {
         OffScreenEvent.RESTORED -> Line(Text.LIVE_ALERT_ON_AIR_AGAIN,
             if (f.camera && f.micOn) Text.LIVE_ALERT_ON_AIR_CAMERA_MIC else if (f.camera) Text.LIVE_ALERT_ON_AIR_CAMERA else Text.LIVE_ALERT_ON_AIR_MIC,
             Priority.HIGH, Cue.SOUND_AND_HAPTIC)
-        OffScreenEvent.MIC_TAKEN -> Line(Text.LIVE_ALERT_MIC_TAKEN, Text.LIVE_ALERT_PICTURE_STILL_SENT, Priority.HIGH, Cue.HAPTIC)
-        OffScreenEvent.MIC_BACK -> Line(Text.LIVE_ALERT_MIC_BACK, Text.LIVE_ALERT_MIC_BACK_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.MIC_TAKEN -> Line(Text.LIVE_ALERT_MIC_TAKEN,
+            if (f.sending == Sending.SENDING && f.camera) Text.LIVE_ALERT_PICTURE_STILL_SENT else Text.LIVE_ALERT_MIC_TAKEN_NO_PICTURE,
+            Priority.HIGH, Cue.HAPTIC)
+        OffScreenEvent.MIC_BACK -> if (f.sending == Sending.SENDING && f.camera && f.micOn)
+            Line(Text.LIVE_ALERT_MIC_BACK, Text.LIVE_ALERT_MIC_BACK_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        else Line(Text.LIVE_ALERT_CALL_ENDED, Text.LIVE_ALERT_CALL_ENDED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.CAMERA_BACK -> Line(Text.LIVE_ALERT_CAMERA_BACK, Text.LIVE_ALERT_CAMERA_BACK_TEXT, Priority.DEFAULT, Cue.HAPTIC)
         OffScreenEvent.OPERATOR_ENDED -> held(Text.LIVE_ALERT_OPERATOR_ENDED, f)
         OffScreenEvent.TAKEN_OVER -> held(Text.LIVE_ALERT_TAKEN_OVER, f)

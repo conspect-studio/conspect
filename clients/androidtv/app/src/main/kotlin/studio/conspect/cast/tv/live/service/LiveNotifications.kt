@@ -67,6 +67,9 @@ internal object LiveNotifications {
         Text.LIVE_ALERT_ON_AIR_CAMERA -> R.string.live_alert_on_air_camera
         Text.LIVE_ALERT_ON_AIR_MIC -> R.string.live_alert_on_air_mic
         Text.LIVE_ALERT_MIC_TAKEN -> R.string.live_alert_mic_taken
+        Text.LIVE_ALERT_MIC_TAKEN_NO_PICTURE -> R.string.live_alert_mic_taken_no_picture
+        Text.LIVE_ALERT_CALL_ENDED -> R.string.live_alert_call_ended
+        Text.LIVE_ALERT_CALL_ENDED_TEXT -> R.string.live_alert_call_ended_text
         Text.LIVE_ALERT_PICTURE_STILL_SENT -> R.string.live_alert_picture_still_sent
         Text.LIVE_ALERT_MIC_BACK -> R.string.live_alert_mic_back
         Text.LIVE_ALERT_MIC_BACK_TEXT -> R.string.live_alert_mic_back_text

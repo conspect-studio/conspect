@@ -128,6 +128,9 @@
     <string name="live_alert_on_air_camera">Camera is on air again</string>
     <string name="live_alert_on_air_mic">Mic is on air again</string>
     <string name="live_alert_mic_taken">Mic in call</string>
+    <string name="live_alert_mic_taken_no_picture">Conspect does not send mic sound during the call.</string>
+    <string name="live_alert_call_ended">Call ended</string>
+    <string name="live_alert_call_ended_text">Open Conspect to check what is live.</string>
     <string name="live_alert_picture_still_sent">The picture is still being sent. The mic comes back when the call ends.</string>
     <string name="live_alert_mic_back">Mic back · sending camera + mic</string>
     <string name="live_alert_mic_back_text">If you had muted before, it stays muted.</string>
