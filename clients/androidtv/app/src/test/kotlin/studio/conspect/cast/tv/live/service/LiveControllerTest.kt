@@ -87,7 +87,7 @@ class LiveControllerTest {
         assertTrue(LiveEffect.Persist(intent.copy(iso = false, sending = true)) in effects)
         assertTrue(LiveEffect.RecordOutcome(Outcome.ISO_FAILED, "Not enough free space for the ISO") in effects)
         assertFalse(LiveEffect.StopLive in effects || LiveEffect.StopService in effects || LiveEffect.ClearIntent in effects)
-        assertEquals(LiveMode.Running(intent.copy(iso = false), 0, live = true, iso = false), c.mode)
+        assertEquals(LiveMode.Running(intent, 0, live = true, iso = false), c.mode)
 
         val isoOnly = LiveController()
         isoOnly.on(LiveEvent.UserStart(intent.copy(sending = false), 0))

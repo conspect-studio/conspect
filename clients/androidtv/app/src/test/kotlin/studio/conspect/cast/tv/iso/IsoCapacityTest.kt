@@ -38,6 +38,9 @@ class IsoCapacityTest {
         assertTrue(IsoCapacity.mustStop(stop, rate))
         assertTrue(IsoCapacity.mustStop(stop - 1, rate))
         assertFalse(IsoCapacity.mustStop(stop + 1, rate))
-        assertFalse(IsoCapacity.mustStop(stop, IsoCapacity.VIDEO_BITS.toLong()))
+        val highRate = 45_256_000L
+        val highFloor = IsoCapacity.stopAtFor(highRate)
+        assertTrue(IsoCapacity.mustStop(highFloor, highRate))
+        assertFalse(IsoCapacity.mustStop(highFloor, rate))
     }
 }
