@@ -151,8 +151,10 @@ internal class VideoDecoder(
 
     private fun build() {
         if (released) return
+        var configuring: MediaCodec? = null
         try {
             val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            configuring = c
             val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
             f.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(config.csd0))
             f.setByteBuffer("csd-1", java.nio.ByteBuffer.wrap(config.csd1))
@@ -177,9 +179,15 @@ internal class VideoDecoder(
             }
             c.start()
             codec = c
+            configuring = null
             codecName = runCatching { c.name }.getOrNull()
             listener.onConfigured()
         } catch (e: Exception) {
+            // A disappearing preview can fail configure/start before the codec belongs to the decoder.
+            if (configuring != null) {
+                generation++
+                runCatching { configuring?.release() }
+            }
             if (codec == null) listener.onError(e) else fault(e)
         }
     }
