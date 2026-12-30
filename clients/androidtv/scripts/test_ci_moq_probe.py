@@ -239,6 +239,20 @@ class BackgroundTest(unittest.TestCase):
 
 
 class ReceiverTest(unittest.TestCase):
+    def test_export_removes_receiver_token_even_outside_ready_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            receiver = mp.Receiver(None)
+            receiver.token = 'synthetic_Only-Token0123456789012'
+            receiver.log = Path(d) / 'raw.log'
+            logs = Path(d) / 'logs'
+            logs.mkdir()
+            receiver.log.write_text(f'READY https=[::]:4446 token={receiver.token}\nretry {receiver.token}\n')
+            receiver.export_log(logs)
+            exported = (logs / 'receiver.log').read_text()
+            self.assertNotIn(receiver.token, exported)
+            self.assertIn('READY https=[::]:4446', exported)
+            self.assertIn('retry <redacted>', exported)
+
     def test_longest_gap_and_recovery_per_event_from_receiver_seconds(self):
         base = 1_800_000_000
         lines = []

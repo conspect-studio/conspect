@@ -513,6 +513,11 @@ class Receiver:
     def text(self) -> str:
         return self.log.read_text() if self.log is not None and self.log.exists() else ''
 
+    def export_log(self, logs: Path) -> None:
+        text = self.text()
+        if text:
+            (logs / 'receiver.log').write_text(redact(text.replace(self.token, '<redacted>')))
+
     def stop(self) -> None:
         if self.proc is not None:
             self.proc.terminate()
@@ -2829,9 +2834,7 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
                 except Exception:
                     pass
         if receiver is not None:
-            rtext = receiver.text()
-            if rtext:
-                (logs / 'receiver.log').write_text(redact(rtext).replace(receiver.token, '<redacted>'))
+            receiver.export_log(logs)
             receiver.stop()
         cs.stop_owned(emulator, server)
         probe.stop()
