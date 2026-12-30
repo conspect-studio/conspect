@@ -144,7 +144,7 @@ jobs:
             monitorwall:
               - '{crates/multiview-cli/src/monitor_wall.rs,crates/multiview-cli/src/output_window_registry.rs,crates/multiview-cli/src/whep.rs,crates/multiview-webrtc/src/whep_egress.rs,crates/multiview-webrtc/src/transport/**,.github/workflows/ci.yml}'
             androidtv:
-              - '{clients/androidtv/**,docs/contracts/android-app/**,.github/workflows/ci.yml,.github/workflows/android-release.yml}'
+              - '{clients/androidtv/**,docs/contracts/android-app/**,.github/workflows/ci.yml,.github/workflows/android-release.yml,.github/workflows/android-tv-capture.yml}'
 
   lint:
     name: fmt + clippy
