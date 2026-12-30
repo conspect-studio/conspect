@@ -180,6 +180,7 @@ internal class LiveRig(
 
     private fun stopIsoForStorage(take: IsoTake) {
         if (iso !== take) return
+        isoProblem = "Not enough free space for the ISO"
         stopIsoForTake(take, IsoClipStore.Status.LOW_SPACE)
     }
 
@@ -961,7 +962,11 @@ internal class LiveRig(
     }
 
     /** Closes the ISO file (moov written) and publishes it; live, if still sending, is untouched. */
-    override fun stopIso() = h.post { stopIsoForTake(iso, IsoClipStore.Status.COMPLETE) }.let {}
+    override fun stopIso() = h.post {
+        // Failure also emits StopIso to reconcile the controller; keep its reason once the rig has stopped the take.
+        if (isoLifecycle.wanted) isoProblem = null
+        stopIsoForTake(iso, IsoClipStore.Status.COMPLETE)
+    }.let {}
 
     override fun release() {
         // A release while recording (the service is going away) closes the file as interrupted, never abandoned open.
