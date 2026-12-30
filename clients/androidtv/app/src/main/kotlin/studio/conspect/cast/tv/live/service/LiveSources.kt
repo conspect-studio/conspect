@@ -101,7 +101,7 @@ internal object ReturnRoute {
 
 /** The live screen's return picture-in-picture surface (one process), like [LivePreview]. */
 internal object ReturnPreview {
-    @Volatile var surface: android.view.Surface? = null
+    val slot = studio.conspect.cast.tv.live.media.ReturnSurfaceSlot<android.view.Surface>()
 }
 
 /** Deduplicates snapshots while accepting each state transition once per player generation. */
@@ -119,7 +119,7 @@ internal class ReturnStateGate {
 /**
  * The engine's return over MoQ ([MoqReturnPlayer]) as the rig's [ReturnLeg]: the mix-minus output, audio at the live
  * edge (USAGE_VOICE_COMMUNICATION, so the mic's echo canceller hears it as far-end), the picture on the PiP surface
- * when one is shown at start. A held leg (auth, session) is resumed by the rig's supervisor path, never by a stop.
+ * whenever one is shown. A held leg (auth, session) is resumed by the rig's supervisor path, never by a stop.
  */
 internal class MoqReturnLeg(private val context: Context, private val leases: studio.conspect.cast.tv.live.session.LeaseSource,
     private val tls: studio.conspect.cast.tv.live.moq.MoqTls, private val changed: () -> Unit) : ReturnLeg {
@@ -139,7 +139,7 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
         android.util.Log.i("LiveReturn", "return start output=$output")
         val mine = ++generation
         stateGate.begin(mine)
-        val next = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, ReturnPreview.surface?.takeIf { it.isValid }, tls, { st ->
+        val next = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, null, tls, { st ->
             // The leg's state by kind and failure class only (never a URL or ticket): the combined round's return
             // never played in run 51862616491 with nothing in logcat to say why.
             android.util.Log.i("LiveReturn", "return state ${st.javaClass.simpleName}" +
@@ -148,7 +148,7 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
                 live = st is studio.conspect.cast.tv.live.session.LegState.Live
                 changed()
             }
-        }, stage = { android.util.Log.i("LiveReturn", "return stage $it") })
+        }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }, surfaceSlot = ReturnPreview.slot)
         player = next
         next.start()
         val state = next.currentState

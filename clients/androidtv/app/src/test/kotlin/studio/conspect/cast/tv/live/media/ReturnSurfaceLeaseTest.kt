@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReturnSurfaceLeaseTest {
+    @Test fun stopAfterHandoffBeforeGrantCallbackReturnsTheStaleTicketToTheNextPlayer() {
+        val lease = ReturnSurfaceLease(Unit) {}
+        val first = lease.borrow {}!!
+        var delayed: ReturnSurfaceLease<Unit>.Ticket? = null
+        val stopped = lease.borrow { delayed = it }!!
+        first.giveBack()
+        stopped.cancelWaiting() // Too late: the grant already owns the target.
+        var attached = false
+        val replacement = lease.borrow { attached = true }!!
+        assertFalse(attached)
+        delayed!!.giveBack()
+        assertTrue(attached)
+        replacement.giveBack()
+    }
+
     @Test fun oldWithdrawalKeepsReplacementAndClosedObservationStopsUpdates() {
         val slot = ReturnSurfaceSlot<String>()
         val old = ReturnSurfaceLease("old") {}

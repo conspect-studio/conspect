@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -17,8 +18,11 @@ import studio.conspect.cast.tv.live.media.AvcConfig
 import studio.conspect.cast.tv.live.media.Coded
 import studio.conspect.cast.tv.live.media.CodecFault
 import studio.conspect.cast.tv.live.media.FeedGate
+import studio.conspect.cast.tv.live.media.Faults
 import studio.conspect.cast.tv.live.media.Nal
 import studio.conspect.cast.tv.live.media.PlaybackClock
+import studio.conspect.cast.tv.live.media.ReturnSurfaceLease
+import studio.conspect.cast.tv.live.media.ReturnSurfaceSlot
 import studio.conspect.cast.tv.live.media.VideoDecoder
 import studio.conspect.cast.tv.live.session.Lease
 import studio.conspect.cast.tv.live.session.LeaseRefused
@@ -78,6 +82,7 @@ internal class MoqReturnPlayer(
     /** Delivery budgets; a diagnostic switch for the probe (maxAge 0 for the before/after delay comparison). */
     private val audioSubscription: uniffi.moq.MoqSubscription = AUDIO_SUBSCRIPTION,
     private val videoSubscription: uniffi.moq.MoqSubscription = VIDEO_SUBSCRIPTION,
+    private val surfaceSlot: ReturnSurfaceSlot<Surface>? = null,
 ) {
     private val stagesSeen = java.util.Collections.synchronizedSet(HashSet<String>())
     private fun reached(name: String) { if (stagesSeen.add(name)) stage(name) }
@@ -94,7 +99,13 @@ internal class MoqReturnPlayer(
     private var gate: FeedGate? = null
     private val clock = PlaybackClock(latencyUs = 150_000)
     private val clockLock = Any()
-    private var video: VideoDecoder? = null
+    @Volatile private var video: VideoDecoder? = null
+    private val surfaceUpdates = Channel<ReturnSurfaceLease<Surface>?>(Channel.CONFLATED)
+    private var surfaceObserver: AutoCloseable? = null
+    private var desiredSurface: ReturnSurfaceLease<Surface>? = null
+    private var surfaceTicket: ReturnSurfaceLease<Surface>.Ticket? = null
+    private var videoRequest: Any? = null
+    private var audioStarted = false
     private var audio: AudioDecoder? = null
     @Volatile private var lastMediaMs = 0L
     @Volatile private var flowing = false
@@ -104,7 +115,6 @@ internal class MoqReturnPlayer(
     private var pending: Leg? = null
     private var watchdog: Job? = null
     private val mediaFlowEpoch = studio.conspect.cast.tv.live.media.MediaFlowEpochGate()
-    private var activeMediaLegId = -1
 
     @Volatile var returnMuted = false
         set(v) { field = v; audio?.muted = v }
@@ -112,6 +122,8 @@ internal class MoqReturnPlayer(
         set(v) { field = v; audio?.volume = v }
 
     private inner class Leg(val id: Int, val lease: Lease, val moq: Moq) {
+        var picture: Picture? = null
+        var hasAudio = false
         val jobs = ArrayList<Job>()
         val consumers = ArrayList<MoqMediaConsumer>()
         fun close() {
@@ -121,6 +133,8 @@ internal class MoqReturnPlayer(
             scope.launch { runCatching { leases.release(lease) } }
         }
     }
+
+    private class Picture(val config: AvcConfig, val width: Int, val height: Int)
 
     /** Local counters (decoder side). Not evidence of anything the engine did. */
     val videoRendered: Long get() = video?.rendered ?: 0
@@ -203,7 +217,16 @@ internal class MoqReturnPlayer(
     fun renewalReport(): String = "renewals=$renewals,attempts=$renewalAttempts,failures=$renewalFailures,overlap_ms=$overlapMs,splices=$audioSplices"
 
     /** The explicit local action that starts playback. */
-    fun start() = post(LegEvent.Start)
+    fun start() {
+        synchronized(lock) {
+            if (machine.state.terminal) return
+            if (surfaceSlot != null && surfaceObserver == null) {
+                surfaceObserver = surfaceSlot.observe { surfaceUpdates.trySend(it) }
+                scope.launch { for (lease in surfaceUpdates) updateSurface(lease) }
+            }
+        }
+        post(LegEvent.Start)
+    }
 
     /** A held leg (auth, session ended, codec, takeover) was resolved by the owner: dial again. */
     fun resume() = post(LegEvent.Resume)
@@ -219,8 +242,11 @@ internal class MoqReturnPlayer(
     }
 
     private fun post(e: LegEvent) {
-        val effects = synchronized(lock) { machine.on(e) }
-        val state = synchronized(lock) { machine.state }
+        val (effects, state) = synchronized(lock) { machine.on(e) to machine.state }
+        applyEffects(effects, state)
+    }
+
+    private fun applyEffects(effects: List<LegEffect>, state: LegState) {
         onState(state)
         for (fx in effects) when (fx) {
             is LegEffect.Dial -> scope.launch { dial(fx.attempt) }
@@ -238,13 +264,16 @@ internal class MoqReturnPlayer(
             splicesBefore += gate?.audioSplices ?: 0
             gate = null
             flowing = false
-        }
-        video?.flush(); audio?.flush()
-        synchronized(clockLock) { clock.reset() }
-        if (final) {
-            video?.release(); video = null
-            audio?.release(); audio = null
-            scope.cancel()
+            audioStarted = false
+            if (surfaceSlot != null || final) dropVideoLocked() else video?.flush()
+            if (final) {
+                desiredSurface = null
+                surfaceObserver?.close(); surfaceObserver = null
+                surfaceUpdates.cancel()
+                audio?.release(); audio = null
+                scope.cancel()
+            } else audio?.flush()
+            synchronized(clockLock) { clock.reset() }
         }
     }
 
@@ -256,13 +285,12 @@ internal class MoqReturnPlayer(
     private suspend fun dial(attempt: Int) {
         val leg = try { open() } catch (e: LeaseRefused) { return lost(e.failure) } catch (e: Throwable) { return lost(classifyMoq(e)) }
         val accepted = synchronized(lock) {
-            if (machine.state !is LegState.Connecting || current != null) false else {
+            if ((machine.state as? LegState.Connecting)?.attempt != attempt || current != null) false else {
                 if (current == null) {
                     flowing = false
                     mediaFlowEpoch.begin(leg.id.toLong())
                 }
                 current = leg
-                activeMediaLegId = leg.id
                 gate = FeedGate(hasVideo = leg.lease.videoTrack != null && surface != null,
                     hasAudio = leg.lease.audioTrack != null).also { it.begin(leg.id) }
                 true
@@ -274,9 +302,12 @@ internal class MoqReturnPlayer(
         } catch (e: Throwable) {
             return lost(classifyMoq(e))
         }
-        lastMediaMs = nowMs()
-        watchdog = scope.launch { watch() }
-        scheduleRenewal(leg)
+        synchronized(lock) {
+            if (machine.state.terminal || current !== leg) return
+            lastMediaMs = nowMs()
+            watchdog = scope.launch { watch() }
+            scheduleRenewal(leg)
+        }
     }
 
     private suspend fun open(): Leg {
@@ -287,7 +318,7 @@ internal class MoqReturnPlayer(
         return Leg(feeds.incrementAndGet(), lease, moq)
     }
 
-    /** Subscribe catalog + tracks of [leg]; create the decoders on the first leg only. */
+    /** Keep the video subscription live even while no view can display it. */
     private suspend fun subscribe(leg: Leg, initial: Boolean) {
         val broadcast = withTimeout(10_000) { leg.moq.announcedBroadcast(leg.lease.broadcast).available() }
         reached("announced")
@@ -298,83 +329,173 @@ internal class MoqReturnPlayer(
         val a: Pair<String, MoqAudio>? = (leg.lease.audioTrack?.let { name -> catalog.audio[name]?.let { name to it } }
             ?: catalog.audio.entries.firstOrNull { it.value.codec.startsWith("mp4a.40.") }?.toPair())
         if (v == null && a == null) throw IllegalStateException("catalog has no playable track")
-        if (initial) createDecoders(v?.second, a?.second)
-        if (v != null && surface != null) {
-            val avcc = AvcConfig.parse(checkNotNull(v.second.description) { "video without avcC" })
+        val picture = v?.second?.takeIf { surface != null || surfaceSlot != null }?.let {
+            Picture(AvcConfig.parse(checkNotNull(it.description) { "video without avcC" }),
+                it.coded?.width?.toInt() ?: 1280, it.coded?.height?.toInt() ?: 720)
+        }
+        synchronized(lock) {
+            if (machine.state.terminal || (current !== leg && pending !== leg)) return
+            leg.picture = picture
+            leg.hasAudio = a != null
+            if (initial) {
+                if (picture != null && surface != null && video == null) installVideoLocked(surface, picture) {}
+                gate?.setVideoExpected(video != null && picture != null)
+                requestVideoLocked()
+                createAudioLocked(a?.second)
+            }
+        }
+        if (v != null && picture != null) {
             val c = broadcast.subscribeMedia(v.first, v.second.container, videoSubscription)
-            leg.consumers += c
-            leg.jobs += scope.launch { pump(leg, c, isVideo = true, prefix = avcc.lengthSize) }
+            startPump(leg, c, isVideo = true, prefix = picture.config.lengthSize)
         }
         if (a != null) {
             val c = broadcast.subscribeMedia(a.first, a.second.container, audioSubscription)
-            leg.consumers += c
-            leg.jobs += scope.launch { pump(leg, c, isVideo = false, prefix = 0) }
+            startPump(leg, c, isVideo = false, prefix = 0)
         }
     }
 
-    private fun createDecoders(v: MoqVideo?, a: MoqAudio?) {
-        if (v != null && surface != null && video == null) {
-            val cfg = AvcConfig.parse(checkNotNull(v.description))
-            val w = v.coded?.width?.toInt() ?: 1280
-            val h = v.coded?.height?.toInt() ?: 720
-            video = VideoDecoder(surface, cfg, w, h, clock, clockLock, object : VideoDecoder.Listener {
-                override fun onConfigured() = reached("decoder-configured")
-                override fun onFirstDecoded() = reached("first-decoded")
-                override fun onFirstFrame() { reached("first-rendered"); firstDecodedMediaFlowing() }
-                override fun onRendered(ptsUs: Long) {}
-                // A/V offset from two independent clocks only: the system's display time of a frame (not an echo of
-                // the release time we asked for, filtered in VideoDecoder) against the AudioTrack's DAC timestamp.
-                // No independent report: stays null and prints "unmeasured".
-                override fun onDisplayed(ptsUs: Long, systemNs: Long) {
-                    val a = audio ?: return
-                    val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return
-                    val audibleThen = played + (systemNs - a.lastPlayedAtNs) / 1_000
-                    avOffsetMs = (ptsUs - audibleThen) / 1_000
-                }
-                // Video fell behind: resync the picture only; audio keeps playing.
-                override fun onBacklog() { resyncGateOnly(); video?.flush() }
-                // The decoder rebuilds itself; playback only resyncs at the next keyframe. Never a leg failure.
-                override fun onFault(fault: CodecFault) { faults(fault); resyncGateOnly() }
-                override fun onError(e: Exception) = lost(LegFailure.Codec("video decoder: ${e.javaClass.simpleName}"))
-            }, lowLatency = videoLowLatency).also { it.start() }
+    private fun startPump(leg: Leg, consumer: MoqMediaConsumer, isVideo: Boolean, prefix: Int) {
+        synchronized(lock) {
+            if (machine.state.terminal || (current !== leg && pending !== leg)) {
+                runCatching { consumer.cancel() }
+                return
+            }
+            leg.consumers += consumer
+            leg.jobs += scope.launch { pump(leg, consumer, isVideo, prefix) }
         }
+    }
+
+    private fun updateSurface(lease: ReturnSurfaceLease<Surface>?) {
+        val state = synchronized(lock) {
+            if (machine.state.terminal || desiredSurface === lease) return
+            desiredSurface = lease
+            dropVideoLocked()
+            requestVideoLocked()
+            if (video == null && audioStarted) mediaFlowingLocked() else null
+        }
+        state?.let(onState)
+    }
+
+    private fun dropVideoLocked() {
+        videoRequest = null
+        surfaceTicket?.cancelWaiting(); surfaceTicket = null
+        val old = video
+        video = null
+        avOffsetMs = null
+        gate?.setVideoExpected(false)
+        gate?.switched()?.let(::promotePendingLocked)
+        old?.release()
+    }
+
+    private fun requestVideoLocked() {
+        val lease = desiredSurface ?: return
+        if (current?.picture == null || videoRequest != null || video != null || machine.state.terminal) return
+        val request = Any()
+        videoRequest = request
+        surfaceTicket = lease.borrow { ticket ->
+            val owned = synchronized(lock) {
+                val picture = current?.picture
+                if (machine.state.terminal || videoRequest !== request || picture == null) false else {
+                    try {
+                        installVideoLocked(lease.target, picture, ticket::giveBack)
+                        gate?.setVideoExpected(true)
+                        true
+                    } catch (e: Exception) {
+                        videoRequest = null
+                        Faults.report("return surface", e)
+                        false
+                    }
+                }
+            }
+            if (!owned) ticket.giveBack()
+        }
+        if (surfaceTicket == null) videoRequest = null
+    }
+
+    private fun installVideoLocked(target: Surface, picture: Picture, released: () -> Unit) {
+        val listener = object : VideoDecoder.Listener {
+            lateinit var decoder: VideoDecoder
+            private fun ifCurrent(action: () -> Unit): Unit = synchronized(lock) {
+                if (video === decoder && current != null && !machine.state.terminal) action()
+            }
+
+            override fun onConfigured() = ifCurrent { reached("decoder-configured") }
+            override fun onFirstDecoded() = ifCurrent { reached("first-decoded") }
+            override fun onFirstFrame() {
+                val state = synchronized(lock) {
+                    if (video !== decoder || machine.state.terminal) return
+                    reached("first-rendered")
+                    mediaFlowingLocked()
+                }
+                state?.let(onState)
+            }
+            override fun onRendered(ptsUs: Long) {}
+            // A/V offset from two independent clocks only: the system's display time of a frame (not an echo of
+            // the release time we asked for, filtered in VideoDecoder) against the AudioTrack's DAC timestamp.
+            // No independent report: stays null and prints "unmeasured".
+            override fun onDisplayed(ptsUs: Long, systemNs: Long) = ifCurrent {
+                val a = audio ?: return@ifCurrent
+                val played = a.lastPlayedMediaUs.takeIf { it != Long.MIN_VALUE } ?: return@ifCurrent
+                val audibleThen = played + (systemNs - a.lastPlayedAtNs) / 1_000
+                avOffsetMs = (ptsUs - audibleThen) / 1_000
+            }
+            // Video fell behind: resync the picture only; audio keeps playing.
+            override fun onBacklog() = ifCurrent { gate?.resyncVideo(); decoder.flush(); Unit }
+            // The decoder rebuilds itself; playback only resyncs at the next keyframe. Never a leg failure.
+            override fun onFault(fault: CodecFault) = ifCurrent { faults(fault); gate?.resyncVideo() }
+            override fun onError(e: Exception) {
+                val state = synchronized(lock) {
+                    if (video !== decoder || current == null || machine.state.terminal) return
+                    if (surfaceSlot == null) {
+                        val effects = machine.on(LegEvent.Lost(LegFailure.Codec("video decoder: ${e.javaClass.simpleName}"), nowMs()))
+                        return@synchronized effects to machine.state
+                    }
+                    // An optional output failure must not stop the active audio/transport.
+                    Faults.report("return surface", e)
+                    dropVideoLocked()
+                    if (audioStarted) mediaFlowingLocked()?.let { emptyList<LegEffect>() to it } else null
+                }
+                state?.let { (effects, next) -> applyEffects(effects, next) }
+            }
+        }
+        val decoder = VideoDecoder(target, picture.config, picture.width, picture.height, clock, clockLock,
+            listener, lowLatency = videoLowLatency, onReleased = released)
+        listener.decoder = decoder
+        video = decoder
+        try {
+            check(decoder.start()) { "video handler stopped" }
+        } catch (e: Exception) {
+            video = null
+            decoder.release()
+            throw e
+        }
+    }
+
+    private fun createAudioLocked(a: MoqAudio?) {
         if (a != null && audio == null) {
             val asc = checkNotNull(a.description) { "audio without AudioSpecificConfig" }
             audio = AudioDecoder(asc, a.sampleRate.toInt(), a.channelCount.toInt(), clock, clockLock, audioUsage,
                 object : AudioDecoder.Listener {
-                    override fun onFirstAudio() { reached("first-audio"); if (video == null) firstDecodedMediaFlowing() }
+                    override fun onFirstAudio() {
+                        val state = synchronized(lock) {
+                            if (current == null || machine.state.terminal) return
+                            reached("first-audio")
+                            audioStarted = true
+                            if (video == null) mediaFlowingLocked() else null
+                        }
+                        state?.let(onState)
+                    }
                     override fun onError(e: Exception) = lost(LegFailure.Codec("audio decoder: ${e.javaClass.simpleName}"))
                 }).also { it.muted = returnMuted; it.volume = returnVolume; it.start() }
         }
     }
 
-    private fun firstDecodedMediaFlowing() {
-        val activeEpoch = synchronized(lock) {
-            val active = current ?: return
-            if (active.id != activeMediaLegId || machine.state !is LegState.Connecting || gate?.active != active.id) return
-            active.id.toLong()
-        }
-        if (mediaFlowEpoch.report(activeEpoch)) mediaFlowing()
-    }
-
-    private fun mediaFlowing() {
-        val shouldReport = synchronized(lock) {
-            val active = current ?: return
-            machine.state is LegState.Connecting && gate?.active == active.id
-        }
-        if (!shouldReport) return
-        synchronized(lock) {
-            val active = current ?: return
-            if (machine.state !is LegState.Connecting) return
-            if (gate?.active != active.id) return
-        }
+    private fun mediaFlowingLocked(): LegState? {
+        val active = current ?: return null
+        if (machine.state !is LegState.Connecting || gate?.active != active.id || !mediaFlowEpoch.report(active.id.toLong())) return null
         flowing = true
-        post(LegEvent.Flowing(nowMs()))
-    }
-
-    /** A rebuilt video decoder: the picture waits for the next keyframe, the sound and its clock go on. */
-    private fun resyncGateOnly() {
-        synchronized(lock) { gate?.resyncVideo() }
+        machine.on(LegEvent.Flowing(nowMs()))
+        return machine.state
     }
 
     private suspend fun pump(leg: Leg, consumer: MoqMediaConsumer, isVideo: Boolean, prefix: Int) {
@@ -389,25 +510,32 @@ internal class MoqReturnPlayer(
                     if (firstAudioAtNs == 0L) { firstAudioAtNs = now; firstAudioPtsUs = pts }
                     else if (now - firstAudioAtNs <= 200_000_000L) joinBurstMs = (pts - firstAudioPtsUs) / 1_000
                 }
-                var admitted = false
-                var sound: List<Any?> = emptyList()
-                val retired: Int?
+                // Bind conversion and admission to the same decoder. A delta admitted by an old gate must not
+                // become the first frame of a replacement decoder, and a malformed IDR must not open the gate.
+                val decoder = if (isVideo) video else null
+                val annexB = if (decoder != null) {
+                    try { Nal.avccToAnnexB(f.payload, prefix) } catch (_: IllegalArgumentException) { continue }
+                } else null
                 synchronized(lock) {
                     val g = gate ?: return
+                    if (machine.state.terminal || (current !== leg && pending !== leg)) return
                     // Sound and picture switch feeds separately, each at its own matching point (FeedGate).
-                    if (isVideo) admitted = g.admitVideo(leg.id, pts, f.keyframe)
-                    else sound = g.audio(leg.id, pts, Coded(f.payload, pts, false))
-                    retired = g.switched()
-                    // Fed in order under the lock: a held run and the unit that released it never interleave
-                    // with the other leg's thread.
-                    for (u in sound) { audioUnitsAdmitted++; if (audio?.push(u as Coded) == false) audioUnitsRefused++ }
+                    if (isVideo) {
+                        if (decoder != null && decoder === video && annexB != null && g.admitVideo(leg.id, pts, f.keyframe)) {
+                            lastMediaMs = nowMs()
+                            decoder.push(Coded(annexB, pts, f.keyframe))
+                        } else if (video == null && current === leg && !leg.hasAudio) {
+                            // A headless video-only subscription still has incoming media.
+                            lastMediaMs = nowMs()
+                        }
+                    } else {
+                        val sound = g.audio(leg.id, pts, Coded(f.payload, pts, false))
+                        if (sound.isNotEmpty()) lastMediaMs = nowMs()
+                        // A held run and the unit that released it never interleave with the other leg's thread.
+                        for (u in sound) { audioUnitsAdmitted++; if (audio?.push(u as Coded) == false) audioUnitsRefused++ }
+                    }
+                    g.switched()?.let(::promotePendingLocked)
                 }
-                if (retired != null) promotePending(retired)
-                if (sound.isNotEmpty()) { lastMediaMs = nowMs(); continue }
-                if (!admitted) continue
-                lastMediaMs = nowMs()
-                val annexB = try { Nal.avccToAnnexB(f.payload, prefix) } catch (_: IllegalArgumentException) { continue }
-                video?.push(Coded(annexB, pts, f.keyframe))
             }
             // Track ended. With a renewal leg ready this is the old lease running out: switch to it now (counted as a
             // renewal failure if the two never overlapped). Otherwise, for the active leg, a drop.
@@ -425,7 +553,6 @@ internal class MoqReturnPlayer(
 
     /** The current leg's media ended while a renewal leg is subscribed: hand over at once instead of dropping. */
     private fun oldLegEnded(leg: Leg): Boolean {
-        val retired: Int?
         synchronized(lock) {
             if (current?.id != leg.id || pending == null) return false
             val g = gate ?: return false
@@ -433,37 +560,36 @@ internal class MoqReturnPlayer(
             for (u in g.forceSwitch()) { audioUnitsAdmitted++; if (audio?.push(u as Coded) == false) audioUnitsRefused++ }
             renewalFailures++
             renewalLog += "forced t=${nowMs()} gap_ms=${(g.renewalGapUs - before) / 1000}"
-            retired = g.switched()
+            g.switched()?.let(::promotePendingLocked)
         }
-        if (retired != null) promotePending(retired)
         return true
     }
 
-    private fun promotePending(retiredId: Int) {
-        val old: Leg?
-        synchronized(lock) {
-            old = current?.takeIf { it.id == retiredId }
-            val next = pending ?: return
-            current = next
-            pending = null
-        }
-        old?.close()
+    private fun promotePendingLocked(retiredId: Int) {
+        val old = current?.takeIf { it.id == retiredId } ?: return
+        val next = pending?.takeIf { it.id == gate?.active } ?: return
+        current = next
+        pending = null
+        if (machine.state is LegState.Connecting) mediaFlowEpoch.begin(next.id.toLong())
+        old.close()
         renewals++
         switchTimes += System.nanoTime() / 1_000_000
         overlapMs += (nowMs() - pendingSinceMs).coerceAtLeast(0)
-        current?.let { scheduleRenewal(it) }
+        scheduleRenewal(next)
     }
 
     /**
      * Make-before-break renewal (connect contract, "Playback renewal"): from half the lease's life, open the next
-     * lease, dial, subscribe; FeedGate switches sound and picture at matching points and [promotePending] closes the
+     * lease, dial, subscribe; FeedGate switches sound and picture at matching points and [promotePendingLocked] closes the
      * old leg. Retries with short backoff until the old lease's stop point. Both legs receive during the overlap only
      * (the old one is closed as soon as both tracks switched), so a weak uplink carries double for about a GOP.
      * If nothing replaced it by the stop point, the leg is dropped and redialled normally: one gap, logged as a
      * renewal failure.
      */
+    /** Caller holds the player lock while registering the renewal job. */
     private fun scheduleRenewal(leg: Leg) {
         val t = leg.lease.timer
+        if (machine.state.terminal || current !== leg) return
         leg.jobs += scope.launch {
             delay((t.renewAtMs - nowMs()).coerceAtLeast(0))
             var attempt = 0
@@ -479,7 +605,12 @@ internal class MoqReturnPlayer(
                     }
                     if (!ok) { next.close(); return@launch }
                     try { subscribe(next, initial = false); renewalLog += "attempt=$attempt ok t=${nowMs()}"; return@launch } catch (_: Throwable) {
-                        synchronized(lock) { gate?.dropPending(next.id); if (pending?.id == next.id) pending = null }
+                        synchronized(lock) {
+                            // A pump may already have promoted this leg before subscribe returned.
+                            if (current === next) return@launch
+                            gate?.dropPending(next.id)
+                            if (pending === next) pending = null
+                        }
                         next.close()
                     }
                 }

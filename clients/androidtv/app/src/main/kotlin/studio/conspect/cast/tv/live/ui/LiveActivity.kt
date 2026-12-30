@@ -107,7 +107,6 @@ class LiveActivity : Activity() {
     private lateinit var pip: android.view.TextureView
     private lateinit var pipLabel: TextView
     private lateinit var pipFrame: View
-    private var pipSurface: android.view.Surface? = null
     private var pipHasFrame = false
     private var pipDecorated = false
     private lateinit var isoOnly: TextView
@@ -392,28 +391,45 @@ class LiveActivity : Activity() {
         }
         top.addView(readinessChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(6) })
 
-        // The return picture-in-picture (board r4-04/05): shown only while the return really plays; the surface is
-        // handed to the return player when it starts (ReturnPreview).
+        // The return picture-in-picture (board r4-04/05). Publish its surface independently of the return leg.
         pip = android.view.TextureView(this).apply {
             contentDescription = "Return picture"
             isOpaque = false
             // No background here: TextureView throws on any non-null background (targetSdk >= 24), which crashed
             // this screen on open (run 51856589238). pipBox draws the outline.
             surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                private val slot = studio.conspect.cast.tv.live.service.ReturnPreview.slot
+                private val leases = java.util.IdentityHashMap<android.graphics.SurfaceTexture,
+                    studio.conspect.cast.tv.live.media.ReturnSurfaceLease<android.view.Surface>>()
+                private var texture: android.graphics.SurfaceTexture? = null
+
                 override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) {
-                    pipSurface = android.view.Surface(t); studio.conspect.cast.tv.live.service.ReturnPreview.surface = pipSurface
+                    if (leases.containsKey(t)) return
+                    val surface = android.view.Surface(t)
+                    val lease = studio.conspect.cast.tv.live.media.ReturnSurfaceLease(surface) {
+                        try { surface.release() } finally { t.release() }
+                    }
+                    leases[t] = lease
+                    texture = t
+                    pipHasFrame = false
+                    paintReturnPreview()
+                    slot.publish(lease)
                 }
                 override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) {}
                 override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean {
-                    if (studio.conspect.cast.tv.live.service.ReturnPreview.surface === pipSurface)
-                        studio.conspect.cast.tv.live.service.ReturnPreview.surface = null
-                    pipSurface?.release(); pipSurface = null
-                    pipHasFrame = false
-                    paintReturnPreview()
-                    return true
+                    val lease = leases.remove(t) ?: return true
+                    slot.withdraw(lease)
+                    lease.retire()
+                    if (texture === t) {
+                        texture = null
+                        pipHasFrame = false
+                        paintReturnPreview()
+                    }
+                    // The lease, not TextureView, releases the texture after the decoder gives its ticket back.
+                    return false
                 }
                 override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {
-                    if (!pipHasFrame) { pipHasFrame = true; paintReturnPreview() }
+                    if (texture === t && !pipHasFrame) { pipHasFrame = true; paintReturnPreview() }
                 }
             }
         }
