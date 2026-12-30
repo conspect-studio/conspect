@@ -183,6 +183,17 @@ class LiveControllerTest {
         assertFalse(c.micSending)
     }
 
+    @Test fun interruptedIsoOnlyDoesNotResumeMediaEvenWithinTheResumeWindow() {
+        val stopped = intent.copy(iso = true, sending = false, aliveAtMs = 1_000_000)
+        val c = LiveController()
+        c.on(LiveEvent.Restored(stopped, ExitKind.OTHER))
+        val effects = c.on(LiveEvent.ResumeTap(99, 1_000_001))
+        assertEquals(LiveMode.Idle, c.mode)
+        assertTrue(LiveEffect.ClearIntent in effects)
+        assertTrue(LiveEffect.OpenPreview(stopped) in effects)
+        assertFalse(effects.any { it is LiveEffect.StartMedia })
+    }
+
     @Test fun killedProcessResumesOnTapWithinFiveMinutesElseOpensThePreview() {
         val alive = intent.copy(aliveAtMs = 1_000_000)
         val c = LiveController()

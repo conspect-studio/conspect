@@ -127,7 +127,8 @@ internal class LiveController {
     fun on(e: LiveEvent): List<LiveEffect> = when (e) {
         is LiveEvent.UserStart -> start(e.intent, e.nowMs)
         is LiveEvent.ResumeTap -> (mode as? LiveMode.Interrupted)?.let {
-            if (resumeExpired(it.intent, e.wallNowMs)) {
+            // Stop live can leave an ISO take running. An interruption of that take is not consent to share again.
+            if (!it.intent.sending || resumeExpired(it.intent, e.wallNowMs)) {
                 mode = LiveMode.Idle
                 listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent, LiveEffect.RecordInterrupted(it.intent),
                     LiveEffect.OpenPreview(it.intent))
