@@ -226,15 +226,17 @@ class LiveActivity : Activity() {
         super.onCreate(state)
         val engineId = intent.getStringExtra(EXTRA_ENGINE)
         val objectId = intent.getStringExtra(EXTRA_OBJECT)
-        val activeSource = LiveService.activeIntent?.takeIf { it.engineId == engineId && it.objectId == objectId }
-            ?.let { (LiveService.activeRig as? studio.conspect.cast.tv.live.service.LiveRig)?.sourceGrants?.takeIf { it.id == objectId } }
+        val active = LiveService.activeIntent?.takeIf { it.engineId == engineId && it.objectId == objectId }
+        val activeSource = active?.let {
+            (LiveService.activeRig as? studio.conspect.cast.tv.live.service.LiveRig)?.sourceGrants?.takeIf { it.id == objectId }
+        }
         val selectedSource = activeSource ?: studio.conspect.cast.tv.live.service.LiveConnection.current?.takeIf {
             it.engine.engineId == engineId && it.publish.id == objectId
         }?.publish
         wantCamera = selectedSource?.camera ?: state?.getBoolean("sourceCamera", true) ?: true
         micAvailable = selectedSource?.mic ?: state?.getBoolean("sourceMic", true) ?: true
         wantIso = state?.getBoolean("iso") ?: false
-        wantMic = state?.getBoolean("mic") ?: true
+        wantMic = state?.getBoolean("mic") ?: active?.mic ?: true
         returnOn = state?.getBoolean("return") ?: true
         build()
         // From "Sign in to keep sending": sign in now; the running broadcast resumes itself afterwards.
