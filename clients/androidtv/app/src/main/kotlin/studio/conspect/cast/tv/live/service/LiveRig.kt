@@ -667,7 +667,7 @@ internal class LiveRig(
         if (!running || audio == null) return
         val clk = checkNotNull(clock)
         try {
-            aenc = audioEncoder(clk)
+            if (aenc == null && lastIntent?.mic == true && publisher != null) aenc = audioEncoder(clk)
         } catch (e: Exception) {
             // Keep the microphone available to ISO while the live encoder retries.
             audioEncoderFailed(e)
@@ -684,11 +684,15 @@ internal class LiveRig(
         aRestart.started(nowMs())
     }
 
-    private fun audioEncoder(clk: PublishClock) = LiveAudioEncoder(64_000, { u ->
-        publisher?.audio(u); lastAudioMs = nowMs()
-        val lag = (clk.toUs(System.nanoTime(), PublishClock.Domain.MONOTONIC) - u.ptsUs) / 1000
-        audioLagMs.accumulateAndGet(lag, ::maxOf)
-    }, {}) { e -> h.post { audioEncoderFailed(e) } }
+    private fun audioEncoder(clk: PublishClock): LiveAudioEncoder {
+        lateinit var owner: LiveAudioEncoder
+        owner = LiveAudioEncoder(64_000, { u ->
+            publisher?.audio(u); lastAudioMs = nowMs()
+            val lag = (clk.toUs(System.nanoTime(), PublishClock.Domain.MONOTONIC) - u.ptsUs) / 1000
+            audioLagMs.accumulateAndGet(lag, ::maxOf)
+        }, {}) { e -> h.post { if (aenc === owner) audioEncoderFailed(e) } }
+        return owner
+    }
 
     /** The live audio encoder failed: only it is rebuilt; the mic (and the ISO's sound) keeps running. */
     private fun audioEncoderFailed(e: Exception) {
