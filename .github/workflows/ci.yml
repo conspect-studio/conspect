@@ -2462,6 +2462,8 @@ jobs:
             ~/.gradle/wrapper
           key: ${{ steps.android-gradle-cache.outputs.cache-primary-key }}
       # Upload both APKs before the reproducibility check below, whose `clean` deletes them.
+      - name: Check 16 KB native library ZIP alignment in the debug APK
+        run: '"$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/debug/app-debug.apk'
       - name: Record APK build revision and digests
         run: |
           revision=$(git rev-parse HEAD)
