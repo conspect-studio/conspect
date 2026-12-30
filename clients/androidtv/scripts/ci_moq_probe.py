@@ -967,7 +967,7 @@ class Probe:
 
 def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, receiver=None, clock=time.monotonic) -> dict:
     """A system kill while live cannot be survived on Android 14+ (no camera or mic from the background), so the user
-    must be told at once: "Broadcast interrupted, tap to resume". Run on a NORMAL app process (the debug-only
+    must be told at once: "Broadcast interrupted, open Conspect". Run on a NORMAL app process (the debug-only
     LiveLabActivity, no instrumentation: an instrumented process's death force-stops the package). Per round: go
     live, kill, time each poster separately from its LiveAlert line (watchdog, sticky-restart, app-start), record the
     ActivityManager lines and whether :watchdog survived the kill, then tap (the notification's own intent via
@@ -1265,19 +1265,19 @@ def tap_notification(sh, title_re: str, sleep=time.sleep) -> str:
     return 'notification'
 
 
-def late_tap_problems(r: dict) -> list[str]:
-    """Pure: a tap on "interrupted" after the resume window must show the live screen not live, telling the person
+def late_tap_problems(r: dict, mode: str = 'late-tap') -> list[str]:
+    """Pure: a tap on "interrupted" at any age must show the live screen not live, telling the person
     the broadcast ENDED (lead: they must not think it is still running)."""
     bad = []
     if r.get('tap_via', 'notification') != 'notification':
-        bad.append(f"late-tap: the interrupted notification was {r['tap_via']}; tapped through the shell action instead")
+        bad.append(f"{mode}: the interrupted notification was {r['tap_via']}; tapped through the shell action instead")
     if r.get('tap_activity') != LIVE_ACTIVITY:
-        bad.append(f"late-tap: resumed activity is {r.get('tap_activity') or 'none'}, not the live preview")
+        bad.append(f"{mode}: resumed activity is {r.get('tap_activity') or 'none'}, not the live preview")
     says = r.get('tap_says') or {}
     if not re.match(r'^Not live', says.get('chip', '')):
-        bad.append(f"late-tap: chip is {says.get('chip')!r}, not 'Not live'")
+        bad.append(f"{mode}: chip is {says.get('chip')!r}, not 'Not live'")
     if not re.search(r'[Ee]nded', says.get('banner', '')):
-        bad.append(f"late-tap: the screen does not say the broadcast ended (banner {says.get('banner')!r})")
+        bad.append(f"{mode}: the screen does not say the broadcast ended (banner {says.get('banner')!r})")
     return bad
 
 
@@ -1870,15 +1870,16 @@ def promise_round(device, fingerprint, receiver, sleep=time.sleep) -> dict:
     sh('am', 'force-stop', es.APP_ID); sh('cmd', 'notification', 'cancel_all', es.APP_ID)
     step('bad-start', lambda: op('bad-start'))
     step('resume-empty', lambda: op('resume-empty'))
-    # A broadcast, then the camera revoked (Android kills the process), the watchdog alert, then the taps.
-    op('start', '--es', 'receiver', receiver.base(), '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token,
-       '--es', 'pin', fingerprint)
-    sleep(LIVE_WAIT_S)
-    sh('input', 'keyevent', 'KEYCODE_HOME')
-    sh('pm', 'revoke', es.APP_ID, 'android.permission.CAMERA')
-    try:  # the later rounds need the camera: granted again whatever happens here
-        sleep(ALERT_WAIT_S)
+    # Each tap consumes its own interruption. Start a fresh broadcast before each revocation.
+    try:
         for name, age in (('revoked-early-tap', False), ('revoked-late-tap', True)):
+            sh('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
+            op('start', '--es', 'receiver', receiver.base(), '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token,
+               '--es', 'pin', fingerprint)
+            sleep(LIVE_WAIT_S)
+            sh('input', 'keyevent', 'KEYCODE_HOME')
+            sh('pm', 'revoke', es.APP_ID, 'android.permission.CAMERA')
+            sleep(ALERT_WAIT_S)
             if age:
                 op('age')
 
@@ -1886,11 +1887,7 @@ def promise_round(device, fingerprint, receiver, sleep=time.sleep) -> dict:
                 via = tap_notification(sh, INTERRUPTED_TITLE, sleep)
                 steps.setdefault('_via', {})[name] = via
                 if via != 'notification':
-                    # Run 51949868154 (revoked-late-tap, says {}): the early tap had consumed the alert (auto-cancel;
-                    # no alert is posted again while the camera is off), and the screen logged no state line in the
-                    # step. Likely: the same intent as the task's root (the early tap's) only brought the old task,
-                    # with the early tap's live screen, to the front and delivered nothing. NEW_TASK|CLEAR_TASK
-                    # delivers it to a fresh shell, as the alert's own tap would; what am printed is kept.
+                    # A fresh shell gives diagnostic screen evidence even when the actual alert is missing.
                     am = sh('am', 'start', '-W', '-f', '0x10008000', '-a', RESUME_ACTION, '-n', SHELL, t=60)
                     steps.setdefault('_am', {})[name] = ' '.join(am.split())[:300]
             r = step(name, tap, wait=6)
@@ -2002,15 +1999,12 @@ def lab_round(device, fingerprint, receiver, mode, kill, sleep, clock) -> dict:
         sh('am', 'start', '-W', '-a', RESUME_ACTION, '-n', SHELL, t=60)
     sleep(12)
     tap = lab_logs(device)
-    if mode == 'late-tap':
-        # Lead: the late tap opens the preview AND says the broadcast ended (not just "Not live"). Read BEFORE the
-        # status op: a lab op starts LiveLabActivity in its own task, which then is the resumed activity (run
-        # 9e82f26c reported LiveLabActivity for that reason, whatever the tap had opened).
-        result.update(tap_activity=resumed_activity(sh), tap_says=screen_says(device))
+    # Read before the status op moves LiveLabActivity to the foreground.
+    result.update(tap_activity=resumed_activity(sh), tap_says=screen_says(device))
     op('status')
     status = lab_logs(device)
     result.update(tap_resumed=sent_video(tap) > 0, tap_video=sent_video(tap),
-                  intent_after_tap='present' if 'intent=present' in status else 'absent')
+                  intent_after_tap='present' if 'intent=present' in status else 'absent' if 'op=status intent=absent' in status else 'unknown')
     op('stop')
     sleep(3)
     result['missing_acks'] = acks
@@ -2313,12 +2307,9 @@ def require_kill(rounds: dict) -> list[str]:
         if r['watchdog_posted_s'] is None or r['watchdog_posted_s'] > ALERT_MAX_S:
             bad.append(f'{mode}: watchdog did not alert within {ALERT_MAX_S}s (after={r["watchdog_posted_s"]}, '
                        f'sticky={r["sticky_posted_s"]})')
-        if mode == 'sigkill' and r.get('tap_resumed') is not True:
-            bad.append(f'sigkill: tap within 5 min did not go live again ({r.get("tap_video")} video units)')
-        if mode == 'late-tap' and (r.get('tap_resumed') is not False or r.get('intent_after_tap') != 'absent'):
-            bad.append('late-tap: tap after 5 min must open the preview, not go live, and clear the intent')
-        if mode == 'late-tap' and r.get('killed'):
-            bad += late_tap_problems(r)
+        if r.get('tap_resumed') is not False or r.get('intent_after_tap') != 'absent':
+            bad.append(f'{mode}: interruption tap must not restart publishing and must clear the intent')
+        bad += late_tap_problems(r, mode)
     return bad
 
 
