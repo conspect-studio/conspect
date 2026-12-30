@@ -970,8 +970,8 @@ def kill_and_check_resume_offer(device, fingerprint: str, sleep=time.sleep, rece
     must be told at once: "Broadcast interrupted, open Conspect". Run on a NORMAL app process (the debug-only
     LiveLabActivity, no instrumentation: an instrumented process's death force-stops the package). Per round: go
     live, kill, time each poster separately from its LiveAlert line (watchdog, sticky-restart, app-start), record the
-    ActivityManager lines and whether :watchdog survived the kill, then tap (the notification's own intent via
-    am start) inside the 5-minute window (must be live again) or after it (must not go live)."""
+    ActivityManager lines and whether :watchdog survived the kill, then tap the notification in the shade.
+    Both fresh and aged alerts must show that the broadcast ended, clear its intent, and leave publishing stopped."""
     if receiver is None:
         return {'skipped': 'needs the real receiver (the lab publishes through engine leases)'}
     rounds = {}
