@@ -104,6 +104,7 @@ internal class LiveRig(
     /** The ISO take's size; null: 1280x720 at the live rate (a lab override proves encoder headroom, lead item 3). */
     isoConfig: LiveVideoConfig? = null,
     private val onPublishHeld: (() -> Unit)? = null,
+    internal val sourceGrants: studio.conspect.cast.tv.live.account.PublishObject? = null,
 ) : MediaRig {
     /** Opens the store reservation and the recorder for one take; [IsoTake.close] publishes it. */
     internal fun interface IsoTakeFactory {

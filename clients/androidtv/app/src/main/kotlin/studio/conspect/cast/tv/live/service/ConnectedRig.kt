@@ -34,6 +34,7 @@ internal class LiveDestination(
     /** The engine's return output for this source (the mix-minus that excludes it), or null: no return offered. */
     val returnLeases: (() -> LeaseSource)? = null,
     val onPublishHeld: (() -> Unit)? = null,
+    val sourceGrants: studio.conspect.cast.tv.live.account.PublishObject? = null,
 ) {
     override fun toString() = "LiveDestination(<redacted>)"
 
@@ -42,6 +43,7 @@ internal class LiveDestination(
         fun of(publish: ConnectedPublish) = LiveDestination({ checkNotNull(publish.engineBaseUrl) }, publish.publish.id,
             publish::sessionToken, renew = publish::renew,
             onPublishHeld = { LiveConnection.discardForStart(publish) },
+            sourceGrants = publish.publish,
             returnLeases = publish.engine.returnFor(publish.publish.id)?.let { output ->
                 val leases = object : LeaseSource {
                     // Overlapping renewals must release each lease at its original address with its own session.
@@ -110,7 +112,8 @@ internal object ConnectedRig {
         } }, returnFor = destination.returnLeases?.let { leasesForReturn -> { changed2 ->
             MoqReturnLeg(context, leasesForReturn(), destination.tls, changed2)
         } }, isoFor = cameraId?.let { id -> RigIso(context) { camera?.cameraId ?: id } },
-            onPublishHeld = destination.onPublishHeld).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
+            onPublishHeld = destination.onPublishHeld,
+            sourceGrants = destination.sourceGrants).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
 }
 

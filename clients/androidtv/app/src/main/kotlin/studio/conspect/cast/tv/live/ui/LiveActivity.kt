@@ -224,8 +224,12 @@ class LiveActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        val selectedSource = studio.conspect.cast.tv.live.service.LiveConnection.current?.takeIf {
-            it.engine.engineId == intent.getStringExtra(EXTRA_ENGINE) && it.publish.id == intent.getStringExtra(EXTRA_OBJECT)
+        val engineId = intent.getStringExtra(EXTRA_ENGINE)
+        val objectId = intent.getStringExtra(EXTRA_OBJECT)
+        val activeSource = LiveService.activeIntent?.takeIf { it.engineId == engineId && it.objectId == objectId }
+            ?.let { (LiveService.activeRig as? studio.conspect.cast.tv.live.service.LiveRig)?.sourceGrants?.takeIf { it.id == objectId } }
+        val selectedSource = activeSource ?: studio.conspect.cast.tv.live.service.LiveConnection.current?.takeIf {
+            it.engine.engineId == engineId && it.publish.id == objectId
         }?.publish
         wantCamera = selectedSource?.camera ?: state?.getBoolean("sourceCamera", true) ?: true
         micAvailable = selectedSource?.mic ?: state?.getBoolean("sourceMic", true) ?: true
