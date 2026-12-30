@@ -83,6 +83,7 @@ open class ShellActivity : Activity() {
         val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
             studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load()
         fun openLive() = startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_INTERRUPTED, true)
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept?.engineId)
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept?.objectId)
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept?.destination))

@@ -49,6 +49,7 @@ class LiveActivity : Activity() {
         const val EXTRA_ENGINE = "engine"
         /** Opened from "Sign in to keep sending": start sign-in; on success the running broadcast resumes itself. */
         const val EXTRA_SIGN_IN = "sign_in"
+        const val EXTRA_INTERRUPTED = "interrupted"
         private const val REQ_NOTIF = 43
         /** What a refused notification permission costs, said plainly (Go live). */
         const val NOTIFICATIONS_OFF = "If Android stops the broadcast, you will not be told until you open Conspect again, " +
@@ -249,7 +250,9 @@ class LiveActivity : Activity() {
 
     // The service can own the camera even before binding completes or while its camera is temporarily closed.
     private fun syncPreview(running: Boolean = service?.state()?.mode is LiveMode.Running) {
-        if (!wantCamera || running || LiveService.activeBroadcast) previewCamera.detach()
+        // The interruption route has no trustworthy track selection until the studio is reconnected.
+        val interrupted = intent.getBooleanExtra(EXTRA_INTERRUPTED, false)
+        if (interrupted || !wantCamera || running || LiveService.activeBroadcast) previewCamera.detach()
         else if (resumed && previewSurface != null) previewCamera.attach()
     }
 
