@@ -353,8 +353,8 @@ jobs:
           patch_path=clients/androidtv/scripts/patches/moq-interop-refill.patch
           patch_digest=$(sha256sum < "$GITHUB_WORKSPACE/$patch_path")
           mkdir -p "$out/logs"
-          printf 'android=%s\nprobe=%s\nreceiver=%s\nprobe_patch=%s\nprobe_patch_sha256=%s\n' \
-            "$app_commit" "$probe_commit" "$receiver_commit" "$patch_path" "${patch_digest%% *}" \
+           printf 'android=%s\nprobe=%s\nreceiver=%s\nprobe_patch=%s\nprobe_patch_sha256=%s\nnetwork_loss_seconds=%s\n' \
+             "$app_commit" "$probe_commit" "$receiver_commit" "$patch_path" "${patch_digest%% *}" "$MOQ_BG_NET_LOSS_S" \
             > "$out/logs/source-revisions.txt"
           python3 scripts/ci_moq_probe.py "$GITHUB_WORKSPACE/probe-src/target/release/examples/moq_interop" "$out" "${receiver[@]}"
           cp "$out/logs/source-revisions.txt" "$out/evidence/source-revisions.txt"

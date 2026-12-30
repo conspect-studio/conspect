@@ -59,12 +59,15 @@ python3() {
   mkdir -p "$RUNNER_TEMP/android-moq-probe/evidence"
 }
 '''
-        for revision, fail, expected in (("wrong", "0", 1), ("receiver", "1", 9), ("", "0", 0)):
-            with self.subTest(revision=revision, fail=fail), tempfile.TemporaryDirectory() as d:
+        for revision, fail, expected, seconds in (
+            ("wrong", "0", 1, "120"), ("receiver", "1", 9, "120"), ("", "0", 0, "600"),
+        ):
+            with self.subTest(revision=revision, fail=fail, seconds=seconds), tempfile.TemporaryDirectory() as d:
                 run = subprocess.run(
                     ["bash", "-eo", "pipefail", "-c", fixture + script], cwd=ROOT,
                     env=dict(os.environ, GITHUB_WORKSPACE=str(ROOT), RUNNER_TEMP=d,
-                             HEAD_SHA="app", PROBE_SHA="probe", RECEIVER_SHA=revision, FAIL_PROBE=fail),
+                             HEAD_SHA="app", PROBE_SHA="probe", RECEIVER_SHA=revision, FAIL_PROBE=fail,
+                             MOQ_BG_NET_LOSS_S=seconds),
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
@@ -77,6 +80,7 @@ python3() {
                 if log.exists():
                     self.assertIn(f"receiver={revision}\n", log.read_text())
                     self.assertRegex(log.read_text(), r"probe_patch_sha256=[0-9a-f]{64}\n")
+                    self.assertIn(f"network_loss_seconds={seconds}\n", log.read_text())
                 if evidence.exists():
                     self.assertEqual(log.read_bytes(), evidence.read_bytes())
 
