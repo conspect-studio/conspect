@@ -137,6 +137,7 @@ class LiveActivity : Activity() {
                 val flow = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)
                     ?.takeIf { service?.state()?.mode is LiveMode.Running }?.stopped()
                 if (flow != lastFlow) { lastFlow = flow; render() }
+                else if (service?.state()?.mode is LiveMode.Running) paintLiveStatus(LiveScreenModel.screen(facts()))
             }
             root.postDelayed(this, 100)
         }
@@ -248,6 +249,7 @@ class LiveActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        root.removeCallbacks(meterTick)
         val live = service?.state()?.mode is LiveMode.Running
         service?.screenVisible(false)
         previewCamera.detach() // never hold the camera while not shown
@@ -534,6 +536,23 @@ class LiveActivity : Activity() {
             isoProblem = if (r != null) rig?.isoProblem else null)
     }
 
+    private fun paintLiveStatus(s: Screen) {
+        s.tally?.let { t ->
+            tally.text = t.text
+            val ink = if (t.style == ChipStyle.FILLED) BG else WHITE
+            tally.setTextColor(ink)
+            tally.background = if (t.style == ChipStyle.FILLED) outline(RED, RED, 20) else outline(SCRIM, LINE, 20)
+            tally.setCompoundDrawablesRelative(t.icon?.let { icon(res(it), 20, ink) }, null, null, null)
+        }
+        rec.visibility = if (s.rec != null) View.VISIBLE else View.GONE
+        rec.text = s.rec
+        s.info?.let { info ->
+            infoRight.text = info.right
+            infoRight.setTextColor(if (info.rightWarn) AMBER else WHITE)
+            infoRight.setCompoundDrawablesRelative(info.rightIcon?.let { icon(res(it), 20, if (info.rightWarn) AMBER else WHITE) }, null, null, null)
+        }
+    }
+
     private fun render() {
         if (!::slots.isInitialized) return
         val f = facts()
@@ -551,15 +570,7 @@ class LiveActivity : Activity() {
         pill.visibility = if (s.chip.pill != null) View.VISIBLE else View.GONE
         pill.text = s.chip.pill
         pill.setCompoundDrawablesRelative(if (s.chip.pill != null) icon(R.drawable.ic_mic_off, 18, BG) else null, null, null, null)
-        s.tally?.let { t ->
-            tally.text = t.text
-            val ink = if (t.style == ChipStyle.FILLED) BG else WHITE
-            tally.setTextColor(ink)
-            tally.background = if (t.style == ChipStyle.FILLED) outline(RED, RED, 20) else outline(SCRIM, LINE, 20)
-            tally.setCompoundDrawablesRelative(t.icon?.let { icon(res(it), 20, ink) }, null, null, null)
-        }
-        rec.visibility = if (s.rec != null) View.VISIBLE else View.GONE
-        rec.text = s.rec
+        paintLiveStatus(s)
         readinessChip.visibility = if (s.readinessTitle != null) View.VISIBLE else View.GONE
         readinessChip.text = s.readinessTitle
         readinessChip.contentDescription = s.readinessTitle?.let { "$it. Open the list" }
@@ -613,9 +624,6 @@ class LiveActivity : Activity() {
             meter.visibility = View.VISIBLE
             meterLine.visibility = if (s.meterInRow) View.GONE else View.VISIBLE
             isoOnly.visibility = if (info.isoOnly) View.VISIBLE else View.GONE
-            infoRight.text = info.right
-            infoRight.setTextColor(if (info.rightWarn) AMBER else WHITE)
-            infoRight.setCompoundDrawablesRelative(info.rightIcon?.let { icon(res(it), 20, if (info.rightWarn) AMBER else WHITE) }, null, null, null)
         }
         // The PiP only while the return plays: no picture is drawn that is not the engine's (no placeholder).
         val rigNow = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
