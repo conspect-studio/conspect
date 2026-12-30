@@ -343,7 +343,6 @@ internal class AudioDecoder(
     internal class Pcm(val buf: java.nio.ByteBuffer, val ptsUs: Long) { var started = false }
     private val pendingQueue = PendingPcmQueue()
     private val pending get() = pendingQueue.blocks
-    @Volatile private var pendingBytes = 0
     /** Live-edge trims: AAC frames dropped from the input queue and ms of PCM dropped before the track. */
     @Volatile var edgeDroppedUnits = 0L
         private set
@@ -368,7 +367,7 @@ internal class AudioDecoder(
     @Volatile var lastOutPtsUs = Long.MIN_VALUE
         private set
     /** PCM decoded but not yet taken by the AudioTrack, ms. */
-    val pendingMs: Long get() = pendingBytes * 1000L / (sampleRate * channels * 2)
+    val pendingMs: Long get() = pendingQueue.bytes * 1000L / (sampleRate * channels * 2)
     /** PCM in the AudioTrack not yet at the DAC (written minus the timestamp's position, advanced to now), ms. */
     @Volatile var trackMs = -1L
         private set
@@ -477,7 +476,6 @@ internal class AudioDecoder(
         if (plan.isEmpty) return
         // Pending: whole unstarted buffers in order, the started head (if any) kept.
         val droppedPcmBytes = pendingQueue.cut(plan.pendingFrom, plan.pendingCount)
-        pendingBytes = pendingQueue.bytes
         edgeDroppedPcmMs += droppedPcmBytes * 1000L / (sampleRate * channels * 2)
         repeat(plan.inputCount) { if (input.size > 1 && input.poll() != null) edgeDroppedUnits++ }
         // Whole coded frames and whole decoded buffers only; the PCM after the splice fades in over a few ms, so
@@ -566,7 +564,6 @@ internal class AudioDecoder(
                     // The started head cannot be discarded, but it must not exempt the rest of the queue from its cap.
                     val limit = sampleRate * channels * 2 * MAX_PENDING_MS / 1000
                     droppedFrames += pendingQueue.trim(limit) / (2 * channels)
-                    pendingBytes = pendingQueue.bytes
                     drain()
                 }
                 c.releaseOutputBuffer(index, false)
@@ -602,7 +599,6 @@ internal class AudioDecoder(
             if (n < 0) { pendingQueue.clear(); return }
             if (n > 0) {
                 pendingQueue.consumed(n)
-                pendingBytes = pendingQueue.bytes
                 written += n / (2 * channels); playedFrames += n / (2 * channels)
                 if (reportFirst) { reportFirst = false; listener.onFirstAudio() }
             }
@@ -649,7 +645,8 @@ internal class AudioDecoder(
 /** PCM waiting for the track. A partly written head is protected; old unstarted blocks are still evicted behind it. */
 internal class PendingPcmQueue {
     internal val blocks = ArrayDeque<AudioDecoder.Pcm>()
-    var bytes: Int = 0
+    // Only the decoder handler mutates the queue. Other threads read this count for playback stats.
+    @Volatile var bytes: Int = 0
         private set
 
     fun add(block: AudioDecoder.Pcm) {

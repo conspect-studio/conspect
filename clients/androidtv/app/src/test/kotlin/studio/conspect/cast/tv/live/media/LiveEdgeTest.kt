@@ -58,6 +58,19 @@ class LiveEdgeTest {
         assertTrue(q.blocks.isEmpty())
     }
 
+    @Test fun clearResetsPublishedBacklogEvenWithAPartlyWrittenHead() {
+        val q = PendingPcmQueue()
+        val head = pcm(8).apply { started = true }
+        q.add(head); q.add(pcm(8))
+        head.buf.position(4); q.consumed(4)
+        assertEquals(12, q.bytes)
+        q.clear()
+        assertEquals(0, q.bytes)
+        assertTrue(q.blocks.isEmpty())
+        q.add(pcm(8))
+        assertEquals(8, q.bytes)
+    }
+
     @Test fun liveEdgeEvictionUpdatesAccountingBeforeNextAdmission() {
         val q = PendingPcmQueue()
         val started = pcm(8).apply { started = true }
