@@ -7,6 +7,15 @@ internal class IsoPcmQueue<T> {
     private var limit = 64
     private var startupLeft = 235 // ceil(5 s * 48,000 samples/s / 1,024 samples)
     fun isNotEmpty() = fifo.isNotEmpty()
+    /** Consumes the FIFO prefix for which a downstream codec input is available. */
+    fun drainTo(consume: (T) -> Boolean): Boolean {
+        while (fifo.isNotEmpty() && consume(fifo.first())) {
+            fifo.removeFirst()
+            consumed++
+        }
+        return fifo.isEmpty()
+    }
+    fun discardAll(): Int = fifo.size.also { fifo.clear() }
 
     /** True only when the oldest block was discarded. Never block the mic. */
     fun offer(block: T): Boolean {

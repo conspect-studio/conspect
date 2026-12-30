@@ -84,6 +84,8 @@ internal class RigIsoRecorder(
     /** Samples that arrived before the file could open (both formats known): bounded, then dropped and counted. */
     private val early = ArrayDeque<Triple<Boolean, ByteArray, MediaCodec.BufferInfo>>()
     private var lastAudioUs = -1L
+    /** Linearizes PCM post admission with finish's barrier post. */
+    private val pcmAdmission = Any()
     @Volatile private var accepting = true
     @Volatile private var failed = false
     private val videoDone = CountDownLatch(1)
@@ -233,15 +235,17 @@ internal class RigIsoRecorder(
     fun pushPcm(pcm: ShortArray, ptsUs: Long) { guard("iso.pcm", ::fail) { pushPcmUnguarded(pcm, ptsUs) } }
 
     private fun pushPcmUnguarded(pcm: ShortArray, ptsUs: Long) {
-        if (audio == null || !accepting) return
-        // Mic thread: where a hole starts is told apart here. A stamp gap is upstream (the mic); a queue drop is ours.
-        pcmIn++
-        if (lastPcmEndUs != Long.MIN_VALUE) pcmGapMaxUs = maxOf(pcmGapMaxUs, ptsUs - lastPcmEndUs)
-        lastPcmEndUs = ptsUs + pcm.size * 1_000_000L / LiveAudioEncoder.RATE
-        audioHandler.post {
-            if (!accepting) return@post
-            if (pendingPcm.offer(pcm to ptsUs)) pcmDropped++
-            feedAudio()
+        if (audio == null) return
+        synchronized(pcmAdmission) {
+            if (!accepting) return
+            // Mic thread: where a hole starts is told apart here. A stamp gap is upstream (the mic); a queue drop is ours.
+            pcmIn++
+            if (lastPcmEndUs != Long.MIN_VALUE) pcmGapMaxUs = maxOf(pcmGapMaxUs, ptsUs - lastPcmEndUs)
+            lastPcmEndUs = ptsUs + pcm.size * 1_000_000L / LiveAudioEncoder.RATE
+            audioHandler.post {
+                if (pendingPcm.offer(pcm to ptsUs)) pcmDropped++
+                feedAudio()
+            }
         }
     }
 
@@ -386,7 +390,14 @@ internal class RigIsoRecorder(
 
     private inner class AudioCallback : MediaCodec.Callback() {
         override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
-            if (accepting) { freeAudio.addLast(index); feedAudio() } else endAudio(index)
+            if (accepting || audioDrainRequested) {
+                freeAudio.addLast(index)
+                if (audioDrainRequested && pendingPcm.isEmpty()) {
+                    endAudio(freeAudio.removeFirst())
+                    audioDrainLatch?.countDown()
+                    audioDrainLatch = null
+                } else feedAudio()
+            } else endAudio(index)
         }
         override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) = write(false, c, index, info)
         override fun onError(c: MediaCodec, e: MediaCodec.CodecException) = fail(e)
@@ -395,6 +406,8 @@ internal class RigIsoRecorder(
 
     private var videoEnded = false
     private var audioEnded = false
+    private var audioDrainRequested = false
+    private var audioDrainLatch: CountDownLatch? = null
     private fun endVideo(index: Int) {
         if (videoEnded) return
         videoEnded = true
@@ -412,17 +425,53 @@ internal class RigIsoRecorder(
         runCatching { a.queueInputBuffer(index, 0, 0, maxOf(0, lastAudioUs + 1), MediaCodec.BUFFER_FLAG_END_OF_STREAM) }.onFailure { audioDone.countDown() }
     }
 
+    /** Audio-handler confined. Keep accepting codec input callbacks until every admitted block is queued. */
+    private fun finishAudioDrain(done: CountDownLatch) {
+        audioDrainRequested = true
+        val drained = pendingPcm.drainTo { block ->
+            if (freeAudio.isEmpty()) return@drainTo false
+            val index = freeAudio.removeFirst()
+            val (pcm, pts) = block
+            try {
+                val a = checkNotNull(audio)
+                val buf = checkNotNull(a.getInputBuffer(index)); buf.clear()
+                val n = minOf(pcm.size, buf.capacity() / 2)
+                buf.asShortBuffer().put(pcm, 0, n)
+                a.queueInputBuffer(index, 0, n * 2, pts, 0)
+                true
+            } catch (e: Exception) { fail(e); false }
+        }
+        if (drained) {
+            if (freeAudio.isNotEmpty()) {
+                endAudio(freeAudio.removeFirst())
+                done.countDown()
+            } else audioDrainLatch = done
+        }
+    }
+
     /**
      * Ends the take: no more input, end-of-stream into both encoders, wait for them to drain (bounded), close the
      * file. Returns true when the file was closed cleanly (last fragment fsynced) with at least one video sample. Blocking:
      * call off the rig and camera threads.
      */
     fun finish(timeoutMs: Long = 3_000): Boolean {
-        accepting = false
+        val audioDrain = CountDownLatch(1)
+        synchronized(pcmAdmission) {
+            accepting = false
+            if (audio == null) audioDrain.countDown()
+            else audioHandler.post { finishAudioDrain(audioDrain) }
+        }
         if (inputSurface != null) handler.post { if (!videoEnded) { videoEnded = true
             runCatching { video.signalEndOfInputStream() }.onFailure { videoDone.countDown() } } }
         else handler.post { freeVideo.poll()?.let { endVideo(it) } }
-        audioHandler.post { freeAudio.removeFirstOrNull()?.let { endAudio(it) } }
+        val audioWasDrained = audioDrain.await(timeoutMs, TimeUnit.MILLISECONDS)
+        if (!audioWasDrained) {
+            fail(java.io.IOException("ISO audio drain timed out; take is incomplete"))
+            audioHandler.post {
+                pcmDropped += pendingPcm.discardAll()
+                if (!audioEnded) freeAudio.removeFirstOrNull()?.let { endAudio(it) }
+            }
+        }
         val drained = videoDone.await(timeoutMs, TimeUnit.MILLISECONDS) and audioDone.await(timeoutMs, TimeUnit.MILLISECONDS)
         val stopped = CountDownLatch(1)
         val audioStopped = CountDownLatch(1)
