@@ -1917,13 +1917,15 @@ def promise_problems(r: dict) -> list[str]:
             bad.append(f'promise {name}: a live notification is up although nothing is live')
         if s.get('captured'):
             bad.append(f'promise {name}: camera or mic opened although nothing should start')
-    for name, want in (('revoked-early-tap', r'[Cc]amera permission off'), ('revoked-late-tap', r'[Ee]nded')):
+    for name in ('revoked-early-tap', 'revoked-late-tap'):
         s = r.get(name) or {}
         if s.get('activity') != LIVE_ACTIVITY:
             bad.append(f"promise {name}: resumed activity is {s.get('activity') or 'none'}, not the live screen")
         says = s.get('says') or {}
-        if not re.search(want, says.get('banner', '') + ' ' + says.get('chip', '') + ' ' + says.get('picture', '')):
-            bad.append(f'promise {name}: the screen does not say /{want}/ ({says})')
+        if not re.search(r'[Ee]nded', says.get('banner', '')):
+            bad.append(f'promise {name}: the screen does not say the broadcast ended ({says})')
+        if says.get('picture') != 'Camera preview is off after interruption':
+            bad.append(f'promise {name}: the screen does not explain why the preview is off ({says})')
     if r.get('missing_acks'):
         bad.append('promise: lab ops not acknowledged: ' + ', '.join(r['missing_acks']))
     return bad

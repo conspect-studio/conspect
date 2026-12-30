@@ -1332,16 +1332,17 @@ class PromiseTest(unittest.TestCase):
         return dict(base, **kw)
 
     def test_a_clean_round_passes_and_each_fault_is_named(self):
+        preview = 'Camera preview is off after interruption'
         r = {'bad-start': self.ok(), 'resume-empty': self.ok(),
-             'revoked-early-tap': self.ok(activity=mp.LIVE_ACTIVITY, says=dict(chip='Not live', picture='Camera permission off', banner='-')),
-             'revoked-late-tap': self.ok(activity=mp.LIVE_ACTIVITY, says=dict(chip='Not live', banner='Broadcast ended 6 min ago')),
+             'revoked-early-tap': self.ok(activity=mp.LIVE_ACTIVITY, says=dict(chip='Not live', picture=preview, banner='Broadcast ended just now')),
+             'revoked-late-tap': self.ok(activity=mp.LIVE_ACTIVITY, says=dict(chip='Not live', picture=preview, banner='Broadcast ended 6 min ago')),
              'missing_acks': []}
         self.assertEqual([], mp.promise_problems(r))
         r['resume-empty'] = self.ok(crash=['ForegroundServiceDidNotStartInTimeException'], live_notification=True)
         r['revoked-early-tap'] = dict(r['revoked-early-tap'], captured=True, says={})
         bad = ' | '.join(mp.promise_problems(r))
         for want in ('resume-empty: crash', 'resume-empty: a live notification', 'revoked-early-tap: camera or mic opened',
-                     'revoked-early-tap: the screen does not say'):
+                     'revoked-early-tap: the screen does not say', 'revoked-early-tap: the screen does not explain'):
             self.assertIn(want, bad)
         self.assertEqual([], mp.promise_problems({'skipped': 'x'}))
 
