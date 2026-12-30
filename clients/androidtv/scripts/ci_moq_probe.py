@@ -2748,7 +2748,10 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
                                       failures=failures)), file=sys.stderr)
     if failures:
         raise cc.fail('; '.join(failures))
-    return play, publish, summary
+    # Record command timing, not inferred network availability. Keep diagnostics out of success evidence.
+    window = [{key: event[key] for key in ('event', 'started_ms', 'applied_ms', 'exit')}
+              for event in (bg or {}).get('events', []) if event['event'] in ('network-off', 'network-on')]
+    return play, publish, summary, window
 
 
 def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None = None) -> dict:
@@ -2800,7 +2803,7 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
             raise
         if screens_failed is not None:
             raise screens_failed
-        play, publish, summary = legs
+        play, publish, summary, window = legs
         dumps = sorted((work / 'dump').iterdir())
         video = [p for p in dumps if p.suffix == '.h264']
         audio = [p for p in dumps if p.suffix == '.aac']
@@ -2809,7 +2812,8 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
         decoded = dict(video_frames=ffprobe_frames(video[0], 'v:0'), audio_frames=ffprobe_frames(audio[0], 'a:0'))
         if decoded['video_frames'] < 150 or decoded['audio_frames'] < 300:
             raise cc.fail('ffprobe could not decode enough of the published media')
-        return dict(play=play, publish=publish, probe_summary=summary, ffprobe=decoded, **app,
+        return dict(play=play, publish=publish, probe_summary=summary, background_network_commands=window,
+                    ffprobe=decoded, **app,
                     test_sha256=hashlib.sha256(cs.TEST_APK.read_bytes()).hexdigest(),
                     image=iso.PROFILE['image'], test_class=TEST_CLASS, probe_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                     limits='API 36 x86_64 emulator to a probe on the same runner over the emulator NAT (10.0.2.2, UDP). '

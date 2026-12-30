@@ -105,7 +105,7 @@ class LegsTest(unittest.TestCase):
         def __init__(self, text): self.started, self._text = 0, text
         def text(self): return self._text
 
-    def run_legs(self, outputs, summary):
+    def run_legs(self, outputs, summary, background=None):
         import tempfile
         from pathlib import Path
         calls, probe = [], self.FakeProbe(summary)
@@ -122,10 +122,19 @@ class LegsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             logs = Path(d)
             try:
-                return calls, mp.run_legs(object(), probe, start, logs, instrument, settle=0), None, \
+                return calls, mp.run_legs(object(), probe, start, logs, instrument, settle=0, background=background), None, \
                     {p.name: p.read_text() for p in logs.iterdir()}
             except mp.es.Fail as exc:
                 return calls, None, exc, {p.name: p.read_text() for p in logs.iterdir()}
+
+    def test_network_command_evidence_omits_unrelated_events_and_diagnostics(self):
+        commands = [dict(event=name, started_ms=t, applied_ms=t + 20, exit=[0])
+                    for name, t in [('network-off', 1000), ('network-on', 121013)]]
+        events = [dict(event='home')] + [dict(row, diagnostic='private') for row in commands]
+        _, result, exc, _ = self.run_legs({'play': self.PLAY_OK, 'publish': self.PUBLISH_OK}, self.SUMMARY_OK,
+                                         background=lambda _: dict(events=events))
+        self.assertIsNone(exc)
+        self.assertEqual(result[3], commands)
 
     def test_probe_starts_after_boot_right_before_play_and_publish_uses_no_ticket(self):
         calls, result, exc, _ = self.run_legs({'play': self.PLAY_OK, 'publish': self.PUBLISH_OK}, self.SUMMARY_OK)
