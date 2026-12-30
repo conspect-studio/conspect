@@ -103,12 +103,24 @@ class RefusalTest {
         assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.PersonDecided(LegId.PUBLISH, 120_001)))
     }
 
+    @Test fun signInCancelsPendingOldSessionRetryBeforeOpeningReplacement() {
+        val s = sup()
+        s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.SessionEnded, HoldKind.SESSION, 0))
+        s.on(SupEvent.Renewed(RenewOutcome.REFRESH_REFUSED, 0))
+        assertEquals(listOf(SupEffect.RenewSession), s.on(SupEvent.SignedIn(59_999)))
+        assertTrue(s.on(SupEvent.Tick(60_000)).isEmpty())
+        assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.Renewed(RenewOutcome.OK, 60_010)))
+    }
+
     @Test fun backendRetryDoesNotResumeTheOldCredentialAlongsideRenewal() {
         val s = sup()
         assertEquals(listOf(SupEffect.RenewSession),
             s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.SessionEnded, HoldKind.SESSION, 0)))
         assertEquals(listOf(SupEffect.ScheduleTick(2_010)), s.on(SupEvent.Renewed(RenewOutcome.BACKEND_UNREACHABLE, 10)))
-        assertEquals(listOf(SupEffect.RenewSession), s.on(SupEvent.Tick(2_010)))
+        assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.Tick(2_010)))
+        assertTrue(s.on(SupEvent.SignedIn(2_011)).isEmpty())
+        assertEquals(listOf(SupEffect.RenewSession),
+            s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.SessionEnded, HoldKind.SESSION, 2_015)))
         assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.Renewed(RenewOutcome.OK, 2_020)))
     }
 

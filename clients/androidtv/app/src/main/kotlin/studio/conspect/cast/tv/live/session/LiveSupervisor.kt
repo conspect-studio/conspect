@@ -283,7 +283,13 @@ internal class LiveSupervisor(
         return fx
     }
 
-    private fun renew(): List<SupEffect> { renewing = true; renewAt = null; return listOf(SupEffect.RenewSession) }
+    private fun renew(): List<SupEffect> {
+        renewing = true
+        renewAt = null
+        // Signing in supersedes any old-session retry still queued for these legs.
+        sessionHeld().forEach { retryAt.remove(it) }
+        return listOf(SupEffect.RenewSession)
+    }
 
     private fun scheduleRenew(at: Long): List<SupEffect> {
         renewAt = at
@@ -311,8 +317,8 @@ internal class LiveSupervisor(
                 } else sessionHeld().map { held.remove(it); SupEffect.Resume(it) }
             }
             RenewOutcome.BACKEND_UNREACHABLE -> {
-                // Do not resume the old credential in parallel: opening a new session can end it as taken over.
-                scheduleRenew(nextRenewAllowedAt)
+                // Try the engine first. Only a fresh session refusal should start the next renewal.
+                sessionHeld().flatMap { later(it, nextRenewAllowedAt) }
             }
             RenewOutcome.REFRESH_REFUSED -> {
                 signInNeeded = true
@@ -351,7 +357,11 @@ internal class LiveSupervisor(
                 encoding = Encoding(videoLadder.firstOrNull(), wantAudio)
                 fx += SupEffect.Reconfigure(encoding)
                 held.remove(leg)
-            } else fx += SupEffect.Resume(leg)
+            } else {
+                // A leg testing its old credential is no longer waiting for a renewal.
+                if (held[leg] == HoldKind.SESSION) held.remove(leg)
+                fx += SupEffect.Resume(leg)
+            }
         }
         videoRetryAt?.let { at ->
             if (nowMs >= at && encoding.video == null && videoLadder.isNotEmpty() && LegId.PUBLISH !in held) {
