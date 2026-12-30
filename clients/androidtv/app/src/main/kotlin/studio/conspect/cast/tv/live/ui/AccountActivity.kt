@@ -114,7 +114,19 @@ class AccountActivity : Activity() {
     }
 
     private fun openSignIn() {
-        val url = signIn.begin()
+        body.removeAllViews()
+        body.addView(text("Preparing sign-in…", 17f, MUTED))
+        io {
+            val url = runCatching { signIn.begin() }.getOrNull()
+            main.post {
+                if (!alive) return@post
+                signedOut(if (url == null) "Could not prepare sign-in on this device. Try again." else null)
+                if (url != null) launchSignIn(url)
+            }
+        }
+    }
+
+    private fun launchSignIn(url: String) {
         runCatching { CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(this, Uri.parse(url)) }
             .onFailure { runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
                 .onFailure { signedOut("No browser on this device can open the sign-in page.") } }
@@ -131,10 +143,14 @@ class AccountActivity : Activity() {
             main.post {
                 when (r) {
                     is SignIn.Result.SignedIn -> io {
-                        tokens.signedIn(r.tokens)
+                        val saved = runCatching { tokens.signedIn(r.tokens) }.isSuccess
                         main.post {
-                            if (shouldNotifyLiveResume(resume)) LiveConnection.signedIn()
-                            if (alive) afterSignIn()
+                            if (saved) {
+                                if (shouldNotifyLiveResume(resume)) LiveConnection.signedIn()
+                                if (alive) afterSignIn()
+                            } else if (alive) {
+                                signedOut("Could not save this sign-in on this device. Try again.")
+                            }
                         }
                     }
                     is SignIn.Result.Refused -> if (alive) signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
@@ -227,13 +243,15 @@ class AccountActivity : Activity() {
     private fun connect(e: EngineEntry, p: PublishObject) {
         body.removeAllViews(); header(e.name)
         body.addView(text("Connecting…", 15f, MUTED))
-        val id = InstallationId.get(File(noBackupFilesDir, "installation-id"))
-        val publish = ConnectedPublish(api, { tokens.get() }, e, p, id, onAccessRejected = tokens::rejectAccessToken)
         io {
-            val (outcome, person) = runCatching { publish.open() }.getOrElse { RenewOutcome.BACKEND_UNREACHABLE to null }
+            val publish = runCatching {
+                val id = InstallationId.get(File(noBackupFilesDir, "installation-id"))
+                ConnectedPublish(api, { tokens.get() }, e, p, id, onAccessRejected = tokens::rejectAccessToken)
+            }.getOrNull()
+            val (outcome, person) = runCatching { publish?.open() }.getOrNull() ?: (RenewOutcome.BACKEND_UNREACHABLE to null)
             main.post {
                 if (!alive) return@post
-                if (publish.canEnterLive(outcome, person)) {
+                if (publish != null && publish.canEnterLive(outcome, person)) {
                     LiveConnection.current = publish
                     startActivity(Intent(this, LiveActivity::class.java)
                         .putExtra(LiveActivity.EXTRA_ENGINE, e.engineId)
@@ -242,7 +260,8 @@ class AccountActivity : Activity() {
                     finish()
                 } else {
                     body.removeAllViews(); header(e.name)
-                    body.addView(text(when {
+                     body.addView(text(when {
+                        publish == null -> "Could not prepare this device. Try again."
                         person != null -> "The studio needs a person: ${person.name.lowercase().replace('_', ' ')}."
                         outcome == RenewOutcome.REFRESH_REFUSED -> "Your sign-in ended. Sign in again."
                         else -> "Could not connect. Check the connection and try again."
