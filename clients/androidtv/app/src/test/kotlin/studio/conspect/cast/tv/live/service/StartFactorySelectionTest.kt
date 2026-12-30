@@ -55,8 +55,10 @@ class StartFactorySelectionTest {
             assertTrue(factoryB !== factoryBeforeB)
 
             LiveService.activeBroadcast = true
-            LiveDestination.of(b).onPublishHeld!!.invoke()
+            val activeDestination = LiveDestination.of(b)
+            activeDestination.onPublishHeld!!.invoke()
             assertSame(null, LiveConnection.current)
+            assertSame(b.publish, activeDestination.sourceGrants)
             assertSame(factoryB, LiveService.rigFactory)
             LiveService.activeBroadcast = false
             assertFalse(LiveConnection.installForStart("engine-b", "object-b"))
