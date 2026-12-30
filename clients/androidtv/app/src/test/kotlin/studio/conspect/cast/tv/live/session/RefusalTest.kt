@@ -80,6 +80,29 @@ class RefusalTest {
         assertEquals(Encoding(top, false, VideoFormat.AVC1), s.encoding)
     }
 
+    @Test fun consumedVideoRetryWhilePublishHeldIsRearmedOnLive() {
+        val s = sup()
+        repeat(3) { refuse(s, IngestRefusal.UNSUPPORTED_CODEC) }
+        s.on(SupEvent.LegLive(LegId.PUBLISH, 1_000)) // audio-only; picture retry at 121_000
+        s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.Network("offline"), HoldKind.SESSION, 2_000))
+        assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(121_000))) // publish held: deadline consumed
+        assertEquals(listOf(SupEffect.ScheduleTick(200_000)), s.on(SupEvent.LegLive(LegId.PUBLISH, 200_000)))
+        assertEquals(listOf(SupEffect.Reconfigure(Encoding(top, true, VideoFormat.AVC3))), s.on(SupEvent.Tick(200_000)))
+        assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(200_000))) // no duplicate or immediate loop
+    }
+
+    @Test fun personHoldClearsStaleRetrySoDecisionDoesNotResumeByOldTick() {
+        val s = sup()
+        // Publish owns a retry deadline; a later person hold supersedes it.
+        s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.Network("offline"), HoldKind.ENCODING, 0))
+        // Establish a real retryAt[ PUBLISH ] via the session retry route.
+        s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.fromHttp(401), HoldKind.SESSION, 10))
+        s.on(SupEvent.Renewed(RenewOutcome.REFRESH_REFUSED, 0))
+        s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.PersonNeeded(PersonReason.TAKEN_OVER), HoldKind.PERSON, 1))
+        assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(120_000)))
+        assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.PersonDecided(LegId.PUBLISH, 120_001)))
+    }
+
     @Test fun nothingAcceptedRetriesTheSameQualityWithBackoff() {
         val s = sup()
         repeat(3) { refuse(s, IngestRefusal.UNKNOWN) }       // format, picture alone, sound alone

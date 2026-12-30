@@ -147,6 +147,7 @@ internal class LiveSupervisor(
             HoldKind.PERSON -> {
                 val reason = (e.failure as? LegFailure.PersonNeeded)?.reason ?: PersonReason.TAKEN_OVER
                 person[e.leg] = reason
+                retryAt.remove(e.leg)
                 emptyList()
             }
             HoldKind.SESSION -> when {
@@ -248,7 +249,7 @@ internal class LiveSupervisor(
     /** The publish leg is live with [encoding]: what an isolation found, and the refused part's retry. */
     private fun publishLive(nowMs: Long): List<SupEffect> {
         val both = (encoding.video != null || videoLadder.isEmpty()) && (encoding.audio || !wantAudio)
-        return when {
+        val fx = when {
             isolating == RefusedPart.PICTURE -> {
                 // The picture alone is accepted: the sound was refused.
                 isolating = null; refusedPart = RefusedPart.SOUND
@@ -263,6 +264,16 @@ internal class LiveSupervisor(
             both -> { refusedPart = null; refusedRetries = 0; retryAs = null; emptyList() }
             else -> emptyList()
         }
+        // A retry timer may have fired while publish was held. Re-arm it from the live transition,
+        // not from an already-consumed deadline; leave RETURN's independent retry untouched.
+        val retryDeadlines = listOfNotNull(videoRetryAt, soundRetryAt).filter { it <= nowMs }
+        if (retryDeadlines.isNotEmpty()) {
+            val at = maxOf(nowMs, retryDeadlines.minOrNull()!!)
+            if (videoRetryAt != null && videoRetryAt!! <= nowMs) videoRetryAt = at
+            if (soundRetryAt != null && soundRetryAt!! <= nowMs) soundRetryAt = at
+            return fx + SupEffect.ScheduleTick(at)
+        }
+        return fx
     }
 
     private fun renew(): List<SupEffect> { renewing = true; renewAt = null; return listOf(SupEffect.RenewSession) }
