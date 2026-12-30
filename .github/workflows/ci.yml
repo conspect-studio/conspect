@@ -2420,6 +2420,10 @@ jobs:
               exit 1
             }
           done
+          test -x "$ANDROID_HOME/build-tools/36.0.0/zipalign" || {
+            echo 'Android Build Tools 36.0.0 lacks an executable zipalign' >&2
+            exit 1
+          }
       - name: Restore Android Gradle dependencies
         id: android-gradle-cache
         uses: actions/cache/restore@v6
