@@ -27,6 +27,7 @@ import studio.conspect.cast.tv.live.account.EngineEntry
 import studio.conspect.cast.tv.live.account.InstallationId
 import studio.conspect.cast.tv.live.account.KeystoreKey
 import studio.conspect.cast.tv.live.account.PublishObject
+import studio.conspect.cast.tv.live.account.RedirectHandoff
 import studio.conspect.cast.tv.live.account.SignIn
 import studio.conspect.cast.tv.live.service.LiveConnection
 import studio.conspect.cast.tv.live.account.shouldNotifyLiveResume
@@ -56,7 +57,26 @@ class AccountActivity : Activity() {
     private val api by lazy { AccountApi(http) }
     private lateinit var body: LinearLayout
     private var resume = false
-    private var callbackInFlight = false // main thread only
+    private enum class Outcome { SAVED, SAVE_FAILED, CANCELLED, REFUSED, UNREACHABLE }
+    private class Exchange {
+        val handoff = RedirectHandoff<Outcome>()
+    }
+    private lateinit var exchange: Exchange
+    private var started = false
+
+    override fun onRetainNonConfigurationInstance(): Any = exchange
+
+    override fun onStart() {
+        super.onStart()
+        started = true
+        if (exchange.handoff.active) exchange.handoff.attach(deliverRedirect)
+    }
+
+    override fun onStop() {
+        started = false
+        exchange.handoff.detach(deliverRedirect)
+        super.onStop()
+    }
     /** Moves when the screen is taken over; a background result from an earlier one is dropped. Main thread only. */
     private var screen = 0
     private var preparingSignIn: Any? = null // main thread only
@@ -65,6 +85,15 @@ class AccountActivity : Activity() {
 
     override fun onDestroy() {
         destroyed = true
+        if (::exchange.isInitialized && !isChangingConfigurations && resume && exchange.handoff.active) {
+            val account = tokens
+            exchange.handoff.attach { outcome ->
+                if (outcome == Outcome.SAVED && shouldNotifyLiveResume(true, LiveConnection.runningOwner, account.currentSubject)) {
+                    LiveConnection.signedIn()
+                }
+                true
+            }
+        }
         super.onDestroy()
     }
 
@@ -76,7 +105,10 @@ class AccountActivity : Activity() {
         LiveConnection.account = tokens
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(24), dp(24), dp(24)) }
         setContentView(ScrollView(this).apply { setBackgroundColor(BG); fitsSystemWindows = true; addView(body) })
-        if (!handleRedirect(intent)) start()
+        exchange = lastNonConfigurationInstance as? Exchange ?: Exchange()
+        if (!handleRedirect(intent)) {
+            if (exchange.handoff.active) showExchange() else start()
+        }
     }
 
     override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out); out.putBoolean("resume", resume) }
@@ -89,7 +121,7 @@ class AccountActivity : Activity() {
         super.onNewIntent(i); setIntent(i)
         val asked = i.getBooleanExtra(EXTRA_RESUME, false)
         if (asked) resume = true
-        if (handleRedirect(i) || !asked || callbackInFlight) return
+        if (handleRedirect(i) || !asked || exchange.handoff.active) return
         screen++
         preparingSignIn = null
         body.removeAllViews(); body.addView(text("Checking sign-in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
@@ -163,39 +195,44 @@ class AccountActivity : Activity() {
                 .onFailure { signedOut("No browser on this device can open the sign-in page.") } }
     }
 
-    private fun handleRedirect(i: Intent?): Boolean {
-        val uri = i?.data?.toString()
-        if (!signIn.isCallback(uri)) return false
+    private fun showExchange() {
         preparingSignIn = null
-        callbackInFlight = true
         screen++
-        i?.data = null
         body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
-        io {
-            val r = signIn.complete(checkNotNull(uri))
-            main.post {
-                when (r) {
-                    is SignIn.Result.SignedIn -> io {
-                        val saved = runCatching { tokens.signedIn(r.tokens) }.getOrDefault(false)
-                        main.post {
-                            callbackInFlight = false
-                            if (saved) {
-                                continueSignedIn()
-                            } else if (alive) {
-                                signedOut("Could not save this sign-in on this device. Try again.")
-                            }
-                        }
-                    }
-                    is SignIn.Result.Refused -> {
-                        callbackInFlight = false
-                        if (alive) signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
-                    }
-                    SignIn.Result.Unreachable -> {
-                        callbackInFlight = false
-                        if (alive) signedOut("Could not reach Conspect. Check the connection and try again.")
-                    }
+        if (started) exchange.handoff.attach(deliverRedirect)
+    }
+
+    private val deliverRedirect: (Outcome) -> Boolean = result@{ outcome ->
+        if (!started || !alive || isChangingConfigurations) return@result false
+        when (outcome) {
+            Outcome.SAVED -> continueSignedIn()
+            Outcome.SAVE_FAILED -> signedOut("Could not save this sign-in on this device. Try again.")
+            Outcome.CANCELLED -> signedOut(null)
+            Outcome.REFUSED -> signedOut("Sign-in did not complete. Try again.")
+            Outcome.UNREACHABLE -> signedOut("Could not reach Conspect. Check the connection and try again.")
+        }
+        true
+    }
+
+    private fun handleRedirect(i: Intent?): Boolean {
+        val uri = i?.data?.toString() ?: return false
+        if (!signIn.isCallback(uri)) return false
+        i.data = null
+        val handoff = exchange.handoff
+        val id = android.util.Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256")
+            .digest(uri.toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP)
+        if (!handoff.begin(id)) return handoff.active
+        showExchange()
+        accountLifecycle.execute {
+            val outcome = runCatching {
+                when (val r = signIn.complete(uri)) {
+                    is SignIn.Result.SignedIn -> if (runCatching { tokens.signedIn(r.tokens) }.getOrDefault(false))
+                        Outcome.SAVED else Outcome.SAVE_FAILED
+                    is SignIn.Result.Refused -> if (r.error == "access_denied") Outcome.CANCELLED else Outcome.REFUSED
+                    SignIn.Result.Unreachable -> Outcome.UNREACHABLE
                 }
-            }
+            }.getOrDefault(Outcome.UNREACHABLE)
+            main.post { handoff.complete(outcome) }
         }
         return true
     }
