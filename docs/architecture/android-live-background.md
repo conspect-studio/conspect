@@ -4,6 +4,12 @@ Owner decision: nothing stops a broadcast except the user. Capture still starts 
 This note records the design, the permissions it adds, and the Play Console declarations it needs.
 It is engineering justification, not policy or legal text.
 
+## Release dependency
+
+Connected Android publishing in [#1081](https://github.com/conspect-studio/conspect/pull/1081) requires the engine's `moq-publish` route from [#1168](https://github.com/conspect-studio/conspect/pull/1168).
+Merge the engine change first. Before merging Android, verify publish and Return on the exact Android candidate against an isolated engine build that includes the route.
+Deploy the compatible engine before releasing connected Android publishing. A lab fixture or an APK compile alone does not prove interoperability.
+
 ## Who stops a broadcast
 
 | Event | Effect |
