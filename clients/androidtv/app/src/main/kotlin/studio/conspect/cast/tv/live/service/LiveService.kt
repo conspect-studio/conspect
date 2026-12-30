@@ -409,9 +409,10 @@ class LiveService : Service() {
         val stopped = (rig as? LiveRig)?.stopped()
         val camera = i.camera && stopped?.camera == null
         val mic = controller.micSending && stopped?.mic == null
+        val silentMic = i.mic && (controller.muted || controller.inCall) && stopped?.mic == null
         val sending = when {
             !live -> Sending.NOTHING_LIVE
-            rig?.sending == true && (camera || mic) -> Sending.SENDING
+            rig?.sending == true && (camera || mic || silentMic) -> Sending.SENDING
             else -> Sending.NOT_SENDING
         }
         val facts = OffScreenFacts(sending, camera = camera, micOn = mic, micWanted = i.mic,

@@ -19,6 +19,13 @@ class NotificationModelTest {
         assertEquals("live_text_not_sending_for", NotificationModel.ongoing(base.copy(sending = Sending.NOT_SENDING, notSendingS = 240)).second)
     }
 
+    @Test fun silentMicIsNotAConnectionFailureOrAnActiveMic() {
+        val silent = base.copy(camera = false, micOn = false, muted = true, iso = false)
+        assertEquals(Text.LIVE_TITLE_MIC_SILENT to Text.LIVE_TEXT_MIC_SILENT, NotificationModel.ongoingText(silent))
+        assertEquals(Text.LIVE_TEXT_MIC_SILENT, NotificationModel.alert(OffScreenEvent.RESTORED, silent).bodyText)
+        assertEquals(Text.LIVE_TITLE_NOT_SENDING, NotificationModel.ongoingText(silent.copy(sending = Sending.NOT_SENDING)).first)
+    }
+
     @Test fun everyTransitionHasAnAlertAndTheStrongOnesAreHigh() {
         for (e in OffScreenEvent.entries) assertTrue(e.name, NotificationModel.alert(e, base).title.isNotEmpty())
         for (e in listOf(OffScreenEvent.RESTORED, OffScreenEvent.NOT_SENDING, OffScreenEvent.OPERATOR_ENDED, OffScreenEvent.TAKEN_OVER)) {

@@ -112,12 +112,14 @@
     <string name="live_title_sending_mic">Still live · sending mic to %1$s</string>
     <string name="live_title_sending_mic_public">Still live · sending mic</string>
     <string name="live_title_not_sending">Not sending · still trying</string>
+    <string name="live_title_mic_silent">Still live · mic silent</string>
     <string name="live_title_recording_only">Recording · live stopped</string>
     <string name="live_title_stopping">Stopping</string>
     <string name="live_text_not_sending_for">Nothing has reached the studio for over a minute. Conspect keeps trying.</string>
     <string name="live_text_still_trying">Conspect keeps trying. Nothing to do.</string>
     <string name="live_text_mic_in_call">Mic in call · the picture is still being sent</string>
     <string name="live_text_mic_muted">Mic muted · the picture is still being sent</string>
+    <string name="live_text_mic_silent">Conspect does not send mic sound now.</string>
     <string name="live_text_quality_lowered">Lower quality while the phone is warm · steps back up by itself</string>
     <string name="live_text_and_recording">Recording too · only Stop ends it</string>
     <string name="live_text_only_stop_ends">Only Stop ends it</string>

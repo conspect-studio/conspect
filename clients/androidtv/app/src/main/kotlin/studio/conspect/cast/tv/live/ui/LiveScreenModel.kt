@@ -173,6 +173,8 @@ internal object LiveScreenModel {
                     cam && mic -> Chip("Sending camera + mic", ChipStyle.FILLED, micPill, Icon.ARROW_UP)
                     cam -> Chip("Sending camera$tail", ChipStyle.FILLED, micPill, Icon.ARROW_UP)
                     mic -> Chip("Sending mic$tail", ChipStyle.FILLED, micPill, Icon.ARROW_UP)
+                    f.micWanted && micPill != null && f.micStopped == null ->
+                        Chip("Still live · mic silent$tail", ChipStyle.OUTLINED, micPill, Icon.MINUS_CIRCLE)
                     // Nothing the person asked for goes out: never a filled "Sending".
                     else -> Chip("Not sending$tail", ChipStyle.WARNING, micPill, Icon.WARNING)
                 }

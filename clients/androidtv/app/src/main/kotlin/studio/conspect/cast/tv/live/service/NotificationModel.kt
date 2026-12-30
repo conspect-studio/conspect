@@ -92,6 +92,7 @@ internal enum class Text(val namesEngine: Boolean = false) {
     LIVE_TEXT_AND_RECORDING,
     LIVE_TEXT_MIC_IN_CALL,
     LIVE_TEXT_MIC_MUTED,
+    LIVE_TEXT_MIC_SILENT,
     LIVE_TEXT_NOT_SENDING_FOR,
     LIVE_TEXT_ONLY_STOP_ENDS,
     LIVE_TEXT_QUALITY_LOWERED,
@@ -101,6 +102,7 @@ internal enum class Text(val namesEngine: Boolean = false) {
     LIVE_TITLE_SENDING_CAMERA(namesEngine = true),
     LIVE_TITLE_SENDING_CAMERA_MIC(namesEngine = true),
     LIVE_TITLE_SENDING_MIC(namesEngine = true),
+    LIVE_TITLE_MIC_SILENT,
     LIVE_TITLE_STOPPING;
 
     val key: String get() = name.lowercase()
@@ -122,7 +124,8 @@ internal object NotificationModel {
             Sending.SENDING -> when {
                 f.camera && f.micOn -> Text.LIVE_TITLE_SENDING_CAMERA_MIC
                 f.camera -> Text.LIVE_TITLE_SENDING_CAMERA
-                else -> Text.LIVE_TITLE_SENDING_MIC
+                f.micOn -> Text.LIVE_TITLE_SENDING_MIC
+                else -> Text.LIVE_TITLE_MIC_SILENT
             }
             Sending.NOT_SENDING -> Text.LIVE_TITLE_NOT_SENDING
             Sending.NOTHING_LIVE -> if (f.iso) Text.LIVE_TITLE_RECORDING_ONLY else Text.LIVE_TITLE_STOPPING
@@ -130,6 +133,7 @@ internal object NotificationModel {
         val text = when {
             f.sending == Sending.NOT_SENDING && f.notSendingS >= 60 -> Text.LIVE_TEXT_NOT_SENDING_FOR
             f.sending == Sending.NOT_SENDING -> Text.LIVE_TEXT_STILL_TRYING
+            title == Text.LIVE_TITLE_MIC_SILENT -> Text.LIVE_TEXT_MIC_SILENT
             f.inCall -> Text.LIVE_TEXT_MIC_IN_CALL
             f.micWanted && f.muted -> Text.LIVE_TEXT_MIC_MUTED
             f.qualityLowered -> Text.LIVE_TEXT_QUALITY_LOWERED
@@ -142,7 +146,9 @@ internal object NotificationModel {
     fun alert(e: OffScreenEvent, f: OffScreenFacts): Line = when (e) {
         OffScreenEvent.LEFT_WHILE_LIVE -> Line(ongoingText(f).first, Text.LIVE_ALERT_LEFT_TEXT, Priority.DEFAULT, Cue.HAPTIC)
         OffScreenEvent.NOT_SENDING -> Line(Text.LIVE_TITLE_NOT_SENDING, Text.LIVE_TEXT_STILL_TRYING, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
-        OffScreenEvent.RESTORED -> Line(Text.LIVE_ALERT_ON_AIR_AGAIN,
+        OffScreenEvent.RESTORED -> if (!f.camera && !f.micOn)
+            Line(Text.LIVE_TITLE_MIC_SILENT, Text.LIVE_TEXT_MIC_SILENT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        else Line(Text.LIVE_ALERT_ON_AIR_AGAIN,
             if (f.camera && f.micOn) Text.LIVE_ALERT_ON_AIR_CAMERA_MIC else if (f.camera) Text.LIVE_ALERT_ON_AIR_CAMERA else Text.LIVE_ALERT_ON_AIR_MIC,
             Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.MIC_TAKEN -> Line(Text.LIVE_ALERT_MIC_TAKEN,

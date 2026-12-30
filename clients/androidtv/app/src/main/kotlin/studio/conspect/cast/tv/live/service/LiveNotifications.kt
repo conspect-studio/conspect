@@ -53,12 +53,14 @@ internal object LiveNotifications {
         Text.LIVE_ALERT_OPERATOR_ENDED -> if (public) R.string.live_alert_operator_ended_public else R.string.live_alert_operator_ended
         Text.LIVE_ALERT_TAKEN_OVER -> if (public) R.string.live_alert_taken_over_public else R.string.live_alert_taken_over
         Text.LIVE_TITLE_NOT_SENDING -> R.string.live_title_not_sending
+        Text.LIVE_TITLE_MIC_SILENT -> R.string.live_title_mic_silent
         Text.LIVE_TITLE_RECORDING_ONLY -> R.string.live_title_recording_only
         Text.LIVE_TITLE_STOPPING -> R.string.live_title_stopping
         Text.LIVE_TEXT_NOT_SENDING_FOR -> R.string.live_text_not_sending_for
         Text.LIVE_TEXT_STILL_TRYING -> R.string.live_text_still_trying
         Text.LIVE_TEXT_MIC_IN_CALL -> R.string.live_text_mic_in_call
         Text.LIVE_TEXT_MIC_MUTED -> R.string.live_text_mic_muted
+        Text.LIVE_TEXT_MIC_SILENT -> R.string.live_text_mic_silent
         Text.LIVE_TEXT_QUALITY_LOWERED -> R.string.live_text_quality_lowered
         Text.LIVE_TEXT_AND_RECORDING -> R.string.live_text_and_recording
         Text.LIVE_TEXT_ONLY_STOP_ENDS -> R.string.live_text_only_stop_ends
