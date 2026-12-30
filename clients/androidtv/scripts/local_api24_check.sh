@@ -9,28 +9,54 @@ set -uo pipefail
 S=${ANDROID_SHIP_SCRATCH:?local tool dir with kotlinc, cp/*.jar, android-24-sdk.jar (platform-24 android.jar)}
 export JAVA_HOME=${JAVA_HOME:?}
 W=${1:-$PWD}
-OTHER=$(ls $S/cp/*.jar | grep -v android-all | tr '\n' ':')
-SRC="$W/main/kotlin/studio/conspect/cast/tv/live $W/main/kotlin/studio/conspect/cast/tv/iso/camera $W/main/kotlin/studio/conspect/cast/tv/iso/store $(ls $W/main/kotlin/studio/conspect/cast/tv/iso/*.kt) $W/main/kotlin/studio/conspect/cast/tv/Passphrase.kt /tmp/rstub /tmp/stubs3"
+R_STUBS=${ANDROID_API24_R_STUBS:?directory of generated resource stubs}
+DEPS_STUBS=${ANDROID_API24_DEPS_STUBS:?directory of dependency stubs}
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+compiler=$S/kotlinc/kotlinc/bin/kotlinc
+[[ -x "$JAVA_HOME/bin/java" && -x "$compiler" ]] || fail 'JDK or Kotlin compiler unavailable'
+shopt -s nullglob globstar
+for dir in "$R_STUBS" "$DEPS_STUBS"; do
+    stubs=("$dir"/**/*.kt "$dir"/**/*.java)
+    [[ -d "$dir" && -r "$dir" && -x "$dir" && ${#stubs[@]} -gt 0 ]] || fail "Stub directory unavailable or empty: $dir"
+done
+low_cp=$S/android-24-sdk.jar
+[[ -f "$low_cp" && -r "$low_cp" ]] || fail "API 24 SDK jar unavailable: $low_cp"
+high_cp= full_sdk= deps=
+for jar in "$S"/cp/*.jar; do
+    [[ -f "$jar" && -r "$jar" ]] || fail "Classpath jar unavailable: $jar"
+    high_cp+=${high_cp:+:}$jar
+    if [[ ${jar##*/} == *android-all* ]]; then full_sdk=1
+    else low_cp+=:$jar; deps=1; fi
+done
+[[ -n "$full_sdk" && -n "$deps" ]] || fail 'Classpath needs the full SDK and dependency jars'
+base=$W/main/kotlin/studio/conspect/cast/tv
+src=("$base/live" "$base/iso/camera" "$base/iso/store" "$base"/iso/*.kt "$base/Passphrase.kt" "$R_STUBS" "$DEPS_STUBS")
 ROOT=$(git rev-parse --show-toplevel) || exit 1
 RUN=$(mktemp -d "$ROOT/.android-api24.XXXXXXXX") || exit 1
 case "$RUN" in "$ROOT"/.android-api24.????????) ;; *) exit 1 ;; esac
 trap 'if [[ -d "$RUN" && ! -L "$RUN" ]]; then rm -rf -- "$RUN"; fi' EXIT
-"$S/kotlinc/kotlinc/bin/kotlinc" -no-jdk -nowarn -jvm-target 1.8 -cp "$S/android-24-sdk.jar:$OTHER" -d "$RUN/apiL" $SRC > "$RUN/apiL.log" 2>&1
-"$S/kotlinc/kotlinc/bin/kotlinc" -nowarn -jvm-target 17 -cp "$(ls $S/cp/*.jar | tr '\n' ':')" -d "$RUN/apiH" $SRC > "$RUN/apiH.log" 2>&1
+"$compiler" -no-jdk -nowarn -jvm-target 1.8 -cp "$low_cp" -d "$RUN/apiL" "${src[@]}" > "$RUN/apiL.log" 2>&1
+LOW_STATUS=$?
+"$compiler" -nowarn -jvm-target 17 -cp "$high_cp" -d "$RUN/apiH" "${src[@]}" > "$RUN/apiH.log" 2>&1
 HIGH_STATUS=$?
-python3 - "$RUN" "$HIGH_STATUS" <<'PY'
+python3 - "$RUN" "$HIGH_STATUS" "$LOW_STATUS" <<'PY'
 import re, sys
 from pathlib import Path
 run = Path(sys.argv[1])
 def errs(p):
     out = {}
-    for m in re.finditer(r'^(\S+?\.kt):(\d+):\d+: error: (.*)$', open(p).read(), re.M):
+    for m in re.finditer(r'^([^\n]+?\.kt):(\d+):\d+: error: (.*)$', p.read_text(), re.M):
         out.setdefault((m.group(1), int(m.group(2))), m.group(3))
     return out
 low, high = errs(run / 'apiL.log'), errs(run / 'apiH.log')
 plain = [f'{f.split("/src/")[-1]}:{line}: {msg}' for (f, line), msg in sorted(high.items())]
 if int(sys.argv[2]) and not plain:
     plain.append('full-API compiler failed: ' + (run / 'apiH.log').read_text().strip())
+if int(sys.argv[3]) and not low:
+    plain.append('API 24 compiler failed without source diagnostics: ' + (run / 'apiL.log').read_text().strip())
+for label, dest, status in [('full-API', 'apiH', sys.argv[2]), ('API 24', 'apiL', sys.argv[3])]:
+    if status == '0' and not any((run / dest).rglob('*.class')):
+        plain.append(f'{label} compiler produced no class files')
 bad = []
 for (f, line), msg in sorted(low.items()):
     if (f, line) in high or 'cannot infer' in msg:
@@ -49,7 +75,7 @@ for (f, line), msg in sorted(low.items()):
     if msg.startswith("unresolved reference 'it'") or msg.startswith("unresolved reference 'reason'"):
         continue  # knock-on of an unresolved call on the same guarded block
     bad.append(f'{f.split("/src/")[-1]}:{line}: {msg}')
-print(f'compile: {len(plain)} error(s) against the full API')
+print(f'compile: {len(plain)} error(s)')
 for b in plain: print('  ' + b)
 print(f'api24: {len(low)} lines differ from full API, {len(bad)} without an SDK_INT guard')
 for b in bad: print('  ' + b)

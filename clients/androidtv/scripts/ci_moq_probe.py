@@ -2886,6 +2886,10 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
     off = next((dev_ms(e) for e in events if e['event'] == 'network-off'), None)
     on = next((dev_ms(e) for e in events if e['event'] == 'network-on'), None)
     bad = [p for p in (clock_problem(e) for e in events) if p]
+    for label in ('network-off', 'network-on'):
+        matches = [e for e in events if e['event'] == label]
+        if len(matches) != 1 or not matches[0].get('exit') or any(code != 0 for code in matches[0]['exit']):
+            bad.append(f'{label}: command success not recorded')
     def window(t):
         ms = int(t.get('unix_ms', 0))
         return 'before' if off is None or ms < off else 'cut' if on is None or ms < on else 'after'
@@ -2893,6 +2897,10 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
     for t in ticks:
         by[window(t)].append(t)
     after = by['after']
+    if off is None or on is None or off >= on or not any(t.get('sending') == 'false' for t in by['cut']):
+        bad.append('no sending interruption observed inside the cut')
+    if not any(t.get('sending') == 'true' and int(t.get('video', 0)) > 0 for t in by['before']):
+        bad.append('sending not observed before the cut')
     # Recovery: the first second after network-on with sent video and return audio again.
     sent_back = next((i for i, t in enumerate(after) if int(t.get('video', 0)) > 0), None)
     return_back = next((i for i, t in enumerate(after) if int(t.get('return_frames', 0)) > 0), None)

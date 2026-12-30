@@ -688,8 +688,8 @@ class DeadLinkTest(unittest.TestCase):
 
 class CombinedTest(unittest.TestCase):
     """Probe-based combined round: sending, return playing and the ISO through a 15 s cut (lead, #1070)."""
-    EVENTS = [dict(event='network-off', unix_ms=60_000, offset_ms=0, clock_error_ms=5),
-              dict(event='network-on', unix_ms=75_000, offset_ms=0, clock_error_ms=5)]
+    EVENTS = [dict(event='network-off', unix_ms=60_000, offset_ms=0, clock_error_ms=5, exit=[0]),
+              dict(event='network-on', unix_ms=75_000, offset_ms=0, clock_error_ms=5, exit=[0])]
     CLEAN = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, audio_coverage_ok=True)
 
     def out(self, back=True):
@@ -705,6 +705,21 @@ class CombinedTest(unittest.TestCase):
         v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN), None)
         self.assertTrue(v['ok'], v['failures'])
         self.assertEqual((v['cut_ticks'], v['send_back_after_s'], v['return_back_after_s']), (15, 0, 0))
+
+    def test_cut_without_sending_interruption_fails(self):
+        v = mp.combined_verdict(self.out().replace('sending=false', 'sending=true'), self.EVENTS, dict(self.CLEAN), None)
+        self.assertEqual(v['failures'], ['no sending interruption observed inside the cut'])
+
+    def test_unsuccessful_or_missing_cut_command_fails(self):
+        for index in range(2):
+            for codes in ([0, 1], [], None):
+                events = [dict(e) for e in self.EVENTS]
+                if codes is None:
+                    del events[index]['exit']
+                else:
+                    events[index]['exit'] = codes
+                v = mp.combined_verdict(self.out(), events, dict(self.CLEAN), None)
+                self.assertEqual(v['failures'], [f"{events[index]['event']}: command success not recorded"])
 
     def test_an_iso_picture_gap_fails(self):
         v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN, gaps_over_100ms=2), None)
@@ -1229,10 +1244,11 @@ class ClockOffsetTest(unittest.TestCase):
         out = '\n'.join(tick.format(t=i, ms=(1000 + i) * 1000 - 300) for i in range(1, 20))
         recv = '\n'.join(f'RECV-SECOND unix_ms={(1000 + i) * 1000 + 600} session=1 video=30 audio=47' for i in range(1, 20))
         self.assertEqual(1.0, mp.delivery(out, recv, [], 120, offset_ms=-800)['audio_ratio'])
-        ev = [dict(event='network-off', unix_ms=60_800, offset_ms=-800, clock_error_ms=5),
-              dict(event='network-on', unix_ms=75_800, offset_ms=-800, clock_error_ms=5)]
+        ev = [dict(event='network-off', unix_ms=60_800, offset_ms=-800, clock_error_ms=5, exit=[0]),
+              dict(event='network-on', unix_ms=75_800, offset_ms=-800, clock_error_ms=5, exit=[0])]
         lines = [f'INSTRUMENTATION_STATUS: moq_combined_tick=unix_ms={s * 1000 + 500},video={0 if 60 <= s < 75 else 30},'
-                 f'audio=47,sending=true,return_playing=true,return_frames={0 if 60 <= s < 75 else 48000},iso=true,iso_problem=null'
+                 f'audio=47,sending={str(not 60 <= s < 75).lower()},return_playing=true,'
+                 f'return_frames={0 if 60 <= s < 75 else 48000},iso=true,iso_problem=null'
                  for s in range(120)]
         v = mp.combined_verdict('\n'.join(lines), ev, dict(gaps_over_100ms=0, regressions=0, repeats=0,
                                 video_packet_order_violations=0, audio_coverage_ok=True), None)
