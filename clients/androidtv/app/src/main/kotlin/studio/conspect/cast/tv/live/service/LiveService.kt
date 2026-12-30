@@ -271,10 +271,11 @@ class LiveService : Service() {
                 if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(checkNotNull(kept), ExitKind.OTHER))
                 apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
             }
-            // The late tap from the visible activity (plain startService: nothing to promise): cancel and clear only.
+            // The activity already opened preview. Never turn an interruption alert into capture consent.
             ACTION_LATE_TAP -> readLiveIntent("late tap")?.let { kept ->
+                if (controller.mode is LiveMode.Running || kept.startedAtMs != intent.getLongExtra("interruptedStart", -1L)) return@let
                 if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
-                apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
+                apply(controller.on(LiveEvent.OpenInterruptedPreview))
             }
             ACTION_TOGGLE_MUTE -> apply(controller.on(LiveEvent.ToggleMute))
             ACTION_STOP_ASK -> { apply(controller.on(LiveEvent.StopAsk)); main.postDelayed({ apply(controller.on(LiveEvent.StopCancel)) }, 5_000) }

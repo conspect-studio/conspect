@@ -194,6 +194,17 @@ class LiveControllerTest {
         assertFalse(effects.any { it is LiveEffect.StartMedia })
     }
 
+    @Test fun interruptionAlertNeverStartsCaptureEvenInsideTheResumeWindow() {
+        val c = LiveController()
+        c.on(LiveEvent.Restored(intent, ExitKind.OTHER))
+        val fx = c.on(LiveEvent.OpenInterruptedPreview)
+        assertTrue(LiveEffect.ClearIntent in fx)
+        assertTrue(LiveEffect.CancelInterrupted in fx)
+        assertFalse(fx.any { it is LiveEffect.StartMedia })
+        assertEquals(LiveMode.Idle, c.mode)
+        assertTrue(c.on(LiveEvent.OpenInterruptedPreview).isEmpty())
+    }
+
     @Test fun killedProcessResumesOnTapWithinFiveMinutesElseOpensThePreview() {
         val alive = intent.copy(aliveAtMs = 1_000_000)
         val c = LiveController()

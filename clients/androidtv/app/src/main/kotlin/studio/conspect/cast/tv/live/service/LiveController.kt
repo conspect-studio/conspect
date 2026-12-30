@@ -46,6 +46,7 @@ internal sealed class LiveEvent {
     data class Restored(val intent: LiveIntent, val exit: ExitKind, val rebootedSince: Boolean = false) : LiveEvent()
     /** The "tap to resume" tap; [wallNowMs] decides whether it resumes or opens the preview. */
     data class ResumeTap(val nowMs: Long, val wallNowMs: Long) : LiveEvent()
+    data object OpenInterruptedPreview : LiveEvent()
     /**
      * The live leg's supervisor state changed (held for a person, session lost, sign-in needed). Information for the
      * person only: it never stops the ISO, never stops live, never clears the intent. [signInWhileLost]: the refresh
@@ -126,6 +127,10 @@ internal class LiveController {
 
     fun on(e: LiveEvent): List<LiveEffect> = when (e) {
         is LiveEvent.UserStart -> start(e.intent, e.nowMs)
+        LiveEvent.OpenInterruptedPreview -> (mode as? LiveMode.Interrupted)?.let {
+            mode = LiveMode.Idle
+            listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent, LiveEffect.RecordInterrupted(it.intent), LiveEffect.StopService)
+        } ?: emptyList()
         is LiveEvent.ResumeTap -> (mode as? LiveMode.Interrupted)?.let {
             // Stop live can leave an ISO take running. An interruption of that take is not consent to share again.
             if (resumeOpensPreview(it.intent, e.wallNowMs)) {
