@@ -25,19 +25,19 @@ APP = cs.es.APP_ID
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
-@unittest.skipIf(yaml is None, "PyYAML is required for workflow wiring checks")
 class MoqSchedulingTests(unittest.TestCase):
     def test_only_applying_probe_label_queues_moq_in_an_isolated_group(self):
-        workflow = yaml.load(
-            (ROOT / ".github/workflows/android-tv-capture.yml").read_text(),
-            Loader=yaml.BaseLoader,
-        )
+        workflow = (ROOT / ".github/workflows/android-tv-capture.yml").read_text()
         label_event = "github.event.action == 'labeled' && github.event.label.name == 'android-moq-probe'"
-        self.assertIn("labeled", workflow["on"]["pull_request"]["types"])
-        self.assertNotIn("unlabeled", workflow["on"]["pull_request"]["types"])
-        self.assertEqual(workflow["jobs"]["moq-probe"]["if"], "github.event_name == 'pull_request' && " + label_event)
-        self.assertIn("${{ " + label_event + " && 'moq' || 'capture' }}", workflow["concurrency"]["group"])
-        self.assertIn("!(" + label_event + ") &&", workflow["jobs"]["capture"]["if"])
+        triggers = re.search(r"(?m)^    types: \[([^\n]+)\]$", workflow)
+        self.assertIsNotNone(triggers)
+        self.assertIn("labeled", triggers[1].split(", "))
+        self.assertNotIn("unlabeled", triggers[1].split(", "))
+        moq = workflow.split("\n  moq-probe:\n", 1)[1].split("\n    steps:", 1)[0]
+        self.assertIn("\n    if: github.event_name == 'pull_request' && " + label_event + "\n", moq)
+        self.assertIn("${{ " + label_event + " && 'moq' || 'capture' }}", workflow.split("\npermissions:", 1)[0])
+        capture = workflow.split("\n  capture:\n", 1)[1].split("\n    steps:", 1)[0]
+        self.assertIn("!(" + label_event + ") &&", capture)
 
 
 class MoqProbeProvenanceTests(unittest.TestCase):
