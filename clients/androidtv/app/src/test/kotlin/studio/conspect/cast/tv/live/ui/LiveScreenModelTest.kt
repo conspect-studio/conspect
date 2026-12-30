@@ -61,7 +61,7 @@ class LiveScreenModelTest {
         // When pictures have really stopped, all of it says so together.
         val stopped = LiveScreenModel.screen(f.copy(cameraStopped = "Camera could not start"))
         assertEquals("Camera could not start", stopped.noPicture)
-        assertTrue(stopped.chip.text.contains("live video stopped"))
+        assertTrue(stopped.chip.text.contains("camera stopped"))
         assertFalse(stopped.buttons.first { it.slot == Slot.RECORD_ISO }.enabled)
         assertFalse(stopped.buttons.first { it.slot == Slot.SWITCH }.enabled)
     }
