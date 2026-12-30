@@ -928,6 +928,11 @@ def main(argv: list[str] | None = None) -> int:
                 if evidence is not None:
                     evidence.close()
         elif args.cmd == "seed-ledger":
+            tracks = args.tracks.split(",")
+            if len(set(tracks)) != len(tracks) or not set(tracks) <= ALLOWED_TRACKS:
+                raise Refused("bootstrap tracks must be unique internal tracks")
+            if args.tv_same_code == "accepted" and set(tracks) != ALLOWED_TRACKS:
+                raise Refused("separate TV acceptance requires both tracks: qa,tv:qa")
             if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or not re.fullmatch(r"([0-9A-F]{2}:){31}[0-9A-F]{2}", args.signer_sha256):
                 raise Refused("sha256 must be 64 lowercase hex; signer as colon-separated uppercase SHA-256")
             code, _ = version_for_tag(args.tag)
@@ -942,7 +947,7 @@ def main(argv: list[str] | None = None) -> int:
                     "unsignedSha256": args.unsigned_sha256,
                     "tag": args.tag,
                     "signerSha256": args.signer_sha256,
-                    "tracks": args.tracks.split(","),
+                    "tracks": tracks,
                     "consoleState": args.console_state,
                     "tvSameCode": args.tv_same_code,
                     "state": "committed",

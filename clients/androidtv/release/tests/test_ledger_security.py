@@ -793,10 +793,22 @@ class CliContract(Repo):
         rc, _, err = self.run_publish(play=play)
         self.assertEqual((rc, play.writes()), (pr.EXIT_REFUSED, []), err)
 
+    def test_separate_tv_acceptance_requires_both_internal_tracks_before_push(self):
+        head = self.remote_head()
+        for tracks in ("qa", "tv:qa", "qa,qa", "qa,tv:qa,production", "qa,tv:qa,qa"):
+            with self.subTest(tracks=tracks):
+                rc, _, err = self.main("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER,
+                                       "--package", PKG, "--tag", "android/v0.1.1", "--sha256", "b" * 64,
+                                       "--signer-sha256", ":".join(["AB"] * 32), "--tracks", tracks,
+                                       "--console-state", "active", "--tv-same-code", "accepted")
+                self.assertEqual(rc, pr.EXIT_REFUSED, err)
+                self.assertIn("tracks", err)
+                self.assertEqual(self.remote_head(), head)
+
     def test_seed_ledger_pushes_and_refuses_a_second_seed(self):
         args = ("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER, "--package", PKG,
                 "--tag", "android/v0.1.1", "--sha256", "b" * 64, "--signer-sha256", ":".join(["AB"] * 32),
-                "--tracks", "qa", "--console-state", "s", "--tv-same-code", "accepted")
+                "--tracks", "qa,tv:qa", "--console-state", "s", "--tv-same-code", "accepted")
         self.assertEqual(self.main(*args)[0], pr.EXIT_OK)
         head = self.remote_head()
         self.assertEqual(self.main(*args)[0], pr.EXIT_REFUSED)
