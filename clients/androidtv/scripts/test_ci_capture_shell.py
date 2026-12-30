@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 import zipfile
 from unittest import mock
@@ -24,11 +25,11 @@ APP = cs.es.APP_ID
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
-@unittest.skipIf(yaml is None, "PyYAML not installed")
 class MoqProbeProvenanceTests(unittest.TestCase):
     def test_revision_mismatch_stops_probe_and_failure_retains_log(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/android-tv-capture.yml").read_text())
-        step = next(s for s in workflow["jobs"]["moq-probe"]["steps"] if s.get("name") == "boot, play and publish")
+        workflow = (ROOT / ".github/workflows/android-tv-capture.yml").read_text()
+        step = workflow.split("      - name: boot, play and publish\n", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("\n        run: |\n", 1)[1])
         fixture = '''
 git() {
   case "$*" in
@@ -46,7 +47,7 @@ python3() {
         for revision, fail, expected in (("wrong", "0", 1), ("receiver", "1", 9), ("", "0", 0)):
             with self.subTest(revision=revision, fail=fail), tempfile.TemporaryDirectory() as d:
                 run = subprocess.run(
-                    ["bash", "-eo", "pipefail", "-c", fixture + step["run"]], cwd=ROOT,
+                    ["bash", "-eo", "pipefail", "-c", fixture + script], cwd=ROOT,
                     env=dict(os.environ, GITHUB_WORKSPACE=str(ROOT), RUNNER_TEMP=d,
                              HEAD_SHA="app", PROBE_SHA="probe", RECEIVER_SHA=revision, FAIL_PROBE=fail),
                     capture_output=True, text=True, timeout=10,

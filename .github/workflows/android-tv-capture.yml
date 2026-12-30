@@ -254,8 +254,6 @@ jobs:
       - name: script tests
         run: |
           python3 -m unittest discover -s scripts -p 'test_ci_moq_probe.py' -v
-          # Require PyYAML here so the workflow provenance fixture cannot silently skip.
-          python3 -c 'import yaml'
           python3 -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -k MoqProbeProvenanceTests -v
           python3 -m unittest discover -s scripts -p 'test_check_android_resources.py' -v
           python3 -m unittest discover -s scripts -p 'test_gradle_retry.py' -v
