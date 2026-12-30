@@ -248,9 +248,12 @@ class LiveActivity : Activity() {
         else if (resumed && previewSurface != null) previewCamera.attach()
     }
 
+    private val serviceCameraReleased: () -> Unit = { runOnUiThread { syncPreview() } }
+
     override fun onResume() {
         super.onResume()
         resumed = true
+        studio.conspect.cast.tv.live.service.LivePreview.listenForCameraRelease(serviceCameraReleased)
         service?.screenVisible(true)
         service?.takeAwayNoteMs()?.let { awayNote = "Not sending for ${it / 60_000} min while you were away" }
         syncPreview()
@@ -261,6 +264,7 @@ class LiveActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        studio.conspect.cast.tv.live.service.LivePreview.unlistenForCameraRelease(serviceCameraReleased)
         root.removeCallbacks(meterTick)
         val live = service?.state()?.mode is LiveMode.Running
         service?.screenVisible(false)

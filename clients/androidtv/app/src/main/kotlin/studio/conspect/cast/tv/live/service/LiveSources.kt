@@ -40,6 +40,10 @@ internal object LivePreview {
     fun set(s: android.view.Surface?) { if (s !== surface) { surface = s; listeners.forEach { it() } } }
     fun listen(l: () -> Unit) { listeners += l }
     fun unlisten(l: () -> Unit) { listeners -= l }
+    private val releaseListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+    fun listenForCameraRelease(l: () -> Unit) { releaseListeners += l }
+    fun unlistenForCameraRelease(l: () -> Unit) { releaseListeners -= l }
+    fun cameraReleased() { releaseListeners.forEach { it() } }
     /** True while the service's camera owns the device (the screen then does not open its own preview camera). */
     @Volatile var liveCameraOpen = false
 }
@@ -372,7 +376,6 @@ internal class CameraVideoSource(private val context: Context, initialId: String
             device.also { device = null }
         }
         LivePreview.unlisten(previewChanged)
-        LivePreview.liveCameraOpen = false
         // On the camera thread, after any frame callback in progress (lead, run 51959080246): closing the reader closes
         // its images, and a plane buffer read after that is a native crash no catch can hold.
         val s = session; val r = reader; val t = thread; val h = handler
@@ -398,7 +401,9 @@ internal class CameraVideoSource(private val context: Context, initialId: String
                 android.util.Log.w("LiveCamera", "camera thread still busy; reader left open")
             }
         }
+        LivePreview.liveCameraOpen = false
         cameraGate.release(token)
+        LivePreview.cameraReleased()
     }
 
     private companion object { const val STOP_WAIT_MS = 1_500L }
