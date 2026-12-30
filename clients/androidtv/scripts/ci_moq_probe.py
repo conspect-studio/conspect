@@ -2335,18 +2335,22 @@ RECV_MAX_GAP_S = 3  # outside the network loss, no event may silence the receive
 RECV_RECOVER_S = 30  # after the network returns, media must arrive again within this
 
 
-def network_gap_failures(recv: dict[int, tuple[int, int]], events: list[dict]) -> list[str]:
+def network_gap_failures(recv: dict[int, tuple[int, int]], events: list[dict], receiver_log: str = '') -> list[str]:
     """Require a receiver gap, not just successful commands. This does not establish outage duration."""
     off = next((e for e in events if e['event'] == 'network-off'), None)
     on = next((e for e in events if e['event'] == 'network-on'), None)
     if off is None or on is None:
         return ['network cut: missing command timing']
-    # Only whole host seconds after enable returned and before disable started. A closed session emits no row.
+    # A delayed receiver tick can leave a bucket empty. Require explicit silence or a recorded session close.
     start = (off['applied_ms'] + 999) // 1000
     end = on['started_ms'] // 1000
-    if not any(recv.get(s, (0, 0)) == (0, 0) for s in range(start, end)):
-        return ['network-off: no full second without both audio and video at receiver']
-    return []
+    if any(recv.get(s) == (0, 0) for s in range(start, end)):
+        return []
+    for stamp in re.findall(r'^RECV-SESSION source=\S+ session=\d+ lease=\S+ close unix_ms=(\d+)\b', receiver_log, re.M):
+        sec = int(stamp) // 1000
+        if start <= sec < end and sec not in recv:
+            return []
+    return ['network-off: no silent receiver sample or session close in the cut']
 
 
 def require_receiver(rows: list[dict]) -> list[str]:
@@ -2628,7 +2632,8 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         print('state change ' + ' '.join(f'{k}={v}' for k, v in row.items()), file=sys.stderr)
     # Receiver evidence: per-second media as received, when the receiver prints it (moq-ingest RECV-SECOND). The
     # pinned probe does not; then the verdict above rests on sender counters only, and says so.
-    recv = receiver_seconds(receiver_text())
+    receiver_log = receiver_text()
+    recv = receiver_seconds(receiver_log)
     verdict['evidence'] = 'real moq-ingest receiver (RECV-SECOND)' if receiver is not None else 'probe: sender counters'
     verdict['receiver'] = event_gaps(recv, done) if recv else 'none: receiver prints no per-second lines'
     for row in verdict['receiver'] if recv else []:
@@ -2670,7 +2675,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     print('size steps (make before break): ' + json.dumps(verdict['size_handoffs']), file=sys.stderr)
     kill_bad += handoff_bad
     if recv:
-        receiver_bad += network_gap_failures(recv, done)
+        receiver_bad += network_gap_failures(recv, done, receiver_log)
         verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS + SAVER_EVENTS, app_log=app_log)
         verdict['steps'] = step_report(app_log, recv)
         for row in verdict['steps']:

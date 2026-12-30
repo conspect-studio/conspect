@@ -268,8 +268,12 @@ class ReceiverTest(unittest.TestCase):
                     recv = {s: (30, 47) for s in range(2, duration + 1)}
                     recv[10] = media
                     self.assertEqual(bool(mp.network_gap_failures(recv, events)), media != (0, 0))
-                    del recv[10]  # A disconnected session emits no per-second line.
-                    self.assertEqual(mp.network_gap_failures(recv, events), [])
+                    del recv[10]  # A missed tick alone is not evidence of disconnection.
+                    self.assertTrue(mp.network_gap_failures(recv, events))
+                    close = 'RECV-SESSION source=phone session=3 lease=fixture close unix_ms=10020 reason=timeout reserved_ms=-'
+                    self.assertEqual(mp.network_gap_failures(recv, events, close), [])
+                    self.assertTrue(mp.network_gap_failures(recv, events, close.replace('10020', '500')))
+                    self.assertTrue(mp.network_gap_failures(recv, events, close.replace('close', 'open')))
 
     def test_export_removes_receiver_token_even_outside_ready_line(self):
         with tempfile.TemporaryDirectory() as d:
