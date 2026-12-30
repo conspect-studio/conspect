@@ -297,6 +297,14 @@ class AccountActivity : Activity() {
 
     private fun connect(e: EngineEntry, p: PublishObject, owner: String) {
         body.removeAllViews(); header(e.name)
+        if (!LiveConnection.beginConnect(e.engineId, p.id)) {
+            val note = if (LiveConnection.isRunningSource(e.engineId, p.id))
+                "This source is in use. Stop the broadcast and any recording before you reconnect."
+            else "A connection to this source is already in progress. Try again shortly."
+            body.addView(text(note, 15f, WARN))
+            body.addView(button("Engines") { loadEngines() }, lp(top = 12))
+            return
+        }
         body.addView(text("Connecting…", 15f, MUTED))
         val mine = screen
         io {
@@ -305,17 +313,9 @@ class AccountActivity : Activity() {
                 ConnectedPublish(api, { tokens.getFor(owner) }, e, p, id, onAccessRejected = tokens::rejectAccessToken,
                     owner = owner)
             }.getOrNull()
-            if (LiveConnection.isRunningSource(e.engineId, p.id)) {
-                main.post {
-                    if (!alive || mine != screen) return@post
-                    body.removeAllViews(); header(e.name)
-                    body.addView(text("This source is already live. Stop the broadcast before you reconnect.", 15f, WARN))
-                    body.addView(button("Engines") { loadEngines() }, lp(top = 12))
-                }
-                return@io
-            }
             val (outcome, person) = runCatching { publish?.open() }.getOrNull() ?: (RenewOutcome.BACKEND_UNREACHABLE to null)
             main.post {
+                LiveConnection.endConnect(e.engineId, p.id)
                 if (!alive || mine != screen) {
                     if (publish != null && publish.canEnterLive(outcome, person)) io { publish.discardUnclaimed() }
                     return@post

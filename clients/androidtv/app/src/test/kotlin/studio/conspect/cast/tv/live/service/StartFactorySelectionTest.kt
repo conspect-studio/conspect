@@ -13,6 +13,29 @@ import studio.conspect.cast.tv.live.session.EngineResponse
 import studio.conspect.cast.tv.live.session.RenewOutcome
 
 class StartFactorySelectionTest {
+    @Test fun pendingConnectPreventsStartAndDuplicateConnectUntilHandoff() {
+        val previousFactory = LiveService.rigFactory
+        val previousIntent = LiveService.activeIntent
+        val previousBroadcast = LiveService.activeBroadcast
+        try {
+            LiveService.activeBroadcast = false
+            LiveService.rigFactory = { _, _, _ -> error("not invoked") }
+            assertTrue(LiveConnection.beginConnect("engine-a", "cam-1"))
+            assertFalse(LiveConnection.beginConnect("engine-a", "cam-1"))
+            assertFalse(LiveConnection.installForStart("engine-a", "cam-1"))
+            assertTrue(LiveConnection.installForStart("engine-b", "cam-1"))
+            LiveConnection.endConnect("engine-a", "cam-1")
+            assertTrue(LiveConnection.installForStart("engine-a", "cam-1"))
+            LiveService.activeIntent = LiveIntent("engine-a", "cam-1", true, false, true, false, 42L, sending = false)
+            assertFalse(LiveConnection.beginConnect("engine-a", "cam-1"))
+        } finally {
+            LiveConnection.endConnect("engine-a", "cam-1")
+            LiveService.rigFactory = previousFactory
+            LiveService.activeBroadcast = previousBroadcast
+            LiveService.activeIntent = previousIntent
+        }
+    }
+
     @Test fun reconnectChecksTheRunningSourceNotTheNextSelection() {
         val previous = LiveService.activeIntent
         try {

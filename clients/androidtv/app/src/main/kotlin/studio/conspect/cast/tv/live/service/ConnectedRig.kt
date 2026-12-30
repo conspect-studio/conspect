@@ -142,6 +142,7 @@ internal object LiveConnection {
 
     /** Resolve the destination for a new broadcast without displacing an existing, running broadcast's rig. */
     fun installForStart(engineId: String, objectId: String): Boolean {
+        if ((engineId to objectId) in connecting) return false
         if (LiveService.activeBroadcast) return LiveService.rigFactory != null
         val current = LiveService.rigFactory
         if (current != null && current !== connectedFactory) return true // deliberate lab/test factory
@@ -150,6 +151,15 @@ internal object LiveConnection {
 
     /** The account of the rig that is running now, not of [current], which a later connection may have replaced. */
     val runningOwner: String? get() = LiveService.activeRig?.accountOwner
+
+    // Main thread only, like the service's installForStart → StartMedia transition. Never lock across HTTP.
+    private val connecting = mutableSetOf<Pair<String, String>>()
+    fun beginConnect(engineId: String, objectId: String): Boolean =
+        !isRunningSource(engineId, objectId) && connecting.add(engineId to objectId)
+
+    fun endConnect(engineId: String, objectId: String) {
+        connecting.remove(engineId to objectId)
+    }
 
     /** Opening another session for this exact source would take over the running rig, even before Go live. */
     fun isRunningSource(engineId: String, objectId: String): Boolean {
