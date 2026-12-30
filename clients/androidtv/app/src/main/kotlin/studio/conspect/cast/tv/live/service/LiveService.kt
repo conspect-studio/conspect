@@ -259,17 +259,11 @@ class LiveService : Service() {
             ACTION_START -> intent.getStringExtra(EXTRA_INTENT)?.let(LiveIntent::parse).let { parsed ->
                 if (promise(parsed)) apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
             }
-            ACTION_RESUME_TAP -> readLiveIntent("resume tap").let { kept ->
-                // A preview-only tap captures nothing: no capture types and no live notification.
-                if (kept != null && LiveController.resumeOpensPreview(kept, System.currentTimeMillis())) {
-                    keepPromiseAndStop(null)
-                    if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
-                    apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
-                    return@let
-                }
-                if (!promise(kept)) return@let
-                if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(checkNotNull(kept), ExitKind.OTHER))
-                apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))
+            ACTION_RESUME_TAP -> {
+                // The notification routes through ShellActivity. A direct service start grants no capture consent.
+                // The debug promise probe still starts this action as a foreground service.
+                keepPromiseAndStop(null)
+                if (controller.mode !is LiveMode.Running) stopSelf(startId)
             }
             // The activity already opened preview. Never turn an interruption alert into capture consent.
             ACTION_LATE_TAP -> readLiveIntent("late tap")?.let { kept ->
