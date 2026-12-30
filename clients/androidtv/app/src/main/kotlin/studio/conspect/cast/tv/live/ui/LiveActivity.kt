@@ -108,6 +108,7 @@ class LiveActivity : Activity() {
     private lateinit var pipLabel: TextView
     private lateinit var pipFrame: View
     private var pipHasFrame = false
+    private var pipHasSurface = false
     private var pipDecorated = false
     private lateinit var isoOnly: TextView
     private lateinit var infoRight: TextView
@@ -411,6 +412,7 @@ class LiveActivity : Activity() {
                     }
                     leases[t] = lease
                     texture = t
+                    pipHasSurface = true
                     pipHasFrame = false
                     paintReturnPreview()
                     slot.publish(lease)
@@ -422,6 +424,7 @@ class LiveActivity : Activity() {
                     lease.retire()
                     if (texture === t) {
                         texture = null
+                        pipHasSurface = false
                         pipHasFrame = false
                         paintReturnPreview()
                     }
@@ -588,9 +591,11 @@ class LiveActivity : Activity() {
     private fun paintReturnPreview() {
         if (!::pipFrame.isInitialized) return
         val rig = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
-        val show = rig?.returnPlaying == true && pipHasFrame
-        // Keep drawing until the first actual buffer; audio alone must not reveal the frame.
-        pip.alpha = if (show || !pipHasFrame) 1f else 0f
+        val playing = rig?.returnPlaying == true
+        if (!playing && pipDecorated) pipHasFrame = false
+        val show = playing && pipHasFrame
+        // Keep the texture drawable for the first buffer. Never reveal a previous session's pixels.
+        pip.alpha = if (show || !pipHasSurface) 1f else 0f
         pip.importantForAccessibility = if (show) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO
         if (show == pipDecorated) return
         pipDecorated = show
