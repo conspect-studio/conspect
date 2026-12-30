@@ -111,6 +111,8 @@ internal class RigIsoRecorder(
     private var lastPcmEndUs = Long.MIN_VALUE
     @Volatile var bytes = 0L
         private set
+    /** Capacity observation for the same backing filesystem as [file]. */
+    val storageFreeBytes: Long get() = file.parentFile?.usableSpace ?: file.usableSpace
     /** Samples dropped because the file thread fell more than [MAX_QUEUED] bytes behind (a stalled disk). */
     @Volatile var fileDrops = 0L
         private set

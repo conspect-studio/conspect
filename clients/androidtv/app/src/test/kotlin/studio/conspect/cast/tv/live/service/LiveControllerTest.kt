@@ -77,6 +77,27 @@ class LiveControllerTest {
         assertTrue(userStopped.on(LiveEvent.IsoStartFailed("stale")).isEmpty())
     }
 
+    @Test fun storageFullStopsOnlyIsoAndPersistsLiveIntentAccurately() {
+        val c = LiveController()
+        c.on(LiveEvent.UserStart(intent, 0))
+
+        val effects = c.on(LiveEvent.IsoStorageFull)
+
+        assertTrue(LiveEffect.StopIso in effects) // Idempotent: LiveRig already closed this take.
+        assertTrue(LiveEffect.Persist(intent.copy(iso = false, sending = true)) in effects)
+        assertTrue(LiveEffect.RecordOutcome(Outcome.ISO_FAILED, "Not enough free space for the ISO") in effects)
+        assertFalse(LiveEffect.StopLive in effects || LiveEffect.StopService in effects || LiveEffect.ClearIntent in effects)
+        assertEquals(LiveMode.Running(intent.copy(iso = false), 0, live = true, iso = false), c.mode)
+
+        val isoOnly = LiveController()
+        isoOnly.on(LiveEvent.UserStart(intent.copy(sending = false), 0))
+        isoOnly.on(LiveEvent.StopLiveConfirmed)
+        val ended = isoOnly.on(LiveEvent.IsoStorageFull)
+        assertTrue(LiveEffect.ReleaseLocks in ended && LiveEffect.StopService in ended)
+        assertTrue(LiveEffect.ClearIntent in ended)
+        assertEquals(LiveMode.Ended(Outcome.ISO_FAILED), isoOnly.mode)
+    }
+
     /** Lead (#1070): the app never ends a broadcast for battery; only the phone switching off does. A seen shutdown
      *  closes the ISO before the service stops and records the battery outcome; live and the ISO both stop. */
     @Test fun aSeenShutdownClosesTheIsoSafelyAndSaysSoNextTime() {

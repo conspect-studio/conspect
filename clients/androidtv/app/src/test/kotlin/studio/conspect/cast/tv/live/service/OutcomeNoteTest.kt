@@ -42,6 +42,13 @@ class OutcomeNoteTest {
         assertEquals("ISO recording failed · Camera unavailable", OutcomeNote.text(failed, t0 + 60_000))
     }
 
+    @Test fun persistenceFailuresAreContainedAndHeartbeatsStillReschedule() {
+        var calls = 0
+        assertFalse(LiveService.persistLive("test") { throw IOException("disk full") })
+        assertTrue(LiveService.heartbeatWrite({ throw IOException("disk full") }, { calls++ }))
+        assertEquals(1, calls)
+    }
+
     @Test fun theStoreTiesTheOutcomeToItsBroadcastAndDropsTheOldFormat() {
         val f = Files.createTempFile("outcome", ".json").toFile()
         val s = OutcomeStore(f)

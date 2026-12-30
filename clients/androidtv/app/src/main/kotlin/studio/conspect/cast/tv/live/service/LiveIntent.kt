@@ -63,7 +63,7 @@ internal class LiveIntentStore(private val file: File) {
     @Synchronized fun save(i: LiveIntent) {
         val tmp = File(file.parentFile, file.name + ".tmp")
         tmp.writeText(i.toJson())
-        check(tmp.renameTo(file)) { "intent not saved" }
+        if (!tmp.renameTo(file)) throw java.io.IOException("intent not saved")
     }
 
     @Synchronized fun load(): LiveIntent? = if (file.exists()) LiveIntent.parse(file.readText()) else null

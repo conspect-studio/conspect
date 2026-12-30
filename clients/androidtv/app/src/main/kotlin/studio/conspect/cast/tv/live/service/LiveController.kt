@@ -22,6 +22,8 @@ internal sealed class LiveEvent {
     data object StopLiveConfirmed : LiveEvent()
     /** The ISO's own stop. */
     data object StopIso : LiveEvent()
+    /** Storage safety floor crossed during an active take. */
+    data object IsoStorageFull : LiveEvent()
     /** The requested ISO could not be opened; preserve a live leg, otherwise end and release the service. */
     data class IsoStartFailed(val reason: String) : LiveEvent()
     /** The in-app "Stop all". */
@@ -142,6 +144,7 @@ internal class LiveController {
         LiveEvent.StopCancel -> if (confirmingStop) { confirmingStop = false; listOf(LiveEffect.Notify) } else emptyList()
         LiveEvent.StopLiveConfirmed -> stopParts(live = true, iso = false)
         LiveEvent.StopIso -> stopParts(live = false, iso = true)
+        LiveEvent.IsoStorageFull -> isoStorageFull()
         is LiveEvent.IsoStartFailed -> isoStartFailed(e.reason)
         LiveEvent.StopAll -> stopParts(live = true, iso = true)
         LiveEvent.NotificationDismissed -> if (running != null) listOf(LiveEffect.Notify) else emptyList()
@@ -232,6 +235,31 @@ internal class LiveController {
             if (next.live) {
                 mode = next
                 add(LiveEffect.Persist(r.intent.copy(iso = false, sending = next.live)))
+                add(LiveEffect.RecordOutcome(Outcome.ISO_FAILED, reason))
+                add(LiveEffect.Notify)
+            } else {
+                mode = LiveMode.Ended(Outcome.ISO_FAILED)
+                reset()
+                add(LiveEffect.ClearIntent)
+                add(LiveEffect.RecordOutcome(Outcome.ISO_FAILED, reason))
+                add(LiveEffect.ReleaseLocks)
+                add(LiveEffect.StopService)
+            }
+        }
+    }
+
+    /** The rig already closed the take at the capacity boundary; don't issue a duplicate StopIso. */
+    private fun isoStorageFull(): List<LiveEffect> {
+        val r = running ?: return emptyList()
+        if (!r.iso) return emptyList()
+        val reason = "Not enough free space for the ISO"
+        val next = r.copy(iso = false)
+        return buildList {
+            add(LiveEffect.IsoFailure(reason, terminal = !next.live))
+            add(LiveEffect.StopIso) // No-op for LiveRig: the take was closed before this callback.
+            if (next.live) {
+                mode = next
+                add(LiveEffect.Persist(r.intent.copy(iso = false, sending = true)))
                 add(LiveEffect.RecordOutcome(Outcome.ISO_FAILED, reason))
                 add(LiveEffect.Notify)
             } else {

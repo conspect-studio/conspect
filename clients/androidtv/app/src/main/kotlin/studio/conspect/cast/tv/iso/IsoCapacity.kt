@@ -25,6 +25,9 @@ internal object IsoCapacity {
     fun headroomFor(bitsPerSecond: Long): Long = maxOf(HEADROOM, bitsPerSecond / 8 * 3)
     fun stopAtFor(bitsPerSecond: Long): Long = reserveFor(bitsPerSecond) + headroomFor(bitsPerSecond)
 
+    /** True when this take's filesystem has crossed the capacity safety floor for its actual encoded bitrate. */
+    fun mustStop(freeBytes: Long, bitsPerSecond: Long): Boolean = freeBytes <= stopAtFor(bitsPerSecond)
+
     /** Seconds of a take at [bitsPerSecond] (video + audio) that fit in [freeBytes], after the scaled reserve. */
     fun secondsLeftAt(freeBytes: Long, bitsPerSecond: Long): Long {
         val stop = stopAtFor(bitsPerSecond)

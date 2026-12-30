@@ -186,6 +186,10 @@ internal class IsoController(
     fun publishForRig(id: String, clean: Boolean, done: (Result<IsoClipStore.Clip?>) -> Unit) =
         io({ it.publish(id, if (clean) IsoClipStore.Status.COMPLETE else IsoClipStore.Status.INTERRUPTED) }, done)
 
+    /** Publish a fully drained low-space take with its truthful library status. */
+    fun publishForRig(id: String, status: IsoClipStore.Status, done: (Result<IsoClipStore.Clip?>) -> Unit) =
+        io({ it.publish(id, status) }, done)
+
     /** Library clients may list, read, export or delete. Do not retain the store or recover here. */
     fun <T> library(work: (IsoClipStore) -> T, done: (Result<T>) -> Unit) {
         if (busy) return done(Result.failure(IllegalStateException("Recorder busy")))

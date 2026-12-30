@@ -3,6 +3,8 @@ package studio.conspect.cast.tv.live.service
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import studio.conspect.cast.tv.iso.IsoCapacity
+import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.live.media.EncodedUnit
 import studio.conspect.cast.tv.live.media.LiveAudioEncoder
 import studio.conspect.cast.tv.live.media.LiveVideoConfig
@@ -112,11 +114,13 @@ internal class LiveRig(
         fun frameFilled(ns: Long, waitMs: Long, fill: (Array<android.media.Image.Plane>) -> Unit)
         fun pcm(block: ShortArray, us: Long)
         /** Blocking: closes the file and publishes it. Called off the rig thread. */
-        fun close(clean: Boolean)
+        fun close(status: IsoClipStore.Status)
         val framesDropped: Long
         val bytes: Long
         /** The take's size on disk now (what [isoRecording] is judged by, with [written]). */
         val fileBytes: Long get() = bytes
+        /** Free bytes on the same filesystem as the reservation, not the app's unrelated default volume. */
+        val storageFreeBytes: Long? get() = null
         /** Samples the file thread has taken into the take (progress between fragments). */
         val written: Long get() = fileBytes
         /** Sound was lost from the take (a mic block dropped): shown at once, and the take is published incomplete. */
@@ -141,11 +145,23 @@ internal class LiveRig(
     /** Called on the rig thread once when the ISO stops growing on disk; the service alerts audibly. */
     @Volatile var onIsoStalled: (() -> Unit)? = null
     @Volatile var onIsoStartFailed: ((String) -> Unit)? = null
+    @Volatile var onIsoStorageFull: (() -> Unit)? = null
     private val isoFaultRetry = IsoFaultRetry()
     private val watchIsoRunnable = Runnable { watchIso() }
     private fun watchIso() {
         val take = iso ?: return
         val g = growth ?: return
+        val free = runCatching { take.storageFreeBytes }.getOrElse { e ->
+            android.util.Log.w("LiveRig", "ISO capacity probe failed: ${e.javaClass.simpleName}")
+            null
+        }
+        if (free != null && IsoCapacity.mustStop(free, isoCfg.bitrateBps.toLong() + if (isoWantedIntent?.mic == true) IsoCapacity.AUDIO_BITS else 0L)) {
+            android.util.Log.w("LiveRig", "ISO stopped at capacity safety floor")
+            stopIsoForStorage(take)
+            onIsoStorageFull?.invoke()
+            onChanged()
+            return
+        }
         if (g.sample(nowMs(), take.fileBytes, take.written)) {
             isoProblem = "The ISO is not writing to storage"
             android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes} written=${take.written} ${take.stats}")
@@ -160,6 +176,37 @@ internal class LiveRig(
             onChanged()
         }
         h.postDelayed(watchIsoRunnable, 1_000)
+    }
+
+    private fun stopIsoForStorage(take: IsoTake) {
+        if (iso !== take) return
+        stopIsoForTake(take, IsoClipStore.Status.LOW_SPACE)
+    }
+
+    /** One camera/encoder teardown policy for user stop and storage stop; never touch supervisor ownership. */
+    private fun stopIsoForTake(take: IsoTake?, status: IsoClipStore.Status) {
+        isoWantedIntent = null
+        isoThen = null
+        isoOpenFailed = null
+        isoLifecycle.stop()
+        isoGeneration = null
+        isoRestartPending?.let(h::removeCallbacks); isoRestartPending = null
+        isoFaultRetry.cancel()
+        h.removeCallbacks(watchIsoRunnable)
+        if (take == null) {
+            if (publisher != null && liveVideoWanted()) startVideo()
+            else if (publisher == null) stopAll()
+            else stopCamera()
+            onChanged()
+            return
+        }
+        iso = null
+        growth = null
+        Thread({ take.close(status); h.post { onChanged() } }, "rig-iso-close").start()
+        if (publisher == null) stopAll()
+        else if (venc == null) stopCamera()
+        else if (cameraOn) { stopCamera(); startVideo() }
+        onChanged()
     }
     /** The ISO take's frame counters (diagnostics): offered by the camera vs refused by the encoder vs written. */
     val isoStats: String get() = iso?.stats ?: "none"
@@ -502,7 +549,7 @@ internal class LiveRig(
                 val token = isoLifecycle.restart()
                 iso = null; growth = null
                 isoGeneration = null
-                Thread({ t.close(clean = true) }, "rig-iso-close").start()
+                Thread({ t.close(IsoClipStore.Status.INTERRUPTED) }, "rig-iso-close").start()
                 isoOpenFailed = { why -> onIsoStartFailed?.invoke(why) }
                 isoThen = null
                 isoWantedIntent?.let { startIso(lastIntent?.mic == true, token) }
@@ -644,10 +691,10 @@ internal class LiveRig(
                         iso = opened; isoGeneration = generation; isoProblem = null; growth = IsoGrowth(nowMs()); h.postDelayed(watchIsoRunnable, 1_000)
                         opened.onFault = { h.post { isoFaulted(opened, microphone) } }
                         isoThen?.also { isoThen = null }?.invoke()
-                    } else take?.let { t -> Thread { t.close(clean = false) }.start() }
+                    } else take?.let { t -> Thread { t.close(IsoClipStore.Status.INTERRUPTED) }.start() }
                     onChanged()
                 }
-                if (!posted) take?.let { t -> Thread { t.close(clean = false) }.start() }
+                if (!posted) take?.let { t -> Thread { t.close(IsoClipStore.Status.INTERRUPTED) }.start() }
             }) { why ->
                 h.post {
                     if (isoLifecycle.failed(generation)) {
@@ -685,7 +732,7 @@ internal class LiveRig(
         iso = null; growth = null
         isoGeneration = null
         android.util.Log.w("LiveRig", "iso take faulted; opening a new take")
-        Thread({ take.close(clean = false) }, "rig-iso-close").start()
+        Thread({ take.close(IsoClipStore.Status.INTERRUPTED) }, "rig-iso-close").start()
         val generation = isoLifecycle.restart()
         isoRestartPending?.let(h::removeCallbacks)
         isoFaultRetry.schedule(generation, microphone)
@@ -914,30 +961,7 @@ internal class LiveRig(
     }
 
     /** Closes the ISO file (moov written) and publishes it; live, if still sending, is untouched. */
-    override fun stopIso() = h.post {
-        isoWantedIntent = null
-        isoThen = null
-        isoOpenFailed = null
-        isoLifecycle.stop()
-        isoGeneration = null
-        isoRestartPending?.let(h::removeCallbacks); isoRestartPending = null
-        isoFaultRetry.cancel()
-        val take = iso
-        if (take == null) {
-            if (publisher != null && liveVideoWanted()) startVideo()
-            else if (publisher == null) stopAll()
-            else stopCamera()
-            onChanged()
-            return@post
-        }
-        iso = null
-        // Closing blocks for the encoders to drain: never on the rig or camera thread.
-        Thread({ take.close(clean = true); h.post { onChanged() } }, "rig-iso-close").start()
-        if (publisher == null) stopAll()
-        else if (venc == null) stopCamera()
-        else if (cameraOn) { stopCamera(); startVideo() } // back to the live size
-        onChanged()
-    }.let {}
+    override fun stopIso() = h.post { stopIsoForTake(iso, IsoClipStore.Status.COMPLETE) }.let {}
 
     override fun release() {
         // A release while recording (the service is going away) closes the file as interrupted, never abandoned open.
@@ -952,7 +976,7 @@ internal class LiveRig(
             isoRestartPending?.let(h::removeCallbacks); isoRestartPending = null
             isoFaultRetry.cancel()
             h.removeCallbacks(watchIsoRunnable)
-            take?.let { Thread({ it.close(clean = false) }, "rig-iso-close").start() }
+            take?.let { Thread({ it.close(IsoClipStore.Status.INTERRUPTED) }, "rig-iso-close").start() }
             publisher?.stop(); publisher = null
             returnLeg?.stop(); returnLeg = null
             swap.set(null)

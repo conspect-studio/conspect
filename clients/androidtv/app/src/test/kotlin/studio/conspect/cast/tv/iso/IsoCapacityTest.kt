@@ -31,4 +31,13 @@ class IsoCapacityTest {
         assertTrue("$s", s in 1_550..1_620)
         assertEquals(0, IsoCapacity.secondsLeftAt(IsoCapacity.stopAtFor(45_256_000), 45_256_000))
     }
+
+    @Test fun activeTakeStopsAtTheActualRateCapacityFloor() {
+        val rate = IsoCapacity.VIDEO_BITS.toLong() + IsoCapacity.AUDIO_BITS
+        val stop = IsoCapacity.stopAtFor(rate)
+        assertTrue(IsoCapacity.mustStop(stop, rate))
+        assertTrue(IsoCapacity.mustStop(stop - 1, rate))
+        assertFalse(IsoCapacity.mustStop(stop + 1, rate))
+        assertFalse(IsoCapacity.mustStop(stop, IsoCapacity.VIDEO_BITS.toLong()))
+    }
 }
