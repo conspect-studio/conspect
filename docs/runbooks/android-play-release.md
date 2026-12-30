@@ -35,7 +35,7 @@ python3 clients/androidtv/release/play_release.py version --tag android/v0.1.1  
 **Release writes are disabled.** CI currently performs unsigned read-only preparation only. The `sign` and `publish`
 jobs have literal `if: false` job-level guards, so neither can enter `play-internal` or access Play secrets. No CI job
 has a credential to write the ledger. Before enabling signing or publishing, provision and verify the
-[ledger repository](#ledger-repository) and its deploy key.
+[ledger repository](#ledger-repository) with an isolated write credential and a dedicated publisher runner.
 
 1. Add `clients/androidtv/release/manifests/android-vX.Y.Z.json` (tracks `qa` and/or `tv:qa` only, status
    `completed`) on main. A tag without a manifest is a no-op: build and compare are conditional on the manifest.
@@ -92,11 +92,13 @@ fixed by a higher code; never re-use a code.
 ## Ledger repository
 
 The workflow token and any `contents: write` credential on `conspect-studio/conspect` can write every branch there.
-So the ledger is a separate private repository, written with a deploy key: GitHub limits a deploy key to the one
-repository that holds it. These steps are not yet done. As a repository administrator with GitHub SSH access, save
-the block to a file and run it with `bash` on a trusted machine, signed in to `gh` and `op`. It stops at the first
-failed check. It deletes nothing: the key stays in the work directory until you run
-[the key cleanup](#delete-the-local-key-copy) yourself.
+Use a separate private ledger repository. Verify that the publisher cannot write to the source repository or other repositories.
+Keep writes disabled until the credential and runner meet [#821](https://github.com/conspect-studio/conspect/issues/821).
+
+### Historical deploy-key proposal (do not execute)
+
+The following provisioning and rotation examples describe the previous design, not an approved bootstrap path.
+Do not create a deploy key, set its secret, or enable the publisher with these examples.
 
 ```sh
 set -euo pipefail
@@ -185,6 +187,8 @@ create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the o
 [Ledger deploy key rotation](#ledger-deploy-key-rotation).
 
 ### Ledger deploy key rotation
+
+**Historical only.** Do not provision a replacement deploy key for the current release path. See #821.
 
 The old and the new key stay registered and backed up, each in its own 1Password document, until the new secret is
 verified. Never write a new key into an existing document. No release run may be active. These steps change no
