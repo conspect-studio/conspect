@@ -485,6 +485,10 @@ class LiveService : Service() {
                     post(listOf(OffScreenEvent.STORAGE_FULL))
                     apply(controller.on(LiveEvent.IsoStorageFull))
                 } }
+                // A call can outlive a rig. Seed both microphone gates before start posts capture work;
+                // the monitor only forwards subsequent call transitions.
+                rig?.callActive(controller.inCall)
+                rig?.micLive(controller.micSending)
                 rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor(); watchShutdown(true)
             }
             LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork() }
