@@ -57,6 +57,11 @@ class LiveScreenModelTest {
         assertEquals("Mic in call · the picture is still being sent", call.banner)
         val micOnly = LiveScreenModel.screen(idle.copy(phase = LivePhase.NOT_SENDING, camera = false, inCall = true))
         assertEquals("Mic in call · no mic sound is sent", micOnly.banner)
+        val silent = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, camera = false, muted = true))
+        assertEquals("Still live · mic silent", silent.chip.text)
+        assertEquals(ChipStyle.OUTLINED, silent.chip.style)
+        val lostVideo = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, muted = true, cameraStopped = "no picture"))
+        assertEquals("Not sending · live video stopped", lostVideo.chip.text)
         assertTrue(slot(call, Slot.MIC).amber); assertTrue(slot(muted, Slot.MIC).amber)
     }
 

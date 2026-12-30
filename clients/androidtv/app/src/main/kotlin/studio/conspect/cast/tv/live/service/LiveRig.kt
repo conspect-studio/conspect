@@ -471,7 +471,7 @@ internal class LiveRig(
         h.post { if (running) switcher.frame(nowMs())?.let(::switchEnded) }
     }
 
-    private fun liveVideoWanted() = running && video != null && step != DeviceStep.AUDIO_ONLY &&
+    internal fun liveVideoWanted() = running && video != null && step != DeviceStep.AUDIO_ONLY &&
         encoding?.let { it.video == null } != true && lastIntent?.camera == true
 
     private fun startVideo() {

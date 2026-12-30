@@ -406,10 +406,11 @@ class LiveService : Service() {
         val r = controller.mode as? LiveMode.Running
         val live = r?.live ?: true
         val now = SystemClock.elapsedRealtime()
-        val stopped = (rig as? LiveRig)?.stopped()
-        val camera = i.camera && stopped?.camera == null
+        val liveRig = rig as? LiveRig
+        val stopped = liveRig?.stopped()
+        val camera = i.camera && liveRig?.liveVideoWanted() != false && stopped?.camera == null
         val mic = controller.micSending && stopped?.mic == null
-        val silentMic = i.mic && (controller.muted || controller.inCall) && stopped?.mic == null
+        val silentMic = !i.camera && i.mic && (controller.muted || controller.inCall) && stopped?.mic == null
         val sending = when {
             !live -> Sending.NOTHING_LIVE
             rig?.sending == true && (camera || mic || silentMic) -> Sending.SENDING
