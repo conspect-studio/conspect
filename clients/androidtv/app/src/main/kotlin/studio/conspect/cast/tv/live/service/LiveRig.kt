@@ -453,7 +453,14 @@ internal class LiveRig(
     private fun startVideo() {
         if (!running || video == null) return
         if (liveVideoWanted()) {
-            if (venc == null) swap.set(newEncoder(configFor(step)))
+            if (venc == null) {
+                try {
+                    swap.set(newEncoder(configFor(step)))
+                } catch (e: Exception) {
+                    // Retry only the live encoder; an ISO take still needs the camera now.
+                    videoEncoderFailed(e)
+                }
+            }
         }
         if ((venc != null || iso != null || isoLifecycle.wanted) && !cameraOn) {
             cameraOn = true
@@ -634,7 +641,12 @@ internal class LiveRig(
     private fun startAudio() {
         if (!running || audio == null) return
         val clk = checkNotNull(clock)
-        aenc = audioEncoder(clk)
+        try {
+            aenc = audioEncoder(clk)
+        } catch (e: Exception) {
+            // Keep the microphone available to ISO while the live encoder retries.
+            audioEncoderFailed(e)
+        }
         audio.start({ pcm, ns ->
             val us = clk.toUs(ns, PublishClock.Domain.MONOTONIC)
             if (us >= 0) {
@@ -659,7 +671,13 @@ internal class LiveRig(
         aenc?.release(); aenc = null
         h.postDelayed({
             val clk = clock
-            if (running && aenc == null && clk != null && lastIntent?.mic == true && publisher != null) aenc = audioEncoder(clk)
+            if (running && aenc == null && clk != null && lastIntent?.mic == true && publisher != null) {
+                try {
+                    aenc = audioEncoder(clk)
+                } catch (retry: Exception) {
+                    audioEncoderFailed(retry)
+                }
+            }
         }, aRestart.failed(nowMs()))
     }
 
