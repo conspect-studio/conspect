@@ -133,6 +133,7 @@ class LiveService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val controller = LiveController()
     private lateinit var store: LiveIntentStore
+    private var terminalIsoFailure: String? = null
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -455,15 +456,16 @@ class LiveService : Service() {
             LiveEffect.StopIso -> rig?.stopIso()
             is LiveEffect.IsoFailure -> {
                 android.util.Log.w("LiveService", "ISO failed to start: ${fx.reason}")
-                if (controller.mode is LiveMode.Running) {
+                if (!fx.terminal && controller.mode is LiveMode.Running) {
                     notifyLive()
                     getSystemService(NotificationManager::class.java)?.notify(
                         LiveNotifications.ID_EVENT, LiveNotifications.notStarted(this, fx.reason))
-                }
+                } else if (fx.terminal) terminalIsoFailure = fx.reason
             }
             is LiveEffect.RecordOutcome -> {
                 OutcomeStore(outcomeFile(this)).record(OutcomeRecord(fx.outcome,
-                    startedWallMs, System.currentTimeMillis(), everSent, if (everSent) null else rig?.failure))
+                    startedWallMs, System.currentTimeMillis(), everSent,
+                    fx.failure ?: if (everSent) null else rig?.failure))
                 android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} sent=$everSent by=service")
             }
             // Opened by the activity that handled the tap; the service has nothing to start.
@@ -493,6 +495,11 @@ class LiveService : Service() {
                 if (activeRig === stoppedRig) activeRig = null
                 stoppedRig?.release()
                 if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+                terminalIsoFailure?.also { reason ->
+                    terminalIsoFailure = null
+                    getSystemService(NotificationManager::class.java)?.notify(
+                        LiveNotifications.ID_EVENT, LiveNotifications.notStarted(this, reason))
+                }
                 stopSelf()
             }
         }

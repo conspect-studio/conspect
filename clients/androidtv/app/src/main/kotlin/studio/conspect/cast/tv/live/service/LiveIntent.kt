@@ -125,6 +125,7 @@ internal object OutcomeNote {
             val ago = ((nowMs - r.endedAtMs) / 60_000).coerceAtLeast(0)
             return "Broadcast ended " + (if (ago < 1) "just now" else "$ago min ago") + " · the app was closed · not live now"
         }
+        if (r.outcome == Outcome.ISO_FAILED) return "ISO recording failed" + (r.failure?.let { " · $it" } ?: "")
         if (!r.everSent) return "Didn't go live" + (r.failure?.let { " · $it" } ?: " · nothing was sent")
         val mins = ((r.endedAtMs - r.broadcastStartedAtMs) / 60_000).coerceAtLeast(0)
         val ran = if (mins < 1) "under a minute" else "$mins min"
@@ -133,6 +134,7 @@ internal object OutcomeNote {
             Outcome.ENDED_BATTERY -> "Ended: battery low, after $ran"
             Outcome.PHONE_OFF -> "Ended: the phone was switched off, after $ran"
             Outcome.INTERRUPTED -> "Broadcast ended · not live now"
+            Outcome.ISO_FAILED -> "ISO recording failed" + (r.failure?.let { " · $it" } ?: "")
         }
     }
 }

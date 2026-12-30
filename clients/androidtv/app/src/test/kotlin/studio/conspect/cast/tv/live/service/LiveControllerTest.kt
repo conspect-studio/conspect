@@ -56,6 +56,7 @@ class LiveControllerTest {
         liveAndIso.on(LiveEvent.UserStart(intent, 0))
         val keptLive = liveAndIso.on(LiveEvent.IsoStartFailed("Not enough free space"))
         assertTrue(LiveEffect.IsoFailure("Not enough free space") in keptLive)
+        assertTrue(LiveEffect.RecordOutcome(Outcome.ISO_FAILED, "Not enough free space") in keptLive)
         assertTrue(keptLive.contains(LiveEffect.Persist(intent.copy(iso = false, sending = true))))
         assertFalse(keptLive.contains(LiveEffect.ReleaseLocks) || keptLive.contains(LiveEffect.StopService))
         assertEquals(false, (liveAndIso.mode as LiveMode.Running).iso)
@@ -64,10 +65,11 @@ class LiveControllerTest {
         isoOnly.on(LiveEvent.UserStart(intent.copy(sending = false), 0))
         isoOnly.on(LiveEvent.StopLiveConfirmed)
         val stopped = isoOnly.on(LiveEvent.IsoStartFailed("Camera unavailable"))
-        assertTrue(LiveEffect.IsoFailure("Camera unavailable") in stopped)
-        assertTrue(LiveEffect.ClearIntent in stopped && LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU) in stopped &&
+        assertTrue(LiveEffect.ClearIntent in stopped && LiveEffect.RecordOutcome(Outcome.ISO_FAILED, "Camera unavailable") in stopped &&
             LiveEffect.ReleaseLocks in stopped && LiveEffect.StopService in stopped)
-        assertEquals(LiveMode.Ended(Outcome.STOPPED_BY_YOU), isoOnly.mode)
+        assertTrue(LiveEffect.IsoFailure("Camera unavailable", terminal = true) in stopped)
+        assertFalse(LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU) in stopped)
+        assertEquals(LiveMode.Ended(Outcome.ISO_FAILED), isoOnly.mode)
 
         val userStopped = LiveController()
         userStopped.on(LiveEvent.UserStart(intent, 0))

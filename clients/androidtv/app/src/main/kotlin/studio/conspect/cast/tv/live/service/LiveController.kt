@@ -57,7 +57,7 @@ internal enum class ExitKind { USER_REQUESTED, OTHER }
 /** Shown once at the next launch. */
 /** INTERRUPTED: the process was lost and the person tapped "interrupted" too late to resume (lead: they must see it
  *  ended, not only "Not live"). */
-internal enum class Outcome { STOPPED_BY_YOU, ENDED_BATTERY, INTERRUPTED,
+internal enum class Outcome { STOPPED_BY_YOU, ENDED_BATTERY, INTERRUPTED, ISO_FAILED,
     /** The phone was switched off while live (Android's shutdown seen, battery not empty). */
     PHONE_OFF }
 
@@ -69,14 +69,15 @@ internal sealed class LiveEffect {
     data class StartMedia(val intent: LiveIntent) : LiveEffect()
     data object StopLive : LiveEffect()
     data object StopIso : LiveEffect()
-    data class IsoFailure(val reason: String) : LiveEffect()
+    /** Persist the reason and post the standalone alert after service teardown when terminal. */
+    data class IsoFailure(val reason: String, val terminal: Boolean = false) : LiveEffect()
     data class MicLive(val on: Boolean) : LiveEffect()
     data class Cue(val cue: LiveCue) : LiveEffect()
     data object PostInterrupted : LiveEffect()
     data object CancelInterrupted : LiveEffect()
     data class OpenPreview(val intent: LiveIntent) : LiveEffect()
     /** The service writes it with the broadcast's own facts (start, ever sent, failure): [OutcomeRecord]. */
-    data class RecordOutcome(val outcome: Outcome) : LiveEffect()
+    data class RecordOutcome(val outcome: Outcome, val failure: String? = null) : LiveEffect()
     /** The ending of a broadcast whose process is gone, from its persisted intent (ended when last alive). */
     data class RecordInterrupted(val intent: LiveIntent) : LiveEffect()
     data object Locks : LiveEffect()
@@ -227,16 +228,17 @@ internal class LiveController {
         val next = r.copy(iso = false)
         return buildList {
             add(LiveEffect.StopIso)
-            add(LiveEffect.IsoFailure(reason))
+            add(LiveEffect.IsoFailure(reason, terminal = !next.live))
             if (next.live) {
                 mode = next
                 add(LiveEffect.Persist(r.intent.copy(iso = false, sending = next.live)))
+                add(LiveEffect.RecordOutcome(Outcome.ISO_FAILED, reason))
                 add(LiveEffect.Notify)
             } else {
-                mode = LiveMode.Ended(Outcome.STOPPED_BY_YOU)
+                mode = LiveMode.Ended(Outcome.ISO_FAILED)
                 reset()
                 add(LiveEffect.ClearIntent)
-                add(LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU))
+                add(LiveEffect.RecordOutcome(Outcome.ISO_FAILED, reason))
                 add(LiveEffect.ReleaseLocks)
                 add(LiveEffect.StopService)
             }

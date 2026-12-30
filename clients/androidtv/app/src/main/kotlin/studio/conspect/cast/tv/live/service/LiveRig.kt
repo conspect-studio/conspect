@@ -141,6 +141,7 @@ internal class LiveRig(
     /** Called on the rig thread once when the ISO stops growing on disk; the service alerts audibly. */
     @Volatile var onIsoStalled: (() -> Unit)? = null
     @Volatile var onIsoStartFailed: ((String) -> Unit)? = null
+    private val watchIsoRunnable = Runnable { watchIso() }
     private fun watchIso() {
         val take = iso ?: return
         val g = growth ?: return
@@ -157,7 +158,7 @@ internal class LiveRig(
             android.util.Log.w("LiveRig", "iso sound lost ${take.stats}")
             onChanged()
         }
-        h.postDelayed(::watchIso, 1_000)
+        h.postDelayed(watchIsoRunnable, 1_000)
     }
     /** The ISO take's frame counters (diagnostics): offered by the camera vs refused by the encoder vs written. */
     val isoStats: String get() = iso?.stats ?: "none"
@@ -408,6 +409,12 @@ internal class LiveRig(
             video.start(fanOut, if (iso != null) isoCfg else configFor(DeviceStep.FULL)) { e -> h.post { videoFailed(e) } }
             vRestart.started(nowMs())
         }
+        isoRestartPending?.also { retry ->
+            if (cameraOn) {
+                isoRestartPending = null
+                h.post(retry)
+            }
+        }
     }
 
     /**
@@ -633,7 +640,7 @@ internal class LiveRig(
                     val accepted = take?.let { running && isoLifecycle.accepted(generation) } == true
                     if (accepted) {
                         val opened = checkNotNull(take)
-                        iso = opened; isoGeneration = generation; isoProblem = null; growth = IsoGrowth(nowMs()); h.postDelayed(::watchIso, 1_000)
+                        iso = opened; isoGeneration = generation; isoProblem = null; growth = IsoGrowth(nowMs()); h.postDelayed(watchIsoRunnable, 1_000)
                         opened.onFault = { h.post { isoFaulted(opened, microphone) } }
                         isoThen?.also { isoThen = null }?.invoke()
                     } else take?.let { t -> Thread { t.close(clean = false) }.start() }
@@ -679,15 +686,27 @@ internal class LiveRig(
         android.util.Log.w("LiveRig", "iso take faulted; opening a new take")
         Thread({ take.close(clean = false) }, "rig-iso-close").start()
         val generation = isoLifecycle.restart()
-        h.postDelayed({
-            if (running && iso == null && cameraOn && isoLifecycle.isCurrent(generation)) {
-                isoOpenFailed = { why -> onIsoStartFailed?.invoke(why) }
-                startIso(microphone, generation)
-            }
-        }, isoRestart.failed(nowMs()))
+        isoRestartPending?.let(h::removeCallbacks)
+        isoRestartPending = null
+        h.postDelayed({ retryIsoAfterFault(generation, microphone) }, isoRestart.failed(nowMs()))
         onChanged()
     }
     private val isoRestart = PartRestarter()
+    private var isoRestartPending: Runnable? = null
+
+    private fun retryIsoAfterFault(generation: Long, microphone: Boolean) {
+        if (!running || iso != null || !isoLifecycle.isCurrent(generation)) {
+            isoRestartPending = null
+            return
+        }
+        if (cameraOn) {
+            isoOpenFailed = { why -> onIsoStartFailed?.invoke(why) }
+            startIso(microphone, generation)
+        } else {
+            // Leave the wanted generation pending until the camera has restarted; never report a phantom take.
+            isoRestartPending = null
+        }
+    }
 
     override fun cue(cue: LiveCue) { onChanged() }
 
@@ -887,7 +906,8 @@ internal class LiveRig(
         isoOpenFailed = null
         isoLifecycle.stop()
         isoGeneration = null
-        h.removeCallbacks(watchIso)
+        isoRestartPending?.let(h::removeCallbacks); isoRestartPending = null
+        h.removeCallbacks(watchIsoRunnable)
         stopCamera()
         runCatching { audio?.stop() }; aenc?.release(); aenc = null
     }
@@ -899,6 +919,7 @@ internal class LiveRig(
         isoOpenFailed = null
         isoLifecycle.stop()
         isoGeneration = null
+        isoRestartPending?.let(h::removeCallbacks); isoRestartPending = null
         val take = iso
         if (take == null) {
             if (publisher != null && liveVideoWanted()) startVideo()
@@ -926,7 +947,8 @@ internal class LiveRig(
             isoOpenFailed = null
             isoLifecycle.stop()
             isoGeneration = null
-            h.removeCallbacks(watchIso)
+            isoRestartPending?.let(h::removeCallbacks); isoRestartPending = null
+            h.removeCallbacks(watchIsoRunnable)
             take?.let { Thread({ it.close(clean = false) }, "rig-iso-close").start() }
             publisher?.stop(); publisher = null
             returnLeg?.stop(); returnLeg = null

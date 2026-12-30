@@ -8,11 +8,7 @@ internal class IsoLifecycle {
     var openPending: Boolean = false
         private set
 
-    fun start(): Long {
-        val token = restart()
-        openPending = false
-        return token
-    }
+    fun start(): Long = restart()
 
     fun stop(): Long {
         wanted = false

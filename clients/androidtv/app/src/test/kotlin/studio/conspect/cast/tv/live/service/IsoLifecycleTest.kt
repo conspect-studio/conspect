@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class IsoLifecycleTest {
+    @Test fun initialStartIsWantedAndOpeningUntilTakeIsAccepted() {
+        val life = IsoLifecycle()
+        val opening = life.start()
+
+        assertTrue(life.wanted)
+        assertTrue(life.isCurrent(opening))
+        assertTrue(life.isOpening(opening))
+        assertTrue(life.accepted(opening))
+        assertTrue(life.acceptedCurrent(opening))
+    }
+
     @Test fun stopFencesInflightReadyAndFailureAndRetryRequiresNewIntent() {
         val life = IsoLifecycle()
         val opening = life.start()

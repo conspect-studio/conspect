@@ -36,6 +36,12 @@ class OutcomeNoteTest {
         assertNotNull(OutcomeNote.text(battery, t0 + 5 * 3_600_000))
     }
 
+    @Test fun isoFailureIsPersistedTruthfullyEvenWhenLiveHadSent() {
+        val failed = OutcomeRecord(Outcome.ISO_FAILED, t0, t0 + 20_000, everSent = true,
+            failure = "Camera unavailable")
+        assertEquals("ISO recording failed · Camera unavailable", OutcomeNote.text(failed, t0 + 60_000))
+    }
+
     @Test fun theStoreTiesTheOutcomeToItsBroadcastAndDropsTheOldFormat() {
         val f = Files.createTempFile("outcome", ".json").toFile()
         val s = OutcomeStore(f)
