@@ -164,7 +164,8 @@ internal object LiveScreenModel {
             LivePhase.SENDING -> {
                 val cam = f.camera && f.cameraStopped == null
                 val mic = micOnAir && f.micStopped == null
-                val stopped = listOfNotNull("camera".takeIf { f.camera && f.cameraStopped != null },
+                val stopped = listOfNotNull((if (f.cameraProblem != null) "camera" else "live video")
+                    .takeIf { f.camera && f.cameraStopped != null },
                     "mic".takeIf { micOnAir && f.micStopped != null })
                 val tail = if (stopped.isEmpty()) "" else " · " + stopped.joinToString(" and ") + " stopped"
                 when {
@@ -177,8 +178,10 @@ internal object LiveScreenModel {
             }
         }
         val cameraStopNote = if (f.phase == LivePhase.SENDING && f.camera && f.cameraStopped != null)
-            "Camera stopped: " + f.cameraStopped.replaceFirstChar { it.lowercase() } +
-                (if (f.iso) " · the ISO needs the camera" else "") else null
+            if (f.cameraProblem != null) "Camera stopped: " + f.cameraProblem.replaceFirstChar { it.lowercase() } +
+                (if (f.iso) " · the ISO needs the camera" else "")
+            else "Live video not sent: " + f.cameraStopped.replaceFirstChar { it.lowercase() }
+        else null
         val micStopNote = if (f.phase == LivePhase.SENDING && micOnAir && f.micStopped != null)
             "Mic stopped: " + f.micStopped.replaceFirstChar { it.lowercase() } else null
         val n = toCheck(f.readiness)

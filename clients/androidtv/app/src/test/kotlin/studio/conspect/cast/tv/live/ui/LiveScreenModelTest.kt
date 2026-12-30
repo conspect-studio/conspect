@@ -61,7 +61,7 @@ class LiveScreenModelTest {
         // When pictures have really stopped, all of it says so together.
         val stopped = LiveScreenModel.screen(f.copy(cameraStopped = "Camera could not start"))
         assertEquals("Camera could not start", stopped.noPicture)
-        assertTrue(stopped.chip.text.contains("camera stopped"))
+        assertTrue(stopped.chip.text.contains("live video stopped"))
         assertFalse(stopped.buttons.first { it.slot == Slot.RECORD_ISO }.enabled)
         assertFalse(stopped.buttons.first { it.slot == Slot.SWITCH }.enabled)
     }
@@ -83,19 +83,22 @@ class LiveScreenModelTest {
 
     @Test fun theChipFollowsWhatEachMediumReallySends() {
         val sending = idle.copy(phase = LivePhase.SENDING)
-        val camDead = LiveScreenModel.screen(sending.copy(cameraStopped = "Camera could not start"))
+        val camDead = LiveScreenModel.screen(sending.copy(cameraStopped = "Camera could not start",
+            cameraProblem = "Camera could not start"))
         assertEquals(Chip("Sending mic · camera stopped", ChipStyle.FILLED, null, Icon.ARROW_UP), camDead.chip)
         assertEquals("Camera stopped: camera could not start", camDead.banner)
-        val withIso = LiveScreenModel.screen(sending.copy(iso = true, cameraStopped = "no picture from the camera"))
-        assertEquals("Camera stopped: no picture from the camera · the ISO needs the camera", withIso.banner)
+        val unconfirmed = sending.copy(cameraCount = 2, cameraStopped = "not confirmed by the studio")
+        val withIso = LiveScreenModel.screen(unconfirmed.copy(iso = true))
+        assertEquals("Live video not sent: not confirmed by the studio", withIso.banner)
+        assertTrue(slot(LiveScreenModel.screen(unconfirmed), Slot.SWITCH).enabled)
         val micDead = LiveScreenModel.screen(sending.copy(micStopped = "no sound from the microphone"))
         assertEquals("Sending camera · mic stopped", micDead.chip.text)
         val both = LiveScreenModel.screen(sending.copy(cameraStopped = "a", micStopped = "b"))
-        assertEquals("Not sending · camera and mic stopped", both.chip.text)
+        assertEquals("Not sending · live video and mic stopped", both.chip.text)
         assertNotEquals(ChipStyle.FILLED, both.chip.style)
         // A muted mic is not "stopped": the pill says it, and its silence is not claimed either way.
         val muted = LiveScreenModel.screen(sending.copy(muted = true, cameraStopped = "a", micStopped = "b"))
-        assertEquals("Not sending · camera stopped", muted.chip.text)
+        assertEquals("Not sending · live video stopped", muted.chip.text)
         assertEquals("MIC MUTED", muted.chip.pill)
         // Flowing: unchanged.
         assertEquals("Sending camera + mic", LiveScreenModel.screen(sending).chip.text)
