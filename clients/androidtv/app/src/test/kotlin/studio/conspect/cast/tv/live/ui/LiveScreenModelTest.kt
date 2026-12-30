@@ -131,7 +131,7 @@ class LiveScreenModelTest {
     }
 
     @Test fun stopLiveAndStopIsoAreTwoHoldSlots() {
-        val s = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, iso = true))
+        val s = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, iso = true, isoWanted = true))
         assertTrue(slot(s, Slot.STOP_LIVE).hold); assertTrue(slot(s, Slot.STOP_ISO).hold)
         val i = s.buttons.indexOfFirst { it.slot == Slot.STOP_ISO }; val l = s.buttons.indexOfFirst { it.slot == Slot.STOP_LIVE }
         assertEquals(2, l - i) // two slots apart (board r4-05)
