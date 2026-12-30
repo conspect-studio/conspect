@@ -56,7 +56,9 @@ class AccountActivity : Activity() {
     private val api by lazy { AccountApi(http) }
     private lateinit var body: LinearLayout
     private var resume = false
-    private var callbackAccepted = false
+    private var callbackInFlight = false // main thread only
+    /** Moves when the screen is taken over; a background result from an earlier one is dropped. Main thread only. */
+    private var screen = 0
     private var preparingSignIn: Any? = null // main thread only
     @Volatile private var destroyed = false
     private val alive get() = !destroyed && !isFinishing && !isDestroyed
@@ -79,15 +81,29 @@ class AccountActivity : Activity() {
 
     override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out); out.putBoolean("resume", resume) }
 
-    override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); handleRedirect(i) }
+    /**
+     * singleTask: a running broadcast's sign-in request reaches the screen that is already open. The browser callback
+     * comes first; while its exchange runs, its result honours the request. Otherwise the screen starts over.
+     */
+    override fun onNewIntent(i: Intent) {
+        super.onNewIntent(i); setIntent(i)
+        val asked = i.getBooleanExtra(EXTRA_RESUME, false)
+        if (asked) resume = true
+        if (handleRedirect(i) || !asked || callbackInFlight) return
+        screen++
+        preparingSignIn = null
+        body.removeAllViews(); body.addView(text("Checking sign-in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
+        start()
+    }
 
     private fun start() {
+        val mine = screen
         accountLifecycle.execute {
             tokens.publishCachedChainSnapshot()
             val result = tokens.startupAccess()
             tokens.refreshChainSnapshot()
             main.post {
-                if (callbackAccepted || !alive) return@post
+                if (mine != screen || !alive) return@post
                 when (result) {
                     is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable ->
                         continueSignedIn()
@@ -151,7 +167,8 @@ class AccountActivity : Activity() {
         val uri = i?.data?.toString()
         if (!signIn.isCallback(uri)) return false
         preparingSignIn = null
-        callbackAccepted = true
+        callbackInFlight = true
+        screen++
         i?.data = null
         body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
         io {
@@ -161,6 +178,7 @@ class AccountActivity : Activity() {
                     is SignIn.Result.SignedIn -> io {
                         val saved = runCatching { tokens.signedIn(r.tokens) }.getOrDefault(false)
                         main.post {
+                            callbackInFlight = false
                             if (saved) {
                                 continueSignedIn()
                             } else if (alive) {
@@ -168,8 +186,14 @@ class AccountActivity : Activity() {
                             }
                         }
                     }
-                    is SignIn.Result.Refused -> if (alive) signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
-                    SignIn.Result.Unreachable -> if (alive) signedOut("Could not reach Conspect. Check the connection and try again.")
+                    is SignIn.Result.Refused -> {
+                        callbackInFlight = false
+                        if (alive) signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
+                    }
+                    SignIn.Result.Unreachable -> {
+                        callbackInFlight = false
+                        if (alive) signedOut("Could not reach Conspect. Check the connection and try again.")
+                    }
                 }
             }
         }
@@ -201,6 +225,7 @@ class AccountActivity : Activity() {
     private fun loadEngines() {
         body.removeAllViews(); header("Engines")
         body.addView(text("Loading…", 15f, MUTED))
+        val mine = screen
         io {
             tokens.publishCachedChainSnapshot()
             val (a, owner) = tokens.owned()
@@ -211,7 +236,7 @@ class AccountActivity : Activity() {
                 else -> runCatching { api.engines(a.value) }.getOrElse { it }
             }
             tokens.refreshChainSnapshot()
-            main.post { if (alive) showEngines(result, owner) }
+            main.post { if (alive && mine == screen) showEngines(result, owner) }
         }
     }
 
@@ -273,6 +298,7 @@ class AccountActivity : Activity() {
     private fun connect(e: EngineEntry, p: PublishObject, owner: String) {
         body.removeAllViews(); header(e.name)
         body.addView(text("Connecting…", 15f, MUTED))
+        val mine = screen
         io {
             val publish = runCatching {
                 val id = InstallationId.get(File(noBackupFilesDir, "installation-id"))
@@ -281,7 +307,7 @@ class AccountActivity : Activity() {
             }.getOrNull()
             val (outcome, person) = runCatching { publish?.open() }.getOrNull() ?: (RenewOutcome.BACKEND_UNREACHABLE to null)
             main.post {
-                if (!alive) return@post
+                if (!alive || mine != screen) return@post
                 if (publish != null && publish.canEnterLive(outcome, person)) {
                     LiveConnection.current = publish
                     startActivity(Intent(this, LiveActivity::class.java)
@@ -308,11 +334,12 @@ class AccountActivity : Activity() {
         // A refresh can hold the shared account lock during HTTP. Never wait for it on the UI thread.
         body.removeAllViews()
         val account = tokens
+        val mine = screen
         accountLifecycle.execute {
             val cleared = runCatching { account.signOut() }.getOrDefault(false)
             main.post {
                 LiveConnection.current = null
-                if (isFinishing || isDestroyed) return@post
+                if (!alive || mine != screen) return@post
                 if (cleared) signedOut(null) else retrySignOut()
             }
         }
