@@ -809,10 +809,24 @@ class CliContract(Repo):
         head = self.remote_head()
         args = ("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER, "--package", PKG,
                 "--tag", "android/v0.1.1", "--sha256", "b" * 64, "--signer-sha256", ":".join(["AB"] * 32),
-                "--tracks", "qa", "--tv-same-code", "shared-track")
+                "--tracks", "qa,tv:qa", "--tv-same-code", "accepted")
         for extra, message in ((["--console-state", " "], "observed Console state"),
                                (["--console-state", "active", "--unsigned-sha256", "bad"], "unsigned sha256")):
             rc, _, err = self.main(*args, *extra)
+            self.assertEqual(rc, pr.EXIT_REFUSED, err)
+            self.assertIn(message, err)
+            self.assertEqual(self.remote_head(), head)
+
+    def test_seed_ledger_refuses_phone_only_shared_track_and_wrong_package(self):
+        head = self.remote_head()
+        for pkg, tracks, evidence, message in (
+            (PKG, "qa", "shared-track", "shared-track bootstrap"),
+            ("studio.conspect.other", "qa,tv:qa", "accepted", "bootstrap package"),
+        ):
+            rc, _, err = self.main("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER,
+                                   "--package", pkg, "--tag", "android/v0.1.1", "--sha256", "b" * 64,
+                                   "--signer-sha256", ":".join(["AB"] * 32), "--tracks", tracks,
+                                   "--console-state", "active", "--tv-same-code", evidence)
             self.assertEqual(rc, pr.EXIT_REFUSED, err)
             self.assertIn(message, err)
             self.assertEqual(self.remote_head(), head)

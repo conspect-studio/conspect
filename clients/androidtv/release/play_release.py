@@ -928,10 +928,14 @@ def main(argv: list[str] | None = None) -> int:
                 if evidence is not None:
                     evidence.close()
         elif args.cmd == "seed-ledger":
+            if args.package != EXPECTED_PACKAGE:
+                raise Refused(f"bootstrap package must be {EXPECTED_PACKAGE}")
             tracks = args.tracks.split(",")
             if len(set(tracks)) != len(tracks) or not set(tracks) <= ALLOWED_TRACKS:
                 raise Refused("bootstrap tracks must be unique internal tracks")
-            if args.tv_same_code == "accepted" and set(tracks) != ALLOWED_TRACKS:
+            if args.tv_same_code != "accepted":
+                raise Refused("shared-track bootstrap is not supported for this app's separate internal tracks")
+            if set(tracks) != ALLOWED_TRACKS:
                 raise Refused("separate TV acceptance requires both tracks: qa,tv:qa")
             if not args.console_state.strip():
                 raise Refused("bootstrap requires the observed Console state")
