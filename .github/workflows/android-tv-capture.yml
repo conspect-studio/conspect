@@ -334,9 +334,20 @@ jobs:
         env:
           MOQ_BG_NET_LOSS_S: ${{ contains(github.event.pull_request.labels.*.name, 'android-moq-long-offline') && '600' || '120' }}
         run: |
+          app_commit=$(git rev-parse HEAD)
+          probe_commit=$(git -C "$GITHUB_WORKSPACE/probe-src" rev-parse HEAD)
+          test "$app_commit" = "$HEAD_SHA"
+          test "$probe_commit" = "$PROBE_SHA"
           receiver=()
-          if [ -n "$RECEIVER_SHA" ]; then receiver=("$GITHUB_WORKSPACE/receiver-src/target/release/examples/moq_ingest_receiver"); fi
+          receiver_commit=
+          if [ -n "$RECEIVER_SHA" ]; then
+            receiver_commit=$(git -C "$GITHUB_WORKSPACE/receiver-src" rev-parse HEAD)
+            test "$receiver_commit" = "$RECEIVER_SHA"
+            receiver=("$GITHUB_WORKSPACE/receiver-src/target/release/examples/moq_ingest_receiver")
+          fi
           python3 scripts/ci_moq_probe.py "$GITHUB_WORKSPACE/probe-src/target/release/examples/moq_interop" "$RUNNER_TEMP/android-moq-probe" "${receiver[@]}"
+          printf 'android=%s\nprobe=%s\nreceiver=%s\n' "$app_commit" "$probe_commit" "$receiver_commit" \
+            > "$RUNNER_TEMP/android-moq-probe/evidence/source-revisions.txt"
       - name: upload evidence
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
