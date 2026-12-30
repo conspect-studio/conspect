@@ -315,17 +315,14 @@ class AccountActivity : Activity() {
             }.getOrNull()
             val (outcome, person) = runCatching { publish?.open() }.getOrNull() ?: (RenewOutcome.BACKEND_UNREACHABLE to null)
             main.post {
-                LiveConnection.endConnect(e.engineId, p.id)
-                if (publish?.openResultUnknown == true) LiveConnection.discardSuperseded(e.engineId, p.id)
-                if (!alive || mine != screen) {
-                    if (publish != null && publish.canEnterLive(outcome, person)) {
-                        LiveConnection.discardSuperseded(e.engineId, p.id)
-                        io { publish.discardUnclaimed() }
-                    }
+                val opened = publish?.takeIf { it.canEnterLive(outcome, person) }
+                val screenCurrent = alive && mine == screen
+                LiveConnection.endConnect(e.engineId, p.id, opened, publish?.openResultUnknown == true, screenCurrent)
+                if (!screenCurrent) {
+                    if (opened != null) io { opened.discardUnclaimed() }
                     return@post
                 }
-                if (publish != null && publish.canEnterLive(outcome, person)) {
-                    LiveConnection.current = publish
+                if (opened != null) {
                     startActivity(Intent(this, LiveActivity::class.java)
                         .putExtra(LiveActivity.EXTRA_ENGINE, e.engineId)
                         .putExtra(LiveActivity.EXTRA_OBJECT, p.id)

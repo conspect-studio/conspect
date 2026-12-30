@@ -13,17 +13,43 @@ import studio.conspect.cast.tv.live.session.EngineResponse
 import studio.conspect.cast.tv.live.session.RenewOutcome
 
 class StartFactorySelectionTest {
-    @Test fun onlyAReplacementSessionInvalidatesTheEarlierSelectionForThatSource() {
+    @Test fun connectHandoffReleasesTheSourceEvenWhenTheScreenHasGone() {
         val previous = LiveConnection.current
+        val previousIntent = LiveService.activeIntent
         try {
+            LiveService.activeIntent = null
             val a = connected("engine-a", "cam-1")
+            val replacement = connected("engine-a", "cam-1")
             LiveConnection.current = a
-            LiveConnection.discardSuperseded("engine-b", "cam-1")
-            LiveConnection.discardSuperseded("engine-a", "cam-2")
-            assertSame(a, LiveConnection.current)
-            LiveConnection.discardSuperseded("engine-a", "cam-1")
+            for ((engine, source) in listOf("engine-b" to "cam-1", "engine-a" to "cam-2")) {
+                assertTrue(LiveConnection.beginConnect(engine, source))
+                LiveConnection.endConnect(engine, source, null, unknown = true, screenCurrent = false)
+                assertFalse(LiveConnection.isConnecting(engine, source))
+                assertSame(a, LiveConnection.current)
+            }
+            for (visible in listOf(false, true)) {
+                LiveConnection.current = a
+                assertTrue(LiveConnection.beginConnect("engine-a", "cam-1"))
+                LiveConnection.endConnect("engine-a", "cam-1", null, unknown = false, screenCurrent = visible)
+                assertSame(a, LiveConnection.current)
+                assertTrue(LiveConnection.beginConnect("engine-a", "cam-1"))
+                LiveConnection.endConnect("engine-a", "cam-1", null, unknown = true, screenCurrent = visible)
+                assertTrue(LiveConnection.current == null)
+                assertFalse(LiveConnection.isConnecting("engine-a", "cam-1"))
+            }
+            LiveConnection.current = a
+            assertTrue(LiveConnection.beginConnect("engine-a", "cam-1"))
+            LiveConnection.endConnect("engine-a", "cam-1", replacement, unknown = false, screenCurrent = false)
             assertTrue(LiveConnection.current == null)
+            assertTrue(LiveConnection.beginConnect("engine-a", "cam-1"))
+            LiveConnection.endConnect("engine-a", "cam-1", replacement, unknown = false, screenCurrent = true)
+            assertSame(replacement, LiveConnection.current)
+            assertFalse(LiveConnection.isConnecting("engine-a", "cam-1"))
         } finally {
+            LiveConnection.endConnect("engine-a", "cam-1", null, unknown = false, screenCurrent = false)
+            LiveConnection.endConnect("engine-b", "cam-1", null, unknown = false, screenCurrent = false)
+            LiveConnection.endConnect("engine-a", "cam-2", null, unknown = false, screenCurrent = false)
+            LiveService.activeIntent = previousIntent
             LiveConnection.current = previous
         }
     }
@@ -39,12 +65,12 @@ class StartFactorySelectionTest {
             assertFalse(LiveConnection.beginConnect("engine-a", "cam-1"))
             assertFalse(LiveConnection.installForStart("engine-a", "cam-1"))
             assertTrue(LiveConnection.installForStart("engine-b", "cam-1"))
-            LiveConnection.endConnect("engine-a", "cam-1")
+            LiveConnection.endConnect("engine-a", "cam-1", null, unknown = false, screenCurrent = true)
             assertTrue(LiveConnection.installForStart("engine-a", "cam-1"))
             LiveService.activeIntent = LiveIntent("engine-a", "cam-1", true, false, true, false, 42L, sending = false)
             assertFalse(LiveConnection.beginConnect("engine-a", "cam-1"))
         } finally {
-            LiveConnection.endConnect("engine-a", "cam-1")
+            LiveConnection.endConnect("engine-a", "cam-1", null, unknown = false, screenCurrent = false)
             LiveService.rigFactory = previousFactory
             LiveService.activeBroadcast = previousBroadcast
             LiveService.activeIntent = previousIntent

@@ -157,7 +157,7 @@ internal object LiveConnection {
     fun isConnecting(engineId: String, objectId: String): Boolean = (engineId to objectId) in connecting
 
     /** Redemption may displace the old session even if the screen closed or the reply was lost. */
-    fun discardSuperseded(engineId: String, objectId: String) {
+    private fun discardSuperseded(engineId: String, objectId: String) {
         val old = current ?: return
         if (old.engine.engineId == engineId && old.publish.id == objectId) discardForStart(old)
     }
@@ -165,8 +165,11 @@ internal object LiveConnection {
     fun beginConnect(engineId: String, objectId: String): Boolean =
         !isRunningSource(engineId, objectId) && connecting.add(engineId to objectId)
 
-    fun endConnect(engineId: String, objectId: String) {
+    /** Complete the main-thread handoff even if the account screen has gone. The caller closes any unused session. */
+    fun endConnect(engineId: String, objectId: String, opened: ConnectedPublish?, unknown: Boolean, screenCurrent: Boolean) {
         connecting.remove(engineId to objectId)
+        if (opened != null && screenCurrent) current = opened
+        else if (opened != null || unknown) discardSuperseded(engineId, objectId)
     }
 
     /** Opening another session for this exact source would take over the running rig, even before Go live. */
