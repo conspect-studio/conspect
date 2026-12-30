@@ -154,7 +154,7 @@
     <string name="live_alert_other_device_text">Conspect keeps trying. It sends when the other device stops.</string>
     <string name="live_alert_held_text">Nothing is sent until this changes. Stop ends the broadcast.</string>
     <string name="live_alert_held_recording_text">Nothing is sent until this changes. Still recording. Stop ends the broadcast.</string>
-    <string name="live_alert_open_to_go_live">Go live is one tap again.</string>
+    <string name="live_alert_open_to_go_live">Check your studio connection before you go live again.</string>
     <string name="live_alert_storage_full">Recording stopped: storage full · live continues</string>
     <string name="live_alert_iso_stalled">Recording is not saving · live continues</string>
     <string name="live_alert_iso_stalled_text">Nothing new reached storage for 3 seconds. Check the phone\'s free space.</string>

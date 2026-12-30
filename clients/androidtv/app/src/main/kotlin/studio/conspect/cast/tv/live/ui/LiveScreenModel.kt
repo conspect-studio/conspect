@@ -9,7 +9,7 @@ import studio.conspect.cast.tv.live.service.CheckState
  * - Only "Sending" is a filled chip. Connecting, Not live and Not sending are outlined.
  * - MIC MUTED and MIC IN CALL use the same amber pill; the picture is still sent.
  * - Stop live and Stop ISO are two separate hold-to-stop slots with different glyphs.
- * - Ended by the operator or taken over: the reason is shown and Go live is one tap again.
+ * - Ended by the operator or taken over: show the reason without promising a restart.
  */
 internal enum class ChipStyle { FILLED, OUTLINED, WARNING }
 
@@ -191,8 +191,8 @@ internal object LiveScreenModel {
         val n = toCheck(f.readiness)
         val readiness = if (f.phase == LivePhase.IDLE && n > 0) "$n to check" else null
         val banner = when {
-            f.phase == LivePhase.IDLE && f.ended == EndReason.OPERATOR -> "Live ended: the studio ended your session. Go live is one tap again."
-            f.phase == LivePhase.IDLE && f.ended == EndReason.TAKEN_OVER -> "Live ended: another device took over this source. Go live is one tap again."
+            f.phase == LivePhase.IDLE && f.ended == EndReason.OPERATOR -> "Live ended: the studio ended your session."
+            f.phase == LivePhase.IDLE && f.ended == EndReason.TAKEN_OVER -> "Live ended: another device took over this source."
             f.phase == LivePhase.IDLE && f.ended == EndReason.BATTERY -> "Ended: battery"
             f.phase != LivePhase.IDLE && f.personHold != null -> studio.conspect.cast.tv.live.session.PersonWords.line(f.personHold, f.isoWanted)
             f.phase != LivePhase.IDLE && f.otherDevice -> studio.conspect.cast.tv.live.session.PersonWords.OTHER_DEVICE

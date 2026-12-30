@@ -20,7 +20,7 @@ It is engineering justification, not policy or legal text.
 | Encoder, camera or audio error | Only that part restarts, at once and then with backoff, for as long as live runs. |
 | Network loss, engine restart, refused sign-in refresh | Retried for ever. A refused refresh is only a "Sign in again" notice. |
 | Process killed by the system | "Broadcast interrupted · open Conspect". The alert opens the live screen and does not start a broadcast, regardless of elapsed time. The connection is not restored from disk. Reconnect to the studio and select **Go live** to broadcast again. |
-| Named person codes (taken over, operator ended, member removed, right to send removed, engine unlinked, stopped elsewhere, organisation or account ended) | Sending stops and the reason is shown. Go live is again one tap. |
+| Named person codes (taken over, operator ended, member removed, right to send removed, engine unlinked, stopped elsewhere, organisation or account ended) | Sending pauses and the app shows the reason. If ISO recording is active, it continues. A new broadcast depends on studio access and a valid session. |
 
 ## Structure
 
