@@ -393,6 +393,10 @@ if __name__ == '__main__':
 
 
 class LiveScreensTest(unittest.TestCase):
+    def test_recording_capture_error_fails_the_screens_leg(self):
+        self.assertEqual(['live-recording-sending: screenshot unavailable'],
+                         mp.screens_failed({'live-recording-sending': {'state': 'OK', 'error': 'RuntimeError'}}))
+
     def test_skipped_without_receiver(self):
         self.assertIn('skipped', mp.live_screens(None, 'fp', None, Path('/nonexistent')))
 
@@ -423,7 +427,8 @@ class LiveScreensTest(unittest.TestCase):
                           'live-tablet-landscape', 'live-font-2-landscape', 'live-interrupted', 'live-recording-sending', 'live', 'source', 'fatal', 'missing_acks', 'real_source',
                           'failed-start-outcome', 'live-switch'}, set(r))
         self.assertEqual([], r['fatal'])
-        self.assertIn('skipped', r['live-recording-sending'])
+        self.assertEqual('RuntimeError', r['live-recording-sending']['error'])
+        self.assertTrue(any('start' in a and ('--es', 'iso', '1') == a[-3:] for a in calls))
         # Every changed setting is put back.
         flat = [' '.join(map(str, a)) for a in calls]
         for undo in ('svc wifi enable', 'wm size reset', 'font_scale 1.0', 'user_rotation 0', 'pm grant'):

@@ -205,6 +205,8 @@ class LiveServiceBackgroundTest {
         val ctx = instrumentation.targetContext
         val playBase = "https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/"
         val playLeases = RefillPlayLeases(java.io.File(ctx.filesDir, "moq-refill.txt"), playBase)
+        val clipStore = java.io.File(ctx.noBackupFilesDir, "iso-clips")
+        val priorTakes = clipStore.listFiles().orEmpty().map { it.name }.toSet()
         // The return plays the probe, which has its own certificate (run 51862616491: pinned to the receiver's only,
         // the return never connected and played nothing).
         val playTls = MoqTls(listOf(checkNotNull(args.getString("moqPlayFingerprint")) { "moqPlayFingerprint" }))
@@ -253,7 +255,8 @@ class LiveServiceBackgroundTest {
         LiveService.rigFactory = null
         // The take, for the host to pull (no_backup/iso-clips/<id>/<status>): the newest complete one.
         // Only a published take counts (mic-complete.mp4); an incomplete one reports its name for the evidence.
-        val takes = java.io.File(ctx.noBackupFilesDir, "iso-clips").listFiles().orEmpty().flatMap { d -> d.listFiles().orEmpty().toList() }
+        val takes = clipStore.listFiles().orEmpty().filterNot { it.name in priorTakes }
+            .flatMap { d -> d.listFiles().orEmpty().toList() }
         val clip = takes.filter { it.name.endsWith("-complete.mp4") }.maxByOrNull { it.lastModified() }
         report("moq_combined_iso", clip?.let { "path=no_backup/iso-clips/${it.parentFile?.name}/${it.name},bytes=${it.length()}" }
             ?: "none:${takes.joinToString("+") { it.name }}")

@@ -1538,8 +1538,8 @@ def sent_video(log: str) -> int:
 def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> dict:
     """Screenshots of the live screen (`adb screencap`, nothing rendered) in the states of boards r4-04/r4-05, with the
     emulated camera's moving scene: preview, camera off, connecting, after a failed start, sending, muted,
-    reconnecting, landscape, tablet, font scale 2.0, interrupted (the shade alert). Recording + sending is reported
-    as skipped (no ISO in the live rig yet). Per shot the file and size, or why it was not taken. Evidence only."""
+    reconnecting, landscape, tablet, font scale 2.0, interrupted (the shade alert), and recording while sending.
+    Per shot the file and size, or why it was not taken. Evidence only."""
     if receiver is None:
         return {'skipped': 'needs the real receiver (the lab publishes through engine leases)'}
     out.mkdir(parents=True, exist_ok=True)
@@ -1636,9 +1636,9 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         sleep(wait)
         launched['pid'] = (sh('pidof', es.APP_ID).strip().split() or [None])[0]
 
-    def start(base, real):
+    def start(base, real, *extra):
         op('start', '--es', 'receiver', base, '--es', 'source', RECEIVER_SOURCE, '--es', 'token', receiver.token,
-           '--es', 'pin', fingerprint, '--es', 'real', real)
+           '--es', 'pin', fingerprint, '--es', 'real', real, *extra)
 
     def stop():
         op('stop')
@@ -1812,10 +1812,20 @@ def live_screens(device, fingerprint, receiver, out: Path, sleep=time.sleep) -> 
         launched['pid'] = None
         sh('cmd', 'statusbar', 'collapse')
     step('live-interrupted', interrupted)
-    # Recording and sending: NOT captured. The live rig does not record an ISO yet (#1070 priority 3); a REC chip
-    # here would claim a recording that does not exist.
-    shots['live-recording-sending'] = dict(skipped='the live rig records no ISO yet')
-    stop()
+    def recording_sending():
+        sh('am', 'force-stop', es.APP_ID)
+        try:
+            start(receiver.base(), '1', '--es', 'iso', '1')
+            screen()
+            want = dict(chip='^Sending', rec=r'^REC\s+\d')
+            for _ in range(LIVE_WAIT_S // 2):
+                if not says_mismatch(screen_says(device), want):
+                    break
+                sleep(2)
+            shot('live-recording-sending', says=want)
+        finally:
+            stop()
+    step('live-recording-sending', recording_sending)
     shots['fatal'] = leg_logcat(device, 'screens', out.parent)
     return shots
 
@@ -3052,6 +3062,10 @@ def screens_failed(shots: dict) -> list[str]:
     """Pure: the screenshot states that fail the run (a crash, an ANR, another app on top, a restarted process)."""
     bad = [f"{n}: {'; '.join(v.get('why') or [])}" for n, v in shots.items()
            if isinstance(v, dict) and v.get('state') == 'FAILED']
+    recording = shots.get('live-recording-sending')
+    if isinstance(recording, dict) and recording.get('state') != 'FAILED' and (
+            recording.get('error') or not recording.get('file')):
+        bad.append('live-recording-sending: screenshot unavailable')
     if shots.get('error'):
         bad.append(f"screens leg raised {shots['error']}")
     if shots.get('fatal'):
