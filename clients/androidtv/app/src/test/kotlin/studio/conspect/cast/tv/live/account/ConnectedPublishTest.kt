@@ -49,6 +49,26 @@ class ConnectedPublishTest {
             publish(http(EngineResponse(410, null, "https://conspect.studio/problems/member-removed"))).renew())
     }
 
+    @Test fun connectUnauthorizedInvalidatesMatchingTokenAndRemainsRetryable() {
+        val rejected = mutableListOf<String>()
+        val p = ConnectedPublish(AccountApi(http(EngineResponse(401, null, null)), "https://api.example.net/v0"),
+            { ConnectedPublish.AccessResult.Token("acc.rejected") }, engine, engine.publishObjects[0], install,
+            onAccessRejected = rejected::add)
+        assertEquals(RenewOutcome.BACKEND_UNREACHABLE to null, p.renew())
+        assertEquals(listOf("acc.rejected"), rejected)
+    }
+
+    @Test fun personRefusalAndTransientResponseDoNotInvalidateAccessToken() {
+        val rejected = mutableListOf<String>()
+        val api = AccountApi(http(EngineResponse(410, null, "https://conspect.studio/problems/member-removed"),
+            EngineResponse(503, null, null)), "https://api.example.net/v0")
+        val p = ConnectedPublish(api, { ConnectedPublish.AccessResult.Token("acc.keep") }, engine,
+            engine.publishObjects[0], install, onAccessRejected = rejected::add)
+        assertEquals(RenewOutcome.OK to PersonReason.MEMBER_REMOVED, p.renew())
+        assertEquals(RenewOutcome.BACKEND_UNREACHABLE to null, p.renew())
+        assertTrue(rejected.isEmpty())
+    }
+
     @Test fun memberRemovalNeverOpensLiveEvenWithAnEarlierSession() {
         val refusal = EngineResponse(410, null, "https://conspect.studio/problems/member-removed")
         val p = publish(http(refusal, EngineResponse(201, grant, null), EngineResponse(201, session, null), refusal))

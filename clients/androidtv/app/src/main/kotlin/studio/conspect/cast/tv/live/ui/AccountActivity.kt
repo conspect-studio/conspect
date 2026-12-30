@@ -82,7 +82,9 @@ class AccountActivity : Activity() {
 
     private fun start() {
         accountLifecycle.execute {
+            tokens.publishCachedChainSnapshot()
             val result = tokens.startupAccess()
+            tokens.refreshChainSnapshot()
             main.post {
                 if (callbackAccepted || !alive) return@post
                 when (result) {
@@ -157,10 +159,12 @@ class AccountActivity : Activity() {
         body.removeAllViews(); header("Engines")
         body.addView(text("Loading…", 15f, MUTED))
         io {
+            tokens.publishCachedChainSnapshot()
             val result: Any = when (val a = tokens.get()) {
                 is ConnectedPublish.AccessResult.Token -> runCatching { api.engines(a.value) }.getOrElse { it }
                 else -> a
             }
+            tokens.refreshChainSnapshot()
             main.post { if (alive) showEngines(result) }
         }
     }
@@ -224,7 +228,7 @@ class AccountActivity : Activity() {
         body.removeAllViews(); header(e.name)
         body.addView(text("Connecting…", 15f, MUTED))
         val id = InstallationId.get(File(noBackupFilesDir, "installation-id"))
-        val publish = ConnectedPublish(api, { tokens.get() }, e, p, id)
+        val publish = ConnectedPublish(api, { tokens.get() }, e, p, id, onAccessRejected = tokens::rejectAccessToken)
         io {
             val (outcome, person) = runCatching { publish.open() }.getOrElse { RenewOutcome.BACKEND_UNREACHABLE to null }
             main.post {

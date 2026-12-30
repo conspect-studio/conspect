@@ -21,6 +21,7 @@ internal class ConnectedPublish(
     val publish: PublishObject,
     private val installationId: String,
     private val sessionHours: Int = 12,
+    private val onAccessRejected: (String) -> Unit = {},
 ) {
     /** The account's access token, or why there is none. */
     sealed class AccessResult {
@@ -65,7 +66,10 @@ internal class ConnectedPublish(
             val person = PersonReason.entries.firstOrNull { e.problem?.endsWith("/" + it.code) == true }
             when {
                 person != null -> RenewOutcome.OK to person
-                e.status == 401 -> RenewOutcome.REFRESH_REFUSED to null
+                e.status == 401 -> {
+                    onAccessRejected(token)
+                    RenewOutcome.BACKEND_UNREACHABLE to null
+                }
                 else -> RenewOutcome.BACKEND_UNREACHABLE to null
             }
         } catch (e: Exception) {

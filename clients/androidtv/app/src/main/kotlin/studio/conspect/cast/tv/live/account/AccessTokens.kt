@@ -31,6 +31,7 @@ internal class AccessTokens(
     private val revokeUrl: String = OAuthConfig.REVOKE,
 ) {
     @Volatile private var cached: Tokens? = null
+    @Volatile private var chainFirstAuthMs: Long? = null
     private val random = SecureRandom()
 
     /**
@@ -44,6 +45,7 @@ internal class AccessTokens(
         signOutIncomplete = false
         val old = cached?.refresh ?: store.loadRefresh()
         cached = t.withFirstAuth(t.firstAuthMs ?: nowMs()).withRefreshRetryId(null); unsaved = true; saveIfNeeded()
+        updateChainSnapshot()
         if (old != null && old != t.refresh && !unsaved) {
             runCatching { http.call("POST", revokeUrl, null, revokeForm(old), "application/x-www-form-urlencoded") }
         }
@@ -60,6 +62,7 @@ internal class AccessTokens(
     @Synchronized fun signOut(): Boolean {
         locallySignedOut = true
         cached = null
+        chainFirstAuthMs = null
         unsaved = false
         signOutIncomplete = true
         val cleared = store.clear()
@@ -68,11 +71,30 @@ internal class AccessTokens(
     }
 
     /** Days left before the server refuses this sign-in chain, for the in-app warning; null when signed out. */
-    @Synchronized fun chain(): ChainAge.Status? =
-        if (locallySignedOut) null else (cached?.firstAuthMs ?: store.loadFirstAuthMs())?.let { ChainAge.status(it, nowMs()) }
+    /** Non-blocking UI read; populated by lifecycle/account work and never consults disk here. */
+    fun chain(): ChainAge.Status? = chainFirstAuthMs?.let { ChainAge.status(it, nowMs()) }
+
+    /** Load first-auth metadata from storage away from UI callers. */
+    @Synchronized fun refreshChainSnapshot() { updateChainSnapshot() }
+
+    /** Publish the locally-known first-auth metadata before starting potentially slow account I/O. */
+    @Synchronized fun publishCachedChainSnapshot() {
+        chainFirstAuthMs = if (locallySignedOut) null else cached?.firstAuthMs
+    }
+
+    private fun updateChainSnapshot() {
+        chainFirstAuthMs = if (locallySignedOut) null else cached?.firstAuthMs ?: store.loadFirstAuthMs()
+    }
 
     /** Tests: a session whose store write already failed. */
     @Synchronized internal fun signedInWithoutStore(t: Tokens) { cached = t }
+
+    /** Invalidate a backend-rejected cached access token without disturbing a concurrent rotation/sign-in. */
+    @Synchronized fun rejectAccessToken(rejected: String) {
+        val current = cached
+        if (current?.access == rejected) cached = Tokens("", 0, current.refresh, current.subject,
+            current.firstAuthMs, current.refreshRetryId)
+    }
 
     /** A rotated refresh token not yet on disk. */
     private var unsaved = false
@@ -119,6 +141,7 @@ internal class AccessTokens(
         return if ((r.status == 400 || r.status == 401) && error == "invalid_grant") {
             cached = null
             store.clear()
+            chainFirstAuthMs = null
             ConnectedPublish.AccessResult.RefreshRefused
         } else ConnectedPublish.AccessResult.Unreachable
     }

@@ -238,6 +238,43 @@ class AccessTokensTest {
         assertEquals(ConnectedPublish.AccessResult.Token("fresh"), a.get())
     }
 
+    @Test fun rejectedCachedAccessIsInvalidatedWithoutClearingRefreshChainAndCannotEraseRotation() {
+        val st = store()
+        val a = AccessTokens(Http(ArrayDeque()), st, { 1L }, "https://a/t")
+        a.signedIn(Tokens("old-access", 900_000, "refresh", null))
+        a.rejectAccessToken("not-the-current-token")
+        assertEquals(ConnectedPublish.AccessResult.Token("old-access"), a.get())
+        a.rejectAccessToken("old-access")
+        assertEquals(ConnectedPublish.AccessResult.Unreachable, a.get())
+        assertEquals("refresh", st.loadRefresh())
+        a.signedIn(Tokens("new-access", 900_000, "new-refresh", null))
+        a.rejectAccessToken("old-access")
+        assertEquals(ConnectedPublish.AccessResult.Token("new-access"), a.get())
+        assertEquals("new-refresh", st.loadRefresh())
+    }
+
+    @Test fun chainSnapshotIsNonBlockingAndReflectsBackgroundLifecycleUpdates() {
+        val st = store()
+        var now = 1_000L + 26L * 86_400_000
+        st.save(Tokens("", 0, "refresh", null, 1_000L))
+        val a = AccessTokens(Http(ArrayDeque()), st, { now }, "https://a/t")
+        assertNull(a.chain())
+        a.publishCachedChainSnapshot()
+        assertNull(a.chain())
+        a.refreshChainSnapshot()
+        assertEquals(4L, a.chain()?.daysLeft)
+        now = 1_000L + 29L * 86_400_000
+        assertEquals(1L, a.chain()?.daysLeft)
+        assertTrue(a.chain()?.warn == true)
+        now = 1_000L + 30L * 86_400_000
+        assertEquals(0L, a.chain()?.daysLeft)
+        assertTrue(a.chain()?.nearForGoLive == true)
+        a.signedIn(Tokens("new", 900_000, "new-refresh", null, 1_000L))
+        assertEquals(0L, a.chain()?.daysLeft)
+        assertTrue(a.signOut())
+        assertNull(a.chain())
+    }
+
     @Test fun incompleteSignOutIsReportedAndCanBeRetried() {
         val root = Files.createTempDirectory("signout")
         val st = TokenStore(root.resolve("account.bin").toFile(), plain)
