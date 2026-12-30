@@ -886,8 +886,8 @@ class LiveActivity : Activity() {
                 render()
             } else { returnOn = !returnOn; render() }
             Slot.SWITCH -> switchCamera()
-            // Hold buttons act on the hold (or the accessible confirm); Going live is the tap already taken.
-            Slot.GOING_LIVE, Slot.STOP_LIVE, Slot.STOP_ISO -> {}
+            // Hold buttons act on the hold (or the accessible confirm).
+            Slot.STOP_LIVE, Slot.STOP_ISO -> {}
         }
     }
 

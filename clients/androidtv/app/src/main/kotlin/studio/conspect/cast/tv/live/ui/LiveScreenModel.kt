@@ -84,7 +84,7 @@ internal data class InfoRow(val micLabel: String, val micIcon: Icon, val meterDi
 
 internal data class Chip(val text: String, val style: ChipStyle, val pill: String? = null, val icon: Icon? = null)
 
-internal enum class Slot { RECORD_ISO, STOP_ISO, MIC, GO_LIVE, GOING_LIVE, STOP_LIVE, RETURN, SWITCH }
+internal enum class Slot { RECORD_ISO, STOP_ISO, MIC, GO_LIVE, STOP_LIVE, RETURN, SWITCH }
 
 internal data class Button(val slot: Slot, val label: String, val enabled: Boolean = true, val hold: Boolean = false,
     val amber: Boolean = false, val icon: Icon? = null, val active: Boolean = false, val primary: Boolean = false)
@@ -216,8 +216,7 @@ internal object LiveScreenModel {
             when (f.phase) {
                 LivePhase.IDLE -> Button(Slot.GO_LIVE, if (f.isoWanted) "Stop ISO to go live" else "Go live",
                     enabled = canSend && !f.isoWanted, icon = Icon.ARROW_UP, primary = true)
-                // The tap was taken: a second tap does nothing; Cancel lives in the banner.
-                LivePhase.CONNECTING -> Button(Slot.GOING_LIVE, "Going live", enabled = false, icon = Icon.SPINNER, primary = true)
+                // Capture can already be active during Connecting. Keep Stop available before the first send.
                 else -> Button(Slot.STOP_LIVE, "Hold to stop live", hold = true, icon = Icon.STOP, primary = true)
             },
             // Lead (run 51904479070): "Return off" while live hid that this broadcast has no return at all.

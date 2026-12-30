@@ -23,12 +23,17 @@ class LiveScreenModelTest {
         assertNull(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING)).readinessChip)
     }
 
-    @Test fun onlySendingIsFilledAndConnectingTakesTheTap() {
+    @Test fun onlySendingIsFilledAndEveryRunningPhaseCanStop() {
         assertEquals(ChipStyle.FILLED, LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING)).chip.style)
         for (p in listOf(LivePhase.IDLE, LivePhase.CONNECTING, LivePhase.NOT_SENDING))
             assertNotEquals(p.name, ChipStyle.FILLED, LiveScreenModel.screen(idle.copy(phase = p)).chip.style)
         assertFalse(LiveScreenModel.screen(idle.copy(phase = LivePhase.NOT_SENDING)).chip.text.lowercase().replace("not sending", "").contains("sending"))
-        assertFalse(slot(LiveScreenModel.screen(idle.copy(phase = LivePhase.CONNECTING)), Slot.GOING_LIVE).enabled)
+        for (p in listOf(LivePhase.CONNECTING, LivePhase.SENDING, LivePhase.NOT_SENDING)) {
+            val screen = LiveScreenModel.screen(idle.copy(phase = p))
+            val stop = slot(screen, Slot.STOP_LIVE)
+            assertTrue(p.name, stop.enabled && stop.hold && stop.primary)
+            assertFalse(p.name, screen.buttons.any { it.slot == Slot.GO_LIVE })
+        }
     }
 
     @Test fun mutedAndInCallShareTheAmberPillAndThePictureStillGoes() {
