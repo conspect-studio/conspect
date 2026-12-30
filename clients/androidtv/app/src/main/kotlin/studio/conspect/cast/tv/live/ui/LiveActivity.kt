@@ -95,11 +95,10 @@ class LiveActivity : Activity() {
     private var resumed = false
     private var wantIso = false
     private var wantMic = true
-    private val selectedSource get() = studio.conspect.cast.tv.live.service.LiveConnection.current?.takeIf {
-        it.engine.engineId == intent.getStringExtra(EXTRA_ENGINE) && it.publish.id == intent.getStringExtra(EXTRA_OBJECT)
-    }?.publish
-    private val wantCamera get() = selectedSource?.camera != false
-    private val useMic get() = wantMic && selectedSource?.mic != false
+    // Track limits belong to this screen, not to the lifetime of its publish session.
+    private var wantCamera = true
+    private var micAvailable = true
+    private val useMic get() = wantMic && micAvailable
     private val interruptionPreview get() = intent.getBooleanExtra(EXTRA_INTERRUPTED, false)
     private var returnOn = true
     private var ended: EndReason? = null
@@ -225,6 +224,11 @@ class LiveActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        val selectedSource = studio.conspect.cast.tv.live.service.LiveConnection.current?.takeIf {
+            it.engine.engineId == intent.getStringExtra(EXTRA_ENGINE) && it.publish.id == intent.getStringExtra(EXTRA_OBJECT)
+        }?.publish
+        wantCamera = selectedSource?.camera ?: state?.getBoolean("sourceCamera", true) ?: true
+        micAvailable = selectedSource?.mic ?: state?.getBoolean("sourceMic", true) ?: true
         wantIso = state?.getBoolean("iso") ?: false
         wantMic = state?.getBoolean("mic") ?: true
         returnOn = state?.getBoolean("return") ?: true
@@ -242,6 +246,8 @@ class LiveActivity : Activity() {
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
         out.putBoolean("iso", wantIso); out.putBoolean("mic", wantMic); out.putBoolean("return", returnOn)
+        out.putBoolean("sourceCamera", wantCamera)
+        out.putBoolean("sourceMic", micAvailable)
     }
 
     override fun onStart() {
@@ -568,7 +574,7 @@ class LiveActivity : Activity() {
             else -> previewCamera.problem
         }
         return ScreenFacts(phase, camera = r?.intent?.camera ?: wantCamera, micWanted = r?.intent?.mic ?: useMic,
-            micAvailable = r?.intent?.mic ?: (selectedSource?.mic != false),
+            micAvailable = r?.intent?.mic ?: micAvailable,
             // REC only while the rig's file is really being written (a take that could not start shows no timer).
             muted = c?.muted == true, inCall = c?.inCall == true, iso = r?.iso == true && rig?.isoRecording == true,
             isoWanted = r?.iso == true,
