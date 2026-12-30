@@ -54,13 +54,15 @@ git() {
   esac
 }
 python3() {
+  test "$#" -eq 4 && test "$4" = "$GITHUB_WORKSPACE/receiver-src/target/release/examples/moq_ingest_receiver" || return 8
   touch "$RUNNER_TEMP/probe-called"
   if [ "$FAIL_PROBE" = 1 ]; then return 9; fi
   mkdir -p "$RUNNER_TEMP/android-moq-probe/evidence"
 }
 '''
         for revision, fail, expected, seconds in (
-            ("wrong", "0", 1, "120"), ("receiver", "1", 9, "120"), ("", "0", 0, "600"),
+            ("wrong", "0", 1, "120"), ("", "0", 1, "120"),
+            ("receiver", "1", 9, "120"), ("receiver", "0", 0, "600"),
         ):
             with self.subTest(revision=revision, fail=fail, seconds=seconds), tempfile.TemporaryDirectory() as d:
                 run = subprocess.run(

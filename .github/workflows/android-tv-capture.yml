@@ -342,13 +342,10 @@ jobs:
           probe_commit=$(git -C "$GITHUB_WORKSPACE/probe-src" rev-parse HEAD)
           test "$app_commit" = "$HEAD_SHA" || { echo '::error::Android checkout does not match HEAD_SHA'; exit 1; }
           test "$probe_commit" = "$PROBE_SHA" || { echo '::error::Probe checkout does not match PROBE_SHA'; exit 1; }
-          receiver=()
-          receiver_commit=
-          if [ -n "$RECEIVER_SHA" ]; then
-            receiver_commit=$(git -C "$GITHUB_WORKSPACE/receiver-src" rev-parse HEAD)
-            test "$receiver_commit" = "$RECEIVER_SHA" || { echo '::error::Receiver checkout does not match RECEIVER_SHA'; exit 1; }
-            receiver=("$GITHUB_WORKSPACE/receiver-src/target/release/examples/moq_ingest_receiver")
-          fi
+           test -n "$RECEIVER_SHA" || { echo '::error::MoQ qualification requires a receiver pin'; exit 1; }
+           receiver_commit=$(git -C "$GITHUB_WORKSPACE/receiver-src" rev-parse HEAD)
+           test "$receiver_commit" = "$RECEIVER_SHA" || { echo '::error::Receiver checkout does not match RECEIVER_SHA'; exit 1; }
+           receiver="$GITHUB_WORKSPACE/receiver-src/target/release/examples/moq_ingest_receiver"
           out="$RUNNER_TEMP/android-moq-probe"
           patch_path=clients/androidtv/scripts/patches/moq-interop-refill.patch
           patch_digest=$(sha256sum < "$GITHUB_WORKSPACE/$patch_path")
@@ -356,7 +353,7 @@ jobs:
            printf 'android=%s\nprobe=%s\nreceiver=%s\nprobe_patch=%s\nprobe_patch_sha256=%s\nnetwork_loss_seconds=%s\n' \
              "$app_commit" "$probe_commit" "$receiver_commit" "$patch_path" "${patch_digest%% *}" "$MOQ_BG_NET_LOSS_S" \
             > "$out/logs/source-revisions.txt"
-          python3 scripts/ci_moq_probe.py "$GITHUB_WORKSPACE/probe-src/target/release/examples/moq_interop" "$out" "${receiver[@]}"
+           python3 scripts/ci_moq_probe.py "$GITHUB_WORKSPACE/probe-src/target/release/examples/moq_interop" "$out" "$receiver"
           cp "$out/logs/source-revisions.txt" "$out/evidence/source-revisions.txt"
       - name: upload evidence
         if: success()
