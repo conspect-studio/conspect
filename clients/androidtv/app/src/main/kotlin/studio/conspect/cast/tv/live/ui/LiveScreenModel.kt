@@ -70,6 +70,8 @@ internal data class ScreenFacts(
     val lowLight: String? = null,
     /** A terminal failed ISO start, distinct from camera or live-publish failures. */
     val isoProblem: String? = null,
+    /** The running service still owns an ISO take, including while opening, retrying, or stalled. */
+    val isoWanted: Boolean = iso,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -185,10 +187,10 @@ internal object LiveScreenModel {
             f.phase == LivePhase.IDLE && f.ended == EndReason.OPERATOR -> "Live ended: the studio ended your session. Go live is one tap again."
             f.phase == LivePhase.IDLE && f.ended == EndReason.TAKEN_OVER -> "Live ended: another device took over this source. Go live is one tap again."
             f.phase == LivePhase.IDLE && f.ended == EndReason.BATTERY -> "Ended: battery"
-            f.phase != LivePhase.IDLE && f.personHold != null -> studio.conspect.cast.tv.live.session.PersonWords.line(f.personHold, f.iso)
+            f.phase != LivePhase.IDLE && f.personHold != null -> studio.conspect.cast.tv.live.session.PersonWords.line(f.personHold, f.isoWanted)
             f.phase != LivePhase.IDLE && f.otherDevice -> studio.conspect.cast.tv.live.session.PersonWords.OTHER_DEVICE
             f.phase != LivePhase.IDLE && f.refusal != null -> f.refusal
-            f.phase != LivePhase.IDLE && !f.iso && f.isoProblem != null -> f.isoProblem
+            f.isoWanted && !f.iso -> f.isoProblem ?: "ISO opening, retrying or stalled"
             cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
             f.phase != LivePhase.IDLE && f.switchNotice != null -> f.switchNotice
             f.phase != LivePhase.IDLE && f.batteryWarning != null -> f.batteryWarning
@@ -202,12 +204,17 @@ internal object LiveScreenModel {
         val canSend = cameraOk || f.micWanted
         val micOff = !f.micWanted || f.muted || f.inCall
         val buttons = listOf(
-            if (f.iso) Button(Slot.STOP_ISO, "Hold to stop ISO", hold = true, icon = Icon.STOP)
-            else Button(Slot.RECORD_ISO, if (cameraOk) "Record ISO" else "ISO needs the camera", enabled = cameraOk, icon = Icon.RECORD),
+            if (f.isoWanted) Button(Slot.STOP_ISO, "Hold to stop ISO", hold = true, icon = Icon.STOP)
+            else Button(Slot.RECORD_ISO, when {
+                live -> "ISO unavailable while live"
+                cameraOk -> "Record ISO"
+                else -> "ISO needs the camera"
+            }, enabled = !live && cameraOk, icon = Icon.RECORD),
             Button(Slot.MIC, when { !f.micWanted -> "Mic off"; f.inCall -> "Mic in call"; f.muted -> "Mic muted"; else -> "Mic on" },
                 enabled = !f.inCall, amber = f.muted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
             when (f.phase) {
-                LivePhase.IDLE -> Button(Slot.GO_LIVE, "Go live", enabled = canSend, icon = Icon.ARROW_UP, primary = true)
+                LivePhase.IDLE -> Button(Slot.GO_LIVE, if (f.isoWanted) "Stop ISO to go live" else "Go live",
+                    enabled = canSend && !f.isoWanted, icon = Icon.ARROW_UP, primary = true)
                 // The tap was taken: a second tap does nothing; Cancel lives in the banner.
                 LivePhase.CONNECTING -> Button(Slot.GOING_LIVE, "Going live", enabled = false, icon = Icon.SPINNER, primary = true)
                 else -> Button(Slot.STOP_LIVE, "Hold to stop live", hold = true, icon = Icon.STOP, primary = true)

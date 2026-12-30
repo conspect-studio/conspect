@@ -101,6 +101,36 @@ class LiveScreenModelTest {
         assertEquals(2, l - i) // two slots apart (board r4-05)
     }
 
+    @Test fun liveIsoControlCannotOfferUnsupportedStartIsoAction() {
+        val healthy = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, isoWanted = false))
+        val isoButton = slot(healthy, Slot.RECORD_ISO)
+        assertFalse(isoButton.enabled)
+        assertEquals("ISO unavailable while live", isoButton.label)
+        assertTrue(slot(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, isoWanted = true)), Slot.STOP_ISO).hold)
+    }
+
+    @Test fun heldIsoControlSurvivesOpeningStallAndRetryUntilOwnershipEnds() {
+        val opening = LiveScreenModel.screen(idle.copy(phase = LivePhase.CONNECTING, isoWanted = true))
+        val stalled = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, isoWanted = true,
+            iso = false, isoProblem = "The ISO is not writing to storage"))
+        val retry = LiveScreenModel.screen(idle.copy(phase = LivePhase.NOT_SENDING, isoWanted = true, iso = false))
+        for (screen in listOf(opening, stalled, retry)) {
+            val stop = slot(screen, Slot.STOP_ISO)
+            assertTrue(stop.hold)
+            assertEquals("Hold to stop ISO", stop.label)
+        }
+        assertEquals("ISO opening, retrying or stalled", opening.banner)
+        assertEquals("The ISO is not writing to storage", stalled.banner)
+    }
+
+    @Test fun isoOnlyIdleSessionExplainsWhyGoLiveIsDisabled() {
+        val screen = LiveScreenModel.screen(idle.copy(isoWanted = true))
+        val go = slot(screen, Slot.GO_LIVE)
+        assertFalse(go.enabled)
+        assertEquals("Stop ISO to go live", go.label)
+        assertTrue(slot(screen, Slot.STOP_ISO).hold)
+    }
+
     @Test fun endedByOthersShowsTheReasonWithTheSameOneTapGoLive() {
         for (r in EndReason.entries) {
             val s = LiveScreenModel.screen(idle.copy(ended = r))

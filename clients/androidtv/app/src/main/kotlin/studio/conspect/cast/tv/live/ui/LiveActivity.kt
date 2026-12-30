@@ -517,7 +517,8 @@ class LiveActivity : Activity() {
         }
         return ScreenFacts(phase, camera = r?.intent?.camera ?: true, micWanted = r?.intent?.mic ?: wantMic,
             // REC only while the rig's file is really being written (a take that could not start shows no timer).
-            muted = c?.muted == true, inCall = c?.inCall == true, iso = (r?.iso ?: false) && (rig?.isoRecording ?: true),
+            muted = c?.muted == true, inCall = c?.inCall == true, iso = r?.iso == true && rig?.isoRecording == true,
+            isoWanted = r?.iso == true,
             returnOn = r?.intent?.returnOn ?: returnOn, readiness = rows, ended = if (r == null) ended else null,
             fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
             sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown",
@@ -530,7 +531,7 @@ class LiveActivity : Activity() {
             lowLight = if (r != null) rig?.lowLight else null,
             refusal = if (r != null) rig?.notices?.filterIsInstance<studio.conspect.cast.tv.live.session.Notice.Refused>()
                 ?.firstOrNull()?.let(studio.conspect.cast.tv.live.session.RefusalWords::line) else null,
-            isoProblem = if (r != null && !r.iso) rig?.isoProblem else null)
+            isoProblem = if (r != null && r.iso) rig?.isoProblem else null)
     }
 
     private fun render() {
@@ -568,7 +569,7 @@ class LiveActivity : Activity() {
         noPicture.visibility = if (why != null) View.VISIBLE else View.GONE
         noPicture.text = why
         // ISO: format and time left while choosing or recording (board r4-04).
-        val isoShown = wantIso || f.iso
+        val isoShown = wantIso || f.iso || (service?.state()?.mode as? LiveMode.Running)?.iso == true
         isoInfo.visibility = if (isoShown && s.noPicture == null) View.VISIBLE else View.GONE
         if (isoShown) isoInfo.text = isoLine(f.micWanted)
         // The sign-in chain ends 30 days after sign-in (server rule): said in the last days, never a stop.
@@ -821,7 +822,7 @@ class LiveActivity : Activity() {
         when (slot) {
             Slot.GO_LIVE -> goLive()
             Slot.MIC -> if (service?.state()?.mode is LiveMode.Running) service?.toggleMute() else { wantMic = !wantMic; render() }
-            Slot.RECORD_ISO -> { wantIso = !wantIso; render() }
+            Slot.RECORD_ISO -> if (service?.state()?.mode is LiveMode.Running) Unit else { wantIso = !wantIso; render() }
             Slot.RETURN -> {
                 returnOn = !returnOn
                 // While live: the rig starts or stops the return only; sending is untouched.
@@ -855,6 +856,7 @@ class LiveActivity : Activity() {
     }
 
     private fun goLive() {
+        if ((service?.state()?.mode as? LiveMode.Running)?.iso == true) return
         val missing = buildList {
             if (checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.CAMERA)
             if (wantMic && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.RECORD_AUDIO)
