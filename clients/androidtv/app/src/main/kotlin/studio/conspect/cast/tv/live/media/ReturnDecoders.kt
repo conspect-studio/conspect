@@ -91,6 +91,7 @@ internal class VideoDecoder(
     private val listener: Listener,
     private val lowLatency: Boolean = true,
     private val nowMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+    private val onReleased: () -> Unit = {},
 ) {
     interface Listener {
         fun onConfigured() {}
@@ -289,14 +290,16 @@ internal class VideoDecoder(
         override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {}
     }
 
-    fun release() {
+    @Synchronized fun release() {
         if (released) return
         released = true
         handler.post {
             runCatching { codec?.stop() }
-            runCatching { codec?.release() }
+            val freed = runCatching { codec?.release() }.isSuccess
             codec = null
             thread.quitSafely()
+            // A failed native release is not proof that it no longer holds the surface.
+            if (freed) onReleased()
         }
     }
 
