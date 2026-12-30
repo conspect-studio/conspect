@@ -99,6 +99,7 @@ class MoqProbeInstrumentedTest {
             check(player.videoRendered >= 30) { "no video: stages=${stages.joinToString("/")} states=${states.distinct()}" }
             val switches = ArrayList<String>()
             var lastSilent = player.audioSilentMs; var lastGaps = player.audioSilentGaps
+            var lastReconnects = states.count { it.startsWith("Reconnecting") }
             fun window(renewal: Int, faults: List<String>, expectGap: Boolean) {
                 // Silence between the previous window's end and this one's start is not this renewal's: run
                 // 51873903508 charged the recovery after window 3's deliberate failure (3 redials, re-priming during
@@ -112,6 +113,7 @@ class MoqProbeInstrumentedTest {
                 val underruns0 = player.audioUnderruns
                 val stalls0 = player.audioStalls()
                 val reconnects0 = states.count { it.startsWith("Reconnecting") }
+                val betweenRedials = reconnects0 - lastReconnects
                 val played0 = player.audioPlayedFrames
                 val t0 = SystemClock.elapsedRealtime(); val m0 = System.nanoTime() / 1_000_000
                 // A renewal lands within one lease life; a failed one shows as a failure plus a redial.
@@ -120,13 +122,15 @@ class MoqProbeInstrumentedTest {
                 val playedAtSwitch = player.audioPlayedFrames
                 Thread.sleep(2_000) // the switch's after-window
                 val playedAfter = player.audioPlayedFrames
-                val redials = states.count { it.startsWith("Reconnecting") } - reconnects0
+                // Share the exact boundary count with the next window, including time spent on reports.
+                lastReconnects = states.count { it.startsWith("Reconnecting") }
+                val redials = lastReconnects - reconnects0
                 val silent = player.audioSilentMs - lastSilent; val gaps = player.audioSilentGaps - lastGaps
                 lastSilent = player.audioSilentMs; lastGaps = player.audioSilentGaps
                 val line = "n=$renewal,faults=${faults.joinToString("+").ifEmpty { "none" }},renewed=${player.renewalCount >= target}," +
                     "failed=${player.renewalFailures > failures0},silent_ms=$silent,silent_gaps=$gaps," +
                     "redials=$redials,played_frames=${playedAfter - played0},played_after_switch=${playedAfter - playedAtSwitch}," +
-                    "before_window_ms=$betweenMs,before_window_gaps=$betweenGaps," +
+                    "before_window_ms=$betweenMs,before_window_gaps=$betweenGaps,before_window_redials=$betweenRedials," +
                     studio.conspect.cast.tv.live.media.splitGaps(player.audioRecentGaps(), player.switchTimes.toList(), m0, System.nanoTime() / 1_000_000)
                         .let { (sm, sn, tm, tn) -> "splice_gap_ms=$sm,splice_gaps=$sn,stall_gap_ms=$tm,stall_gaps=$tn," } +
                     player.renewalReport()
@@ -139,6 +143,7 @@ class MoqProbeInstrumentedTest {
                 }
                 // Only the recovery from window 3's forced failure may be heard between windows.
                 check(betweenGaps == 0 || renewal == 4) { "audible gap between renewal windows: $line" }
+                check(betweenRedials == 0 || renewal == 4) { "redial between renewal windows: $line" }
                 if (expectGap) {
                     check(player.renewalFailures > failures0) { "renewal failure not counted: $line" }
                 } else {
