@@ -823,12 +823,10 @@ class LiveActivity : Activity() {
             Slot.GO_LIVE -> goLive()
             Slot.MIC -> if (service?.state()?.mode is LiveMode.Running) service?.toggleMute() else { wantMic = !wantMic; render() }
             Slot.RECORD_ISO -> if (service?.state()?.mode is LiveMode.Running) Unit else { wantIso = !wantIso; render() }
-            Slot.RETURN -> {
-                returnOn = !returnOn
-                // While live: the rig starts or stops the return only; sending is untouched.
-                (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)?.returnOn(returnOn)
-                render()
-            }
+            Slot.RETURN -> if (service?.state()?.mode is LiveMode.Running) {
+                val current = (service?.state()?.mode as? LiveMode.Running)?.intent?.returnOn ?: returnOn
+                service?.setReturn(!current)
+            } else { returnOn = !returnOn; render() }
             Slot.SWITCH -> switchCamera()
             // Hold buttons act on the hold (or the accessible confirm); Going live is the tap already taken.
             Slot.GOING_LIVE, Slot.STOP_LIVE, Slot.STOP_ISO -> {}

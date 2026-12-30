@@ -34,6 +34,41 @@ class LiveControllerTest {
         assertTrue((c.mode as LiveMode.Running).live)
     }
 
+    @Test fun returnToggleIsAuthoritativeIdempotentAndPersisted() {
+        val c = LiveController()
+        assertTrue(c.on(LiveEvent.SetReturn(false)).isEmpty())
+        c.on(LiveEvent.UserStart(intent.copy(returnOn = false), 100))
+
+        val changed = c.on(LiveEvent.SetReturn(true))
+        assertEquals(listOf(LiveEffect.ReturnLive(true), LiveEffect.Persist(intent.copy(returnOn = true)), LiveEffect.Notify), changed)
+        assertEquals(true, (c.mode as LiveMode.Running).intent.returnOn)
+        assertTrue(c.on(LiveEvent.SetReturn(true)).isEmpty())
+        assertEquals(listOf(LiveEffect.ReturnLive(false), LiveEffect.Persist(intent.copy(returnOn = false)), LiveEffect.Notify),
+            c.on(LiveEvent.SetReturn(false)))
+
+        c.on(LiveEvent.StopLiveConfirmed)
+        assertTrue(c.on(LiveEvent.SetReturn(true)).isEmpty())
+        val idle = LiveController()
+        assertTrue(idle.on(LiveEvent.SetReturn(true)).isEmpty())
+    }
+
+    @Test fun restoredReturnChoiceIsShownAndCanBeChangedWithoutChangingOtherIntentFields() {
+        val c = LiveController()
+        val restored = intent.copy(returnOn = false, aliveAtMs = 1_000)
+        c.on(LiveEvent.Restored(restored, ExitKind.OTHER))
+        c.on(LiveEvent.ResumeTap(nowMs = 40, wallNowMs = 1_001))
+        assertFalse((c.mode as LiveMode.Running).intent.returnOn)
+
+        val effects = c.on(LiveEvent.SetReturn(true))
+        val persisted = effects.filterIsInstance<LiveEffect.Persist>().single().intent
+        assertEquals(restored.copy(sending = true, returnOn = true), persisted)
+        assertEquals(restored.engineId, persisted.engineId)
+        assertEquals(restored.objectId, persisted.objectId)
+        assertEquals(restored.iso, persisted.iso)
+        assertEquals(restored.camera, persisted.camera)
+        assertEquals(restored.mic, persisted.mic)
+    }
+
     @Test fun notificationStopEndsLiveOnlyAndTheIsoHasItsOwnStop() {
         val c = LiveController()
         c.on(LiveEvent.UserStart(intent, 0))

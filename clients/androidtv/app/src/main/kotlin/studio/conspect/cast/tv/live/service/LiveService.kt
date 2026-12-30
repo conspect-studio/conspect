@@ -336,6 +336,7 @@ class LiveService : Service() {
     internal fun stopLive() = apply(controller.on(LiveEvent.StopLiveConfirmed))
     internal fun stopAll() = apply(controller.on(LiveEvent.StopAll))
     internal fun toggleMute() = apply(controller.on(LiveEvent.ToggleMute))
+    internal fun setReturn(on: Boolean) = apply(controller.on(LiveEvent.SetReturn(on)))
     internal fun state(): LiveController = controller
     internal fun observe(l: (LiveController) -> Unit) { listeners += l; l(controller) }
     internal fun unobserve(l: (LiveController) -> Unit) { listeners -= l }
@@ -510,6 +511,7 @@ class LiveService : Service() {
                 android.util.Log.i(ALERT_TAG, "outcome=${Outcome.INTERRUPTED} sent=${fx.intent.sent} by=late-tap")
             }
             is LiveEffect.MicLive -> rig?.micLive(fx.on)
+            is LiveEffect.ReturnLive -> (rig as? LiveRig)?.returnOn(fx.on)
             is LiveEffect.Cue -> rig?.cue(fx.cue)
             LiveEffect.PostInterrupted -> getSystemService(NotificationManager::class.java)
                 ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(this))

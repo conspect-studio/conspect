@@ -329,7 +329,7 @@ internal class LiveRig(
 
     /** The person turned the return on or off while live; sending is untouched either way. */
     fun returnOn(on: Boolean) = h.post {
-        if (!running) return@post
+        if (!running || (on && returnLeg != null) || (!on && returnLeg == null)) return@post
         if (on) startReturn() else { returnLeg?.stop(); returnLeg = null }
         onChanged()
     }.let {}

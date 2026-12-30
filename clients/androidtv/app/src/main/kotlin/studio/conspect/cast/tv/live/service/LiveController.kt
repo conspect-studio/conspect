@@ -16,6 +16,7 @@ package studio.conspect.cast.tv.live.service
 internal sealed class LiveEvent {
     data class UserStart(val intent: LiveIntent, val nowMs: Long) : LiveEvent()
     data object ToggleMute : LiveEvent()
+    data class SetReturn(val on: Boolean) : LiveEvent()
     data object StopAsk : LiveEvent()
     data object StopCancel : LiveEvent()
     /** In-app hold-to-stop or the notification's confirm: live only, the ISO keeps recording if it was. */
@@ -74,6 +75,7 @@ internal sealed class LiveEffect {
     /** Persist the reason and post the standalone alert after service teardown when terminal. */
     data class IsoFailure(val reason: String, val terminal: Boolean = false) : LiveEffect()
     data class MicLive(val on: Boolean) : LiveEffect()
+    data class ReturnLive(val on: Boolean) : LiveEffect()
     data class Cue(val cue: LiveCue) : LiveEffect()
     data object PostInterrupted : LiveEffect()
     data object CancelInterrupted : LiveEffect()
@@ -140,6 +142,11 @@ internal class LiveController {
             muted = !muted
             listOf(LiveEffect.MicLive(micSending), LiveEffect.Notify)
         } else emptyList()
+        is LiveEvent.SetReturn -> running?.takeIf { it.live && it.intent.returnOn != e.on }?.let { r ->
+            val next = r.copy(intent = r.intent.copy(returnOn = e.on))
+            mode = next
+            listOf(LiveEffect.ReturnLive(e.on), LiveEffect.Persist(next.intent), LiveEffect.Notify)
+        } ?: emptyList()
         LiveEvent.StopAsk -> if (running?.live == true) { confirmingStop = true; listOf(LiveEffect.Notify) } else emptyList()
         LiveEvent.StopCancel -> if (confirmingStop) { confirmingStop = false; listOf(LiveEffect.Notify) } else emptyList()
         LiveEvent.StopLiveConfirmed -> stopParts(live = true, iso = false)
