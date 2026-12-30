@@ -13,6 +13,20 @@ import studio.conspect.cast.tv.live.session.EngineResponse
 import studio.conspect.cast.tv.live.session.RenewOutcome
 
 class StartFactorySelectionTest {
+    @Test fun reconnectChecksTheRunningSourceNotTheNextSelection() {
+        val previous = LiveService.activeIntent
+        try {
+            LiveService.activeIntent = LiveIntent("engine-a", "cam-1", true, false, false, false, 42L)
+            assertTrue(LiveConnection.isRunningSource("engine-a", "cam-1"))
+            assertFalse(LiveConnection.isRunningSource("engine-b", "cam-1"))
+            assertFalse(LiveConnection.isRunningSource("engine-a", "cam-2"))
+            LiveService.activeIntent = null
+            assertFalse(LiveConnection.isRunningSource("engine-a", "cam-1"))
+        } finally {
+            LiveService.activeIntent = previous
+        }
+    }
+
     @Test fun refusesStartWithoutDestinationButPreservesExplicitOverrides() {
         val previousFactory = LiveService.rigFactory
         val previousCurrent = LiveConnection.current

@@ -151,6 +151,12 @@ internal object LiveConnection {
     /** The account of the rig that is running now, not of [current], which a later connection may have replaced. */
     val runningOwner: String? get() = LiveService.activeRig?.accountOwner
 
+    /** Opening another session for this exact source would take over the running rig, even before Go live. */
+    fun isRunningSource(engineId: String, objectId: String): Boolean {
+        val active = LiveService.activeIntent ?: return false
+        return active.engineId == engineId && active.objectId == objectId
+    }
+
     /** The person signed in again (interactive sign-in finished): renew and resume what was held, no tap. */
     fun signedIn() { onSignedIn?.invoke() }
 

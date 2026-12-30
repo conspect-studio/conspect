@@ -305,6 +305,15 @@ class AccountActivity : Activity() {
                 ConnectedPublish(api, { tokens.getFor(owner) }, e, p, id, onAccessRejected = tokens::rejectAccessToken,
                     owner = owner)
             }.getOrNull()
+            if (LiveConnection.isRunningSource(e.engineId, p.id)) {
+                main.post {
+                    if (!alive || mine != screen) return@post
+                    body.removeAllViews(); header(e.name)
+                    body.addView(text("This source is already live. Stop the broadcast before you reconnect.", 15f, WARN))
+                    body.addView(button("Engines") { loadEngines() }, lp(top = 12))
+                }
+                return@io
+            }
             val (outcome, person) = runCatching { publish?.open() }.getOrNull() ?: (RenewOutcome.BACKEND_UNREACHABLE to null)
             main.post {
                 if (!alive || mine != screen) {
