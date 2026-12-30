@@ -314,20 +314,22 @@ The tag workflow only verified unsigned bundles. Do not repeat the phone upload 
    data safety.
 5. Play rejected `android/v0.1.0` (code `100001000`) because automatic protection requires API 24.
    Never reuse that tag or code. Verify both unsigned artifacts from the protected `android/v0.1.1`
-    tag (code `100001001`) match. Verify the original signed bundle against the digest above and confirm the existing
-    upload certificate in **Test and release → App integrity**. Under **Testing → Internal testing**, select the existing
-    bundle for the TV form factor only. Read back both tracks and record “same code
-   accepted” or stop. Then:
+   tag (code `100001001`) match. Verify the original signed bundle against the digest above and confirm the existing
+   upload certificate in **Test and release → App integrity**. Under **Testing → Internal testing**, select the existing
+   bundle for the TV form factor only. Read back both tracks. Stop unless both show `100001001` on `qa` and `tv:qa`.
+   The phone-only readback does not qualify. `seed-ledger` trusts the operator's evidence and writes a verified row;
+   it does not query Play. Use only an isolated ledger checkout with the approved repository-scoped credential and
+   no personal Git credentials. Run from the source repository root with all four evidence variables set:
 
    ```sh
-   python3 clients/androidtv/release/play_release.py seed-ledger --ledger <ledger checkout>/ledger \
+   python3 clients/androidtv/release/play_release.py seed-ledger --ledger "${LEDGER_CHECKOUT:?}/ledger" \
      --ledger-sync "$PWD/clients/androidtv/release/ledger-sync.sh" \
-     --package studio.conspect.cast.tv --tag android/v0.1.1 --sha256 <signed aab sha256> \
-     --unsigned-sha256 <unsigned sha256> --signer-sha256 24:D2:...:1B:73 --tracks qa,tv:qa \
-     --console-state "<observed state>" --tv-same-code accepted
+     --package studio.conspect.cast.tv --tag android/v0.1.1 --sha256 "${SIGNED_SHA256:?}" \
+     --unsigned-sha256 "${UNSIGNED_SHA256:?}" --signer-sha256 "${SIGNER_SHA256:?}" --tracks qa,tv:qa \
+     --console-state "${CONSOLE_STATE:?}" --tv-same-code accepted
    ```
 
-   `<ledger checkout>` is a checkout of the [ledger repository](#ledger-repository). `seed-ledger` commits and pushes
+   `LEDGER_CHECKOUT` is the absolute path to the [ledger repository](#ledger-repository) checkout. `seed-ledger` commits and pushes
    the row to its `android-release-ledger` branch.
 6. **Google Cloud Console**: choose the release project, enable **Google Play Android Developer API**,
    create service account `conspect-play-publisher`, create a JSON key, store it in 1Password `Aperim` /
