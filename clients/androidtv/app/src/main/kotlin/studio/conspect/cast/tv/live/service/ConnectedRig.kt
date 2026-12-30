@@ -10,6 +10,8 @@ import studio.conspect.cast.tv.live.moq.MoqTls
 import studio.conspect.cast.tv.live.session.EnginePlayLeases
 import studio.conspect.cast.tv.live.session.Lease
 import studio.conspect.cast.tv.live.session.LeaseSource
+import studio.conspect.cast.tv.live.session.LeaseRefused
+import studio.conspect.cast.tv.live.session.LegFailure
 import studio.conspect.cast.tv.live.session.EnginePublishLeases
 import studio.conspect.cast.tv.live.session.HttpsEngineHttp
 import studio.conspect.cast.tv.live.session.PersonReason
@@ -37,18 +39,33 @@ internal class LiveDestination(
         /** The connected flow's session for [publish]: its base URL and token move with every renewal. */
         fun of(publish: ConnectedPublish) = LiveDestination({ checkNotNull(publish.engineBaseUrl) }, publish.publish.id,
             publish::sessionToken, renew = publish::renew,
-            returnLeases = publish.engine.returnFor(publish.publish.id)?.let { output -> {
-                object : LeaseSource {
+            returnLeases = publish.engine.returnFor(publish.publish.id)?.let { output ->
+                val leases = object : LeaseSource {
                     // Overlapping renewals must release each lease at its original address with its own session.
                     private val owners = java.util.concurrent.ConcurrentHashMap<Lease, EnginePlayLeases>()
-                    override fun acquire(): Lease {
-                        val (base, play) = publish.openReturn(output.id)
-                        val source = EnginePlayLeases(HttpsEngineHttp(null), base, output.id, { play.token }, SystemClock::elapsedRealtime)
-                        return source.acquire().also { owners[it] = source }
+                    private var current: EnginePlayLeases? = null
+                    @Synchronized override fun acquire(): Lease {
+                        val source = current ?: run {
+                            val (base, play) = publish.openReturn(output.id)
+                            EnginePlayLeases(HttpsEngineHttp(null), base, output.id, { play.token }, SystemClock::elapsedRealtime)
+                                .also { current = it }
+                        }
+                        try {
+                            return source.acquire().also { owners[it] = source }
+                        } catch (e: LeaseRefused) {
+                            if (e.failure is LegFailure.SessionAuth || e.failure == LegFailure.SessionEnded) {
+                                current = null
+                                // Retry on the Return leg's backoff, not by renewing the publish session.
+                                throw LeaseRefused(LegFailure.Network("Return session expired"))
+                            }
+                            throw e
+                        }
                     }
                     override fun release(lease: Lease) { owners.remove(lease)?.release(lease) }
                 }
-            } })
+                val factory: () -> LeaseSource = { leases }
+                factory
+            })
     }
 }
 
