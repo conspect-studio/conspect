@@ -64,12 +64,25 @@ class LiveEdgeTest {
         val trimmed = pcm(8)
         q.add(started); q.add(trimmed)
 
-        assertEquals(8, q.remove(trimmed))
+        assertEquals(8, q.cut(1, 1))
         assertEquals(8, q.bytes)
         q.add(pcm(8))
         assertEquals(16, q.bytes)
         assertEquals(0, q.trim(16))
         assertEquals(2, q.blocks.size)
+    }
+
+    @Test fun liveEdgeCutRemovesMultipleBlocksBehindStartedHeadInOrder() {
+        val q = PendingPcmQueue()
+        val head = pcm(8).apply { started = true }
+        val first = pcm(8)
+        val second = pcm(8)
+        val keep = pcm(8)
+        q.add(head); q.add(first); q.add(second); q.add(keep)
+
+        assertEquals(16, q.cut(1, 2))
+        assertEquals(listOf(head, keep), q.blocks.toList())
+        assertEquals(16, q.bytes)
     }
 
     private fun pcm(bytes: Int) = AudioDecoder.Pcm(ByteBuffer.allocate(bytes), 0)
