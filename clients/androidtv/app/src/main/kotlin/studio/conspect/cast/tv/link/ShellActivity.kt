@@ -49,32 +49,36 @@ open class ShellActivity : Activity() {
             }, onSignIn = { startActivity(Intent(this, studio.conspect.cast.tv.live.ui.AccountActivity::class.java)) }) { dispatch(it) }
         setContentView(screen.root)
         draw()
-        resumeIfTapped(intent)
+        if (!resumeIfTapped(intent)) openExistingBroadcast()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        resumeIfTapped(intent)
+        setIntent(intent)
+        when (liveLaunchRoute(intent.action)) {
+            LiveLaunchRoute.EXISTING_BROADCAST -> openExistingBroadcast()
+            LiveLaunchRoute.RESUME, LiveLaunchRoute.SIGN_IN_RESUME -> resumeIfTapped(intent)
+        }
     }
 
     /** "Broadcast interrupted, tap to resume": the tap is the user's start, made from this visible activity (#1070). */
-    private fun resumeIfTapped(i: Intent?) {
-        if (i?.action == studio.conspect.cast.tv.live.service.LiveService.ACTION_SIGN_IN_RESUME) {
+    private fun resumeIfTapped(i: Intent?): Boolean {
+        if (liveLaunchRoute(i?.action) == LiveLaunchRoute.SIGN_IN_RESUME) {
             // Session lost and sign-in refused: open the live screen for the running broadcast with sign-in asked.
             // After sign-in, LiveConnection.signedIn() renews the session and the held legs resume by themselves
             // (same destination, no second tap). The ISO never stopped.
-            i.action = null
+            i?.action = null
             val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
-                studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load() ?: return
+                studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load() ?: return true
             startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
                 .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
                 .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
                 .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination)
                 .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_SIGN_IN, true))
-            return
+            return true
         }
-        if (i?.action != studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP) return
-        i.action = null
+        if (liveLaunchRoute(i?.action) != LiveLaunchRoute.RESUME) return false
+        i?.action = null
         val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
             studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load()
         fun openLive() = startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
@@ -83,7 +87,7 @@ open class ShellActivity : Activity() {
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept?.destination))
         // Nothing stored (already stopped, or cleared): nothing to resume and no service to start (lead: a
         // startForegroundService the service then cannot keep is a process kill).
-        if (kept == null) return
+        if (kept == null) return true
         // Too late to resume (run 9e82f26c, late-tap: the service decided "open the preview" but only an activity can,
         // and none did). This visible activity opens the live screen itself, with the ending recorded first so the
         // screen says the broadcast ENDED. Nothing is captured, so no foreground service (lead: no camera/mic
@@ -95,7 +99,7 @@ open class ShellActivity : Activity() {
             openLive()
             runCatching { startService(Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
                 .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_LATE_TAP)) }
-            return
+            return true
         }
         // A permission turned off since the broadcast (revoking kills the process; then the alert, then this tap):
         // the live screen says what is missing and offers the fix; no foreground start that would be refused.
@@ -104,18 +108,31 @@ open class ShellActivity : Activity() {
         if (!camOk || !micOk) {
             android.util.Log.i("LiveService", "resume not started: ${if (!camOk) "camera" else "microphone"} permission off")
             openLive()
-            return
+            return true
         }
         // No rig in this process (the kill took the connected session with it): resuming would show a broadcast that
         // cannot send. Open the live screen for the same studio instead; it asks to connect again. The persisted
         // intent stays, so the window still counts from the original time.
         if (!studio.conspect.cast.tv.live.service.LiveConnection.installForStart(kept.engineId, kept.objectId)) {
             openLive()
-            return
+            return true
         }
         val svc = Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
             .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_RESUME_TAP)
         runCatching { if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc) }
+        return true
+    }
+
+    /** The ordinary live-notification/launcher route only reveals the running broadcast; it never starts media. */
+    internal fun openExistingBroadcast(): Boolean {
+        if (!studio.conspect.cast.tv.live.service.LiveService.activeBroadcast) return false
+        val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
+            studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load() ?: return false
+        startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination))
+        return true
     }
 
     private fun draw() {

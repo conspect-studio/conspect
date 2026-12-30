@@ -5,7 +5,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.hardware.camera2.CameraCaptureSession
-import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.os.Handler
@@ -14,68 +13,170 @@ import studio.conspect.cast.tv.iso.camera.cameraGate
 import studio.conspect.cast.tv.live.service.LivePreview
 import studio.conspect.cast.tv.live.service.SourceFailure
 
-/**
- * The real camera picture BEFORE Go live (lead, design gate 2: never an empty panel). Opens the back camera onto the
- * screen's preview surface only, holding the shared camera gate, so it never fights the ISO; once the live camera owns
- * the device (LivePreview.liveCameraOpen) or the gate is taken, it closes and the live camera's own second target
- * shows the picture. Any failure is kept as [problem] in plain words ("Camera in use by another app").
- */
+/** Camera preview before Go live; each open owns its callback generation and shared camera gate. */
 internal class PreviewCamera(private val context: Context, private val changed: () -> Unit) {
-    private val token = Any()
+    private val lock = Any()
+    private val opens = PreviewOpenGeneration()
+    private val callbackHandler = Handler(android.os.Looper.getMainLooper())
     private var thread: HandlerThread? = null
     private var device: CameraDevice? = null
-    private var holding = false
+    @Volatile private var attached = false
     @Volatile var problem: String? = null
         private set
-    /** The camera the screen chose (Switch before live); null: the back camera. Applies at the next [attach]. */
     var cameraId: String? = null
 
     private val onPreview: () -> Unit = { if (LivePreview.liveCameraOpen) detach() }
 
-    @SuppressLint("MissingPermission") // checked just below
+    @SuppressLint("MissingPermission")
     fun attach() {
-        if (device != null || thread != null || LivePreview.liveCameraOpen) return
+        if (attached || LivePreview.liveCameraOpen) return
         val surface = LivePreview.surface?.takeIf { it.isValid } ?: return
         if (context.checkSelfPermission(CAMERA) != PERMISSION_GRANTED) { fail("Camera permission off"); return }
-        val m = context.getSystemService(CameraManager::class.java) ?: return
-        val cams = studio.conspect.cast.tv.live.service.cameraList(m)
-        val id = cameraId?.takeIf { c -> cams.any { it.id == c } } ?: studio.conspect.cast.tv.live.service.CameraChoice.initial(cams)
+        val manager = context.getSystemService(CameraManager::class.java) ?: return
+        val cameras = studio.conspect.cast.tv.live.service.cameraList(manager)
+        val id = cameraId?.takeIf { wanted -> cameras.any { it.id == wanted } }
+            ?: studio.conspect.cast.tv.live.service.CameraChoice.initial(cameras)
             ?: run { fail("No camera on this device"); return }
-        if (!cameraGate.acquire(token)) { fail("Camera in use by the ISO recording"); return }
-        holding = true
-        LivePreview.listen(onPreview)
-        val t = HandlerThread("live-preview-camera").apply { start() }; thread = t
-        // Fault boundary: a throw on the preview camera thread is "Camera could not start", never the process.
-        val h: Handler = studio.conspect.cast.tv.live.media.GuardedHandler(t.looper, "preview-camera") { fail("Camera could not start") }
+
+        val token = Any()
+        val generation = synchronized(lock) {
+            if (attached || LivePreview.liveCameraOpen) return
+            if (!cameraGate.acquire(token)) { fail("Camera in use by the ISO recording"); return }
+            val released = java.util.concurrent.atomic.AtomicBoolean(false)
+            val next = opens.attach { if (released.compareAndSet(false, true)) cameraGate.release(token) } ?: run {
+                cameraGate.release(token)
+                return
+            }
+            attached = true
+            activeGeneration = next
+            next
+        }
         try {
-            m.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(d: CameraDevice) {
-                    device = d
+            val worker = HandlerThread("live-preview-camera").apply { start() }
+            synchronized(lock) {
+                if (!opens.isCurrent(generation)) { worker.quitSafely(); opens.resolved(generation)?.invoke(); return }
+                attached = true
+                thread = worker
+            }
+            LivePreview.listen(onPreview)
+            val handler: Handler = studio.conspect.cast.tv.live.media.GuardedHandler(worker.looper, "preview-camera") {
+                failIfCurrent(generation, "Camera could not start")
+            }
+        manager.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(opened: CameraDevice) {
+                    val detachedRelease = opens.resolved(generation)
+                    val current = synchronized(lock) {
+                        if (!attached || !opens.isCurrent(generation)) false else { device = opened; true }
+                    }
+                    if (!current) {
+                        opened.close()
+                        detachedRelease?.invoke()
+                        return
+                    }
+                    detachedRelease?.invoke()
                     @Suppress("DEPRECATION")
-                    runCatching { d.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(s: CameraCaptureSession) {
-                            runCatching {
-                                val r = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply { addTarget(surface) }.build()
-                                s.setRepeatingRequest(r, null, h)
-                                ok()
-                            }.onFailure { fail(SourceFailure.camera(it as? Exception ?: IllegalStateException())) }
-                        }
-                        override fun onConfigureFailed(s: CameraCaptureSession) = fail("Camera could not start")
-                    }, h) }.onFailure { fail("Camera could not start") }
+                    runCatching {
+                        opened.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(session: CameraCaptureSession) {
+                                if (!isCurrentDevice(generation, opened)) { session.close(); return }
+                                runCatching {
+                                    val request = opened.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                                        .apply { addTarget(surface) }.build()
+                                    session.setRepeatingRequest(request, null, handler)
+                                    ok()
+                                }.onFailure { failIfCurrent(generation, SourceFailure.camera(it as? Exception ?: IllegalStateException())) }
+                            }
+
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                session.close()
+                                failIfCurrent(generation, "Camera could not start")
+                            }
+                        }, handler)
+                    }.onFailure { failIfCurrent(generation, "Camera could not start") }
                 }
-                override fun onDisconnected(d: CameraDevice) { d.close(); device = null; fail("Camera taken by another app") }
-                override fun onError(d: CameraDevice, error: Int) { d.close(); device = null; fail(SourceFailure.camera(IllegalStateException("camera error $error"))) }
-            }, h)
-        } catch (e: Exception) { fail(SourceFailure.camera(e)); detach() }
+
+                override fun onDisconnected(disconnected: CameraDevice) {
+                    val detachedRelease = opens.resolved(generation)
+                    disconnected.close()
+                    detachedRelease?.invoke()
+                    if (opens.isCurrent(generation)) {
+                        failIfCurrent(generation, "Camera taken by another app")
+                        detachGeneration(generation)
+                    }
+                }
+
+                override fun onError(failed: CameraDevice, error: Int) {
+                    val detachedRelease = opens.resolved(generation)
+                    failed.close()
+                    detachedRelease?.invoke()
+                    if (opens.isCurrent(generation)) {
+                        failIfCurrent(generation, SourceFailure.camera(IllegalStateException("camera error $error")))
+                        detachGeneration(generation)
+                    }
+                }
+            }, callbackHandler)
+        } catch (error: Exception) {
+            opens.resolved(generation)?.invoke()
+            failIfCurrent(generation, error)
+            detachGeneration(generation)
+        }
     }
 
     fun detach() {
+        val resources = synchronized(lock) {
+            if (!attached) {
+                opens.detach(activeGeneration)
+                null
+            } else {
+                val oldThread = thread
+                val oldDevice = device
+                attached = false
+                thread = null
+                device = null
+                val release = opens.detach(activeGeneration)
+                Triple(oldDevice, oldThread, release)
+            }
+        }
+        resources?.let(::closeResources)
         LivePreview.unlisten(onPreview)
-        runCatching { device?.close() }; device = null
-        thread?.quitSafely(); thread = null
-        if (holding) { cameraGate.release(token); holding = false }
+    }
+
+    private var activeGeneration = 0L
+
+    private fun isCurrentDevice(generation: Long, expected: CameraDevice): Boolean =
+        synchronized(lock) { attached && activeGeneration == generation && opens.isCurrent(generation) && device === expected }
+
+    private fun failIfCurrent(generation: Long, message: String) {
+        if (synchronized(lock) { attached && activeGeneration == generation && opens.isCurrent(generation) }) fail(message)
+    }
+
+    private fun failIfCurrent(generation: Long, error: Exception) {
+        if (synchronized(lock) { attached && activeGeneration == generation && opens.isCurrent(generation) }) fail(error)
+    }
+
+    private fun detachGeneration(generation: Long) {
+        val resources = synchronized(lock) {
+            if (!attached || activeGeneration != generation) null else {
+                attached = false
+                val result = Triple(device.also { device = null }, thread.also { thread = null }, opens.detach(generation))
+                result
+            }
+        }
+        if (resources != null) { LivePreview.unlisten(onPreview); closeResources(resources) }
+    }
+
+    private fun closeResources(resources: Triple<CameraDevice?, HandlerThread?, (() -> Unit)?>) {
+        val (oldDevice, oldThread, release) = resources
+        val close = Runnable {
+            runCatching { oldDevice?.close() }
+            release?.invoke()
+            oldThread?.quitSafely()
+        }
+        if (oldThread != null && Handler(oldThread.looper).post(close)) return
+        close.run()
     }
 
     private fun ok() { if (problem != null) { problem = null }; changed() }
-    private fun fail(why: String) { problem = why; changed() }
+    private fun fail(message: String) { problem = message; changed() }
+    private fun fail(error: Exception) = fail(SourceFailure.camera(error))
 }
