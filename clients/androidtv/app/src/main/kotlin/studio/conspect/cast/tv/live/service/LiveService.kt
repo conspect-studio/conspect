@@ -479,6 +479,7 @@ class LiveService : Service() {
                 everSent = false; startedWallMs = fx.intent.startedAtMs
                 activeIntent = fx.intent
                 activeBroadcast = true
+                getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
                 if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
                 activeRig = rig
                 displayRotated()

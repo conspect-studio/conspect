@@ -82,8 +82,9 @@ open class ShellActivity : Activity() {
         i?.action = null
         val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
             studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load()
+        val interrupted = !LiveService.activeBroadcast
         fun openLive() = startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
-            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_INTERRUPTED, true)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_INTERRUPTED, interrupted)
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept?.engineId)
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept?.objectId)
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept?.destination))
@@ -91,7 +92,7 @@ open class ShellActivity : Activity() {
         // startForegroundService the service then cannot keep is a process kill).
         if (kept == null) return true
         // A generic interruption alert is not consent to restart capture, even after a fresh connection.
-        if (!LiveService.activeBroadcast) {
+        if (interrupted) {
             runCatching {
                 studio.conspect.cast.tv.live.service.OutcomeStore(LiveService.outcomeFile(this))
                     .record(studio.conspect.cast.tv.live.service.OutcomeRecord(studio.conspect.cast.tv.live.service.Outcome.INTERRUPTED,
