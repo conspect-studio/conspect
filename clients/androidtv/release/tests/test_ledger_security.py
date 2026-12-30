@@ -805,6 +805,18 @@ class CliContract(Repo):
                 self.assertIn("tracks", err)
                 self.assertEqual(self.remote_head(), head)
 
+    def test_seed_ledger_refuses_blank_state_and_bad_unsigned_digest(self):
+        head = self.remote_head()
+        args = ("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER, "--package", PKG,
+                "--tag", "android/v0.1.1", "--sha256", "b" * 64, "--signer-sha256", ":".join(["AB"] * 32),
+                "--tracks", "qa", "--tv-same-code", "shared-track")
+        for extra, message in ((["--console-state", " "], "observed Console state"),
+                               (["--console-state", "active", "--unsigned-sha256", "bad"], "unsigned sha256")):
+            rc, _, err = self.main(*args, *extra)
+            self.assertEqual(rc, pr.EXIT_REFUSED, err)
+            self.assertIn(message, err)
+            self.assertEqual(self.remote_head(), head)
+
     def test_seed_ledger_pushes_and_refuses_a_second_seed(self):
         args = ("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER, "--package", PKG,
                 "--tag", "android/v0.1.1", "--sha256", "b" * 64, "--signer-sha256", ":".join(["AB"] * 32),

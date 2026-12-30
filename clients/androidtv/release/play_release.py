@@ -933,6 +933,10 @@ def main(argv: list[str] | None = None) -> int:
                 raise Refused("bootstrap tracks must be unique internal tracks")
             if args.tv_same_code == "accepted" and set(tracks) != ALLOWED_TRACKS:
                 raise Refused("separate TV acceptance requires both tracks: qa,tv:qa")
+            if not args.console_state.strip():
+                raise Refused("bootstrap requires the observed Console state")
+            if args.unsigned_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.unsigned_sha256):
+                raise Refused("unsigned sha256 must be 64 lowercase hex")
             if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or not re.fullmatch(r"([0-9A-F]{2}:){31}[0-9A-F]{2}", args.signer_sha256):
                 raise Refused("sha256 must be 64 lowercase hex; signer as colon-separated uppercase SHA-256")
             code, _ = version_for_tag(args.tag)
