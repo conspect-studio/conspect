@@ -8,6 +8,8 @@ import studio.conspect.cast.tv.live.media.LiveVideoConfig
 import studio.conspect.cast.tv.live.moq.MoqPublisher
 import studio.conspect.cast.tv.live.moq.MoqTls
 import studio.conspect.cast.tv.live.session.EnginePlayLeases
+import studio.conspect.cast.tv.live.session.Lease
+import studio.conspect.cast.tv.live.session.LeaseSource
 import studio.conspect.cast.tv.live.session.EnginePublishLeases
 import studio.conspect.cast.tv.live.session.HttpsEngineHttp
 import studio.conspect.cast.tv.live.session.PersonReason
@@ -27,7 +29,7 @@ internal class LiveDestination(
     /** A fresh grant and engine session (the connected flow's [ConnectedPublish.renew]); runs off the rig thread. */
     val renew: (() -> Pair<RenewOutcome, PersonReason?>)? = null,
     /** The engine's return output for this source (the mix-minus that excludes it), or null: no return offered. */
-    val returnOutputId: String? = null,
+    val returnLeases: (() -> LeaseSource)? = null,
 ) {
     override fun toString() = "LiveDestination(<redacted>)"
 
@@ -35,7 +37,18 @@ internal class LiveDestination(
         /** The connected flow's session for [publish]: its base URL and token move with every renewal. */
         fun of(publish: ConnectedPublish) = LiveDestination({ checkNotNull(publish.engineBaseUrl) }, publish.publish.id,
             publish::sessionToken, renew = publish::renew,
-            returnOutputId = publish.engine.returnFor(publish.publish.id)?.id)
+            returnLeases = publish.engine.returnFor(publish.publish.id)?.let { output -> {
+                object : LeaseSource {
+                    // Overlapping renewals must release each lease at its original address with its own session.
+                    private val owners = java.util.concurrent.ConcurrentHashMap<Lease, EnginePlayLeases>()
+                    override fun acquire(): Lease {
+                        val (base, play) = publish.openReturn(output.id)
+                        val source = EnginePlayLeases(HttpsEngineHttp(null), base, output.id, { play.token }, SystemClock::elapsedRealtime)
+                        return source.acquire().also { owners[it] = source }
+                    }
+                    override fun release(lease: Lease) { owners.remove(lease)?.release(lease) }
+                }
+            } })
     }
 }
 
@@ -63,9 +76,8 @@ internal object ConnectedRig {
         }, changed, renewSession = destination.renew?.let { renew -> { done ->
             // Network calls: on their own thread, never the rig's.
             Thread({ val (o, p) = renew(); done(o, p) }, "live-renew").start()
-        } }, returnFor = destination.returnOutputId?.let { out -> { changed2 ->
-            MoqReturnLeg(context, EnginePlayLeases(HttpsEngineHttp(null), destination.engineBaseUrl(), out, destination.sessionToken,
-                SystemClock::elapsedRealtime), destination.tls, changed2)
+        } }, returnFor = destination.returnLeases?.let { leasesForReturn -> { changed2 ->
+            MoqReturnLeg(context, leasesForReturn(), destination.tls, changed2)
         } }, isoFor = cameraId?.let { id -> RigIso(context) { camera?.cameraId ?: id } }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
 }

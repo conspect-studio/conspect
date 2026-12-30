@@ -77,5 +77,22 @@ internal class ConnectedPublish(
         }
     }
 
+    /** Called lazily on the Return lease worker. Never substitute the publishing credential. */
+    fun openReturn(output: String): Pair<String, EngineSession> {
+        require(engine.returnFor(publish.id)?.id == output)
+        val token = (access() as? AccessResult.Token)?.value ?: error("Return access unavailable")
+        val grant = try {
+            api.connect(token, engine.engineId, EngineJson.connectBody(engine.orgId, installationId, output,
+                setOf(Operation.PLAY_RETURN), sessionHours, publishingObjectId = publish.id))
+        } catch (e: AccountRefused) {
+            if (e.status == 401) onAccessRejected(token)
+            throw e
+        }
+        val play = api.openSession(grant)
+        require(play.objectId == output && play.operations == listOf(Operation.PLAY_RETURN.wire) &&
+            play.excludes?.contains(publish.id) == true) { "Return session does not match the requested mix-minus" }
+        return grant.engineBaseUrl to play
+    }
+
     override fun toString() = "ConnectedPublish(engine=${engine.engineId}, object=${publish.id})"
 }

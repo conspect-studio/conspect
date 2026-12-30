@@ -41,6 +41,19 @@ class ConnectedPublishTest {
         assertTrue("toString names no secret", !p.toString().contains("ces1") && !p.toString().contains("cgr1"))
     }
 
+    @Test fun returnUsesItsOwnOutputSessionWithoutReplacingPublish() {
+        val play = """{"sessionId":"ses_2","sessionToken":"ces1.PLAY","objectId":"out-1",
+            "operations":["play_return"],"excludes":["cam-1"]}"""
+        val target = engine.copy(returnOutputs = listOf(ReturnOutput("out-1", listOf("cam-1"))))
+        val h = http(EngineResponse(201, grant, null), EngineResponse(201, session, null),
+            EngineResponse(201, grant.replace("cgr1.SECRET", "cgr1.SECOND"), null), EngineResponse(201, play, null))
+        val p = ConnectedPublish(AccountApi(h, "https://api.example.net/v0"),
+            { ConnectedPublish.AccessResult.Token("acc.X") }, target, target.publishObjects.first(), install)
+        assertEquals(RenewOutcome.OK to null, p.open())
+        assertEquals("ces1.PLAY", p.openReturn("out-1").second.token)
+        assertEquals("ces1.TOKEN", p.sessionToken())
+    }
+
     @Test fun refusalsMapToTheSupervisorsOutcomes() {
         assertEquals(RenewOutcome.REFRESH_REFUSED to null, publish(http(), ConnectedPublish.AccessResult.RefreshRefused).renew())
         assertEquals(RenewOutcome.BACKEND_UNREACHABLE to null, publish(http(), ConnectedPublish.AccessResult.Unreachable).renew())
