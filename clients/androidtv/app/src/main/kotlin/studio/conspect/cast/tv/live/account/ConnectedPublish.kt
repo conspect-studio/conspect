@@ -22,6 +22,8 @@ internal class ConnectedPublish(
     private val installationId: String,
     private val sessionHours: Int = 12,
     private val onAccessRejected: (String) -> Unit = {},
+    /** The account that made this connection ([access] serves only it); null for lab and test wiring. */
+    val owner: String? = null,
 ) {
     /** The account's access token, or why there is none. */
     sealed class AccessResult {

@@ -18,6 +18,7 @@ internal class Tokens(val access: String, val accessExpiresAtMs: Long, val refre
                       /** When the person last signed in interactively: the server ends the chain 30 days after it. */
                       val firstAuthMs: Long? = null, val refreshRetryId: String? = null) {
     fun withFirstAuth(ms: Long?) = Tokens(access, accessExpiresAtMs, refresh, subject, ms, refreshRetryId)
+    fun withSubject(sub: String?) = Tokens(access, accessExpiresAtMs, refresh, sub, firstAuthMs, refreshRetryId)
     fun withRefreshRetryId(id: String?) = Tokens(access, accessExpiresAtMs, refresh, subject, firstAuthMs, id)
 
     override fun toString() = "Tokens(access=<redacted>, refresh=${if (refresh == null) "none" else "<redacted>"}, " +

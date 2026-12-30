@@ -152,6 +152,8 @@ internal object LiveConnection {
     fun installFor(engineId: String, objectId: String): Boolean {
         val c = current ?: return false
         if (c.engine.engineId != engineId || c.publish.id != objectId || c.engineBaseUrl == null) return false
+        // Another account's selection never starts a broadcast. Lock-free: this runs on the UI thread.
+        if (c.owner != null && c.owner != account?.currentSubject) return false
         val factory = ConnectedRig.factory(LiveDestination.of(c))
         connectedFactory = factory
         LiveService.rigFactory = factory

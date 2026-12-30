@@ -54,10 +54,12 @@ internal class SignIn(
         if (r.status == 200 && r.body != null) {
             val t = runCatching { Tokens.fromTokenResponse(r.body, nowMs()) }.getOrElse { return Result.Refused("bad_token_response") }
             if (t.refresh == null) return Result.Refused("no_refresh_token")
+            // Connections are bound to the account that made them; without `sub` there is nothing to bind to.
+            val subject = IdToken.subject(r.body) ?: return Result.Refused("no_subject")
             // The chain deadline is the ID token's auth_time + 30 days (the server's anchor), not when the app got
             // the tokens. Missing or unreadable: the app's own time, the later and so the less safe guess is avoided
             // by never stating more days than the server could allow (now is ≥ auth_time).
-            return Result.SignedIn(t.withFirstAuth(IdToken.authTimeMs(r.body) ?: nowMs()))
+            return Result.SignedIn(t.withSubject(subject).withFirstAuth(IdToken.authTimeMs(r.body) ?: nowMs()))
         }
         if (r.status >= 500) return Result.Unreachable
         val error = r.body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }?.takeIf { it.isNotEmpty() }
@@ -77,16 +79,21 @@ internal class SignIn(
 }
 
 /**
- * `auth_time` (seconds) from the token response's ID token, as ms. Read only for the in-app deadline; the token
- * arrived over TLS straight from the token endpoint (OIDC Core 3.1.3.7 allows that without a signature check), and
- * nothing is authorised on it.
+ * Claims of the token response's ID token: `auth_time` for the in-app deadline, `sub` to keep a connection with the
+ * account that made it. The token arrived over TLS straight from the token endpoint (OIDC Core 3.1.3.7 allows that
+ * without a signature check). The app grants nothing on these claims; the server authorises every call.
  */
 internal object IdToken {
-    fun authTimeMs(tokenResponse: String): Long? = runCatching {
+    fun authTimeMs(tokenResponse: String): Long? =
+        claims(tokenResponse)?.optLong("auth_time", -1)?.takeIf { it > 0 }?.times(1000)
+
+    fun subject(tokenResponse: String): String? = claims(tokenResponse)?.opt("sub").let { it as? String }
+        ?.takeIf { it.isNotEmpty() }
+
+    private fun claims(tokenResponse: String): JSONObject? = runCatching {
         val jwt = JSONObject(tokenResponse).optString("id_token").takeIf { it.count { c -> c == '.' } == 2 } ?: return null
         val payload = jwt.split('.')[1]
-        val json = String(Base64Url.decode(payload), Charsets.UTF_8) // java.util.Base64 is API 26; minSdk 24
-        JSONObject(json).optLong("auth_time", -1).takeIf { it > 0 }?.times(1000)
+        JSONObject(String(Base64Url.decode(payload), Charsets.UTF_8)) // java.util.Base64 is API 26; minSdk 24
     }.getOrNull()
 }
 

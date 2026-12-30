@@ -32,6 +32,9 @@ internal class AccessTokens(
 ) {
     @Volatile private var cached: Tokens? = null
     @Volatile private var chainFirstAuthMs: Long? = null
+    /** The signed-in account's OIDC `sub`, readable without the lock; null when signed out or not yet loaded. */
+    @Volatile var currentSubject: String? = null
+        private set
     private val random = SecureRandom()
 
     /**
@@ -48,6 +51,7 @@ internal class AccessTokens(
         locallySignedOut = false
         signOutIncomplete = false
         cached = next
+        currentSubject = next.subject
         unsaved = false
         updateChainSnapshot()
         if (old != null && old != t.refresh) {
@@ -67,6 +71,7 @@ internal class AccessTokens(
     @Synchronized fun signOut(): Boolean {
         locallySignedOut = true
         cached = null
+        currentSubject = null
         chainFirstAuthMs = null
         unsaved = false
         signOutIncomplete = true
@@ -110,18 +115,36 @@ internal class AccessTokens(
     }
 
     /**
+     * The access token and the account it belongs to, taken under one lock: what a new connection is bound to. A
+     * sign-in cannot come between the two.
+     */
+    @Synchronized fun owned(): Pair<ConnectedPublish.AccessResult, String?> = get() to currentSubject
+
+    /**
+     * The access token of [owner] only. Another account, a stored sign-in without a subject, or none at all is
+     * [ConnectedPublish.AccessResult.RefreshRefused] with no write and no request: a connection made by one account
+     * never renews or opens a Return with another's token. [owner] signing in again is served as before.
+     */
+    @Synchronized fun getFor(owner: String): ConnectedPublish.AccessResult {
+        val held = cached ?: if (locallySignedOut) null else store.loadRefreshState()
+        return if (held?.subject != owner) ConnectedPublish.AccessResult.RefreshRefused else get()
+    }
+
+    /**
      * The access token, refreshed only now that it is needed (no timer refreshes). [linkBad]: the network is known to
      * be failing; a token that still works (inside the 60 s early-refresh skew but not expired) is used as is rather
      * than start a refresh on an unreliable link.
      */
     @Synchronized fun get(linkBad: Boolean = false): ConnectedPublish.AccessResult {
         if (locallySignedOut) return ConnectedPublish.AccessResult.RefreshRefused
+        val held = cached ?: store.loadRefreshState()
+        currentSubject = held?.subject
         saveIfNeeded()
         // A usable access token in memory does not prove its successor refresh token reached disk.
         if (unsaved) return ConnectedPublish.AccessResult.Unreachable
         cached?.takeIf { it.accessValid(nowMs()) || (linkBad && it.accessValid(nowMs(), skewMs = 0)) }
             ?.let { return ConnectedPublish.AccessResult.Token(it.access) }
-        val current = cached ?: store.loadRefreshState() ?: return ConnectedPublish.AccessResult.RefreshRefused
+        val current = held ?: return ConnectedPublish.AccessResult.RefreshRefused
         val refresh = current.refresh ?: return ConnectedPublish.AccessResult.RefreshRefused
         val retryId = current.refreshRetryId ?: Base64Url.encodeToString(ByteArray(16).also(random::nextBytes)).also { id ->
             cached = current.withRefreshRetryId(id)
@@ -134,7 +157,9 @@ internal class AccessTokens(
         }.getOrElse { return ConnectedPublish.AccessResult.Unreachable }
         if (r.status == 200 && r.body != null) {
             val first = current.firstAuthMs
-            val t = runCatching { Tokens.fromTokenResponse(r.body, nowMs(), refresh).withFirstAuth(first) }
+            val t = runCatching {
+                Tokens.fromTokenResponse(r.body, nowMs(), refresh).withFirstAuth(first).withSubject(current.subject)
+            }
                 .getOrElse { return ConnectedPublish.AccessResult.Unreachable }
             cached = t
             unsaved = true
@@ -145,6 +170,7 @@ internal class AccessTokens(
         val error = r.body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }
         return if ((r.status == 400 || r.status == 401) && error == "invalid_grant") {
             cached = null
+            currentSubject = null
             store.clear()
             chainFirstAuthMs = null
             ConnectedPublish.AccessResult.RefreshRefused

@@ -190,16 +190,19 @@ class AccountActivity : Activity() {
         body.addView(text("Loading…", 15f, MUTED))
         io {
             tokens.publishCachedChainSnapshot()
-            val result: Any = when (val a = tokens.get()) {
-                is ConnectedPublish.AccessResult.Token -> runCatching { api.engines(a.value) }.getOrElse { it }
-                else -> a
+            val (a, owner) = tokens.owned()
+            val result: Any = when {
+                a !is ConnectedPublish.AccessResult.Token -> a
+                // Stored before the account was recorded: only a new sign-in can say whose connections these are.
+                owner == null -> ConnectedPublish.AccessResult.RefreshRefused
+                else -> runCatching { api.engines(a.value) }.getOrElse { it }
             }
             tokens.refreshChainSnapshot()
-            main.post { if (alive) showEngines(result) }
+            main.post { if (alive) showEngines(result, owner) }
         }
     }
 
-    private fun showEngines(result: Any) {
+    private fun showEngines(result: Any, owner: String?) {
         body.removeAllViews(); header("Engines")
         tokens.chain()?.text?.let { body.addView(text(it, 15f, WARN), lp(bottom = 8)) }
         @Suppress("UNCHECKED_CAST")
@@ -208,7 +211,7 @@ class AccountActivity : Activity() {
                 val engines = result as List<EngineEntry>
                 if (engines.isEmpty()) body.addView(text("No engines yet. An engine your organisation adds appears here.", 15f, MUTED))
                 else body.addView(text("Choose an engine to connect to.", 15f, MUTED), lp(bottom = 12))
-                engines.forEach { body.addView(engineCard(it), lp(bottom = 12)) }
+                engines.forEach { body.addView(engineCard(it, checkNotNull(owner)), lp(bottom = 12)) }
             }
             ConnectedPublish.AccessResult.RefreshRefused -> return signedOut("Your sign-in ended. Sign in again.")
             else -> {
@@ -219,7 +222,7 @@ class AccountActivity : Activity() {
         body.addView(button("Sign out") { signOut() }, lp(top = 24))
     }
 
-    private fun engineCard(e: EngineEntry): View {
+    private fun engineCard(e: EngineEntry, owner: String): View {
         val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = card(); setPadding(dp(16), dp(14), dp(16), dp(14)) }
         c.addView(text(e.name, 19f, bold = true))
         val status = when {
@@ -231,7 +234,7 @@ class AccountActivity : Activity() {
         if (e.online && e.canConnect) {
             c.isClickable = true; c.isFocusable = true
             c.contentDescription = "${e.name}, $status"
-            c.setOnClickListener { chooseSend(e) }
+            c.setOnClickListener { chooseSend(e, owner) }
         }
         return c
     }
@@ -243,24 +246,25 @@ class AccountActivity : Activity() {
 
     // ---- choose what to send, connect ---------------------------------------------------------------------------
 
-    private fun chooseSend(e: EngineEntry) {
+    private fun chooseSend(e: EngineEntry, owner: String) {
         body.removeAllViews(); header(e.name)
         if (e.publishObjects.isEmpty()) {
             body.addView(text("This engine has no phone source set up yet. Ask the operator to add one.", 15f, MUTED))
         }
         e.publishObjects.forEach { p ->
-            body.addView(button("Publish as ${p.id}", primary = true) { connect(e, p) }, lp(top = 12))
+            body.addView(button("Publish as ${p.id}", primary = true) { connect(e, p, owner) }, lp(top = 12))
         }
         body.addView(button("Engines") { loadEngines() }, lp(top = 24))
     }
 
-    private fun connect(e: EngineEntry, p: PublishObject) {
+    private fun connect(e: EngineEntry, p: PublishObject, owner: String) {
         body.removeAllViews(); header(e.name)
         body.addView(text("Connecting…", 15f, MUTED))
         io {
             val publish = runCatching {
                 val id = InstallationId.get(File(noBackupFilesDir, "installation-id"))
-                ConnectedPublish(api, { tokens.get() }, e, p, id, onAccessRejected = tokens::rejectAccessToken)
+                ConnectedPublish(api, { tokens.getFor(owner) }, e, p, id, onAccessRejected = tokens::rejectAccessToken,
+                    owner = owner)
             }.getOrNull()
             val (outcome, person) = runCatching { publish?.open() }.getOrNull() ?: (RenewOutcome.BACKEND_UNREACHABLE to null)
             main.post {
@@ -280,7 +284,7 @@ class AccountActivity : Activity() {
                         outcome == RenewOutcome.REFRESH_REFUSED -> "Your sign-in ended. Sign in again."
                         else -> "Could not connect. Check the connection and try again."
                     }, 15f, WARN))
-                    body.addView(button("Try again", primary = true) { connect(e, p) }, lp(top = 12))
+                    body.addView(button("Try again", primary = true) { connect(e, p, owner) }, lp(top = 12))
                     body.addView(button("Engines") { loadEngines() }, lp(top = 12))
                 }
             }

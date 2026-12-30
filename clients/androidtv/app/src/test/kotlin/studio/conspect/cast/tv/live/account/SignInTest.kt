@@ -18,7 +18,8 @@ class SignInTest {
     }
 
     private fun file() = Files.createTempDirectory("si").resolve("pending.json").toFile()
-    private val okTokens = EngineResponse(200, """{"token_type":"Bearer","access_token":"acc","expires_in":900,"refresh_token":"ref"}""", null)
+    private fun idToken(claims: String) = "h." + Base64Url.encodeToString(claims.toByteArray()) + ".sig"
+    private val okTokens = EngineResponse(200, """{"token_type":"Bearer","access_token":"acc","expires_in":900,"refresh_token":"ref","id_token":"${idToken("{\"sub\":\"u\"}")}"}""", null)
 
     private fun params(url: String) = parseForm(URI(url).rawQuery).mapValues { java.net.URLDecoder.decode(it.value.single(), "UTF-8") }
 
@@ -95,6 +96,20 @@ class SignInTest {
             val s = SignIn(Http(ArrayDeque(listOf(answer))), file())
             val state = params(s.begin())["state"]!!
             assertEquals(expect, s.complete("studio.conspect.cast.tv:/oauth2/callback?code=abc&state=$state"))
+        }
+    }
+
+    @Test fun theSubjectIsRecordedAndASignInWithoutOneIsRefused() {
+        fun signIn(idTokenField: String): SignIn.Result {
+            val body = """{"token_type":"Bearer","access_token":"acc","refresh_token":"ref"$idTokenField}"""
+            val s = SignIn(Http(ArrayDeque(listOf(EngineResponse(200, body, null)))), file())
+            val state = params(s.begin())["state"]!!
+            return s.complete("studio.conspect.cast.tv:/oauth2/callback?code=abc&state=$state")
+        }
+        val ok = signIn(""","id_token":"${idToken("{\"sub\":\"person-a\"}")}"""") as SignIn.Result.SignedIn
+        assertEquals("person-a", ok.tokens.subject)
+        for (missing in listOf("", ""","id_token":"${idToken("{}")}"""", ""","id_token":"${idToken("{\"sub\":null}")}"""")) {
+            assertEquals(SignIn.Result.Refused("no_subject"), signIn(missing))
         }
     }
 
