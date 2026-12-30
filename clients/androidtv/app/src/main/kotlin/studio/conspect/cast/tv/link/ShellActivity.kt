@@ -93,10 +93,12 @@ open class ShellActivity : Activity() {
         // and none did). This visible activity opens the live screen itself, with the ending recorded first so the
         // screen says the broadcast ENDED. Nothing is captured, so no foreground service (lead: no camera/mic
         // indicator, no live notification): a plain start only cancels the alert and clears the intent.
-        if (studio.conspect.cast.tv.live.service.LiveController.resumeExpired(kept, System.currentTimeMillis())) {
-            studio.conspect.cast.tv.live.service.OutcomeStore(studio.conspect.cast.tv.live.service.LiveService.outcomeFile(this))
-                .record(studio.conspect.cast.tv.live.service.OutcomeRecord(studio.conspect.cast.tv.live.service.Outcome.INTERRUPTED,
-                    kept.startedAtMs, kept.aliveAtMs, everSent = kept.sent))
+        if (studio.conspect.cast.tv.live.service.LiveController.resumeOpensPreview(kept, System.currentTimeMillis())) {
+            runCatching {
+                studio.conspect.cast.tv.live.service.OutcomeStore(studio.conspect.cast.tv.live.service.LiveService.outcomeFile(this))
+                    .record(studio.conspect.cast.tv.live.service.OutcomeRecord(studio.conspect.cast.tv.live.service.Outcome.INTERRUPTED,
+                        kept.startedAtMs, kept.aliveAtMs, everSent = kept.sent))
+            }
             openLive()
             runCatching { startService(Intent(this, studio.conspect.cast.tv.live.service.LiveService::class.java)
                 .setAction(studio.conspect.cast.tv.live.service.LiveService.ACTION_LATE_TAP)) }

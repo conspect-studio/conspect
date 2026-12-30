@@ -260,8 +260,8 @@ class LiveService : Service() {
                 if (promise(parsed)) apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
             }
             ACTION_RESUME_TAP -> readLiveIntent("resume tap").let { kept ->
-                // A tap past the resume window captures nothing: no capture types, no live notification (lead).
-                if (kept != null && LiveController.resumeExpired(kept, System.currentTimeMillis())) {
+                // A preview-only tap captures nothing: no capture types and no live notification.
+                if (kept != null && LiveController.resumeOpensPreview(kept, System.currentTimeMillis())) {
                     keepPromiseAndStop(null)
                     if (controller.mode == LiveMode.Idle) controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
                     apply(controller.on(LiveEvent.ResumeTap(SystemClock.elapsedRealtime(), System.currentTimeMillis())))

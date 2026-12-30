@@ -104,9 +104,9 @@ internal sealed class LiveMode {
 internal class LiveController {
     companion object {
         const val RESUME_WINDOW_MS = 5 * 60_000L
-        /** Pure: a tap on "interrupted" this late opens the preview instead of resuming (the activity and the
-         *  controller decide the same way). */
-        fun resumeExpired(intent: LiveIntent, wallNowMs: Long) = wallNowMs - intent.aliveAtMs > RESUME_WINDOW_MS
+        /** An ISO-only interruption or an expired tap opens preview without starting capture. */
+        fun resumeOpensPreview(intent: LiveIntent, wallNowMs: Long) =
+            !intent.sending || wallNowMs - intent.aliveAtMs > RESUME_WINDOW_MS
     }
 
     var mode: LiveMode = LiveMode.Idle
@@ -128,7 +128,7 @@ internal class LiveController {
         is LiveEvent.UserStart -> start(e.intent, e.nowMs)
         is LiveEvent.ResumeTap -> (mode as? LiveMode.Interrupted)?.let {
             // Stop live can leave an ISO take running. An interruption of that take is not consent to share again.
-            if (!it.intent.sending || resumeExpired(it.intent, e.wallNowMs)) {
+            if (resumeOpensPreview(it.intent, e.wallNowMs)) {
                 mode = LiveMode.Idle
                 listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent, LiveEffect.RecordInterrupted(it.intent),
                     LiveEffect.OpenPreview(it.intent))
