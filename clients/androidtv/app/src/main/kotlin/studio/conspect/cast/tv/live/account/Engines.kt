@@ -155,7 +155,11 @@ internal class AccountApi(private val http: EngineHttp, private val apiBase: Str
     }
 
     fun closeSession(grant: ConnectGrant, session: EngineSession) {
-        http.call("DELETE", "${grant.engineBaseUrl}/api/v1/account/sessions/${enc(session.sessionId)}", session.token)
+        closeSession(grant.engineBaseUrl, session)
+    }
+
+    fun closeSession(engineBaseUrl: String, session: EngineSession) {
+        http.call("DELETE", "$engineBaseUrl/api/v1/account/sessions/${enc(session.sessionId)}", session.token)
     }
 
     fun revokeGrant(access: String, engineId: String, grantId: String) {

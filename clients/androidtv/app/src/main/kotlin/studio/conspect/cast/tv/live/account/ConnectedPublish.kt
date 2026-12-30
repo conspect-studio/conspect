@@ -42,6 +42,15 @@ internal class ConnectedPublish(
     /** First connect: the same as a renewal, for the user's Go live. */
     fun open(): Pair<RenewOutcome, PersonReason?> = renew()
 
+    /** Worker only, after open returns and only if the screen never handed this object to the live rig. */
+    fun discardUnclaimed() {
+        val unused = session ?: return
+        val base = engineBaseUrl ?: return
+        session = null
+        engineBaseUrl = null
+        runCatching { api.closeSession(base, unused) }
+    }
+
     // OK with a person reason is a refusal, not a new session. A previous leg may still have a token.
     fun canEnterLive(outcome: RenewOutcome, person: PersonReason?): Boolean =
         outcome == RenewOutcome.OK && person == null && session != null

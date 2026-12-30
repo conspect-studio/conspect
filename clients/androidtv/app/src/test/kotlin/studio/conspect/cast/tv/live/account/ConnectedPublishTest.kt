@@ -43,6 +43,20 @@ class ConnectedPublishTest {
         assertTrue("toString names no secret", !p.toString().contains("ces1") && !p.toString().contains("cgr1"))
     }
 
+    @Test fun abandonedConnectClosesOnlyItsOwnSessionOnceEvenOnTransportFailure() {
+        val calls = mutableListOf<String>()
+        // No third response: the DELETE fails after the fake records it.
+        val p = publish(http(EngineResponse(201, grant, null), EngineResponse(201, session, null), calls = calls))
+        p.discardUnclaimed()
+        assertEquals(RenewOutcome.OK to null, p.open())
+        p.discardUnclaimed()
+        p.discardUnclaimed()
+        assertEquals(3, calls.size)
+        assertEquals("DELETE https://studio-a.example.net/api/v1/account/sessions/ses_1 ces1.", calls.last())
+        assertNull(p.engineBaseUrl)
+        assertTrue(runCatching { p.sessionToken() }.isFailure)
+    }
+
     @Test fun returnUsesItsOwnOutputSessionWithoutReplacingPublish() {
         val play = """{"sessionId":"ses_2","sessionToken":"ces1.PLAY","objectId":"out-1",
             "operations":["play_return"],"excludes":["cam-1"]}"""

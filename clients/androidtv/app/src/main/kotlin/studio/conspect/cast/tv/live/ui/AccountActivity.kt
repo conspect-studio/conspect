@@ -307,7 +307,10 @@ class AccountActivity : Activity() {
             }.getOrNull()
             val (outcome, person) = runCatching { publish?.open() }.getOrNull() ?: (RenewOutcome.BACKEND_UNREACHABLE to null)
             main.post {
-                if (!alive || mine != screen) return@post
+                if (!alive || mine != screen) {
+                    if (publish != null && publish.canEnterLive(outcome, person)) io { publish.discardUnclaimed() }
+                    return@post
+                }
                 if (publish != null && publish.canEnterLive(outcome, person)) {
                     LiveConnection.current = publish
                     startActivity(Intent(this, LiveActivity::class.java)
