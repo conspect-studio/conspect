@@ -62,6 +62,7 @@ internal data class ScreenFacts(
     val otherDevice: Boolean = false,
     /** The device's cameras: with one, no Switch is offered (lead, #1070). */
     val cameraCount: Int = 2,
+    val micAvailable: Boolean = true,
     /** A camera switch is under way: the button waits and says so (lead: five fast taps end on one camera). */
     val switching: Boolean = false,
     /** The last switch fell back ([studio.conspect.cast.tv.live.service.CameraSwitch.couldNotStart]). */
@@ -215,7 +216,7 @@ internal object LiveScreenModel {
                 else -> "ISO needs the camera"
             }, enabled = !live && cameraOk, icon = Icon.RECORD),
             Button(Slot.MIC, when { !f.micWanted -> "Mic off"; f.inCall -> "Mic in call"; f.muted -> "Mic muted"; else -> "Mic on" },
-                enabled = !f.inCall, amber = f.muted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
+                enabled = f.micAvailable && !f.inCall, amber = f.muted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
             when (f.phase) {
                 LivePhase.IDLE -> Button(Slot.GO_LIVE, if (f.isoWanted) "Stop ISO to go live" else "Go live",
                     enabled = canSend && !f.isoWanted, icon = Icon.ARROW_UP, primary = true)
@@ -239,6 +240,7 @@ internal object LiveScreenModel {
         val n2 = n
         val right: Triple<String?, Icon?, Boolean> = when {
             idle && !canSend -> Triple("Camera and mic off · turn one on to go live", Icon.WARNING, true)
+            idle && !f.camera -> Triple("Ready: mic only", Icon.CHECK, false)
             idle && f.cameraProblem != null -> Triple("Mic only: ${f.cameraProblem.replaceFirstChar { it.lowercase() }}", Icon.WARNING, true)
             idle -> Triple("Ready: " + if (f.micWanted) "camera + mic" else "camera", Icon.CHECK, false)
             f.phase == LivePhase.SENDING && f.overloaded -> Triple(OVERLOADED, Icon.WARNING, true)

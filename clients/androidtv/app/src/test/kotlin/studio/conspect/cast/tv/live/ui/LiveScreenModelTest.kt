@@ -14,6 +14,17 @@ class LiveScreenModelTest {
 
     private fun slot(s: Screen, slot: Slot) = s.buttons.single { it.slot == slot }
 
+    @Test fun singleTrackSourcesOnlyOfferTheirGrantedControls() {
+        val mic = LiveScreenModel.screen(idle.copy(camera = false))
+        assertTrue(slot(mic, Slot.GO_LIVE).enabled)
+        assertFalse(slot(mic, Slot.RECORD_ISO).enabled)
+        assertFalse(slot(mic, Slot.SWITCH).enabled)
+        assertFalse(slot(LiveScreenModel.screen(idle.copy(camera = false, micWanted = false)), Slot.GO_LIVE).enabled)
+        val video = LiveScreenModel.screen(idle.copy(micWanted = false, micAvailable = false))
+        assertFalse(slot(video, Slot.MIC).enabled)
+        assertTrue(slot(video, Slot.GO_LIVE).enabled)
+    }
+
     @Test fun goLiveIsAlwaysOneTapAndReadinessIsOnlyAChip() {
         val s = LiveScreenModel.screen(idle)
         assertEquals("3 to check", s.readinessChip)

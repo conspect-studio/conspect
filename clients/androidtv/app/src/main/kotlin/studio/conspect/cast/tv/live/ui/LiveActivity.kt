@@ -94,6 +94,11 @@ class LiveActivity : Activity() {
     private var resumed = false
     private var wantIso = false
     private var wantMic = true
+    private val selectedSource get() = studio.conspect.cast.tv.live.service.LiveConnection.current?.takeIf {
+        it.engine.engineId == intent.getStringExtra(EXTRA_ENGINE) && it.publish.id == intent.getStringExtra(EXTRA_OBJECT)
+    }?.publish
+    private val wantCamera get() = selectedSource?.camera != false
+    private val useMic get() = wantMic && selectedSource?.mic != false
     private var returnOn = true
     private var ended: EndReason? = null
     private var awayNote: String? = null
@@ -244,7 +249,7 @@ class LiveActivity : Activity() {
 
     // The service can own the camera even before binding completes or while its camera is temporarily closed.
     private fun syncPreview(running: Boolean = service?.state()?.mode is LiveMode.Running) {
-        if (running || LiveService.activeBroadcast) previewCamera.detach()
+        if (!wantCamera || running || LiveService.activeBroadcast) previewCamera.detach()
         else if (resumed && previewSurface != null) previewCamera.attach()
     }
 
@@ -549,16 +554,18 @@ class LiveActivity : Activity() {
             service?.everSent == true -> LivePhase.NOT_SENDING
             else -> LivePhase.CONNECTING
         }
-        if (!statusOnly) readinessRows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = true, wantMic = wantMic, wantIso = wantIso))
+        if (!statusOnly) readinessRows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = wantCamera, wantMic = useMic, wantIso = wantIso))
         val rig = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
         val flow = if (phase == LivePhase.SENDING) rig?.stopped() else null
         // Capture problems drive preview controls. Missing delivery drives only the live status.
         val problem = when {
+            !(r?.intent?.camera ?: wantCamera) -> null
             checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED -> "Camera permission off"
             r != null -> rig?.failure?.takeIf { it.startsWith("Camera") }
             else -> previewCamera.problem
         }
-        return ScreenFacts(phase, camera = r?.intent?.camera ?: true, micWanted = r?.intent?.mic ?: wantMic,
+        return ScreenFacts(phase, camera = r?.intent?.camera ?: wantCamera, micWanted = r?.intent?.mic ?: useMic,
+            micAvailable = r?.intent?.mic ?: (selectedSource?.mic != false),
             // REC only while the rig's file is really being written (a take that could not start shows no timer).
             muted = c?.muted == true, inCall = c?.inCall == true, iso = r?.iso == true && rig?.isoRecording == true,
             isoWanted = r?.iso == true,
@@ -924,8 +931,8 @@ class LiveActivity : Activity() {
     private fun goLive() {
         if ((service?.state()?.mode as? LiveMode.Running)?.iso == true) return
         val missing = buildList {
-            if (checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.CAMERA)
-            if (wantMic && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.RECORD_AUDIO)
+            if (wantCamera && checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.CAMERA)
+            if (useMic && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
                 add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -959,7 +966,8 @@ class LiveActivity : Activity() {
                 .setNegativeButton("Not now", null).show()
             return
         }
-        val i = LiveIntent(engine, obj, camera = true, mic = wantMic, iso = wantIso, returnOn = returnOn,
+        if (!wantCamera && !useMic) return
+        val i = LiveIntent(engine, obj, camera = wantCamera, mic = useMic, iso = wantCamera && wantIso, returnOn = returnOn,
             startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION), cameraId = chosenCamera)
         // The preview camera hands the device (and the camera gate) to the live camera, which shows on the same surface.
         previewCamera.detach()
@@ -1007,7 +1015,7 @@ class LiveActivity : Activity() {
     // ---- readiness list (opened from the chip) -------------------------------------------------------------------
 
     private fun readiness() {
-        val rows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = true, wantMic = wantMic, wantIso = wantIso))
+        val rows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = wantCamera, wantMic = useMic, wantIso = wantIso))
         val (check, ok) = ReadinessList.items(rows)
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(16)) }
         val scroll = ScrollView(this).apply { addView(body) }
