@@ -317,7 +317,10 @@ class AccountActivity : Activity() {
             main.post {
                 LiveConnection.endConnect(e.engineId, p.id)
                 if (!alive || mine != screen) {
-                    if (publish != null && publish.canEnterLive(outcome, person)) io { publish.discardUnclaimed() }
+                    if (publish != null && publish.canEnterLive(outcome, person)) {
+                        LiveConnection.discardSuperseded(e.engineId, p.id)
+                        io { publish.discardUnclaimed() }
+                    }
                     return@post
                 }
                 if (publish != null && publish.canEnterLive(outcome, person)) {

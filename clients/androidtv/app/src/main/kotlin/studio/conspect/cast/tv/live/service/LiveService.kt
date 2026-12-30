@@ -259,7 +259,9 @@ class LiveService : Service() {
             ACTION_START -> intent.getStringExtra(EXTRA_INTENT)?.let(LiveIntent::parse).let { parsed ->
                 // The selected session can be discarded after the activity queues this start.
                 if (parsed != null && !LiveConnection.installForStart(parsed.engineId, parsed.objectId)) {
-                    keepPromiseAndStop("Connect to the studio again to go live.")
+                    keepPromiseAndStop(if (LiveConnection.isConnecting(parsed.engineId, parsed.objectId))
+                        "Wait for the connection to finish, then try Go live again."
+                    else "Connect to the studio again to go live.")
                     if (controller.mode !is LiveMode.Running) {
                         // The screen released its preview before queuing this start. No rig owns it now.
                         publish()

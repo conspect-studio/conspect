@@ -142,7 +142,7 @@ internal object LiveConnection {
 
     /** Resolve the destination for a new broadcast without displacing an existing, running broadcast's rig. */
     fun installForStart(engineId: String, objectId: String): Boolean {
-        if ((engineId to objectId) in connecting) return false
+        if (isConnecting(engineId, objectId)) return false
         if (LiveService.activeBroadcast) return LiveService.rigFactory != null
         val current = LiveService.rigFactory
         if (current != null && current !== connectedFactory) return true // deliberate lab/test factory
@@ -154,6 +154,14 @@ internal object LiveConnection {
 
     // Main thread only, like the service's installForStart → StartMedia transition. Never lock across HTTP.
     private val connecting = mutableSetOf<Pair<String, String>>()
+    fun isConnecting(engineId: String, objectId: String): Boolean = (engineId to objectId) in connecting
+
+    /** A successful reconnect invalidates the old engine session even when its screen has since closed. */
+    fun discardSuperseded(engineId: String, objectId: String) {
+        val old = current ?: return
+        if (old.engine.engineId == engineId && old.publish.id == objectId) discardForStart(old)
+    }
+
     fun beginConnect(engineId: String, objectId: String): Boolean =
         !isRunningSource(engineId, objectId) && connecting.add(engineId to objectId)
 

@@ -950,6 +950,11 @@ class LiveActivity : Activity() {
         val obj = intent.getStringExtra(EXTRA_OBJECT) ?: return
         // Recheck on every entry, including permission callbacks. A restored screen has no publish session.
         if (!studio.conspect.cast.tv.live.service.LiveConnection.installForStart(engine, obj)) {
+            if (studio.conspect.cast.tv.live.service.LiveConnection.isConnecting(engine, obj)) {
+                AlertDialog.Builder(this).setMessage("Wait for the connection to finish, then try Go live again.")
+                    .setPositiveButton("OK", null).show()
+                return
+            }
             AlertDialog.Builder(this).setMessage("Connect to the studio again to go live.")
                 .setPositiveButton("Connect") { _, _ -> startActivity(Intent(this, AccountActivity::class.java)); finish() }
                 .setNegativeButton("Not now", null).show()

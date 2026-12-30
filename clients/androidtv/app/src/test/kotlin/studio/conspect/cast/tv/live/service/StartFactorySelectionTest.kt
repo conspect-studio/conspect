@@ -13,6 +13,21 @@ import studio.conspect.cast.tv.live.session.EngineResponse
 import studio.conspect.cast.tv.live.session.RenewOutcome
 
 class StartFactorySelectionTest {
+    @Test fun onlyAReplacementSessionInvalidatesTheEarlierSelectionForThatSource() {
+        val previous = LiveConnection.current
+        try {
+            val a = connected("engine-a", "cam-1")
+            LiveConnection.current = a
+            LiveConnection.discardSuperseded("engine-b", "cam-1")
+            LiveConnection.discardSuperseded("engine-a", "cam-2")
+            assertSame(a, LiveConnection.current)
+            LiveConnection.discardSuperseded("engine-a", "cam-1")
+            assertTrue(LiveConnection.current == null)
+        } finally {
+            LiveConnection.current = previous
+        }
+    }
+
     @Test fun pendingConnectPreventsStartAndDuplicateConnectUntilHandoff() {
         val previousFactory = LiveService.rigFactory
         val previousIntent = LiveService.activeIntent
