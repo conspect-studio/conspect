@@ -63,6 +63,8 @@ internal class LiveDestination(
                         try {
                             return source.acquire().also { owners[it] = source }
                         } catch (e: LeaseRefused) {
+                            // Preserve the person hold, but do not reuse the rejected credential on an explicit toggle.
+                            if (e.failure is LegFailure.PersonNeeded) current = null
                             if (e.failure is LegFailure.SessionAuth || e.failure == LegFailure.SessionEnded) {
                                 current = null
                                 // Retry on the Return leg's backoff, not by renewing the publish session.
