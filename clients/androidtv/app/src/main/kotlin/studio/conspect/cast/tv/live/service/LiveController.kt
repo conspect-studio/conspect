@@ -143,7 +143,7 @@ internal class LiveController {
             listOf(LiveEffect.MicLive(micSending), LiveEffect.Notify)
         } else emptyList()
         is LiveEvent.SetReturn -> running?.takeIf { it.live && it.intent.returnOn != e.on }?.let { r ->
-            val next = r.copy(intent = r.intent.copy(returnOn = e.on))
+            val next = r.copy(intent = r.intent.copy(returnOn = e.on, iso = r.iso, sending = r.live))
             mode = next
             listOf(LiveEffect.ReturnLive(e.on), LiveEffect.Persist(next.intent), LiveEffect.Notify)
         } ?: emptyList()

@@ -40,16 +40,39 @@ class LiveControllerTest {
         c.on(LiveEvent.UserStart(intent.copy(returnOn = false), 100))
 
         val changed = c.on(LiveEvent.SetReturn(true))
-        assertEquals(listOf(LiveEffect.ReturnLive(true), LiveEffect.Persist(intent.copy(returnOn = true)), LiveEffect.Notify), changed)
+        assertEquals(listOf(LiveEffect.ReturnLive(true), LiveEffect.Persist(intent.copy(returnOn = true, iso = true, sending = true)), LiveEffect.Notify), changed)
         assertEquals(true, (c.mode as LiveMode.Running).intent.returnOn)
         assertTrue(c.on(LiveEvent.SetReturn(true)).isEmpty())
-        assertEquals(listOf(LiveEffect.ReturnLive(false), LiveEffect.Persist(intent.copy(returnOn = false)), LiveEffect.Notify),
+        assertEquals(listOf(LiveEffect.ReturnLive(false), LiveEffect.Persist(intent.copy(returnOn = false, iso = true, sending = true)), LiveEffect.Notify),
             c.on(LiveEvent.SetReturn(false)))
 
         c.on(LiveEvent.StopLiveConfirmed)
         assertTrue(c.on(LiveEvent.SetReturn(true)).isEmpty())
         val idle = LiveController()
         assertTrue(idle.on(LiveEvent.SetReturn(true)).isEmpty())
+    }
+
+    @Test fun stopIsoThenReturnTogglePersistsCurrentIsoAndSendingFlags() {
+        val c = LiveController()
+        c.on(LiveEvent.UserStart(intent, 100))
+        c.on(LiveEvent.StopIso)
+        val running = c.mode as LiveMode.Running
+        assertFalse(running.iso)
+        assertTrue(running.live)
+
+        val persisted = c.on(LiveEvent.SetReturn(false)).filterIsInstance<LiveEffect.Persist>().single().intent
+        assertFalse(persisted.iso)
+        assertTrue(persisted.sending)
+        assertFalse(persisted.returnOn)
+        val saved = LiveIntentHeartbeat.stamp(persisted, nowMs = 90_000, batteryPercent = 16,
+            charging = false, everSent = true)
+        assertFalse(saved.iso)
+        assertTrue(saved.sending)
+        assertFalse(saved.returnOn)
+        assertEquals(90_000L, saved.aliveAtMs)
+        assertEquals(16, saved.batteryPercent)
+        assertFalse(saved.charging)
+        assertTrue(saved.sent)
     }
 
     @Test fun restoredReturnChoiceIsShownAndCanBeChangedWithoutChangingOtherIntentFields() {

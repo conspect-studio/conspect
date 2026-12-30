@@ -826,6 +826,8 @@ class LiveActivity : Activity() {
             Slot.RETURN -> if (service?.state()?.mode is LiveMode.Running) {
                 val current = (service?.state()?.mode as? LiveMode.Running)?.intent?.returnOn ?: returnOn
                 service?.setReturn(!current)
+                returnOn = !current
+                render()
             } else { returnOn = !returnOn; render() }
             Slot.SWITCH -> switchCamera()
             // Hold buttons act on the hold (or the accessible confirm); Going live is the tap already taken.

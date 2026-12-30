@@ -222,7 +222,8 @@ internal object LiveScreenModel {
             },
             // Lead (run 51904479070): "Return off" while live hid that this broadcast has no return at all.
             if (f.returnAvailable == false) Button(Slot.RETURN, "No return", enabled = false, icon = Icon.HEADPHONES)
-            else Button(Slot.RETURN, if (f.returnOn) "Return on" else "Return off", icon = Icon.HEADPHONES, active = f.returnOn),
+            else Button(Slot.RETURN, if (f.returnOn) "Return on" else "Return off",
+                enabled = live || !f.isoWanted, icon = Icon.HEADPHONES, active = f.returnOn),
             // Lead (#1070): with one camera nothing to switch to; during an ISO take the file keeps one camera's
             // orientation and size, so the switch waits and the button says why.
             when {

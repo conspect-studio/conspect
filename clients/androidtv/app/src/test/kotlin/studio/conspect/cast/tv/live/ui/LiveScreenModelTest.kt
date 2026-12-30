@@ -71,7 +71,9 @@ class LiveScreenModelTest {
         val on = LiveScreenModel.screen(f.copy(returnAvailable = true, returnOn = true)).buttons.first { it.slot == Slot.RETURN }
         assertEquals("Return on", on.label); assertTrue(on.enabled)
         val idle = LiveScreenModel.screen(f.copy(phase = LivePhase.IDLE, returnAvailable = null, returnOn = true)).buttons.first { it.slot == Slot.RETURN }
-        assertEquals("Return on", idle.label)
+        assertEquals("Return on", idle.label); assertTrue(idle.enabled)
+        val recording = f.copy(phase = LivePhase.IDLE, isoWanted = true, returnAvailable = null)
+        assertFalse(slot(LiveScreenModel.screen(recording), Slot.RETURN).enabled)
     }
 
     @Test fun theChipFollowsWhatEachMediumReallySends() {

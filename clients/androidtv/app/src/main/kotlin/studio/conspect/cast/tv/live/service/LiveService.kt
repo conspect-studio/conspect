@@ -462,7 +462,7 @@ class LiveService : Service() {
     private fun apply(effects: List<LiveEffect>) {
         for (fx in effects) when (fx) {
             is LiveEffect.Persist -> {
-                persistLive("intent") { store.save(fx.intent.copy(sent = fx.intent.sent || (everSent && fx.intent.startedAtMs == startedWallMs))) }
+                persistLive("intent") { store.save(stampIntent(fx.intent)) }
                 watch(true)
             }
             // Cleared first, then unbound: the watchdog sees no intent and stays silent.
@@ -656,13 +656,19 @@ class LiveService : Service() {
         override fun run() {
             val r = controller.mode as? LiveMode.Running ?: return
             val f = lastFacts
-            if (f != null) storedBattery = f.batteryPercent to f.charging
-            heartbeatWrite({ store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis(), sent = r.intent.sent || everSent,
-                batteryPercent = f?.batteryPercent ?: -1, charging = f?.charging ?: false)) }, { main.postDelayed(this, HEARTBEAT_MS) })
+            heartbeatWrite({ store.save(stampIntent(r.intent.copy(iso = r.iso, sending = r.live))) }, { main.postDelayed(this, HEARTBEAT_MS) })
         }
     }
 
     private fun heartbeat() { main.removeCallbacks(beat); main.post(beat) }
+
+    /** Apply the same fresh liveness/battery metadata to interactive intent writes and periodic heartbeats. */
+    private fun stampIntent(intent: LiveIntent): LiveIntent {
+        val f = lastFacts
+        if (f != null) storedBattery = f.batteryPercent to f.charging
+        return LiveIntentHeartbeat.stamp(intent, System.currentTimeMillis(), f?.batteryPercent ?: -1,
+            f?.charging ?: false, everSent && intent.startedAtMs == startedWallMs)
+    }
 
     internal fun notifyLive() {
         val live = controller.mode as? LiveMode.Running ?: return
