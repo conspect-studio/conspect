@@ -106,7 +106,7 @@ class ShellScreen(
     }
 
     /** [reviewing] shows the exact-rights approval; otherwise a pending link shows a card that opens it. */
-    fun render(s: LinkState, reviewing: Boolean) {
+    fun render(s: LinkState, reviewing: Boolean, onReturn: (() -> Unit)? = null) {
         detach()
         current = s
         root.removeAllViews(); headerView = null; accept = null; rejectButton = null; scrollView = null; hint = null; ready = null; barOuter = null
@@ -129,7 +129,12 @@ class ShellScreen(
             s.phase == Phase.PENDING && reviewing -> approval(s, body, bar)
             s.phase == Phase.PENDING -> pendingCard(s, body, bar)
             s.phase == Phase.LINKED -> linked(s, body, bar)
-            else -> unlinked(body)
+            else -> {
+                if (onReturn != null && !tv && !simulated) {
+                    action(bar, button(context.getString(R.string.return_to_broadcast), primary = true, onClick = onReturn))
+                }
+                unlinked(body)
+            }
         }
         body.setPadding(pad, dp(12), pad, dp(28))
         scroll.addView(body)

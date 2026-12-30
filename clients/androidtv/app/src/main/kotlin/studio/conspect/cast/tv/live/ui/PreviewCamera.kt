@@ -17,6 +17,7 @@ import studio.conspect.cast.tv.live.service.SourceFailure
 internal class PreviewCamera(private val context: Context, private val changed: () -> Unit) {
     private val lock = Any()
     private val opens = PreviewOpenGeneration()
+    private val reattach = PreviewReattach()
     private val callbackHandler = Handler(android.os.Looper.getMainLooper())
     private var thread: HandlerThread? = null
     private var device: CameraDevice? = null
@@ -29,7 +30,9 @@ internal class PreviewCamera(private val context: Context, private val changed: 
 
     @SuppressLint("MissingPermission")
     fun attach() {
-        if (attached || LivePreview.liveCameraOpen) return
+        synchronized(lock) {
+            if (attached || LivePreview.liveCameraOpen || reattach.deferIfOwned()) return
+        }
         val surface = LivePreview.surface?.takeIf { it.isValid } ?: return
         if (context.checkSelfPermission(CAMERA) != PERMISSION_GRANTED) { fail("Camera permission off"); return }
         val manager = context.getSystemService(CameraManager::class.java) ?: return
@@ -41,12 +44,13 @@ internal class PreviewCamera(private val context: Context, private val changed: 
         val token = Any()
         val generation = synchronized(lock) {
             if (attached || LivePreview.liveCameraOpen) return
+            if (reattach.deferIfOwned()) return
             if (!cameraGate.acquire(token)) { fail("Camera in use by the ISO recording"); return }
-            val released = java.util.concurrent.atomic.AtomicBoolean(false)
-            val next = opens.attach { if (released.compareAndSet(false, true)) cameraGate.release(token) } ?: run {
+            val next = opens.attach { releaseGate(token) } ?: run {
                 cameraGate.release(token)
                 return
             }
+            reattach.acquired()
             attached = true
             activeGeneration = next
             next
@@ -124,6 +128,7 @@ internal class PreviewCamera(private val context: Context, private val changed: 
 
     fun detach() {
         val resources = synchronized(lock) {
+            reattach.cancel()
             if (!attached) {
                 opens.detach(activeGeneration)
                 null
@@ -139,6 +144,17 @@ internal class PreviewCamera(private val context: Context, private val changed: 
         }
         resources?.let(::closeResources)
         LivePreview.unlisten(onPreview)
+    }
+
+    private fun releaseGate(token: Any) {
+        val retry = synchronized(lock) {
+            if (!cameraGate.release(token)) return
+            reattach.released()
+        }
+        if (retry) callbackHandler.post {
+            // A later pause/surface detach may have cancelled this while the callback was queued.
+            if (synchronized(lock) { reattach.takeReady() }) attach()
+        }
     }
 
     private var activeGeneration = 0L

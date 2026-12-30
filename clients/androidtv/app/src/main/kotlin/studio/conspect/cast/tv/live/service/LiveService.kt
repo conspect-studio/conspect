@@ -74,7 +74,13 @@ class LiveService : Service() {
         const val LEFT_ALERT_DELAY_MS = 2_000L
         @Volatile internal var rigFactory: ((Context, LiveIntent, onChanged: () -> Unit) -> MediaRig)? = null
         @Volatile internal var activeRig: MediaRig? = null
+        // The running destination remains authoritative even when persistence failed or is stale.
+        @Volatile internal var activeIntent: LiveIntent? = null
         @Volatile internal var activeBroadcast = false
+            set(value) {
+                field = value
+                if (!value) activeIntent = null
+            }
 
         /** Called from the app's start: a persisted intent means the last process died while live. */
         internal fun checkInterrupted(context: Context, by: String = "app-start", exitKnown: ExitKind? = null) {
@@ -466,6 +472,7 @@ class LiveService : Service() {
             }
             is LiveEffect.StartMedia -> {
                 everSent = false; startedWallMs = fx.intent.startedAtMs
+                activeIntent = fx.intent
                 activeBroadcast = true
                 if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
                 activeRig = rig

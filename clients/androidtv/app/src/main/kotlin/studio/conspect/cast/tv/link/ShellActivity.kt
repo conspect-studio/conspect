@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import studio.conspect.cast.tv.live.service.LiveService
 
 /**
  * Phone/tablet launcher shell (and, by explicit component, the TV shell). Local state only: there is no network,
@@ -123,11 +124,20 @@ open class ShellActivity : Activity() {
         return true
     }
 
+    // Bringing the task forward need not deliver a new intent. Back from Live must not bounce straight back in.
+    override fun onResume() {
+        super.onResume()
+        if (showReturn != LiveService.activeBroadcast) draw()
+    }
+
+    private var showReturn = false
+
     /** The ordinary live-notification/launcher route only reveals the running broadcast; it never starts media. */
     internal fun openExistingBroadcast(): Boolean {
-        if (!studio.conspect.cast.tv.live.service.LiveService.activeBroadcast) return false
-        val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
-            studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load() ?: return false
+        if (!LiveService.activeBroadcast) return false
+        val kept = LiveService.activeIntent ?: try {
+            studio.conspect.cast.tv.live.service.LiveIntentStore(LiveService.intentFile(this)).load()
+        } catch (_: Exception) { null } ?: return false
         startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
@@ -145,7 +155,10 @@ open class ShellActivity : Activity() {
             dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
             unregisterBack = { dispatcher.unregisterOnBackInvokedCallback(callback) }
         }
-        screen.render(state, inApproval)
+        showReturn = LiveService.activeBroadcast
+        screen.render(state, inApproval, onReturn = if (showReturn) {
+            { if (!openExistingBroadcast()) draw() }
+        } else null)
     }
 
     private fun clearApprovalBack() {

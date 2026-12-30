@@ -8,6 +8,41 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PreviewOpenGenerationTest {
+    @Test fun switchWaitsForPendingOpenOrWorkerCloseAndRetriesOnlyOnce() {
+        for (pending in listOf(true, false)) {
+            val opens = PreviewOpenGeneration()
+            val retry = PreviewReattach()
+            var posted = false
+            val old = opens.attach { posted = retry.released() }!!
+            retry.acquired()
+            if (!pending) assertNull(opens.resolved(old))
+            val workerRelease = opens.detach(old)
+            assertTrue(retry.deferIfOwned())
+            assertTrue(retry.deferIfOwned())
+            assertFalse(retry.takeReady())
+            assertFalse(posted)
+            requireNotNull(workerRelease ?: opens.resolved(old)).invoke()
+            assertTrue(posted)
+            assertTrue(retry.takeReady())
+            assertFalse(retry.takeReady())
+            assertNotNull(opens.attach { })
+        }
+    }
+
+    @Test fun pauseCancelsWantedAttachEvenAfterMainCallbackWasPosted() {
+        val retry = PreviewReattach()
+        retry.acquired()
+        assertTrue(retry.deferIfOwned())
+        retry.cancel()
+        assertFalse(retry.released())
+        assertFalse(retry.deferIfOwned())
+        retry.acquired()
+        assertTrue(retry.deferIfOwned())
+        assertTrue(retry.released())
+        retry.cancel()
+        assertFalse(retry.takeReady())
+    }
+
     @Test fun detachMakesPendingOpenStaleAndLaterAttachGetsIndependentGeneration() {
         val state = PreviewOpenGeneration()
         val released = mutableListOf<String>()

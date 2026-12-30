@@ -12,6 +12,9 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import studio.conspect.cast.tv.live.service.LiveIntent
+import studio.conspect.cast.tv.live.service.LiveService
+import studio.conspect.cast.tv.live.ui.LiveActivity
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35])
@@ -38,6 +41,39 @@ class OfflineEntryTest {
         assertNull(setup.extras)
         assertNull(setup.data)
         assertNull(shell.nextStartedActivity)
+    }
+
+    @Test fun resumeWithoutNewIntentOffersExplicitReturnOnlyWhileRunning() {
+        val controller = Robolectric.buildActivity(ShellActivity::class.java).setup()
+        val activity = controller.get()
+        val shell = shadowOf(activity)
+        fun entry() = buttons(activity.findViewById(android.R.id.content)).singleOrNull { it.text == "Return to broadcast" }
+        assertNull(entry())
+        try {
+            controller.pause().stop()
+            LiveService.activeIntent = LiveIntent("engine", "object", true, false, false, false, 42L, destination = "Studio")
+            LiveService.activeBroadcast = true
+            controller.restart().start().resume()
+            assertNull(shell.nextStartedActivity)
+            assertTrue(requireNotNull(entry()).performClick())
+            val target = requireNotNull(shell.nextStartedActivity)
+            assertEquals(LiveActivity::class.java.name, target.component?.className)
+            assertEquals("engine", target.getStringExtra(LiveActivity.EXTRA_ENGINE))
+            assertEquals("object", target.getStringExtra(LiveActivity.EXTRA_OBJECT))
+            assertEquals("Studio", target.getStringExtra(LiveActivity.EXTRA_DESTINATION))
+            assertFalse(target.hasExtra(LiveActivity.EXTRA_SIGN_IN))
+            assertNull(shell.nextStartedService)
+            controller.pause().stop().restart().start().resume()
+            assertNull(shell.nextStartedActivity)
+            val stale = requireNotNull(entry())
+            LiveService.activeBroadcast = false
+            stale.performClick()
+            assertNull(shell.nextStartedActivity)
+            assertNull(entry())
+        } finally {
+            LiveService.activeBroadcast = false
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test fun tvHasNoRecordingEntry() {
