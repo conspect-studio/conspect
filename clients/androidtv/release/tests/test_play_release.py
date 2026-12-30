@@ -240,11 +240,17 @@ class Publish(Base):
         self.assertEqual(play.calls, [])
 
     def test_refuses_incomplete_bootstrap_evidence_before_play_calls(self):
-        cases = ((None, None), (["qa"], "accepted"), (["qa", "tv:qa"], "shared-track"))
+        cases = ((None, None), (["qa"], "accepted"), (["qa", "tv:qa"], "shared-track"),
+                 (["qa", "tv:qa"], None))
         for index, (tracks, acceptance) in enumerate(cases):
             with self.subTest(tracks=tracks, acceptance=acceptance):
                 ledger = pr.Ledger(self.dir / f"incomplete-{index}")
-                ledger.put({**self.ledger.get(PKG, self.boot_code), "tracks": tracks, "tvSameCode": acceptance})
+                row = {**self.ledger.get(PKG, self.boot_code), "tracks": tracks}
+                if acceptance is None:
+                    del row["tvSameCode"]
+                else:
+                    row["tvSameCode"] = acceptance
+                ledger.put(row)
                 play = self.boot_play()
                 with self.assertRaisesRegex(pr.Refused, "bootstrap.*both tracks"):
                     pr.publish(self.manifest, self.aab, ledger, play)
