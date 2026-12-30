@@ -529,7 +529,8 @@ class LiveActivity : Activity() {
             switching = r != null && rig?.switching == true, switchNotice = if (r != null) rig?.switchNotice else null,
             lowLight = if (r != null) rig?.lowLight else null,
             refusal = if (r != null) rig?.notices?.filterIsInstance<studio.conspect.cast.tv.live.session.Notice.Refused>()
-                ?.firstOrNull()?.let(studio.conspect.cast.tv.live.session.RefusalWords::line) else null)
+                ?.firstOrNull()?.let(studio.conspect.cast.tv.live.session.RefusalWords::line) else null,
+            isoProblem = if (r != null && !r.iso) rig?.isoProblem else null)
     }
 
     private fun render() {

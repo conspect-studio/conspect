@@ -51,6 +51,30 @@ class LiveControllerTest {
         assertTrue(LiveEffect.StopService in d.on(LiveEvent.StopLiveConfirmed))
     }
 
+    @Test fun isoStartFailureIsTerminalAndPreservesLiveOnlyWhenLiveRemains() {
+        val liveAndIso = LiveController()
+        liveAndIso.on(LiveEvent.UserStart(intent, 0))
+        val keptLive = liveAndIso.on(LiveEvent.IsoStartFailed("Not enough free space"))
+        assertTrue(LiveEffect.IsoFailure("Not enough free space") in keptLive)
+        assertTrue(keptLive.contains(LiveEffect.Persist(intent.copy(iso = false, sending = true))))
+        assertFalse(keptLive.contains(LiveEffect.ReleaseLocks) || keptLive.contains(LiveEffect.StopService))
+        assertEquals(false, (liveAndIso.mode as LiveMode.Running).iso)
+
+        val isoOnly = LiveController()
+        isoOnly.on(LiveEvent.UserStart(intent.copy(sending = false), 0))
+        isoOnly.on(LiveEvent.StopLiveConfirmed)
+        val stopped = isoOnly.on(LiveEvent.IsoStartFailed("Camera unavailable"))
+        assertTrue(LiveEffect.IsoFailure("Camera unavailable") in stopped)
+        assertTrue(LiveEffect.ClearIntent in stopped && LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU) in stopped &&
+            LiveEffect.ReleaseLocks in stopped && LiveEffect.StopService in stopped)
+        assertEquals(LiveMode.Ended(Outcome.STOPPED_BY_YOU), isoOnly.mode)
+
+        val userStopped = LiveController()
+        userStopped.on(LiveEvent.UserStart(intent, 0))
+        userStopped.on(LiveEvent.StopIso)
+        assertTrue(userStopped.on(LiveEvent.IsoStartFailed("stale")).isEmpty())
+    }
+
     /** Lead (#1070): the app never ends a broadcast for battery; only the phone switching off does. A seen shutdown
      *  closes the ISO before the service stops and records the battery outcome; live and the ISO both stop. */
     @Test fun aSeenShutdownClosesTheIsoSafelyAndSaysSoNextTime() {

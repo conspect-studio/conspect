@@ -68,6 +68,8 @@ internal data class ScreenFacts(
     val switchNotice: String? = null,
     /** The camera delivers fewer frames than the rate ([studio.conspect.cast.tv.live.service.CameraChoice.lowLight]). */
     val lowLight: String? = null,
+    /** A terminal failed ISO start, distinct from camera or live-publish failures. */
+    val isoProblem: String? = null,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -186,6 +188,7 @@ internal object LiveScreenModel {
             f.phase != LivePhase.IDLE && f.personHold != null -> studio.conspect.cast.tv.live.session.PersonWords.line(f.personHold, f.iso)
             f.phase != LivePhase.IDLE && f.otherDevice -> studio.conspect.cast.tv.live.session.PersonWords.OTHER_DEVICE
             f.phase != LivePhase.IDLE && f.refusal != null -> f.refusal
+            f.phase != LivePhase.IDLE && !f.iso && f.isoProblem != null -> f.isoProblem
             cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
             f.phase != LivePhase.IDLE && f.switchNotice != null -> f.switchNotice
             f.phase != LivePhase.IDLE && f.batteryWarning != null -> f.batteryWarning
@@ -253,6 +256,7 @@ internal object LiveScreenModel {
             banner == null -> null
             banner == f.lowLight -> "slow-camera"
             banner == f.batteryWarning -> "battery:" + (batteryBand(banner) ?: banner)
+            banner == f.isoProblem -> "iso:" + banner
             else -> banner
         }
         return Screen(chip, if (title != null) readiness else null, banner, buttons, meterInRow = f.fontScale < FOLD_SCALE,

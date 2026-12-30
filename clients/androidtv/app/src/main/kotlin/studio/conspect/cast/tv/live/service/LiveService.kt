@@ -448,10 +448,19 @@ class LiveService : Service() {
                 displayRotated()
                 // Audible on screen or off: a recording that stopped reaching storage is never silent (lead).
                 (rig as? LiveRig)?.onIsoStalled = { main.post { post(listOf(OffScreenEvent.ISO_STALLED)) } }
+                (rig as? LiveRig)?.onIsoStartFailed = { reason -> main.post { apply(controller.on(LiveEvent.IsoStartFailed(reason))) } }
                 rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor(); watchShutdown(true)
             }
             LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork() }
             LiveEffect.StopIso -> rig?.stopIso()
+            is LiveEffect.IsoFailure -> {
+                android.util.Log.w("LiveService", "ISO failed to start: ${fx.reason}")
+                if (controller.mode is LiveMode.Running) {
+                    notifyLive()
+                    getSystemService(NotificationManager::class.java)?.notify(
+                        LiveNotifications.ID_EVENT, LiveNotifications.notStarted(this, fx.reason))
+                }
+            }
             is LiveEffect.RecordOutcome -> {
                 OutcomeStore(outcomeFile(this)).record(OutcomeRecord(fx.outcome,
                     startedWallMs, System.currentTimeMillis(), everSent, if (everSent) null else rig?.failure))

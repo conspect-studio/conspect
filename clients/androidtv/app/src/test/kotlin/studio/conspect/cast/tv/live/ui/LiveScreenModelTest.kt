@@ -190,4 +190,11 @@ class LiveScreenModelTest {
         assertTrue(slot(LiveScreenModel.screen(live.copy(switchNotice = note)), Slot.SWITCH).enabled)
         assertEquals(null, LiveScreenModel.screen(idle.copy(switchNotice = note)).banner)
     }
+
+    @Test fun terminalIsoFailureIsShownWhileLiveContinues() {
+        val live = idle.copy(phase = LivePhase.SENDING, isoProblem = "Not enough free space for the ISO")
+        val screen = LiveScreenModel.screen(live)
+        assertEquals("Not enough free space for the ISO", screen.banner)
+        assertEquals("Record ISO", slot(screen, Slot.RECORD_ISO).label)
+    }
 }

@@ -22,6 +22,8 @@ internal sealed class LiveEvent {
     data object StopLiveConfirmed : LiveEvent()
     /** The ISO's own stop. */
     data object StopIso : LiveEvent()
+    /** The requested ISO could not be opened; preserve a live leg, otherwise end and release the service. */
+    data class IsoStartFailed(val reason: String) : LiveEvent()
     /** The in-app "Stop all". */
     data object StopAll : LiveEvent()
     /** The persistent notification was swiped away: re-post it, nothing stops. */
@@ -67,6 +69,7 @@ internal sealed class LiveEffect {
     data class StartMedia(val intent: LiveIntent) : LiveEffect()
     data object StopLive : LiveEffect()
     data object StopIso : LiveEffect()
+    data class IsoFailure(val reason: String) : LiveEffect()
     data class MicLive(val on: Boolean) : LiveEffect()
     data class Cue(val cue: LiveCue) : LiveEffect()
     data object PostInterrupted : LiveEffect()
@@ -138,6 +141,7 @@ internal class LiveController {
         LiveEvent.StopCancel -> if (confirmingStop) { confirmingStop = false; listOf(LiveEffect.Notify) } else emptyList()
         LiveEvent.StopLiveConfirmed -> stopParts(live = true, iso = false)
         LiveEvent.StopIso -> stopParts(live = false, iso = true)
+        is LiveEvent.IsoStartFailed -> isoStartFailed(e.reason)
         LiveEvent.StopAll -> stopParts(live = true, iso = true)
         LiveEvent.NotificationDismissed -> if (running != null) listOf(LiveEffect.Notify) else emptyList()
         LiveEvent.CallStarted -> if (!inCall) {
@@ -213,6 +217,28 @@ internal class LiveController {
                 reset()
                 addAll(listOf(LiveEffect.ClearIntent, LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU),
                     LiveEffect.ReleaseLocks, LiveEffect.StopService))
+            }
+        }
+    }
+
+    private fun isoStartFailed(reason: String): List<LiveEffect> {
+        val r = running ?: return emptyList()
+        if (!r.iso) return emptyList()
+        val next = r.copy(iso = false)
+        return buildList {
+            add(LiveEffect.StopIso)
+            add(LiveEffect.IsoFailure(reason))
+            if (next.live) {
+                mode = next
+                add(LiveEffect.Persist(r.intent.copy(iso = false, sending = next.live)))
+                add(LiveEffect.Notify)
+            } else {
+                mode = LiveMode.Ended(Outcome.STOPPED_BY_YOU)
+                reset()
+                add(LiveEffect.ClearIntent)
+                add(LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU))
+                add(LiveEffect.ReleaseLocks)
+                add(LiveEffect.StopService)
             }
         }
     }
