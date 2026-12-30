@@ -105,6 +105,7 @@ internal class LiveRig(
     isoConfig: LiveVideoConfig? = null,
     private val onPublishHeld: (() -> Unit)? = null,
     internal val sourceGrants: studio.conspect.cast.tv.live.account.PublishObject? = null,
+    override val accountOwner: String? = null,
 ) : MediaRig {
     /** Opens the store reservation and the recorder for one take; [IsoTake.close] publishes it. */
     internal fun interface IsoTakeFactory {

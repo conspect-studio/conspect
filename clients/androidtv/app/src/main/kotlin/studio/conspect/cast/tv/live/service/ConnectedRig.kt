@@ -35,6 +35,7 @@ internal class LiveDestination(
     val returnLeases: (() -> LeaseSource)? = null,
     val onPublishHeld: (() -> Unit)? = null,
     val sourceGrants: studio.conspect.cast.tv.live.account.PublishObject? = null,
+    val accountOwner: String? = null,
 ) {
     override fun toString() = "LiveDestination(<redacted>)"
 
@@ -44,6 +45,7 @@ internal class LiveDestination(
             publish::sessionToken, renew = publish::renew,
             onPublishHeld = { LiveConnection.discardForStart(publish) },
             sourceGrants = publish.publish,
+            accountOwner = publish.owner,
             returnLeases = publish.engine.returnFor(publish.publish.id)?.let { output ->
                 val leases = object : LeaseSource {
                     // Overlapping renewals must release each lease at its original address with its own session.
@@ -113,7 +115,8 @@ internal object ConnectedRig {
             MoqReturnLeg(context, leasesForReturn(), destination.tls, changed2)
         } }, isoFor = cameraId?.let { id -> RigIso(context) { camera?.cameraId ?: id } },
             onPublishHeld = destination.onPublishHeld,
-            sourceGrants = destination.sourceGrants).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
+            sourceGrants = destination.sourceGrants,
+            accountOwner = destination.accountOwner).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
 }
 
@@ -144,6 +147,9 @@ internal object LiveConnection {
         if (current != null && current !== connectedFactory) return true // deliberate lab/test factory
         return installFor(engineId, objectId)
     }
+
+    /** The account of the rig that is running now, not of [current], which a later connection may have replaced. */
+    val runningOwner: String? get() = LiveService.activeRig?.accountOwner
 
     /** The person signed in again (interactive sign-in finished): renew and resume what was held, no tap. */
     fun signedIn() { onSignedIn?.invoke() }

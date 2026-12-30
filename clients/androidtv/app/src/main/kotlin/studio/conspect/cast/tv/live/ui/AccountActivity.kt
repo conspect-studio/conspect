@@ -89,10 +89,8 @@ class AccountActivity : Activity() {
             main.post {
                 if (callbackAccepted || !alive) return@post
                 when (result) {
-                    is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable -> {
-                        if (shouldNotifyLiveResume(resume)) LiveConnection.signedIn()
-                        afterSignIn()
-                    }
+                    is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable ->
+                        continueSignedIn()
                     ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
                     null -> retrySignOut()
                 }
@@ -109,6 +107,10 @@ class AccountActivity : Activity() {
         body.removeAllViews()
         body.addView(text("Conspect", 30f, bold = true).apply { gravity = Gravity.CENTER; setPadding(0, dp(96), 0, dp(8)) })
         body.addView(text("Sign in to connect to your engines", 17f, MUTED).apply { gravity = Gravity.CENTER })
+        if (resume && LiveConnection.runningOwner != null) {
+            body.addView(text("To resume your broadcast, sign in with the original account, " +
+                "the one that started it.", 15f, WARN).apply { gravity = Gravity.CENTER; setPadding(0, dp(16), 0, 0) })
+        }
         note?.let { body.addView(text(it, 15f, WARN).apply { gravity = Gravity.CENTER; setPadding(0, dp(16), 0, 0) }) }
         body.addView(button("Sign in with Conspect", primary = true) { openSignIn() }, lp(top = 64))
         body.addView(text("Opens a browser tab to sign in.", 14f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) })
@@ -160,8 +162,7 @@ class AccountActivity : Activity() {
                         val saved = runCatching { tokens.signedIn(r.tokens) }.getOrDefault(false)
                         main.post {
                             if (saved) {
-                                if (shouldNotifyLiveResume(resume)) LiveConnection.signedIn()
-                                if (alive) afterSignIn()
+                                continueSignedIn()
                             } else if (alive) {
                                 signedOut("Could not save this sign-in on this device. Try again.")
                             }
@@ -173,6 +174,18 @@ class AccountActivity : Activity() {
             }
         }
         return true
+    }
+
+    /**
+     * Signed in: resume the running broadcast if this is its account, even when this screen is gone; with another
+     * account, stay on sign-in (which says whose is needed).
+     */
+    private fun continueSignedIn() {
+        val owner = LiveConnection.runningOwner
+        val notify = shouldNotifyLiveResume(resume, owner, tokens.currentSubject)
+        if (notify) LiveConnection.signedIn()
+        if (!alive) return
+        if (resume && !notify) signedOut(null) else afterSignIn()
     }
 
     private fun afterSignIn() {

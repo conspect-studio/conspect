@@ -763,6 +763,8 @@ class LiveService : Service() {
  */
 internal interface MediaRig {
     val sending: Boolean
+    /** The account (OIDC `sub`) this rig was built to send as; null for lab and test rigs. Never changes. */
+    val accountOwner: String? get() = null
     fun start(intent: LiveIntent)
     fun stopLive()
     /** Closes the ISO file safely (moov written), keeping what was recorded. */
