@@ -84,7 +84,7 @@ internal class LiveVideoEncoder(
      * (BT.709 limited for live), so no range step is made in the shader. Off by default: the YUV path stays the
      * fallback until the GL path passes the emulator legs.
      */
-    surfaceInput: Boolean = false,
+    private val surfaceInput: Boolean = false,
 ) : FrameSink {
     private val thread = HandlerThread("live-video-enc").apply { start() }
     /** The encoder's input Surface in GL mode (null in YUV mode). */
