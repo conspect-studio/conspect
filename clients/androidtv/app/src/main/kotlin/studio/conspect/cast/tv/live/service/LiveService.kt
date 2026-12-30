@@ -260,7 +260,11 @@ class LiveService : Service() {
                 // The selected session can be discarded after the activity queues this start.
                 if (parsed != null && !LiveConnection.installForStart(parsed.engineId, parsed.objectId)) {
                     keepPromiseAndStop("Connect to the studio again to go live.")
-                    if (controller.mode !is LiveMode.Running) stopSelf(startId)
+                    if (controller.mode !is LiveMode.Running) {
+                        // The screen released its preview before queuing this start. No rig owns it now.
+                        publish()
+                        stopSelf(startId)
+                    }
                 } else if (promise(parsed)) {
                     apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
                 }
