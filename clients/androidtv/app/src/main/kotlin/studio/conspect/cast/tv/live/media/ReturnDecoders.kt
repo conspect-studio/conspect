@@ -530,7 +530,6 @@ internal class AudioDecoder(
         pending.clear(); pendingBytes = 0
         written = 0; firstMediaUs = Long.MIN_VALUE; runs.clear()
         reportFirst = true
-        first = true
         // A new leg: what was audible belongs to the old timeline.
         lastPlayedMediaUs = Long.MIN_VALUE
         underrunGate.restart(underruns, SystemClock.elapsedRealtime())
