@@ -300,4 +300,16 @@ class LiveControllerTest {
         val iso = LiveController(); iso.on(LiveEvent.UserStart(intent, 0)); iso.on(LiveEvent.StopLiveConfirmed)
         assertTrue(iso.on(LiveEvent.SessionNotice(true, true)).isEmpty())
     }
+
+    @Test fun stoppingLiveClearsSignInAlertEvenWhenIsoContinues() {
+        val c = LiveController()
+        c.on(LiveEvent.UserStart(intent.copy(iso = true), 0))
+        assertTrue(LiveEffect.SignInAlert(true) in c.on(LiveEvent.SessionNotice(true, true)))
+        assertTrue(LiveEffect.SignInAlert(false) in c.on(LiveEvent.StopLiveConfirmed))
+        assertTrue((c.mode as LiveMode.Running).iso)
+        assertTrue(c.on(LiveEvent.SessionNotice(true, true)).isEmpty())
+        c.on(LiveEvent.StopIso)
+        c.on(LiveEvent.UserStart(intent, 10))
+        assertTrue(LiveEffect.SignInAlert(true) in c.on(LiveEvent.SessionNotice(true, true)))
+    }
 }

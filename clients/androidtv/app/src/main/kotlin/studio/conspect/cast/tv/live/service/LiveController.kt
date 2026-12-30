@@ -175,7 +175,10 @@ internal class LiveController {
             reset()
             buildList {
                 if (r.iso) add(LiveEffect.StopIso)
-                if (r.live) add(LiveEffect.StopLive)
+                 if (r.live) {
+                     add(LiveEffect.StopLive)
+                     clearSignInAlert()?.let { add(it) }
+                 }
                 addAll(listOf(LiveEffect.ClearIntent, LiveEffect.RecordOutcome(outcome), LiveEffect.ReleaseLocks, LiveEffect.StopService))
             }
         } ?: emptyList()
@@ -192,6 +195,12 @@ internal class LiveController {
     }
 
     private fun reset() { confirmingStop = false; muted = false }
+
+    private fun clearSignInAlert(): LiveEffect.SignInAlert? {
+        if (!signInAlerted) return null
+        signInAlerted = false
+        return LiveEffect.SignInAlert(false)
+    }
 
     private fun start(intent: LiveIntent, nowMs: Long): List<LiveEffect> {
         if (running != null) return emptyList()
@@ -215,7 +224,10 @@ internal class LiveController {
         confirmingStop = false
         val next = r.copy(live = r.live && !stopLive, iso = r.iso && !stopIso)
         return buildList {
-            if (stopLive) add(LiveEffect.StopLive)
+            if (stopLive) {
+                add(LiveEffect.StopLive)
+                clearSignInAlert()?.let { add(it) }
+            }
             if (stopIso) add(LiveEffect.StopIso)
             if (next.live || next.iso) {
                 mode = next
