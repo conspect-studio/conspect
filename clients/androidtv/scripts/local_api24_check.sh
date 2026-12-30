@@ -30,7 +30,13 @@ for jar in "$S"/cp/*.jar; do
 done
 [[ -n "$full_sdk" && -n "$deps" ]] || fail 'Classpath needs the full SDK and dependency jars'
 base=$W/main/kotlin/studio/conspect/cast/tv
-src=("$base/live" "$base/iso/camera" "$base/iso/store" "$base"/iso/*.kt "$base/Passphrase.kt" "$R_STUBS" "$DEPS_STUBS")
+for dir in "$base/live" "$base/iso/camera" "$base/iso/store"; do
+    kotlin=("$dir"/**/*.kt)
+    [[ ${#kotlin[@]} -gt 0 ]] || fail "Kotlin source directory unavailable or empty: $dir"
+done
+iso_sources=("$base"/iso/*.kt)
+[[ ${#iso_sources[@]} -gt 0 && -r "$base/Passphrase.kt" ]] || fail "ISO or passphrase sources unavailable: $base"
+src=("$base/live" "$base/iso/camera" "$base/iso/store" "${iso_sources[@]}" "$base/Passphrase.kt" "$R_STUBS" "$DEPS_STUBS")
 ROOT=$(git rev-parse --show-toplevel) || exit 1
 RUN=$(mktemp -d "$ROOT/.android-api24.XXXXXXXX") || exit 1
 case "$RUN" in "$ROOT"/.android-api24.????????) ;; *) exit 1 ;; esac
@@ -52,7 +58,11 @@ low, high = errs(run / 'apiL.log'), errs(run / 'apiH.log')
 plain = [f'{f.split("/src/")[-1]}:{line}: {msg}' for (f, line), msg in sorted(high.items())]
 if int(sys.argv[2]) and not plain:
     plain.append('full-API compiler failed: ' + (run / 'apiH.log').read_text().strip())
-if int(sys.argv[3]) and not low:
+low_status = int(sys.argv[3])
+# Kotlin returns 1 for source errors; internal errors, termination and launcher failures are not API differences.
+if low_status not in (0, 1):
+    plain.append(f'API 24 compiler failed with unexpected exit {low_status}')
+elif low_status == 1 and not low:
     plain.append('API 24 compiler failed without source diagnostics: ' + (run / 'apiL.log').read_text().strip())
 for label, dest, status in [('full-API', 'apiH', sys.argv[2]), ('API 24', 'apiL', sys.argv[3])]:
     if status == '0' and not any((run / dest).rglob('*.class')):
