@@ -89,8 +89,6 @@ internal class MoqReturnPlayer(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO +
         kotlinx.coroutines.CoroutineExceptionHandler { _, t -> studio.conspect.cast.tv.live.media.Faults.report("return", t) })
     private val machine = LegMachine(TransportPolicy(listOf(Transport.MOQ)))
-    @Volatile private var stateSnapshot: LegState = LegState.Idle
-    val currentState: LegState get() = stateSnapshot
     private val lock = Any()
     private val feeds = AtomicInteger(0)
     private var gate: FeedGate? = null
@@ -105,6 +103,8 @@ internal class MoqReturnPlayer(
     private var current: Leg? = null
     private var pending: Leg? = null
     private var watchdog: Job? = null
+    private val mediaFlowEpoch = studio.conspect.cast.tv.live.media.MediaFlowEpochGate()
+    private var activeMediaLegId = -1
 
     @Volatile var returnMuted = false
         set(v) { field = v; audio?.muted = v }
@@ -208,6 +208,8 @@ internal class MoqReturnPlayer(
     /** A held leg (auth, session ended, codec, takeover) was resolved by the owner: dial again. */
     fun resume() = post(LegEvent.Resume)
 
+    val currentState: LegState get() = synchronized(lock) { machine.state }
+
     /** The default network changed: a leg waiting to redial goes at once. */
     fun networkChanged() = post(LegEvent.NetworkChanged(nowMs()))
 
@@ -219,7 +221,6 @@ internal class MoqReturnPlayer(
     private fun post(e: LegEvent) {
         val effects = synchronized(lock) { machine.on(e) }
         val state = synchronized(lock) { machine.state }
-        stateSnapshot = state
         onState(state)
         for (fx in effects) when (fx) {
             is LegEffect.Dial -> scope.launch { dial(fx.attempt) }
@@ -230,6 +231,7 @@ internal class MoqReturnPlayer(
 
     private fun teardown(final: Boolean) {
         synchronized(lock) {
+            mediaFlowEpoch.begin(-1L)
             watchdog?.cancel(); watchdog = null
             current?.close(); current = null
             pending?.close(); pending = null
@@ -255,7 +257,12 @@ internal class MoqReturnPlayer(
         val leg = try { open() } catch (e: LeaseRefused) { return lost(e.failure) } catch (e: Throwable) { return lost(classifyMoq(e)) }
         val accepted = synchronized(lock) {
             if (machine.state !is LegState.Connecting || current != null) false else {
+                if (current == null) {
+                    flowing = false
+                    mediaFlowEpoch.begin(leg.id.toLong())
+                }
                 current = leg
+                activeMediaLegId = leg.id
                 gate = FeedGate(hasVideo = leg.lease.videoTrack != null && surface != null,
                     hasAudio = leg.lease.audioTrack != null).also { it.begin(leg.id) }
                 true
@@ -313,7 +320,7 @@ internal class MoqReturnPlayer(
             video = VideoDecoder(surface, cfg, w, h, clock, clockLock, object : VideoDecoder.Listener {
                 override fun onConfigured() = reached("decoder-configured")
                 override fun onFirstDecoded() = reached("first-decoded")
-                override fun onFirstFrame() { reached("first-rendered"); mediaFlowing() }
+                override fun onFirstFrame() { reached("first-rendered"); firstDecodedMediaFlowing() }
                 override fun onRendered(ptsUs: Long) {}
                 // A/V offset from two independent clocks only: the system's display time of a frame (not an echo of
                 // the release time we asked for, filtered in VideoDecoder) against the AudioTrack's DAC timestamp.
@@ -335,14 +342,32 @@ internal class MoqReturnPlayer(
             val asc = checkNotNull(a.description) { "audio without AudioSpecificConfig" }
             audio = AudioDecoder(asc, a.sampleRate.toInt(), a.channelCount.toInt(), clock, clockLock, audioUsage,
                 object : AudioDecoder.Listener {
-                    override fun onFirstAudio() { reached("first-audio"); if (video == null) mediaFlowing() }
+                    override fun onFirstAudio() { reached("first-audio"); if (video == null) firstDecodedMediaFlowing() }
                     override fun onError(e: Exception) = lost(LegFailure.Codec("audio decoder: ${e.javaClass.simpleName}"))
                 }).also { it.muted = returnMuted; it.volume = returnVolume; it.start() }
         }
     }
 
+    private fun firstDecodedMediaFlowing() {
+        val activeEpoch = synchronized(lock) {
+            val active = current ?: return
+            if (active.id != activeMediaLegId || machine.state !is LegState.Connecting || gate?.active != active.id) return
+            active.id.toLong()
+        }
+        if (mediaFlowEpoch.report(activeEpoch)) mediaFlowing()
+    }
+
     private fun mediaFlowing() {
-        if (flowing) return
+        val shouldReport = synchronized(lock) {
+            val active = current ?: return
+            machine.state is LegState.Connecting && gate?.active == active.id
+        }
+        if (!shouldReport) return
+        synchronized(lock) {
+            val active = current ?: return
+            if (machine.state !is LegState.Connecting) return
+            if (gate?.active != active.id) return
+        }
         flowing = true
         post(LegEvent.Flowing(nowMs()))
     }

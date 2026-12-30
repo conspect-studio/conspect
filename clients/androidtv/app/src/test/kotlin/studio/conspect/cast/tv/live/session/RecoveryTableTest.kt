@@ -9,6 +9,28 @@ import org.junit.Test
  * and a real [LiveSupervisor]; a dial succeeds unless the injected fault says otherwise.
  */
 class RecoveryTableTest {
+    @Test fun mediaFlowEpochGateArmsRedialButNotSeamlessRenewal() {
+        val gate = studio.conspect.cast.tv.live.media.MediaFlowEpochGate()
+        gate.begin(1)
+        assertTrue(gate.report(1))
+        assertFalse("seamless renewal stays in the same media epoch", gate.report(1))
+        gate.begin(2)
+        assertFalse("callbacks from retired decoders are stale", gate.report(1))
+        assertTrue("active redial rearms first media", gate.report(2))
+        assertFalse(gate.report(2))
+    }
+
+    @Test fun returnStateGateRejectsOldAndDuplicateSnapshots() {
+        val gate = studio.conspect.cast.tv.live.service.ReturnStateGate()
+        val connecting = LegState.Connecting(Transport.MOQ, 1)
+        gate.begin(1)
+        assertTrue(gate.accept(1, connecting))
+        assertFalse(gate.accept(1, connecting))
+        gate.begin(2)
+        assertFalse(gate.accept(1, LegState.Held(LegFailure.Network("retired"), HoldKind.ENCODING, 2)))
+        assertTrue(gate.accept(2, connecting))
+    }
+
     private class World(val faultUntilMs: Long, val fault: (LegId, Encoding?) -> LegFailure?,
         val renew: (Long) -> RenewOutcome = { RenewOutcome.OK }) {
         var now = 0L
@@ -107,12 +129,11 @@ class RecoveryTableTest {
         assertEquals(Encoding(VideoStep(1280, 720, 30), true), sup.encoding)
     }
 
-    @Test fun disabledReturnCannotBeRevivedByQueuedStateOrTick() {
+    @Test fun returnRetryEffectDoesNotChangePublishEncoding() {
         val sup = LiveSupervisor(LiveSupervisor.ladder(VideoStep(1280, 720, 30)), wantAudio = true,
             heldRetryMs = 100)
         sup.on(SupEvent.LegHeld(LegId.RETURN, LegFailure.Codec("decoder refused"), HoldKind.ENCODING, 0))
-        // A late callback from a stopped return is ignored by LiveRig's identity guard; without another hold, its
-        // scheduled supervisor retry has no enabled leg to target and does not change publishing.
+        // The supervisor only emits a return resume; disabling the leg is enforced by LiveRig's active-instance guard.
         assertTrue(sup.on(SupEvent.Tick(100)).contains(SupEffect.Resume(LegId.RETURN)))
         assertEquals(Encoding(VideoStep(1280, 720, 30), true), sup.encoding)
     }

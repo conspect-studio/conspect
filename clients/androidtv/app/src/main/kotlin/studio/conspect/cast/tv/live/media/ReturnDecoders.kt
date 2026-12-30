@@ -15,6 +15,18 @@ import android.view.Surface
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 
+/** One identity gate per active media epoch; old decoder callbacks cannot report after active-leg promotion. */
+internal class MediaFlowEpochGate {
+    private var epoch = Long.MIN_VALUE
+    private var reported = false
+    @Synchronized fun begin(value: Long) { epoch = value; reported = false }
+    @Synchronized fun report(value: Long): Boolean {
+        if (value != epoch || reported) return false
+        reported = true
+        return true
+    }
+}
+
 /** One compressed frame from the network, already in decoder form (Annex-B for H.264, raw AU for AAC). */
 internal class Coded(val data: ByteArray, val ptsUs: Long, val key: Boolean)
 
@@ -106,8 +118,7 @@ internal class VideoDecoder(
     private var generation = 0
     private var lastInput: Coded? = null
     @Volatile private var released = false
-    private var first = true
-    private var everFirst = false
+    private var reportFirst = true
     @Volatile var dropped = 0L
         private set
     /** The last frame the system reports as displayed, and when (System.nanoTime); 0 = never reported. */
@@ -167,7 +178,6 @@ internal class VideoDecoder(
             c.start()
             codec = c
             codecName = runCatching { c.name }.getOrNull()
-            first = true
             listener.onConfigured()
         } catch (e: Exception) {
             if (codec == null) listener.onError(e) else fault(e)
@@ -196,7 +206,7 @@ internal class VideoDecoder(
         runCatching { old?.stop() }
         runCatching { old?.release() }
         if (old != null) build()
-        first = true
+        reportFirst = true
     }
 
     private fun feed() {
@@ -250,7 +260,6 @@ internal class VideoDecoder(
 
         override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
             if (stale()) { runCatching { c.releaseOutputBuffer(index, false) }; return }
-            if (first) listener.onFirstDecoded()
             val now = System.nanoTime()
             val at: Long = synchronized(clockLock) {
                 if (!clock.anchored) clock.anchor(info.presentationTimeUs, now)
@@ -260,10 +269,7 @@ internal class VideoDecoder(
                 if (videoAction(at, now) == FrameAction.DROP) { dropped++; c.releaseOutputBuffer(index, false); return }
                 c.releaseOutputBuffer(index, at)
                 rendered++
-                if (first) {
-                    first = false
-                    if (!everFirst) { everFirst = true; listener.onFirstFrame() }
-                }
+                if (reportFirst) { reportFirst = false; listener.onFirstFrame() }
                 lastRenderAtNs = at
                 requested[info.presentationTimeUs] = at
                 listener.onRendered(info.presentationTimeUs)
@@ -366,7 +372,7 @@ internal class AudioDecoder(
     @Volatile var trackMs = -1L
         private set
     private var firstMediaUs = Long.MIN_VALUE
-    private var first = true
+    private var reportFirst = true
     private val ts = AudioTimestamp()
     private val freeInputs = ArrayDeque<Int>()
 
@@ -523,6 +529,8 @@ internal class AudioDecoder(
         runCatching { track?.pause(); track?.flush(); track?.play() }
         pending.clear(); pendingBytes = 0
         written = 0; firstMediaUs = Long.MIN_VALUE; runs.clear()
+        reportFirst = true
+        first = true
         // A new leg: what was audible belongs to the old timeline.
         lastPlayedMediaUs = Long.MIN_VALUE
         underrunGate.restart(underruns, SystemClock.elapsedRealtime())
@@ -602,7 +610,7 @@ internal class AudioDecoder(
             if (n > 0) {
                 pendingBytes -= n
                 written += n / (2 * channels); playedFrames += n / (2 * channels)
-                if (first) { first = false; listener.onFirstAudio() }
+                if (reportFirst) { reportFirst = false; listener.onFirstAudio() }
             }
             if (b.hasRemaining()) break
             pending.removeFirst()

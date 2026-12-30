@@ -104,6 +104,18 @@ internal object ReturnPreview {
     @Volatile var surface: android.view.Surface? = null
 }
 
+/** Deduplicates snapshots while accepting each state transition once per player generation. */
+internal class ReturnStateGate {
+    private var generation = Long.MIN_VALUE
+    private var last: studio.conspect.cast.tv.live.session.LegState? = null
+    @Synchronized fun begin(value: Long) { generation = value; last = null }
+    @Synchronized fun accept(value: Long, state: studio.conspect.cast.tv.live.session.LegState): Boolean {
+        if (generation != value || state == last) return false
+        last = state
+        return true
+    }
+}
+
 /**
  * The engine's return over MoQ ([MoqReturnPlayer]) as the rig's [ReturnLeg]: the mix-minus output, audio at the live
  * edge (USAGE_VOICE_COMMUNICATION, so the mic's echo canceller hears it as far-end), the picture on the PiP surface
@@ -114,9 +126,10 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
     private var player: studio.conspect.cast.tv.live.moq.MoqReturnPlayer? = null
     @Volatile private var live = false
     override val playing: Boolean get() = live
-    @Volatile override var state: studio.conspect.cast.tv.live.session.LegState? = null
-        private set
     @Volatile private var generation = 0L
+    private val stateGate = ReturnStateGate()
+    override val state: studio.conspect.cast.tv.live.session.LegState?
+        get() = player?.currentState
     /** For the CI evidence: the player's own counters. */
     val player_: studio.conspect.cast.tv.live.moq.MoqReturnPlayer? get() = player
 
@@ -125,28 +138,27 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
         output = ReturnRoute.apply(context)
         android.util.Log.i("LiveReturn", "return start output=$output")
         val mine = ++generation
+        stateGate.begin(mine)
         val next = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, ReturnPreview.surface?.takeIf { it.isValid }, tls, { st ->
             // The leg's state by kind and failure class only (never a URL or ticket): the combined round's return
             // never played in run 51862616491 with nothing in logcat to say why.
             android.util.Log.i("LiveReturn", "return state ${st.javaClass.simpleName}" +
                 ((st as? studio.conspect.cast.tv.live.session.LegState.Held)?.let { " failure=${it.failure.javaClass.simpleName}" } ?: ""))
-            if (generation == mine) {
-                state = st
+            if (generation == mine && stateGate.accept(mine, st)) {
                 live = st is studio.conspect.cast.tv.live.session.LegState.Live
                 changed()
             }
         }, stage = { android.util.Log.i("LiveReturn", "return stage $it") })
         player = next
         next.start()
-        state = next.currentState
+        val state = next.currentState
         live = state is studio.conspect.cast.tv.live.session.LegState.Live
-        changed()
+        if (stateGate.accept(mine, state)) changed()
     }
     override fun resume() { player?.resume() }
     override fun stop() {
         generation++
         player?.stop(); player = null
-        state = null
         ReturnRoute.clear(context)
         if (live) { live = false }
     }

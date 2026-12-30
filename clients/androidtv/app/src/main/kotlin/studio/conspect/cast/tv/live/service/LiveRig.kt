@@ -252,12 +252,18 @@ internal class LiveRig(
         if (returnLeg != null) return
         val callback = java.util.concurrent.atomic.AtomicReference<ReturnLeg?>()
         val result = returnFor?.invoke {
-            h.post { callback.get()?.let { source -> source.state?.let { returnChanged(source, it) } } }
+            h.post {
+                callback.get()?.let { source ->
+                    source.state?.let { returnChanged(source, it) }
+                    if (returnLeg === source) onChanged()
+                }
+            }
         } ?: return
         callback.set(result)
         returnLeg = result
         result.start()
         result.state?.let { returnChanged(result, it) }
+        onChanged()
     }
 
     /** The person turned the return on or off while live; sending is untouched either way. */
