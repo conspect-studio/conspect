@@ -14,12 +14,12 @@ It is engineering justification, not policy or legal text.
 | Battery about 5 % and not charging | Warns, closes the ISO safely, ends. The next launch shows "Ended: battery". |
 | Lock, Home, app switch, recents swipe, rotation, activity death, low memory | Nothing stops. |
 | Swiping the notification away | Re-posted at once; nothing stops. |
-| Phone call, or another app takes the mic | Live continues with the camera. The mic returns by itself with a cue, unless the user muted it. |
+| Phone call, or another app takes the mic | If video is already flowing, it can continue. A connected mic-only broadcast sends silence. The mic returns when available unless the user muted it. |
 | Heat, low battery | Lower the bitrate, then the frame rate, then the resolution, then audio only. Nothing stops. |
 | Storage full | The ISO closes. Live continues. |
 | Encoder, camera or audio error | Only that part restarts, at once and then with backoff, for as long as live runs. |
 | Network loss, engine restart, refused sign-in refresh | Retried for ever. A refused refresh is only a "Sign in again" notice. |
-| Process killed by the system | "Broadcast interrupted, tap to resume". Android 14+ does not let a background start reopen the camera or mic. A tap within 5 minutes resumes; after that it opens the preview. |
+| Process killed by the system | "Broadcast interrupted · open Conspect". The alert opens the live screen and does not start a broadcast, regardless of elapsed time. The connection is not restored from disk. Reconnect to the studio and select **Go live** to broadcast again. |
 | Named person codes (taken over, operator ended, member removed, right to send removed, engine unlinked, stopped elsewhere, organisation or account ended) | Sending stops and the reason is shown. Go live is again one tap. |
 
 ## Structure
@@ -31,7 +31,7 @@ It is engineering justification, not policy or legal text.
   - It takes a partial wake lock and a Wi-Fi low-latency lock while live.
   - It follows the default network and redials when the network changes.
 - `LiveController` (pure, tested) decides the effects of every event.
-- `LiveIntent` is persisted atomically. It holds no credential and no URL, and is cleared only by a stop.
+- `LiveIntent` is persisted atomically. It holds no credential and no URL. A stop clears it when no capture remains, and opening a matching interruption alert clears the interrupted intent.
 - `NotificationModel` (pure, tested) decides the notification text.
   - It never says Sending unless the engine confirms that media is arriving.
   - Lock-screen texts name no engine and no organisation.
@@ -44,7 +44,7 @@ It is engineering justification, not policy or legal text.
 | `FOREGROUND_SERVICE_CAMERA` | Type `camera`: the picture keeps going while the app is not visible (Android 14+). |
 | `FOREGROUND_SERVICE_MICROPHONE` | Type `microphone`: the mic keeps going while the app is not visible (Android 14+). |
 | `FOREGROUND_SERVICE_MEDIA_PLAYBACK` | Type `mediaPlayback`: the programme return keeps playing in the background. |
-| `POST_NOTIFICATIONS` | The ongoing live notification (state, Mute, Stop) and "tap to resume" (Android 13+ runtime grant). |
+| `POST_NOTIFICATIONS` | The ongoing live notification (state, Mute, Stop) and the interruption alert (Android 13+ runtime grant). |
 | `WAKE_LOCK` | A partial wake lock while live, so Doze does not suspend the encoders. |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | The readiness check asks for the exemption. Without it, Doze and OEM battery managers stop long broadcasts. |
 
