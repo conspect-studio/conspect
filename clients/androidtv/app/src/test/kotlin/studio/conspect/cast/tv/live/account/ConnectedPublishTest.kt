@@ -65,6 +65,33 @@ class ConnectedPublishTest {
         }
     }
 
+    @Test fun newConnectAfterLostReplyRedeemsOnlyTheFreshGrant() {
+        val requests = mutableListOf<Triple<String, String, String?>>()
+        val transport = object : EngineHttp {
+            override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse {
+                requests += Triple(method, url, bearer)
+                return when (requests.size) {
+                    1 -> EngineResponse(201, grant, null)
+                    2 -> EngineResponse(0, null, null)
+                    3 -> EngineResponse(201, grant.replace("grt_1", "grt_2").replace("cgr1.SECRET", "cgr1.FRESH"), null)
+                    4 -> EngineResponse(201, session, null)
+                    else -> error("unexpected request")
+                }
+            }
+        }
+        val first = publish(transport)
+        assertEquals(RenewOutcome.BACKEND_UNREACHABLE to null, first.open())
+        assertTrue(first.openResultUnknown)
+        val connect = "https://api.example.net/v0/engines/eng_1/connect"
+        val open = "https://studio-a.example.net/api/v1/account/sessions"
+        val firstAttempt = listOf(Triple("POST", connect, "acc.X"), Triple("POST", open, "cgr1.SECRET"))
+        assertEquals(firstAttempt, requests)
+
+        val second = publish(transport)
+        assertEquals(RenewOutcome.OK to null, second.open())
+        assertEquals(firstAttempt + listOf(Triple("POST", connect, "acc.X"), Triple("POST", open, "cgr1.FRESH")), requests)
+    }
+
     @Test fun abandonedConnectClosesOnlyItsOwnSessionOnceEvenOnTransportFailure() {
         val calls = mutableListOf<String>()
         // No third response: the DELETE fails after the fake records it.
