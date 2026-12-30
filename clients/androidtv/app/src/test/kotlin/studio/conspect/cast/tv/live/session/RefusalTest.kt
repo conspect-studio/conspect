@@ -103,6 +103,20 @@ class RefusalTest {
         assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.PersonDecided(LegId.PUBLISH, 120_001)))
     }
 
+    @Test fun freshSessionsThatCannotAcquireALeaseBackOffUntilPublishRecovers() {
+        val s = sup()
+        fun denied(at: Long) = s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.fromHttp(401), HoldKind.SESSION, at))
+        assertEquals(listOf(SupEffect.RenewSession), denied(0))
+        assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.Renewed(RenewOutcome.OK, 10)))
+        assertEquals(listOf(SupEffect.ScheduleTick(2_010)), denied(11))
+        assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(2_009)))
+        assertEquals(listOf(SupEffect.RenewSession), s.on(SupEvent.Tick(2_010)))
+        s.on(SupEvent.Renewed(RenewOutcome.OK, 2_020))
+        assertEquals(listOf(SupEffect.ScheduleTick(7_020)), denied(2_021))
+        s.on(SupEvent.LegLive(LegId.PUBLISH, 2_030))
+        assertEquals(listOf(SupEffect.RenewSession), denied(2_031))
+    }
+
     @Test fun renewalPersonDecisionClearsRefreshRetryDeadline() {
         val s = sup()
         s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.fromHttp(401), HoldKind.SESSION, 0))

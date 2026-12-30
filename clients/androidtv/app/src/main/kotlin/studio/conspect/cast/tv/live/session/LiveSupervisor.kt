@@ -97,7 +97,9 @@ internal class LiveSupervisor(
     private val person = HashMap<LegId, PersonReason>()
     private val retryAt = HashMap<LegId, Long>()
     private var renewing = false
-    private var renewFailures = 0
+    private var renewAttempts = 0
+    private var nextRenewAllowedAt = 0L
+    private var retryOldSession = false
     private var renewAt: Long? = null
     private var signInNeeded = false
     private var videoRetryAt: Long? = null
@@ -130,6 +132,11 @@ internal class LiveSupervisor(
         is SupEvent.LegHeld -> held(e)
         is SupEvent.LegLive -> {
             held.remove(e.leg); person.remove(e.leg); retryAt.remove(e.leg)
+            if (e.leg == LegId.PUBLISH && sessionHeld().isEmpty()) {
+                renewAttempts = 0
+                nextRenewAllowedAt = 0L
+                renewAt = null
+            }
             if (e.leg == LegId.PUBLISH) { nothingWorks = false; publishLive(e.nowMs) } else emptyList()
         }
         is SupEvent.Renewed -> renewed(e)
@@ -153,6 +160,7 @@ internal class LiveSupervisor(
             HoldKind.SESSION -> when {
                 signInNeeded -> later(e.leg, e.nowMs + heldRetryMs)
                 renewing || renewAt != null -> emptyList() // one renewal serves every leg
+                e.nowMs < nextRenewAllowedAt -> scheduleRenew(nextRenewAllowedAt, retryOld = false)
                 else -> renew()
             }
             HoldKind.ENCODING -> when {
@@ -278,11 +286,22 @@ internal class LiveSupervisor(
 
     private fun renew(): List<SupEffect> { renewing = true; renewAt = null; return listOf(SupEffect.RenewSession) }
 
+    private fun scheduleRenew(at: Long, retryOld: Boolean): List<SupEffect> {
+        renewAt = at
+        retryOldSession = retryOld
+        return listOf(SupEffect.ScheduleTick(at))
+    }
+
     private fun renewed(e: SupEvent.Renewed): List<SupEffect> {
         renewing = false
+        if (sessionHeld().isEmpty()) return emptyList()
+        // A new credential is not proof of recovery: its next lease can fail again.
+        val wait = renewBackoffMs[minOf(renewAttempts, renewBackoffMs.lastIndex)]
+        renewAttempts = minOf(renewAttempts + 1, renewBackoffMs.lastIndex)
+        nextRenewAllowedAt = e.nowMs + wait
         return when (e.outcome) {
             RenewOutcome.OK -> {
-                renewFailures = 0; signInNeeded = false
+                signInNeeded = false
                 if (e.person != null) {
                     // The backend named a human decision (member removed, engine unlinked).
                     sessionHeld().forEach {
@@ -294,11 +313,8 @@ internal class LiveSupervisor(
                 } else sessionHeld().map { held.remove(it); SupEffect.Resume(it) }
             }
             RenewOutcome.BACKEND_UNREACHABLE -> {
-                val at = e.nowMs + renewBackoffMs[minOf(renewFailures, renewBackoffMs.lastIndex)]
-                renewFailures++
-                renewAt = at
                 // Keep retrying the engine too: the old session may still be good (a proxy 401, a blip).
-                listOf(SupEffect.ScheduleTick(at))
+                scheduleRenew(nextRenewAllowedAt, retryOld = true)
             }
             RenewOutcome.REFRESH_REFUSED -> {
                 signInNeeded = true
@@ -317,8 +333,11 @@ internal class LiveSupervisor(
     private fun tick(nowMs: Long): List<SupEffect> {
         val fx = mutableListOf<SupEffect>()
         renewAt?.let { if (nowMs >= it) {
-            fx += renew()
-            sessionHeld().forEach { leg -> fx += SupEffect.Resume(leg) }
+            renewAt = null
+            if (sessionHeld().isNotEmpty()) {
+                fx += renew()
+                if (retryOldSession) sessionHeld().forEach { leg -> fx += SupEffect.Resume(leg) }
+            }
         } }
         for ((leg, at) in retryAt.entries.toList()) {
             if (nowMs < at || leg !in held) continue
