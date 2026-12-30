@@ -33,6 +33,9 @@ internal class ConnectedPublish(
     }
 
     @Volatile private var session: EngineSession? = null
+    /** A lost or unreadable redemption reply can mean the engine displaced a previous selection. */
+    @Volatile var openResultUnknown = false
+        private set
     @Volatile var engineBaseUrl: String? = null
         private set
 
@@ -56,6 +59,7 @@ internal class ConnectedPublish(
         outcome == RenewOutcome.OK && person == null && session != null
 
     fun renew(): Pair<RenewOutcome, PersonReason?> {
+        openResultUnknown = false
         val token = when (val a = access()) {
             is AccessResult.Token -> a.value
             AccessResult.RefreshRefused -> return RenewOutcome.REFRESH_REFUSED to null
@@ -69,11 +73,14 @@ internal class ConnectedPublish(
             val grant = api.connect(token, engine.engineId,
                 EngineJson.connectBody(engine.orgId, installationId, publish.id, ops, sessionHours))
             // Redeemed exactly once, whatever happens next.
+            openResultUnknown = true
             val s = api.openSession(grant)
+            openResultUnknown = false
             session = s
             engineBaseUrl = grant.engineBaseUrl
             RenewOutcome.OK to null
         } catch (e: AccountRefused) {
+            if (e.status in 400..499 && e.status != 408) openResultUnknown = false
             val person = PersonReason.entries.firstOrNull { e.problem?.endsWith("/" + it.code) == true }
             when {
                 person != null -> RenewOutcome.OK to person

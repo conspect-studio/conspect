@@ -36,11 +36,32 @@ class ConnectedPublishTest {
         val calls = mutableListOf<String>()
         val p = publish(http(EngineResponse(201, grant, null), EngineResponse(201, session, null), calls = calls))
         assertEquals(RenewOutcome.OK to null, p.open())
+        assertTrue(!p.openResultUnknown)
         assertEquals("ces1.TOKEN", p.sessionToken())
         assertEquals("https://studio-a.example.net", p.engineBaseUrl)
         assertEquals(listOf("POST https://api.example.net/v0/engines/eng_1/connect acc.X",
             "POST https://studio-a.example.net/api/v1/account/sessions cgr1."), calls)
         assertTrue("toString names no secret", !p.toString().contains("ces1") && !p.toString().contains("cgr1"))
+    }
+
+    @Test fun unknownSessionOpenIsNotRetriedOrConfusedWithGrantFailure() {
+        val issued = EngineResponse(201, grant, null)
+        val rejected = EngineResponse(403, null, null)
+        for ((answers, unknown) in listOf(
+            listOf(rejected) to false,
+            listOf(issued, rejected) to false,
+            listOf(issued, EngineResponse(408, null, null)) to true,
+            listOf(issued, EngineResponse(503, null, null)) to true,
+            listOf(issued, EngineResponse(201, "{}", null)) to true,
+            listOf(issued) to true, // transport throws after the second call is recorded
+        )) {
+            val calls = mutableListOf<String>()
+            val p = publish(http(*answers.toTypedArray(), calls = calls))
+            assertEquals(RenewOutcome.BACKEND_UNREACHABLE to null, p.open())
+            assertEquals(unknown, p.openResultUnknown)
+            assertEquals(if (answers.first().status == 201) 2 else 1, calls.size)
+            assertEquals(if (answers.first().status == 201) 1 else 0, calls.count { it.endsWith(" cgr1.") })
+        }
     }
 
     @Test fun abandonedConnectClosesOnlyItsOwnSessionOnceEvenOnTransportFailure() {

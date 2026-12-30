@@ -316,6 +316,7 @@ class AccountActivity : Activity() {
             val (outcome, person) = runCatching { publish?.open() }.getOrNull() ?: (RenewOutcome.BACKEND_UNREACHABLE to null)
             main.post {
                 LiveConnection.endConnect(e.engineId, p.id)
+                if (publish?.openResultUnknown == true) LiveConnection.discardSuperseded(e.engineId, p.id)
                 if (!alive || mine != screen) {
                     if (publish != null && publish.canEnterLive(outcome, person)) {
                         LiveConnection.discardSuperseded(e.engineId, p.id)

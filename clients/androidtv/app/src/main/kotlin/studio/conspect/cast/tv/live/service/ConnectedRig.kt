@@ -156,7 +156,7 @@ internal object LiveConnection {
     private val connecting = mutableSetOf<Pair<String, String>>()
     fun isConnecting(engineId: String, objectId: String): Boolean = (engineId to objectId) in connecting
 
-    /** A successful reconnect invalidates the old engine session even when its screen has since closed. */
+    /** Redemption may displace the old session even if the screen closed or the reply was lost. */
     fun discardSuperseded(engineId: String, objectId: String) {
         val old = current ?: return
         if (old.engine.engineId == engineId && old.publish.id == objectId) discardForStart(old)
