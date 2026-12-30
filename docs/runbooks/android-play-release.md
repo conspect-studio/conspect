@@ -280,17 +280,21 @@ Start again at step 1 only after `deploy key <ID> is absent`. Keep the replaceme
 ID, then run steps 1 and 2.
 Until the new secret works, a release run fails at the ledger checkout and writes nothing.
 
-## Bootstrap state (2026-12-01)
+## Bootstrap state (2026-12-23 Console readback)
+
+[Issue #821](https://github.com/conspect-studio/conspect/issues/821) records an active phone/tablet internal release for two listed testers, not a TV release or a verified install.
+The signed bundle SHA-256 `5d9f37d89104b0e6befe6d26ee3869d7af4b02d5a7a63b41e29b4b4cb5f9de14` is a local pre-upload check, not a Play digest.
+The tag workflow only verified unsigned bundles. Do not repeat the phone upload or reuse its version code for a new build.
 
 | Step (ADR runbook) | State |
 |---|---|
 | Upload key, 1Password item, `play-internal` secrets, ledger branch | provisioned, but unused while release writes are disabled |
-| Ledger repository, deploy key, `ANDROID_LEDGER_DEPLOY_KEY` | pending ([Ledger repository](#ledger-repository)); needed before step 5 |
-| 1. Console account facts | **blocked: Google login.** The headless browser has no session for `troy@aperim.com`; `https://play.google.com/console/u/0/developers` redirects to the public `https://google.play/business/`. |
-| 2. Find or create `studio.conspect.cast.tv` | pending (needs step 1) |
+| Release ledger | Verify isolated write access before seeding the row. Do not use a deploy key for this step (see #821). |
+| 1. Console account facts | Verify account details before further changes. |
+| 2. Find or create `studio.conspect.cast.tv` | The app exists. Select the existing package. |
 | 3. Store listing, TV form factor opt-in | pending; needs store copy, graphics, legal/contact input |
 | 4. App content declarations | pending; legal attestations are human decisions |
-| 5. App signing enrolment, upload cert, bootstrap AAB `android/v0.1.1` in Internal testing, `seed-ledger` | pending; Play rejected 0.1.0 |
+| 5. Bootstrap AAB `android/v0.1.1` | Phone/tablet internal track active, code `100001001`. TV acceptance and the ledger row remain unverified. |
 | 6. GCP project, Play Developer API, service account, Play user invite, `PLAY_SERVICE_ACCOUNT_JSON` | pending. `https://console.cloud.google.com/` needs the same login; no Google Cloud credential in 1Password can create service accounts (the `aperim-fs` keys have IAM disabled). |
 
 ### Remaining browser steps, in order
@@ -306,10 +310,9 @@ Until the new secret works, a release run fails at the ledger checkout and write
    data safety.
 5. Play rejected `android/v0.1.0` (code `100001000`) because automatic protection requires API 24.
    Never reuse that tag or code. Verify both unsigned artifacts from the protected `android/v0.1.1`
-   tag (code `100001001`) match, then sign one copy locally with
-   `release/sign-aab.sh`. In **Test and release → App integrity** enrol in Play App Signing (Google-generated
-   key) and register `upload_cert_pem`. Under **Testing → Internal testing** (phone, then the TV form factor)
-   create a release with that AAB, add a tester list, roll out. Read back both tracks and record “same code
+    tag (code `100001001`) match. Verify the original signed bundle against the digest above and confirm the existing
+    upload certificate in **Test and release → App integrity**. Under **Testing → Internal testing**, select the existing
+    bundle for the TV form factor only. Read back both tracks and record “same code
    accepted” or stop. Then:
 
    ```sh
