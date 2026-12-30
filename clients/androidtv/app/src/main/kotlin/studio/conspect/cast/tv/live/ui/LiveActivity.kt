@@ -77,7 +77,10 @@ class LiveActivity : Activity() {
     }
 
     private var service: LiveService? = null
-    private val listener: (LiveController) -> Unit = { runOnUiThread { render() } }
+    private val listener: (LiveController) -> Unit = { state -> runOnUiThread {
+        syncPreview(state.mode is LiveMode.Running)
+        render()
+    } }
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = (binder as? LiveService.Local)?.service?.also {
@@ -207,7 +210,7 @@ class LiveActivity : Activity() {
         chosenCamera = next
         previewCamera.cameraId = next
         previewCamera.detach(); textureDeg = null
-        previewCamera.attach()
+        syncPreview()
         render()
     }
 
@@ -239,12 +242,18 @@ class LiveActivity : Activity() {
         bindService(Intent(this, LiveService::class.java), conn, 0)
     }
 
+    // The service can own the camera even before binding completes or while its camera is temporarily closed.
+    private fun syncPreview(running: Boolean = service?.state()?.mode is LiveMode.Running) {
+        if (running || LiveService.activeBroadcast) previewCamera.detach()
+        else if (resumed && previewSurface != null) previewCamera.attach()
+    }
+
     override fun onResume() {
         super.onResume()
         resumed = true
         service?.screenVisible(true)
         service?.takeAwayNoteMs()?.let { awayNote = "Not sending for ${it / 60_000} min while you were away" }
-        if (service?.state()?.mode !is LiveMode.Running) previewCamera.attach()
+        syncPreview()
         render()
         root.post(meterTick)
         if (backFromSettings) { backFromSettings = false; readiness() }
@@ -317,7 +326,7 @@ class LiveActivity : Activity() {
                     t.setDefaultBufferSize(1280, 720)
                     previewSurface = android.view.Surface(t)
                     studio.conspect.cast.tv.live.service.LivePreview.set(previewSurface)
-                    previewCamera.attach()
+                    syncPreview()
                 }
                 override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) { fitPreview(previewView) }
                 override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean {
