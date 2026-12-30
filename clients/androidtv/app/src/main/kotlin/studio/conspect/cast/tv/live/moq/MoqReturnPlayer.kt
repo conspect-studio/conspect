@@ -266,13 +266,15 @@ internal class MoqReturnPlayer(
             flowing = false
             audioStarted = false
             if (surfaceSlot != null || final) dropVideoLocked() else video?.flush()
+            // A failed codec cannot recover by flushing. Invalidate callbacks before asynchronous release.
+            audioOwner = null
+            audio?.release(); audio = null
             if (final) {
                 desiredSurface = null
                 surfaceObserver?.close(); surfaceObserver = null
                 surfaceUpdates.cancel()
-                audio?.release(); audio = null
                 scope.cancel()
-            } else audio?.flush()
+            }
             synchronized(clockLock) { clock.reset() }
         }
     }
@@ -471,22 +473,31 @@ internal class MoqReturnPlayer(
         }
     }
 
+    private var audioOwner: Any? = null
+
     private fun createAudioLocked(a: MoqAudio?) {
         if (a != null && audio == null) {
             val asc = checkNotNull(a.description) { "audio without AudioSpecificConfig" }
+            val owner = Any()
+            audioOwner = owner
             audio = AudioDecoder(asc, a.sampleRate.toInt(), a.channelCount.toInt(), clock, clockLock, audioUsage,
                 object : AudioDecoder.Listener {
                     override fun onFirstAudio() {
                         val state = synchronized(lock) {
-                            if (current == null || machine.state.terminal) return
+                            if (audioOwner !== owner || current == null || machine.state.terminal) return
                             reached("first-audio")
                             audioStarted = true
                             if (video == null) mediaFlowingLocked() else null
                         }
                         state?.let(onState)
                     }
-                    override fun onError(e: Exception) = lost(LegFailure.Codec("audio decoder: ${e.javaClass.simpleName}"))
-                }).also { it.muted = returnMuted; it.volume = returnVolume; it.start() }
+                    override fun onError(e: Exception) {
+                        synchronized(lock) {
+                            if (audioOwner === owner) lost(LegFailure.Codec("audio decoder: ${e.javaClass.simpleName}"))
+                        }
+                    }
+                })
+            audio?.apply { muted = returnMuted; volume = returnVolume; start() }
         }
     }
 
