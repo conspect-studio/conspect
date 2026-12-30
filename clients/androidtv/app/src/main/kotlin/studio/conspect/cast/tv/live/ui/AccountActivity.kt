@@ -57,6 +57,7 @@ class AccountActivity : Activity() {
     private lateinit var body: LinearLayout
     private var resume = false
     private var callbackAccepted = false
+    private var preparingSignIn: Any? = null // main thread only
     @Volatile private var destroyed = false
     private val alive get() = !destroyed && !isFinishing && !isDestroyed
 
@@ -113,13 +114,25 @@ class AccountActivity : Activity() {
         body.addView(text("Opens a browser tab to sign in.", 14f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) })
     }
 
+    override fun onPause() {
+        if (preparingSignIn != null) {
+            preparingSignIn = null
+            if (alive) signedOut(null)
+        }
+        super.onPause()
+    }
+
     private fun openSignIn() {
+        val request = Any()
+        preparingSignIn = request
         body.removeAllViews()
         body.addView(text("Preparing sign-in…", 17f, MUTED))
-        io {
+        // Serialize pending-file writes across a pause, recreation and a new tap.
+        accountLifecycle.execute {
             val url = runCatching { signIn.begin() }.getOrNull()
             main.post {
-                if (!alive) return@post
+                if (!alive || preparingSignIn !== request) return@post
+                preparingSignIn = null
                 signedOut(if (url == null) "Could not prepare sign-in on this device. Try again." else null)
                 if (url != null) launchSignIn(url)
             }
@@ -135,6 +148,7 @@ class AccountActivity : Activity() {
     private fun handleRedirect(i: Intent?): Boolean {
         val uri = i?.data?.toString()
         if (!signIn.isCallback(uri)) return false
+        preparingSignIn = null
         callbackAccepted = true
         i?.data = null
         body.removeAllViews(); body.addView(text("Signing in…", 17f, MUTED).apply { setPadding(0, dp(96), 0, 0) })
