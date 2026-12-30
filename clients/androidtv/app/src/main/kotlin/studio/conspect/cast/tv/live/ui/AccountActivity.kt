@@ -29,6 +29,7 @@ import studio.conspect.cast.tv.live.account.KeystoreKey
 import studio.conspect.cast.tv.live.account.PublishObject
 import studio.conspect.cast.tv.live.account.SignIn
 import studio.conspect.cast.tv.live.service.LiveConnection
+import studio.conspect.cast.tv.live.account.shouldNotifyLiveResume
 import studio.conspect.cast.tv.live.session.HttpsEngineHttp
 import studio.conspect.cast.tv.live.session.RenewOutcome
 import java.io.File
@@ -85,7 +86,10 @@ class AccountActivity : Activity() {
             main.post {
                 if (callbackAccepted || !alive) return@post
                 when (result) {
-                    is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable -> afterSignIn()
+                    is ConnectedPublish.AccessResult.Token, ConnectedPublish.AccessResult.Unreachable -> {
+                        if (shouldNotifyLiveResume(resume)) LiveConnection.signedIn()
+                        afterSignIn()
+                    }
                     ConnectedPublish.AccessResult.RefreshRefused -> signedOut(null)
                     null -> retrySignOut()
                 }
@@ -127,7 +131,7 @@ class AccountActivity : Activity() {
                     is SignIn.Result.SignedIn -> io {
                         tokens.signedIn(r.tokens)
                         main.post {
-                            LiveConnection.signedIn()
+                            if (shouldNotifyLiveResume(resume)) LiveConnection.signedIn()
                             if (alive) afterSignIn()
                         }
                     }
