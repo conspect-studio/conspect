@@ -340,8 +340,9 @@ internal class AudioDecoder(
     @Volatile var droppedFrames = 0L
         private set
     /** Decoded PCM waiting for room in the track: a burst from the network is played late, not thrown away. */
-    private class Pcm(val buf: java.nio.ByteBuffer, val ptsUs: Long) { var started = false }
-    private val pending = ArrayDeque<Pcm>()
+    internal class Pcm(val buf: java.nio.ByteBuffer, val ptsUs: Long) { var started = false }
+    private val pendingQueue = PendingPcmQueue()
+    private val pending get() = pendingQueue.blocks
     @Volatile private var pendingBytes = 0
     /** Live-edge trims: AAC frames dropped from the input queue and ms of PCM dropped before the track. */
     @Volatile var edgeDroppedUnits = 0L
@@ -527,7 +528,7 @@ internal class AudioDecoder(
         input.clear(); freeInputs.clear()
         runCatching { codec?.flush(); codec?.start() }
         runCatching { track?.pause(); track?.flush(); track?.play() }
-        pending.clear(); pendingBytes = 0
+        pendingQueue.clear(); pendingBytes = 0
         written = 0; firstMediaUs = Long.MIN_VALUE; runs.clear()
         reportFirst = true
         // A new leg: what was audible belongs to the old timeline.
@@ -566,13 +567,11 @@ internal class AudioDecoder(
                     // Copy out (the codec buffer goes back now), queue, and write without blocking the codec thread.
                     val copy = java.nio.ByteBuffer.allocateDirect(info.size).order(java.nio.ByteOrder.nativeOrder())
                     copy.put(out); copy.flip()
-                    pending.addLast(Pcm(copy, info.presentationTimeUs)); pendingBytes += info.size
-                    // Bounded: more than MAX_PENDING_MS waiting means the sink fell behind; drop the oldest.
+                    pendingQueue.add(Pcm(copy, info.presentationTimeUs))
+                    // The started head cannot be discarded, but it must not exempt the rest of the queue from its cap.
                     val limit = sampleRate * channels * 2 * MAX_PENDING_MS / 1000
-                    while (pendingBytes > limit && pending.size > 1 && !pending.first().started) {
-                        val old = pending.removeFirst(); pendingBytes -= old.buf.remaining()
-                        droppedFrames += old.buf.remaining() / (2 * channels)
-                    }
+                    droppedFrames += pendingQueue.trim(limit) / (2 * channels)
+                    pendingBytes = pendingQueue.bytes
                     drain()
                 }
                 c.releaseOutputBuffer(index, false)
@@ -605,9 +604,10 @@ internal class AudioDecoder(
             }
             val want = b.remaining()
             val n = t.write(b, want, AudioTrack.WRITE_NON_BLOCKING)
-            if (n < 0) { pending.clear(); pendingBytes = 0; return }
+            if (n < 0) { pendingQueue.clear(); pendingBytes = 0; return }
             if (n > 0) {
-                pendingBytes -= n
+                pendingQueue.consumed(n)
+                pendingBytes = pendingQueue.bytes
                 written += n / (2 * channels); playedFrames += n / (2 * channels)
                 if (reportFirst) { reportFirst = false; listener.onFirstAudio() }
             }
@@ -649,6 +649,36 @@ internal class AudioDecoder(
         const val START_GRACE_MS = 2_000L
         const val TRACK_CAP_MS = 500
     }
+}
+
+/** PCM waiting for the track. A partly written head is protected; old unstarted blocks are still evicted behind it. */
+internal class PendingPcmQueue {
+    internal val blocks = ArrayDeque<AudioDecoder.Pcm>()
+    var bytes: Int = 0
+        private set
+
+    fun add(block: AudioDecoder.Pcm) {
+        blocks.addLast(block)
+        bytes += block.buf.remaining()
+    }
+
+    /** Drop oldest unstarted blocks until total queued bytes fit, returning the exact dropped byte count. */
+    fun trim(limitBytes: Int): Int {
+        var dropped = 0
+        val iterator = blocks.iterator()
+        while (bytes > limitBytes && iterator.hasNext()) {
+            val block = iterator.next()
+            if (block.started) continue
+            val size = block.buf.remaining()
+            iterator.remove()
+            bytes -= size
+            dropped += size
+        }
+        return dropped
+    }
+
+    fun consumed(count: Int) { bytes -= count }
+    fun clear() { blocks.clear(); bytes = 0 }
 }
 
 /**

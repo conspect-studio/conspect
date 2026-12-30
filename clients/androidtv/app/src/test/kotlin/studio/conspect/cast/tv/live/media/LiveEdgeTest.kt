@@ -3,6 +3,7 @@ package studio.conspect.cast.tv.live.media
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
 
 class LiveEdgeTest {
     private fun inputs(n: Int, fromUs: Long = 0) = List(n) { fromUs + it * 21_333L }
@@ -34,4 +35,28 @@ class LiveEdgeTest {
         val p = LiveEdge.plan(400, emptyList(), List(20) { it * 23_220L }, 0)
         assertEquals((400 - 150) / 23, p.inputCount)
     }
+
+    @Test fun pendingPcmStallPreservesHeadButBoundsAndDropsOldestTailBlocks() {
+        val q = PendingPcmQueue()
+        val head = pcm(8).apply { started = true }
+        val oldest = pcm(8)
+        val newer = pcm(8)
+        q.add(head); q.add(oldest); q.add(newer)
+
+        assertEquals(8, q.trim(16))
+        assertEquals(listOf(head, newer), q.blocks.toList())
+        assertEquals(16, q.bytes)
+        // A zero-byte write while stalled leaves a bounded queue and the started head intact.
+        assertEquals(0, q.trim(16))
+        assertEquals(head, q.blocks.first())
+
+        // On resumed writes, the head drains first, then retained tail, with exact byte accounting.
+        q.consumed(8); q.blocks.first().buf.position(q.blocks.first().buf.limit()); q.blocks.removeFirst()
+        assertEquals(8, q.bytes)
+        q.consumed(8); q.blocks.first().buf.position(q.blocks.first().buf.limit()); q.blocks.removeFirst()
+        assertEquals(0, q.bytes)
+        assertTrue(q.blocks.isEmpty())
+    }
+
+    private fun pcm(bytes: Int) = AudioDecoder.Pcm(ByteBuffer.allocate(bytes), 0)
 }
