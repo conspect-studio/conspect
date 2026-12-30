@@ -285,7 +285,11 @@ internal class LiveSupervisor(
                 renewFailures = 0; signInNeeded = false
                 if (e.person != null) {
                     // The backend named a human decision (member removed, engine unlinked).
-                    sessionHeld().forEach { person[it] = e.person; held[it] = HoldKind.PERSON }
+                    sessionHeld().forEach {
+                        person[it] = e.person
+                        held[it] = HoldKind.PERSON
+                        retryAt.remove(it)
+                    }
                     emptyList()
                 } else sessionHeld().map { held.remove(it); SupEffect.Resume(it) }
             }

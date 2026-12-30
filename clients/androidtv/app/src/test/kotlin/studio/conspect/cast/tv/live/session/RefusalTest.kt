@@ -87,7 +87,7 @@ class RefusalTest {
         s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.Network("offline"), HoldKind.SESSION, 2_000))
         assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(121_000))) // publish held: deadline consumed
         assertEquals(listOf(SupEffect.ScheduleTick(200_000)), s.on(SupEvent.LegLive(LegId.PUBLISH, 200_000)))
-        assertEquals(listOf(SupEffect.Reconfigure(Encoding(top, true, VideoFormat.AVC3))), s.on(SupEvent.Tick(200_000)))
+        assertEquals(listOf(SupEffect.Reconfigure(Encoding(top, true, VideoFormat.AVC1))), s.on(SupEvent.Tick(200_000)))
         assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(200_000))) // no duplicate or immediate loop
     }
 
@@ -101,6 +101,29 @@ class RefusalTest {
         s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.PersonNeeded(PersonReason.TAKEN_OVER), HoldKind.PERSON, 1))
         assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(120_000)))
         assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.PersonDecided(LegId.PUBLISH, 120_001)))
+    }
+
+    @Test fun renewalPersonDecisionClearsRefreshRetryDeadline() {
+        val s = sup()
+        s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.fromHttp(401), HoldKind.SESSION, 0))
+        assertEquals(listOf(SupEffect.ScheduleTick(60_000)), s.on(SupEvent.Renewed(RenewOutcome.REFRESH_REFUSED, 0)))
+        assertEquals(listOf(SupEffect.RenewSession), s.on(SupEvent.SignedIn(1)))
+        assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Renewed(RenewOutcome.OK, 2, PersonReason.TAKEN_OVER)))
+        assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(60_000))) // the old retry must not resume it
+        assertTrue(Notice.Person(LegId.PUBLISH, PersonReason.TAKEN_OVER) in s.notices)
+        assertEquals(listOf(SupEffect.Resume(LegId.PUBLISH)), s.on(SupEvent.PersonDecided(LegId.PUBLISH, 60_001)))
+    }
+
+    @Test fun consumedSoundRetryWhilePublishHeldIsRearmedOnLive() {
+        val s = sup()
+        refuse(s, IngestRefusal.BAD_CATALOG)
+        refuse(s, IngestRefusal.BAD_CATALOG)
+        s.on(SupEvent.LegLive(LegId.PUBLISH, 500)) // picture only; sound retry at 120_500
+        s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.Network("offline"), HoldKind.SESSION, 1_000))
+        assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(120_500)))
+        assertEquals(listOf(SupEffect.ScheduleTick(200_000)), s.on(SupEvent.LegLive(LegId.PUBLISH, 200_000)))
+        assertEquals(listOf(SupEffect.Reconfigure(Encoding(top, true, VideoFormat.AVC1))), s.on(SupEvent.Tick(200_000)))
+        assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(200_000)))
     }
 
     @Test fun nothingAcceptedRetriesTheSameQualityWithBackoff() {
