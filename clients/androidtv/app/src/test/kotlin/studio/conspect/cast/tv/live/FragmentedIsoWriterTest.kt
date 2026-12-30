@@ -175,7 +175,9 @@ class FragmentedIsoWriterTest {
             repeat(6) { n ->
                 // Battery death: everything after the last fsync is gone, plus a torn partial write past it.
                 val synced = syncs.filter { it > syncs.first() }.let { it[rnd.nextInt(it.size)] }
-                val torn = (synced + rnd.nextLong(0, 40_000)).coerceAtMost(bytes.size.toLong())
+                // Never complete the next fragment, even when a different encoder makes it smaller.
+                val next = syncs.firstOrNull { it > synced } ?: bytes.size.toLong()
+                val torn = if (next == synced) synced else rnd.nextLong(synced, next)
                 val f = File(dir, "kill-$n.mp4")
                 f.writeBytes(bytes.copyOf(torn.toInt()))
                 val repair = IsoFragments.truncateToFragments(f); assertNotNull(repair); repair!!
