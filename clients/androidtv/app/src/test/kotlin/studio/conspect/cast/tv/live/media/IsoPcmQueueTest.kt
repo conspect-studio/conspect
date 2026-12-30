@@ -26,28 +26,31 @@ class IsoPcmQueueTest {
         val q = IsoPcmQueue<Int>()
         val encoded = mutableListOf<Int>()
         val eos = mutableListOf<Int>()
-        val drain = IsoAudioDrain(q, { block, _ -> if (block != null) encoded += block }, { eos += it })
+        val drain = IsoAudioDrain(q, { block, _ -> encoded += block }, { eos += it })
 
         drain.inputAvailable(10) // codec callback arrives before finish barrier
         q.offer(1)
         q.offer(2)
         drain.pcmPosted()
-        assertEquals(listOf(1, 2), encoded)
+        assertEquals(listOf(1), encoded)
 
-        drain.finish() // no spare input remains: EOS waits for a later callback
+        drain.finish() // no spare input remains; one block and EOS still await inputs
         assertTrue(eos.isEmpty())
         drain.inputAvailable(11)
-        assertEquals(listOf(11), eos)
-        assertTrue(drain.complete)
+        assertEquals(listOf(1, 2), encoded)
+        assertTrue(eos.isEmpty())
         drain.inputAvailable(12)
-        assertEquals(listOf(11), eos)
+        assertEquals(listOf(12), eos)
+        assertTrue(drain.complete)
+        drain.inputAvailable(13)
+        assertEquals(listOf(12), eos)
     }
 
     @Test fun spareInputQueuesEosAfterPendingPcm() {
         val q = IsoPcmQueue<Int>()
         val encoded = mutableListOf<Int>()
         val eos = mutableListOf<Int>()
-        val drain = IsoAudioDrain(q, { block, _ -> if (block != null) encoded += block }, { eos += it })
+        val drain = IsoAudioDrain(q, { block, _ -> encoded += block }, { eos += it })
         q.offer(5)
         drain.inputAvailable(1)
         drain.inputAvailable(2)

@@ -77,7 +77,7 @@ internal class RigIsoRecorder(
     /** Queue time per video pts, for the encoder's own latency (input queued to output out): [MediaStages]. */
     private val queuedNs = HashMap<Long, Long>()
     private val pendingPcm = IsoPcmQueue<Pair<ShortArray, Long>>()
-    private val audioDrain = IsoAudioDrain(pendingPcm, ::drainAudioInput, ::endAudio)
+    private val audioDrain = IsoAudioDrain(pendingPcm, ::queueAudioBlock, ::endAudio)
     private var videoTrack = -1
     private var audioTrack = -1
     private var muxing = false
@@ -260,10 +260,6 @@ internal class RigIsoRecorder(
         } catch (e: Exception) { fail(e) }
     }
 
-    private fun drainAudioInput(block: Pair<ShortArray, Long>?, index: Int) {
-        if (block == null) queueAudioEos(index) else queueAudioBlock(block, index)
-    }
-
     private fun fail(e: Exception) {
         synchronized(this) { if (failed) return; failed = true }
         videoDone.countDown(); audioDone.countDown()
@@ -401,7 +397,6 @@ internal class RigIsoRecorder(
 
     private var videoEnded = false
     private var audioEnded = false
-    private var audioDrainRequested = false
     private var audioDrainLatch: CountDownLatch? = null
     private fun endVideo(index: Int) {
         if (videoEnded) return
@@ -427,7 +422,6 @@ internal class RigIsoRecorder(
 
     /** Audio-handler confined. */
     private fun finishAudioDrain(done: CountDownLatch) {
-        audioDrainRequested = true
         audioDrainLatch = done
         audioDrain.finish()
         if (audioDrain.complete) done.countDown()
@@ -439,16 +433,16 @@ internal class RigIsoRecorder(
      * call off the rig and camera threads.
      */
     fun finish(timeoutMs: Long = 3_000): Boolean {
-        val audioDrain = CountDownLatch(1)
+        val drainLatch = CountDownLatch(1)
         synchronized(pcmAdmission) {
             accepting = false
-            if (audio == null) audioDrain.countDown()
-            else audioHandler.post { finishAudioDrain(audioDrain) }
+            if (audio == null) drainLatch.countDown()
+            else audioHandler.post { finishAudioDrain(drainLatch) }
         }
         if (inputSurface != null) handler.post { if (!videoEnded) { videoEnded = true
             runCatching { video.signalEndOfInputStream() }.onFailure { videoDone.countDown() } } }
         else handler.post { freeVideo.poll()?.let { endVideo(it) } }
-        val audioWasDrained = audioDrain.await(timeoutMs, TimeUnit.MILLISECONDS)
+        val audioWasDrained = drainLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
         if (!audioWasDrained) {
             // Incomplete audio drain is not a codec fault: preserve the normal codec shutdown path.
             audioHandler.post {
@@ -479,6 +473,6 @@ internal class RigIsoRecorder(
         // A slow disk may need longer than the encoders: the queue is at most MAX_QUEUED bytes.
         closed.await(timeoutMs + 5_000, TimeUnit.MILLISECONDS)
         fileThread.quitSafely()
-        return ok && !failed && drained
+        return ok && !failed && drained && audioWasDrained
     }
 }

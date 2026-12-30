@@ -28,7 +28,7 @@ internal class IsoPcmQueue<T> {
 /** Audio-handler confined drain lifecycle. The codec callback supplies indices; EOS waits for one after FIFO drain. */
 internal class IsoAudioDrain<T>(
     private val queue: IsoPcmQueue<T>,
-    private val consume: (T?, Int) -> Unit,
+    private val consume: (T, Int) -> Unit,
     private val end: (Int) -> Unit,
 ) {
     private val free = ArrayDeque<Int>()
@@ -58,12 +58,11 @@ internal class IsoAudioDrain<T>(
         if (ending && !timedOut && queue.isNotEmpty()) return
         if (ending && !eosQueued && free.isNotEmpty()) {
             eosQueued = true
-            val index = free.removeFirst()
-            if (timedOut) consume(null, index) else end(index)
+            end(free.removeFirst())
         }
     }
 
-    /** Deadline path accounts/discards pending blocks, then queues EOS through consume's EOS sentinel. */
+    /** Deadline path accounts/discards pending blocks; a free input can then carry EOS. */
     fun timeout(): Int {
         val count = queue.size()
         repeat(count) { queue.removeFirst() }
