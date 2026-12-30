@@ -19,10 +19,12 @@ class ConnectedPublishTest {
         listOf(PublishObject("cam-1", true, true)), emptyList())
     private val install = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
-    private fun http(vararg answers: EngineResponse, calls: MutableList<String> = mutableListOf()) = object : EngineHttp {
+    private fun http(vararg answers: EngineResponse, calls: MutableList<String> = mutableListOf(),
+        bodies: MutableList<String> = mutableListOf()) = object : EngineHttp {
         var i = 0
         override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse {
             calls += "$method $url ${bearer?.take(5)}"
+            bodies += body.orEmpty()
             return answers[i++]
         }
     }
@@ -45,13 +47,32 @@ class ConnectedPublishTest {
         val play = """{"sessionId":"ses_2","sessionToken":"ces1.PLAY","objectId":"out-1",
             "operations":["play_return"],"excludes":["cam-1"]}"""
         val target = engine.copy(returnOutputs = listOf(ReturnOutput("out-1", listOf("cam-1"))))
+        val bodies = mutableListOf<String>()
         val h = http(EngineResponse(201, grant, null), EngineResponse(201, session, null),
-            EngineResponse(201, grant.replace("cgr1.SECRET", "cgr1.SECOND"), null), EngineResponse(201, play, null))
+            EngineResponse(201, grant.replace("cgr1.SECRET", "cgr1.SECOND"), null), EngineResponse(201, play, null), bodies = bodies)
         val p = ConnectedPublish(AccountApi(h, "https://api.example.net/v0"),
             { ConnectedPublish.AccessResult.Token("acc.X") }, target, target.publishObjects.first(), install)
         assertEquals(RenewOutcome.OK to null, p.open())
         assertEquals("ces1.PLAY", p.openReturn("out-1").second.token)
+        val request = org.json.JSONObject(bodies[2])
+        assertEquals("out-1", request.getString("objectId"))
+        assertEquals("cam-1", request.getString("publishingObjectId"))
+        assertEquals(1, request.getJSONArray("operations").length())
+        assertEquals("play_return", request.getJSONArray("operations").getString(0))
         assertEquals("ces1.TOKEN", p.sessionToken())
+    }
+
+    @Test fun returnRejectsWrongObjectScopeOrMissingExclusion() {
+        val target = engine.copy(returnOutputs = listOf(ReturnOutput("out-1", listOf("cam-1"))))
+        val play = """{"sessionId":"ses_2","sessionToken":"ces1.PLAY","objectId":"out-1",
+            "operations":["play_return"],"excludes":["cam-1"]}"""
+        for (bad in listOf(play.replace("out-1", "out-2"), play.replace("play_return", "publish_camera"),
+            play.replace("cam-1", "cam-2"), play.replace("[\"cam-1\"]", "null"))) {
+            val h = http(EngineResponse(201, grant, null), EngineResponse(201, bad, null))
+            val p = ConnectedPublish(AccountApi(h, "https://api.example.net/v0"),
+                { ConnectedPublish.AccessResult.Token("acc.X") }, target, target.publishObjects.first(), install)
+            assertTrue(runCatching { p.openReturn("out-1") }.exceptionOrNull() is IllegalArgumentException)
+        }
     }
 
     @Test fun refusalsMapToTheSupervisorsOutcomes() {
