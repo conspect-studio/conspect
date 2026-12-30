@@ -389,15 +389,17 @@ internal class AudioDecoder(
     private val freeInputs = ArrayDeque<Int>()
 
     fun start() = handler.post {
+        if (released) return@post
         try {
             val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            // Publish ownership before configuration so release also handles a partial startup.
+            codec = c
             val f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels)
             f.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(asc))
             f.setInteger(MediaFormat.KEY_IS_ADTS, 0)
             c.setCallback(guarded("return-audio", { e -> if (!released) listener.onError(e) }, callback), handler)
             c.configure(f, null, null, 0)
             c.start()
-            codec = c
             val mask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
             val min = AudioTrack.getMinBufferSize(sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
             val builder = AudioTrack.Builder()
@@ -411,9 +413,17 @@ internal class AudioDecoder(
                 .setBufferSizeInBytes(maxOf(min, sampleRate * channels * 2 * TRACK_CAP_MS / 1000))
                 .setTransferMode(AudioTrack.MODE_STREAM)
             if (Build.VERSION.SDK_INT >= 26) builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            track = builder.build().also { it.setVolume(if (muted) 0f else volume); it.play() }
+            val output = builder.build()
+            track = output
+            output.setVolume(if (muted) 0f else volume)
+            output.play()
             setTrackLevel()
-        } catch (e: Exception) { listener.onError(e) }
+        } catch (e: Exception) {
+            if (!released) {
+                release()
+                listener.onError(e)
+            }
+        }
     }
 
     fun push(frame: Coded): Boolean {
