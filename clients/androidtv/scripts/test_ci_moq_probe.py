@@ -691,6 +691,7 @@ class CombinedTest(unittest.TestCase):
     EVENTS = [dict(event='network-off', unix_ms=60_000, offset_ms=0, clock_error_ms=5, exit=[0]),
               dict(event='network-on', unix_ms=75_000, offset_ms=0, clock_error_ms=5, exit=[0])]
     CLEAN = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, audio_coverage_ok=True)
+    RECEIVER = {76: (30, 47)}
 
     def out(self, back=True):
         lines = []
@@ -702,12 +703,17 @@ class CombinedTest(unittest.TestCase):
         return '\n'.join(lines)
 
     def test_passes_when_everything_resumes_and_the_iso_is_frame_complete(self):
-        v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN), None)
+        v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN), self.RECEIVER)
         self.assertTrue(v['ok'], v['failures'])
         self.assertEqual((v['cut_ticks'], v['send_back_after_s'], v['return_back_after_s']), (15, 0, 0))
 
+    def test_receiver_must_confirm_both_tracks_inside_post_cut_window(self):
+        for receiver in ({}, {75: (30, 47)}, {76: (30, 0), 77: (0, 47)}, {119: (30, 47)}):
+            v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN), receiver)
+            self.assertEqual(v['failures'], ['receiver did not confirm audio and video after the cut'])
+
     def test_cut_without_sending_interruption_fails(self):
-        v = mp.combined_verdict(self.out().replace('sending=false', 'sending=true'), self.EVENTS, dict(self.CLEAN), None)
+        v = mp.combined_verdict(self.out().replace('sending=false', 'sending=true'), self.EVENTS, dict(self.CLEAN), self.RECEIVER)
         self.assertEqual(v['failures'], ['no sending interruption observed inside the cut'])
 
     def test_unsuccessful_or_missing_cut_command_fails(self):
@@ -718,11 +724,11 @@ class CombinedTest(unittest.TestCase):
                     del events[index]['exit']
                 else:
                     events[index]['exit'] = codes
-                v = mp.combined_verdict(self.out(), events, dict(self.CLEAN), None)
+                v = mp.combined_verdict(self.out(), events, dict(self.CLEAN), self.RECEIVER)
                 self.assertEqual(v['failures'], [f"{events[index]['event']}: command success not recorded"])
 
     def test_an_iso_picture_gap_fails(self):
-        v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN, gaps_over_100ms=2), None)
+        v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN, gaps_over_100ms=2), self.RECEIVER)
         self.assertEqual(v['failures'], ['ISO gaps_over_100ms=2'])
 
     def test_no_resume_or_no_file_fails(self):
@@ -1251,7 +1257,7 @@ class ClockOffsetTest(unittest.TestCase):
                  f'return_frames={0 if 60 <= s < 75 else 48000},iso=true,iso_problem=null'
                  for s in range(120)]
         v = mp.combined_verdict('\n'.join(lines), ev, dict(gaps_over_100ms=0, regressions=0, repeats=0,
-                                video_packet_order_violations=0, audio_coverage_ok=True), None)
+                                video_packet_order_violations=0, audio_coverage_ok=True), {76: (30, 47)})
         self.assertEqual((15, True), (v['cut_ticks'], v['ok']))
         v = mp.combined_verdict('\n'.join(lines), [dict(event='network-off', unix_ms=60_000)], None, None)
         self.assertIn('network-off: clock not measured', v['failures'])

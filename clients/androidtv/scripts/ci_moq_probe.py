@@ -2878,7 +2878,7 @@ def combined_ticks(out: str) -> list[dict]:
     return rows
 
 
-def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv_rows) -> dict:
+def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv_seconds: dict[int, tuple[int, int]] | None) -> dict:
     """Pure. Return playing and ISO recording through the cut, judged from the per-second ticks around the event
     wall clock; the ISO file must be frame-complete (no >100 ms picture gap, no regression, strict decode)."""
     ticks = combined_ticks(out)
@@ -2902,7 +2902,7 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
     if not any(t.get('sending') == 'true' and int(t.get('video', 0)) > 0 for t in by['before']):
         bad.append('sending not observed before the cut')
     # Recovery: the first second after network-on with sent video and return audio again.
-    sent_back = next((i for i, t in enumerate(after) if int(t.get('video', 0)) > 0), None)
+    sent_back = next((i for i, t in enumerate(after) if t.get('sending') == 'true' and int(t.get('video', 0)) > 0), None)
     return_back = next((i for i, t in enumerate(after) if int(t.get('return_frames', 0)) > 0), None)
     iso_on = [t.get('iso') == 'true' for t in ticks if t.get('iso') is not None]
     if not ticks:
@@ -2915,6 +2915,16 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
         bad.append('sending never resumed after the cut')
     if return_back is None:
         bad.append('return never resumed after the cut')
+    # Receiver buckets use host time. Exclude the boundary bucket, which can include pre-restore media.
+    restore = next((e for e in events if e['event'] == 'network-on'), None)
+    receiver_back = None
+    if restore and after and not clock_problem(restore):
+        start = restore['unix_ms'] // 1000 + 1
+        end = (max(int(t['unix_ms']) for t in after) - restore['offset_ms'] - restore['clock_error_ms']) // 1000
+        receiver_back = next((sec - start for sec, (video, audio) in sorted((recv_seconds or {}).items())
+                              if start <= sec < end and video > 0 and audio > 0), None)
+    if receiver_back is None:
+        bad.append('receiver did not confirm audio and video after the cut')
     if iso_result is None:
         bad.append('no ISO file')
     else:
@@ -2927,7 +2937,7 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
             bad.append('ISO audio coverage')
         bad += iso_sound_holes(iso_result)
     return dict(ticks=len(ticks), cut_ticks=len(by['cut']), send_back_after_s=sent_back, return_back_after_s=return_back,
-                iso=iso_result, receiver=recv_rows, ok=not bad, failures=bad)
+                iso=iso_result, receiver_back_after_full_second_s=receiver_back, ok=not bad, failures=bad)
 
 
 def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Path, run_instrument=None,
@@ -2968,7 +2978,8 @@ def run_combined(device, receiver, logs: Path, probe_port_refill: Path, work: Pa
     pull_raw_iso(device, COMBINED_RAW.search(out), logs, 'combined-iso-raw.mp4')
     recv = receiver_seconds(receiver.text())
     rows = event_gaps(recv, [d for d in done if d['event'] == 'network-off'], window_s=60) if recv else None
-    v = combined_verdict(out, done, iso_result, rows)
+    v = combined_verdict(out, done, iso_result, recv)
+    v['receiver'] = rows
     v['return'] = (re.search(r'moq_combined_return=([^\r\n]*)', out) or [None, None])[1]
     # Item 8 (lead): frames the camera offered the ISO vs frames its encoder refused vs samples written, last tick.
     v['iso_frames'] = next((r['iso_frames'] for r in reversed(combined_ticks(out)) if r.get('iso_frames', 'none') != 'none'), None)
