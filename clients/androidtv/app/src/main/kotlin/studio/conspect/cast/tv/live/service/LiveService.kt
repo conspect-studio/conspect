@@ -289,11 +289,15 @@ class LiveService : Service() {
 
     override fun onDestroy() {
         if (activeRig === rig) { activeRig = null; activeBroadcast = false }
+        else if (rig == null && activeRig == null) activeBroadcast = false
         runCatching { getSystemService(android.hardware.display.DisplayManager::class.java)?.unregisterDisplayListener(displays) }
         // Destroyed while live only when the system kills us; the persisted intent stays for "tap to resume".
         watch(false)
         watchShutdown(false)
-        rig?.release()
+        val destroyedRig = rig
+        rig = null
+        if (activeRig === destroyedRig) activeRig = null
+        destroyedRig?.release()
         releaseLocks()
         unwatchNetwork()
         super.onDestroy()
@@ -433,9 +437,8 @@ class LiveService : Service() {
             // Cleared first, then unbound: the watchdog sees no intent and stays silent.
             LiveEffect.ClearIntent -> {
                 activeBroadcast = false
-                activeRig = null
-                rig = null
-                store.clear(); watch(false)
+                store.clear()
+                watch(false)
             }
             is LiveEffect.StartMedia -> {
                 everSent = false; startedWallMs = fx.intent.startedAtMs
@@ -476,7 +479,10 @@ class LiveService : Service() {
             }
             LiveEffect.StopService -> {
                 main.removeCallbacks(beat); main.removeCallbacks(monitorTick); watchShutdown(false)
-                rig?.release(); rig = null
+                val stoppedRig = rig
+                rig = null
+                if (activeRig === stoppedRig) activeRig = null
+                stoppedRig?.release()
                 if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }

@@ -84,7 +84,6 @@ internal object LiveConnection {
 
     /** Resolve the destination for a new broadcast without displacing an existing, running broadcast's rig. */
     fun installForStart(engineId: String, objectId: String): Boolean {
-        val active = LiveService.activeRig
         if (LiveService.activeBroadcast) return LiveService.rigFactory != null
         val current = LiveService.rigFactory
         if (current != null && current !== connectedFactory) return true // deliberate lab/test factory

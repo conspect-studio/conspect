@@ -1,8 +1,17 @@
 package studio.conspect.cast.tv.live.service
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import studio.conspect.cast.tv.live.account.AccountApi
+import studio.conspect.cast.tv.live.account.ConnectedPublish
+import studio.conspect.cast.tv.live.account.EngineEntry
+import studio.conspect.cast.tv.live.account.PublishObject
+import studio.conspect.cast.tv.live.session.EngineHttp
+import studio.conspect.cast.tv.live.session.EngineResponse
+import studio.conspect.cast.tv.live.session.RenewOutcome
 
 class StartFactorySelectionTest {
     @Test fun refusesStartWithoutDestinationButPreservesExplicitOverrides() {
@@ -10,6 +19,7 @@ class StartFactorySelectionTest {
         val previousCurrent = LiveConnection.current
         val previousBroadcast = LiveService.activeBroadcast
         val previousActiveRig = LiveService.activeRig
+        val previousFactory = LiveService.rigFactory
         try {
             LiveService.activeBroadcast = false
             LiveService.activeRig = null
@@ -21,11 +31,52 @@ class StartFactorySelectionTest {
             LiveService.rigFactory = override
             assertTrue(LiveConnection.installForStart("stale-engine", "stale-object"))
             assertTrue(LiveService.rigFactory === override)
+
+            val a = connected("engine-a", "object-a")
+            LiveConnection.current = a
+            assertTrue(LiveConnection.installForStart("engine-a", "object-a"))
+            val factoryA = LiveService.rigFactory
+            assertTrue(factoryA != null)
+
+            LiveService.activeBroadcast = true
+            val activeA = LiveService.rigFactory
+            val bWhileActive = connected("engine-b", "object-b")
+            LiveConnection.current = bWhileActive
+            assertTrue(LiveConnection.installForStart("engine-b", "object-b"))
+            assertSame(activeA, LiveService.rigFactory)
+            LiveService.activeBroadcast = false
+
+            val b = connected("engine-b", "object-b")
+            LiveConnection.current = b
+            assertTrue(LiveConnection.installForStart("engine-b", "object-b"))
+            assertNotSame(factoryA, LiveService.rigFactory)
+
+            LiveConnection.current = null // sign-out must not leave the prior connected factory usable
+            assertFalse(LiveConnection.installForStart("engine-a", "object-a"))
+            assertSame(factoryA, LiveService.rigFactory) // failed install leaves it intact; Go Live refuses it
         } finally {
-            LiveService.rigFactory = previous
+            LiveService.rigFactory = previousFactory
             LiveConnection.current = previousCurrent
             LiveService.activeBroadcast = previousBroadcast
             LiveService.activeRig = previousActiveRig
         }
+    }
+
+    private fun connected(engineId: String, objectId: String): ConnectedPublish {
+        val engine = EngineEntry(engineId, "org", engineId, true, null, true,
+            listOf(PublishObject(objectId, true, false)), emptyList())
+        val grant = """{"grantId":"grt_$engineId","credential":"cgr.secret","redeemBy":"2026-12-30T00:00:00Z",
+            "engine":{"baseUrl":"https://$engineId.example.net","openSession":"https://$engineId.example.net/api/v1/account/sessions"},"excludes":null,"attachments":[]}"""
+        val session = """{"sessionId":"ses_$engineId","sessionToken":"ces.token","objectId":"$objectId",
+            "operations":["publish_camera"],"excludes":null}"""
+        val liveHttp = object : EngineHttp {
+            private var next = 0
+            override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse =
+                if (next++ == 0) EngineResponse(201, grant, null) else EngineResponse(201, session, null)
+        }
+        val connected = ConnectedPublish(AccountApi(liveHttp), { ConnectedPublish.AccessResult.Token("acc.token") },
+            engine, engine.publishObjects.single(), "install")
+        assertTrue(connected.open().first == RenewOutcome.OK)
+        return connected
     }
 }
