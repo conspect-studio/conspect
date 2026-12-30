@@ -67,8 +67,8 @@ internal fun encoderInstances(cfg: LiveVideoConfig): Int = runCatching {
  * live adapter ([studio.conspect.cast.tv.iso.camera.LocalLiveVideo] + FrameHandoff): the camera never writes into a
  * codec or network-backed surface. [offer] never waits: with no free codec input the frame is dropped (bounded
  * queues drop, never grow). Baseline profile (no B-frames), IDR every [LiveVideoConfig.iFrameIntervalS] s and on
- * request, output re-packed by [AnnexBPacketizer] so every IDR carries SPS/PPS. Bitrate follows the adaptive
- * controller through [setBitrate] without a restart.
+ * request, output re-packed by [AnnexBPacketizer] so every IDR carries SPS/PPS. The rig can change bitrate
+ * through [setBitrate] without restarting the encoder.
  *
  * Timestamps: [stamp] maps the image's sensor time (ns) onto the session clock; null drops the frame.
  */

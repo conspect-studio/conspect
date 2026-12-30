@@ -69,7 +69,8 @@ internal object OtherDevice {
  * Publishes the phone's camera (H.264, Annex-B with inline SPS/PPS = AVC3) and mic (AAC-LC) to the engine over MoQ
  * (#1070 slice 2). Encoders are owned by the caller and keep running across redials; this class owns the network
  * leg: one single-use ticket per dial (`reconnect = false`), bounded backoff via [LegMachine], the engine status
- * poll for "Sending", adaptive bitrate from QUIC stats, and the 409/403/408/422 endings.
+ * poll for "Sending", and the 409/403/408/422 endings. The optional QUIC quality controller is not wired
+ * into the production rig.
  *
  * Writes never block the encoder threads: [video]/[audio] hand a unit to the current producer or drop it.
  * Only the granted kinds are published (a lease granting only `camera` never gets an audio track).

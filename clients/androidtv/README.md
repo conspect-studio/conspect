@@ -15,6 +15,10 @@ A stock Chromecast (Web Receiver) can never do SRT: it has no libsrt and no raw 
 
 ## Build
 
+**Live mobile sender limitation:** congestion-based bitrate adaptation is not enabled in the production rig.
+Device-protection step-downs still apply. Before enabling the QUIC quality controller, coordinate its bitrate
+limit with those step-downs, route resolution changes through encoder handover, and qualify recovery on a weak uplink.
+
 JDK 17 or 21 and the Android SDK (platform android-37.0, build-tools 36.0.0; Gradle 9.6.0, AGP 9.5.1 and srtdroid 1.10.1 need compileSdk 37) are needed. Nothing is installed system-wide
 by the repo; a local setup uses `.jdk/`, `.sdk/` and `.gradle-home/` (all gitignored):
 
