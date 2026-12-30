@@ -108,6 +108,8 @@ class LiveActivity : Activity() {
     private lateinit var pipLabel: TextView
     private lateinit var pipFrame: View
     private var pipSurface: android.view.Surface? = null
+    private var pipHasFrame = false
+    private var pipDecorated = false
     private lateinit var isoOnly: TextView
     private lateinit var infoRight: TextView
     /** The first preview frame arrived (until then the panel says "Starting camera…"). */
@@ -405,9 +407,14 @@ class LiveActivity : Activity() {
                 override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture): Boolean {
                     if (studio.conspect.cast.tv.live.service.ReturnPreview.surface === pipSurface)
                         studio.conspect.cast.tv.live.service.ReturnPreview.surface = null
-                    pipSurface?.release(); pipSurface = null; return true
+                    pipSurface?.release(); pipSurface = null
+                    pipHasFrame = false
+                    paintReturnPreview()
+                    return true
                 }
-                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {}
+                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {
+                    if (!pipHasFrame) { pipHasFrame = true; paintReturnPreview() }
+                }
             }
         }
         pipLabel = label(13f, WHITE, true).apply {
@@ -562,6 +569,19 @@ class LiveActivity : Activity() {
         }
     }
 
+    private fun paintReturnPreview() {
+        if (!::pipFrame.isInitialized) return
+        val rig = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
+        val show = rig?.returnPlaying == true && pipHasFrame
+        // Keep drawing until the first actual buffer; audio alone must not reveal the frame.
+        pip.alpha = if (show || !pipHasFrame) 1f else 0f
+        pip.importantForAccessibility = if (show) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        if (show == pipDecorated) return
+        pipDecorated = show
+        pipLabel.visibility = if (show) View.VISIBLE else View.INVISIBLE
+        pipFrame.background = if (show) outline(0xff000000.toInt(), WHITE, 8) else null
+    }
+
     private fun render() {
         if (!::slots.isInitialized) return
         val f = facts()
@@ -634,15 +654,7 @@ class LiveActivity : Activity() {
             meterLine.visibility = if (s.meterInRow) View.GONE else View.VISIBLE
             isoOnly.visibility = if (info.isoOnly) View.VISIBLE else View.GONE
         }
-        // The PiP only while the return plays: no picture is drawn that is not the engine's (no placeholder).
-        val rigNow = service?.rig as? studio.conspect.cast.tv.live.service.LiveRig
-        val showReturn = rigNow?.returnPlaying == true && pipSurface != null
-        // An undrawn TextureView cannot supply its initial SurfaceTexture. Keep it drawable until
-        // the surface exists, but leave the frame and label transparent until return plays.
-        pip.alpha = if (showReturn || pipSurface == null) 1f else 0f
-        pip.importantForAccessibility = if (showReturn) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        pipLabel.visibility = if (showReturn) View.VISIBLE else View.INVISIBLE
-        pipFrame.background = if (showReturn) outline(0xff000000.toInt(), WHITE, 8) else null
+        paintReturnPreview()
         paintMeter()
         slots.removeAllViews()
         shownControls.clear(); shownLabels.clear()
