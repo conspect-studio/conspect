@@ -164,12 +164,14 @@ jobs:
       - name: build the debug and unsigned release APKs
         run: |
           # TV also builds the debug instrumentation APK for the guarded-Accept input test.
-          tasks=(assembleDebug assembleRelease)
+          tasks=(assembleDebug)
+          release=true
           case "$FORM_FACTOR" in
             tv) tasks+=(assembleDebugAndroidTest) ;;
-            iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet) tasks=(assembleDebug assembleDebugAndroidTest) ;;
+            iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet) tasks+=(assembleDebugAndroidTest); release=false ;;
           esac
-          ./gradlew --no-daemon "${tasks[@]}"
+          python3 -B scripts/gradle_retry.py ./gradlew --no-daemon "${tasks[@]}"
+          if "$release"; then ./gradlew --no-daemon assembleRelease; fi
       - name: boot and capture
         timeout-minutes: 45
         env:
