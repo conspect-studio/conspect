@@ -23,7 +23,8 @@ on:
         type: string
 
 concurrency:
-  group: android-tv-capture-${{ github.event.pull_request.number || github.ref }}-${{ inputs.shell_form }}
+  # Other PR events must not cancel an explicit MoQ qualification run.
+  group: android-tv-capture-${{ github.event.pull_request.number || github.ref }}-${{ inputs.shell_form }}-${{ github.event.action == 'labeled' && github.event.label.name == 'android-moq-probe' && 'moq' || 'capture' }}
   cancel-in-progress: true
 
 permissions:
@@ -33,9 +34,10 @@ jobs:
   capture:
     name: android tv emulator smoke + screenshots
     if: >-
-      (github.event_name == 'workflow_dispatch' && (inputs.shell_form == 'none' || inputs.shell_form == '')) ||
+      ${{ !(github.event.action == 'labeled' && github.event.label.name == 'android-moq-probe') &&
+      ((github.event_name == 'workflow_dispatch' && (inputs.shell_form == 'none' || inputs.shell_form == '')) ||
       contains(github.event.pull_request.labels.*.name, 'android-tv-capture') ||
-      startsWith(github.head_ref, 'ship/android-visual-')
+      startsWith(github.head_ref, 'ship/android-visual-')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -208,10 +210,11 @@ jobs:
 
   # Verification only (#1070): the app's MoQ player and publisher against the engine's MoQ interop probe
   # (moq-ingest examples/moq_interop.rs, pinned below) on the same runner. API 36 emulator, synthetic media.
-  # Opt-in per PR: label `android-moq-probe`. Not physical-device, cellular, account or production-engine proof.
+  # Opt-in per head: apply `android-moq-probe` after verifying the PR head. To repeat, remove and reapply it.
+  # Not physical-device, cellular, account or production-engine proof.
   moq-probe:
     name: android moq probe (emulator)
-    if: contains(github.event.pull_request.labels.*.name, 'android-moq-probe')
+    if: github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'android-moq-probe'
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     permissions:
