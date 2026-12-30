@@ -257,7 +257,13 @@ class LiveService : Service() {
             // Both come from startForegroundService: startForeground is called on EVERY path, first (lead: a stop before
             // it is ForegroundServiceDidNotStartInTime, a process kill), and before camera/mic open.
             ACTION_START -> intent.getStringExtra(EXTRA_INTENT)?.let(LiveIntent::parse).let { parsed ->
-                if (promise(parsed)) apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
+                // The selected session can be discarded after the activity queues this start.
+                if (parsed != null && !LiveConnection.installForStart(parsed.engineId, parsed.objectId)) {
+                    keepPromiseAndStop("Connect to the studio again to go live.")
+                    if (controller.mode !is LiveMode.Running) stopSelf(startId)
+                } else if (promise(parsed)) {
+                    apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
+                }
             }
             ACTION_RESUME_TAP -> {
                 // The notification routes through ShellActivity. A direct service start grants no capture consent.

@@ -47,10 +47,19 @@ class StartFactorySelectionTest {
 
             val b = connected("engine-b", "object-b")
             LiveConnection.current = b
+            LiveDestination.of(bWhileActive).onPublishHeld!!.invoke() // same source, different session owner
+            assertSame(b, LiveConnection.current)
             assertTrue(LiveConnection.installForStart("engine-b", "object-b"))
             val factoryB = LiveService.rigFactory
             assertTrue(factoryB !== factoryA)
             assertTrue(factoryB !== factoryBeforeB)
+
+            LiveService.activeBroadcast = true
+            LiveDestination.of(b).onPublishHeld!!.invoke()
+            assertSame(null, LiveConnection.current)
+            assertSame(factoryB, LiveService.rigFactory)
+            LiveService.activeBroadcast = false
+            assertFalse(LiveConnection.installForStart("engine-b", "object-b"))
 
             LiveConnection.current = null // sign-out must not leave the prior connected factory usable
             assertFalse(LiveConnection.installForStart("engine-a", "object-a"))

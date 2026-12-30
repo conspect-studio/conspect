@@ -33,6 +33,7 @@ internal class LiveDestination(
     val renew: (() -> Pair<RenewOutcome, PersonReason?>)? = null,
     /** The engine's return output for this source (the mix-minus that excludes it), or null: no return offered. */
     val returnLeases: (() -> LeaseSource)? = null,
+    val onPublishHeld: (() -> Unit)? = null,
 ) {
     override fun toString() = "LiveDestination(<redacted>)"
 
@@ -40,6 +41,7 @@ internal class LiveDestination(
         /** The connected flow's session for [publish]: its base URL and token move with every renewal. */
         fun of(publish: ConnectedPublish) = LiveDestination({ checkNotNull(publish.engineBaseUrl) }, publish.publish.id,
             publish::sessionToken, renew = publish::renew,
+            onPublishHeld = { LiveConnection.discardForStart(publish) },
             returnLeases = publish.engine.returnFor(publish.publish.id)?.let { output ->
                 val leases = object : LeaseSource {
                     // Overlapping renewals must release each lease at its original address with its own session.
@@ -107,7 +109,8 @@ internal object ConnectedRig {
             Thread({ val (o, p) = renew(); done(o, p) }, "live-renew").start()
         } }, returnFor = destination.returnLeases?.let { leasesForReturn -> { changed2 ->
             MoqReturnLeg(context, leasesForReturn(), destination.tls, changed2)
-        } }, isoFor = cameraId?.let { id -> RigIso(context) { camera?.cameraId ?: id } }).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
+        } }, isoFor = cameraId?.let { id -> RigIso(context) { camera?.cameraId ?: id } },
+            onPublishHeld = destination.onPublishHeld).also { rig -> LiveConnection.onSignedIn = rig::signedIn }
     }
 }
 
@@ -117,7 +120,13 @@ internal object ConnectedRig {
  * installs the rig from it at Go live. Gone after a process kill: the resume tap then needs the connected flow again.
  */
 internal object LiveConnection {
-    @Volatile var current: ConnectedPublish? = null
+    private val selection = java.util.concurrent.atomic.AtomicReference<ConnectedPublish?>()
+    var current: ConnectedPublish?
+        get() = selection.get()
+        set(value) { selection.set(value) }
+
+    /** A held rig keeps its own session; only discard that exact selection for a future Go live. */
+    fun discardForStart(owner: ConnectedPublish) { selection.compareAndSet(owner, null) }
     /** The signed-in account's tokens (set by the sign-in screen), for the 30-day chain warning. */
     @Volatile var account: studio.conspect.cast.tv.live.account.AccessTokens? = null
     fun chain(): studio.conspect.cast.tv.live.account.ChainAge.Status? = account?.chain()
