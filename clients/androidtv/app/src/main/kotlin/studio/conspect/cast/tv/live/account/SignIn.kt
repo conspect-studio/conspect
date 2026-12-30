@@ -87,8 +87,15 @@ internal object IdToken {
     fun authTimeMs(tokenResponse: String): Long? =
         claims(tokenResponse)?.optLong("auth_time", -1)?.takeIf { it > 0 }?.times(1000)
 
-    fun subject(tokenResponse: String): String? = claims(tokenResponse)?.opt("sub").let { it as? String }
-        ?.takeIf { it.isNotEmpty() }
+    fun subject(tokenResponse: String): String? {
+        val payload = claims(tokenResponse) ?: return null
+        // The native client expects one audience. Do not bind a broadcast to another client's identity.
+        val audience = payload.opt("aud")
+        val single = if (audience is org.json.JSONArray) audience.takeIf { it.length() == 1 }?.opt(0) else audience
+        if (single != OAuthConfig.CLIENT_ID) return null
+        if (payload.has("azp") && payload.opt("azp") != OAuthConfig.CLIENT_ID) return null
+        return (payload.opt("sub") as? String)?.takeIf { it.isNotBlank() }
+    }
 
     private fun claims(tokenResponse: String): JSONObject? = runCatching {
         val jwt = JSONObject(tokenResponse).optString("id_token").takeIf { it.count { c -> c == '.' } == 2 } ?: return null

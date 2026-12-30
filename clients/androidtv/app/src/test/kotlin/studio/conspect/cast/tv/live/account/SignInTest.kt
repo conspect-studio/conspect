@@ -18,7 +18,20 @@ class SignInTest {
     }
 
     private fun file() = Files.createTempDirectory("si").resolve("pending.json").toFile()
-    private fun idToken(claims: String) = "h." + Base64Url.encodeToString(claims.toByteArray()) + ".sig"
+    private fun idToken(claims: String) = "h." + Base64Url.encodeToString(
+        org.json.JSONObject(claims).put("aud", OAuthConfig.CLIENT_ID).toString().toByteArray()) + ".sig"
+
+    @Test fun onlyTheNativeClientCanSupplyTheBroadcastSubject() {
+        fun subject(fields: String): String? {
+            val payload = Base64Url.encodeToString("""{"sub":"u",$fields}""".toByteArray())
+            return IdToken.subject("""{"id_token":"h.$payload.sig"}""")
+        }
+        assertEquals("u", subject(""""aud":["studio.conspect.cast.tv"]"""))
+        assertNull(subject(""""aud":"another-client""""))
+        assertNull(subject(""""aud":["studio.conspect.cast.tv","other"]"""))
+        assertNull(subject(""""aud":"studio.conspect.cast.tv","azp":"other""""))
+        assertNull(subject(""""azp":"studio.conspect.cast.tv""""))
+    }
     private val okTokens = EngineResponse(200, """{"token_type":"Bearer","access_token":"acc","expires_in":900,"refresh_token":"ref","id_token":"${idToken("{\"sub\":\"u\"}")}"}""", null)
 
     private fun params(url: String) = parseForm(URI(url).rawQuery).mapValues { java.net.URLDecoder.decode(it.value.single(), "UTF-8") }
@@ -41,7 +54,7 @@ class SignInTest {
     /** The chain deadline comes from the ID token's auth_time, not from when the app received the tokens. */
     @Test fun theChainStartIsTheIdTokensAuthTime() {
         fun b64(s: String) = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray())
-        val idt = b64("{\"alg\":\"RS256\"}") + "." + b64("{\"sub\":\"u\",\"auth_time\":1700000000}") + ".sig"
+        val idt = b64("{\"alg\":\"RS256\"}") + "." + b64("{\"aud\":\"studio.conspect.cast.tv\",\"sub\":\"u\",\"auth_time\":1700000000}") + ".sig"
         val resp = EngineResponse(200, """{"token_type":"Bearer","access_token":"acc","expires_in":900,"refresh_token":"ref","id_token":"$idt"}""", null)
         val s = SignIn(Http(ArrayDeque(listOf(resp))), file(), { 1_800_000_000_000L })
         val state = params(s.begin())["state"]!!
