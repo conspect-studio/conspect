@@ -16,7 +16,7 @@ package studio.conspect.cast.tv.live.media
  *   the jump is counted in [renewalGapUs] as a renewal failure, never left to look like an underrun.
  * Not thread-safe: the owner serialises calls.
  */
-internal class FeedGate(private val hasVideo: Boolean, private val hasAudio: Boolean = true, private val bufferUs: Long = 3_000_000) {
+internal class FeedGate(private var hasVideo: Boolean, private val hasAudio: Boolean = true, private val bufferUs: Long = 3_000_000) {
     var active = NONE
         private set
     var pending = NONE
@@ -57,10 +57,22 @@ internal class FeedGate(private val hasVideo: Boolean, private val hasAudio: Boo
     /** The video decoder was rebuilt: wait for the next keyframe, but sound goes on (it drives the clock). */
     fun resyncVideo() { needKeyframe = true; videoOnly = true }
 
+    /** Surface changes never flush sound. Consume [switched] after detaching during renewal. */
+    fun setVideoExpected(expected: Boolean) {
+        if (expected == hasVideo) return
+        hasVideo = expected
+        if (expected) {
+            videoFeed = active
+            lastVideoUs = Long.MIN_VALUE
+            resyncVideo()
+        } else maybeRetire()
+    }
+
     /** The old feed id once after a switch, else null. */
     fun switched(): Int? = retired.takeIf { it != NONE }?.also { retired = NONE }
 
     fun admitVideo(feed: Int, ptsUs: Long, key: Boolean): Boolean {
+        if (!hasVideo) return false
         if (feed == pending && videoFeed != pending && key && ptsUs > lastVideoUs) {
             videoFeed = pending; needKeyframe = false; videoOnly = false; maybeRetire()
         }

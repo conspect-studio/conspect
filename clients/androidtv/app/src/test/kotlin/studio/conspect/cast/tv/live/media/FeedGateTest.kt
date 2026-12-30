@@ -4,6 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FeedGateTest {
+    @Test fun detachRetiresOnceAfterSoundSwitchesAndLatePictureDoesNotHoldSound() {
+        val gate = FeedGate(hasVideo = true)
+        gate.begin(1)
+        assertTrue(gate.admitVideo(1, 0, true))
+        assertTrue(gate.admitAudio(1, 0))
+        gate.offer(2)
+        assertTrue(gate.admitAudio(2, 21_333))
+        assertNull(gate.switched())
+        gate.setVideoExpected(false)
+        assertEquals(1, gate.switched())
+        assertNull(gate.switched())
+        assertFalse(gate.admitVideo(2, 22_000, true))
+        gate.setVideoExpected(true)
+        assertTrue(gate.admitAudio(2, 42_666))
+        assertFalse(gate.admitVideo(2, 43_000, false))
+        assertTrue(gate.admitVideo(2, 44_000, true))
+    }
+
     @Test fun startsAtKeyframeAndHoldsAudioUntilPicture() {
         val g = FeedGate(hasVideo = true)
         g.begin(1)
