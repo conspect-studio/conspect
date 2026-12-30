@@ -2460,12 +2460,19 @@ jobs:
             ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
           key: ${{ steps.android-gradle-cache.outputs.cache-primary-key }}
-      # Upload before the reproducibility check below, whose `clean` deletes the debug APK.
+      # Upload both APKs before the reproducibility check below, whose `clean` deletes them.
       - name: Upload the debug APK
         uses: actions/upload-artifact@v7
         with:
           name: conspect-cast-tv-debug.apk
           path: clients/androidtv/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the matching debug instrumentation APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: conspect-cast-tv-debug-androidTest.apk
+          path: clients/androidtv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           if-no-files-found: error
           retention-days: 14
       # ADR-0115 slice 0: release identity, manifest allowlist and idempotent publisher against a fake Play.
