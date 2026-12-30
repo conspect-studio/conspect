@@ -226,7 +226,7 @@ jobs:
       PROBE_SHA: ca3b67c3c2ba7fed310fe06621e68f30b42b51c0
       # moq-ingest's real receiver (lease API over HTTPS, IngestHub, engine decode) for the background leg: receiver
       # evidence per second, with per-session skip counters, and one upright snapshot per second as .y4m (moq-ingest
-      # 9b103427, draft PR #1168). Empty runs the background leg against the probe.
+      # 9b103427, draft PR #1168). Required for qualification.
       RECEIVER_SHA: 9b1034272ec4ff734a199344de856ede5946cb1c
     defaults:
       run:
@@ -237,6 +237,9 @@ jobs:
         with:
           ref: ${{ env.HEAD_SHA }}
           persist-credentials: false
+      - name: Require MoQ receiver pin before setup
+        run: |
+          test -n "$RECEIVER_SHA" || { echo '::error::MoQ qualification requires a receiver pin'; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.PROBE_SHA }}
