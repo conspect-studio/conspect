@@ -129,19 +129,19 @@ class ShellScreen(
             s.phase == Phase.PENDING && reviewing -> approval(s, body, bar)
             s.phase == Phase.PENDING -> pendingCard(s, body, bar)
             s.phase == Phase.LINKED -> linked(s, body, bar)
-            else -> {
-                if (onReturn != null && !tv && !simulated) {
-                    action(bar, button(context.getString(R.string.return_to_broadcast), primary = true, onClick = onReturn))
-                }
-                unlinked(body)
-            }
+            else -> unlinked(body)
+        }
+        // Keep this separate from approval actions so it does not change their order or width.
+        if (onReturn != null && !tv && !simulated) {
+            outer.addView(button(context.getString(R.string.return_to_broadcast), primary = true, onClick = onReturn),
+                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         }
         body.setPadding(pad, dp(12), pad, dp(28))
         scroll.addView(body)
         scroll.isVerticalFadingEdgeEnabled = true; scroll.setFadingEdgeLength(dp(28)) // a cut row reads as "more below"
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         barPinned = true
-        if (bar.childCount > 0) {
+        if (bar.childCount > 0 || outer.childCount > 1) {
             root.addView(outer, LinearLayout.LayoutParams(-1, -2))
         } else barOuter = null
         applySafe()
