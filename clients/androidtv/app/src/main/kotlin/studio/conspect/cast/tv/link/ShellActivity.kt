@@ -109,8 +109,7 @@ open class ShellActivity : Activity() {
         // No rig in this process (the kill took the connected session with it): resuming would show a broadcast that
         // cannot send. Open the live screen for the same studio instead; it asks to connect again. The persisted
         // intent stays, so the window still counts from the original time.
-        if (studio.conspect.cast.tv.live.service.LiveService.rigFactory == null &&
-            !studio.conspect.cast.tv.live.service.LiveConnection.installFor(kept.engineId, kept.objectId)) {
+        if (!studio.conspect.cast.tv.live.service.LiveConnection.installForStart(kept.engineId, kept.objectId)) {
             openLive()
             return
         }

@@ -123,11 +123,16 @@ class AccountActivity : Activity() {
         io {
             val r = signIn.complete(checkNotNull(uri))
             main.post {
-                if (!alive) return@post
                 when (r) {
-                    is SignIn.Result.SignedIn -> io { tokens.signedIn(r.tokens); main.post { if (alive) afterSignIn() } }
-                    is SignIn.Result.Refused -> signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
-                    SignIn.Result.Unreachable -> signedOut("Could not reach Conspect. Check the connection and try again.")
+                    is SignIn.Result.SignedIn -> io {
+                        tokens.signedIn(r.tokens)
+                        main.post {
+                            LiveConnection.signedIn()
+                            if (alive) afterSignIn()
+                        }
+                    }
+                    is SignIn.Result.Refused -> if (alive) signedOut(if (r.error == "access_denied") null else "Sign-in did not complete. Try again.")
+                    SignIn.Result.Unreachable -> if (alive) signedOut("Could not reach Conspect. Check the connection and try again.")
                 }
             }
         }
@@ -136,8 +141,7 @@ class AccountActivity : Activity() {
 
     private fun afterSignIn() {
         if (resume) {
-            // The held broadcast renews its session with the new sign-in and resumes by itself (same destination).
-            LiveConnection.signedIn()
+            // Signed-in notification is delivered independently of this Activity's lifetime.
             finish(); return
         }
         loadEngines()
