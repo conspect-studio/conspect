@@ -611,7 +611,7 @@ class LiveService : Service() {
             if (r?.live == true && rig?.sending == true && !everSent) {
                 everSent = true
                 // At once, not at the next heartbeat: a death a second later must still know this broadcast sent.
-                persistLive("intent sent") { store.save(r.intent.copy(iso = r.iso, sending = r.live, aliveAtMs = System.currentTimeMillis(), sent = true)) }
+                persistLive("intent sent") { store.save(stampIntent(r.intent.copy(iso = r.iso, sending = r.live, sent = true))) }
             }
             val events = offScreen.tick(SystemClock.elapsedRealtime(), sending = r?.live == true && rig?.sending == true,
                 inCall = controller.inCall, lowered = lastStep != DeviceStep.FULL)
