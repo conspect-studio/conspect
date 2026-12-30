@@ -50,6 +50,7 @@ class ConnectedPublishTest {
         for ((answers, unknown) in listOf(
             listOf(rejected) to false,
             listOf(issued, rejected) to false,
+            listOf(issued, EngineResponse(0, null, null)) to true, // EngineHttp maps I/O failure to zero
             listOf(issued, EngineResponse(408, null, null)) to true,
             listOf(issued, EngineResponse(503, null, null)) to true,
             listOf(issued, EngineResponse(201, "{}", null)) to true,
