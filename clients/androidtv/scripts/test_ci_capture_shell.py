@@ -41,6 +41,31 @@ class MoqSchedulingTests(unittest.TestCase):
 
 
 class MoqProbeProvenanceTests(unittest.TestCase):
+    def test_all_three_revisions_must_match_before_setup(self):
+        job = (ROOT / ".github/workflows/android-tv-capture.yml").read_text().split("\n  moq-probe:\n", 1)[1]
+        before, step = job.split("      - name: Verify MoQ source revisions before toolchain setup\n", 1)
+        self.assertIn("path: receiver-src", before)
+        self.assertNotIn("wrapper-validation@", before)
+        self.assertNotIn("cargo build", before)
+        script = textwrap.dedent(step.split("\n      - ", 1)[0].split("        run: |\n", 1)[1])
+        fixture = '''
+git() {
+  case "$*" in
+    *probe-src*) echo probe ;;
+    *receiver-src*) echo receiver ;;
+    *) echo app ;;
+  esac
+}
+'''
+        pins = dict(HEAD_SHA="app", PROBE_SHA="probe", RECEIVER_SHA="receiver")
+        for key in (None, *pins):
+            with self.subTest(mismatch=key):
+                env = dict(os.environ, GITHUB_WORKSPACE=str(ROOT), **pins)
+                if key:
+                    env[key] = "wrong"
+                run = subprocess.run(["bash", "-c", fixture + script], env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 1 if key else 0, run.stdout + run.stderr)
+
     def test_revision_mismatch_stops_probe_and_failure_retains_log(self):
         workflow = (ROOT / ".github/workflows/android-tv-capture.yml").read_text()
         step = workflow.split("      - name: boot, play and publish\n", 1)[1].split("\n      - ", 1)[0]
