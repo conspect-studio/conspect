@@ -28,19 +28,19 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
             val controller = IsoController.get(context)
             controller.reserveForRig(microphone) { reserved ->
                 val r = reserved.getOrElse { failed(if (it is java.io.IOException) "Not enough free space for the ISO" else "ISO could not start"); return@reserveForRig }
-                var take: Take? = null
+                val fault = IsoRecorderFault()
                 val recorder = runCatching {
                     RigIsoRecorder(r.file, cfg.width, cfg.height, cfg.fps, microphone, rotation(), stamp,
                         onError = { e ->
                             android.util.Log.w("RigIso", "ISO encoder fault: ${e.javaClass.simpleName}")
-                            take?.onFault?.invoke()
+                            fault.report()
                         })
                 }.getOrElse {
                     // Nothing written: publish turns the empty reservation into an incomplete entry, never a clip.
                     controller.publishForRig(r.id, clean = false) {}
                     failed("ISO could not start"); return@reserveForRig
                 }
-                ready(Take(controller, r.id, recorder).also { take = it })
+                ready(Take(controller, r.id, recorder, fault))
             }
         }
     }
@@ -55,7 +55,8 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
         recordingRotation(sensor, display, front)
     }.getOrDefault(0)
 
-    private inner class Take(private val controller: IsoController, private val id: String, private val rec: RigIsoRecorder) : LiveRig.IsoTake {
+    private inner class Take(private val controller: IsoController, private val id: String, private val rec: RigIsoRecorder,
+                             private val fault: IsoRecorderFault) : LiveRig.IsoTake {
         override fun frame(image: Image) { rec.offerImage(image) }
         override fun frameFilled(ns: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit) { rec.offerFilled(ns, waitMs, fill) }
         override fun pcm(block: ShortArray, us: Long) = rec.pushPcm(block, us)
@@ -64,7 +65,9 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
         override val fileBytes: Long get() = rec.fileBytes
         override val storageFreeBytes: Long get() = rec.storageFreeBytes
         override val written: Long get() = rec.written
-        @Volatile override var onFault: (() -> Unit)? = null
+        override var onFault: (() -> Unit)?
+            get() = fault.listener
+            set(value) { fault.listener = value }
         override fun flushPressure() = rec.flushPressure()
         override val stats: String get() = "in:${rec.framesIn};dropped:${rec.framesDropped};video_out:${rec.videoSamples};" +
             "audio_out:${rec.audioSamples};file_drops:${rec.fileDrops};pcm_in:${rec.pcmIn};pcm_dropped:${rec.pcmDropped};" +
