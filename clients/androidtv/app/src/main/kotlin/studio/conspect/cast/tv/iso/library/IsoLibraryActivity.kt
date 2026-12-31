@@ -377,6 +377,7 @@ class IsoLibraryActivity : Activity() {
             val uri = data?.data
             if (resultCode != RESULT_OK || uri?.scheme != "content" || uri.authority.isNullOrBlank()) {
                 if (resultCode == RESULT_OK) notice(S.iso_library_export_error)
+                load(id, id, true)
                 return
             }
             progress(S.iso_library_copying)

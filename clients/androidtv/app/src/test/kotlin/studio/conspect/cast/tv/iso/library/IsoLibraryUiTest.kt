@@ -20,8 +20,10 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import studio.conspect.cast.tv.R
+import studio.conspect.cast.tv.iso.IsoController
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
+import java.util.concurrent.Executor
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -40,6 +42,30 @@ class IsoLibraryUiTest {
             ReflectionHelpers.callInstanceMethod<Unit>(host, "showList", ReflectionHelpers.ClassParameter.from(String::class.java, null))
             shadowOf(Looper.getMainLooper()).idle()
             check(host, host.findViewById(android.R.id.content))
+        }
+    }
+
+    @Test fun canceledRawExportReloadsRecreatedLibrary() {
+        val state = Bundle().apply { putString("picker", "pending") }
+        val direct = Executor { it.run() }
+        var reads = 0
+        val controller = IsoController(
+            openStore = { reads++; error("Test store unavailable") },
+            usableBytes = { 0L }, permitted = { false }, now = { 0L },
+            disk = direct, main = direct, later = direct,
+        ) { _, _, _ -> error("Unexpected capture") }
+        Robolectric.buildActivity(IsoLibraryActivity::class.java).create(state).start().resume().visible().use { owner ->
+            val host = owner.get()
+            ReflectionHelpers.setField(host, "controller\$delegate", lazy { controller })
+            val readsBeforeResult = reads
+            val root = { host.findViewById<View>(android.R.id.content) }
+            assertTrue(root().tree().filterIsInstance<TextView>().any { it.text == host.getString(R.string.iso_library_loading) })
+            ReflectionHelpers.callInstanceMethod<Unit>(host, "onActivityResult",
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 861),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, Activity.RESULT_CANCELED),
+                ReflectionHelpers.ClassParameter.from(Intent::class.java, null))
+            assertEquals(readsBeforeResult + 1, reads)
+            assertTrue(root().tree().filterIsInstance<TextView>().any { it.text == host.getString(R.string.iso_library_error) })
         }
     }
 
