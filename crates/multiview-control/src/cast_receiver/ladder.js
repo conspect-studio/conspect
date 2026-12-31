@@ -23,7 +23,8 @@
   var P = root.ConspectProbe;
   var L = {};
   var LOG = '[conspect-cast]';
-  var DEADLINE_MS = { moq: 3000, webrtc: 3000 };
+  // MoQ needs up to 5 s for CONNECT/SETUP and another 3 s for its first group.
+  var DEADLINE_MS = { moq: 8000, webrtc: 3000 };
   // CAF finishes cancelling a load that is still in flight before it attaches ours (measured: 2.8 s behind a slow HLS
   // start). The rung's own time starts at the attachment; this bounds the wait for it.
   var ATTACH_MS = 5000;
@@ -219,7 +220,7 @@
         if (!S.shownAt) { failed(rung, rung === 'webrtc' ? 'hook' : 'first-frame', 'the player did not attach it within ' + ATTACH_MS + ' ms'); return; }
       }
       failed(rung, 'first-frame', 'no frame within ' + DEADLINE_MS[rung] + ' ms' + (S.swapped ? ', on screen after ' + S.shownMs + ' ms' : ', never on screen'));
-    }, DEADLINE_MS[rung]);
+    }, Math.min(DEADLINE_MS[rung], ATTACH_MS));
   }
 
   // ---------------------------------------------------------------- loading into CAF
