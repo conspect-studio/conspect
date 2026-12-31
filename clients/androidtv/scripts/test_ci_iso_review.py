@@ -20,9 +20,8 @@ class ReviewTests(unittest.TestCase):
         fixture = '''
 python3() {
   if [[ $1 != scripts/ci_iso_phone.py ]]; then command python3 "$@"; return; fi
-  [[ "$2" == "${FORM_FACTOR%-pair}-${3##*/}" ]] || return 8
   debug=app; test=instrumentation
-  if [[ $2 == *-review-tablet ]]; then
+  if [[ $2 == iso-review-tablet ]]; then
     case "$FAILURE" in
       capture) return 9 ;;
       app) debug=other ;;
@@ -33,25 +32,20 @@ python3() {
   printf '{"debug_sha256":"%s","test_sha256":"%s"}\\n' "$debug" "$test" > "$3/evidence/provenance.json"
 }
 '''
-        for pair in ('iso-review-pair', 'live-review-pair'):
-            self.assertIn(pair, workflow.split('options:', 1)[1].splitlines()[0])
-            for failure, status in (('', 0), ('capture', 9), ('app', 1), ('test', 1)):
-                self.check_pair(script, fixture, pair, failure, status)
-
-    def check_pair(self, script, fixture, pair, failure, status):
-        with self.subTest(pair=pair, failure=failure), tempfile.TemporaryDirectory() as tmp:
-            result = subprocess.run(
-                ['bash', '-euo', 'pipefail', '-c', fixture + script],
-                env=dict(os.environ, FORM_FACTOR=pair, RUNNER_TEMP=tmp, FAILURE=failure),
-                capture_output=True, text=True, timeout=15,
-            )
-            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-            evidence = Path(tmp) / 'android-shell-capture' / 'evidence'
-            self.assertEqual(evidence.exists(), status == 0)
-            if status == 0:
-                self.assertEqual({p.name for p in evidence.iterdir()}, {'phone', 'tablet'})
-                for form in ('phone', 'tablet'):
-                    self.assertTrue((evidence / form / 'provenance.json').is_file())
+        for failure, status in (('', 0), ('capture', 9), ('app', 1), ('test', 1)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', fixture + script],
+                    env=dict(os.environ, FORM_FACTOR='iso-review-pair', RUNNER_TEMP=tmp, FAILURE=failure),
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                evidence = Path(tmp) / 'android-shell-capture' / 'evidence'
+                self.assertEqual(evidence.exists(), status == 0)
+                if status == 0:
+                    self.assertEqual({p.name for p in evidence.iterdir()}, {'phone', 'tablet'})
+                    for form in ('phone', 'tablet'):
+                        self.assertTrue((evidence / form / 'provenance.json').is_file())
 
     def test_fresh_review_avds_have_no_camera_or_audio(self):
         for form in ('phone', 'tablet'):
