@@ -110,6 +110,21 @@ class IsoLibraryReviewTest {
                         views.filterIsInstance<Button>().any { it.text.startsWith(app.getString(S.iso_library_play)) } == playable &&
                         (playable || views.has(app.getString(S.iso_library_keep)))
                 }
+                if (case.name == "no-export") {
+                    val delete = app.getString(S.iso_library_delete)
+                    val cancel = app.getString(S.iso_library_cancel)
+                    await(root) { it.button(delete).click() }
+                    capture("repair-delete-confirm", root, dialog = true) { views ->
+                        views.visible(app.getString(S.iso_library_confirm, case.title())) &&
+                            views.visible(app.getString(S.iso_library_explain)) &&
+                            views.visible(app.getString(S.iso_library_permanent)) &&
+                            views.visible(cancel) && views.button(cancel).hasFocus()
+                    }
+                    await(root, dialog = true) { it.button(cancel).click() }
+                    capture("repair-delete-cancel", root) { views ->
+                        views.visible(delete) && views.button(delete).hasFocus() && views.has(case.title())
+                    }
+                }
                 if (case.status == Status.INTERRUPTED) {
                     await(root) { views -> views.button(export).click() }
                     capture("export-warning", root, dialog = true) { views ->

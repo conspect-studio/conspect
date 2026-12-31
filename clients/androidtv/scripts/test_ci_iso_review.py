@@ -29,7 +29,8 @@ class ReviewTests(unittest.TestCase):
 
     def test_only_complete_label_checked_screenshot_sequence_and_no_media(self):
         device = Mock()
-        library = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable', 'no-export']
+        library = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown',
+                   'unplayable', 'no-export', 'repair-delete-confirm', 'repair-delete-cancel']
         prior = library + ['choice-off', 'choice-live-mic', 'choice-record-mic', 'choice-mic-only']
         names = prior + ['active-both', 'active-mic-only', 'active-saving', 'active-file-only']
         start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
@@ -57,7 +58,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual([c.args[-1] for c in device.checked.call_args_list], [f'cache/iso-review/{name}.png' for name in names])
 
     def test_large_text_requires_both_repair_states_and_separate_files(self):
-        states = ['unplayable', 'no-export']
+        states = ['unplayable', 'no-export', 'repair-delete-confirm', 'repair-delete-cancel']
         device = Mock()
         start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
         body = ''.join(f'INSTRUMENTATION_STATUS: iso_review={state}\nINSTRUMENTATION_STATUS_CODE: 2\n' for state in states)
@@ -71,7 +72,7 @@ class ReviewTests(unittest.TestCase):
             device.shell.return_value = start + body + end
             device.checked.side_effect = [state.encode() for state in states]
             shots = iso.instrument_review(device, staged, 'phone', large=True)
-            self.assertEqual([s['font_scale'] for s in shots], ['2.0', '2.0'])
+            self.assertEqual([s['font_scale'] for s in shots], ['2.0'] * len(states))
             self.assertEqual([s['file'] for s in shots], [f'{state}-200.png' for state in states])
             self.assertEqual([c.args[-1] for c in device.checked.call_args_list],
                              [f'cache/iso-review-large/{state}.png' for state in states])

@@ -21,7 +21,8 @@ TEST_CLASS = es.APP_ID + '.iso.IsoCameraInstrumentedTest'
 AVD = 'conspect-iso-phone-ci'
 REVIEW = {'iso-review-phone': 'phone', 'iso-review-tablet': 'tablet'}
 REVIEW_CLASS = es.APP_ID + '.iso.IsoLibraryReviewTest'
-REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable', 'no-export']
+REPAIR_REVIEW_STATES = ['unplayable', 'no-export', 'repair-delete-confirm', 'repair-delete-cancel']
+REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown'] + REPAIR_REVIEW_STATES
 REVIEW_STATES += ['choice-off', 'choice-live-mic', 'choice-record-mic', 'choice-mic-only']
 REVIEW_STATES += ['active-both', 'active-mic-only', 'active-saving', 'active-file-only']
 
@@ -540,9 +541,6 @@ def review_png(data: bytes) -> tuple[int, int, int]:
     if not data.endswith(b'IEND\xaeB`\x82') or lit < cs.MIN_LIT_PIXELS:
         raise cc.fail('invalid library screenshot')
     return width, height, lit
-
-
-REPAIR_REVIEW_STATES = ['unplayable', 'no-export']
 
 
 def instrument_review(device: cs.OwnedDevice, staged: Path, form: str, *, large: bool = False) -> list[dict]:
