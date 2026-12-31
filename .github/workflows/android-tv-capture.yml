@@ -8,10 +8,10 @@ on:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     # #850 opt-in: shell_form other than `none` runs only the isolated `shell` job (phone/tablet/tv shell capture)
-    # and skips the TV idle capture. The default `none` keeps dispatch behaviour exactly as before.
+    # and skips the TV receiver capture. The default `none` keeps dispatch behaviour exactly as before.
     inputs:
       shell_form:
-        description: 'Shell form, none for TV idle, synthetic ISO phone, or iso-review for sensor-free library screenshots'
+        description: 'Shell form, none for TV receiver idle/playback/track menu, synthetic ISO phone, or iso-review for sensor-free library screenshots'
         required: false
         default: none
         type: choice
@@ -109,7 +109,7 @@ jobs:
           retention-days: 14
 
   # Verification only (#850): manual dispatch of one shell form factor. Fixtures are NOT live sharing or end-to-end proof.
-  # No secrets, no APK artifact, no SDK licence acceptance; independent of the TV idle capture job above.
+  # No secrets, no APK artifact, no SDK licence acceptance; independent of the TV receiver capture job above.
   shell:
     name: ${{ inputs.shell_form }} emulator capture
     if: github.event_name == 'workflow_dispatch' && inputs.shell_form != 'none' && inputs.shell_form != ''
