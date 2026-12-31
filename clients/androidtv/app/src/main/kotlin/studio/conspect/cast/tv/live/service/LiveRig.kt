@@ -237,7 +237,10 @@ internal class LiveRig(
         wantAudio = audio != null)
     /** What the supervisor allows the publisher to send now (a step down after an encoding hold). */
     @Volatile private var encoding: Encoding? = null
-    private var lastIntent: LiveIntent? = null
+    // Null after Stop live, even if the rig still owns the camera and mic for ISO.
+    @Volatile private var lastIntent: LiveIntent? = null
+
+    private fun liveActive() = running && lastIntent != null
     /** The supervisor's notices for the live screen and notification (Renewing, SignInNeeded, AudioOnly, ...). */
     @Volatile var notices: Set<Notice> = emptySet()
         private set
@@ -335,7 +338,7 @@ internal class LiveRig(
 
     /** The person turned the return on or off while live; sending is untouched either way. */
     fun returnOn(on: Boolean) = h.post {
-        if (!running || (on && returnLeg != null) || (!on && returnLeg == null)) return@post
+        if (!liveActive() || (on && returnLeg != null) || (!on && returnLeg == null)) return@post
         if (on) {
             apply(supervisor.on(SupEvent.PersonDecided(LegId.RETURN, nowMs())))
             startReturn()
@@ -384,10 +387,14 @@ internal class LiveRig(
 
     /** Rig thread. The publish leg's state into the supervisor; its effects back onto the rig. */
     /** Interactive sign-in finished: the supervisor renews the held session and resumes (same destination). */
-    fun signedIn() = h.post { if (running) apply(supervisor.on(SupEvent.SignedIn(nowMs()))) }.let {}
+    fun signedIn() = h.post { supervisorEvent(SupEvent.SignedIn(nowMs())) }.let {}
+
+    private fun supervisorEvent(event: SupEvent) {
+        if (liveActive()) apply(supervisor.on(event))
+    }
 
     private fun legChanged(leg: LegState) {
-        if (!running) return
+        if (!liveActive()) return
         val fx = when (leg) {
             is LegState.Held -> supervisor.on(SupEvent.LegHeld(LegId.PUBLISH, leg.failure, leg.kind, nowMs()))
             is LegState.Live -> supervisor.on(SupEvent.LegLive(LegId.PUBLISH, nowMs()))
@@ -398,7 +405,7 @@ internal class LiveRig(
 
     /** Rig thread. Only the currently enabled return instance may affect supervisor state. */
     private fun returnChanged(source: ReturnLeg, leg: LegState) {
-        if (!running || returnLeg !== source) return
+        if (!liveActive() || returnLeg !== source) return
         val fx = when (leg) {
             is LegState.Held -> supervisor.on(SupEvent.LegHeld(LegId.RETURN, leg.failure, leg.kind, nowMs()))
             is LegState.Live -> supervisor.on(SupEvent.LegLive(LegId.RETURN, nowMs()))
@@ -410,14 +417,14 @@ internal class LiveRig(
     private fun apply(fx: List<SupEffect>) {
         for (e in fx) when (e) {
             SupEffect.RenewSession -> renewSession?.invoke { outcome, person ->
-                h.post { if (running) apply(supervisor.on(SupEvent.Renewed(outcome, nowMs(), person))) }
-            } ?: h.postDelayed({ if (running) apply(supervisor.on(SupEvent.Renewed(RenewOutcome.BACKEND_UNREACHABLE, nowMs()))) }, 0)
+                h.post { supervisorEvent(SupEvent.Renewed(outcome, nowMs(), person)) }
+            } ?: h.postDelayed({ supervisorEvent(SupEvent.Renewed(RenewOutcome.BACKEND_UNREACHABLE, nowMs())) }, 0)
             is SupEffect.Reconfigure -> reconfigure(e.encoding)
             is SupEffect.Resume -> when (e.leg) {
                 LegId.PUBLISH -> publisher?.resume()
                 LegId.RETURN -> returnLeg?.resume()
             }
-            is SupEffect.ScheduleTick -> h.postDelayed({ if (running) apply(supervisor.on(SupEvent.Tick(nowMs()))) },
+            is SupEffect.ScheduleTick -> h.postDelayed({ supervisorEvent(SupEvent.Tick(nowMs())) },
                 maxOf(0L, e.atMs - nowMs()))
         }
         val n = supervisor.notices
@@ -433,8 +440,9 @@ internal class LiveRig(
      * old one still sends whatever it can, then the old one stops.
      */
     private fun reconfigure(e: Encoding) {
-        encoding = e
+        if (!liveActive()) return
         val intent = lastIntent ?: return
+        encoding = e
         val old = publisher
         val wantVideo = intent.camera && video != null && e.video != null
         val wantAudio = intent.mic && audio != null && e.audio
@@ -597,7 +605,7 @@ internal class LiveRig(
                 Thread({ t.close(IsoClipStore.Status.INTERRUPTED) }, "rig-iso-close").start()
                 isoOpenFailed = { why -> onIsoStartFailed?.invoke(why) }
                 isoThen = null
-                isoWantedIntent?.let { startIso(lastIntent?.mic == true, token) }
+                isoWantedIntent?.let { startIso(it.mic && audio != null, token) }
             }
         }
         android.util.Log.i("LiveRig", "lab restart $part")
@@ -995,18 +1003,21 @@ internal class LiveRig(
      * keep feeding it (rule: held states and a live stop end only live sending; the ISO continues).
      */
     override fun stopLive() = h.post {
+        lastIntent = null
+        notices = emptySet()
         cancelStepRetry()
         stopPublisher()
         returnLeg?.stop(); returnLeg = null
         swap.set(null)
         if (!isoLifecycle.wanted) stopAll() else {
-            lastIntent = lastIntent?.copy(camera = false, mic = false)
             aenc?.release(); aenc = null
         }
+        onChanged()
     }.let {}
 
     private fun stopAll() {
         running = false
+        lastIntent = null
         isoWantedIntent = null
         isoThen = null
         isoOpenFailed = null
