@@ -50,6 +50,10 @@ has a credential to write the ledger. Before enabling signing or publishing, pro
 
 ### Ledger and evidence safety contract
 
+- Verify [ruleset 30188435](https://github.com/conspect-studio/conspect/rules/30188435) before a tagged release.
+  It blocks updates and deletions for `refs/tags/android/v*`. It does not restrict creation or require signed tags.
+  `check-tag` validates the tag name and ancestry, not the signer's identity. Do not treat either check as approval
+  to enable the disabled signing or publication jobs.
 - `publish` and `seed-ledger` need `--ledger-sync` with the absolute path of the `ledger-sync.sh` beside
   `play_release.py`. Any other command is refused. `ledger-status` uses the same helper.
 - `--ledger` is the `ledger/` directory of a dedicated checkout of the ledger repository (`android-release-ledger`
