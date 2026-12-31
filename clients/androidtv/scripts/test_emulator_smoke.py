@@ -310,6 +310,19 @@ class TransferTests(unittest.TestCase):
     def test_good_transfer_verifies(self):
         es.verify_dir(make_transfer(self.tmp))
 
+    def test_ci_log_metadata_must_not_be_part_of_the_checksum_file(self):
+        dest = make_transfer(self.tmp)
+        sums = dest / es.CHECKSUMS
+        original = sums.read_text()
+        for prefix in ("2026-12-31T11:24:06.0000000Z ", "Built revision: " + "a" * 40 + "\n", "```text\n"):
+            with self.subTest(prefix=prefix):
+                sums.write_text(prefix + original)
+                with self.assertRaises(es.Fail) as ctx:
+                    es.verify_dir(dest)
+                self.assertEqual(ctx.exception.code, "checksum")
+        sums.write_text(original)
+        es.verify_dir(dest)
+
     def test_missing_entry_is_refused(self):
         dest = make_transfer(self.tmp)
         (dest / es.TEST_APK).unlink()
