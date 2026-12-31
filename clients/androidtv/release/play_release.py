@@ -896,8 +896,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tag")
     p.add_argument("--package", default=EXPECTED_PACKAGE, help="release target; the manifest must name it")
     p.add_argument("--unsigned-sha256", help="reproducible identity of the bundle before signing")
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--verify", action="store_true", help="on a converged release, also read halt status, notes and digest via a disposable edit")
+    p.add_argument("--dry-run", action="store_true", help="read Play summaries without an edit; cannot verify halt status or bundle digest")
+    p.add_argument(
+        "--verify", action="store_true",
+        help="not read-only: can publish if tracks differ; on a converged release a disposable edit checks halt status, notes and digest",
+    )
     p.add_argument("--evidence", type=Path)
     p.add_argument("--ledger-sync", required=True, help="absolute path of the packaged ledger-sync.sh")
     s = sub.add_parser("seed-ledger")
