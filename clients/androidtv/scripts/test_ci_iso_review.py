@@ -79,6 +79,25 @@ class ReviewTests(unittest.TestCase):
             args = device.shell.call_args.args
             self.assertEqual(args[args.index('isoScale') + 1], '2.0')
 
+    def test_run_publishes_large_text_files_with_normal_evidence(self):
+        def collect(work, *args, **kwargs):
+            (work / 'screens').mkdir()
+            shots = []
+            for name, scale in [('unplayable.png', '1.0'), ('unplayable-200.png', '2.0')]:
+                (work / 'screens' / name).write_bytes(name.encode())
+                shots.append(dict(file=name, font_scale=scale))
+            return dict(screenshots=shots)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(iso, 'require_host', return_value='a' * 40), \
+                patch.object(iso, 'collect', side_effect=collect), patch.object(iso.cs, 'write_sums') as sums:
+            out = Path(tmp)
+            iso.run('iso-review-phone', out)
+            evidence = out / 'evidence'
+            for name in ('unplayable.png', 'unplayable-200.png'):
+                self.assertEqual((evidence / name).read_bytes(), name.encode())
+            self.assertIn('"font_scale": "2.0"', (evidence / 'provenance.json').read_text())
+            sums.assert_called_once_with(evidence)
+
     def test_rejects_blank_or_untrusted_screenshot(self):
         with self.assertRaises(es.Fail):
             iso.review_png(b'not a png')
