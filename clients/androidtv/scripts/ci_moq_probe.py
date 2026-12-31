@@ -3113,6 +3113,8 @@ def run(binary: Path, out: Path, receiver_binary: Path | None = None) -> None:
     evidence = out / 'evidence'
     evidence.mkdir(parents=True)
     record = dict(head_sha=head, mode='moq-probe', **result)
+    if receiver_binary is not None:
+        record['receiver_sha256'] = hashlib.sha256(receiver_binary.read_bytes()).hexdigest()
     (evidence / 'provenance.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps(record))
 

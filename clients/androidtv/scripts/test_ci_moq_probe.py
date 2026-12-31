@@ -4,7 +4,7 @@ import json
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import MagicMock as Mock
+from unittest.mock import MagicMock as Mock, patch
 from pathlib import Path
 
 import ci_moq_probe as mp
@@ -13,6 +13,24 @@ import ci_moq_probe as mp
 
 # A minimal UI tree as uiautomator writes it to a file.
 TREE = '<?xml version=\'1.0\' ?><hierarchy rotation="0"><node text="" content-desc="" bounds="[0,0][1080,2400]"/></hierarchy>'
+
+
+class ReceiverProvenanceTest(unittest.TestCase):
+    def test_receiver_digest_is_present_only_for_receiver_runs(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(mp.os.environ, GITHUB_ACTIONS='true', HEAD_SHA='a' * 40), \
+                patch.object(mp, 'collect', return_value={}), contextlib.redirect_stdout(io.StringIO()):
+            root = Path(d)
+            receiver = root / 'receiver-bin'
+            receiver.write_bytes(b'abc')
+            for mode, binary in [('receiver', receiver), ('sender', None)]:
+                out = root / mode
+                mp.run(root / 'probe', out, binary)
+                record = json.loads((out / 'evidence/provenance.json').read_text())
+                if binary is None:
+                    self.assertNotIn('receiver_sha256', record)
+                else:
+                    self.assertEqual(record['receiver_sha256'],
+                                     'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
 
 
 class FakeUi:
