@@ -445,10 +445,11 @@ function realProbe({ oldStays, newShowsAfter, callbacks = true }) {
 {
   for (const oldStays of [0, 20, 150, 900]) {
     const none = realProbe({ oldStays, newShowsAfter: null });
-    none.run(2900);
+    none.run(7900);
     check(`a picture that never appears is not a first frame (old one stays ${oldStays} ms)`, none.L.history().length === 0 && none.failures.length === 0, JSON.stringify([none.L.history(), none.failures]));
     none.run(oldStays + 600);
-    check(`... and fails 3 s after it is attached (${oldStays} ms)`, none.failures.length === 1 && none.failures[0][1] === 'first-frame' && none.failures[0][2] - none.swaps[0][1] >= 3000 + oldStays, JSON.stringify(none.failures));
+    const waited = none.failures.length === 1 ? none.failures[0][2] - none.swaps[0][1] - oldStays : -1;
+    check(`... and fails 8 s after it is attached (${oldStays} ms)`, none.failures.length === 1 && none.failures[0][1] === 'first-frame' && waited >= 8000 && waited < 8400, JSON.stringify(none.failures));
   }
   const good = realProbe({ oldStays: 150, newShowsAfter: 400 });
   good.run(1500);
@@ -459,7 +460,7 @@ function realProbe({ oldStays, newShowsAfter, callbacks = true }) {
   silent.run(5000);
   check('no frame callbacks, decoder presenting: the picture is kept', silent.failures.length === 0 && silent.transport().rung === 'moq' && silent.transport().first_frame_ms > 550 && silent.transport().first_frame_ms <= 1100, JSON.stringify([silent.failures, silent.transport()]));
   const silentNone = realProbe({ oldStays: 900, newShowsAfter: null, callbacks: false });
-  silentNone.run(4500);
+  silentNone.run(9500);
   check('... and frames of the old picture in that count are not the new one', silentNone.L.history().length === 0 && silentNone.failures.length === 1 && silentNone.failures[0][1] === 'first-frame', JSON.stringify([silentNone.L.history(), silentNone.failures]));
   // The decoder count can be sampled before the first callback of a picture: its latency is still measured.
   {
@@ -539,6 +540,23 @@ function realProbe({ oldStays, newShowsAfter, callbacks = true }) {
     p.setAudio(2);                                   // aac -> opus with no changeType
     check('a codec change without changeType resets (the only case that reloads)', /changeType/.test(String(hard)), String(hard));
   }
+}
+
+// ---- allow a cold WebTransport plus SETUP to complete after 2 seconds
+{
+  const sb = ctx();
+  let elapsed = 0, deadline, onTimeout, resolve;
+  const results = [];
+  Object.assign(sb, { URL, setTimeout(fn, ms) { deadline = elapsed + ms; onTimeout = fn; return 1; }, clearTimeout() { onTimeout = null; },
+    MoqVendor: { Origin: { Producer: function () {} }, Connection: { connect: () => new Promise((r) => { resolve = r; }) } } });
+  load('moq.js', sb);
+  const session = Object.assign(Object.create(sb.ConspectMoq.Session.prototype), { closed: false, lease: { url: 'https://test.invalid/moq' } });
+  session.open((error) => results.push(error));
+  elapsed = 2500;
+  if (onTimeout && elapsed >= deadline) onTimeout();
+  resolve({ closed: new Promise(() => {}) });
+  await Promise.resolve();
+  check('a cold MoQ handshake can finish after 2.5s', JSON.stringify(results) === '[null]', JSON.stringify(results));
 }
 
 // ---- after an audio track change, reads of the old subscription that already resolved never deliver
