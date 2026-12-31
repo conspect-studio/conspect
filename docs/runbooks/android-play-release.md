@@ -175,8 +175,18 @@ you type `delete`. If it refuses, keep the files and repair the backup first.
 )
 ```
 
-Then add a ruleset on the ledger repository for `android-release-ledger` that blocks deletion and non-fast-forward
-pushes, with no bypass. If the organisation plan has no rulesets for private repositories, record that in the issue.
+The ledger repository uses ruleset `30955811` for `refs/heads/android-release-ledger` only. Verify its scope and
+effective rules without a test push:
+
+```sh
+repo=repos/conspect-studio/conspect-android-ledger
+gh api "$repo/rulesets/30955811" --jq '{enforcement,conditions,bypass_actors}'
+gh api "$repo/rules/branches/android-release-ledger" --jq '.[] | {ruleset_id,type}'
+```
+
+Require active enforcement, the exact branch with no exclusions, an explicit empty bypass list, and both `deletion`
+and `non_fast_forward` from that ruleset. Stop if the API omits the bypass list or either rule. On a replacement
+repository, restore those rules with no bypass and verify the new ID before any publisher write.
 Keep the old `android-release-ledger` branch of the source repository as history. No tool reads it.
 
 To verify a checkout without a write (the ledger commands reset it, so use a new one):
