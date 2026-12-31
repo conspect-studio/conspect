@@ -86,6 +86,7 @@ class IsoLibraryReviewTest {
                 val label = app.getString(case.label)
                 val reason = case.reason?.let { app.getString(it) }
                 val export = app.getString(S.iso_library_export)
+                val rawExport = app.getString(S.iso_library_export_raw)
                 await(root) { views ->
                     if (!views.has(app.getString(S.iso_library_delete))) return@await false
                     val title = views.filterIsInstance<TextView>().single { it.text.toString() == case.title() }
@@ -96,6 +97,8 @@ class IsoLibraryReviewTest {
                     val playable = case.status != null
                     views.visible(case.title()) && views.visible(label) && (reason == null || views.visible(reason)) &&
                         views.has(export) == playable && views.has(app.getString(S.iso_library_silent)) == playable &&
+                        (if (playable) !views.has(rawExport) else views.filterIsInstance<Button>()
+                            .singleOrNull { it.text.toString() == rawExport }?.let { it.isShown && it.isEnabled && it.isClickable } == true) &&
                         views.filterIsInstance<Button>().any { it.text.startsWith(app.getString(S.iso_library_play)) } == playable &&
                         (playable || views.has(app.getString(S.iso_library_keep)))
                 }
