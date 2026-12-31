@@ -430,6 +430,23 @@ class Publish(Base):
         other.write_bytes(self.aab.read_bytes() + b"new-timestamped-signature\n")
         return other
 
+    def test_resigned_retry_cannot_replace_an_upload_not_yet_visible(self):
+        play = self.boot_play()
+        unsigned = "1" * 64
+        row = {"package": PKG, "versionCode": self.code, "sha256": self.digest,
+               "unsignedSha256": unsigned, "tag": self.manifest.tag, "state": "uploading"}
+        self.ledger.put(row)
+        with self.assertRaisesRegex(pr.Refused, "reconcile before retrying"):
+            pr.publish(self.manifest, self.resigned(), self.ledger, play, unsigned_sha256=unsigned)
+        self.assertEqual(play.writes(), [])
+        self.assertEqual(self.ledger.get(PKG, self.code), row)
+
+        play.bundles[self.code] = self.digest
+        out = pr.publish(self.manifest, self.resigned(), self.ledger, play, unsigned_sha256=unsigned)
+        self.assertEqual(out.status, "published")
+        self.assertNotIn("upload", out.writes)
+        self.assertEqual(self.ledger.get(PKG, self.code)["sha256"], self.digest)
+
     def test_rebuild_with_new_signature_same_unsigned_is_zero_writes(self):
         play = self.boot_play()
         pr.publish(self.manifest, self.aab, self.ledger, play, unsigned_sha256="1" * 64)

@@ -709,6 +709,8 @@ def publish(
         else:
             if bundles and max(bundles) >= code:
                 raise Refused(f"{code} does not exceed Play's highest uploaded code {max(bundles)}")
+            if row is not None and row["sha256"] != digest:
+                raise Refused(f"Play does not show the recorded bundle for {pkg}/{code}: reconcile before retrying with a new signature")
             data = aab.read_bytes()
             if hashlib.sha256(data).hexdigest() != digest:
                 raise Refused("signed bundle changed before upload")
