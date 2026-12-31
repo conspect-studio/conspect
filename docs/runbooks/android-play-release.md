@@ -84,7 +84,13 @@ has a credential to write the ledger. Before enabling signing or publishing, pro
   decided on the bytes read. The CLI accepts only bytes of the verified commit, and pushes only the bytes it wrote.
   A `Ledger` without that commit authority (library and tests) accepts only bytes that the same process wrote.
 - Replacing a row needs Linux (`renameat2`); other systems refuse.
-- `--dry-run` and `--verify` exclude each other.
+- `--dry-run` and `--verify` exclude each other. Use `--dry-run` for a Play summary without an edit. It cannot
+  verify halt status or the remote bundle digest. An ordinary `noop` with `digestSource: committed-ledger` reports
+  the recorded `playSha256`, not a fresh digest from Play.
+- **`publish --verify` is not a read-only command.** For a matching release it opens a disposable edit to check
+  halt status, notes and the remote digest. This can invalidate another open edit. It can also recover a missing
+  ledger commit. If the tracks do not match and no committed row protects the code, the normal publication path
+  can upload a signed bundle and commit track changes. Do not use this flag for a read-only audit.
 
 These checks do not protect against another process that runs as the publisher's user during a command. Run the
 publisher on a runner that no other job shares. The workflow runs each job on a GitHub-hosted runner, which is a
