@@ -2455,6 +2455,7 @@ jobs:
           python3 -B -m unittest discover -s scripts -p 'test_gradle_retry.py' -v
           python3 -B -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -k MoqSchedulingTests -v
           python3 -B -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -k MoqProbeProvenanceTests -v
+          python3 -B -m unittest discover -s scripts -p 'test_ci_moq_probe.py' -q
           # Compile the device probes in this job; only the opt-in capture job runs them on an emulator.
           python3 -B scripts/gradle_retry.py ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest testDebugUnitTest lint
       # Save a successful debug build's dependencies from main, never from a PR merge ref.
