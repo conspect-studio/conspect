@@ -16,7 +16,6 @@ import studio.conspect.cast.tv.live.service.LiveIntent
 import studio.conspect.cast.tv.live.service.LiveIntentStore
 import studio.conspect.cast.tv.live.service.LiveService
 import studio.conspect.cast.tv.live.ui.LiveActivity
-import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35])
@@ -95,19 +94,22 @@ class OfflineEntryTest {
             sending = false, sent = true)
         try {
             LiveIntentStore(intentFile).save(stoppedIso)
-            // The interrupted notification uses the ordinary app-open route; it must not start the live service.
+            // RESUME opens preview only; late-tap bookkeeping may start the service but cannot start capture.
             val notification = studio.conspect.cast.tv.live.service.LiveNotifications.interrupted(app, isoOnly = true)
             val pi = shadowOf(notification.contentIntent)
             pi.send()
             val systemOpened = requireNotNull(shadowOf(app).nextStartedActivity)
             assertEquals(ShellActivity::class.java.name, systemOpened.component?.className)
-            assertNull(shadowOf(app).nextStartedService)
+            assertEquals(LiveService.ACTION_RESUME_TAP, systemOpened.action)
             val reopened = Robolectric.buildActivity(ShellActivity::class.java, systemOpened).setup().get()
             val shell = shadowOf(reopened)
             val opened = requireNotNull(shell.nextStartedActivity)
             assertEquals(LiveActivity::class.java.name, opened.component?.className)
             assertTrue(opened.getBooleanExtra(LiveActivity.EXTRA_INTERRUPTED, false))
-            assertNull(shell.nextStartedService)
+            val bookkeeping = requireNotNull(shell.nextStartedService)
+            assertEquals(LiveService.ACTION_LATE_TAP, bookkeeping.action)
+            assertFalse(bookkeeping.action == LiveService.ACTION_START)
+            assertFalse(bookkeeping.action == LiveService.ACTION_RESUME_TAP)
             val outcome = studio.conspect.cast.tv.live.service.OutcomeStore(outcomeFile).peek()
             assertTrue(requireNotNull(outcome).isoOnlyAtInterruption)
             assertEquals("Recording interrupted just now · may be incomplete · not live now",

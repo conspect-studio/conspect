@@ -212,7 +212,7 @@ internal object LiveNotifications {
     fun interrupted(context: Context, by: String = "app-start", isoOnly: Boolean = false): Notification = alert(context,
         context.getString(if (isoOnly) R.string.live_iso_interrupted_title else R.string.live_interrupted_title),
         context.getString(if (isoOnly) R.string.live_iso_interrupted_text else R.string.live_interrupted_text),
-        open(context, resume = !isoOnly), by)
+        open(context, resume = true), by)
 
     /** Session lost and the sign-in refused: nothing sends until they sign in. The tap opens sign-in with the same
      *  destination and returns straight to live ([LiveService.ACTION_SIGN_IN_RESUME]). ISO keeps recording. */
