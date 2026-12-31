@@ -68,6 +68,9 @@ has a credential to write the ledger. Before enabling signing or publishing, pro
   Do not edit the ledger row to force a match. Signing and publishing remain disabled.
 - `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
   It is reserved before any ledger or Play write. A failed evidence write empties the file.
+  If the final ledger write fails after Play commits, the command fails and can leave no evidence file. Do not
+  infer that Play made no change. Retain the failed job reference and reconcile both target tracks and the bundle
+  digest in Play with the authoritative ledger before another write.
 - A ledger write that does not verify leaves a `.<package>.<code>.untrusted` marker. Reads of that row are refused.
   The next `check` removes the marker and the unpushed bytes. CLI reads must match the verified commit.
 - A directory cannot prove its own rows: POSIX has no lock or compare-and-swap that stops another writer. Trust is
