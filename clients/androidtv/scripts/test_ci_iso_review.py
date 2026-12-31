@@ -56,6 +56,28 @@ class ReviewTests(unittest.TestCase):
             self.assertNotIn('grant', call.args)
         self.assertEqual([c.args[-1] for c in device.checked.call_args_list], [f'cache/iso-review/{name}.png' for name in names])
 
+    def test_large_text_requires_both_repair_states_and_separate_files(self):
+        states = ['unplayable', 'no-export']
+        device = Mock()
+        start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
+        body = ''.join(f'INSTRUMENTATION_STATUS: iso_review={state}\nINSTRUMENTATION_STATUS_CODE: 2\n' for state in states)
+        end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(iso, 'review_png', return_value=(1080, 2400, 100000)):
+            staged = Path(tmp)
+            device.shell.return_value = start + body.replace('no-export', 'unplayable') + end
+            with self.assertRaises(es.Fail):
+                iso.instrument_review(device, staged, 'phone', large=True)
+            device.checked.assert_not_called()
+            device.shell.return_value = start + body + end
+            device.checked.side_effect = [state.encode() for state in states]
+            shots = iso.instrument_review(device, staged, 'phone', large=True)
+            self.assertEqual([s['font_scale'] for s in shots], ['2.0', '2.0'])
+            self.assertEqual([s['file'] for s in shots], [f'{state}-200.png' for state in states])
+            self.assertEqual([c.args[-1] for c in device.checked.call_args_list],
+                             [f'cache/iso-review-large/{state}.png' for state in states])
+            args = device.shell.call_args.args
+            self.assertEqual(args[args.index('isoScale') + 1], '2.0')
+
     def test_rejects_blank_or_untrusted_screenshot(self):
         with self.assertRaises(es.Fail):
             iso.review_png(b'not a png')

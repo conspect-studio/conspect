@@ -542,31 +542,38 @@ def review_png(data: bytes) -> tuple[int, int, int]:
     return width, height, lit
 
 
-def instrument_review(device: cs.OwnedDevice, staged: Path, form: str) -> list[dict]:
+REPAIR_REVIEW_STATES = ['unplayable', 'no-export']
+
+
+def instrument_review(device: cs.OwnedDevice, staged: Path, form: str, *, large: bool = False) -> list[dict]:
     if form not in REVIEW.values():
         raise cc.fail('unsupported review form')
+    scale = '2.0' if large else '1.0'
+    expected = REPAIR_REVIEW_STATES if large else REVIEW_STATES
+    cache = 'iso-review-large' if large else 'iso-review'
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', REVIEW_CLASS,
                           '-e', 'isoReview', 'private-blue-fixtures', '-e', 'isoForm', form,
+                          '-e', 'isoScale', scale,
                           f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=360)
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     states = [line.partition('=')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS: iso_review=')]
     codes = [line.partition(': ')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS_CODE:')]
-    if (states != REVIEW_STATES or codes != ['1'] + ['2'] * len(REVIEW_STATES) + ['0']
+    if (states != expected or codes != ['1'] + ['2'] * len(expected) + ['0']
             or [line for line in lines if line.startswith('OK (')] != ['OK (1 test)']
             or lines[-1:] != ['INSTRUMENTATION_CODE: -1']
             or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED')) for line in lines)):
-        last = next((state for state in reversed(states) if state in REVIEW_STATES), 'preflight')
-        raise cc.fail(f'library review failed at or after {last}')
+        last = next((state for state in reversed(states) if state in expected), 'preflight')
+        raise cc.fail(f'library review at font scale {scale} failed at or after {last}')
     shots = []
-    for state in REVIEW_STATES:
-        name = state + '.png'
-        data = device.checked('shell', '-T', 'run-as', es.APP_ID, 'cat', 'cache/iso-review/' + name)
+    for state in expected:
+        name = state + ('-200' if large else '') + '.png'
+        data = device.checked('shell', '-T', 'run-as', es.APP_ID, 'cat', f'cache/{cache}/{state}.png')
         width, height, lit = review_png(data)
         sha = hashlib.sha256(data).hexdigest()
         if any(shot['sha256'] == sha for shot in shots):
             raise cc.fail('duplicate library screenshot')
         (staged / name).write_bytes(data)
-        shots.append(dict(state=state, file=name, width=width, height=height, lit_pixels=lit, sha256=sha))
+        shots.append(dict(state=state, file=name, font_scale=scale, width=width, height=height, lit_pixels=lit, sha256=sha))
     return shots
 
 
@@ -616,7 +623,16 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         if review:
             staged = work / 'screens'
             staged.mkdir()
-            return dict(screenshots=instrument_review(device, staged, review), **app, test_sha256=test_sha,
+            cc.set_font_scale(device, '1.0')
+            shots = instrument_review(device, staged, review)
+            try:
+                cc.set_font_scale(device, '2.0')
+                shots += instrument_review(device, staged, review, large=True)
+            finally:
+                cc.set_font_scale(device, '1.0')
+            if len({shot['sha256'] for shot in shots}) != len(shots):
+                raise cc.fail('duplicate screenshots across font scales')
+            return dict(screenshots=shots, **app, test_sha256=test_sha,
                         profile=profile['device'], image=profile['image'], test_class=REVIEW_CLASS, form_factor=review,
                         run_url=os.environ['RUN_URL'], fingerprint=device.shell('getprop', 'ro.build.fingerprint'),
                         fixture_sha256='66da9f3cc77b779a0f17e1f1eefaf737c73dcd36e760ad27ae2178468673daca',
@@ -680,8 +696,8 @@ def run(mode: str, out: Path) -> None:
         record = dict(head_sha=head, mode=mode, **result)
         (evidence / 'provenance.json').write_text(json.dumps(record, indent=2) + '\n')
         if mode in REVIEW:
-            for state in REVIEW_STATES:
-                name = state + '.png'
+            for shot in result['screenshots']:
+                name = shot['file']
                 (evidence / name).write_bytes((Path(work) / 'screens' / name).read_bytes())
             cs.write_sums(evidence)
     print(json.dumps(record))

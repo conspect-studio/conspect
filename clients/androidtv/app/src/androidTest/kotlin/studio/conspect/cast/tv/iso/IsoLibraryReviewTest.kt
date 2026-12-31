@@ -43,7 +43,7 @@ import java.util.concurrent.FutureTask
 class IsoLibraryReviewTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app = instrumentation.targetContext
-    private val shots = File(app.cacheDir, "iso-review")
+    private lateinit var shots: File
     private data class Case(val name: String, val status: Status?, val label: Int, val reason: Int? = null)
     private val cases = listOf(
         Case("normal", Status.COMPLETE, S.iso_library_saved),
@@ -67,13 +67,20 @@ class IsoLibraryReviewTest {
         val tablet = app.resources.configuration.smallestScreenWidthDp >= 600
         check(args.getString("isoForm") == if (tablet) "tablet" else "phone")
         check(app.checkSelfPermission(CAMERA) == PERMISSION_DENIED && app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_DENIED)
+        val scale = args.getString("isoScale") ?: "1.0"
+        check(scale == "1.0" || scale == "2.0")
+        val large = scale == "2.0"
+        shots = File(app.cacheDir, if (large) "iso-review-large" else "iso-review")
         check(shots.mkdir())
         val store = seed()
         val initial = store.list()
         try {
-            for (case in cases) ActivityScenario.launch(IsoLibraryActivity::class.java).use { scenario ->
+            for (case in cases.filter { !large || it.status == null }) ActivityScenario.launch(IsoLibraryActivity::class.java).use { scenario ->
                 lateinit var root: View
-                scenario.onActivity { root = it.window.decorView }
+                scenario.onActivity {
+                    check(it.resources.configuration.fontScale == scale.toFloat())
+                    root = it.window.decorView
+                }
                 await(root) { views -> cases.all { item ->
                     val row = views.singleOrNull { it.tag == item.id() }
                     row != null && row.tree().has(item.title()) && row.tree().has(app.getString(item.label))
@@ -121,11 +128,13 @@ class IsoLibraryReviewTest {
         } finally {
             cases.forEach { check(store.delete(it.id())) }
         }
-        reviewChoices(both = true)
-        reviewChoices(both = false)
-        reviewActive(fileOnly = false)
-        reviewActive(fileOnly = true)
-        checkRetiredSetup()
+        if (!large) {
+            reviewChoices(both = true)
+            reviewChoices(both = false)
+            reviewActive(fileOnly = false)
+            reviewActive(fileOnly = true)
+            checkRetiredSetup()
+        }
         check(store.list().isEmpty() && store.incompleteIds().isEmpty())
         check(app.checkSelfPermission(CAMERA) == PERMISSION_DENIED && app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_DENIED)
     }
