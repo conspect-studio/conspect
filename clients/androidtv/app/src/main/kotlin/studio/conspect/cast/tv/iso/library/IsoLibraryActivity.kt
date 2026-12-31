@@ -382,7 +382,7 @@ class IsoLibraryActivity : Activity() {
             }
             progress(S.iso_library_copying)
             val resolver = applicationContext.contentResolver
-            controller.library({ store -> checkNotNull(resolver.openOutputStream(uri, "wt")).use { store.exportNeedsRepair(id, it) } }) { result ->
+            controller.library({ store -> store.exportNeedsRepair(id) { checkNotNull(resolver.openOutputStream(uri, "wt")) } }) { result ->
                 if (alive) { notice(if (result.isSuccess) S.iso_library_exported else S.iso_library_export_error); load(id, id, true) }
             }
             return

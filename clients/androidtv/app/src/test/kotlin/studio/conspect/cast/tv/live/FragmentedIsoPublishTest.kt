@@ -94,8 +94,14 @@ class FragmentedIsoPublishTest {
         assertNull(store.publish(take.id, IsoClipStore.Status.COMPLETE))
         assertEquals(size, store.needsRepairBytes(take.id))
         val out = ByteArrayOutputStream()
-        assertEquals(size, store.exportNeedsRepair(take.id, out))
+        assertEquals(size, store.exportNeedsRepair(take.id) { out })
         assertEquals(size, out.size().toLong())
+        assertTrue(store.delete(take.id))
+        var opened = false
+        org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+            store.exportNeedsRepair(take.id) { opened = true; out }
+        }
+        assertTrue("Missing repair source must not truncate the destination", !opened)
     }
 
     @Test fun headerSpansOfZeroAreRejected() {

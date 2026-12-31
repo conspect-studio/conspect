@@ -204,10 +204,10 @@ class IsoClipStore(
      */
     fun needsRepairBytes(id: String): Long? = File(directory(id), INCOMPLETE).takeIf { it.regular() }?.length()
 
-    /** Copies a "needs repair" take exactly as recorded, for a repair tool elsewhere. The caller closes [destination]. */
-    fun exportNeedsRepair(id: String, destination: OutputStream): Long {
+    /** Open the source before the destination: the provider may truncate it on open. */
+    fun exportNeedsRepair(id: String, destination: () -> OutputStream): Long {
         val file = File(directory(id), INCOMPLETE).takeIf { it.regular() && it.length() > 0 } ?: throw IOException("No raw take")
-        return file.inputStream().use { it.copyTo(destination) }
+        return file.inputStream().use { input -> destination().use { input.copyTo(it) } }
     }
 
     /** Never delete a pending recorder output. */
