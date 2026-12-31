@@ -2569,6 +2569,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
                    receiver_text=lambda: '', receiver=None) -> dict:
     """Start the live service publishing, then drive the device through the events while it runs."""
     run_instrument = run_instrument or instrument
+    full_schedule = events is None
     events = events if events is not None else bg_events()
     # Android 14+ refuses a camera/microphone foreground service without the runtime grants, as on a phone where the
     # user already allowed them. The test opens the launcher first (am instrument restarts the app process, so the
@@ -2671,6 +2672,8 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     verdict['battery'], battery_bad = battery_proof(app_log, done)
     print('battery as the app saw it: ' + json.dumps(verdict['battery']), file=sys.stderr)
     kill_bad += battery_bad
+    if full_schedule:
+        kill_bad += network_command_failures(done, background=True)
     kill_bad += thermal_effect_failures(app_log, done)
     verdict['size_handoffs'], handoff_bad = size_handoffs(app_log)
     print('size steps (make before break): ' + json.dumps(verdict['size_handoffs']), file=sys.stderr)
@@ -2789,10 +2792,7 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
     if background is not None:
         try:
             bg = background(fingerprint)
-            if (bg or {}).get('events') and any(e.get('event') == 'lock' for e in bg['events']):
-                failures.extend(network_command_failures(bg['events'], background=True))
-            else:
-                failures.extend(network_command_failures((bg or {}).get('events', [])))
+            failures.extend(network_command_failures((bg or {}).get('events', [])))
         except es.Fail as exc:
             failures.append(f'background: {exc}')
     print('results:', json.dumps(dict(play=play, publish=publish, renew=renew if renew_refill is not None else None,
