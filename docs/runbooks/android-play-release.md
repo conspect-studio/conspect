@@ -67,7 +67,9 @@ has a credential to write the ledger. Before enabling signing or publishing, pro
    when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
 - A ledger push retry is not a Play upload retry. If Play does not list a bundle for the recorded code, the publisher
   refuses to upload a differently signed bundle and preserves the ledger digest. If Play later lists the recorded
-  bundle, a retry with the same unsigned build can adopt it without uploading again. Preserve the original signed
+  bundle, a retry with the same unsigned build can adopt it without uploading again. If Play lists a different
+  signed digest, stop even if it matches the local retry artifact. The recorded digest alone identifies the bundle
+  for that code in both live-track recovery and edit-based adoption. Preserve the original signed
   artifact and reconcile the Play version code and digest against the authoritative ledger before retrying.
   Do not edit the ledger row to force a match. Signing and publishing remain disabled.
 - `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
