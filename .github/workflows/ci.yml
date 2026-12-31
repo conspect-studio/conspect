@@ -2470,6 +2470,10 @@ jobs:
       # Upload both APKs before the reproducibility check below, whose `clean` deletes them.
       - name: Check 16 KB native library ZIP alignment in the debug APK
         run: '"$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/debug/app-debug.apk'
+      - name: Check 64-bit ELF load alignment in the debug APK
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_check_elf_alignment.py
+          python3 -B scripts/check_elf_alignment.py app/build/outputs/apk/debug/app-debug.apk
       - name: Record APK build revision and digests
         run: |
           revision=$(git rev-parse HEAD)
@@ -2501,6 +2505,7 @@ jobs:
       - name: unsigned release bundle is reproducible
         run: |
           ./gradlew --no-daemon -q -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 bundleRelease
+          python3 -B scripts/check_elf_alignment.py app/build/outputs/bundle/release/app-release.aab
           python3 -B scripts/inspect_iso_manifest.py < app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
           a="$(sha256sum app/build/outputs/bundle/release/app-release.aab | cut -d' ' -f1)"
           ./gradlew --no-daemon -q --no-build-cache -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 clean bundleRelease
