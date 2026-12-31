@@ -344,6 +344,29 @@ class Publish(Base):
         again = pr.publish(self.manifest, self.aab, self.ledger, play)
         self.assertEqual((again.status, play.writes()), ("noop", []))
 
+    def test_final_ledger_refusal_recovers_without_a_second_play_commit(self):
+        play = self.boot_play()
+        put = self.ledger.put
+
+        def refuse_commit(row):
+            if row["state"] == "committed":
+                raise pr.Refused("ledger push refused")
+            put(row)
+
+        self.ledger.put = refuse_commit
+        with self.assertRaisesRegex(pr.Refused, "ledger push refused"):
+            pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(play.calls.count("commit"), 1)
+        self.assertEqual(self.ledger.get(PKG, self.code)["state"], "uploaded")
+
+        self.ledger.put = put
+        play.calls.clear()
+        out = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual((out.status, play.writes()), ("noop", []))
+        self.assertTrue(out.evidence["ledgerRecovered"])
+        self.assertEqual(self.ledger.get(PKG, self.code)["sha256"], self.digest)
+        self.assertEqual(self.ledger.get(PKG, self.code)["state"], "committed")
+
     def test_live_but_ledger_lost_recovers_without_writes(self):
         play = self.boot_play()
         pr.publish(self.manifest, self.aab, self.ledger, play)
