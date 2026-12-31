@@ -183,7 +183,13 @@ Stop if either check fails or the signer certificate SHA-256 digests differ. A m
 authenticate the build source. Keep the original trusted manifest and exact build revision. ZIP alignment alone
 does not prove native ELF segment alignment or operation on a 16 KiB page-size device.
 
-For the unsigned release bundle, the Android CI job checks 64-bit ELF load segments. Also use the approved
+For the unsigned release bundle, the Android CI job checks 64-bit ELF load segments. Within seven days, download
+`android-qualification-unsigned-<github.sha>` from the successful Android job. Record the run, attempt, PR head and
+actual checkout (normally the synthetic merge on a PR). Verify the extracted `app-release.aab` SHA-256 against both
+`a` and `b` in the reproducibility step, not the artifact ZIP digest. This CI build uses a fixed test version; it
+does not establish the identity of a later tagged or Play-delivered release. Repeat these checks for that release.
+
+Use the approved
 `bundletool` version to inspect the exact release bundle with `bundletool dump config --bundle=app-release.aab`.
 Record the bundle SHA-256, tool version and `PAGE_ALIGNMENT_16K` result. This checks the bundle's request for ZIP
 alignment, not the generated APKs. Verify alignment on the generated device APKs and run on a device that reports
