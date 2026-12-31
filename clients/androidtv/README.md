@@ -183,6 +183,12 @@ Stop if either check fails or the signer certificate SHA-256 digests differ. A m
 authenticate the build source. Keep the original trusted manifest and exact build revision. ZIP alignment alone
 does not prove native ELF segment alignment or operation on a 16 KiB page-size device.
 
+For the unsigned release bundle, the Android CI job checks 64-bit ELF load segments. Also use the approved
+`bundletool` version to inspect the exact release bundle with `bundletool dump config --bundle=app-release.aab`.
+Record the bundle SHA-256, tool version and `PAGE_ALIGNMENT_16K` result. This checks the bundle's request for ZIP
+alignment, not the generated APKs. Verify alignment on the generated device APKs and run on a device that reports
+`16384` from `adb shell getconf PAGE_SIZE` before claiming 16 KiB device acceptance.
+
 ### What `smoke` checks
 
 1. The local `adb version` (no server, no host request) gives the client protocol: `1.0.41` maps to `0029`. The operator's
