@@ -20,6 +20,16 @@ import org.robolectric.annotation.Config
 class LiveNotificationsBuildTest {
     private val ctx get() = RuntimeEnvironment.getApplication()
 
+    @Test fun capacityAlertNeverPromisesSaveBeforeClose() {
+        for (terminal in listOf(false, true)) {
+            val n = LiveNotifications.isoFailed(ctx, LiveEffect.IsoFailure("space", terminal, storageFull = true))
+            assertEquals(if (terminal) "Recording stopped: storage full" else "Recording stopped: storage full · live continues",
+                n.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+            assertEquals(if (terminal) "Check the take. Live was already stopped." else "Check the take. Live continues.",
+                n.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        }
+    }
+
     private fun allFacts(): List<OffScreenFacts> {
         val out = ArrayList<OffScreenFacts>()
         for (s in Sending.entries) for (cam in listOf(true, false)) for (mic in listOf(true, false)) for (muted in listOf(true, false))

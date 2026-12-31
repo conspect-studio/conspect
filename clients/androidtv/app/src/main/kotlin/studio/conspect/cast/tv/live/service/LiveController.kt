@@ -74,7 +74,7 @@ internal sealed class LiveEffect {
     data object StopLive : LiveEffect()
     data object StopIso : LiveEffect()
     /** Persist the reason and post the standalone alert after service teardown when terminal. */
-    data class IsoFailure(val reason: String, val terminal: Boolean = false) : LiveEffect()
+    data class IsoFailure(val reason: String, val terminal: Boolean = false, val storageFull: Boolean = false) : LiveEffect()
     data class MicLive(val on: Boolean) : LiveEffect()
     data class ReturnLive(val on: Boolean) : LiveEffect()
     data class Cue(val cue: LiveCue) : LiveEffect()
@@ -278,15 +278,15 @@ internal class LiveController {
         }
     }
 
-    /** The rig already closed the take at the capacity boundary; don't issue a duplicate StopIso. */
+    /** The rig detached the take at the capacity boundary. Finalization is asynchronous. */
     private fun isoStorageFull(): List<LiveEffect> {
         val r = running ?: return emptyList()
         if (!r.iso) return emptyList()
         val reason = "Not enough free space for the ISO"
         val next = r.copy(iso = false)
         return buildList {
-            add(LiveEffect.IsoFailure(reason, terminal = !next.live))
-            add(LiveEffect.StopIso) // No-op for LiveRig: the take was closed before this callback.
+            add(LiveEffect.IsoFailure(reason, terminal = !next.live, storageFull = true))
+            add(LiveEffect.StopIso) // Idempotent for LiveRig.
             if (next.live) {
                 mode = next
                 add(LiveEffect.Persist(r.intent.copy(iso = false, sending = true)))

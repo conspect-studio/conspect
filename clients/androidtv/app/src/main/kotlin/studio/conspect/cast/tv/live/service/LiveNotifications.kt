@@ -232,10 +232,17 @@ internal object LiveNotifications {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .build()
 
+    fun isoFailed(context: Context, failure: LiveEffect.IsoFailure): Notification {
+        if (!failure.storageFull) return isoFailed(context, failure.reason)
+        val title = if (failure.terminal) R.string.live_alert_storage_full_recording else R.string.live_alert_storage_full
+        val body = if (failure.terminal) R.string.live_alert_storage_full_recording_text else R.string.live_alert_storage_full_text
+        return isoFailed(context, context.getString(body), title)
+    }
+
     /** ISO alone failed; live may still be active, so never describe this as a failed live start. */
-    fun isoFailed(context: Context, why: String): Notification =
+    fun isoFailed(context: Context, why: String, title: Int = R.string.live_iso_failed_title): Notification =
         builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
-            .setContentTitle(context.getString(R.string.live_iso_failed_title)).setContentText(why)
+            .setContentTitle(context.getString(title)).setContentText(why)
             .setStyle(Notification.BigTextStyle().bigText(why))
             .setContentIntent(open(context, resume = false)).setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_ERROR)

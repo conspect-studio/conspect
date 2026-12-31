@@ -160,7 +160,7 @@
     <string name="live_alert_storage_full">Recording stopped: storage full · live continues</string>
     <string name="live_alert_iso_stalled">Recording is not saving · live continues</string>
     <string name="live_alert_iso_stalled_text">Nothing new reached storage for 3 seconds. Check the phone\'s free space.</string>
-    <string name="live_alert_storage_full_text">The take was saved. Still sending.</string>
+    <string name="live_alert_storage_full_text">Check the take. Live continues.</string>
     <string name="live_alert_battery_low">Battery low · live continues</string>
     <string name="live_alert_battery_low_text">Live continues until the phone switches off. Plug in to keep going.</string>
     <string name="live_alert_picture_refused">Studio refused the picture · sound only · trying again</string>
@@ -172,7 +172,7 @@
     <string name="live_alert_battery_low_recording_text">Recording continues until the phone switches off. Plug in to keep going.</string>
     <string name="live_alert_iso_stalled_recording">Recording is not saving</string>
     <string name="live_alert_storage_full_recording">Recording stopped: storage full</string>
-    <string name="live_alert_storage_full_recording_text">The take was saved. Live was already stopped.</string>
+    <string name="live_alert_storage_full_recording_text">Check the take. Live was already stopped.</string>
     <string name="live_alert_mic_taken_recording_text">The recording gets silence during the call.</string>
     <string name="live_alert_call_ended_recording_text">The recording has mic sound again.</string>
     <string name="live_text_recording_only">Recording to this phone</string>

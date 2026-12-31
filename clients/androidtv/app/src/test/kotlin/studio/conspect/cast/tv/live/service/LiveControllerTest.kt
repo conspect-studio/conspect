@@ -140,6 +140,9 @@ class LiveControllerTest {
         c.on(LiveEvent.UserStart(intent, 0))
 
         val effects = c.on(LiveEvent.IsoStorageFull)
+        assertEquals(listOf(LiveEffect.IsoFailure("Not enough free space for the ISO", storageFull = true)),
+            effects.filterIsInstance<LiveEffect.IsoFailure>())
+        assertTrue(c.on(LiveEvent.IsoStorageFull).isEmpty())
 
         assertTrue(LiveEffect.StopIso in effects) // Idempotent: LiveRig already closed this take.
         assertTrue(LiveEffect.Persist(intent.copy(iso = false, sending = true)) in effects)
@@ -151,6 +154,8 @@ class LiveControllerTest {
         isoOnly.on(LiveEvent.UserStart(intent.copy(sending = false), 0))
         isoOnly.on(LiveEvent.StopLiveConfirmed)
         val ended = isoOnly.on(LiveEvent.IsoStorageFull)
+        assertEquals(listOf(LiveEffect.IsoFailure("Not enough free space for the ISO", terminal = true, storageFull = true)),
+            ended.filterIsInstance<LiveEffect.IsoFailure>())
         assertTrue(LiveEffect.ReleaseLocks in ended && LiveEffect.StopService in ended)
         assertTrue(LiveEffect.ClearIntent in ended)
         assertEquals(LiveMode.Ended(Outcome.ISO_FAILED), isoOnly.mode)

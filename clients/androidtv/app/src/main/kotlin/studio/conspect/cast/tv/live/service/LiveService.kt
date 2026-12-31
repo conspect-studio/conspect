@@ -161,7 +161,7 @@ class LiveService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val controller = LiveController()
     private lateinit var store: LiveIntentStore
-    private var terminalIsoFailure: String? = null
+    private var terminalIsoFailure: LiveEffect.IsoFailure? = null
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -518,7 +518,6 @@ class LiveService : Service() {
                 (rig as? LiveRig)?.onIsoStalled = { main.post { post(listOf(OffScreenEvent.ISO_STALLED)) } }
                 (rig as? LiveRig)?.onIsoStartFailed = { reason -> main.post { apply(controller.on(LiveEvent.IsoStartFailed(reason))) } }
                 (rig as? LiveRig)?.onIsoStorageFull = { main.post {
-                    post(listOf(OffScreenEvent.STORAGE_FULL))
                     apply(controller.on(LiveEvent.IsoStorageFull))
                 } }
                 // A call can outlive a rig. Seed both microphone gates before start posts capture work;
@@ -530,13 +529,13 @@ class LiveService : Service() {
             LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork(); retireLiveAlert() }
             LiveEffect.StopIso -> rig?.stopIso()
             is LiveEffect.IsoFailure -> {
-                android.util.Log.w("LiveService", "ISO failed to start: ${fx.reason}")
+                android.util.Log.w("LiveService", "ISO failed: ${fx.reason}")
                 if (!fx.terminal && controller.mode is LiveMode.Running) {
                     notifyLive()
                     lastEvent = null
                     getSystemService(NotificationManager::class.java)?.notify(
-                        LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, fx.reason))
-                } else if (fx.terminal) terminalIsoFailure = fx.reason
+                        LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, fx))
+                } else if (fx.terminal) terminalIsoFailure = fx
             }
             is LiveEffect.RecordOutcome -> {
                 persistLive("outcome") { OutcomeStore(outcomeFile(this)).record(OutcomeRecord(fx.outcome,
@@ -572,11 +571,11 @@ class LiveService : Service() {
                 if (activeRig === stoppedRig) activeRig = null
                 stoppedRig?.release()
                 if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
-                terminalIsoFailure?.also { reason ->
+                terminalIsoFailure?.also { failure ->
                     terminalIsoFailure = null
                     lastEvent = null
                     getSystemService(NotificationManager::class.java)?.notify(
-                        LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, reason))
+                        LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, failure))
                 }
                 stopSelf()
             }
