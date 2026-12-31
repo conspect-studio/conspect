@@ -165,6 +165,35 @@ class LegsTest(unittest.TestCase):
                 self.assertIsNone(result)
                 self.assertIn(f'{label}: command success not recorded', str(exc))
 
+    def test_required_background_events_fail_for_missing_or_failed_commands(self):
+        required = ('lock', 'unlock', 'home', 'recents-swipe', 'activity-recreate', 'rotate', 'rotate-back',
+                    'doze', 'doze-end', 'thermal-critical', 'thermal-reset', 'battery-12', 'battery-5',
+                    'battery-1', 'battery-reset', 'saver-on', 'saver-off', 'call', 'call-end', 'network-off',
+                    'network-on')
+        good = [dict(event=name, exit=[0]) for name in required]
+        self.assertEqual([], mp.network_command_failures(good, background=True))
+        self.assertEqual([], mp.network_command_failures(good + [dict(event='low-storage', exit=[1])], background=True))
+        for label in required:
+            missing = [dict(e) for e in good if e['event'] != label]
+            with self.subTest(missing=label):
+                self.assertIn(f'{label}: command success not recorded',
+                              mp.network_command_failures(missing, background=True))
+            bad = [dict(e) for e in good if e['event'] != label]
+            bad.append(dict(event=label, exit=[1]))
+            with self.subTest(label=label):
+                self.assertIn(f'{label}: command success not recorded', mp.network_command_failures(bad, background=True))
+
+    def test_thermal_critical_requires_app_log_evidence_after_successful_command(self):
+        event = [dict(event='thermal-critical', exit=[0], unix_ms=100_000)]
+        self.assertEqual([], mp.thermal_effect_failures(
+            '         100.500 1 2 I LiveService: device battery=100 plugged=false thermal=4 step=FULL warning=-\n', event))
+        self.assertEqual(['thermal-critical: app log did not confirm thermal=4'],
+                         mp.thermal_effect_failures(
+                             '          99.000 1 2 I LiveService: device battery=100 plugged=false thermal=4 step=FULL warning=-\n',
+                             event))
+        self.assertEqual(['thermal-critical: app log did not confirm thermal=4'],
+                         mp.thermal_effect_failures('', event))
+
     def test_probe_starts_after_boot_right_before_play_and_publish_uses_no_ticket(self):
         calls, result, exc, _ = self.run_legs({'play': self.PLAY_OK, 'publish': self.PUBLISH_OK}, self.SUMMARY_OK)
         self.assertIsNone(exc)
@@ -465,11 +494,28 @@ if __name__ == '__main__':
 
 class LiveScreensTest(unittest.TestCase):
     def test_recording_capture_error_fails_the_screens_leg(self):
-        self.assertEqual(['live-recording-sending: screenshot unavailable'],
-                         mp.screens_failed({'live-recording-sending': {'state': 'OK', 'error': 'RuntimeError'}}))
+        bad = mp.screens_failed({'live-recording-sending': {'state': 'OK', 'error': 'RuntimeError'}})
+        self.assertIn('live-recording-sending: screenshot unavailable', bad)
+        self.assertIn('live-preview: screenshot unavailable', bad)
 
     def test_skipped_without_receiver(self):
         self.assertIn('skipped', mp.live_screens(None, 'fp', None, Path('/nonexistent')))
+
+    def test_required_captures_fail_when_missing_or_without_a_file(self):
+        required = ('live-preview', 'live-camera-off', 'live-connecting', 'live-after-failed-start', 'live-sending',
+                    'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-tablet', 'live-font-2',
+                    'live-tablet-landscape', 'live-font-2-landscape', 'live-interrupted', 'live-recording-sending')
+        good = {name: dict(state='OK', file=f'screens/{name}.png') for name in required}
+        self.assertEqual([], mp.screens_failed(good))
+        self.assertEqual([], mp.screens_failed({'skipped': 'no receiver'}))
+        for name in required:
+            bad = dict(good)
+            bad.pop(name)
+            with self.subTest(missing=name):
+                self.assertIn(f'{name}: screenshot unavailable', mp.screens_failed(bad))
+            bad = dict(good, **{name: dict(state='OK', error='RuntimeError')})
+            with self.subTest(error=name):
+                self.assertIn(f'{name}: screenshot unavailable', mp.screens_failed(bad))
 
     def test_shots_taken_and_never_raise(self):
         import tempfile
@@ -953,7 +999,8 @@ class ScreenStateTest(unittest.TestCase):
         bad = mp.screens_failed({'live-preview': dict(state='FAILED', why=['crash or ANR dialog has focus']),
                                  'live-sending': dict(state='OK', why=[]), 'live': True,
                                  'fatal': ['E AndroidRuntime: FATAL EXCEPTION: main']})
-        self.assertEqual(['live-preview: crash or ANR dialog has focus', 'FATAL EXCEPTION: E AndroidRuntime: FATAL EXCEPTION: main'], bad)
+        self.assertEqual('live-preview: crash or ANR dialog has focus', bad[0])
+        self.assertEqual('FATAL EXCEPTION: E AndroidRuntime: FATAL EXCEPTION: main', bad[-1])
 
     def test_a_native_crash_is_named_with_its_thread_and_frames_and_another_process_is_foreign(self):
         log = ('  1798297477.900 18688 19601 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x7a '

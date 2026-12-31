@@ -2671,6 +2671,7 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     verdict['battery'], battery_bad = battery_proof(app_log, done)
     print('battery as the app saw it: ' + json.dumps(verdict['battery']), file=sys.stderr)
     kill_bad += battery_bad
+    kill_bad += thermal_effect_failures(app_log, done)
     verdict['size_handoffs'], handoff_bad = size_handoffs(app_log)
     print('size steps (make before break): ' + json.dumps(verdict['size_handoffs']), file=sys.stderr)
     kill_bad += handoff_bad
@@ -2711,13 +2712,31 @@ def leg_log(device, name: str, logs: Path) -> list[str]:
         return []
 
 
-def network_command_failures(events: list[dict]) -> list[str]:
+def network_command_failures(events: list[dict], background: bool = False) -> list[str]:
     bad = []
-    for label in ('network-off', 'network-on'):
+    required = (('lock', 'unlock', 'home', 'recents-swipe', 'activity-recreate', 'rotate', 'rotate-back',
+                 'doze', 'doze-end', 'thermal-critical', 'thermal-reset', 'battery-12', 'battery-5',
+                 'battery-1', 'battery-reset', 'saver-on', 'saver-off', 'call', 'call-end') if background else ())
+    required += ('network-off', 'network-on')
+    for label in required:
         matches = [e for e in events if e['event'] == label]
         if len(matches) != 1 or not matches[0].get('exit') or any(code != 0 for code in matches[0]['exit']):
             bad.append(f'{label}: command success not recorded')
     return bad
+
+
+THERMAL_CRITICAL_LINE = re.compile(r'^\s*(\d+\.\d+)\s.*LiveService\s*: device battery=\d+ plugged=(?:true|false) thermal=4\b', re.M)
+
+
+def thermal_effect_failures(log: str, events: list[dict]) -> list[str]:
+    """Require an app log record of critical thermal state after the command succeeds."""
+    event = next((e for e in events if e['event'] == 'thermal-critical'), None)
+    if event is None or not event.get('exit') or any(code != 0 for code in event['exit']):
+        return []
+    at = (event.get('unix_ms', 0) + (event.get('offset_ms') or 0)) / 1000
+    if not any(float(m[1]) >= at - 0.5 for m in THERMAL_CRITICAL_LINE.finditer(log)):
+        return ['thermal-critical: app log did not confirm thermal=4']
+    return []
 
 
 def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settle: float = 2.0, background=None,
@@ -2770,7 +2789,10 @@ def run_legs(device, probe: Probe, start, logs: Path, run_instrument=None, settl
     if background is not None:
         try:
             bg = background(fingerprint)
-            failures.extend(network_command_failures((bg or {}).get('events', [])))
+            if (bg or {}).get('events') and any(e.get('event') == 'lock' for e in bg['events']):
+                failures.extend(network_command_failures(bg['events'], background=True))
+            else:
+                failures.extend(network_command_failures((bg or {}).get('events', [])))
         except es.Fail as exc:
             failures.append(f'background: {exc}')
     print('results:', json.dumps(dict(play=play, publish=publish, renew=renew if renew_refill is not None else None,
@@ -3086,13 +3108,17 @@ def screens_first(device, receiver, logs: Path) -> dict:
 
 
 def screens_failed(shots: dict) -> list[str]:
-    """Pure: the screenshot states that fail the run (a crash, an ANR, another app on top, a restarted process)."""
+    """Pure: required screenshot failures, plus failed screen-state and crash checks."""
     bad = [f"{n}: {'; '.join(v.get('why') or [])}" for n, v in shots.items()
            if isinstance(v, dict) and v.get('state') == 'FAILED']
-    recording = shots.get('live-recording-sending')
-    if isinstance(recording, dict) and recording.get('state') != 'FAILED' and (
-            recording.get('error') or not recording.get('file')):
-        bad.append('live-recording-sending: screenshot unavailable')
+    required = ('live-preview', 'live-camera-off', 'live-connecting', 'live-after-failed-start', 'live-sending',
+                'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-tablet', 'live-font-2',
+                'live-tablet-landscape', 'live-font-2-landscape', 'live-interrupted', 'live-recording-sending')
+    if 'skipped' not in shots and not shots.get('error'):
+        for name in required:
+            shot = shots.get(name)
+            if not isinstance(shot, dict) or shot.get('error') or not shot.get('file'):
+                bad.append(f'{name}: screenshot unavailable')
     if shots.get('error'):
         bad.append(f"screens leg raised {shots['error']}")
     if shots.get('fatal'):
