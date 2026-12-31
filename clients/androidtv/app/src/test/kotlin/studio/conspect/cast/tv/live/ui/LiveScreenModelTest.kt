@@ -77,6 +77,12 @@ class LiveScreenModelTest {
         val stopped = LiveScreenModel.screen(idle.copy(iso = true, isoWanted = true))
         assertFalse(slot(stopped, Slot.MIC).enabled)
         assertEquals("Mic on", slot(stopped, Slot.MIC).label)
+        val staleMuted = slot(LiveScreenModel.screen(idle.copy(iso = true, isoWanted = true, muted = true)), Slot.MIC)
+        assertFalse(staleMuted.enabled)
+        assertEquals("Mic on", staleMuted.label)
+        assertFalse(staleMuted.amber)
+        assertEquals(Icon.MIC, staleMuted.icon)
+        assertTrue(staleMuted.active)
         // While live, mute still controls the live leg and remains available.
         assertTrue(slot(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, iso = true, isoWanted = true)), Slot.MIC).enabled)
     }

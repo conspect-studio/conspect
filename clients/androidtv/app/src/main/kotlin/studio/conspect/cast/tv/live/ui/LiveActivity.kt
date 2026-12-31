@@ -79,6 +79,7 @@ class LiveActivity : Activity() {
 
     private var service: LiveService? = null
     private val listener: (LiveController) -> Unit = { state -> runOnUiThread {
+        showTerminalIsoOutcome(state.mode)
         syncPreview(state.mode is LiveMode.Running)
         render()
     } }
@@ -86,6 +87,7 @@ class LiveActivity : Activity() {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = (binder as? LiveService.Local)?.service?.also {
                 it.observe(listener)
+                showTerminalIsoOutcome(it.state().mode)
                 if (resumed) it.screenVisible(true)
             }
             render()
@@ -110,6 +112,7 @@ class LiveActivity : Activity() {
     private var outcomeNote: String? = null
     /** A terminal ISO failure belongs to its old take, not a later running session. */
     private var terminalIsoFailure: String? = null
+    private var checkedEndedIsoOutcome = false
     private var chainAnswered = false
 
     private lateinit var root: FrameLayout
@@ -248,16 +251,9 @@ class LiveActivity : Activity() {
             startActivity(Intent(this, AccountActivity::class.java).putExtra(AccountActivity.EXTRA_RESUME, true))
         // The last broadcast's outcome, once, only if recent, and true to it: a start that never sent says what
         // failed, never "Stopped by you" (OutcomeNote). Dismissible.
-        val last = OutcomeStore(LiveService.outcomeFile(this)).peek()?.takeIf { record ->
-            val active = LiveService.activeIntent
-            active == null || (record.broadcastStartedAtMs != active.startedAtMs &&
-                (record.outcome != Outcome.ISO_FAILED || record.endedAtMs >= active.startedAtMs))
-        }
+        val last = OutcomeStore(LiveService.outcomeFile(this)).peek()
         if (last?.outcome == Outcome.ENDED_BATTERY && last.everSent) ended = EndReason.BATTERY
-        else if (!LiveService.activeBroadcast) {
-            if (last?.outcome == Outcome.ISO_FAILED) terminalIsoFailure = OutcomeNote.text(last, System.currentTimeMillis())
-            else outcomeNote = OutcomeNote.text(last, System.currentTimeMillis())
-        }
+        else if (!LiveService.activeBroadcast) outcomeNote = OutcomeNote.text(last, System.currentTimeMillis())
     }
 
     override fun onSaveInstanceState(out: Bundle) {
@@ -571,6 +567,15 @@ class LiveActivity : Activity() {
     }
 
     private var readinessRows: List<CheckRow> = emptyList()
+
+    /** Read once on the terminal service transition, not from render or the meter timer. */
+    private fun showTerminalIsoOutcome(mode: LiveMode) {
+        if (checkedEndedIsoOutcome || mode != LiveMode.Ended(Outcome.ISO_FAILED)) return
+        checkedEndedIsoOutcome = true
+        val record = OutcomeStore(LiveService.outcomeFile(this)).peek() ?: return
+        if (record.outcome == Outcome.ISO_FAILED) terminalIsoFailure = OutcomeNote.text(record, System.currentTimeMillis())
+    }
+
     private fun facts(statusOnly: Boolean = false): ScreenFacts {
         val c = service?.state()
         val r = c?.mode as? LiveMode.Running
@@ -609,7 +614,7 @@ class LiveActivity : Activity() {
             lowLight = if (r != null) rig?.lowLight else null,
             refusal = if (r != null) rig?.notices?.filterIsInstance<studio.conspect.cast.tv.live.session.Notice.Refused>()
                 ?.firstOrNull()?.let(studio.conspect.cast.tv.live.session.RefusalWords::line) else null,
-            isoProblem = if (r != null) rig?.isoProblem ?: terminalIsoFailure else terminalIsoFailure,
+            isoProblem = if (r != null) rig?.isoProblem else null,
             interruptionPreview = r == null && interruptionPreview)
     }
 
@@ -1029,7 +1034,7 @@ class LiveActivity : Activity() {
             return
         }
         if (!sendCamera && !useMic) return
-        ended = null; awayNote = null; outcomeNote = null
+        ended = null; awayNote = null; outcomeNote = null; terminalIsoFailure = null
         OutcomeStore(LiveService.outcomeFile(this)).clear()
         val i = LiveIntent(engine, obj, camera = sendCamera, mic = useMic, iso = sendCamera && wantIso, returnOn = returnOn,
             startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION), cameraId = chosenCamera.takeIf { sendCamera })

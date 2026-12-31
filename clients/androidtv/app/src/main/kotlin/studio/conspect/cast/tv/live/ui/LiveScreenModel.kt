@@ -152,10 +152,12 @@ internal object LiveScreenModel {
         // a stale failure must not put "Camera could not start" over the live picture or disable ISO and Switch.
         val f = if (facts.phase == LivePhase.SENDING && facts.camera && facts.cameraStopped == null && facts.cameraProblem != null &&
             facts.cameraProblem != "Camera permission off") facts.copy(cameraProblem = null) else facts
+        // In ISO-only mode the service mute applies to live, not the microphone track in the local take.
+        val micMuted = f.muted && (f.phase != LivePhase.IDLE || !f.isoWanted)
         val micPill = when {
             f.phase != LivePhase.SENDING && f.phase != LivePhase.NOT_SENDING -> null
             f.inCall -> "MIC IN CALL"
-            f.micWanted && f.muted -> "MIC MUTED"
+            f.micWanted && micMuted -> "MIC MUTED"
             else -> null
         }
         val micOnAir = f.micWanted && micPill == null
@@ -211,7 +213,7 @@ internal object LiveScreenModel {
         val live = f.phase != LivePhase.IDLE
         val cameraOk = f.camera && f.cameraProblem == null && !f.interruptionPreview
         val canSend = cameraOk || f.micWanted
-        val micOff = !f.micWanted || f.muted || f.inCall
+        val micOff = !f.micWanted || micMuted || f.inCall
         val buttons = listOf(
             if (f.isoWanted) Button(Slot.STOP_ISO, "Hold to stop ISO", hold = true, icon = Icon.STOP)
             else Button(Slot.RECORD_ISO, when {
@@ -219,9 +221,9 @@ internal object LiveScreenModel {
                 cameraOk -> "Record ISO"
                 else -> "ISO needs the camera"
             }, enabled = !live && cameraOk, icon = Icon.RECORD),
-            Button(Slot.MIC, when { !f.micWanted -> "Mic off"; f.inCall -> "Mic in call"; f.muted -> "Mic muted"; else -> "Mic on" },
+            Button(Slot.MIC, when { !f.micWanted -> "Mic off"; f.inCall -> "Mic in call"; micMuted -> "Mic muted"; else -> "Mic on" },
                 enabled = f.micAvailable && (live || !f.isoWanted) && !f.inCall && !f.interruptionPreview,
-                amber = f.muted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
+                amber = micMuted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
             when (f.phase) {
                 LivePhase.IDLE -> Button(Slot.GO_LIVE, if (f.isoWanted) "Stop ISO to go live" else "Go live",
                     enabled = (canSend || f.interruptionPreview) && !f.isoWanted, icon = Icon.ARROW_UP, primary = true)
@@ -253,7 +255,7 @@ internal object LiveScreenModel {
             f.phase == LivePhase.SENDING && f.rttMs != null -> Triple(Quality.label(f.rttMs), Icon.SIGNAL, false)
             else -> Triple(null, null, false)
         }
-        val micLabel = if (f.micWanted && f.muted && f.iso && live) "ISO only" else "Phone mic"
+        val micLabel = if (f.micWanted && micMuted && f.iso && live) "ISO only" else "Phone mic"
         val info = InfoRow("Phone mic", if (micOff) Icon.MIC_OFF else Icon.MIC, meterDim = micOff || (!live && !f.micWanted),
             isoOnly = micLabel == "ISO only", right = right.first, rightIcon = right.second, rightWarn = right.third)
         val tally = when (f.tally) {

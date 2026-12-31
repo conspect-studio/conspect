@@ -13,7 +13,9 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import studio.conspect.cast.tv.live.service.LiveController
 import studio.conspect.cast.tv.live.service.LiveIntent
+import studio.conspect.cast.tv.live.service.LiveMode
 import studio.conspect.cast.tv.live.service.LiveService
 import studio.conspect.cast.tv.live.service.Outcome
 import studio.conspect.cast.tv.live.service.OutcomeRecord
@@ -75,13 +77,41 @@ class StudioIdentityTest {
         assertEquals(listOf("Studio A"), studios(screen.get()))
     }
 
-    @Test fun anOpenScreenShowsTerminalIsoFailureWhenServiceIsGone() {
+    @Test fun aTerminalIsoOutcomeOnANewIdleScreenUsesTheStoredOutcomeNoteText() {
         val app = RuntimeEnvironment.getApplication()
         val store = OutcomeStore(LiveService.outcomeFile(app))
-        store.record(OutcomeRecord(Outcome.ISO_FAILED, 10L, 20L, everSent = false, failure = "Not enough free space for the ISO"))
+        val now = System.currentTimeMillis()
+        store.record(OutcomeRecord(Outcome.ISO_FAILED, now - 60_000L, now, everSent = false,
+            failure = "Not enough free space for the ISO"))
         try {
-            val screen = screenForB().setup().get()
-            assertTrue(texts(screen.findViewById(android.R.id.content)).contains("ISO recording failed · Not enough free space for the ISO"))
+            val activity = screenForB().setup().get()
+            val visible = texts(activity.findViewById(android.R.id.content))
+            assertEquals(true, visible.contains("ISO recording failed · Not enough free space for the ISO"))
         } finally { store.clear() }
+    }
+
+    @Test fun aTerminalIsoTransitionOnAnOpenScreenUsesThePersistedOutcomeText() {
+        val activity = screenForB().setup().get()
+        val store = OutcomeStore(LiveService.outcomeFile(RuntimeEnvironment.getApplication()))
+        val started = System.currentTimeMillis() - 60_000L
+        store.record(OutcomeRecord(Outcome.ISO_FAILED, started, System.currentTimeMillis(), everSent = false,
+            failure = "Not enough free space for the ISO"))
+        try {
+            LiveService.activeIntent = LiveIntent("engine-b", "cam-1", camera = true, mic = true, iso = true,
+                returnOn = false, startedAtMs = started)
+            LiveService.activeBroadcast = true
+            val listener = LiveActivity::class.java.getDeclaredField("listener").apply { isAccessible = true }
+                .get(activity) as (LiveController) -> Unit
+            val ended = LiveController()
+            val field = LiveController::class.java.getDeclaredField("mode")
+                .apply { isAccessible = true }
+            field.set(ended, LiveMode.Ended(Outcome.ISO_FAILED))
+            listener(ended)
+            assertEquals(true, texts(activity.findViewById(android.R.id.content))
+                .contains("ISO recording failed · Not enough free space for the ISO"))
+        } finally {
+            store.clear()
+            LiveService.activeBroadcast = false
+        }
     }
 }
