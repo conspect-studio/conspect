@@ -11,10 +11,13 @@ class IsoGrowthTest {
         repeat(12) {
             val g = IsoGrowth(0, recovering = true)
             assertTrue(g.stalled)
-            assertFalse(g.sample(1_000, 100, 0)) // header only
+            assertFalse(g.sample(1_000, 100, 3)) // header and buffered samples in the same tick
+            assertTrue(g.stalled)
             assertFalse(g.sample(2_000, 100, 5)) // buffered samples only
             assertTrue(g.stalled)
-            assertFalse(g.sample(3_000, 500, 10))
+            assertFalse(g.sample(3_000, 500, 10)) // bytes written, sync not yet complete
+            assertTrue(g.stalled)
+            assertFalse(g.sample(4_000, 500, 10, fragments = 1))
             assertFalse(g.stalled)
             assertTrue(g.sample(6_000, 500, 10)) // a later independent failure alerts again
         }

@@ -533,7 +533,7 @@ class LiveService : Service() {
                 android.util.Log.w("LiveService", "ISO failed: ${fx.reason}")
                 if (!fx.terminal && controller.mode is LiveMode.Running) {
                     notifyLive()
-                    lastEvent = null
+                    lastEvent = if (fx.storageFull) OffScreenEvent.STORAGE_FULL else null
                     getSystemService(NotificationManager::class.java)?.notify(
                         LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, fx))
                 } else if (fx.terminal) terminalIsoFailure = fx

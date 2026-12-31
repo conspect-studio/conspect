@@ -65,6 +65,7 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
         override val fileBytes: Long get() = rec.fileBytes
         override val storageFreeBytes: Long get() = rec.storageFreeBytes
         override val written: Long get() = rec.written
+        override val fragments: Int get() = rec.fragments
         override var onFault: (() -> Unit)?
             get() = fault.listener
             set(value) { fault.listener = value }

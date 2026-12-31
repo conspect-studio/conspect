@@ -21,6 +21,7 @@ internal class IsoGrowth(private val startMs: Long, recovering: Boolean = false)
     private var lastWritten = 0L
     private var grewAtMs = startMs
     private var wroteAtMs = startMs
+    private var awaitingFragment = recovering
     @Volatile var stalled = recovering
         private set
 
@@ -33,7 +34,7 @@ internal class IsoGrowth(private val startMs: Long, recovering: Boolean = false)
      * [STALL_MS] with neither the file nor the writer moving, or [FLUSH_MS] with the file not growing at all.
      * Returns true exactly when a stall starts.
      */
-    fun sample(nowMs: Long, bytesOnDisk: Long, written: Long): Boolean {
+    fun sample(nowMs: Long, bytesOnDisk: Long, written: Long, fragments: Int = 0): Boolean {
         val grew = bytesOnDisk > lastBytes
         if (bytesOnDisk > lastBytes) { lastBytes = bytesOnDisk; grewAtMs = nowMs }
         if (written > lastWritten) { lastWritten = written; wroteAtMs = nowMs }
@@ -42,7 +43,9 @@ internal class IsoGrowth(private val startMs: Long, recovering: Boolean = false)
         val now = nowMs - moved >= limit || (lastBytes > 0 && nowMs - grewAtMs >= FLUSH_MS)
         // A replacement file's header or buffered samples alone do not prove recovery.
         if (!now) {
-            if (grew && written > 0) stalled = false
+            if (awaitingFragment) {
+                if (fragments > 0) { awaitingFragment = false; stalled = false }
+            } else if (grew && written > 0) stalled = false
             return false
         }
         if (!stalled) { stalled = true; return true }

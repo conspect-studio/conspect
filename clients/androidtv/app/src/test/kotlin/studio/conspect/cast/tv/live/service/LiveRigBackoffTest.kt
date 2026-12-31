@@ -74,6 +74,9 @@ class LiveRigBackoffTest {
         assertNotNull(rig.isoProblem)
         takes.last().bytes = 1024L
         advance(1_000)
+        assertFalse(rig.isoRecording)
+        takes.last().fragments = 1
+        advance(1_000)
         assertTrue(rig.isoRecording)
         assertNull(rig.isoProblem)
         checkNotNull(takes.last().onFault).invoke()
@@ -178,6 +181,7 @@ class LiveRigBackoffTest {
         fun faulted() = fired
         override val framesDropped = 0L
         override var bytes = 0L
+        override var fragments = 0
         override fun frame(image: Image) = Unit
         override fun frameFilled(ns: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit) = Unit
         override fun pcm(block: ShortArray, us: Long) = Unit

@@ -126,6 +126,8 @@ internal class LiveRig(
         val storageFreeBytes: Long? get() = null
         /** Samples the file thread has taken into the take (progress between fragments). */
         val written: Long get() = fileBytes
+        /** Completed, synced media fragments. The file header does not count. */
+        val fragments: Int get() = 0
         /** Sound was lost from the take (a mic block dropped): shown at once, and the take is published incomplete. */
         val soundLost: Boolean get() = false
         /** Frames offered by the camera, frames the ISO encoder refused (no free input), samples written (item 8). */
@@ -167,7 +169,8 @@ internal class LiveRig(
             onChanged()
             return
         }
-        if (g.sample(nowMs(), take.fileBytes, take.written)) {
+        val fragments = take.fragments
+        if (g.sample(nowMs(), take.fileBytes, take.written, fragments)) {
             isoProblem = writeProblem
             android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes} written=${take.written} ${take.stats}")
             onIsoStalled?.invoke(); onChanged()
