@@ -281,6 +281,8 @@ parsing.
 
 Wait for the approved probe and receiver revisions before requesting a run. Record the workflow run, attempt, job,
 and PR head. Use the successful job's `android-moq-probe-<sha>` artifact, not the separately uploaded diagnostic logs.
+If source revision or receiver dependency checks fail before the probe starts, use the failed step's job log.
+The `android-moq-probe-logs-<sha>` artifact can be absent because the probe has not created its log directory.
 
 - In `source-revisions.txt`, verify the Android, probe and receiver commits, the refill patch path and SHA-256, and
   the requested outage duration (120 seconds by default; 600 only with `android-moq-long-offline`).
