@@ -578,6 +578,11 @@ def _edit_track_guard(manifest: Manifest, tracks: dict[str, dict[str, Any]]) -> 
                 raise Refused(f"{track} already holds higher code(s) {higher}; never demote")
 
 
+def _validate_unsigned_digest(value: str | None) -> None:
+    if value is not None and not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise Refused("unsigned sha256 must be 64 lowercase hex")
+
+
 def publish(
     manifest: Manifest,
     aab: Path | None,
@@ -597,6 +602,7 @@ def publish(
     """
     if dry_run and verify:
         raise Refused("dry run and verify exclude each other: verify opens an edit")
+    _validate_unsigned_digest(unsigned_sha256)
     now = now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     pkg, code = manifest.package, manifest.version_code
     if manifest.bootstrap_only:
@@ -970,8 +976,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise Refused("separate TV acceptance requires both tracks: qa,tv:qa")
             if not args.console_state.strip():
                 raise Refused("bootstrap requires the observed Console state")
-            if args.unsigned_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.unsigned_sha256):
-                raise Refused("unsigned sha256 must be 64 lowercase hex")
+            _validate_unsigned_digest(args.unsigned_sha256)
             if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or not re.fullmatch(r"([0-9A-F]{2}:){31}[0-9A-F]{2}", args.signer_sha256):
                 raise Refused("sha256 must be 64 lowercase hex; signer as colon-separated uppercase SHA-256")
             code, _ = version_for_tag(args.tag)

@@ -430,6 +430,24 @@ class Publish(Base):
         other.write_bytes(self.aab.read_bytes() + b"new-timestamped-signature\n")
         return other
 
+    def test_live_recovery_rejects_malformed_unsigned_identity_before_play_reads(self):
+        play = self.boot_play()
+        unsigned = "1" * 64
+        pr.publish(self.manifest, self.aab, self.ledger, play, unsigned_sha256=unsigned)
+        row = self.ledger.get(PKG, self.code)
+        row["state"] = "uploaded"
+        self.ledger.put(row)
+        play.calls.clear()
+        for invalid in ("", "a" * 63, "a" * 65, "g" * 64, "A" * 64, unsigned + "\n"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(pr.Refused, "unsigned.*64"):
+                pr.publish(self.manifest, self.aab, self.ledger, play, unsigned_sha256=invalid)
+            self.assertEqual(play.calls, [])
+            self.assertEqual(self.ledger.get(PKG, self.code), row)
+        out = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertTrue(out.evidence["ledgerRecovered"])
+        self.assertEqual(self.ledger.get(PKG, self.code)["unsignedSha256"], unsigned)
+        self.assertEqual(play.writes(), [])
+
     def test_manual_retry_preserves_unsigned_identity_at_every_checkpoint(self):
         unsigned = "1" * 64
         play = self.boot_play()
