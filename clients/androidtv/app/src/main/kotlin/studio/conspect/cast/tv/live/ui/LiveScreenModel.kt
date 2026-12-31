@@ -238,7 +238,7 @@ internal object LiveScreenModel {
             // orientation and size, so the switch waits and the button says why.
                 when {
                 f.cameraCount < 2 -> Button(Slot.SWITCH, ONE_CAMERA, enabled = false, icon = Icon.SWITCH)
-                f.iso -> Button(Slot.SWITCH, NOT_DURING_ISO, enabled = false, icon = Icon.SWITCH)
+                f.isoWanted -> Button(Slot.SWITCH, NOT_DURING_ISO, enabled = false, icon = Icon.SWITCH)
                 f.switching -> Button(Slot.SWITCH, SWITCHING, enabled = false, icon = Icon.SPINNER)
                 else -> Button(Slot.SWITCH, "Switch", enabled = cameraOk && (!live || f.camera), icon = Icon.SWITCH)
             },

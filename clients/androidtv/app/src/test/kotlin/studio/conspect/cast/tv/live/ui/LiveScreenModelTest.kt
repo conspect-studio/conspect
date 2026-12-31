@@ -165,6 +165,8 @@ class LiveScreenModelTest {
             iso = false, isoProblem = "The ISO is not writing to storage"))
         val retry = LiveScreenModel.screen(idle.copy(phase = LivePhase.NOT_SENDING, isoWanted = true, iso = false))
         for (screen in listOf(opening, stalled, retry)) {
+            assertFalse(slot(screen, Slot.SWITCH).enabled)
+            assertEquals(LiveScreenModel.NOT_DURING_ISO, slot(screen, Slot.SWITCH).label)
             val stop = slot(screen, Slot.STOP_ISO)
             assertTrue(stop.hold)
             assertEquals("Hold to stop ISO", stop.label)
