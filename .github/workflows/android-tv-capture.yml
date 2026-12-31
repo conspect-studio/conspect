@@ -252,6 +252,12 @@ jobs:
           ref: ${{ env.RECEIVER_SHA }}
           path: receiver-src
           persist-credentials: false
+      - name: Verify MoQ source revisions before toolchain setup
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA" || { echo '::error::Android checkout mismatch'; exit 1; }
+          test "$(git -C "$GITHUB_WORKSPACE/probe-src" rev-parse HEAD)" = "$PROBE_SHA" || { echo '::error::Probe checkout mismatch'; exit 1; }
+          test "$(git -C "$GITHUB_WORKSPACE/receiver-src" rev-parse HEAD)" = "$RECEIVER_SHA" || { echo '::error::Receiver checkout mismatch'; exit 1; }
       - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
