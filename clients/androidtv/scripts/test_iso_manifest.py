@@ -37,6 +37,18 @@ class ManifestTest(unittest.TestCase):
             self.a+'name': 'studio.conspect.cast.tv.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'})
         self.assertEqual(check_manifest(ET.tostring(self.root)), 36)
 
+    def test_bundletool_live_service_mask_is_exact(self):
+        service, = [s for s in self.root.find('application').findall('service')
+                    if s.get(self.a+'name') == '.live.service.LiveService']
+        service.set(self.a+'name', 'studio.conspect.cast.tv.live.service.LiveService')
+        key = self.a+'foregroundServiceType'
+        service.set(key, '0x000000c2')
+        self.assertEqual(36, check_manifest(ET.tostring(self.root)))
+        for bad in ('0x000000c0', '0x00000082', '0x00000042', '0x000000ca', '0x000000c2|location', '0x000000c2junk'):
+            with self.subTest(mask=bad):
+                service.set(key, bad)
+                self.reject()
+
     def test_live_service_is_private_with_exactly_its_types(self):
         app = self.root.find('application')
         service, = [s for s in app.findall('service') if s.get(self.a+'name') == '.live.service.LiveService']

@@ -53,7 +53,10 @@ def check_privacy(root, app):
     require(len(services) == 1, 'missing live service')
     live, = services
     require(live.get(A+'exported') == 'false' and not live.findall('intent-filter'), 'live service not private')
-    require(set(live.get(A+'foregroundServiceType', '').split('|')) == {'camera', 'microphone', 'mediaPlayback'},
+    # bundletool 1.18.3 prints the compiled ServiceInfo flags instead of the merged XML names:
+    # camera (0x40), microphone (0x80), mediaPlayback (0x02). Accept only that exact mask.
+    types = live.get(A+'foregroundServiceType', '')
+    require(types == '0x000000c2' or set(types.split('|')) == {'camera', 'microphone', 'mediaPlayback'},
             'unexpected live service types')
     # The debug-only LiveLab (#1070, emulator process-kill check) never ships.
     require(not any('.live.lab.' in c.get(A+'name', '') or c.get(A+'name', '').startswith('.live.lab')
