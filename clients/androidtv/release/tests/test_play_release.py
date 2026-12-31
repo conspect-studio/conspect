@@ -198,9 +198,10 @@ class ManifestContract(unittest.TestCase):
     def load(self, **changes):
         raw = json.loads((FIXTURES / "manifest-v0.1.1.json").read_text())
         raw.update(changes)
-        p = Path(tempfile.mkdtemp()) / "m.json"
-        p.write_text(json.dumps(raw))
-        return pr.Manifest.load(p)
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "m.json"
+            p.write_text(json.dumps(raw))
+            return pr.Manifest.load(p)
 
     def test_production_track_refused(self):
         for tracks in (["production"], ["qa", "tv:production"], ["beta"], ["tv:beta"]):
@@ -218,8 +219,8 @@ class ManifestContract(unittest.TestCase):
     def test_foreign_package_refused(self):
         with self.assertRaises(pr.Refused):
             self.load(package="com.example.other")
-        with self.assertRaises(pr.Refused):
-            pr.Ledger(Path(tempfile.mkdtemp())).get("../../etc", 1)
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(pr.Refused):
+            pr.Ledger(Path(directory)).get("../../etc", 1)
 
     def test_tag_mismatch_refused(self):
         with self.assertRaises(pr.Refused):
