@@ -158,7 +158,7 @@ authenticate `adb emu avd name` from the container.
 
 ### Reuse a CI build instead of building in the container
 
-Choose one successful Android job for the intended PR head. Record the run URL, PR head and **Built revision** from
+Choose one successful Android job for the intended PR head. Record the run URL, attempt, PR head and **Built revision** from
 the `Android smoke APKs` summary or the `Record APK build revision and digests` log step (normally a synthetic
 merge commit on PRs). Extract `conspect-cast-tv-debug.apk` and `conspect-cast-tv-debug-androidTest.apk` from that
 same job into an empty transfer directory. Keep just `app-debug.apk` and `app-debug-androidTest.apk`. Copy the two
