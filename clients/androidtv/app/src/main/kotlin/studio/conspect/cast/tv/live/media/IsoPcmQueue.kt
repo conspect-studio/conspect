@@ -5,11 +5,14 @@ internal class IsoStartupSamples<T> {
     private val samples = ArrayDeque<T>()
     @Volatile var audioDropped = 0L
         private set
+    @Volatile var videoDropped = 0L
+        private set
     val soundLost: Boolean get() = audioDropped > 0
+    val complete: Boolean get() = !soundLost && videoDropped == 0L
 
     fun offer(video: Boolean, sample: () -> T): Boolean {
         if (samples.size == 240) {
-            if (!video) audioDropped++
+            if (video) videoDropped++ else audioDropped++
             return false
         }
         samples.addLast(sample())

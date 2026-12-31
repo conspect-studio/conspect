@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class IsoPcmQueueTest {
+    @Test fun startupVideoOverflowInterruptsWithoutASoundWarning() {
+        val q = IsoStartupSamples<Int>()
+        repeat(240) { i -> assertTrue(q.offer(true) { i }) }
+        assertTrue(q.complete)
+        assertFalse(q.offer(true) { error("full") })
+        q.drain { }
+        assertFalse(q.complete)
+        assertFalse(q.soundLost)
+        assertEquals(1L, q.videoDropped)
+        assertEquals(0L, q.audioDropped)
+    }
+
     @Test fun encodedAudioOverflowRemainsVisibleAfterFileOpens() {
         val q = IsoStartupSamples<Int>()
         repeat(240) { i -> assertTrue(q.offer(i % 2 == 0) { i }) }

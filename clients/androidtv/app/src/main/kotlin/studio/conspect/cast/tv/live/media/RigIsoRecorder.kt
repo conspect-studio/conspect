@@ -85,6 +85,7 @@ internal class RigIsoRecorder(
     /** Samples that arrived before the file could open (both formats known): bounded, then dropped and counted. */
     private val early = IsoStartupSamples<Triple<Boolean, ByteArray, MediaCodec.BufferInfo>>()
     val aacDropped: Long get() = early.audioDropped
+    val startupComplete: Boolean get() = early.complete
     val soundLost: Boolean get() = pcmDropped > 0 || early.soundLost
     private var lastAudioUs = -1L
     /** Linearizes PCM post admission with finish's barrier post. */

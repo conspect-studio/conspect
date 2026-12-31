@@ -83,7 +83,9 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
             if (rec.aacDropped > 0) android.util.Log.w("RigIso", "ISO startup AAC samples dropped=${rec.aacDropped}")
             val done = CountDownLatch(1)
             val publishStatus = when {
-                !ok || rec.soundLost -> studio.conspect.cast.tv.iso.store.IsoClipStore.Status.INTERRUPTED
+                // Lost encoded pictures can break dependent frames until the next keyframe. Unlike input
+                // frame pacing, this leaves a hole in the encoded stream even if the file closes cleanly.
+                !ok || !rec.startupComplete || rec.soundLost -> studio.conspect.cast.tv.iso.store.IsoClipStore.Status.INTERRUPTED
                 else -> status
             }
             main.post { controller.publishForRig(id, publishStatus) { done.countDown() } }
