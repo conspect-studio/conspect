@@ -2452,6 +2452,7 @@ jobs:
           PY
       - name: assemble, unit tests, lint
         run: |
+          python3 -B -m unittest discover -s scripts -p 'test_ci_capture.py' -v
           python3 -B -m unittest discover -s scripts -p 'test_gradle_retry.py' -v
           python3 -B -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -k MoqSchedulingTests -v
           python3 -B -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -k MoqProbeProvenanceTests -v
