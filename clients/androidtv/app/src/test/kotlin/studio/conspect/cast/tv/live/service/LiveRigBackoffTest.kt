@@ -1,0 +1,172 @@
+package studio.conspect.cast.tv.live.service
+
+import android.app.Application
+import android.media.Image
+import android.os.Handler
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
+import studio.conspect.cast.tv.iso.store.IsoClipStore
+import studio.conspect.cast.tv.live.media.EncoderSwap
+import studio.conspect.cast.tv.live.media.FrameSink
+import studio.conspect.cast.tv.live.media.LiveVideoConfig
+import studio.conspect.cast.tv.live.media.LiveVideoEncoder
+import studio.conspect.cast.tv.live.media.PublishClock
+import studio.conspect.cast.tv.live.moq.MoqPublisher
+import studio.conspect.cast.tv.live.moq.MoqTls
+import studio.conspect.cast.tv.live.session.LegFailure
+import studio.conspect.cast.tv.live.session.Lease
+import studio.conspect.cast.tv.live.session.LeaseRefused
+import studio.conspect.cast.tv.live.session.LeaseSource
+import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * A part rebuilt on its own (the camera and mic keep running) must count as started, so a healthy run forgives
+ * earlier failures, while faults in quick succession still back off.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+@LooperMode(LooperMode.Mode.PAUSED)
+class LiveRigBackoffTest {
+    @Test fun videoEncoderRebuildIsForgivenAfterAHealthyRun() = withRig(iso = false, mic = false) {
+        val swapField = LiveRig::class.java.getDeclaredField("swap").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val swap = swapField.get(rig) as EncoderSwap<LiveVideoEncoder>
+        checkBackoff({ fail("videoEncoderFailed") }, { swap.current })
+
+        // Stop live fences the rebuild that is still waiting for its backoff.
+        fail("videoEncoderFailed")
+        rig.stopLive()
+        advance(61_000)
+        assertNull(swap.current)
+    }
+
+    @Test fun audioEncoderRebuildIsForgivenAfterAHealthyRun() = withRig(iso = false, mic = true) {
+        val encoder = LiveRig::class.java.getDeclaredField("aenc").apply { isAccessible = true }
+        checkBackoff({ fail("audioEncoderFailed") }, { encoder.get(rig) })
+
+        fail("audioEncoderFailed")
+        rig.stopLive()
+        advance(61_000)
+        assertNull(encoder.get(rig))
+    }
+
+    @Test fun isoRebuildIsForgivenAfterAHealthyRun() = withRig(iso = true, mic = false) {
+        checkBackoff({
+            val take = takes.last()
+            checkNotNull(take.onFault).invoke()
+            queue.idle()
+        }, { takes.last().takeIf { rig.isoRecording && it.onFault != null && !it.faulted() } })
+    }
+
+    /** [part] is the running instance, or null while a rebuild is waiting. */
+    private fun Fixture.checkBackoff(fault: () -> Unit, part: () -> Any?) {
+        assertNotNull("part did not start", part())
+        fault() // first failure: at once
+        assertNotNull(part())
+
+        clock.addAndGet(31_000) // the rebuilt part ran healthily
+        fault()
+        assertNotNull("a healthy run must be forgiven: rebuild at once", part())
+
+        fault() // at once again after the last rebuild: the second rung
+        assertNull(part())
+        advance(499)
+        assertNull(part())
+        advance(1)
+        assertNotNull(part())
+
+        fault() // still unhealthy: the third rung
+        advance(999)
+        assertNull(part())
+        advance(1)
+        assertNotNull(part())
+    }
+
+    private fun withRig(iso: Boolean, mic: Boolean, block: Fixture.() -> Unit) {
+        val hold = CountDownLatch(1)
+        // The publisher never gets a lease, so it reports nothing and the supervisor stays out of the way.
+        val leases = object : LeaseSource {
+            override fun acquire(): Lease {
+                hold.await()
+                throw LeaseRefused(LegFailure.Network("fixture"))
+            }
+            override fun release(lease: Lease) = Unit
+        }
+        val clock = AtomicLong(1_000)
+        val takes = mutableListOf<Take>()
+        val rig = LiveRig(Camera(), if (mic) Mic() else null, LiveVideoConfig(320, 180, 30, 500_000),
+            { v, a, asc, key, view, _ ->
+                MoqPublisher(leases, MoqTls(), v, a, 320 to 180, audioConfig = asc, quality = null,
+                    requestKeyframe = key, applyQuality = {}, onView = view)
+            }, onChanged = {}, nowMs = { clock.get() }, isoFor = LiveRig.IsoTakeFactory { _, _, _, ready, _ ->
+                ready(Take().also { takes += it })
+            })
+        val handler = LiveRig::class.java.getDeclaredField("h").apply { isAccessible = true }.get(rig) as Handler
+        val fixture = Fixture(rig, handler, clock, takes)
+        fixture.queue.pause()
+        try {
+            rig.start(LiveIntent("engine", "source", camera = true, mic = mic, iso = iso,
+                returnOn = false, startedAtMs = 1))
+            fixture.queue.idle()
+            fixture.block()
+        } finally {
+            try {
+                rig.release()
+                fixture.queue.idle()
+            } finally {
+                hold.countDown()
+            }
+        }
+    }
+
+    private class Fixture(val rig: LiveRig, val handler: Handler, val clock: AtomicLong, val takes: List<Take>) {
+        val queue = shadowOf(handler.looper)
+
+        fun advance(ms: Long) {
+            clock.addAndGet(ms)
+            queue.idleFor(Duration.ofMillis(ms))
+        }
+
+        /** Report an encoder failure on the rig thread, then run what is due now. */
+        fun fail(method: String) {
+            val m = LiveRig::class.java.getDeclaredMethod(method, Exception::class.java).apply { isAccessible = true }
+            handler.post { m.invoke(rig, IllegalStateException("fixture")) }
+            queue.idle()
+        }
+    }
+
+    private class Camera : VideoSource {
+        override val domain = PublishClock.Domain.MONOTONIC
+        override fun start(encoder: FrameSink, cfg: LiveVideoConfig, failed: (Exception) -> Unit) = Unit
+        override fun stop() = Unit
+    }
+
+    private class Mic : AudioSource {
+        override fun start(sink: (ShortArray, Long) -> Unit, failed: (Exception) -> Unit) = Unit
+        override fun stop() = Unit
+    }
+
+    private class Take : LiveRig.IsoTake {
+        private var listener: (() -> Unit)? = null
+        private var fired = false
+        override var onFault: (() -> Unit)?
+            get() = listener?.let { l -> { fired = true; l() } }
+            set(v) { listener = v }
+        fun faulted() = fired
+        override val framesDropped = 0L
+        override val bytes = 0L
+        override fun frame(image: Image) = Unit
+        override fun frameFilled(ns: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit) = Unit
+        override fun pcm(block: ShortArray, us: Long) = Unit
+        override fun close(status: IsoClipStore.Status) = Unit
+    }
+}

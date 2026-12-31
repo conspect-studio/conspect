@@ -496,6 +496,7 @@ internal class LiveRig(
             if (venc == null) {
                 try {
                     swap.set(newEncoder(configFor(step)))
+                    vRestart.started(nowMs()) // an encoder-only rebuild: the camera is already on
                 } catch (e: Exception) {
                     // Retry only the live encoder; an ISO take still needs the camera now.
                     videoEncoderFailed(e)
@@ -719,6 +720,7 @@ internal class LiveRig(
             if (running && aenc == null && clk != null && lastIntent?.mic == true && publisher != null) {
                 try {
                     aenc = audioEncoder(clk)
+                    aRestart.started(nowMs()) // an encoder-only rebuild: the mic is already on
                 } catch (retry: Exception) {
                     audioEncoderFailed(retry)
                 }
@@ -757,6 +759,7 @@ internal class LiveRig(
                     if (accepted) {
                         val opened = checkNotNull(take)
                         iso = opened; isoGeneration = generation; isoProblem = null; growth = IsoGrowth(nowMs()); h.postDelayed(watchIsoRunnable, 1_000)
+                        isoRestart.started(nowMs())
                         opened.onFault = { h.post { isoFaulted(opened, microphone) } }
                         isoThen?.also { isoThen = null }?.invoke()
                     } else take?.let { t -> Thread { t.close(IsoClipStore.Status.INTERRUPTED) }.start() }

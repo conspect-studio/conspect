@@ -103,6 +103,8 @@ class LiveActivity : Activity() {
     private var returnOn = true
     private var ended: EndReason? = null
     private var awayNote: String? = null
+    /** The screen last showed a running broadcast of another source than the one it was opened for. */
+    private var showedOther = false
     /** The last broadcast's outcome ("Didn't go live · nothing was sent"): about the past, so never shown while a
      *  broadcast runs, however it was started (lead, run 51873903508: it stayed up next to "Sending"). */
     private var outcomeNote: String? = null
@@ -636,8 +638,25 @@ class LiveActivity : Activity() {
         pipFrame.background = if (show) outline(0xff000000.toInt(), WHITE, 8) else null
     }
 
+    /**
+     * The running broadcast when it is not the source this screen was opened for (Back, then a connection to another
+     * studio). The service's state and controls are that broadcast's, so the screen must carry its name.
+     */
+    private fun otherBroadcast(): LiveIntent? = LiveService.activeIntent?.takeIf {
+        it.engineId != intent.getStringExtra(EXTRA_ENGINE) || it.objectId != intent.getStringExtra(EXTRA_OBJECT)
+    }
+
+    private fun paintStudio() {
+        val other = otherBroadcast()
+        // The away note was about the other broadcast: it must not stay once the name changes back.
+        if (showedOther && other == null) awayNote = null
+        showedOther = other != null
+        studioChip.text = (if (other != null) other.destination else intent.getStringExtra(EXTRA_DESTINATION)) ?: "Studio"
+    }
+
     private fun render() {
         if (!::slots.isInitialized) return
+        paintStudio()
         val f = facts()
         val s = LiveScreenModel.screen(f)
         chip.text = s.chip.text
@@ -915,7 +934,7 @@ class LiveActivity : Activity() {
             Slot.RETURN -> if (service?.state()?.mode is LiveMode.Running) {
                 val current = (service?.state()?.mode as? LiveMode.Running)?.intent?.returnOn ?: returnOn
                 service?.setReturn(!current)
-                returnOn = !current
+                if (otherBroadcast() == null) returnOn = !current
                 render()
             } else { returnOn = !returnOn; render() }
             Slot.SWITCH -> switchCamera()
@@ -946,6 +965,8 @@ class LiveActivity : Activity() {
 
     private fun goLive() {
         if ((service?.state()?.mode as? LiveMode.Running)?.iso == true) return
+        // Another studio's broadcast is running (the screen may not have bound to it yet): nothing starts over it.
+        if (otherBroadcast() != null) { render(); return }
         val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return
         val obj = intent.getStringExtra(EXTRA_OBJECT) ?: return
         // Recheck on every entry, including permission callbacks. A restored screen has no publish session.

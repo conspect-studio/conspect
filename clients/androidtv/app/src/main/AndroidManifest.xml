@@ -11,6 +11,8 @@
 
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Route Return to the speaker on pre-31 phones. This normal permission does not grant mic access. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Live broadcast service (#1070): keeps sending when the user leaves or locks; only the user's Stop ends it. -->

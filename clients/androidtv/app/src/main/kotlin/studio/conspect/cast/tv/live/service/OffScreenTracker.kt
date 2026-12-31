@@ -34,10 +34,17 @@ internal class OffScreenTracker {
         return if (was && !onScreen && running) listOf(OffScreenEvent.LEFT_WHILE_LIVE) else emptyList()
     }
 
-    /** [sending] = the engine confirms media now; [lowered] = the device governor stepped quality down. */
-    fun tick(nowMs: Long, sending: Boolean, inCall: Boolean, lowered: Boolean): List<OffScreenEvent> {
+    /**
+     * [sending] = the engine confirms media now; [lowered] = the device governor stepped quality down; [live] false =
+     * the user stopped live (the ISO may continue), so not sending is no loss.
+     */
+    fun tick(nowMs: Long, sending: Boolean, inCall: Boolean, lowered: Boolean, live: Boolean = true): List<OffScreenEvent> {
         val out = ArrayList<OffScreenEvent>()
-        if (sending) {
+        if (!live) {
+            notSendingSinceMs = null
+            saidNotSending = false
+            lastSending = null
+        } else if (sending) {
             notSendingSinceMs?.let { since -> if (!visible) awayGapMs = maxOf(awayGapMs, nowMs - since) }
             notSendingSinceMs = null
             if (saidNotSending) { saidNotSending = false; if (!visible) out += OffScreenEvent.RESTORED }
@@ -50,7 +57,7 @@ internal class OffScreenTracker {
                 if (!visible) out += OffScreenEvent.NOT_SENDING
             }
         }
-        if (sending) lastSending = true else if (lastSending == true) lastSending = false
+        if (live && sending) lastSending = true else if (lastSending == true) lastSending = false
         if (inCall != this.inCall) {
             this.inCall = inCall
             if (!visible) out += if (inCall) OffScreenEvent.MIC_TAKEN else OffScreenEvent.MIC_BACK

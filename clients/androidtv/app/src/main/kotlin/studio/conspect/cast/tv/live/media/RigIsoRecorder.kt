@@ -49,24 +49,25 @@ internal class RigIsoRecorder(
      * Off by default: the YUV path stays the fallback until the GL path passes the emulator legs.
      */
     surfaceInput: Boolean = false,
+    hooks: RigIsoRecorderHooks = object : RigIsoRecorderHooks {},
 ) {
     /** The encoder's input Surface in GL mode (null in YUV mode). */
     val inputSurface: android.view.Surface?
     /** The ISO encoder's worst stall: longest draw into it or longest gap between its outputs (the trial's measure). */
     val stalls = StallMeter()
-    private val thread = HandlerThread("rig-iso").apply { start() }
+    private val thread: HandlerThread
     /** Fault boundary: a throw on an ISO thread fails the take (closed as incomplete), never live or the process. */
-    private val handler: Handler = GuardedHandler(thread.looper, "iso") { e -> fail(e) }
+    private val handler: Handler
     private val video: MediaCodec
     private val audio: MediaCodec?
     /** The ISO's sound on its own thread at audio priority (lead, run 9e82f26c: a 171 ms hole in the ISO sound while
      *  the software video encoder took up to 949 ms; picture work must never starve the mic's queue). */
-    private val audioThread = HandlerThread("rig-iso-audio", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
-    private val audioHandler: Handler = GuardedHandler(audioThread.looper, "iso-audio") { e -> fail(e) }
+    private val audioThread: HandlerThread
+    private val audioHandler: Handler
     /** Output side shared by both encoders' threads: the file's open state, the early queue, the counters. */
     private val mux = Any()
-    private val fileThread = HandlerThread("rig-iso-file").apply { start() }
-    private val fileHandler: Handler = GuardedHandler(fileThread.looper, "iso-file") { e -> handler.post { fail(e) } }
+    private val fileThread: HandlerThread
+    private val fileHandler: Handler
     /** File thread only. */
     private var writer: FragmentedIsoWriter? = null
     private val queuedBytes = java.util.concurrent.atomic.AtomicLong()
@@ -130,45 +131,73 @@ internal class RigIsoRecorder(
 
     init {
         require(width % 2 == 0 && height % 2 == 0 && fps in 1..60)
-        val cfg = LiveVideoConfig(width, height, fps, videoBits)
-        val name = pickAvcEncoder(cfg)
-        video = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        video.setCallback(guarded("iso", ::fail, VideoCallback()), handler)
-        // Which encoder (lead: is the emulator's ISO encoder software?). A codec name, no ids.
-        android.util.Log.i("LiveIso", "encoder ${video.name} ${width}x$height@$fps software=${codecIsSoftware(video)}")
-        fun videoFormat(cbr: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, if (surfaceInput) MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            if (surfaceInput && android.os.Build.VERSION.SDK_INT >= 24) {
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+        // Nothing owns a recorder that failed to construct, so finish() never runs: give back each step here.
+        val rollback = RigIsoRecorderRollback(hooks)
+        try {
+            thread = rollback.own("video-thread", HandlerThread("rig-iso").apply { start() }) { it.quitSafely() }
+            handler = GuardedHandler(thread.looper, "iso") { e -> fail(e) }
+            audioThread = rollback.own("audio-thread",
+                HandlerThread("rig-iso-audio", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }) { it.quitSafely() }
+            audioHandler = GuardedHandler(audioThread.looper, "iso-audio") { e -> fail(e) }
+            val disk = HandlerThread("rig-iso-file").apply { start() }
+            fileThread = disk
+            fileHandler = GuardedHandler(disk.looper, "iso-file") { e -> handler.post { fail(e) } }
+            rollback.own("file-thread", disk) {
+                // A started video encoder may already have opened the file.
+                fileHandler.post { writer?.abandon(); writer = null }
+                it.quitSafely()
             }
-            setInteger(MediaFormat.KEY_BIT_RATE, videoBits)
-            // Run 51890651300: without a mode the emulator's encoder wrote ~32 Mb/s for a 5 Mb/s take, and the
-            // free-time line (budgeted at 5 Mb/s) would promise six times too much. CBR where the encoder takes it.
-            if (cbr) setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }
-        try { video.configure(videoFormat(cbr = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) }
-        catch (e: Exception) {
-            // An encoder that rejects CBR: its default mode (the rate is then reported, never assumed).
-            video.reset()
+            val cfg = LiveVideoConfig(width, height, fps, videoBits)
+            val name = pickAvcEncoder(cfg)
+            video = rollback.own("video-codec",
+                if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC),
+            ) { it.release() }
             video.setCallback(guarded("iso", ::fail, VideoCallback()), handler)
-            video.configure(videoFormat(cbr = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            // Which encoder (lead: is the emulator's ISO encoder software?). A codec name, no ids.
+            android.util.Log.i("LiveIso", "encoder ${video.name} ${width}x$height@$fps software=${codecIsSoftware(video)}")
+            fun videoFormat(cbr: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, if (surfaceInput) MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                    else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                if (surfaceInput && android.os.Build.VERSION.SDK_INT >= 24) {
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                }
+                setInteger(MediaFormat.KEY_BIT_RATE, videoBits)
+                // Run 51890651300: without a mode the emulator's encoder wrote ~32 Mb/s for a 5 Mb/s take, and the
+                // free-time line (budgeted at 5 Mb/s) would promise six times too much. CBR where the encoder takes it.
+                if (cbr) setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            try { video.configure(videoFormat(cbr = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) }
+            catch (e: Exception) {
+                // An encoder that rejects CBR: its default mode (the rate is then reported, never assumed).
+                video.reset()
+                video.setCallback(guarded("iso", ::fail, VideoCallback()), handler)
+                video.configure(videoFormat(cbr = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+            audio = if (microphone) rollback.own("audio-codec",
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)) { it.release() }.also { a ->
+                a.setCallback(guarded("iso", ::fail, AudioCallback()), audioHandler)
+                a.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, LiveAudioEncoder.RATE, 1).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, audioBits)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, LiveAudioEncoder.BLOCK * 2 * 2)
+                }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } else null
+            inputSurface = if (surfaceInput) rollback.own("input-surface", video.createInputSurface()) { s: android.view.Surface -> s.release() } else null
+            video.start()
+            hooks.acquired("video-started")
+            audio?.start()
+            if (audio != null) hooks.acquired("audio-started")
+        } catch (e: Throwable) {
+            // The constructor's throw is the report: late codec callbacks must neither take input nor call onError.
+            accepting = false
+            synchronized(this) { failed = true }
+            rollback.unwind(e)
+            throw e
         }
-        audio = if (microphone) MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also { a ->
-            a.setCallback(guarded("iso", ::fail, AudioCallback()), audioHandler)
-            a.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, LiveAudioEncoder.RATE, 1).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, audioBits)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, LiveAudioEncoder.BLOCK * 2 * 2)
-            }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } else null
-        inputSurface = if (surfaceInput) video.createInputSurface() else null
-        video.start()
-        audio?.start()
     }
 
     /** Camera thread. Borrow [image] only until return; never waits (a camera buffer must not be held). */

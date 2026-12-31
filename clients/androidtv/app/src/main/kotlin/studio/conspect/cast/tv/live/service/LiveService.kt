@@ -635,7 +635,7 @@ class LiveService : Service() {
                 persistLive("intent sent") { store.save(stampIntent(r.intent.copy(iso = r.iso, sending = r.live, sent = true))) }
             }
             val events = offScreen.tick(SystemClock.elapsedRealtime(), sending = r?.live == true && rig?.sending == true,
-                inCall = controller.inCall, lowered = lastStep != DeviceStep.FULL)
+                inCall = controller.inCall, lowered = lastStep != DeviceStep.FULL, live = r?.live == true)
             if (events.isNotEmpty()) post(events)
             // Re-post only when what it says changes (sending state, the one-minute mark), not every second.
             r?.let { val now = NotificationModel.ongoing(summary(it.intent).facts); if (now != lastOngoing) notifyLive() }

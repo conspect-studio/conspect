@@ -38,6 +38,28 @@ class OffScreenTrackerTest {
         assertNull(v.takeAwayNoteMs())
     }
 
+    @Test fun aDeliberateStopWithIsoContinuingIsNotAnOutage() {
+        val t = OffScreenTracker()
+        t.visibility(false, true)
+        t.tick(0, true, false, false)
+        assertTrue(t.tick(1_000, false, false, false, live = false).isEmpty())
+        assertTrue(t.tick(6_000, false, false, false, live = false).isEmpty())
+        assertTrue(t.tick(120_000, false, false, false, live = false).isEmpty())
+        assertEquals(0L, t.notSendingS(120_000))
+        assertNull(t.takeAwayNoteMs())
+    }
+
+    @Test fun stoppingDuringARealOutageKeepsItsAwayTimeButAddsNone() {
+        val t = OffScreenTracker()
+        t.visibility(false, true)
+        t.tick(0, true, false, false)
+        t.tick(1_000, false, false, false)
+        assertEquals(listOf(OffScreenEvent.NOT_SENDING), t.tick(6_000, false, false, false))
+        t.tick(71_000, false, false, false)
+        assertTrue(t.tick(300_000, false, false, false, live = false).isEmpty()) // no "on air again" either
+        assertEquals(70_000L, t.takeAwayNoteMs())
+    }
+
     @Test fun callAndQualityTransitionsWhileAway() {
         val t = OffScreenTracker()
         t.visibility(false, true)

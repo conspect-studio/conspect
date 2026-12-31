@@ -13,7 +13,7 @@ OPTIONAL = {'android.' + name for name in (
     'software.leanback', 'hardware.touchscreen', 'hardware.camera', 'hardware.camera.any',
     'hardware.camera.autofocus', 'hardware.microphone')}
 PLATFORM = {'android.permission.' + name for name in (
-    'CAMERA', 'RECORD_AUDIO', 'INTERNET', 'ACCESS_NETWORK_STATE',
+    'CAMERA', 'RECORD_AUDIO', 'MODIFY_AUDIO_SETTINGS', 'INTERNET', 'ACCESS_NETWORK_STATE',
     # Live broadcast service (#1070): foreground service types, its notification, the partial wake lock while
     # live, and the battery-optimisation exemption request from the readiness check.
     'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_CAMERA', 'FOREGROUND_SERVICE_MICROPHONE',

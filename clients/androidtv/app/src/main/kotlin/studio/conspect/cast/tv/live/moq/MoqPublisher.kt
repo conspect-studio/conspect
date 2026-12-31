@@ -18,6 +18,7 @@ import studio.conspect.cast.tv.live.session.IngestStatus
 import studio.conspect.cast.tv.live.session.Lease
 import studio.conspect.cast.tv.live.session.LeaseRefused
 import studio.conspect.cast.tv.live.session.LeaseSource
+import studio.conspect.cast.tv.live.session.LiveSupervisor
 import studio.conspect.cast.tv.live.session.LegEffect
 import studio.conspect.cast.tv.live.session.LegEvent
 import studio.conspect.cast.tv.live.session.LegFailure
@@ -87,7 +88,9 @@ internal class MoqPublisher(
     private val videoFormat: studio.conspect.cast.tv.live.session.VideoFormat = studio.conspect.cast.tv.live.session.VideoFormat.AVC3,
     /** The video encoder's avcC; publishing AVC1 waits for it. */
     private val videoConfig: () -> ByteArray? = { null },
-    /** AudioSpecificConfig from the AAC encoder; publishing waits for it when audio is wanted. */
+    /** AudioSpecificConfig from the AAC encoder; publishing waits for it when audio is wanted. With none, the picture
+     *  goes alone (#1081). Limitation: a config that appears later does not add sound to that leg, and nothing redials
+     *  for it; sound returns with the next new leg (a redial, a stall switch or a new publisher). */
     private val audioConfig: () -> ByteArray?,
     private val quality: LiveQualityController?,
     private val requestKeyframe: () -> Unit,
@@ -117,6 +120,8 @@ internal class MoqPublisher(
     @Volatile private var status: IngestStatus? = null
     @Volatile private var lastQuality: QualityDecision? = quality?.initial()
     private var audioSinceCut = 0
+    /** A dial already waited for the AAC config in vain: later dials do not hold the picture for it again. */
+    @Volatile private var audioConfigMissed = false
     /** A new leg sends nothing on video before an IDR (with SPS/PPS), so the engine never waits for the next one. */
     @Volatile private var awaitingKey = true
     /** Video units held back on a new leg until its first keyframe. */
@@ -320,8 +325,9 @@ internal class MoqPublisher(
 
     private suspend fun dial() {
         mark("dial")
-        val asc = if (wantAudio) waitFor(5_000) { audioConfig() } else null
-        if (wantAudio && asc == null) return lost(LegFailure.Codec("audio encoder produced no config"))
+        val asc = if (wantAudio) waitFor(if (audioConfigMissed && wantVideo) 0 else 5_000) { audioConfig() } else null
+        audioConfigMissed = wantAudio && asc == null
+        if (audioConfigMissed && !wantVideo) return lost(LegFailure.Codec(LiveSupervisor.NO_AUDIO_CONFIG))
         if (asc != null) reached("audio-config")
         val avcC = if (wantVideo && videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1) waitFor(5_000) { videoConfig() } else null
         if (wantVideo && videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1 && avcC == null)
@@ -335,6 +341,7 @@ internal class MoqPublisher(
         val video = wantVideo && (grant?.camera ?: true)
         val audio = wantAudio && (grant?.mic ?: true)
         if (!video && !audio) { runCatching { leases.release(lease) }; return lost(LegFailure.SessionAuth(403)) } // grant allows neither track: the supervisor gets a new grant
+        if (!video && asc == null) { runCatching { leases.release(lease) }; return lost(LegFailure.Codec(LiveSupervisor.NO_AUDIO_CONFIG)) }
         val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }
@@ -352,7 +359,7 @@ internal class MoqPublisher(
             // 0.4.27 publishVideo/publishAudio accept the track with hang's container track_info, max_age = 30 s
             // (hang 0.21.24 container::MAX_AGE; moq-net's own default is 5 s), and the Init structs expose no field to
             // change it. 30 s is above anything the engine asks for (up to ~1.5 s), so the app leaves it.
-            val a = if (audio) broadcast.publishAudio(audioInit(checkNotNull(asc))) else null
+            val a = if (audio && asc != null) broadcast.publishAudio(audioInit(asc)) else null
             reached("tracks")
             if (video) runCatching { broadcast.setVideoProperties(MoqVideoProperties(rotation = videoRotation.toDouble())) }
             broadcast.announce(MoqRoute())
@@ -496,7 +503,7 @@ internal class MoqPublisher(
             runCatching { leases.release(lease) }; lost(LegFailure.Network("no acknowledgements")); return
         }
         if (synchronized(lock) { leg !== l }) { runCatching { moq.close() }; runCatching { leases.release(lease) }; return }
-        install(lease, moq, l.video, l.audio, l.asc, switching = true)
+        install(lease, moq, l.video, l.audio, l.asc ?: if (l.audio) audioConfig() else null, switching = true)
     }
 
     private fun leaseFresh(l: Lease) = nowMs() < l.requestStartedMs + l.expiresInMs - 2_000

@@ -9,6 +9,8 @@ package studio.conspect.cast.tv.live.session
  *   session, with backoff for ever while the backend is unreachable, and keep retrying the engine meanwhile. A refused
  *   refresh token (invalid_grant) is only a notice ("Sign in again"): it never stops or pauses a leg that is sending,
  *   and a held leg keeps being retried against the engine while it is outstanding.
+ * - No AAC config ([NO_AUDIO_CONFIG]; only a publish leg with no picture holds for it): the same encoding again with
+ *   backoff. It says nothing about video, so the ladder is not touched.
  * - [HoldKind.ENCODING] on publish: step down the video ladder (Baseline at each rung, best first), then audio only
  *   while video is retried every [videoRetryMs]; if nothing works, retry the whole ladder every [heldRetryMs]. That
  *   ladder is only for an unnamed refusal (close 422 alone) or the phone's own encoder failing. A refusal ingest names
@@ -164,6 +166,10 @@ internal class LiveSupervisor(
             }
             HoldKind.ENCODING -> when {
                 e.leg == LegId.RETURN -> later(e.leg, e.nowMs + heldRetryMs)
+                // Not in the sound-only fallback: there the ladder below goes back to the picture.
+                (e.failure as? LegFailure.Codec)?.detail == NO_AUDIO_CONFIG &&
+                    (encoding.video != null || videoLadder.isEmpty()) ->
+                    later(e.leg, e.nowMs + refusedBackoffMs[minOf(refusedRetries++, refusedBackoffMs.lastIndex)])
                 // Unnamed (close 422 alone, or the phone's own encoder failing): the ladder, as before.
                 (e.failure as? LegFailure.Codec)?.refusal == null -> stepDown(e.nowMs)
                 else -> refused(checkNotNull((e.failure as LegFailure.Codec).refusal), e.nowMs)
@@ -384,6 +390,9 @@ internal class LiveSupervisor(
     }
 
     companion object {
+        /** [LegFailure.Codec.detail] when the AAC encoder gave no config and there is no picture to send instead. */
+        const val NO_AUDIO_CONFIG = "audio encoder produced no config"
+
         /** Rates a rate refusal may step to, never below the programme's (#1156). */
         val STANDARD_FPS = listOf(60, 50, 30, 25, 24)
 

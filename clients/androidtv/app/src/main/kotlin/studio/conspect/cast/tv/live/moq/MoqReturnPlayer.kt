@@ -37,8 +37,13 @@ import studio.conspect.cast.tv.live.session.TransportPolicy
 import uniffi.moq.MoqAudio
 import uniffi.moq.MoqMediaConsumer
 import uniffi.moq.MoqVideo
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-
 
 /**
  * Delivery budgets. With the defaults (maxAgeUs 0) every non-latest group is skipped at once, both by the relay cache
@@ -53,6 +58,31 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 internal val AUDIO_SUBSCRIPTION = uniffi.moq.MoqSubscription(priority = 2u, maxAgeUs = 1_000_000uL)
 internal val VIDEO_SUBSCRIPTION = uniffi.moq.MoqSubscription(priority = 1u, maxAgeUs = 500_000uL)
+
+/**
+ * Lease DELETEs outlive the player: its final teardown cancels the player's scope, and a leg can arrive after that.
+ * Process-wide and bounded (2 daemon workers, 32 waiting); submitting never blocks. A DELETE refused by a full queue
+ * is reported and dropped: that lease ends at its own expiry.
+ */
+private val leaseCleanup = ThreadPoolExecutor(2, 2, 10, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(32),
+    { task -> Thread(task, "return-lease-cleanup").apply { isDaemon = true } }).apply { allowCoreThreadTimeOut(true) }
+
+/** One release per leg. Neither the queued task nor the release owner needs the player or its cancelled scope. */
+internal class ReturnLeaseRelease(
+    private val source: LeaseSource,
+    private val lease: Lease,
+    private val executor: Executor = leaseCleanup,
+) {
+    private val submitted = AtomicBoolean()
+    fun close() {
+        if (!submitted.compareAndSet(false, true)) return
+        try {
+            executor.execute { runCatching { source.release(lease) } }
+        } catch (e: RejectedExecutionException) {
+            Faults.report("return lease cleanup", e)
+        }
+    }
+}
 
 /**
  * Plays an engine output (the mix-minus return) over MoQ (#1070 slice 1): H.264 to a Surface and AAC to an
@@ -126,11 +156,12 @@ internal class MoqReturnPlayer(
         var hasAudio = false
         val jobs = ArrayList<Job>()
         val consumers = ArrayList<MoqMediaConsumer>()
+        private val release = ReturnLeaseRelease(leases, lease)
         fun close() {
             jobs.forEach { it.cancel() }
             consumers.forEach { runCatching { it.cancel() } }
             runCatching { moq.close() }
-            scope.launch { runCatching { leases.release(lease) } }
+            release.close()
         }
     }
 
