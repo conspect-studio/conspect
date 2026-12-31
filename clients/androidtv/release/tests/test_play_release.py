@@ -289,6 +289,22 @@ class Publish(Base):
         self.assertEqual(play.writes(), [])
         self.assertIsNone(self.ledger.get(PKG, self.code))
 
+    def test_upload_uses_verified_bytes_after_recording_ledger_intent(self):
+        play = self.boot_play()
+        put = self.ledger.put
+
+        def put_and_change(row):
+            put(row)
+            if row["state"] == "uploading":
+                self.aab.write_bytes(b"different bundle")
+
+        self.ledger.put = put_and_change
+        out = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(out.status, "published")
+        self.assertEqual(self.aab.read_bytes(), b"different bundle")
+        self.assertEqual(play.bundles[self.code], self.digest)
+        self.assertEqual(self.ledger.get(PKG, self.code)["sha256"], self.digest)
+
     def test_adopts_existing_bundle_without_reupload(self):
         play = self.boot_play()
         play.bundles[self.code] = self.digest  # uploaded, e.g. by an earlier interrupted run
