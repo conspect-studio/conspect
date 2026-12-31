@@ -159,11 +159,12 @@ authenticate `adb emu avd name` from the container.
 ### Reuse a CI build instead of building in the container
 
 Choose one successful Android job for the intended PR head. Record the run URL, PR head and **Built revision** from
-the `Android smoke APKs` summary (normally a synthetic merge commit on PRs). Extract `conspect-cast-tv-debug.apk`
-and `conspect-cast-tv-debug-androidTest.apk` from that same job into an empty transfer directory. Keep just
-`app-debug.apk` and `app-debug-androidTest.apk`. Copy the two checksum lines from the job summary verbatim into
-`SHA256SUMS` there, without the code fences. Do not regenerate checksums from the downloads. Run `verify` and
-`smoke` as above; reject a mismatch or missing summary. Record both digests with the local result.
+the `Android smoke APKs` summary or the `Record APK build revision and digests` log step (normally a synthetic
+merge commit on PRs). Extract `conspect-cast-tv-debug.apk` and `conspect-cast-tv-debug-androidTest.apk` from that
+same job into an empty transfer directory. Keep just `app-debug.apk` and `app-debug-androidTest.apk`. Copy the two
+checksum lines from the same build record into `SHA256SUMS`, without code fences or log timestamp prefixes.
+Do not regenerate checksums from the downloads. Run `verify` and `smoke` as above; reject a mismatch, a missing
+build record, or disagreement between the log and summary if both are available. Record both digests with the local result.
 
 ### Check the debug pair before device qualification
 

@@ -2481,6 +2481,8 @@ jobs:
           # Use the transfer filenames expected by emulator_smoke.py verify.
           app=$(cd app/build/outputs/apk/debug && sha256sum app-debug.apk)
           tests=$(cd app/build/outputs/apk/androidTest/debug && sha256sum app-debug-androidTest.apk)
+          # Keep the original checksums accessible in downloaded job logs too.
+          printf 'Built revision: %s\n%s\n%s\n' "$revision" "$app" "$tests"
           {
             printf '### Android smoke APKs\n\nBuilt revision: `%s`\n\n' "$revision"
             printf '```text\n%s\n%s\n```\n' "$app" "$tests"
