@@ -60,7 +60,12 @@ has a credential to write the ledger. Before enabling signing or publishing, pro
   read or push. There is no option or environment variable that changes the pin, and no fallback to the source
   repository.
 - The helper checks the checkout before every read and write, commits exactly one row, and accepts a push only
-  when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
+   when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
+- A ledger push retry is not a Play upload retry. If a Play operation has an unknown result and readback does not
+  yet show the intended bundle, stop before retrying with a newly signed bundle. The ledger stores one signed digest
+  per code; a new upload attempt can replace the digest needed to recognize a delayed result. Preserve the original
+  signed artifact and reconcile the Play version code and digest against the authoritative ledger before retrying.
+  Do not edit the ledger row to force a match. Signing and publishing remain disabled.
 - `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
   It is reserved before any ledger or Play write. A failed evidence write empties the file.
 - A ledger write that does not verify leaves a `.<package>.<code>.untrusted` marker. Reads of that row are refused.
