@@ -87,7 +87,6 @@ class LiveActivity : Activity() {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = (binder as? LiveService.Local)?.service?.also {
                 it.observe(listener)
-                showTerminalIsoOutcome(it.state().mode)
                 if (resumed) it.screenVisible(true)
             }
             render()
@@ -110,8 +109,6 @@ class LiveActivity : Activity() {
     /** The last broadcast's outcome ("Didn't go live · nothing was sent"): about the past, so never shown while a
      *  broadcast runs, however it was started (lead, run 51873903508: it stayed up next to "Sending"). */
     private var outcomeNote: String? = null
-    /** A terminal ISO failure belongs to its old take, not a later running session. */
-    private var terminalIsoFailure: String? = null
     private var checkedEndedIsoOutcome = false
     private var chainAnswered = false
 
@@ -570,17 +567,17 @@ class LiveActivity : Activity() {
 
     /** Read once on the terminal service transition, not from render or the meter timer. */
     private fun showTerminalIsoOutcome(mode: LiveMode) {
+        if (mode is LiveMode.Running) checkedEndedIsoOutcome = false
         if (checkedEndedIsoOutcome || mode != LiveMode.Ended(Outcome.ISO_FAILED)) return
-        checkedEndedIsoOutcome = true
         val record = OutcomeStore(LiveService.outcomeFile(this)).peek() ?: return
-        if (record.outcome == Outcome.ISO_FAILED) terminalIsoFailure = OutcomeNote.text(record, System.currentTimeMillis())
+        if (record.outcome != Outcome.ISO_FAILED) return
+        checkedEndedIsoOutcome = true
+        outcomeNote = OutcomeNote.text(record, System.currentTimeMillis())
     }
 
     private fun facts(statusOnly: Boolean = false): ScreenFacts {
         val c = service?.state()
         val r = c?.mode as? LiveMode.Running
-        val persisted = LiveService.activeIntent?.takeIf { it.engineId == intent.getStringExtra(EXTRA_ENGINE) &&
-            it.objectId == intent.getStringExtra(EXTRA_OBJECT) }
         val phase = when {
             r == null || !r.live -> LivePhase.IDLE
             service?.rig?.sending == true -> LivePhase.SENDING
@@ -601,7 +598,7 @@ class LiveActivity : Activity() {
             micAvailable = r?.intent?.mic ?: micAvailable,
             // REC only while the rig's file is really being written (a take that could not start shows no timer).
             muted = c?.muted == true, inCall = c?.inCall == true, iso = r?.iso == true && rig?.isoRecording == true,
-            isoWanted = r?.iso == true || persisted?.iso == true,
+            isoWanted = r?.iso == true,
             returnOn = r?.intent?.returnOn ?: returnOn, readiness = readinessRows, ended = if (r == null) ended else null,
             fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
             sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown",
@@ -705,7 +702,7 @@ class LiveActivity : Activity() {
         // A broadcast that runs makes the last one's outcome history: dropped at once, and from the store.
         if (f.phase != LivePhase.IDLE && outcomeNote != null) { outcomeNote = null; OutcomeStore(LiveService.outcomeFile(this)).clear() }
         val past = LiveScreenModel.pastNote(awayNote, outcomeNote, f.phase)
-        val candidate = s.banner ?: past ?: terminalIsoFailure ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
+        val candidate = s.banner ?: past ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
         // Lead (run 51983225529, on 902ba909): the banner lies over the bottom of the picture, so every note can be
         // put away with its cross, keyed on its kind (Screen.bannerKey): it shows again when that state ends and
         // starts again, a battery band is crossed, or a refusal names another part.
@@ -720,10 +717,7 @@ class LiveActivity : Activity() {
         banner.setOnClickListener(if (dismissible) View.OnClickListener {
             // The last broadcast's note is news: dismissed for good. A state note: hidden while its words stay.
             if (pastNote) { awayNote = null; outcomeNote = null; ended = null; OutcomeStore(LiveService.outcomeFile(this)).clear() }
-            else {
-                if (candidate == terminalIsoFailure) terminalIsoFailure = null
-                dismissal = LiveScreenModel.Dismissal(candidateKey)
-            }
+            else dismissal = LiveScreenModel.Dismissal(candidateKey)
             render()
         } else null)
         banner.isClickable = dismissible
@@ -948,8 +942,7 @@ class LiveActivity : Activity() {
     private fun tap(slot: Slot) {
         when (slot) {
             Slot.GO_LIVE -> goLive()
-            Slot.MIC -> if (service?.state()?.mode is LiveMode.Running) service?.toggleMute()
-                else if (facts().isoWanted) Unit else { wantMic = !wantMic; render() }
+            Slot.MIC -> if (service?.state()?.mode is LiveMode.Running) service?.toggleMute() else { wantMic = !wantMic; render() }
             Slot.RECORD_ISO -> if (service?.state()?.mode is LiveMode.Running) Unit else { wantIso = !wantIso; render() }
             Slot.RETURN -> if (service?.state()?.mode is LiveMode.Running) {
                 val current = (service?.state()?.mode as? LiveMode.Running)?.intent?.returnOn ?: returnOn
@@ -1034,7 +1027,7 @@ class LiveActivity : Activity() {
             return
         }
         if (!sendCamera && !useMic) return
-        ended = null; awayNote = null; outcomeNote = null; terminalIsoFailure = null
+        ended = null; awayNote = null; outcomeNote = null
         OutcomeStore(LiveService.outcomeFile(this)).clear()
         val i = LiveIntent(engine, obj, camera = sendCamera, mic = useMic, iso = sendCamera && wantIso, returnOn = returnOn,
             startedAtMs = System.currentTimeMillis(), destination = intent.getStringExtra(EXTRA_DESTINATION), cameraId = chosenCamera.takeIf { sendCamera })

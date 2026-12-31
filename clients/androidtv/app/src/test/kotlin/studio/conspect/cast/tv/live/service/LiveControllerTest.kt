@@ -244,7 +244,7 @@ class LiveControllerTest {
         val d = LiveController()
         val stopped = d.on(LiveEvent.Restored(intent, ExitKind.USER_REQUESTED))
         assertTrue(LiveEffect.ClearIntent in stopped && LiveEffect.RecordOutcome(Outcome.STOPPED_BY_YOU) in stopped)
-        assertFalse(stopped.any { it is LiveEffect.StartMedia || it == LiveEffect.PostInterrupted })
+        assertFalse(stopped.any { it is LiveEffect.StartMedia || it is LiveEffect.PostInterrupted })
     }
 
     @Test fun intentRoundTripsWithoutCredentials() {

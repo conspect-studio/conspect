@@ -96,8 +96,7 @@ class OfflineEntryTest {
             LiveIntentStore(intentFile).save(stoppedIso)
             // RESUME opens preview only; late-tap bookkeeping may start the service but cannot start capture.
             val notification = studio.conspect.cast.tv.live.service.LiveNotifications.interrupted(app, isoOnly = true)
-            val pi = shadowOf(notification.contentIntent)
-            pi.send()
+            requireNotNull(notification.contentIntent).send()
             val systemOpened = requireNotNull(shadowOf(app).nextStartedActivity)
             assertEquals(ShellActivity::class.java.name, systemOpened.component?.className)
             assertEquals(LiveService.ACTION_RESUME_TAP, systemOpened.action)
