@@ -24,8 +24,37 @@ class IsoLibraryRecoveryTest {
         val clip = take(IsoClipStore.Status.COMPLETE)
         val page = store.page(clip.id) { null }
         assertNull(page.rows.single().clip)
+        assertFalse(page.rows.single().canExportRaw)
         assertTrue(page.previews.isEmpty())
         assertEquals(clip, store.list().single())
+    }
+
+    @Test fun sharedFailureMarkerIsNotAnExportableSingleFile() {
+        val take = store.reserveShared(1)
+        take.video.writeText("camera bytes")
+        take.audio.writeText("microphone bytes")
+        store.abandonShared(take, discard = false)
+
+        assertEquals(take.id, store.libraryRows().single().id)
+        assertFalse(store.libraryRows().single().canExportRaw)
+        assertEquals(0L, store.needsRepairBytes(take.id))
+        assertThrows(IOException::class.java) {
+            store.exportNeedsRepair(take.id) { throw AssertionError("opened destination for marker") }
+        }
+        assertEquals("camera bytes", take.video.readText())
+        assertEquals("microphone bytes", take.audio.readText())
+    }
+
+    @Test fun nonemptyQuarantineOffersRawExportWithoutPlayback() {
+        val quarantine = IsoClipStore(temp.root, reserveBytes = 0) { _, _ -> false }
+        val take = quarantine.reserve(false, 1)
+        take.file.writeText("repair input")
+        assertNull(quarantine.publish(take.id))
+
+        val row = quarantine.libraryRows().single()
+        assertEquals(take.id, row.id)
+        assertNull(row.clip)
+        assertTrue(row.canExportRaw)
     }
 
     @Test fun unexpectedAudioIsNotPlayableOrExportableEvenIfOtherwiseValid() {

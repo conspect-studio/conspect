@@ -12,8 +12,10 @@
     <string name="iso_library_saved">Saved</string>
     <string name="iso_library_take">Take %1$s</string>
     <string name="iso_library_incomplete">Needs repair</string>
-    <string name="iso_library_reason">This recording did not pass the app\'s check, so it does not play here. Every recorded byte is kept. Export the file as recorded to repair it on a computer.</string>
-    <string name="iso_library_keep">This take stays private until you delete it. Other recordings are unchanged.</string>
+    <string name="iso_library_reason">This take can’t be played here. One file is available to copy as recorded.</string>
+    <string name="iso_library_no_export">This take can’t be played here. No file is available to export. Some recorded data may still be on this device.</string>
+    <string name="iso_library_keep">You can leave this take on this device. Other recordings are unchanged.</string>
+    <string name="iso_library_copy_hint">Choose where to save the copy.</string>
     <string name="iso_library_low">Low space</string>
     <string name="iso_library_low_reason">Recording stopped early. The ending may be missing. Free up space before starting another take.</string>
     <string name="iso_library_interrupted">Interrupted</string>

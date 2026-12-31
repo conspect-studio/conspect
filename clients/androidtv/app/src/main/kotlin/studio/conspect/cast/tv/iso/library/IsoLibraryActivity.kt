@@ -240,12 +240,15 @@ class IsoLibraryActivity : Activity() {
             item(column(14).apply {
                 background = shape(card)
                 item(status(row.outcome, 18), 0)
-                row.outcome.reason?.let { item(text(getString(it)), 8) }
+                val reason = if (row.clip == null && !row.canExportRaw) S.iso_library_no_export else row.outcome.reason
+                reason?.let { item(text(getString(it)), 8) }
             })
             if (preview == null) {
                 item(text(getString(S.iso_library_keep)), 24)
-                // Needs repair: the bytes as recorded can always leave the phone (lead, run 51873903508).
-                if (row.clip == null) item(button(S.iso_library_export_raw) { chooseRawDestination(row) }, 20)
+                if (row.canExportRaw) {
+                    item(button(S.iso_library_export_raw) { chooseRawDestination(row) }, 20)
+                    item(text(getString(S.iso_library_copy_hint)), 8)
+                }
             } else {
                 val surface = PlayerView(context).apply {
                     useController = false

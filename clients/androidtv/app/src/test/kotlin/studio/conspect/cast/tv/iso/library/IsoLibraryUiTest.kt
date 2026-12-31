@@ -147,7 +147,7 @@ class IsoLibraryUiTest {
 
     @Test @Config(qualifiers = "w1280dp-h800dp-land-xhdpi")
     fun tabletQuarantineKeepsSelectionAndHasNoMediaControls() {
-        val row = LibraryRow("bad-take", null)
+        val row = LibraryRow("bad-take", null, canExportRaw = true)
         withPage(LibraryPage(listOf(row), 0, emptyMap())) { _, root ->
             root.tree().single { it.tag == row.id }.performClick()
             assertTrue(root.tree().single { it.tag == row.id }.isSelected)
@@ -161,6 +161,16 @@ class IsoLibraryUiTest {
             assertEquals("Back to list", back.text.toString())
             back.performClick()
             assertEquals(row.id, root.findFocus().tag)
+        }
+    }
+
+    @Test fun repairMarkerWithoutSingleFileDoesNotOfferRawExport() {
+        val row = LibraryRow("repair-marker", null)
+        withPage(LibraryPage(listOf(row), 0, emptyMap())) { host, root ->
+            root.tree().single { it.tag == row.id }.performClick()
+            assertTrue(root.tree().filterIsInstance<TextView>().any { it.text == host.getString(R.string.iso_library_incomplete) })
+            assertFalse(root.tree().filterIsInstance<Button>().any { it.text == host.getString(R.string.iso_library_export_raw) })
+            assertTrue(root.tree().filterIsInstance<TextView>().any { it.text == host.getString(R.string.iso_library_no_export) })
         }
     }
 
