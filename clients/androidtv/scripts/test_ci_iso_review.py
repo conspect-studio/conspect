@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -89,14 +91,19 @@ class ReviewTests(unittest.TestCase):
             return dict(screenshots=shots)
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(iso, 'require_host', return_value='a' * 40), \
-                patch.object(iso, 'collect', side_effect=collect), patch.object(iso.cs, 'write_sums') as sums:
+                patch.object(iso, 'collect', side_effect=collect):
             out = Path(tmp)
             iso.run('iso-review-phone', out)
             evidence = out / 'evidence'
             for name in ('unplayable.png', 'unplayable-200.png'):
                 self.assertEqual((evidence / name).read_bytes(), name.encode())
-            self.assertIn('"font_scale": "2.0"', (evidence / 'provenance.json').read_text())
-            sums.assert_called_once_with(evidence)
+            provenance = json.loads((evidence / 'provenance.json').read_text())
+            self.assertEqual(provenance['head_sha'], 'a' * 40)
+            self.assertEqual({s['file']: s['font_scale'] for s in provenance['screenshots']},
+                             {'unplayable.png': '1.0', 'unplayable-200.png': '2.0'})
+            checksums = (evidence / 'SHA256SUMS').read_text().splitlines()
+            self.assertCountEqual(checksums, [f'{hashlib.sha256((evidence / name).read_bytes()).hexdigest()}  {name}'
+                                              for name in ('unplayable.png', 'unplayable-200.png', 'provenance.json')])
 
     def test_rejects_blank_or_untrusted_screenshot(self):
         with self.assertRaises(es.Fail):
