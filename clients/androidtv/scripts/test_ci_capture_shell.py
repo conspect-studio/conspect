@@ -66,6 +66,24 @@ git() {
                 run = subprocess.run(["bash", "-c", fixture + script], env=env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(run.returncode, 1 if key else 0, run.stdout + run.stderr)
 
+    def test_receiver_dependency_check_rejects_missing_libraries_and_ldd_failure(self):
+        workflow = (ROOT / ".github/workflows/android-tv-capture.yml").read_text()
+        check = workflow.split("          # Name any runtime soname", 1)[1].split("\n", 1)[1]
+        script = textwrap.dedent(check.split("          # Only the receiver process", 1)[0])
+        fixture = 'ldd() { printf "%s\\n" "$LDD_OUTPUT"; return "$LDD_STATUS"; }\n'
+        for output, status, expected in (
+            ("libavcodec.so => /fixture/libavcodec.so", "0", 0),
+            ("libavcodec.so => not found", "0", 1),
+            ("", "2", 1),
+        ):
+            with self.subTest(output=output, status=status):
+                run = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", fixture + script],
+                    env=dict(os.environ, FFMPEG_PREFIX="/fixture", LDD_OUTPUT=output, LDD_STATUS=status),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+
     def test_revision_mismatch_stops_probe_and_failure_retains_log(self):
         workflow = (ROOT / ".github/workflows/android-tv-capture.yml").read_text()
         step = workflow.split("      - name: boot, play and publish\n", 1)[1].split("\n      - ", 1)[0]
