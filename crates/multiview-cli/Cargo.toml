@@ -179,7 +179,7 @@ sha2 = { version = "0.11", default-features = false }
 # to the backend's per-engine hub. Optional, pulled in only by `heartbeat` (the
 # device key it signs with lives there). tokio-tungstenite 0.29 is already in the
 # lock (via axum's `ws`); webpki roots are already allowlisted in deny.toml.
-tokio-tungstenite = { version = "0.29", default-features = false, features = [
+tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "connect",
     "rustls-tls-webpki-roots",
 ], optional = true }
