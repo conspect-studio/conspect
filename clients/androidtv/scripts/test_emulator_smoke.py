@@ -508,6 +508,17 @@ class IdentityAndDeviceTests(unittest.TestCase):
         for call in fake.calls():
             self.assertEqual(call["server"], f"tcp:127.0.0.1:{self.server.port}")
 
+    def test_windows_adb_environment_keeps_system_and_profile_paths_only(self):
+        _, adb = self._adb(good_device_replies())
+        with mock.patch.object(es.sys, "platform", "win32"), mock.patch.dict(os.environ, {
+            "SYSTEMROOT": r"C:\Windows", "USERPROFILE": r"C:\Users\tester",
+            "ADBHOST": "203.0.113.9", "ANDROID_SERIAL": "other",
+        }, clear=True):
+            self.assertEqual(adb.env(), {
+                "SYSTEMROOT": r"C:\Windows", "USERPROFILE": r"C:\Users\tester",
+                "ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{self.server.port}",
+            })
+
     def test_harness_never_passes_kill_or_start_to_adb(self):
         fake, adb = self._adb(good_device_replies())
         es.check_identity(adb, "conspect-tv-test")

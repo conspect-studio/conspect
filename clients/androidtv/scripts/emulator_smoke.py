@@ -261,7 +261,9 @@ class Adb:
         self.protocol = protocol
 
     def env(self) -> dict[str, str]:
-        env = {key: os.environ[key] for key in ADB_ENV_KEYS if key in os.environ}
+        # Windows needs SystemRoot for Winsock and the user's profile for emulator console authentication.
+        keys = ADB_ENV_KEYS + (("SYSTEMROOT", "USERPROFILE") if sys.platform == "win32" else ())
+        env = {key: os.environ[key] for key in keys if key in os.environ}
         env["ADB_SERVER_SOCKET"] = f"tcp:{self.endpoint[0]}:{self.endpoint[1]}"
         return env
 
