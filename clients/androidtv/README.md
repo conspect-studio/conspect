@@ -111,6 +111,11 @@ adb -s emulator-5554 emu kill               # stops that emulator
 adb kill-server                             # only if you started this server and want it stopped
 ```
 
+On macOS, a dedicated ADB server can use `adb -P 15039 nodaemon server` if the `-L` form is rejected.
+Choose an unused port, verify that the new server listens only on loopback, and set
+`ADB_SERVER_SOCKET=tcp:127.0.0.1:15039` for the emulator and every client command in this flow.
+Stop only that dedicated server after the run. Do not expose ADB or emulator console ports to the network.
+
 The harness requires the AVD name you pass with `--avd` to match what the emulator reports on its console
 (`emu avd name`). It requires the serial to be `emulator-<even console port>`.
 
@@ -143,6 +148,13 @@ python3 scripts/emulator_smoke.py pack /path/to/transfer
 python3 scripts/emulator_smoke.py verify /path/to/transfer
 python3 scripts/emulator_smoke.py smoke /path/to/transfer --serial emulator-5554 --avd <your-tv-avd>
 ```
+
+For example, from the container, copy a newly packed directory with
+`scp -o StrictHostKeyChecking=yes -r /path/to/transfer <host>:/path/to/new-parent/`, where the host key is already
+trusted and the parent is a new, private directory on the host. Use the smoke script from the same source revision on
+the host and record that revision and both APK digests. Keep emulator console authentication on the native host:
+transfer the APK pair and checksum manifest, not console credentials. A tunnel to the ADB server alone does not
+authenticate `adb emu avd name` from the container.
 
 ### Reuse a CI build instead of building in the container
 
