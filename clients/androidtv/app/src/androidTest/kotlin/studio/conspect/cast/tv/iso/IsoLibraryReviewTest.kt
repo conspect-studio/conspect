@@ -282,6 +282,8 @@ class IsoLibraryReviewTest {
         check(store.recover().single().status == Status.RECOVERED)
         check(store.list().map { it.status } == cases.mapNotNull { it.status })
         check(store.incompleteIds().sorted() == cases.filter { it.status == null }.map { it.id() })
+        check(store.needsRepairBytes(cases.single { it.name == "unplayable" }.id()) == 32L)
+        check(store.needsRepairBytes(cases.single { it.name == "no-export" }.id()) == 0L)
         return store
     }
 
