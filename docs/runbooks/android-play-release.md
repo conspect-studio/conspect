@@ -65,18 +65,17 @@ has a credential to write the ledger. Before enabling signing or publishing, pro
   repository.
 - The helper checks the checkout before every read and write, commits exactly one row, and accepts a push only
    when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
-- A ledger push retry is not a Play upload retry. If a Play operation has an unknown result and readback does not
-  yet show the intended bundle, stop before retrying with a newly signed bundle. The ledger stores one signed digest
-  per code; a new upload attempt can replace the digest needed to recognize a delayed result. Preserve the original
-  signed artifact and reconcile the Play version code and digest against the authoritative ledger before retrying.
+- A ledger push retry is not a Play upload retry. If Play does not list a bundle for the recorded code, the publisher
+  refuses to upload a differently signed bundle and preserves the ledger digest. If Play later lists the recorded
+  bundle, a retry with the same unsigned build can adopt it without uploading again. Preserve the original signed
+  artifact and reconcile the Play version code and digest against the authoritative ledger before retrying.
   Do not edit the ledger row to force a match. Signing and publishing remain disabled.
 - `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
   It is reserved before any ledger or Play write. A failed evidence write empties the file.
   If Play commits but the final ledger write raises a refusal or OS error, the CLI exits refused and reports
   `play-committed-ledger-unconfirmed` on stdout and in the reserved evidence file if writable. This is not a
   successful publication. A crash or evidence failure can still leave no record. Retain the failed job reference
-  and reconcile both target tracks and the bundle
-  digest in Play with the authoritative ledger before another write.
+  and reconcile both target tracks and the bundle digest in Play with the authoritative ledger before another write.
 - A ledger write that does not verify leaves a `.<package>.<code>.untrusted` marker. Reads of that row are refused.
   The next `check` removes the marker and the unpushed bytes. CLI reads must match the verified commit.
 - A directory cannot prove its own rows: POSIX has no lock or compare-and-swap that stops another writer. Trust is
