@@ -9,6 +9,14 @@ class NotificationModelTest {
     private val base = OffScreenFacts(Sending.SENDING, camera = true, micOn = true, micWanted = true, muted = false,
         inCall = false, iso = true, notSendingS = 0, qualityLowered = false)
 
+    @Test fun aWantedButUnavailableTakeDoesNotAdvertiseRecording() {
+        val waiting = base.copy(isoUnavailable = true)
+        assertEquals(Text.LIVE_TEXT_ISO_UNAVAILABLE, NotificationModel.ongoingText(waiting).second)
+        val alone = waiting.copy(sending = Sending.NOTHING_LIVE)
+        assertEquals(Text.LIVE_TITLE_ISO_UNAVAILABLE to Text.LIVE_TEXT_ISO_UNAVAILABLE, NotificationModel.ongoingText(alone))
+        assertTrue(NotificationModel.applies(OffScreenEvent.ISO_STALLED, alone))
+    }
+
     @Test fun neverSaysSendingWhenNothingIsSent() {
         for (s in listOf(Sending.NOT_SENDING, Sending.NOTHING_LIVE)) for (call in listOf(true, false)) {
             val (title, _) = NotificationModel.ongoing(base.copy(sending = s, inCall = call))

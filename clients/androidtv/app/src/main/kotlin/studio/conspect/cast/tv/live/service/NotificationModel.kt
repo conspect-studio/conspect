@@ -22,6 +22,8 @@ internal data class OffScreenFacts(
     /** Seconds since media last reached the engine, while NOT_SENDING. */
     val notSendingS: Long,
     val qualityLowered: Boolean,
+    /** Keep the Stop ISO action while the recorder opens, stalls or retries. */
+    val isoUnavailable: Boolean = false,
 )
 
 /** Transitions that get their own alert. */
@@ -60,6 +62,8 @@ internal enum class Text(val namesEngine: Boolean = false) {
     LIVE_ALERT_MIC_TAKEN_RECORDING_TEXT,
     LIVE_ALERT_CALL_ENDED_RECORDING_TEXT,
     LIVE_TEXT_RECORDING_ONLY,
+    LIVE_TITLE_ISO_UNAVAILABLE,
+    LIVE_TEXT_ISO_UNAVAILABLE,
     LIVE_TEXT_RECORDING_MIC_IN_CALL,
     LIVE_ALERT_CAMERA_BACK,
     LIVE_ALERT_CAMERA_BACK_TEXT,
@@ -137,12 +141,17 @@ internal object NotificationModel {
                 else -> Text.LIVE_TITLE_MIC_SILENT
             }
             Sending.NOT_SENDING -> Text.LIVE_TITLE_NOT_SENDING
-            Sending.NOTHING_LIVE -> if (f.iso) Text.LIVE_TITLE_RECORDING_ONLY else Text.LIVE_TITLE_STOPPING
+            Sending.NOTHING_LIVE -> when {
+                !f.iso -> Text.LIVE_TITLE_STOPPING
+                f.isoUnavailable -> Text.LIVE_TITLE_ISO_UNAVAILABLE
+                else -> Text.LIVE_TITLE_RECORDING_ONLY
+            }
         }
         val text = when {
             // Live is stopped: mute, call and quality text all speak of a picture being sent.
             f.sending == Sending.NOTHING_LIVE -> when {
                 !f.iso -> Text.LIVE_TEXT_ONLY_STOP_ENDS
+                f.isoUnavailable -> Text.LIVE_TEXT_ISO_UNAVAILABLE
                 f.inCall && f.micWanted -> Text.LIVE_TEXT_RECORDING_MIC_IN_CALL
                 else -> Text.LIVE_TEXT_RECORDING_ONLY
             }
@@ -152,6 +161,7 @@ internal object NotificationModel {
             f.inCall -> Text.LIVE_TEXT_MIC_IN_CALL
             f.micWanted && f.muted -> Text.LIVE_TEXT_MIC_MUTED
             f.qualityLowered -> Text.LIVE_TEXT_QUALITY_LOWERED
+            f.iso && f.isoUnavailable -> Text.LIVE_TEXT_ISO_UNAVAILABLE
             f.iso -> Text.LIVE_TEXT_AND_RECORDING
             else -> Text.LIVE_TEXT_ONLY_STOP_ENDS
         }
@@ -219,7 +229,7 @@ internal object NotificationModel {
 
     /** Sending held for a person: never an end; the recording goes on if there is one. */
     private fun held(title: Text, f: OffScreenFacts) =
-        Line(title, if (f.iso) Text.LIVE_ALERT_HELD_RECORDING_TEXT else Text.LIVE_ALERT_HELD_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        Line(title, if (f.iso && !f.isoUnavailable) Text.LIVE_ALERT_HELD_RECORDING_TEXT else Text.LIVE_ALERT_HELD_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
 
     /** The alert for a person hold. */
     fun personEvent(r: studio.conspect.cast.tv.live.session.PersonReason): OffScreenEvent = when (r) {

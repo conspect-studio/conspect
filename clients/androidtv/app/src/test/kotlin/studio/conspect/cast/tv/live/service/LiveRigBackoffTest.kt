@@ -4,6 +4,8 @@ import android.app.Application
 import android.media.Image
 import android.os.Handler
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -60,11 +62,23 @@ class LiveRigBackoffTest {
     }
 
     @Test fun isoRebuildIsForgivenAfterAHealthyRun() = withRig(iso = true, mic = false) {
+        var alerts = 0
+        rig.onIsoStalled = { alerts++ }
         checkBackoff({
             val take = takes.last()
             checkNotNull(take.onFault).invoke()
             queue.idle()
-        }, { takes.last().takeIf { rig.isoRecording && it.onFault != null && !it.faulted() } })
+        }, { takes.last().takeIf { it.onFault != null && !it.faulted() } })
+        assertEquals(1, alerts)
+        assertFalse(rig.isoRecording)
+        assertNotNull(rig.isoProblem)
+        takes.last().bytes = 1024L
+        advance(1_000)
+        assertTrue(rig.isoRecording)
+        assertNull(rig.isoProblem)
+        checkNotNull(takes.last().onFault).invoke()
+        queue.idle()
+        assertEquals(2, alerts)
     }
 
     /** [part] is the running instance, or null while a rebuild is waiting. */
@@ -163,7 +177,7 @@ class LiveRigBackoffTest {
             set(v) { listener = v }
         fun faulted() = fired
         override val framesDropped = 0L
-        override val bytes = 0L
+        override var bytes = 0L
         override fun frame(image: Image) = Unit
         override fun frameFilled(ns: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit) = Unit
         override fun pcm(block: ShortArray, us: Long) = Unit

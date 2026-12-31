@@ -5,7 +5,7 @@ package studio.conspect.cast.tv.live.service
  * unusable). Fed once a second with the take's size on disk; [STALL_MS] without growth is a stall, reported once,
  * and growth again clears it. Pure, tested.
  */
-internal class IsoGrowth(private val startMs: Long) {
+internal class IsoGrowth(private val startMs: Long, recovering: Boolean = false) {
     companion object {
         const val STALL_MS = 3_000L
         /** Before the first byte: the camera and encoders are still starting (the header comes with the first format). */
@@ -21,7 +21,7 @@ internal class IsoGrowth(private val startMs: Long) {
     private var lastWritten = 0L
     private var grewAtMs = startMs
     private var wroteAtMs = startMs
-    var stalled = false
+    @Volatile var stalled = recovering
         private set
 
     /** Old callers: the file size is the only progress signal. */
@@ -34,12 +34,17 @@ internal class IsoGrowth(private val startMs: Long) {
      * Returns true exactly when a stall starts.
      */
     fun sample(nowMs: Long, bytesOnDisk: Long, written: Long): Boolean {
+        val grew = bytesOnDisk > lastBytes
         if (bytesOnDisk > lastBytes) { lastBytes = bytesOnDisk; grewAtMs = nowMs }
         if (written > lastWritten) { lastWritten = written; wroteAtMs = nowMs }
         val moved = maxOf(grewAtMs, wroteAtMs)
         val limit = if (lastBytes == 0L && lastWritten == 0L) START_MS else STALL_MS
         val now = nowMs - moved >= limit || (lastBytes > 0 && nowMs - grewAtMs >= FLUSH_MS)
-        if (!now) { stalled = false; return false }
+        // A replacement file's header or buffered samples alone do not prove recovery.
+        if (!now) {
+            if (grew && written > 0) stalled = false
+            return false
+        }
         if (!stalled) { stalled = true; return true }
         return false
     }

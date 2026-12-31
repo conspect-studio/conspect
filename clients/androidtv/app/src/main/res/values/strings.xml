@@ -116,6 +116,8 @@
     <string name="live_title_not_sending">Not sending · still trying</string>
     <string name="live_title_mic_silent">Still live · mic silent</string>
     <string name="live_title_recording_only">Recording · live stopped</string>
+    <string name="live_title_iso_unavailable">Live stopped · ISO not ready</string>
+    <string name="live_text_iso_unavailable">ISO not saving · check the recorder</string>
     <string name="live_title_stopping">Stopping</string>
     <string name="live_text_not_sending_for">Nothing has reached the studio for over a minute. Conspect keeps trying.</string>
     <string name="live_text_still_trying">Conspect keeps trying. Nothing to do.</string>
@@ -159,7 +161,7 @@
     <string name="live_alert_open_to_go_live">Check your studio connection before you go live again.</string>
     <string name="live_alert_storage_full">Recording stopped: storage full · live continues</string>
     <string name="live_alert_iso_stalled">Recording is not saving · live continues</string>
-    <string name="live_alert_iso_stalled_text">Nothing new reached storage for 3 seconds. Check the phone\'s free space.</string>
+    <string name="live_alert_iso_stalled_text">Check the recorder and the phone\'s free space.</string>
     <string name="live_alert_storage_full_text">Check the take. Live continues.</string>
     <string name="live_alert_battery_low">Battery low · live continues</string>
     <string name="live_alert_battery_low_text">Live continues until the phone switches off. Plug in to keep going.</string>

@@ -427,7 +427,8 @@ class LiveService : Service() {
         }
         val facts = OffScreenFacts(sending, camera = camera, micOn = mic, micWanted = i.mic,
             muted = controller.muted, inCall = controller.inCall, iso = r?.iso ?: i.iso,
-            notSendingS = offScreen.notSendingS(now), qualityLowered = lastStep != DeviceStep.FULL)
+            notSendingS = offScreen.notSendingS(now), qualityLowered = lastStep != DeviceStep.FULL,
+            isoUnavailable = liveRig?.isoRecording != true)
         val since = System.currentTimeMillis() - (r?.let { now - it.sinceMs } ?: 0)
         return LiveSummary(facts, live, i.destination, controller.confirmingStop, since)
     }

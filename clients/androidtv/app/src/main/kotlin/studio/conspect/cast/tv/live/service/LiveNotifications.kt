@@ -55,6 +55,8 @@ internal object LiveNotifications {
         Text.LIVE_TITLE_NOT_SENDING -> R.string.live_title_not_sending
         Text.LIVE_TITLE_MIC_SILENT -> R.string.live_title_mic_silent
         Text.LIVE_TITLE_RECORDING_ONLY -> R.string.live_title_recording_only
+        Text.LIVE_TITLE_ISO_UNAVAILABLE -> R.string.live_title_iso_unavailable
+        Text.LIVE_TEXT_ISO_UNAVAILABLE -> R.string.live_text_iso_unavailable
         Text.LIVE_TITLE_STOPPING -> R.string.live_title_stopping
         Text.LIVE_TEXT_NOT_SENDING_FOR -> R.string.live_text_not_sending_for
         Text.LIVE_TEXT_STILL_TRYING -> R.string.live_text_still_trying
@@ -144,7 +146,11 @@ internal object LiveNotifications {
     private fun liveVersion(context: Context, s: LiveSummary, public: Boolean): Notification.Builder {
         val (titleKey, textKey) = NotificationModel.ongoingText(s.facts)
         val title = if (s.confirmingStop) context.getString(R.string.live_stop_ask_title) else text(context, titleKey, public, s.destination)
-        val body = if (s.confirmingStop) context.getString(if (s.facts.iso) R.string.live_stop_ask_text_iso else R.string.live_stop_ask_text)
+        val body = if (s.confirmingStop) context.getString(when {
+            !s.facts.iso -> R.string.live_stop_ask_text
+            s.facts.isoUnavailable -> R.string.live_text_iso_unavailable
+            else -> R.string.live_stop_ask_text_iso
+        })
             else text(context, textKey, public, s.destination)
         val b = builder(context, CHANNEL_LIVE)
             .setSmallIcon(R.drawable.ic_cast_inline)

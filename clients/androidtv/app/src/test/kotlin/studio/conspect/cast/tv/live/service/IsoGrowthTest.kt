@@ -7,6 +7,19 @@ import org.junit.Test
 
 /** Lead: iso=true only while bytes on disk grow; 3 s without growth is a problem, said once, cleared by growth. */
 class IsoGrowthTest {
+    @Test fun repeatedReopensCannotEraseAnUnresolvedWriteAlarm() {
+        repeat(12) {
+            val g = IsoGrowth(0, recovering = true)
+            assertTrue(g.stalled)
+            assertFalse(g.sample(1_000, 100, 0)) // header only
+            assertFalse(g.sample(2_000, 100, 5)) // buffered samples only
+            assertTrue(g.stalled)
+            assertFalse(g.sample(3_000, 500, 10))
+            assertFalse(g.stalled)
+            assertTrue(g.sample(6_000, 500, 10)) // a later independent failure alerts again
+        }
+    }
+
     @Test fun growingIsRecordingAndThreeSecondsFlatIsOneStall() {
         val g = IsoGrowth(0)
         assertFalse(g.sample(1_000, 100)); assertFalse(g.sample(2_000, 200))

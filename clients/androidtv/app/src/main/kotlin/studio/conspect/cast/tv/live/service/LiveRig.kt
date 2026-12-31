@@ -143,8 +143,9 @@ internal class LiveRig(
     private var isoOpenFailed: ((String) -> Unit)? = null
     private var isoGeneration: Long? = null
     /** The ISO is recording now (REC on the screen). */
-    val isoRecording: Boolean get() = iso != null && growth?.stalled != true
-    private var growth: IsoGrowth? = null
+    val isoRecording: Boolean get() = iso != null && growth?.stalled == false
+    @Volatile private var growth: IsoGrowth? = null
+    private val writeProblem = "The ISO is not writing to storage"
     /** Called on the rig thread once when the ISO stops growing on disk; the service alerts audibly. */
     @Volatile var onIsoStalled: (() -> Unit)? = null
     @Volatile var onIsoStartFailed: ((String) -> Unit)? = null
@@ -167,10 +168,10 @@ internal class LiveRig(
             return
         }
         if (g.sample(nowMs(), take.fileBytes, take.written)) {
-            isoProblem = "The ISO is not writing to storage"
+            isoProblem = writeProblem
             android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes} written=${take.written} ${take.stats}")
             onIsoStalled?.invoke(); onChanged()
-        } else if (!g.stalled && isoProblem == "The ISO is not writing to storage") { isoProblem = null; onChanged() }
+        } else if (!g.stalled && isoProblem == writeProblem) { isoProblem = null; onChanged() }
         // Every 5 s: the take's counters, for the emulator rounds that have no instrumentation (iso-kill, headroom).
         take.flushPressure() // Only the service watchdog logs; a killed process cannot run normal teardown.
         if (++isoTicks % 5 == 0) android.util.Log.i("LiveRig", "iso stats ${take.stats}")
@@ -601,6 +602,7 @@ internal class LiveRig(
             "switch" -> { (video as? CameraVideoSource)?.labOtherCamera(); stopCamera(); startVideo(); publisher?.rotate(sentRotation) }
             "iso" -> iso?.let { t ->
                 val token = isoLifecycle.restart()
+                h.removeCallbacks(watchIsoRunnable)
                 iso = null; growth = null
                 isoGeneration = null
                 Thread({ t.close(IsoClipStore.Status.INTERRUPTED) }, "rig-iso-close").start()
@@ -758,7 +760,10 @@ internal class LiveRig(
                     val accepted = take?.let { running && isoLifecycle.accepted(generation) } == true
                     if (accepted) {
                         val opened = checkNotNull(take)
-                        iso = opened; isoGeneration = generation; isoProblem = null; growth = IsoGrowth(nowMs()); h.postDelayed(watchIsoRunnable, 1_000)
+                        h.removeCallbacks(watchIsoRunnable)
+                        growth = IsoGrowth(nowMs(), recovering = isoProblem == writeProblem)
+                        iso = opened; isoGeneration = generation
+                        h.postDelayed(watchIsoRunnable, 1_000)
                         isoRestart.started(nowMs())
                         opened.onFault = { h.post { isoFaulted(opened, microphone) } }
                         isoThen?.also { isoThen = null }?.invoke()
@@ -800,8 +805,14 @@ internal class LiveRig(
      */
     private fun isoFaulted(take: IsoTake, microphone: Boolean) {
         if (iso !== take || !running || isoGeneration?.let(isoLifecycle::acceptedCurrent) != true) return
+        h.removeCallbacks(watchIsoRunnable)
         iso = null; growth = null
         isoGeneration = null
+        // A fault can beat every watchdog tick. Alert once across retries, until a replacement writes to disk.
+        if (isoProblem != writeProblem) {
+            isoProblem = writeProblem
+            onIsoStalled?.invoke()
+        }
         android.util.Log.w("LiveRig", "iso take faulted; opening a new take")
         Thread({ take.close(IsoClipStore.Status.INTERRUPTED) }, "rig-iso-close").start()
         val generation = isoLifecycle.restart()
