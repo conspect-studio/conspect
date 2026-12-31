@@ -24,7 +24,8 @@ import kotlin.random.Random
  * emulator round checks the device's own file with inspect_iso).
  */
 class FragmentedIsoWriterTest {
-    private fun tool(name: String) = listOf("/usr/bin/$name", "/usr/local/bin/$name").map(::File).firstOrNull { it.canExecute() }
+    private fun tool(name: String) = listOf("/usr/bin/$name", "/usr/local/bin/$name", "/opt/homebrew/bin/$name")
+        .map(::File).firstOrNull { it.canExecute() }
     private val ffmpeg = tool("ffmpeg")
     private val ffprobe = tool("ffprobe")
 
