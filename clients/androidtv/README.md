@@ -271,6 +271,19 @@ oversize and checksum refusals), private staging, endpoint validation, the no-se
 serial and AVD identity, boot, feature and API checks, the launch resolve and start path, and instrumentation pass and fail
 parsing.
 
+## MoQ qualification evidence
+
+Wait for the approved probe and receiver revisions before requesting a run. Record the workflow run, attempt, job,
+and PR head. Use the successful job's `android-moq-probe-<sha>` artifact, not the separately uploaded diagnostic logs.
+
+- In `source-revisions.txt`, verify the Android, probe and receiver commits, the refill patch path and SHA-256, and
+  the requested outage duration (120 seconds by default; 600 only with `android-moq-long-offline`).
+- In `provenance.json`, verify the same Android head. Record the APK and binary digests and verify the offline and
+  online command results. Review the playback, publish and decode results; file presence alone is not a pass.
+- Keep the evidence tied to this run. Do not substitute an ordinary CI APK or a log from a different attempt.
+
+This uses synthetic media on the API 36 x86-64 emulator. It does not qualify physical devices, accounts, or production.
+
 ## Unified client shell (#850, foundation slice)
 
 `studio.conspect.cast.tv.link`: a pure `LinkMachine` (unlinked → pending → linked; exact-rights review gate, TV/phone
