@@ -64,9 +64,8 @@ class FakePlay:
         merged = {**self.bundles, **self.edits[edit]["uploads"]}
         return [{"versionCode": c, "sha256": s} for c, s in merged.items()]
 
-    def bundles_upload(self, edit, aab):
+    def bundles_upload(self, edit, data):
         self.calls.append("upload")
-        data = aab.read_bytes()
         code = int(data.split(b"code=")[1].split(b"\n")[0])
         resp = {"versionCode": code, "sha256": hashlib.sha256(data).hexdigest()}
         if self.upload_override:
@@ -275,6 +274,20 @@ class Publish(Base):
         # A disposable edit reads halted status (only visible in edits.tracks); it is deleted, never committed.
         self.assertEqual(play.calls.count("edit_insert"), play.calls.count("edit_delete"))
         self.assertEqual(play.calls.count("edit_insert"), 0)  # committed ledger + converged summary: edit-free
+
+    def test_bundle_changed_before_upload_is_refused_without_ledger_intent(self):
+        play = self.boot_play()
+        original = play.bundles_list
+
+        def list_and_change(edit):
+            self.aab.write_bytes(self.aab.read_bytes() + b"changed")
+            return original(edit)
+
+        play.bundles_list = list_and_change
+        with self.assertRaisesRegex(pr.Refused, "signed bundle changed"):
+            pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(play.writes(), [])
+        self.assertIsNone(self.ledger.get(PKG, self.code))
 
     def test_adopts_existing_bundle_without_reupload(self):
         play = self.boot_play()

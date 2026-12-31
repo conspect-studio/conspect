@@ -383,7 +383,7 @@ class PlayApi(Protocol):
     def edit_insert(self) -> str: ...
     def edit_delete(self, edit: str) -> None: ...
     def bundles_list(self, edit: str) -> list[dict[str, Any]]: ...
-    def bundles_upload(self, edit: str, aab: Path) -> dict[str, Any]: ...
+    def bundles_upload(self, edit: str, data: bytes) -> dict[str, Any]: ...
     def tracks_list(self, edit: str) -> list[dict[str, Any]]: ...
     def track_update(self, edit: str, track: str, body: dict[str, Any]) -> dict[str, Any]: ...
     def edit_validate(self, edit: str) -> None: ...
@@ -428,9 +428,9 @@ class HttpPlayApi:
     def bundles_list(self, edit: str) -> list[dict[str, Any]]:
         return self._call("GET", f"{self._app()}/edits/{edit}/bundles").get("bundles", [])
 
-    def bundles_upload(self, edit: str, aab: Path) -> dict[str, Any]:
+    def bundles_upload(self, edit: str, data: bytes) -> dict[str, Any]:
         url = f"{self.UPLOAD}/{urllib.parse.quote(self.package)}/edits/{edit}/bundles?uploadType=media"
-        return self._call("POST", url, data=aab.read_bytes(), ctype="application/octet-stream", timeout=900)
+        return self._call("POST", url, data=data, ctype="application/octet-stream", timeout=900)
 
     def tracks_list(self, edit: str) -> list[dict[str, Any]]:
         return self._call("GET", f"{self._app()}/edits/{edit}/tracks").get("tracks", [])
@@ -703,6 +703,9 @@ def publish(
         else:
             if bundles and max(bundles) >= code:
                 raise Refused(f"{code} does not exceed Play's highest uploaded code {max(bundles)}")
+            data = aab.read_bytes()
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise Refused("signed bundle changed before upload")
             # Durable intent BEFORE the upload: if the runner dies after Play stores the bundle, a retry (which
             # re-signs, so has a new signed digest) still recognises this digest through the ledger.
             ledger.put(
@@ -719,7 +722,7 @@ def publish(
                     "verified": False,
                 }
             )
-            uploaded = api.bundles_upload(edit, aab)
+            uploaded = api.bundles_upload(edit, data)
             writes.append("upload")
             if int(uploaded.get("versionCode", -1)) != code or uploaded.get("sha256", "").lower() != digest:
                 raise Refused(f"upload returned {uploaded.get('versionCode')}/{uploaded.get('sha256')}, expected {code}/{digest}")
