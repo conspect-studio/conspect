@@ -165,6 +165,24 @@ and `conspect-cast-tv-debug-androidTest.apk` from that same job into an empty tr
 `SHA256SUMS` there, without the code fences. Do not regenerate checksums from the downloads. Run `verify` and
 `smoke` as above; reject a mismatch or missing summary. Record both digests with the local result.
 
+### Check the debug pair before device qualification
+
+`verify` checks file names and hashes, not APK signatures. From the private transfer directory, with JDK 17 and the
+native Android Build Tools on the host, check both files before installation:
+
+```bash
+set -eu
+tools="${ANDROID_HOME:?}/build-tools/36.0.0"
+for apk in app-debug.apk app-debug-androidTest.apk; do
+  "$tools/zipalign" -c -P 16 4 "$apk"
+  "$tools/apksigner" verify --print-certs "$apk"
+done
+```
+
+Stop if either check fails or the signer certificate SHA-256 digests differ. A matching debug signer does not
+authenticate the build source. Keep the original trusted manifest and exact build revision. ZIP alignment alone
+does not prove native ELF segment alignment or operation on a 16 KiB page-size device.
+
 ### What `smoke` checks
 
 1. The local `adb version` (no server, no host request) gives the client protocol: `1.0.41` maps to `0029`. The operator's
