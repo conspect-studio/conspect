@@ -147,6 +147,7 @@ jobs:
           restore-keys: gradle-androidtv-deps-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: script tests
         run: |
+          python3 -m unittest discover -s scripts -p 'test_ci_capture.py' -k PngStatsTests -v
           python3 -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -v
           python3 -m unittest discover -s scripts -p 'test_ci_iso_phone.py' -v
           python3 -m unittest discover -s scripts -p 'test_ci_iso_review.py' -v
