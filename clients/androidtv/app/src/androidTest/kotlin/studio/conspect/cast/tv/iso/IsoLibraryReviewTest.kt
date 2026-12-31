@@ -99,7 +99,7 @@ class IsoLibraryReviewTest {
                     views.visible(case.title()) && views.visible(label) && (reason == null || views.visible(reason)) &&
                         views.has(export) == playable && views.has(app.getString(S.iso_library_silent)) == playable &&
                         (if (playable || case.reason == S.iso_library_no_export) !views.has(rawExport) else views.filterIsInstance<Button>()
-                            .singleOrNull { it.text.toString() == rawExport }?.let { it.isShown && it.isEnabled && it.isClickable } == true) &&
+                            .singleOrNull { it.text.toString() == rawExport }?.let { it.fullyVisible() && it.isEnabled && it.isClickable } == true) &&
                         views.filterIsInstance<Button>().any { it.text.startsWith(app.getString(S.iso_library_play)) } == playable &&
                         (playable || views.has(app.getString(S.iso_library_keep)))
                 }
