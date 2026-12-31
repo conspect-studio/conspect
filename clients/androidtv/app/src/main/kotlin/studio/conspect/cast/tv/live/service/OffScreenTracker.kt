@@ -28,11 +28,14 @@ internal class OffScreenTracker {
     /** The longest time not sending while away, once it is worth a note; read and cleared when the app comes back. */
     fun takeAwayNoteMs(): Long? = awayGapMs.takeIf { it >= AWAY_NOTE_MIN_MS }.also { awayGapMs = 0 }
 
-    fun visibility(onScreen: Boolean, running: Boolean): List<OffScreenEvent> {
+    fun visibility(onScreen: Boolean, live: Boolean): List<OffScreenEvent> {
         val was = visible
         visible = onScreen
-        return if (was && !onScreen && running) listOf(OffScreenEvent.LEFT_WHILE_LIVE) else emptyList()
+        return if (was && shouldAlertLeft(live)) listOf(OffScreenEvent.LEFT_WHILE_LIVE) else emptyList()
     }
+
+    /** Stop live can occur during the delay even though the service continues to record ISO. */
+    fun shouldAlertLeft(live: Boolean): Boolean = !visible && live
 
     /**
      * [sending] = the engine confirms media now; [lowered] = the device governor stepped quality down; [live] false =

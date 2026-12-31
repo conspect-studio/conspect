@@ -432,7 +432,7 @@ class LiveService : Service() {
     /** An activity showing the broadcast came on screen or left it (binding alone is not "on screen"). */
     internal fun screenVisible(on: Boolean) {
         visibleScreens = maxOf(0, visibleScreens + if (on) 1 else -1)
-        val events = offScreen.visibility(visibleScreens > 0, controller.mode is LiveMode.Running)
+        val events = offScreen.visibility(visibleScreens > 0, (controller.mode as? LiveMode.Running)?.live == true)
         main.removeCallbacks(leftAlert)
         if (visibleScreens > 0) {
             // Back on screen: an away alert is stale; withdraw it (lead, run 51873903508: it covered the live screen).
@@ -445,7 +445,9 @@ class LiveService : Service() {
     }
 
     private val leftAlert = Runnable {
-        if (visibleScreens == 0 && !appOnScreen()) post(listOf(OffScreenEvent.LEFT_WHILE_LIVE))
+        if (visibleScreens == 0 && offScreen.shouldAlertLeft((controller.mode as? LiveMode.Running)?.live == true) && !appOnScreen()) {
+            post(listOf(OffScreenEvent.LEFT_WHILE_LIVE))
+        }
     }
 
     /** Another of the app's own screens (the library, sign-in) is not "left the app". */

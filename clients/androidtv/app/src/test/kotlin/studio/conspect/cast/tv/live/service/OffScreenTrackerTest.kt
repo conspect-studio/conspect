@@ -6,10 +6,25 @@ import org.junit.Test
 class OffScreenTrackerTest {
     @Test fun leavingWhileLiveAlertsOnceWithAHaptic() {
         val t = OffScreenTracker()
-        assertEquals(listOf(OffScreenEvent.LEFT_WHILE_LIVE), t.visibility(onScreen = false, running = true))
-        assertEquals(emptyList<OffScreenEvent>(), t.visibility(onScreen = false, running = true))
-        t.visibility(onScreen = true, running = true)
-        assertEquals(emptyList<OffScreenEvent>(), OffScreenTracker().visibility(onScreen = false, running = false))
+        assertEquals(listOf(OffScreenEvent.LEFT_WHILE_LIVE), t.visibility(onScreen = false, live = true))
+        assertEquals(emptyList<OffScreenEvent>(), t.visibility(onScreen = false, live = true))
+        t.visibility(onScreen = true, live = true)
+        assertEquals(emptyList<OffScreenEvent>(), OffScreenTracker().visibility(onScreen = false, live = false))
+    }
+
+    @Test fun leavingWithOnlyIsoRunningDoesNotClaimWeAreBroadcasting() {
+        val t = OffScreenTracker()
+        assertTrue(t.visibility(onScreen = false, live = false).isEmpty())
+        assertFalse(t.shouldAlertLeft(live = false))
+    }
+
+    @Test fun stopDuringLeftAlertDelaySuppressesTheBroadcastClaim() {
+        val t = OffScreenTracker()
+        assertEquals(listOf(OffScreenEvent.LEFT_WHILE_LIVE), t.visibility(onScreen = false, live = true))
+        assertTrue(t.shouldAlertLeft(live = true))
+        assertFalse(t.shouldAlertLeft(live = false))
+        t.visibility(onScreen = true, live = true)
+        assertFalse(t.shouldAlertLeft(live = true))
     }
 
     @Test fun aBlipNeverAlertsALossAlertsAfterGraceAndRestoreFollowsIt() {
