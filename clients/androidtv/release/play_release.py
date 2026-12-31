@@ -649,7 +649,7 @@ def publish(
         # Identical re-run of a committed release: edit-free (ADR-0115: "exit without an edit"). `verify=True`
         # instead reads halt status, notes and Play's digest through a disposable edit. The summary cannot show a halt (halted releases
         # report PUBLISHED), but a halt only matters when writing, and this path writes nothing.
-        return Outcome("noop", [], {"package": pkg, "versionCode": code, "playSha256": row["sha256"], "localSha256": digest,
+        return Outcome("noop", [], {"package": pkg, "versionCode": code, "playSha256": row["sha256"], "digestSource": "committed-ledger", "localSha256": digest,
                                     "tracks": list(manifest.tracks), "verification": "edit-free summary + committed ledger"})
 
     if converged(manifest, remote):

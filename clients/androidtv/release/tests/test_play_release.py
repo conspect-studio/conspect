@@ -648,6 +648,11 @@ class Publish(Base):
         play = self.boot_play()
         pr.publish(self.manifest, self.aab, self.ledger, play)
         play.bundles[self.code] = "9" * 64
+        play.calls.clear()
+        summary = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(summary.evidence["digestSource"], "committed-ledger")
+        self.assertEqual(summary.evidence["playSha256"], self.digest)
+        self.assertNotIn("edit_insert", play.calls)
         with self.assertRaises(pr.Refused):
             pr.publish(self.manifest, self.aab, self.ledger, play, verify=True)
 
