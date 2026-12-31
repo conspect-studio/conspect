@@ -277,6 +277,22 @@ oversize and checksum refusals), private staging, endpoint validation, the no-se
 serial and AVD identity, boot, feature and API checks, the launch resolve and start path, and instrumentation pass and fail
 parsing.
 
+## ISO library panel evidence
+
+Use `iso-review-phone` and `iso-review-tablet` on the candidate ref. Pass its exact head as `sha`. For each form,
+record the successful run, attempt, job, and `android-shell-<form>-<sha>` artifact name. Do not use the logs artifact.
+
+From each downloaded evidence directory, run `sha256sum --check --strict SHA256SUMS` (GNU coreutils). Do not
+regenerate the manifest. Check that `provenance.json` names the expected SHA, run, form, device profile and image.
+Compare its `debug_sha256` and `test_sha256` with the intended APK pair and across both forms. If they differ, do
+not combine the captures as one qualification set. A checksum pass checks the downloaded bytes against the manifest;
+it does not independently identify the build that produced the APKs.
+
+Use the checksum-verified PNGs for the panel. Confirm that the provenance lists the full review suite at `1.0` and
+the four repair states at `2.0` (`unplayable`, `no-export`, `repair-delete-confirm`, `repair-delete-cancel`) for
+each form. Record each reviewer's model, score, and the screenshot hashes reviewed. This synthetic UI capture does
+not replace the device tests for real recording or export.
+
 ## MoQ qualification evidence
 
 Wait for the approved probe and receiver revisions before requesting a run. Record the workflow run, attempt, job,
