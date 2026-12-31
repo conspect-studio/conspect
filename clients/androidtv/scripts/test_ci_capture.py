@@ -36,6 +36,12 @@ WHITE = bytes([255, 255, 255, 255])
 
 
 class PngStatsTests(unittest.TestCase):
+    def test_pixel_coordinates_and_channels_survive_up_filter(self):
+        top = bytes([255, 0, 0, 255, 0, 255, 0, 255])
+        bottom = bytes([0, 0, 255, 255, 255, 255, 0, 128])
+        delta = bytes((b - a) % 256 for a, b in zip(top, bottom))
+        self.assertEqual(cc.png_pixels(png(2, [(0, top), (2, delta)])), (2, 2, 4, [top, bottom]))
+
     def test_counts_lit_pixels_and_ignores_alpha(self):
         self.assertEqual(cc.png_stats(png(2, [(0, BLACK + WHITE), (0, BLACK + BLACK)])), (2, 2, 1))
 
