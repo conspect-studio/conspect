@@ -52,6 +52,15 @@ internal enum class Cue { NONE, HAPTIC, SOUND_AND_HAPTIC }
 internal enum class Text(val namesEngine: Boolean = false) {
     LIVE_ALERT_BATTERY_LOW,
     LIVE_ALERT_BATTERY_LOW_TEXT,
+    LIVE_ALERT_BATTERY_LOW_RECORDING,
+    LIVE_ALERT_BATTERY_LOW_RECORDING_TEXT,
+    LIVE_ALERT_ISO_STALLED_RECORDING,
+    LIVE_ALERT_STORAGE_FULL_RECORDING,
+    LIVE_ALERT_STORAGE_FULL_RECORDING_TEXT,
+    LIVE_ALERT_MIC_TAKEN_RECORDING_TEXT,
+    LIVE_ALERT_CALL_ENDED_RECORDING_TEXT,
+    LIVE_TEXT_RECORDING_ONLY,
+    LIVE_TEXT_RECORDING_MIC_IN_CALL,
     LIVE_ALERT_CAMERA_BACK,
     LIVE_ALERT_CAMERA_BACK_TEXT,
     LIVE_ALERT_ISO_STALLED,
@@ -131,6 +140,12 @@ internal object NotificationModel {
             Sending.NOTHING_LIVE -> if (f.iso) Text.LIVE_TITLE_RECORDING_ONLY else Text.LIVE_TITLE_STOPPING
         }
         val text = when {
+            // Live is stopped: mute, call and quality text all speak of a picture being sent.
+            f.sending == Sending.NOTHING_LIVE -> when {
+                !f.iso -> Text.LIVE_TEXT_ONLY_STOP_ENDS
+                f.inCall && f.micWanted -> Text.LIVE_TEXT_RECORDING_MIC_IN_CALL
+                else -> Text.LIVE_TEXT_RECORDING_ONLY
+            }
             f.sending == Sending.NOT_SENDING && f.notSendingS >= 60 -> Text.LIVE_TEXT_NOT_SENDING_FOR
             f.sending == Sending.NOT_SENDING -> Text.LIVE_TEXT_STILL_TRYING
             title == Text.LIVE_TITLE_MIC_SILENT -> Text.LIVE_TEXT_MIC_SILENT
@@ -143,7 +158,33 @@ internal object NotificationModel {
         return title to text
     }
 
-    fun alert(e: OffScreenEvent, f: OffScreenFacts): Line = when (e) {
+    /**
+     * Whether [e] may be posted. Once live is stopped only what concerns the recording is said: its own faults, the
+     * battery, and a call silencing a wanted mic. Quality steps change the live encoder only.
+     */
+    fun applies(e: OffScreenEvent, f: OffScreenFacts): Boolean = f.sending != Sending.NOTHING_LIVE || when (e) {
+        OffScreenEvent.ISO_STALLED, OffScreenEvent.STORAGE_FULL, OffScreenEvent.BATTERY_LOW -> f.iso
+        OffScreenEvent.MIC_TAKEN, OffScreenEvent.MIC_BACK -> f.iso && f.micWanted
+        else -> false
+    }
+
+    fun alert(e: OffScreenEvent, f: OffScreenFacts): Line =
+        if (f.sending == Sending.NOTHING_LIVE) recordingAlert(e, liveAlert(e, f)) else liveAlert(e, f)
+
+    /** The same alert (priority and cue) in words that claim nothing about live. */
+    private fun recordingAlert(e: OffScreenEvent, line: Line): Line = when (e) {
+        OffScreenEvent.BATTERY_LOW -> line.copy(titleText = Text.LIVE_ALERT_BATTERY_LOW_RECORDING,
+            bodyText = Text.LIVE_ALERT_BATTERY_LOW_RECORDING_TEXT)
+        OffScreenEvent.ISO_STALLED -> line.copy(titleText = Text.LIVE_ALERT_ISO_STALLED_RECORDING)
+        OffScreenEvent.STORAGE_FULL -> line.copy(titleText = Text.LIVE_ALERT_STORAGE_FULL_RECORDING,
+            bodyText = Text.LIVE_ALERT_STORAGE_FULL_RECORDING_TEXT)
+        OffScreenEvent.MIC_TAKEN -> line.copy(bodyText = Text.LIVE_ALERT_MIC_TAKEN_RECORDING_TEXT)
+        OffScreenEvent.MIC_BACK -> line.copy(titleText = Text.LIVE_ALERT_CALL_ENDED,
+            bodyText = Text.LIVE_ALERT_CALL_ENDED_RECORDING_TEXT)
+        else -> line // never posted: [applies]
+    }
+
+    private fun liveAlert(e: OffScreenEvent, f: OffScreenFacts): Line = when (e) {
         OffScreenEvent.LEFT_WHILE_LIVE -> Line(ongoingText(f).first, Text.LIVE_ALERT_LEFT_TEXT, Priority.DEFAULT, Cue.HAPTIC)
         OffScreenEvent.NOT_SENDING -> Line(Text.LIVE_TITLE_NOT_SENDING, Text.LIVE_TEXT_STILL_TRYING, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.RESTORED -> if (!f.camera && !f.micOn)

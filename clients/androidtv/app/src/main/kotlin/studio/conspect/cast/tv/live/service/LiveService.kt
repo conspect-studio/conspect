@@ -180,7 +180,10 @@ class LiveService : Service() {
     @Volatile private var lastFacts: DeviceFacts? = null
 
     /** The battery line the live screen shows (15, 10, 5 % unplugged), or null. */
-    internal val batteryWarning: String? get() = battery.showing?.let(BatteryWarning::screenText)
+    internal val batteryWarning: String? get() = battery.showing?.let { percent ->
+        val running = controller.mode as? LiveMode.Running ?: return@let null
+        if (running.live) BatteryWarning.screenText(percent) else "Battery $percent % · plug in to keep recording"
+    }
 
     /**
      * Android is switching the phone off (lead, #1070): the only end besides the user's stop. Live and the ISO stop
@@ -198,8 +201,8 @@ class LiveService : Service() {
         }
     }
     private var shutdownRegistered = false
-    /** The away alert on screen is the battery one (withdrawn when charging starts). */
-    private var lastBatteryAlert = false
+    /** The alert last posted under [LiveNotifications.ID_EVENT]: battery is withdrawn on charge, live ones on Stop live. */
+    private var lastEvent: OffScreenEvent? = null
     private var lastRefused: studio.conspect.cast.tv.live.session.RefusedPart? = null
     private var lastPerson: studio.conspect.cast.tv.live.session.PersonReason? = null
     private var lastOtherDevice = false
@@ -460,21 +463,35 @@ class LiveService : Service() {
     /** "Not sending for 4 min while you were away": read once by the screen that comes back. */
     internal fun takeAwayNoteMs(): Long? = offScreen.takeAwayNoteMs()
 
-    private fun post(events: List<OffScreenEvent>) {
+    /** [quiet]: rewording an alert already on screen, without a second cue. */
+    private fun post(events: List<OffScreenEvent>, quiet: Boolean = false) {
         val r = controller.mode as? LiveMode.Running ?: return
         val nm = getSystemService(NotificationManager::class.java) ?: return
         for (e in events) {
+            val s = summary(r.intent)
+            if (!NotificationModel.applies(e, s.facts)) continue
             // An alert can never take the broadcast down (run 51904479070: a missing string killed the process).
             // On any failure: log the class only, and post the plain "still live" alert instead.
-            val n = try { LiveNotifications.event(this, e, summary(r.intent)) } catch (t: Throwable) {
+            val n = try { LiveNotifications.event(this, e, s, quiet) } catch (t: Throwable) {
                 if (t is VirtualMachineError) throw t
                 android.util.Log.w("LiveFault", "alert ${e.name} failed: ${t.javaClass.simpleName}")
-                runCatching { LiveNotifications.fallbackEvent(this) }.getOrNull()
+                runCatching { LiveNotifications.fallbackEvent(this, s.live) }.getOrNull()
             } ?: continue
-            lastBatteryAlert = e == OffScreenEvent.BATTERY_LOW
+            lastEvent = e
             runCatching { nm.notify(LiveNotifications.ID_EVENT, n) }
                 .onFailure { android.util.Log.w("LiveFault", "alert ${e.name} not posted: ${it.javaClass.simpleName}") }
         }
+    }
+
+    /** Stop live: an alert posted while live is withdrawn, or reworded if it still concerns the recording. */
+    private fun retireLiveAlert() {
+        val e = lastEvent ?: return
+        lastEvent = null
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val shown = nm.activeNotifications.any { it.id == LiveNotifications.ID_EVENT }
+        val r = controller.mode as? LiveMode.Running
+        if (shown && r != null && NotificationModel.applies(e, summary(r.intent).facts)) post(listOf(e), quiet = true)
+        else nm.cancel(LiveNotifications.ID_EVENT)
     }
 
     private fun apply(effects: List<LiveEffect>) {
@@ -510,12 +527,13 @@ class LiveService : Service() {
                 rig?.micLive(controller.micSending)
                 rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor(); watchShutdown(true)
             }
-            LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork() }
+            LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork(); retireLiveAlert() }
             LiveEffect.StopIso -> rig?.stopIso()
             is LiveEffect.IsoFailure -> {
                 android.util.Log.w("LiveService", "ISO failed to start: ${fx.reason}")
                 if (!fx.terminal && controller.mode is LiveMode.Running) {
                     notifyLive()
+                    lastEvent = null
                     getSystemService(NotificationManager::class.java)?.notify(
                         LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, fx.reason))
                 } else if (fx.terminal) terminalIsoFailure = fx.reason
@@ -556,6 +574,7 @@ class LiveService : Service() {
                 if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
                 terminalIsoFailure?.also { reason ->
                     terminalIsoFailure = null
+                    lastEvent = null
                     getSystemService(NotificationManager::class.java)?.notify(
                         LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, reason))
                 }
@@ -617,7 +636,7 @@ class LiveService : Service() {
             // On screen the banner says it; away, the alert does.
             battery.update(facts.batteryPercent, facts.charging)?.let { if (visibleScreens == 0) post(listOf(OffScreenEvent.BATTERY_LOW)) }
             if (facts.charging) getSystemService(NotificationManager::class.java)?.let { nm ->
-                if (lastBatteryAlert) { nm.cancel(LiveNotifications.ID_EVENT); lastBatteryAlert = false }
+                if (lastEvent == OffScreenEvent.BATTERY_LOW) { nm.cancel(LiveNotifications.ID_EVENT); lastEvent = null }
             }
             val level = facts.batteryPercent to facts.charging
             if (level != storedBattery && (facts.batteryPercent <= BatteryWarning.LEVELS.first() || storedBattery.first <= BatteryWarning.LEVELS.first())) {

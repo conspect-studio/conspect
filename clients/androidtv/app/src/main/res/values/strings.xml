@@ -166,6 +166,16 @@
     <string name="live_alert_refused_text">The rest of the broadcast continues. Open the app for the reason.</string>
     <string name="live_alert_quality_lowered">Sending at lower quality</string>
     <string name="live_alert_quality_lowered_text">The phone is warm. Quality steps back up by itself.</string>
+    <string name="live_alert_battery_low_recording">Battery low · still recording</string>
+    <string name="live_alert_battery_low_recording_text">Recording continues until the phone switches off. Plug in to keep going.</string>
+    <string name="live_alert_iso_stalled_recording">Recording is not saving</string>
+    <string name="live_alert_storage_full_recording">Recording stopped: storage full</string>
+    <string name="live_alert_storage_full_recording_text">The take was saved. Live was already stopped.</string>
+    <string name="live_alert_mic_taken_recording_text">The recording gets silence during the call.</string>
+    <string name="live_alert_call_ended_recording_text">The recording has mic sound again.</string>
+    <string name="live_text_recording_only">Recording to this phone</string>
+    <string name="live_text_recording_mic_in_call">Mic in call · the recording gets silence</string>
+    <string name="live_keeps_recording">Conspect keeps recording. Open the app to check.</string>
     <string name="live_stop_iso">Stop recording</string>
     <string name="live_stop_ask_title">Stop live now?</string>
     <string name="live_stop_ask_text_iso">Recording continues.</string>

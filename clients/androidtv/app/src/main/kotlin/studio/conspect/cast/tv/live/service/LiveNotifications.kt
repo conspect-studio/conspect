@@ -75,6 +75,15 @@ internal object LiveNotifications {
         Text.LIVE_ALERT_PICTURE_STILL_SENT -> R.string.live_alert_picture_still_sent
         Text.LIVE_ALERT_MIC_BACK -> R.string.live_alert_mic_back
         Text.LIVE_ALERT_MIC_BACK_TEXT -> R.string.live_alert_mic_back_text
+        Text.LIVE_ALERT_BATTERY_LOW_RECORDING -> R.string.live_alert_battery_low_recording
+        Text.LIVE_ALERT_BATTERY_LOW_RECORDING_TEXT -> R.string.live_alert_battery_low_recording_text
+        Text.LIVE_ALERT_ISO_STALLED_RECORDING -> R.string.live_alert_iso_stalled_recording
+        Text.LIVE_ALERT_STORAGE_FULL_RECORDING -> R.string.live_alert_storage_full_recording
+        Text.LIVE_ALERT_STORAGE_FULL_RECORDING_TEXT -> R.string.live_alert_storage_full_recording_text
+        Text.LIVE_ALERT_MIC_TAKEN_RECORDING_TEXT -> R.string.live_alert_mic_taken_recording_text
+        Text.LIVE_ALERT_CALL_ENDED_RECORDING_TEXT -> R.string.live_alert_call_ended_recording_text
+        Text.LIVE_TEXT_RECORDING_ONLY -> R.string.live_text_recording_only
+        Text.LIVE_TEXT_RECORDING_MIC_IN_CALL -> R.string.live_text_recording_mic_in_call
         Text.LIVE_ALERT_CAMERA_BACK -> R.string.live_alert_camera_back
         Text.LIVE_ALERT_CAMERA_BACK_TEXT -> R.string.live_alert_camera_back_text
         Text.LIVE_ALERT_OPEN_TO_GO_LIVE -> R.string.live_alert_open_to_go_live
@@ -163,7 +172,7 @@ internal object LiveNotifications {
     }
 
     /** A transition while away (board r4-28): its own priority and cue; the public version names nothing. */
-    fun event(context: Context, e: OffScreenEvent, s: LiveSummary): Notification {
+    fun event(context: Context, e: OffScreenEvent, s: LiveSummary, quiet: Boolean = false): Notification {
         val line = NotificationModel.alert(e, s.facts)
         fun version(public: Boolean): Notification.Builder {
             // The channel carries the cue on Android 8+: sound + haptic, haptic only, or nothing.
@@ -172,7 +181,7 @@ internal object LiveNotifications {
             val b = builder(context, channel).setSmallIcon(R.drawable.ic_cast_inline)
                 .setContentTitle(text(context, line.titleText, public, s.destination)).setContentText(body)
                 .setStyle(Notification.BigTextStyle().bigText(body))
-                .setContentIntent(open(context, resume = false)).setAutoCancel(true)
+                .setContentIntent(open(context, resume = false)).setAutoCancel(true).setOnlyAlertOnce(quiet)
                 .setVisibility(if (public) Notification.VISIBILITY_PUBLIC else Notification.VISIBILITY_PRIVATE)
                 .setCategory(if (line.priority == Priority.HIGH) Notification.CATEGORY_STATUS else Notification.CATEGORY_SERVICE)
             if (Build.VERSION.SDK_INT >= 26) b.setTimeoutAfter(if (line.priority == Priority.HIGH) 60_000 else 10_000)
@@ -187,9 +196,10 @@ internal object LiveNotifications {
         return version(false).setPublicVersion(version(true).build()).build()
     }
 
-    /** The alert posted when building [event] failed: the generic "still live, open the app" line, no names. */
-    fun fallbackEvent(context: Context): Notification = builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
-        .setContentTitle(context.getString(R.string.app_name)).setContentText(context.getString(R.string.live_keeps_broadcasting))
+    /** The alert posted when building [event] failed: the generic "still live" (or recording) line, no names. */
+    fun fallbackEvent(context: Context, live: Boolean = true): Notification = builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
+        .setContentTitle(context.getString(R.string.app_name))
+        .setContentText(context.getString(if (live) R.string.live_keeps_broadcasting else R.string.live_keeps_recording))
         .setContentIntent(open(context, resume = false)).setAutoCancel(true)
         .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_STATUS).build()
 

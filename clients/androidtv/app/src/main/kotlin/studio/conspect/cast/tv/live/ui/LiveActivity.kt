@@ -954,10 +954,11 @@ class LiveActivity : Activity() {
     /** Assistive technology cannot hold: it gets a plain confirm, with Keep sending as the default. */
     private fun confirm(slot: Slot) {
         val live = slot == Slot.STOP_LIVE
+        val running = service?.state()?.mode as? LiveMode.Running
         AlertDialog.Builder(this)
             .setTitle(if (live) "Stop live now?" else "Stop recording now?")
-            .setMessage(if (live) (if (service?.state()?.mode.let { it is LiveMode.Running && it.iso }) "Recording continues." else "Nothing more is sent.")
-                else "The take is saved. Live continues.")
+            .setMessage(if (live) (if (running?.iso == true) "Recording continues." else "Nothing more is sent.")
+                else if (running?.live == true) "The take is saved. Live continues." else "The take is saved.")
             .setPositiveButton(if (live) "Stop live now" else "Stop recording") { _, _ -> held(slot) }
             .setNegativeButton(if (live) "Keep sending" else "Keep recording", null)
             .show()

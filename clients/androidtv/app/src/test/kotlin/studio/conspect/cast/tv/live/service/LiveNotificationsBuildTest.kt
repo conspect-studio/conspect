@@ -49,6 +49,8 @@ class LiveNotificationsBuildTest {
 
     @Test fun theFallbackAlertBuilds() {
         assertFalse(texts(LiveNotifications.fallbackEvent(ctx)).any { it.isNullOrBlank() })
+        val recording = texts(LiveNotifications.fallbackEvent(ctx, live = false)).last().toString()
+        assertTrue(recording, recording.contains("recording") && !recording.contains("broadcasting"))
     }
 
     @Test fun isoFailureNotificationNamesOnlyTheRecordingFailureAndReason() {

@@ -36,6 +36,32 @@ class NotificationModelTest {
         assertEquals("live_alert_picture_still_sent", NotificationModel.alert(OffScreenEvent.MIC_TAKEN, base).text)
     }
 
+    @Test fun recordingOnlyPostsOnlyRecordingAlertsAndNeverSpeaksOfLive() {
+        val iso = base.copy(sending = Sending.NOTHING_LIVE)
+        val kept = setOf(OffScreenEvent.ISO_STALLED, OffScreenEvent.STORAGE_FULL, OffScreenEvent.BATTERY_LOW,
+            OffScreenEvent.MIC_TAKEN, OffScreenEvent.MIC_BACK)
+        assertEquals(kept, OffScreenEvent.entries.filter { NotificationModel.applies(it, iso) }.toSet())
+        val noMic = OffScreenEvent.entries.filter { NotificationModel.applies(it, iso.copy(micWanted = false)) }
+        assertEquals(kept - OffScreenEvent.MIC_TAKEN - OffScreenEvent.MIC_BACK, noMic.toSet())
+        assertEquals(Text.LIVE_ALERT_BATTERY_LOW_RECORDING, NotificationModel.alert(OffScreenEvent.BATTERY_LOW, iso).titleText)
+        assertEquals(Text.LIVE_ALERT_ISO_STALLED_RECORDING, NotificationModel.alert(OffScreenEvent.ISO_STALLED, iso).titleText)
+        assertEquals(Text.LIVE_ALERT_STORAGE_FULL_RECORDING_TEXT, NotificationModel.alert(OffScreenEvent.STORAGE_FULL, iso).bodyText)
+        assertEquals(Text.LIVE_ALERT_MIC_TAKEN_RECORDING_TEXT, NotificationModel.alert(OffScreenEvent.MIC_TAKEN, iso).bodyText)
+        assertEquals(Text.LIVE_ALERT_CALL_ENDED_RECORDING_TEXT, NotificationModel.alert(OffScreenEvent.MIC_BACK, iso).bodyText)
+        for (muted in listOf(true, false)) for (call in listOf(true, false)) for (low in listOf(true, false)) {
+            val text = NotificationModel.ongoingText(iso.copy(muted = muted, inCall = call, qualityLowered = low)).second
+            assertEquals(if (call) Text.LIVE_TEXT_RECORDING_MIC_IN_CALL else Text.LIVE_TEXT_RECORDING_ONLY, text)
+        }
+    }
+
+    @Test fun whileLiveEveryAlertStillPostsWithLiveWords() {
+        for (s in listOf(Sending.SENDING, Sending.NOT_SENDING))
+            for (e in OffScreenEvent.entries) assertTrue(e.name, NotificationModel.applies(e, base.copy(sending = s)))
+        assertEquals(Text.LIVE_ALERT_BATTERY_LOW, NotificationModel.alert(OffScreenEvent.BATTERY_LOW, base).titleText)
+        assertEquals(Text.LIVE_ALERT_ISO_STALLED, NotificationModel.alert(OffScreenEvent.ISO_STALLED, base).titleText)
+        assertEquals(Text.LIVE_ALERT_STORAGE_FULL, NotificationModel.alert(OffScreenEvent.STORAGE_FULL, base).titleText)
+    }
+
     @Test fun lockScreenVersionNamesNoEngine() {
         // Only the listed keys format the engine name; the public version never uses them with a name.
         val all = OffScreenEvent.entries.flatMap { listOf(NotificationModel.alert(it, base).title, NotificationModel.alert(it, base).text) }
