@@ -1,7 +1,10 @@
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import Mock, patch
 
@@ -10,6 +13,40 @@ import emulator_smoke as es
 
 
 class ReviewTests(unittest.TestCase):
+    def test_paired_workflow_only_publishes_complete_matching_evidence(self):
+        workflow = (es.ROOT.parents[1] / '.github/workflows/android-tv-capture.yml').read_text()
+        step = workflow.split('      - name: boot and capture\n', 1)[1].split('\n      - ', 1)[0]
+        script = textwrap.dedent(step.split('        run: |\n', 1)[1])
+        fixture = '''
+python3() {
+  if [[ $1 != scripts/ci_iso_phone.py ]]; then command python3 "$@"; return; fi
+  debug=app; test=instrumentation
+  if [[ $2 == iso-review-tablet ]]; then
+    case "$FAILURE" in
+      capture) return 9 ;;
+      app) debug=other ;;
+      test) test=other ;;
+    esac
+  fi
+  mkdir -p "$3/evidence"
+  printf '{"debug_sha256":"%s","test_sha256":"%s"}\\n' "$debug" "$test" > "$3/evidence/provenance.json"
+}
+'''
+        for failure, status in (('', 0), ('capture', 9), ('app', 1), ('test', 1)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', fixture + script],
+                    env=dict(os.environ, FORM_FACTOR='iso-review-pair', RUNNER_TEMP=tmp, FAILURE=failure),
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                evidence = Path(tmp) / 'android-shell-capture' / 'evidence'
+                self.assertEqual(evidence.exists(), status == 0)
+                if status == 0:
+                    self.assertEqual({p.name for p in evidence.iterdir()}, {'phone', 'tablet'})
+                    for form in ('phone', 'tablet'):
+                        self.assertTrue((evidence / form / 'provenance.json').is_file())
+
     def test_fresh_review_avds_have_no_camera_or_audio(self):
         for form in ('phone', 'tablet'):
             with self.subTest(form=form), tempfile.TemporaryDirectory() as tmp, patch.dict(iso.os.environ, ANDROID_HOME=tmp), \
