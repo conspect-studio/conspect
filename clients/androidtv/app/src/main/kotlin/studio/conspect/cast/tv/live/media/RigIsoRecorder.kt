@@ -83,7 +83,9 @@ internal class RigIsoRecorder(
     private var audioTrack = -1
     private var muxing = false
     /** Samples that arrived before the file could open (both formats known): bounded, then dropped and counted. */
-    private val early = ArrayDeque<Triple<Boolean, ByteArray, MediaCodec.BufferInfo>>()
+    private val early = IsoStartupSamples<Triple<Boolean, ByteArray, MediaCodec.BufferInfo>>()
+    val aacDropped: Long get() = early.audioDropped
+    val soundLost: Boolean get() = pcmDropped > 0 || early.soundLost
     private var lastAudioUs = -1L
     /** Linearizes PCM post admission with finish's barrier post. */
     private val pcmAdmission = Any()
@@ -316,9 +318,12 @@ internal class RigIsoRecorder(
                 if (isVideo) synchronized(queuedNs) { queuedNs.remove(info.presentationTimeUs) }
                     ?.let { MediaStages.frames.add("iso_encode", System.nanoTime() - it) }
                 if (muxing) toFile(isVideo, bytes, info.presentationTimeUs, info.flags)
-                else if (early.size < 240) {
-                    early.addLast(Triple(isVideo, bytes, MediaCodec.BufferInfo().apply { set(0, info.size, info.presentationTimeUs, info.flags) }))
-                } else if (isVideo) framesDropped++
+                else {
+                    val accepted = early.offer(isVideo) {
+                        Triple(isVideo, bytes, MediaCodec.BufferInfo().apply { set(0, info.size, info.presentationTimeUs, info.flags) })
+                    }
+                    if (!accepted && isVideo) framesDropped++
+                }
             }
             c.releaseOutputBuffer(index, false)
             if (eos) (if (isVideo) videoDone else audioDone).countDown()
@@ -390,8 +395,7 @@ internal class RigIsoRecorder(
                 openError?.let { throw it }
                 muxing = true
                 // The writer starts at the first video keyframe; it refuses earlier non-key video itself.
-                for ((v, bytes, info) in early) toFile(v, bytes, info.presentationTimeUs, info.flags)
-                early.clear()
+                early.drain { (v, bytes, info) -> toFile(v, bytes, info.presentationTimeUs, info.flags) }
             }
         } catch (e: Exception) { fail(e) }
     }

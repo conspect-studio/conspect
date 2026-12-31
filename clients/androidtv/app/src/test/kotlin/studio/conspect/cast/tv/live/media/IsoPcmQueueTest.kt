@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class IsoPcmQueueTest {
+    @Test fun encodedAudioOverflowRemainsVisibleAfterFileOpens() {
+        val q = IsoStartupSamples<Int>()
+        repeat(240) { i -> assertTrue(q.offer(i % 2 == 0) { i }) }
+        assertFalse(q.offer(true) { error("full") })
+        assertFalse(q.soundLost)
+        assertFalse(q.offer(false) { error("full") })
+        val saved = mutableListOf<Int>()
+        q.drain { saved.add(it) }
+        assertEquals((0 until 240).toList(), saved)
+        assertTrue(q.soundLost)
+        assertEquals(1L, q.audioDropped)
+    }
+
     @Test fun earlyCodecStallPreservesEveryBlockInOrder() {
         val q = IsoPcmQueue<Int>()
         repeat(10) { assertFalse(q.offer(it)); assertEquals(it, q.removeFirst()) }

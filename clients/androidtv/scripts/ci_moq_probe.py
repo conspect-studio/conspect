@@ -1322,7 +1322,7 @@ def log_window(log: str) -> list[float] | None:
 def iso_pcm(log: str) -> dict | None:
     """Pure (lead item 3: where does an ISO sound hole start?): the last `iso stats` line's mic counters. pcm_dropped
     > 0: our queue to the AAC encoder was full (encoder side). pcm_gap_max_ms over a block: the mic's own stamps
-    jumped (AudioRecord, upstream). Neither, with a hole in the file: the muxer side. None: no line."""
+    jumped (AudioRecord, upstream). aac_dropped counts encoded audio lost before mux startup. None: no line."""
     rows = [dict(kv.split(':', 1) for kv in m[1].split(';') if ':' in kv)
             for m in re.finditer(r'LiveRig\s*: (?:iso stats|iso stalled [^\n]*?) (in:[^\s]+)', log)]
     if not rows:
@@ -1330,7 +1330,8 @@ def iso_pcm(log: str) -> dict | None:
     last = rows[-1]
     num = lambda k: int(last[k]) if last.get(k, '').lstrip('-').isdigit() else None
     return dict(pcm_in=num('pcm_in'), pcm_dropped=num('pcm_dropped'), pcm_gap_max_ms=num('pcm_gap_max_ms'),
-                frames_in=num('in'), frames_dropped=num('dropped'), audio_out=num('audio_out'), file_drops=num('file_drops'))
+                frames_in=num('in'), frames_dropped=num('dropped'), audio_out=num('audio_out'), file_drops=num('file_drops'),
+                aac_dropped=num('aac_dropped'))
 
 
 def leg_logcat(device, name: str, logs: Path) -> list[str]:

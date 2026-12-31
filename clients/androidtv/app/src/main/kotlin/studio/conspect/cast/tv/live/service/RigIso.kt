@@ -72,17 +72,18 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
         override fun flushPressure() = rec.flushPressure()
         override val stats: String get() = "in:${rec.framesIn};dropped:${rec.framesDropped};video_out:${rec.videoSamples};" +
             "audio_out:${rec.audioSamples};file_drops:${rec.fileDrops};pcm_in:${rec.pcmIn};pcm_dropped:${rec.pcmDropped};" +
-            "pcm_gap_max_ms:${rec.pcmGapMaxUs / 1000}"
-        override val soundLost: Boolean get() = rec.pcmDropped > 0
+            "pcm_gap_max_ms:${rec.pcmGapMaxUs / 1000};aac_dropped:${rec.aacDropped}"
+        override val soundLost: Boolean get() = rec.soundLost
         override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status) {
             val ok = rec.finish()
             // Lead (run 9e82f26c): a dropped sound block is reported in the take's status, never only counted. The
             // take is kept, published as incomplete (INTERRUPTED: "parts may be missing"), like a standalone take
             // without mic coverage.
             if (rec.pcmDropped > 0) android.util.Log.w("RigIso", "ISO sound blocks dropped=${rec.pcmDropped} of ${rec.pcmIn}")
+            if (rec.aacDropped > 0) android.util.Log.w("RigIso", "ISO startup AAC samples dropped=${rec.aacDropped}")
             val done = CountDownLatch(1)
             val publishStatus = when {
-                !ok || rec.pcmDropped != 0L -> studio.conspect.cast.tv.iso.store.IsoClipStore.Status.INTERRUPTED
+                !ok || rec.soundLost -> studio.conspect.cast.tv.iso.store.IsoClipStore.Status.INTERRUPTED
                 else -> status
             }
             main.post { controller.publishForRig(id, publishStatus) { done.countDown() } }

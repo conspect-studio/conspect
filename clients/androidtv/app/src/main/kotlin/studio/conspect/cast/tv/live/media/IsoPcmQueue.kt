@@ -1,5 +1,26 @@
 package studio.conspect.cast.tv.live.media
 
+/** Both codec callbacks share the recorder's output lock. Keep the first samples until both formats arrive. */
+internal class IsoStartupSamples<T> {
+    private val samples = ArrayDeque<T>()
+    @Volatile var audioDropped = 0L
+        private set
+    val soundLost: Boolean get() = audioDropped > 0
+
+    fun offer(video: Boolean, sample: () -> T): Boolean {
+        if (samples.size == 240) {
+            if (!video) audioDropped++
+            return false
+        }
+        samples.addLast(sample())
+        return true
+    }
+
+    fun drain(write: (T) -> Unit) {
+        while (samples.isNotEmpty()) write(samples.removeFirst())
+    }
+}
+
 /** Audio-handler confined. Allow startup stalls up to 64 AAC blocks (128 KiB mono PCM).
  * After five seconds of input and backlog drainage, keep the original 32-block steady-state bound. */
 internal class IsoPcmQueue<T> {
