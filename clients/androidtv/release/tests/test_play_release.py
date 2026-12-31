@@ -430,6 +430,18 @@ class Publish(Base):
         other.write_bytes(self.aab.read_bytes() + b"new-timestamped-signature\n")
         return other
 
+    def test_manual_retry_preserves_unsigned_identity_at_every_checkpoint(self):
+        unsigned = "1" * 64
+        play = self.boot_play()
+        self.ledger.put({"package": PKG, "versionCode": self.code, "sha256": self.digest,
+                         "unsignedSha256": unsigned, "tag": self.manifest.tag, "state": "uploading"})
+        writes = []
+        self.ledger.sync = lambda row: writes.append((row["state"], row["unsignedSha256"]))
+        pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(writes, [(state, unsigned) for state in ("uploading", "uploaded", "committed")])
+        out = pr.publish(self.manifest, self.resigned(), self.ledger, play, unsigned_sha256=unsigned)
+        self.assertEqual(out.status, "noop")
+
     def test_resigned_retry_cannot_replace_an_upload_not_yet_visible(self):
         play = self.boot_play()
         unsigned = "1" * 64

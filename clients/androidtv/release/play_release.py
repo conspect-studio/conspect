@@ -632,6 +632,9 @@ def publish(
         if digest is not None and row["sha256"] != digest and not same_source:
             raise Refused(f"ledger binds {pkg}/{code} to {row['sha256']}, artifact is {digest}: never replace a code")
         accepted = {row["sha256"]}
+        # Preserve the known build identity only after the caller passes the artifact guards.
+        if unsigned_sha256 is None:
+            unsigned_sha256 = row.get("unsignedSha256")
 
     # 1. Edit-free read of every target track.
     remote: dict[str, list[dict[str, Any]]] = {t: api.releases_list(t) for t in manifest.tracks}
@@ -798,7 +801,7 @@ def publish(
         }
         try:
             ledger.put(row)
-        except (Refused, OSError) as exc:
+        except Exception as exc:  # Play committed: retain evidence even if the sync helper returns malformed text.
             raise LedgerUnconfirmed(Outcome("play-committed-ledger-unconfirmed", writes, evidence), exc) from exc
         return Outcome("published", writes, evidence)
     finally:

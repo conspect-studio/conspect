@@ -68,13 +68,15 @@ has a credential to write the ledger. Before enabling signing or publishing, pro
 - A ledger push retry is not a Play upload retry. If Play does not list a bundle for the recorded code, the publisher
   refuses to upload a differently signed bundle and preserves the ledger digest. If Play later lists the recorded
   bundle, a retry with the same unsigned build can adopt it without uploading again. If Play lists a different
-  signed digest, stop even if it matches the local retry artifact. The recorded digest alone identifies the bundle
-  for that code in both live-track recovery and edit-based adoption. Preserve the original signed
+  signed digest, stop even if it matches the local retry artifact. With a ledger row, only the recorded signed digest
+  qualifies for live-track recovery or edit-based adoption. Without a row, Play must match the local signed bundle.
+  A retry with the original signed bundle retains the recorded unsigned digest even without `--unsigned-sha256`.
+  Preserve the original signed
   artifact and reconcile the Play version code and digest against the authoritative ledger before retrying.
   Do not edit the ledger row to force a match. Signing and publishing remain disabled.
 - `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
   It is reserved before any ledger or Play write. A failed evidence write empties the file.
-  If Play commits but the final ledger write raises a refusal or OS error, the CLI exits refused and reports
+  If Play commits but the final ledger write raises an exception, the CLI exits refused and reports
   `play-committed-ledger-unconfirmed` on stdout and in the reserved evidence file if writable. This is not a
   successful publication. A crash or evidence failure can still leave no record. Retain the failed job reference
   and reconcile both target tracks and the bundle digest in Play with the authoritative ledger before another write.

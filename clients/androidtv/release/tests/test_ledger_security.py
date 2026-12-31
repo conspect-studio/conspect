@@ -790,6 +790,26 @@ class CliContract(Repo):
         self.assertTrue(result["editId"])
         self.assertEqual(self.play.calls.count("commit"), 1)
 
+    def test_final_sync_decode_failure_preserves_commit_evidence(self):
+        ev = self.dir / "evidence.json"
+        put = pr.Ledger.put
+
+        def fail_sync(row):
+            raise UnicodeDecodeError("utf8", b"\xff", 0, 1, "private helper output")
+
+        def intercept(ledger, row):
+            if row["state"] == "committed":
+                ledger.sync = fail_sync
+            put(ledger, row)
+
+        with mock.patch.object(pr.Ledger, "put", intercept):
+            rc, out, err = self.run_publish("--evidence", str(ev))
+        self.assertEqual(rc, pr.EXIT_REFUSED)
+        self.assertEqual(self.play.calls.count("commit"), 1)
+        self.assertNotIn("private helper output", out + err)
+        self.assertEqual(json.loads(out), json.loads(ev.read_text()))
+        self.assertEqual(json.loads(out)["status"], "play-committed-ledger-unconfirmed")
+
     def test_unusable_evidence_path_stops_before_any_write(self):
         before = self.remote_head()
         for path in (self.co / "e.json", self.dir / "none" / "e.json"):
