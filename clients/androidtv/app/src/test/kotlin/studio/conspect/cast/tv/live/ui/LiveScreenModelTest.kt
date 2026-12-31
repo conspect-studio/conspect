@@ -73,6 +73,14 @@ class LiveScreenModelTest {
         assertTrue(slot(call, Slot.MIC).amber); assertTrue(slot(muted, Slot.MIC).amber)
     }
 
+    @Test fun isoOnlyDoesNotOfferAMicMuteThatCannotMuteTheRecorder() {
+        val stopped = LiveScreenModel.screen(idle.copy(iso = true, isoWanted = true))
+        assertFalse(slot(stopped, Slot.MIC).enabled)
+        assertEquals("Mic on", slot(stopped, Slot.MIC).label)
+        // While live, mute still controls the live leg and remains available.
+        assertTrue(slot(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, iso = true, isoWanted = true)), Slot.MIC).enabled)
+    }
+
     /** Lead, run 51890651300: the camera was dead for 30 s while the chip said "Sending camera + mic". */
     /** Lead, run 51904479070 (font 2.0): "Camera could not start" over a live picture, chip Sending, ISO and Switch
      *  off. Pictures going out is the camera's state: overlay, chip, ISO and Switch agree. */
@@ -262,5 +270,18 @@ class LiveScreenModelTest {
         val screen = LiveScreenModel.screen(live)
         assertEquals("Not enough free space for the ISO", screen.banner)
         assertEquals("ISO unavailable while live", slot(screen, Slot.RECORD_ISO).label)
+    }
+
+    @Test fun isoOnlyShowsBatteryAndSoundLossWarnings() {
+        val base = idle.copy(iso = true, isoWanted = true)
+        assertEquals("Battery 10 % · plug in to keep recording",
+            LiveScreenModel.screen(base.copy(batteryWarning = "Battery 10 % · plug in to keep recording")).banner)
+        assertEquals("ISO sound has gaps · the take is kept, marked incomplete",
+            LiveScreenModel.screen(base.copy(isoProblem = "ISO sound has gaps · the take is kept, marked incomplete")).banner)
+    }
+
+    @Test fun terminalIsoFailureCanBeShownWithoutALiveLeg() {
+        assertEquals("Not enough free space for the ISO",
+            LiveScreenModel.screen(idle.copy(isoProblem = "Not enough free space for the ISO")).banner)
     }
 }

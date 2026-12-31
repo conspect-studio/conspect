@@ -197,11 +197,11 @@ internal object LiveScreenModel {
             f.phase != LivePhase.IDLE && f.personHold != null -> studio.conspect.cast.tv.live.session.PersonWords.line(f.personHold, f.isoWanted)
             f.phase != LivePhase.IDLE && f.otherDevice -> studio.conspect.cast.tv.live.session.PersonWords.OTHER_DEVICE
             f.phase != LivePhase.IDLE && f.refusal != null -> f.refusal
-            !f.iso && f.isoProblem != null -> f.isoProblem
+            f.isoProblem != null -> f.isoProblem
             f.isoWanted && !f.iso -> "ISO opening, retrying or stalled"
             cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
             f.phase != LivePhase.IDLE && f.switchNotice != null -> f.switchNotice
-            f.phase != LivePhase.IDLE && f.batteryWarning != null -> f.batteryWarning
+            (f.phase != LivePhase.IDLE || f.isoWanted) && f.batteryWarning != null -> f.batteryWarning
             f.phase != LivePhase.IDLE && f.lowLight != null -> f.lowLight
             f.inCall && f.phase != LivePhase.IDLE -> if (f.phase == LivePhase.SENDING && f.camera && f.cameraStopped == null)
                 "Mic in call · the picture is still being sent" else "Mic in call · no mic sound is sent"
@@ -220,7 +220,8 @@ internal object LiveScreenModel {
                 else -> "ISO needs the camera"
             }, enabled = !live && cameraOk, icon = Icon.RECORD),
             Button(Slot.MIC, when { !f.micWanted -> "Mic off"; f.inCall -> "Mic in call"; f.muted -> "Mic muted"; else -> "Mic on" },
-                enabled = f.micAvailable && !f.inCall && !f.interruptionPreview, amber = f.muted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
+                enabled = f.micAvailable && (live || !f.isoWanted) && !f.inCall && !f.interruptionPreview,
+                amber = f.muted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
             when (f.phase) {
                 LivePhase.IDLE -> Button(Slot.GO_LIVE, if (f.isoWanted) "Stop ISO to go live" else "Go live",
                     enabled = (canSend || f.interruptionPreview) && !f.isoWanted, icon = Icon.ARROW_UP, primary = true)

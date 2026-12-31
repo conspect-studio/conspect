@@ -15,6 +15,9 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import studio.conspect.cast.tv.live.service.LiveIntent
 import studio.conspect.cast.tv.live.service.LiveService
+import studio.conspect.cast.tv.live.service.Outcome
+import studio.conspect.cast.tv.live.service.OutcomeRecord
+import studio.conspect.cast.tv.live.service.OutcomeStore
 
 /** #1081: the live screen's state and controls are the running broadcast's, so its studio name must be too. */
 @RunWith(RobolectricTestRunner::class)
@@ -23,11 +26,13 @@ class StudioIdentityTest {
     @Before fun setUp() {
         LiveService.activeRig = null
         LiveService.activeBroadcast = false
+        LiveService.activeIntent = null
     }
 
     @After fun tearDown() {
         LiveService.activeRig = null
         LiveService.activeBroadcast = false
+        LiveService.activeIntent = null
     }
 
     private fun running(engine: String, source: String) {
@@ -68,5 +73,15 @@ class StudioIdentityTest {
         running("engine-a", "cam-1")
         screen.pause().resume()
         assertEquals(listOf("Studio A"), studios(screen.get()))
+    }
+
+    @Test fun anOpenScreenShowsTerminalIsoFailureWhenServiceIsGone() {
+        val app = RuntimeEnvironment.getApplication()
+        val store = OutcomeStore(LiveService.outcomeFile(app))
+        store.record(OutcomeRecord(Outcome.ISO_FAILED, 10L, 20L, everSent = false, failure = "Not enough free space for the ISO"))
+        try {
+            val screen = screenForB().setup().get()
+            assertTrue(texts(screen.findViewById(android.R.id.content)).contains("ISO recording failed · Not enough free space for the ISO"))
+        } finally { store.clear() }
     }
 }
