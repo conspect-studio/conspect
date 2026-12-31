@@ -770,6 +770,26 @@ class CliContract(Repo):
         self.assertEqual(result["writes"][-1], "commit")
         self.assertEqual(result["playSha256"], self.play.bundles[result["versionCode"]])
 
+    def test_final_ledger_os_error_without_evidence_file_still_reports_commit(self):
+        put = pr.Ledger.put
+
+        def fail_final(ledger, row):
+            if row["state"] == "committed":
+                raise OSError("private filesystem path")
+            put(ledger, row)
+
+        with mock.patch.object(pr.Ledger, "put", fail_final):
+            rc, out, err = self.run_publish()
+        self.assertEqual(rc, pr.EXIT_REFUSED)
+        self.assertNotIn("private filesystem path", out + err)
+        self.assertIn("reconcile before retry", err)
+        result = json.loads(out)
+        self.assertEqual(result["status"], "play-committed-ledger-unconfirmed")
+        self.assertEqual(result["playSha256"], self.play.bundles[result["versionCode"]])
+        self.assertEqual(set(result["tracks"]), {"qa", "tv:qa"})
+        self.assertTrue(result["editId"])
+        self.assertEqual(self.play.calls.count("commit"), 1)
+
     def test_unusable_evidence_path_stops_before_any_write(self):
         before = self.remote_head()
         for path in (self.co / "e.json", self.dir / "none" / "e.json"):
