@@ -500,6 +500,12 @@ class Outcome:
     evidence: dict[str, Any]
 
 
+class LedgerUnconfirmed(Refused):
+    def __init__(self, outcome: Outcome, cause: Exception):
+        super().__init__(f"Play committed but the final ledger write is unconfirmed: {cause}")
+        self.outcome = outcome
+
+
 def _codes(release: dict[str, Any]) -> set[int]:
     if "versionCodes" in release:
         return {int(c) for c in release.get("versionCodes", [])}
@@ -784,12 +790,15 @@ def publish(
             else:
                 raise Refused(f"commit failed and readback does not show {code}: {exc}") from exc
         row.update({"state": "committed", "updatedAt": now})
-        ledger.put(row)
-        return Outcome(
-            "published",
-            writes,
-            {"package": pkg, "versionCode": code, "playSha256": held, "localSha256": digest, "tracks": list(manifest.tracks), "editId": edit},
-        )
+        evidence = {
+            "package": pkg, "versionCode": code, "playSha256": held, "localSha256": digest,
+            "tracks": list(manifest.tracks), "editId": edit,
+        }
+        try:
+            ledger.put(row)
+        except (Refused, OSError) as exc:
+            raise LedgerUnconfirmed(Outcome("play-committed-ledger-unconfirmed", writes, evidence), exc) from exc
+        return Outcome("published", writes, evidence)
     finally:
         if not committed:
             try:
@@ -924,13 +933,20 @@ def main(argv: list[str] | None = None) -> int:
             evidence = ledger_fs.Evidence(args.evidence, checkout) if args.evidence else None
             try:
                 api = HttpPlayApi(manifest.package, access_token_from_env())
-                out = publish(
-                    manifest, args.aab, ledger, api, unsigned_sha256=args.unsigned_sha256, dry_run=args.dry_run, verify=args.verify
-                )
+                exit_code = EXIT_OK
+                try:
+                    out = publish(
+                        manifest, args.aab, ledger, api, unsigned_sha256=args.unsigned_sha256, dry_run=args.dry_run, verify=args.verify
+                    )
+                except LedgerUnconfirmed as exc:
+                    out = exc.outcome
+                    exit_code = EXIT_REFUSED
+                    print("refused: Play committed but the final ledger write is unconfirmed; reconcile before retry", file=sys.stderr)
                 result = {"status": out.status, "writes": out.writes, **out.evidence}
                 print(json.dumps(result))
                 if evidence is not None:
                     evidence.write((json.dumps(result, indent=2) + "\n").encode())
+                return exit_code
             finally:
                 if evidence is not None:
                     evidence.close()

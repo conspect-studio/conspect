@@ -749,6 +749,27 @@ class CliContract(Repo):
         self.assertEqual(json.loads(out), json.loads(ev.read_text()))
         self.assertEqual(self.git(self.remote, "rev-list", "--count", BRANCH), "4")
 
+    def test_play_commit_with_unconfirmed_ledger_retains_failure_evidence(self):
+        ev = self.dir / "evidence.json"
+        put = pr.Ledger.put
+
+        def refuse_final(ledger, row):
+            if row["state"] == "committed":
+                raise pr.Refused("private helper error")
+            put(ledger, row)
+
+        with mock.patch.object(pr.Ledger, "put", refuse_final):
+            rc, out, err = self.run_publish("--evidence", str(ev))
+        self.assertEqual(rc, pr.EXIT_REFUSED)
+        self.assertEqual(self.play.calls.count("commit"), 1)
+        self.assertIn("Play committed", err)
+        result = json.loads(out)
+        self.assertEqual(result, json.loads(ev.read_text()))
+        self.assertNotIn("private helper error", out)
+        self.assertEqual(result["status"], "play-committed-ledger-unconfirmed")
+        self.assertEqual(result["writes"][-1], "commit")
+        self.assertEqual(result["playSha256"], self.play.bundles[result["versionCode"]])
+
     def test_unusable_evidence_path_stops_before_any_write(self):
         before = self.remote_head()
         for path in (self.co / "e.json", self.dir / "none" / "e.json"):
