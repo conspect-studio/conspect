@@ -447,6 +447,26 @@ class Publish(Base):
         self.assertNotIn("upload", out.writes)
         self.assertEqual(self.ledger.get(PKG, self.code)["sha256"], self.digest)
 
+    def test_original_signed_bundle_can_resume_after_upload_never_reached_play(self):
+        play = self.boot_play()
+        upload = play.bundles_upload
+
+        def fail_before_upload(edit, data):
+            raise TimeoutError("request never reached Play")
+
+        play.bundles_upload = fail_before_upload
+        with self.assertRaises(TimeoutError):
+            pr.publish(self.manifest, self.aab, self.ledger, play)
+        row = self.ledger.get(PKG, self.code)
+        self.assertEqual((row["state"], row["sha256"]), ("uploading", self.digest))
+        self.assertNotIn(self.code, play.bundles)
+
+        play.bundles_upload = upload
+        out = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(out.status, "published")
+        self.assertEqual(out.writes.count("upload"), 1)
+        self.assertEqual(play.bundles[self.code], self.digest)
+
     def test_rebuild_with_new_signature_same_unsigned_is_zero_writes(self):
         play = self.boot_play()
         pr.publish(self.manifest, self.aab, self.ledger, play, unsigned_sha256="1" * 64)
