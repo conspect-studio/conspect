@@ -158,7 +158,8 @@ internal class LiveRig(
             android.util.Log.w("LiveRig", "ISO capacity probe failed: ${e.javaClass.simpleName}")
             null
         }
-        if (free != null && IsoCapacity.mustStop(free, isoCfg.bitrateBps.toLong() + if (isoWantedIntent?.mic == true) IsoCapacity.AUDIO_BITS else 0L)) {
+        val audioBits = if (isoWantedIntent?.mic == true) IsoCapacity.AUDIO_BITS.toLong() else 0L
+        if (free != null && IsoCapacity.mustStop(free, isoCfg.bitrateBps.toLong() + audioBits)) {
             android.util.Log.w("LiveRig", "ISO stopped at capacity safety floor")
             stopIsoForStorage(take)
             onIsoStorageFull?.invoke()
