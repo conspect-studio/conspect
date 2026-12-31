@@ -15,7 +15,7 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, phone, tablet, tv, iso-phone, iso-phone-mic, iso-phone-dual, iso-phone-reverse, iso-review-phone, iso-review-tablet]
+        options: [none, phone, tablet, tv, iso-phone, iso-phone-mic, iso-phone-dual, iso-phone-reverse, iso-review-phone, iso-review-tablet, iso-review-pair]
       sha:
         description: 'Exact 40-hex commit for the shell capture (required unless shell_form is none)'
         required: false
@@ -114,7 +114,7 @@ jobs:
     name: ${{ inputs.shell_form }} emulator capture
     if: github.event_name == 'workflow_dispatch' && inputs.shell_form != 'none' && inputs.shell_form != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: ${{ inputs.shell_form == 'iso-review-pair' && 120 || 75 }}
     env:
       HEAD_SHA: ${{ inputs.sha }}
       FORM_FACTOR: ${{ inputs.shell_form }}
@@ -159,16 +159,19 @@ jobs:
           sudo udevadm settle
       - name: install official SDK packages under the runner's existing licence acceptance
         run: |
+          phone="system-images;android-36;google_apis;x86_64"
+          tablet="system-images;android-36;google_apis_tablet;x86_64"
           case "$FORM_FACTOR" in
-            phone|iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone) IMAGE="system-images;android-36;google_apis;x86_64" ;;
-            tablet|iso-review-tablet) IMAGE="system-images;android-36;google_apis_tablet;x86_64" ;;
-            tv) IMAGE="system-images;android-36;android-tv;x86_64" ;;
+            phone|iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone) images=("$phone") ;;
+            tablet|iso-review-tablet) images=("$tablet") ;;
+            iso-review-pair) images=("$phone" "$tablet") ;;
+            tv) images=("system-images;android-36;android-tv;x86_64") ;;
             *) echo "::error::unknown form factor"; exit 1 ;;
           esac
           # stdin is closed: a licence prompt cannot be answered, and the package is then missing below.
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "platforms;android-37.0" "build-tools;36.0.0" "platform-tools" "emulator" "$IMAGE" < /dev/null
-          for package in platforms/android-37.0 build-tools/36.0.0 "${IMAGE//;//}"; do
+            "platforms;android-37.0" "build-tools;36.0.0" "platform-tools" "emulator" "${images[@]}" < /dev/null
+          for package in platforms/android-37.0 build-tools/36.0.0 "${images[@]//;//}"; do
             test -f "$ANDROID_HOME/$package/source.properties" || { echo "::error::SDK package not installed: $package"; exit 1; }
           done
           "$ANDROID_HOME/emulator/emulator" -accel-check
@@ -179,16 +182,39 @@ jobs:
           release=true
           case "$FORM_FACTOR" in
             tv) tasks+=(assembleDebugAndroidTest) ;;
-            iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet) tasks+=(assembleDebugAndroidTest); release=false ;;
+            iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet|iso-review-pair) tasks+=(assembleDebugAndroidTest); release=false ;;
           esac
           python3 -B scripts/gradle_retry.py ./gradlew --no-daemon "${tasks[@]}"
           if "$release"; then ./gradlew --no-daemon assembleRelease; fi
       - name: boot and capture
-        timeout-minutes: 45
+        timeout-minutes: ${{ inputs.shell_form == 'iso-review-pair' && 90 || 45 }}
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           case "$FORM_FACTOR" in
+            iso-review-pair)
+              out="$RUNNER_TEMP/android-shell-capture"
+              for form in phone tablet; do
+                python3 scripts/ci_iso_phone.py "iso-review-$form" "$out/$form"
+              done
+              python3 - "$out" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          pair = []
+          for form in ('phone', 'tablet'):
+              record = json.loads((out / form / 'evidence/provenance.json').read_text())
+              pair.append((record['debug_sha256'], record['test_sha256']))
+          if pair[0] != pair[1]:
+              raise SystemExit('ISO review APK digests differ between phone and tablet')
+          PY
+              mkdir "$out/evidence"
+              for form in phone tablet; do
+                mv "$out/$form/evidence" "$out/evidence/$form"
+              done
+              ;;
             iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet) python3 scripts/ci_iso_phone.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
             *) python3 scripts/ci_capture_shell.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
           esac

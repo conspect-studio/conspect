@@ -279,10 +279,11 @@ parsing.
 
 ## ISO library panel evidence
 
-Use `iso-review-phone` and `iso-review-tablet` on the candidate ref. Pass its exact head as `sha`. For each form,
-record the successful run, attempt, job, and `android-shell-<form>-<sha>` artifact name. Do not use the logs artifact.
+Use `iso-review-pair` on the candidate ref and pass its exact head as `sha`. The job builds the debug and test APKs
+once and captures both forms in separate emulators. Record the successful run, attempt, job, and
+`android-shell-iso-review-pair-<sha>` artifact name. Do not use the logs artifact. The individual modes are for diagnosis.
 
-From each downloaded evidence directory, run `sha256sum --check --strict SHA256SUMS` (GNU coreutils). Do not
+From each `phone` and `tablet` directory in the artifact, run `sha256sum --check --strict SHA256SUMS` (GNU coreutils). Do not
 regenerate the manifest. Check that `provenance.json` names the expected SHA, run, form, device profile and image.
 Compare its `debug_sha256` and `test_sha256` with the intended APK pair and across both forms. If they differ, do
 not combine the captures as one qualification set. A checksum pass checks the downloaded bytes against the manifest;
