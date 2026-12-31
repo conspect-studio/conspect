@@ -447,6 +447,27 @@ class Publish(Base):
         self.assertNotIn("upload", out.writes)
         self.assertEqual(self.ledger.get(PKG, self.code)["sha256"], self.digest)
 
+    def test_ledger_digest_overrides_resigned_artifact_during_adoption(self):
+        resigned = self.resigned()
+        unsigned = "1" * 64
+        row = {"package": PKG, "versionCode": self.code, "sha256": self.digest,
+               "unsignedSha256": unsigned, "tag": self.manifest.tag, "state": "uploading"}
+        for live in (False, True):
+            with self.subTest(live=live):
+                play = self.boot_play()
+                play.bundles[self.code] = hashlib.sha256(resigned.read_bytes()).hexdigest()
+                if live:
+                    for track in self.manifest.tracks:
+                        play.tracks[track] = [{"versionCodes": [str(self.code)], "name": self.manifest.release_name,
+                                               "releaseNotes": [{"language": k, "text": v}
+                                                                for k, v in self.manifest.release_notes.items()]}]
+                self.ledger.put(row)
+                play.calls.clear()
+                with self.assertRaisesRegex(pr.Refused, "digest|already holds"):
+                    pr.publish(self.manifest, resigned, self.ledger, play, unsigned_sha256=unsigned)
+                self.assertEqual(play.writes(), [])
+                self.assertEqual(self.ledger.get(PKG, self.code), row)
+
     def test_original_signed_bundle_can_resume_after_upload_never_reached_play(self):
         play = self.boot_play()
         upload = play.bundles_upload

@@ -631,7 +631,7 @@ def publish(
             raise Refused(f"ledger binds {pkg}/{code} to unsigned {row['unsignedSha256']}, build is {unsigned_sha256}")
         if digest is not None and row["sha256"] != digest and not same_source:
             raise Refused(f"ledger binds {pkg}/{code} to {row['sha256']}, artifact is {digest}: never replace a code")
-        accepted.add(row["sha256"])
+        accepted = {row["sha256"]}
 
     # 1. Edit-free read of every target track.
     remote: dict[str, list[dict[str, Any]]] = {t: api.releases_list(t) for t in manifest.tracks}
