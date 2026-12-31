@@ -27,7 +27,8 @@ class IsoClipStoreTest {
     @Test fun privateUntilPublishedThenExportsExactBytesAndDeletes() {
         val library = store()
         val take = library.reserve(false, 10)
-        assertTrue(take.file.toPath().startsWith(temp.root.toPath()))
+        // The store returns canonical paths; the JVM temp root can have a symlinked ancestor.
+        assertTrue(take.file.toPath().startsWith(temp.root.canonicalFile.toPath()))
         assertEquals("mp4", take.file.extension)
         take.file.writeText("silent")
         assertTrue(library.list().isEmpty())

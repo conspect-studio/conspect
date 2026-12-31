@@ -108,6 +108,8 @@ class StartFactorySelectionTest {
             assertTrue(LiveConnection.installForStart("stale-engine", "stale-object"))
             assertTrue(LiveService.rigFactory === override)
 
+            // End the explicit override before exercising real destination replacement.
+            LiveService.rigFactory = null
             val a = connected("engine-a", "object-a")
             LiveConnection.current = a
             assertTrue(LiveConnection.installForStart("engine-a", "object-a"))
