@@ -339,7 +339,10 @@ jobs:
             cargo build --locked --release -p multiview-cli --features moq-output --example moq_ingest_receiver
           test -x target/release/examples/moq_ingest_receiver
           # Name any runtime soname the pinned prefix or the apt list misses, before the emulator boots.
-          if LD_LIBRARY_PATH="${FFMPEG_PREFIX}/lib" ldd target/release/examples/moq_ingest_receiver | grep 'not found'; then exit 1; fi
+          deps=$(LD_LIBRARY_PATH="${FFMPEG_PREFIX}/lib" ldd target/release/examples/moq_ingest_receiver) || {
+            echo '::error::Cannot inspect MoQ receiver dependencies'; exit 1;
+          }
+          if [[ "$deps" == *'not found'* ]]; then printf '%s\n' "$deps"; exit 1; fi
           # Only the receiver process gets the pinned libraries (the script sets them for it alone).
           echo "MOQ_RECEIVER_LD_LIBRARY_PATH=${FFMPEG_PREFIX}/lib" >> "$GITHUB_ENV"
       - name: boot, play and publish
