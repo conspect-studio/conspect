@@ -41,6 +41,13 @@ class AndroidReleaseWorkflowSafetyTests(unittest.TestCase):
                             self.assertEqual(lines[index + 1].strip(), guard)
                 self.assertEqual(builds, count)
 
+    def test_tagged_bundle_checks_elf_before_staging(self):
+        steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["build"]["steps"]
+        lines = next(s["run"] for s in steps if s.get("name") == "bundleRelease (unsigned)").splitlines()
+        bundle = "app/build/outputs/bundle/release/app-release.aab"
+        stage = lines.index(f'cp {bundle} "$RUNNER_TEMP/unsigned.aab"')
+        self.assertEqual(lines[stage - 1], f"python3 -B scripts/check_elf_alignment.py {bundle}")
+
     def test_android_builds_require_existing_sdk_approval(self):
         for filename, job in (("ci.yml", "android-tv"), ("android-release.yml", "build")):
             with self.subTest(workflow=filename, job=job):
