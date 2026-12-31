@@ -42,6 +42,18 @@ class OutcomeNoteTest {
         assertEquals("ISO recording failed · Camera unavailable", OutcomeNote.text(failed, t0 + 60_000))
     }
 
+    @Test fun anInterruptedIsoOnlyTakeDoesNotClaimABroadcastEnded() {
+        val stoppedIso = LiveIntent("eng", "src", true, true, true, false, t0, aliveAtMs = t0,
+            sending = false, sent = true)
+        val note = OutcomeNote.text(OutcomeRecord.afterDeath(Outcome.INTERRUPTED, stoppedIso, t0 + 30_000), t0 + 30_000)
+        assertEquals("Recording interrupted just now · may be incomplete · not live now", note)
+        val f = Files.createTempFile("outcome-iso", ".json").toFile()
+        val store = OutcomeStore(f)
+        val record = OutcomeRecord.afterDeath(Outcome.INTERRUPTED, stoppedIso, t0 + 30_000)
+        store.record(record)
+        assertEquals(record, store.peek())
+    }
+
     @Test fun persistenceFailuresAreContainedAndHeartbeatsStillReschedule() {
         var calls = 0
         assertFalse(LiveService.persistLive("test") { throw IOException("disk full") })

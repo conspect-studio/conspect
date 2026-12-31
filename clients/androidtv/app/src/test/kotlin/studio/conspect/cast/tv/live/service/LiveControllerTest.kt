@@ -186,12 +186,26 @@ class LiveControllerTest {
     @Test fun interruptedIsoOnlyDoesNotResumeMediaEvenWithinTheResumeWindow() {
         val stopped = intent.copy(iso = true, sending = false, aliveAtMs = 1_000_000)
         val c = LiveController()
-        c.on(LiveEvent.Restored(stopped, ExitKind.OTHER))
+        assertEquals(listOf(LiveEffect.PostInterrupted(isoOnly = true)), c.on(LiveEvent.Restored(stopped, ExitKind.OTHER)))
         val effects = c.on(LiveEvent.ResumeTap(99, 1_000_001))
         assertEquals(LiveMode.Idle, c.mode)
         assertTrue(LiveEffect.ClearIntent in effects)
         assertTrue(LiveEffect.OpenPreview(stopped) in effects)
+        assertEquals(LiveIntent("eng", "src", true, true, true, true, 5, aliveAtMs = 1_000_000,
+            sending = false, destination = null, sent = false),
+            effects.filterIsInstance<LiveEffect.RecordInterrupted>().single().intent)
         assertFalse(effects.any { it is LiveEffect.StartMedia })
+    }
+
+    @Test fun liveAndLiveIsoInterruptionsKeepBroadcastResumeSemantics() {
+        for (iso in listOf(false, true)) {
+            val live = intent.copy(iso = iso, sending = true, aliveAtMs = 1_000_000)
+            val c = LiveController()
+            assertEquals(listOf(LiveEffect.PostInterrupted(isoOnly = false)), c.on(LiveEvent.Restored(live, ExitKind.OTHER)))
+            val resumed = c.on(LiveEvent.ResumeTap(9, 1_000_001))
+            assertTrue(resumed.any { it is LiveEffect.StartMedia })
+            assertFalse(resumed.any { it is LiveEffect.RecordInterrupted })
+        }
     }
 
     @Test fun interruptionAlertNeverStartsCaptureEvenInsideTheResumeWindow() {
@@ -208,7 +222,7 @@ class LiveControllerTest {
     @Test fun killedProcessResumesOnTapWithinFiveMinutesElseOpensThePreview() {
         val alive = intent.copy(aliveAtMs = 1_000_000)
         val c = LiveController()
-        assertEquals(listOf(LiveEffect.PostInterrupted), c.on(LiveEvent.Restored(alive, ExitKind.OTHER)))
+        assertEquals(listOf(LiveEffect.PostInterrupted(isoOnly = false)), c.on(LiveEvent.Restored(alive, ExitKind.OTHER)))
         val fx = c.on(LiveEvent.ResumeTap(99, 1_000_000 + 4 * 60_000))
         assertEquals(LiveEffect.CancelInterrupted, fx.first())
         assertTrue(LiveEffect.StartMedia(alive) in fx)

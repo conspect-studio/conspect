@@ -95,8 +95,8 @@ open class ShellActivity : Activity() {
         if (interrupted) {
             runCatching {
                 studio.conspect.cast.tv.live.service.OutcomeStore(LiveService.outcomeFile(this))
-                    .record(studio.conspect.cast.tv.live.service.OutcomeRecord(studio.conspect.cast.tv.live.service.Outcome.INTERRUPTED,
-                        kept.startedAtMs, kept.aliveAtMs, everSent = kept.sent))
+                    .record(studio.conspect.cast.tv.live.service.OutcomeRecord.afterDeath(
+                        studio.conspect.cast.tv.live.service.Outcome.INTERRUPTED, kept, kept.aliveAtMs))
             }
             runCatching { startService(Intent(this, LiveService::class.java)
                 .setAction(LiveService.ACTION_LATE_TAP).putExtra("interruptedStart", kept.startedAtMs)) }

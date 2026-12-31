@@ -3,6 +3,7 @@ package studio.conspect.cast.tv.live.service
 import android.app.Application
 import android.app.Notification
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,7 +16,7 @@ import org.robolectric.annotation.Config
  * ongoing state is built here with the real resources, private and public, so a missing mapping fails in CI.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
+@Config(sdk = [24, 25, 35], application = Application::class)
 class LiveNotificationsBuildTest {
     private val ctx get() = RuntimeEnvironment.getApplication()
 
@@ -28,6 +29,16 @@ class LiveNotificationsBuildTest {
     }
 
     private fun texts(n: Notification) = listOf(n.extras.getCharSequence(Notification.EXTRA_TITLE), n.extras.getCharSequence(Notification.EXTRA_TEXT))
+
+    @Test @Config(sdk = [24]) fun api24KeepsIsoFailureAndFallbackPriorityHigh() {
+        assertEquals(Notification.PRIORITY_HIGH, LiveNotifications.isoFailed(ctx, "space").priority)
+        assertEquals(Notification.PRIORITY_HIGH, LiveNotifications.fallbackEvent(ctx).priority)
+    }
+
+    @Test @Config(sdk = [25]) fun api25KeepsIsoFailureAndFallbackPriorityHigh() {
+        assertEquals(Notification.PRIORITY_HIGH, LiveNotifications.isoFailed(ctx, "space").priority)
+        assertEquals(Notification.PRIORITY_HIGH, LiveNotifications.fallbackEvent(ctx).priority)
+    }
 
     @Test fun everyAlertAndEveryOngoingStateBuildsWithItsStrings() {
         for (f in allFacts()) for (dest in listOf("Studio A", null)) {
@@ -58,5 +69,14 @@ class LiveNotificationsBuildTest {
         assertTrue(texts(n).first().toString().contains("ISO recording failed"))
         assertTrue(texts(n).last().toString().contains("Camera unavailable"))
         assertFalse(texts(n).first().toString().contains("Not live"))
+    }
+
+    @Test fun isoOnlyInterruptionUsesRecordingCopyAndBuildsWithoutResumeIntent() {
+        val n = LiveNotifications.interrupted(ctx, isoOnly = true)
+        assertTrue(texts(n).first().toString().contains("Recording interrupted"))
+        assertTrue(texts(n).last().toString().contains("recording may be incomplete"))
+        assertTrue(n.contentIntent.toString().isNotBlank())
+        val live = LiveNotifications.interrupted(ctx)
+        assertTrue(texts(live).first().toString().contains("Broadcast interrupted"))
     }
 }

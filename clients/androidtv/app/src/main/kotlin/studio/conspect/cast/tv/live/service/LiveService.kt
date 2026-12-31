@@ -100,10 +100,10 @@ class LiveService : Service() {
                         OutcomeRecord.afterDeath(fx.outcome, intent, System.currentTimeMillis())) }
                     android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} sent=${intent.sent} by=$by")
                 }
-                LiveEffect.PostInterrupted -> {
+                is LiveEffect.PostInterrupted -> {
                     LiveNotifications.channels(context)
                     context.getSystemService(NotificationManager::class.java)
-                        ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(context, by))
+                        ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(context, by, fx.isoOnly))
                     // One line per poster (no ids, no URLs): lets the emulator check tell the watchdog, the sticky
                     // restart and the app start apart.
                     android.util.Log.i(ALERT_TAG, "posted by=$by")
@@ -547,15 +547,15 @@ class LiveService : Service() {
             // Opened by the activity that handled the tap; the service has nothing to start.
             is LiveEffect.OpenPreview -> {}
             is LiveEffect.RecordInterrupted -> {
-                persistLive("outcome") { OutcomeStore(outcomeFile(this)).record(OutcomeRecord(Outcome.INTERRUPTED, fx.intent.startedAtMs,
-                    fx.intent.aliveAtMs, everSent = fx.intent.sent)) }
+                persistLive("outcome") { OutcomeStore(outcomeFile(this)).record(
+                    OutcomeRecord.afterDeath(Outcome.INTERRUPTED, fx.intent, fx.intent.aliveAtMs)) }
                 android.util.Log.i(ALERT_TAG, "outcome=${Outcome.INTERRUPTED} sent=${fx.intent.sent} by=late-tap")
             }
             is LiveEffect.MicLive -> rig?.micLive(fx.on)
             is LiveEffect.ReturnLive -> (rig as? LiveRig)?.returnOn(fx.on)
             is LiveEffect.Cue -> rig?.cue(fx.cue)
-            LiveEffect.PostInterrupted -> getSystemService(NotificationManager::class.java)
-                ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(this))
+            is LiveEffect.PostInterrupted -> getSystemService(NotificationManager::class.java)
+                ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(this, isoOnly = fx.isoOnly))
             LiveEffect.CancelInterrupted -> getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
             LiveEffect.Locks -> acquireLocks()
             LiveEffect.ReleaseLocks -> releaseLocks()

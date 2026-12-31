@@ -201,12 +201,18 @@ internal object LiveNotifications {
         .setContentTitle(context.getString(R.string.app_name))
         .setContentText(context.getString(if (live) R.string.live_keeps_broadcasting else R.string.live_keeps_recording))
         .setContentIntent(open(context, resume = false)).setAutoCancel(true)
-        .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_STATUS).build()
+        .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_STATUS)
+        .also { @Suppress("DEPRECATION") if (Build.VERSION.SDK_INT < 26) {
+            it.setPriority(Notification.PRIORITY_HIGH)
+            it.setDefaults(Notification.DEFAULT_ALL)
+        } }
+        .build()
 
     /** [by] names the poster in the notification extras (diagnostics: watchdog, sticky-restart, app-start). */
-    fun interrupted(context: Context, by: String = "app-start"): Notification = alert(context,
-        context.getString(R.string.live_interrupted_title), context.getString(R.string.live_interrupted_text),
-        open(context, resume = true), by)
+    fun interrupted(context: Context, by: String = "app-start", isoOnly: Boolean = false): Notification = alert(context,
+        context.getString(if (isoOnly) R.string.live_iso_interrupted_title else R.string.live_interrupted_title),
+        context.getString(if (isoOnly) R.string.live_iso_interrupted_text else R.string.live_interrupted_text),
+        open(context, resume = !isoOnly), by)
 
     /** Session lost and the sign-in refused: nothing sends until they sign in. The tap opens sign-in with the same
      *  destination and returns straight to live ([LiveService.ACTION_SIGN_IN_RESUME]). ISO keeps recording. */
@@ -233,6 +239,10 @@ internal object LiveNotifications {
             .setStyle(Notification.BigTextStyle().bigText(why))
             .setContentIntent(open(context, resume = false)).setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_ERROR)
+            .also { @Suppress("DEPRECATION") if (Build.VERSION.SDK_INT < 26) {
+                it.setPriority(Notification.PRIORITY_HIGH)
+                it.setDefaults(Notification.DEFAULT_ALL)
+            } }
             .build()
 
     private fun alert(context: Context, title: String, text: String, tap: PendingIntent, by: String? = null): Notification =

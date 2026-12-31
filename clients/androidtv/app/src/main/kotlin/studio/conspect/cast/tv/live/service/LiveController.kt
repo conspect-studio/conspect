@@ -78,7 +78,7 @@ internal sealed class LiveEffect {
     data class MicLive(val on: Boolean) : LiveEffect()
     data class ReturnLive(val on: Boolean) : LiveEffect()
     data class Cue(val cue: LiveCue) : LiveEffect()
-    data object PostInterrupted : LiveEffect()
+    data class PostInterrupted(val isoOnly: Boolean = false) : LiveEffect()
     data object CancelInterrupted : LiveEffect()
     data class OpenPreview(val intent: LiveIntent) : LiveEffect()
     /** The service writes it with the broadcast's own facts (start, ever sent, failure): [OutcomeRecord]. */
@@ -129,13 +129,15 @@ internal class LiveController {
         is LiveEvent.UserStart -> start(e.intent, e.nowMs)
         LiveEvent.OpenInterruptedPreview -> (mode as? LiveMode.Interrupted)?.let {
             mode = LiveMode.Idle
-            listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent, LiveEffect.RecordInterrupted(it.intent), LiveEffect.StopService)
+            listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent,
+                LiveEffect.RecordInterrupted(it.intent), LiveEffect.StopService)
         } ?: emptyList()
         is LiveEvent.ResumeTap -> (mode as? LiveMode.Interrupted)?.let {
             // Stop live can leave an ISO take running. An interruption of that take is not consent to share again.
             if (resumeOpensPreview(it.intent, e.wallNowMs)) {
                 mode = LiveMode.Idle
-                listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent, LiveEffect.RecordInterrupted(it.intent),
+                listOf(LiveEffect.CancelInterrupted, LiveEffect.ClearIntent,
+                    LiveEffect.RecordInterrupted(it.intent),
                     LiveEffect.OpenPreview(it.intent))
             } else listOf(LiveEffect.CancelInterrupted) + start(it.intent, e.nowMs)
         } ?: emptyList()
@@ -196,7 +198,10 @@ internal class LiveController {
                 mode = LiveMode.Ended(Outcome.ENDED_BATTERY)
                 listOf(LiveEffect.ClearIntent, LiveEffect.RecordOutcome(Outcome.ENDED_BATTERY))
             }
-            else -> { mode = LiveMode.Interrupted(e.intent); listOf(LiveEffect.PostInterrupted) }
+            else -> {
+                mode = LiveMode.Interrupted(e.intent)
+                listOf(LiveEffect.PostInterrupted(isoOnly = !e.intent.sending && e.intent.iso))
+            }
         } else emptyList()
     }
 

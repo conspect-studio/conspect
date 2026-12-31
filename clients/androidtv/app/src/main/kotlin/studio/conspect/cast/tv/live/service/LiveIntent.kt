@@ -78,18 +78,20 @@ internal class LiveIntentStore(private val file: File) {
  * recent ([OutcomeNote]); a broadcast that never sent is never "Stopped by you" but "Didn't go live", with the failure.
  */
 internal data class OutcomeRecord(val outcome: Outcome, val broadcastStartedAtMs: Long, val endedAtMs: Long,
-    val everSent: Boolean, val failure: String? = null) {
+    val everSent: Boolean, val failure: String? = null, val isoOnlyAtInterruption: Boolean = false) {
     companion object {
         /** An ending recorded from the persisted intent alone (the live process is gone): whether it sent is persisted. */
         fun afterDeath(outcome: Outcome, intent: LiveIntent, nowMs: Long) =
-            OutcomeRecord(outcome, intent.startedAtMs, nowMs, everSent = intent.sent)
+            OutcomeRecord(outcome, intent.startedAtMs, nowMs, everSent = intent.sent,
+                isoOnlyAtInterruption = outcome == Outcome.INTERRUPTED && intent.iso && !intent.sending)
     }
 }
 
 internal class OutcomeStore(private val file: File) {
     @Synchronized fun record(r: OutcomeRecord) {
         file.writeText(JSONObject().put("v", 2).put("outcome", r.outcome.name).put("started", r.broadcastStartedAtMs)
-            .put("ended", r.endedAtMs).put("sent", r.everSent).also { o -> r.failure?.let { o.put("failure", it) } }.toString())
+            .put("ended", r.endedAtMs).put("sent", r.everSent).put("iso_only_at_interruption", r.isoOnlyAtInterruption)
+            .also { o -> r.failure?.let { o.put("failure", it) } }.toString())
     }
     /**
      * Read, kept until [clear] (dismissed, or the next Go live): an ending the person did not choose may only be seen
@@ -99,7 +101,7 @@ internal class OutcomeStore(private val file: File) {
         val o = JSONObject(file.readText())
         require(o.getInt("v") == 2)
         OutcomeRecord(Outcome.valueOf(o.getString("outcome")), o.getLong("started"), o.getLong("ended"),
-            o.getBoolean("sent"), o.optString("failure").takeIf { it.isNotEmpty() })
+            o.getBoolean("sent"), o.optString("failure").takeIf { it.isNotEmpty() }, o.optBoolean("iso_only_at_interruption", false))
     }.getOrNull().also { if (it == null) file.delete() }
 
     @Synchronized fun clear() { file.delete() }
@@ -123,7 +125,9 @@ internal object OutcomeNote {
         // A late tap on "interrupted" (lead): it ended when the app was lost; say so, and that it is not live now.
         if (r.outcome == Outcome.INTERRUPTED) {
             val ago = ((nowMs - r.endedAtMs) / 60_000).coerceAtLeast(0)
-            return "Broadcast ended " + (if (ago < 1) "just now" else "$ago min ago") + " · the app was closed · not live now"
+            val whenText = if (ago < 1) "just now" else "$ago min ago"
+            return if (r.isoOnlyAtInterruption) "Recording interrupted $whenText · may be incomplete · not live now"
+                else "Broadcast ended $whenText · the app was closed · not live now"
         }
         if (r.outcome == Outcome.ISO_FAILED) return "ISO recording failed" + (r.failure?.let { " · $it" } ?: "")
         if (!r.everSent) return "Didn't go live" + (r.failure?.let { " · $it" } ?: " · nothing was sent")

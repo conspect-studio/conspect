@@ -77,7 +77,7 @@ class BatteryRuleTest {
         for ((i, rebooted) in listOf(flat to false, flat.copy(charging = true) to true, flat.copy(batteryPercent = 20) to true,
                 intent to true)) {
             val fx = outcome(i, rebooted)
-            assertEquals("$i $rebooted", listOf(LiveEffect.PostInterrupted), fx)
+            assertEquals("$i $rebooted", listOf(LiveEffect.PostInterrupted(isoOnly = false)), fx)
         }
     }
 
