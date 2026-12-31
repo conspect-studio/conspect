@@ -21,7 +21,7 @@ TEST_CLASS = es.APP_ID + '.iso.IsoCameraInstrumentedTest'
 AVD = 'conspect-iso-phone-ci'
 REVIEW = {'iso-review-phone': 'phone', 'iso-review-tablet': 'tablet'}
 REVIEW_CLASS = es.APP_ID + '.iso.IsoLibraryReviewTest'
-REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable']
+REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable', 'no-export']
 REVIEW_STATES += ['choice-off', 'choice-live-mic', 'choice-record-mic', 'choice-mic-only']
 REVIEW_STATES += ['active-both', 'active-mic-only', 'active-saving', 'active-file-only']
 

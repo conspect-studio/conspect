@@ -52,6 +52,7 @@ class IsoLibraryReviewTest {
         Case("recovered", Status.RECOVERED, S.iso_library_recovered, S.iso_library_recovered_reason),
         Case("unknown", Status.UNKNOWN, S.iso_library_unknown, S.iso_library_unknown_reason),
         Case("unplayable", null, S.iso_library_incomplete, S.iso_library_reason),
+        Case("no-export", null, S.iso_library_incomplete, S.iso_library_no_export),
     )
     private fun Case.id() = "8600000${cases.indexOf(this) + 1}-0000-4000-8000-000000000000"
     private fun Case.title() = app.getString(S.iso_library_take, id().take(8))
@@ -97,7 +98,7 @@ class IsoLibraryReviewTest {
                     val playable = case.status != null
                     views.visible(case.title()) && views.visible(label) && (reason == null || views.visible(reason)) &&
                         views.has(export) == playable && views.has(app.getString(S.iso_library_silent)) == playable &&
-                        (if (playable) !views.has(rawExport) else views.filterIsInstance<Button>()
+                        (if (playable || case.reason == S.iso_library_no_export) !views.has(rawExport) else views.filterIsInstance<Button>()
                             .singleOrNull { it.text.toString() == rawExport }?.let { it.isShown && it.isEnabled && it.isClickable } == true) &&
                         views.filterIsInstance<Button>().any { it.text.startsWith(app.getString(S.iso_library_play)) } == playable &&
                         (playable || views.has(app.getString(S.iso_library_keep)))
@@ -116,7 +117,7 @@ class IsoLibraryReviewTest {
                     }
                 }
             }
-            check(initial == store.list() && store.incompleteIds() == listOf(cases.last().id()))
+            check(initial == store.list() && store.incompleteIds().sorted() == cases.filter { it.status == null }.map { it.id() })
         } finally {
             cases.forEach { check(store.delete(it.id())) }
         }
@@ -268,7 +269,11 @@ class IsoLibraryReviewTest {
             val dir = File(root, case.id())
             check(dir.mkdir())
             val file = File(dir, "pending-silent.mp4")
-            file.writeBytes(if (case.status == null) bytes.copyOf(32) else bytes)
+            file.writeBytes(when {
+                case.reason == S.iso_library_no_export -> byteArrayOf()
+                case.status == null -> bytes.copyOf(32)
+                else -> bytes
+            })
             check(file.setLastModified(1_735_732_800_000L - index * 60_000L))
             if (case.status != null && case.status != Status.RECOVERED) {
                 check(store.publish(case.id(), case.status)?.status == case.status)
@@ -276,7 +281,7 @@ class IsoLibraryReviewTest {
         }
         check(store.recover().single().status == Status.RECOVERED)
         check(store.list().map { it.status } == cases.mapNotNull { it.status })
-        check(store.incompleteIds() == listOf(cases.last().id()))
+        check(store.incompleteIds().sorted() == cases.filter { it.status == null }.map { it.id() })
         return store
     }
 
