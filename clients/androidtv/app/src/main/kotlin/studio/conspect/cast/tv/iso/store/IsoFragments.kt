@@ -13,8 +13,8 @@ import java.nio.channels.FileChannel
  * process kill, a crash or a flat battery leaves a prefix of the file. [lastCompleteFragmentEnd] finds where the last
  * whole fragment ends and [truncateToFragments] cuts the torn tail, after which the file plays to that point.
  *
- * No 4 GB ceiling: every box size is read as 32-bit or 64-bit (`largesize`), offsets are Long, and the media3
- * fragment writer puts a 64-bit base offset in each `tfhd`; each `mdat` holds only one fragment.
+ * No 4 GB ceiling: every box size is read as 32-bit or 64-bit (`largesize`), offsets are Long, and the
+ * fragment writer uses `trun` data offsets relative to each `moof`; each `mdat` holds only one fragment.
  */
 internal object IsoFragments {
     private const val FTYP = 0x66747970

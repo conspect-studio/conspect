@@ -12,8 +12,8 @@ import java.nio.ByteBuffer
  * fragment plus whatever the storage had not yet made durable.
  *
  * Layout: `ftyp` (iso6, compatible isom/mp41/dash) and `moov` (mvhd, one trak per track, mvex/trex) once; then per
- * fragment `moof` (mfhd, one traf per track: tfhd with a 64-bit base offset, tfdt with the 64-bit decode time, trun
- * with per-sample duration, size and flags) + `mdat`. A box over 4 GiB uses the 64-bit size; offsets are Long, so there
+ * fragment `moof` (mfhd, one traf per track: tfhd with default-base-is-moof, tfdt with the 64-bit decode time, trun
+ * with a moof-relative data offset and per-sample duration, size and flags) + `mdat`. File positions are Long, so there
  * is no 4 GB ceiling on any Android version (MediaMuxer had one before Android 11).
  *
  * Samples arrive as encoder output: AVC/HEVC in length-prefixed (AVCC/HVCC) form with the codec configuration record

@@ -243,6 +243,27 @@ class FragmentedIsoWriterTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun fragmentOffsetsSizesAndFlagsDoNotCountAsAudioTicks() {
+        val dir = Files.createTempDirectory("fiso").toFile()
+        try {
+            for (count in listOf(1, 3)) {
+                val file = File(dir, "$count.mp4")
+                val writer = FragmentedIsoWriter(file, listOf(
+                    TrackSpec(Codec.Aac(byteArrayOf(0x11, 0x88.toByte()), 48_000, 1, 128_000), 48_000)),
+                    captureStartUnixMs = 0)
+                repeat(count) { i ->
+                    // Round up to whole microseconds so the writer's floor conversion preserves the intended tick.
+                    val ptsUs = (i * 1024L * 1_000_000 + 47_999) / 48_000
+                    assertTrue(writer.add(0, ByteArray(17 + i), ptsUs, true))
+                }
+                writer.close()
+                RandomAccessFile(file, "r").use { f ->
+                    assertEquals(mapOf(1 to count * 1024L), IsoFragments.durations(f.channel)!!.endTicks)
+                }
+            }
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun samplesGoingBackwardsAreRefusedAndCounted() {
         val dir = Files.createTempDirectory("fiso").toFile()
         try {
