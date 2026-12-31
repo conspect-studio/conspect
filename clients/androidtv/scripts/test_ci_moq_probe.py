@@ -489,7 +489,10 @@ class LiveScreensTest(unittest.TestCase):
         mp.cc.screencap = lambda d: (_ for _ in ()).throw(RuntimeError('no screen'))
         try:
             with tempfile.TemporaryDirectory() as d:
-                r = mp.live_screens(Dev(), 'fp', Rec(), Path(d), sleep=lambda s: None)
+                out = Path(d) / 'screens'
+                out.mkdir()
+                r = mp.live_screens(Dev(), 'fp', Rec(), out, sleep=lambda s: None)
+                self.assertTrue((Path(d) / 'stages-screens.json').is_file())
         finally:
             mp.cc.screencap = orig
         self.assertTrue(r['live'])
@@ -537,7 +540,10 @@ class LiveScreensCrashTest(unittest.TestCase):
         mp.cc.screencap = lambda d: (_ for _ in ()).throw(RuntimeError('no screen'))
         try:
             with tempfile.TemporaryDirectory() as d:
-                r = mp.live_screens(Dev(), 'fp', Rec(), Path(d), sleep=lambda s: None)
+                out = Path(d) / 'screens'
+                out.mkdir()
+                r = mp.live_screens(Dev(), 'fp', Rec(), out, sleep=lambda s: None)
+                self.assertTrue((Path(d) / 'stages-screens.json').is_file())
         finally:
             mp.cc.screencap = orig
         crashed = lambda k: any('crashed earlier' in w for w in r[k].get('why', []))
