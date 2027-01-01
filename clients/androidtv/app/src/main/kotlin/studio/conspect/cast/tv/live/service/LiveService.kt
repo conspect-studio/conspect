@@ -384,7 +384,6 @@ class LiveService : Service() {
 
     override fun onDestroy() {
         main.removeCallbacks(expireStopPrompt)
-        main.removeCallbacks(expireStopPrompt)
         pendingSaves.destroy()
         if (activeRig === rig) { activeRig = null; activeBroadcast = false }
         else if (rig == null && activeRig == null) activeBroadcast = false
