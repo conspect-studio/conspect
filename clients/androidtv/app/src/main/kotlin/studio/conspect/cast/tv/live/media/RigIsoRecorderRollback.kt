@@ -4,6 +4,8 @@ package studio.conspect.cast.tv.live.media
 internal interface RigIsoRecorderHooks {
     fun acquired(name: String) {}
     fun released(name: String) {}
+    /** On the file thread, before the writer is opened. */
+    fun openingFile() {}
 }
 
 /** What a constructor has taken so far, given back newest first if it does not finish. Single-threaded. */

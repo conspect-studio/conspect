@@ -51,7 +51,7 @@ internal class RigIsoRecorder(
      * Off by default: the YUV path stays the fallback until the GL path passes the emulator legs.
      */
     surfaceInput: Boolean = false,
-    hooks: RigIsoRecorderHooks = object : RigIsoRecorderHooks {},
+    private val hooks: RigIsoRecorderHooks = object : RigIsoRecorderHooks {},
 ) {
     /** The encoder's input Surface in GL mode (null in YUV mode). */
     val inputSurface: android.view.Surface?
@@ -405,25 +405,35 @@ internal class RigIsoRecorder(
 
     private fun main(work: () -> Unit) = handler.post(work)
 
-    private fun formatReady(isVideo: Boolean, format: MediaFormat) = synchronized(mux) {
+    internal fun formatReady(isVideo: Boolean, format: MediaFormat) = synchronized(mux) {
         try {
             if (isVideo) { videoFormat = format; videoTrack = 0 } else { audioFormat = format; audioTrack = 1 }
             if (videoTrack >= 0 && (audio == null || audioTrack >= 0) && !muxing && !fileSealed) {
                 val tracks = trackSpecs(checkNotNull(videoFormat), audioFormat)
-                val opened = java.util.concurrent.CountDownLatch(1)
-                var openError: Exception? = null
-                fileHandler.post {
-                    try { writer = FragmentedIsoWriter(file, tracks, captureStartUnixMs = captureStartUnixMs) }
-                    catch (e: Exception) { openError = e }
-                    opened.countDown()
-                }
-                opened.await(2, TimeUnit.SECONDS)
-                openError?.let { throw it }
+                openFile(tracks)
                 muxing = true
                 // The writer starts at the first video keyframe; it refuses earlier non-key video itself.
                 early.drain { (v, bytes, info) -> toFile(v, bytes, info.presentationTimeUs, info.flags) }
             }
         } catch (e: Exception) { fail(e) }
+    }
+
+    /**
+     * Opens the writer without waiting for it: a codec callback holds [mux] here. Samples posted after this run after
+     * it (one FIFO thread), bounded by [MAX_QUEUED]. A failed or overdue open fails the take; a writer that opens late
+     * is still closed by [finish].
+     */
+    private fun openFile(tracks: List<FragmentedIsoWriter.TrackSpec>) {
+        val opened = java.util.concurrent.atomic.AtomicBoolean()
+        fileHandler.post {
+            try {
+                hooks.openingFile()
+                writer = FragmentedIsoWriter(file, tracks, captureStartUnixMs = captureStartUnixMs)
+            } catch (e: Throwable) {
+                main { fail(e.asException("iso-file")) }
+            } finally { opened.set(true) }
+        }
+        handler.postDelayed({ if (!opened.get()) fail(java.io.IOException("ISO file open timed out")) }, OPEN_TIMEOUT_MS)
     }
 
     private fun trackSpecs(v: MediaFormat, a: MediaFormat?): List<FragmentedIsoWriter.TrackSpec> {
@@ -468,6 +478,7 @@ internal class RigIsoRecorder(
     companion object {
         /** File-thread backlog limit: ~10 s at 5 Mb/s, ~1.4 s at 45 Mb/s. Beyond it the disk cannot keep up. */
         const val MAX_QUEUED = 8L * 1024 * 1024
+        const val OPEN_TIMEOUT_MS = 2_000L
     }
     private fun endAudio(index: Int) {
         queueAudioEos(index)
