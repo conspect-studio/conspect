@@ -38,12 +38,17 @@ SRT_NAMES = tuple(sorted(es.SRT_METHODS))
 HEAD = "a" * 40
 
 
-def srt_run(names=SRT_NAMES, *, cls=None, code="0", total=5, tail="\nOK (5 tests)\n\nINSTRUMENTATION_CODE: -1\n"):
+SRT_SUMMARY = f"OK ({es.SRT_EXPECTED_TESTS} tests)"
+
+
+def srt_run(names=SRT_NAMES, *, cls=None, code="0", total=es.SRT_EXPECTED_TESTS, tail=None):
     """`am instrument -r` output: a start and an end record per test, each ended by its status code."""
     def record(name, status):
         return (f"INSTRUMENTATION_STATUS: class={cls or es.SRT_TEST_CLASS}\nINSTRUMENTATION_STATUS: numtests={total}\n"
                 f"INSTRUMENTATION_STATUS: stream=\n.\nINSTRUMENTATION_STATUS: test={name}\n"
                 f"INSTRUMENTATION_STATUS_CODE: {status}\n")
+    if tail is None:
+        tail = f"\n{SRT_SUMMARY}\n\nINSTRUMENTATION_CODE: -1\n"
     return "".join(record(name, "1") + record(name, code if name == names[-1] else "0") for name in names) + tail
 
 
@@ -683,11 +688,11 @@ class LaunchAndInstrumentTests(unittest.TestCase):
 
 
 class SrtResultTests(unittest.TestCase):
-    def test_five_distinct_passes_of_the_class_are_accepted(self):
+    def test_all_required_passes_of_the_class_are_accepted(self):
         self.assertEqual(es.parse_srt(srt_run(), 0), sorted(SRT_NAMES))
         self.assertEqual(es.parse_srt(srt_run().replace("\n", "\r\n"), 0), sorted(SRT_NAMES))
 
-    def test_anything_but_five_passes_is_refused(self):
+    def test_anything_but_all_required_passes_is_refused(self):
         cases = {
             "previous failed invocation": "INSTRUMENTATION_CODE: 0\n" + srt_run(),
             "previous successful invocation": "INSTRUMENTATION_CODE: -1\n" + srt_run(),
@@ -696,21 +701,23 @@ class SrtResultTests(unittest.TestCase):
             "overwritten class": "INSTRUMENTATION_STATUS: class=other\n" + srt_run(),
             "overwritten count": "INSTRUMENTATION_STATUS: numtests=6\n" + srt_run(),
             "malformed status": "INSTRUMENTATION_STATUS_CODE: bad\n" + srt_run(),
-            "substitute method": srt_run(SRT_NAMES[:4] + ("substitute",)),
-            "wrong advertised count": srt_run(total=6),
+            "substitute stall method": srt_run(tuple(
+                "substitute" if name == "aTenSecondReaderStallRecoversAtAWholeKeyframe" else name for name in SRT_NAMES
+            )),
+            "wrong advertised count": srt_run(total=es.SRT_EXPECTED_TESTS + 1),
             "missing start": srt_run().split("INSTRUMENTATION_STATUS_CODE: 1\n", 1)[1],
             "mismatched start": srt_run().replace(f"test={SRT_NAMES[0]}", "test=other", 1),
             "extra start": srt_run().split("INSTRUMENTATION_STATUS_CODE: 0\n", 1)[0] + srt_run(),
             "skipped by assumption": srt_run(code="-4"),
             "ignored": srt_run(code="-3"),
             "error": srt_run(code="-1"),
-            "five passes and one skipped": srt_run(SRT_NAMES + ("more",), code="-4"),
-            "one test twice": srt_run(SRT_NAMES[:4] + SRT_NAMES[:1]),
+            "all passes and one skipped": srt_run(SRT_NAMES + ("more",), code="-4"),
+            "one test twice": srt_run(SRT_NAMES[:-1] + SRT_NAMES[:1]),
             "another class": srt_run(cls=es.TEST_CLASS),
-            "six run": srt_run(SRT_NAMES + ("more",)),
-            "two summaries": srt_run(tail="\nOK (5 tests)\nOK (5 tests)\n\nINSTRUMENTATION_CODE: -1\n"),
-            "no end code": srt_run(tail="\nOK (5 tests)\n"),
-            "runner failed": srt_run(tail="\nOK (5 tests)\n\nINSTRUMENTATION_CODE: 0\n"),
+            "extra pass": srt_run(SRT_NAMES + ("more",)),
+            "two summaries": srt_run(tail=f"\n{SRT_SUMMARY}\n{SRT_SUMMARY}\n\nINSTRUMENTATION_CODE: -1\n"),
+            "no end code": srt_run(tail=f"\n{SRT_SUMMARY}\n"),
+            "runner failed": srt_run(tail=f"\n{SRT_SUMMARY}\n\nINSTRUMENTATION_CODE: 0\n"),
             "the smoke class": OK_RUN,
         }
         for name, out in cases.items():
@@ -726,7 +733,7 @@ class SrtResultTests(unittest.TestCase):
         import re
         self.assertEqual(set(re.findall(r"@Test\s+fun\s+(\w+)\(", source)), es.SRT_METHODS)
         self.assertEqual(source.count("@Test "), es.SRT_EXPECTED_TESTS)
-        self.assertEqual(es.SRT_EXPECTED_TESTS, 5)
+        self.assertEqual(es.SRT_EXPECTED_TESTS, 6)
         self.assertNotIn("@Ignore", source)
         self.assertNotIn("assume", source)
 

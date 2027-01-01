@@ -878,7 +878,7 @@ def srt_attestation(log_path: pathlib.Path, head: str) -> dict:
 
 
 def require_srt(record: dict, staged: pathlib.Path) -> None:
-    """The five tests passed at this head, on this device's ABI, with the smoke's own APKs, and the log is that run's."""
+    """All required tests passed at this head, on this ABI, with the smoke's APKs and matching runner log."""
     srt = record.get("srt_messages") or {}
     smoke_apks = record["smoke"]["apk_sha256"]
     if (srt.get("result") != "passed" or srt.get("test_class") != es.SRT_TEST_CLASS

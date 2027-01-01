@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Device only, and not part of any CI run: the real [SrtDataSource] against the libsrt that srtdroid ships, over
+ * Device only, in the TV capture lane: the real [SrtDataSource] against the libsrt that srtdroid ships, over
  * loopback. A refused sequence path fails here, it is not skipped. Run it on every shipped ABI (arm64-v8a, armeabi-v7a,
  * x86_64): until then that path is proven on a host build of libsrt alone.
  */
@@ -84,6 +84,7 @@ class SrtMessagesInstrumentedTest {
             m[at + 3] = (0x10 or ((id * 7 + part) and 15)).toByte()
             if (part == 0) byteArrayOf(0, 0, 1, 0xe0.toByte(), 0, 0, 1, if (id % 10 == 0) 5 else 1).copyInto(m, at + 4)
             m[at + 20] = id.toByte()
+            ByteBuffer.wrap(m).putInt(at + 24, id) // a ten-second run wraps the one-byte marker many times
         }
     }
 
@@ -132,6 +133,79 @@ class SrtMessagesInstrumentedTest {
         assertEquals((0..3) + (30..39), pictures(c.source, last = 39))
         assertEquals(1, losses.get())
         assertEquals("every chosen message was lost at least once", 16, relay.dropped.size)
+    }
+
+    /**
+     * ADR-0114 reader stall, not a silent peer or a relay dropping a scripted range. Fail on disconnect: a new
+     * connection with this same one-use selector would not demonstrate player recovery. This measures the source's
+     * output and sampled process Java heap, not a decoded Media3 frame or the engine's separate RSS soak.
+     */
+    @Test fun aTenSecondReaderStallRecoversAtAWholeKeyframe() {
+        val c = connect(listener())
+        assertTrue(c.source.sequenced)
+        assertEquals(2 * 1024 * 1024, SrtConfig.RCVBUF_BYTES)
+        val sent = AtomicInteger()
+        val sender = workers.submit {
+            while (!Thread.currentThread().isInterrupted) {
+                val message = picture(sent.get())
+                check(c.peer.send(message) == message.size) { "short SRT send" }
+                sent.incrementAndGet()
+                Thread.sleep(2)
+            }
+        }
+        val runtime = Runtime.getRuntime()
+        fun used() = runtime.totalMemory() - runtime.freeMemory()
+        try {
+            assertEquals((0..11).toList(), pictures(c.source, last = 11))
+            assertEquals(0, losses.get())
+            val baseline = used()
+            var peak = baseline
+            val start = android.os.SystemClock.elapsedRealtime()
+            val before = sent.get()
+            var previous = before
+            // No source reads until the full ten seconds have elapsed. A blocked sender is not a valid load.
+            do {
+                Thread.sleep(250)
+                peak = maxOf(peak, used())
+                val now = sent.get()
+                assertTrue("sender stopped during the stall at $now", now > previous)
+                previous = now
+            } while (android.os.SystemClock.elapsedRealtime() - start < 10_000L)
+            val count = previous - before
+            assertTrue("only $count messages during the stall", count.toLong() * 7 * 188 > SrtConfig.RCVBUF_BYTES)
+            val recovered = workers.submit(Callable {
+                val packet = ByteArray(188)
+                val bytes = ByteBuffer.wrap(packet)
+                var last = 11
+                var restart = -1
+                while (restart < 0 || last < restart + 10 || last < previous) {
+                    var id = -1
+                    for (part in 0 until 7) {
+                        var n = 0
+                        while (n < packet.size) n += c.source.read(packet, n, packet.size - n).also { check(it > 0) }
+                        if (part == 0) id = bytes.getInt(24)
+                        assertEquals(id, bytes.getInt(24))
+                        assertEquals((id * 7 + part) and 15, packet[3].toInt() and 15)
+                        if (part == 0 && id != last + 1) {
+                            assertTrue("non-monotonic restart $last -> $id", id > last)
+                            assertEquals("dependent picture after gap at $id", 0, id % 10)
+                            assertEquals(5, packet[11].toInt())
+                            restart = id
+                        }
+                    }
+                    last = id
+                    check(last < previous + 1000) { "no bounded keyframe recovery after stall" }
+                }
+                restart
+            }).soon()
+            peak = maxOf(peak, used())
+            if (sender.isDone) sender.soon()
+            assertTrue("expected one to three loss events, got $losses", losses.get() in 1..3)
+            android.util.Log.i("SrtStall", "sent=$count restart=$recovered heapGrowth=${peak - baseline} bytes")
+            assertTrue("Java heap grew by ${peak - baseline} bytes", peak - baseline <= 16L * 1024 * 1024)
+        } finally {
+            sender.cancel(true)
+        }
     }
 
     /** A silent peer is a timeout that the read survives; closing the source ends the read that is waiting. */

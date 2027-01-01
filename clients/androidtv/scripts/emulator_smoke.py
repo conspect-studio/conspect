@@ -56,6 +56,7 @@ SRT_METHODS = frozenset({
     "theProductionSourceUsesSequencesOnEveryConnection",
     "aRealGapThatTheCounterHidesRestartsAtTheNextKeyframeOnce",
     "aSilentPeerKeepsTheReadWaitingAndCloseEndsIt",
+    "aTenSecondReaderStallRecoversAtAWholeKeyframe",
     "aRefusedSetupStillPlaysThroughSrtdroid",
     "sequencesAreConsecutiveAndATimeoutIsATimeout",
 })
@@ -429,7 +430,7 @@ class SrtQualification(typing.NamedTuple):
 
 
 def parse_srt(out: str, rc: int) -> list[str]:
-    """The five test names. Stricter than the smoke: every status is a start or a pass, of this class, each test once."""
+    """Every required test name, with exactly one start and pass per method of this class."""
     parse_instrument(out, rc, SRT_EXPECTED_TESTS)
     passed, fields = [], {}
     active = None
