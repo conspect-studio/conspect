@@ -122,10 +122,10 @@
     <string name="live_text_only_stop_ends">Only Stop ends it</string>
     <string name="live_alert_left_text">You left the app. Conspect keeps broadcasting to %1$s.</string>
     <string name="live_alert_left_text_public">You left the app. Conspect keeps broadcasting.</string>
-    <string name="live_alert_on_air_again">On air again</string>
-    <string name="live_alert_on_air_camera_mic">Camera and mic are on air again</string>
-    <string name="live_alert_on_air_camera">Camera is on air again</string>
-    <string name="live_alert_on_air_mic">Mic is on air again</string>
+    <string name="live_alert_on_air_again">Sending again</string>
+    <string name="live_alert_on_air_camera_mic">Sending camera and mic again</string>
+    <string name="live_alert_on_air_camera">Sending camera again</string>
+    <string name="live_alert_on_air_mic">Sending mic again</string>
     <string name="live_alert_mic_taken">Mic in call</string>
     <string name="live_alert_mic_taken_no_picture">Conspect does not send mic sound during the call.</string>
     <string name="live_alert_call_ended">Call ended</string>
@@ -164,7 +164,7 @@
     <string name="live_alert_sound_refused">Studio refused the sound · picture only · trying again</string>
     <string name="live_alert_refused_text">The rest of the broadcast continues. Open the app for the reason.</string>
     <string name="live_alert_quality_lowered">Sending at lower quality</string>
-    <string name="live_alert_quality_lowered_text">The phone is warm. Quality steps back up by itself.</string>
+    <string name="live_alert_quality_lowered_text">Live quality adjusts automatically.</string>
     <string name="live_alert_battery_low_recording">Battery low · still recording</string>
     <string name="live_alert_battery_low_recording_text">Recording continues until the phone switches off. Plug in to keep going.</string>
     <string name="live_alert_iso_stalled_recording">Recording is not saving</string>

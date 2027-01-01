@@ -35,7 +35,7 @@ class LiveStopHoldTest {
         val controller = Robolectric.buildActivity(LiveActivity::class.java).create(savedState)
         try {
             val nextState = android.os.Bundle()
-            controller.get().onSaveInstanceState(nextState)
+            controller.saveInstanceState(nextState)
             org.junit.Assert.assertEquals("front-camera", nextState.getString("cameraId"))
         } finally {
             controller.destroy()
