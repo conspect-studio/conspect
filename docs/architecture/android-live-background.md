@@ -15,7 +15,6 @@ Deploy the compatible engine before releasing connected Android publishing. A la
 | Event | Effect |
 |---|---|
 | Hold-to-stop in the app, or the notification's Stop and its confirm | Live stops. The ISO keeps recording until its own stop. |
-| "Stop all" in the app | Live and the ISO stop. |
 | Android's Stop (task manager) or force-stop | Ends everything. The next launch shows "Stopped by you". |
 | Low battery, not charging | At 15 %, use half-size video; at 10 %, use the lowest resolution. Warn at 15 %, 10 %, and 5 %. Battery level alone does not stop the broadcast or turn off video. |
 | Android shuts down the phone | The broadcast ends. A battery shutdown can show "Ended: battery" on the next launch. |
@@ -25,7 +24,8 @@ Deploy the compatible engine before releasing connected Android publishing. A la
 | Heat | Reduce bitrate at moderate heat and resolution at severe or critical heat. Video keeps its configured frame rate. At Android's emergency or shutdown thermal status, the app switches to audio only. |
 | Storage full | The ISO closes. Live continues. |
 | Encoder, camera or audio error | Only that part restarts, at once and then with backoff, for as long as live runs. |
-| Network loss, engine restart, refused sign-in refresh | Retried for ever. A refused refresh is only a "Sign in again" notice. |
+| Network loss or engine restart | The app retries the connection automatically while the broadcast is still running and has a usable session. |
+| Sign-in refresh refused and session lost | Sending pauses. The app posts “Sign in to keep sending” and the Live screen shows “Sign in to resume live”. Sign in with the same account to recover the running broadcast. |
 | Process killed by the system | "Broadcast interrupted · open Conspect". The alert opens the live screen and does not start a broadcast, regardless of elapsed time. The connection is not restored from disk. Reconnect to the studio and select **Go live** to broadcast again. |
 | Named person codes (taken over, operator ended, member removed, right to send removed, engine unlinked, stopped elsewhere, organisation or account ended) | Sending pauses and the app shows the reason. If ISO recording is active, it continues. A new broadcast depends on studio access and a valid session. |
 
@@ -51,6 +51,7 @@ Deploy the compatible engine before releasing connected Android publishing. A la
 | `FOREGROUND_SERVICE_CAMERA` | Type `camera`: the picture keeps going while the app is not visible (Android 14+). |
 | `FOREGROUND_SERVICE_MICROPHONE` | Type `microphone`: the mic keeps going while the app is not visible (Android 14+). |
 | `FOREGROUND_SERVICE_MEDIA_PLAYBACK` | Type `mediaPlayback`: the programme return keeps playing in the background. |
+| `MODIFY_AUDIO_SETTINGS` | Selects the audio route for programme return. |
 | `POST_NOTIFICATIONS` | The ongoing live notification (state, Mute, Stop) and the interruption alert (Android 13+ runtime grant). |
 | `WAKE_LOCK` | A partial wake lock while live, so Doze does not suspend the encoders. |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | The readiness check asks for the exemption. Without it, Doze and OEM battery managers stop long broadcasts. |
@@ -70,7 +71,7 @@ Not added:
 3. **`POST_NOTIFICATIONS`**: the runtime request is made in the readiness check.
 4. **Data safety**
    - Camera and microphone media are sent only to the engine that the user chose. Nothing is sent to third parties.
-   - The persisted live intent holds ids only.
+   - The local live intent stores engine and source IDs, an optional studio display name, start and heartbeat timestamps, media choices (including the optional camera ID), sending state, and battery and charging state. It contains no credentials or URLs.
 
 ## Proof
 
