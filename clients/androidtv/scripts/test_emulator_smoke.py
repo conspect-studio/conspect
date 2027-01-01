@@ -689,6 +689,13 @@ class SrtResultTests(unittest.TestCase):
 
     def test_anything_but_five_passes_is_refused(self):
         cases = {
+            "previous failed invocation": "INSTRUMENTATION_CODE: 0\n" + srt_run(),
+            "previous successful invocation": "INSTRUMENTATION_CODE: -1\n" + srt_run(),
+            "crash before success": "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\n" + srt_run(),
+            "overwritten method": "INSTRUMENTATION_STATUS: test=wrong\n" + srt_run(),
+            "overwritten class": "INSTRUMENTATION_STATUS: class=other\n" + srt_run(),
+            "overwritten count": "INSTRUMENTATION_STATUS: numtests=6\n" + srt_run(),
+            "malformed status": "INSTRUMENTATION_STATUS_CODE: bad\n" + srt_run(),
             "substitute method": srt_run(SRT_NAMES[:4] + ("substitute",)),
             "wrong advertised count": srt_run(total=6),
             "missing start": srt_run().split("INSTRUMENTATION_STATUS_CODE: 1\n", 1)[1],

@@ -433,8 +433,20 @@ def parse_srt(out: str, rc: int) -> list[str]:
     parse_instrument(out, rc, SRT_EXPECTED_TESTS)
     passed, fields = [], {}
     active = None
+    finished = False
     for line in (raw.rstrip("\r") for raw in out.splitlines()):
+        if finished and line.strip():
+            raise Fail("instrument-status", "unexpected output after the SRT runner finished")
+        if line.startswith("INSTRUMENTATION_CODE:"):
+            if line.strip() != "INSTRUMENTATION_CODE: -1":
+                raise Fail("instrument-status", "unexpected SRT runner exit code")
+            finished = True
+            continue
+        if line.startswith(("INSTRUMENTATION_RESULT: shortMsg=", "INSTRUMENTATION_RESULT: longMsg=")):
+            raise Fail("instrument-status", "SRT runner reported an instrumentation error")
         if match := re.match(r"INSTRUMENTATION_STATUS: (class|test|numtests)=(.*)$", line):
+            if match.group(1) in fields:
+                raise Fail("instrument-status", f"duplicate SRT status field: {match.group(1)}")
             fields[match.group(1)] = match.group(2)
         elif match := re.match(r"INSTRUMENTATION_STATUS_CODE: (-?\d+)$", line):
             if match.group(1) not in ("0", "1") or fields.get("class") != SRT_TEST_CLASS or not fields.get("test"):
@@ -451,7 +463,9 @@ def parse_srt(out: str, rc: int) -> list[str]:
                 passed.append(active)
                 active = None
             fields = {}
-    if active is not None or fields:
+        elif line.startswith("INSTRUMENTATION_STATUS_CODE:"):
+            raise Fail("instrument-status", "malformed SRT status code")
+    if not finished or active is not None or fields:
         raise Fail("instrument-status", "unfinished SRT status record")
     if set(passed) != SRT_METHODS:
         raise Fail("instrument-count", f"the passing tests are not {SRT_EXPECTED_TESTS} different ones: {passed}")
