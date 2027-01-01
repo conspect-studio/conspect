@@ -689,6 +689,10 @@ class SrtResultTests(unittest.TestCase):
 
     def test_anything_but_five_passes_is_refused(self):
         cases = {
+            "wrong advertised count": srt_run(total=6),
+            "missing start": srt_run().split("INSTRUMENTATION_STATUS_CODE: 1\n", 1)[1],
+            "mismatched start": srt_run().replace("test=opens", "test=other", 1),
+            "extra start": srt_run().split("INSTRUMENTATION_STATUS_CODE: 0\n", 1)[0] + srt_run(),
             "skipped by assumption": srt_run(code="-4"),
             "ignored": srt_run(code="-3"),
             "error": srt_run(code="-1"),

@@ -425,15 +425,27 @@ def parse_srt(out: str, rc: int) -> list[str]:
     """The five test names. Stricter than the smoke: every status is a start or a pass, of this class, each test once."""
     parse_instrument(out, rc, SRT_EXPECTED_TESTS)
     passed, fields = [], {}
+    active = None
     for line in (raw.rstrip("\r") for raw in out.splitlines()):
-        if match := re.match(r"INSTRUMENTATION_STATUS: (class|test)=(.*)$", line):
+        if match := re.match(r"INSTRUMENTATION_STATUS: (class|test|numtests)=(.*)$", line):
             fields[match.group(1)] = match.group(2)
         elif match := re.match(r"INSTRUMENTATION_STATUS_CODE: (-?\d+)$", line):
             if match.group(1) not in ("0", "1") or fields.get("class") != SRT_TEST_CLASS or not fields.get("test"):
                 raise Fail("instrument-status", f"status {match.group(1)} of {fields} is not a start or pass of {SRT_TEST_CLASS}")
-            if match.group(1) == "0":
-                passed.append(fields["test"])
+            if fields.get("numtests") != str(SRT_EXPECTED_TESTS):
+                raise Fail("instrument-count", "SRT runner reported an inconsistent test count")
+            if match.group(1) == "1":
+                if active is not None:
+                    raise Fail("instrument-status", "SRT test started before the previous test finished")
+                active = fields["test"]
+            else:
+                if active != fields["test"]:
+                    raise Fail("instrument-status", "SRT pass does not match its start")
+                passed.append(active)
+                active = None
             fields = {}
+    if active is not None or fields:
+        raise Fail("instrument-status", "unfinished SRT status record")
     if len(set(passed)) != SRT_EXPECTED_TESTS:
         raise Fail("instrument-count", f"the passing tests are not {SRT_EXPECTED_TESTS} different ones: {passed}")
     return sorted(passed)
