@@ -474,16 +474,20 @@ internal class CameraVideoSource(private val context: Context, initialId: String
     private companion object { const val STOP_WAIT_MS = 1_500L }
 }
 
-/** The device's cameras, facing included (none on failure). */
-internal fun cameraList(m: CameraManager?): List<Cam> = runCatching {
-    m!!.cameraIdList.mapNotNull { id ->
-        val c = m.getCameraCharacteristics(id)
-        val yuv = runCatching { c[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]?.getOutputSizes(ImageFormat.YUV_420_888)?.size }.getOrNull() ?: 0
-        // Lead: only cameras the live path can open and read (BACKWARD_COMPATIBLE with a YUV output).
-        if (!CameraChoice.usable(c[CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES], yuv)) null
-        else Cam(id, c[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_FRONT)
+/** The device's usable cameras. A camera that disappears during enumeration does not hide the others. */
+internal fun cameraList(m: CameraManager?): List<Cam> {
+    if (m == null) return emptyList()
+    val ids = runCatching { m.cameraIdList }.getOrElse { return emptyList() }
+    return ids.mapNotNull { id ->
+        runCatching {
+            val c = m.getCameraCharacteristics(id)
+            val yuv = c[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]?.getOutputSizes(ImageFormat.YUV_420_888)?.size ?: 0
+            // Lead: only cameras the live path can open and read (BACKWARD_COMPATIBLE with a YUV output).
+            if (!CameraChoice.usable(c[CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES], yuv)) null
+            else Cam(id, c[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_FRONT)
+        }.getOrNull()
     }
-}.getOrDefault(emptyList())
+}
 
 /**
  * The phone microphone for the live rig: AudioRecord (VOICE_COMMUNICATION, so echo cancellation sees the return)
