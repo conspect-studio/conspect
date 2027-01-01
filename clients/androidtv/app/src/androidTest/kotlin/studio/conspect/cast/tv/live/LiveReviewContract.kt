@@ -24,7 +24,7 @@ internal fun verifyLiveReviewState(name: String, facts: ScreenFacts) {
         }
         "retry-stall" -> {
             check(screen.chip.text == "Not sending · still trying" && hasStop(Slot.STOP_ISO))
-            check(screen.banner == "ISO opening, retrying or stalled")
+            check(screen.banner == "ISO recording not confirmed")
         }
         "interrupted-preview" -> {
             check(screen.noPicture == "Camera preview is off after interruption")
@@ -34,7 +34,7 @@ internal fun verifyLiveReviewState(name: String, facts: ScreenFacts) {
             val other = otherLiveBroadcast(active, incomingEngine, incomingSource)
             check(liveStudioLabel(other, incomingName) == activeName)
         }
-        "iso-storage-failure" -> check(screen.banner != null && screen.banner == facts.isoProblem)
+        "iso-storage-failure" -> check(screen.banner == "ISO not recording · not enough free space")
         else -> error("Unknown Live review case: $name")
     }
 }

@@ -395,12 +395,18 @@ class LiveActivity : Activity() {
             gravity = Gravity.CENTER; setTextColor(MUTED); compoundDrawablePadding = dp(12)
             setCompoundDrawablesRelative(null, icon(R.drawable.ic_camera_off, 56, MUTED), null, null)
         }
-        picture.addView(noPicture, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
-
         val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), 0) }
-        picture.addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+        val largeText = resources.configuration.fontScale >= LiveScreenModel.FOLD_SCALE
+        val stack = largeText && !side
+        if (!stack) {
+            picture.addView(noPicture, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+            picture.addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+        }
         // Board r4-05: studio name left, tally right, above the state chip.
-        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val bar = LinearLayout(this).apply {
+            orientation = if (stack) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = if (stack) Gravity.START else Gravity.CENTER_VERTICAL
+        }
         studioChip = status(15f).apply {
             background = outline(SCRIM, SCRIM, 20, 0); setPadding(dp(14), dp(8), dp(14), dp(8))
             text = intent.getStringExtra(EXTRA_DESTINATION) ?: "Studio"
@@ -409,12 +415,12 @@ class LiveActivity : Activity() {
             background = outline(SCRIM, LINE, 20); setPadding(dp(12), dp(8), dp(14), dp(8))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        bar.addView(studioChip)
-        bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        bar.addView(tally)
+        bar.addView(studioChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        if (!stack) bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        bar.addView(tally, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { if (stack) topMargin = dp(4) })
         top.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
         val chipRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+            orientation = if (stack) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
             minimumHeight = dp(48); setPadding(dp(16), dp(6), dp(16), dp(6))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
@@ -422,8 +428,10 @@ class LiveActivity : Activity() {
         pill = status(15f).apply {
             setTextColor(BG); background = outline(AMBER, AMBER, 20); setPadding(dp(10), dp(4), dp(10), dp(4))
         }
-        chipRow.addView(chip)
-        chipRow.addView(pill, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(10) })
+        chipRow.addView(chip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        chipRow.addView(pill, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            if (stack) topMargin = dp(4) else marginStart = dp(10)
+        })
         top.addView(chipRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         rec = status(16f).apply {
             background = outline(SCRIM, SCRIM, 20, 0); setPadding(dp(12), dp(6), dp(14), dp(6))
@@ -498,14 +506,24 @@ class LiveActivity : Activity() {
         isoInfo = label(14f).apply {
             background = outline(SCRIM, SCRIM, 14, 0); setPadding(dp(12), dp(8), dp(12), dp(8))
         }
-        picture.addView(isoInfo, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
-            .apply { setMargins(dp(16), 0, 0, dp(64)) })
+        val notes = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        notes.addView(isoInfo, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = dp(4) })
         banner = label(15f, bold = true).apply {
             background = outline(0xe60a0c10.toInt(), AMBER, 14)
             setPadding(dp(14), dp(10), dp(14), dp(10)); gravity = Gravity.CENTER; compoundDrawablePadding = dp(8)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        picture.addView(banner, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
+        notes.addView(banner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        if (stack) {
+            val overlay = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            overlay.addView(top, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            val messageArea = FrameLayout(this)
+            messageArea.addView(noPicture, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+            overlay.addView(messageArea, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            overlay.addView(notes, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                .apply { setMargins(dp(16), 0, dp(16), dp(12)) })
+            picture.addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        } else picture.addView(notes, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM)
             .apply { setMargins(dp(16), 0, dp(16), dp(12)) })
 
         val bottom = LinearLayout(this).apply {
@@ -555,7 +573,14 @@ class LiveActivity : Activity() {
             bottom.addView(infoRight, 2, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
             slots.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) root.post { render() } }
-        } else bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        } else {
+            if (largeText) {
+                micLine.removeView(infoRight)
+                infoRight.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                bottom.addView(infoRight, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+            bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        }
         setContentView(root)
     }
 
@@ -917,8 +942,6 @@ class LiveActivity : Activity() {
                     LinearLayout.LayoutParams(dp(40), dp(40)))
             } else addView(View(context).apply { background = icon(res(b.icon ?: Icon.MIC), if (b.primary) 30 else 26, glyphInk) },
                 LinearLayout.LayoutParams(dp(if (b.primary) 30 else 26), dp(if (b.primary) 30 else 26)))
-            if (b.primary) addView(label(14f, glyphInk, true).apply { text = b.label; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
-                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(2) })
             if (b.icon == Icon.SPINNER) (getChildAt(0)).animate().rotationBy(360f * 1000).setDuration(1_000L * 1000)
                 .setInterpolator(android.view.animation.LinearInterpolator()).start()
             setOnClickListener { tap(b.slot) }
@@ -928,10 +951,10 @@ class LiveActivity : Activity() {
         box.addView(control, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
         val boxSide = dp(maxOf(sizes.primary, sizes.control))
         cell.addView(box, if (beside) LinearLayout.LayoutParams(boxSide, boxSide).apply { marginStart = dp(2) } else LinearLayout.LayoutParams(MATCH_PARENT, boxSide))
-        // Labels under every control (the hold cue under both stops, at all times); Go live has it inside.
+        // Keep labels outside every fixed-size control, including Go live.
         // The label wraps between words only (lead: "Rec/ord/ISO" at font scale 2.0): shrunk until each word fits.
         shownControls += b.label to control
-        if (!b.primary || b.hold) cell.addView(label(13f, ink, true).apply {
+        cell.addView(label(13f, ink, true).apply {
             text = b.label; gravity = if (beside) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             // Kept inside its own slot with a gap to the next (lead: "Mic on" ran into "to stop" at font 2.0): the

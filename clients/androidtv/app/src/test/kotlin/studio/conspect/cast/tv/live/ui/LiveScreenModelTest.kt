@@ -133,6 +133,10 @@ class LiveScreenModelTest {
         assertTrue(slot(LiveScreenModel.screen(unconfirmed), Slot.SWITCH).enabled)
         val micDead = LiveScreenModel.screen(sending.copy(micStopped = "no sound from the microphone"))
         assertEquals("Sending camera · mic stopped", micDead.chip.text)
+        val stopped = slot(micDead, Slot.MIC)
+        assertEquals("Mic stopped", stopped.label)
+        assertEquals(Icon.MIC_OFF, stopped.icon)
+        assertFalse(stopped.active)
         val both = LiveScreenModel.screen(sending.copy(cameraStopped = "a", micStopped = "b"))
         assertEquals("Not sending · live video and mic stopped", both.chip.text)
         assertNotEquals(ChipStyle.FILLED, both.chip.style)
@@ -171,7 +175,7 @@ class LiveScreenModelTest {
             assertTrue(stop.hold)
             assertEquals("Hold to stop ISO", stop.label)
         }
-        assertEquals("ISO opening, retrying or stalled", opening.banner)
+        assertEquals("ISO recording not confirmed", opening.banner)
         assertEquals("The ISO is not writing to storage", stalled.banner)
     }
 
@@ -276,7 +280,8 @@ class LiveScreenModelTest {
     @Test fun terminalIsoFailureIsShownWhileLiveContinues() {
         val live = idle.copy(phase = LivePhase.SENDING, isoProblem = "Not enough free space for the ISO")
         val screen = LiveScreenModel.screen(live)
-        assertEquals("Not enough free space for the ISO", screen.banner)
+        assertEquals("ISO not recording · not enough free space", screen.banner)
+        assertEquals(live.isoProblem, LiveScreenModel.screen(live.copy(iso = true, isoWanted = true)).banner)
         assertEquals("ISO unavailable while live", slot(screen, Slot.RECORD_ISO).label)
     }
 
@@ -289,7 +294,7 @@ class LiveScreenModelTest {
     }
 
     @Test fun terminalIsoFailureCanBeShownWithoutALiveLeg() {
-        assertEquals("Not enough free space for the ISO",
+        assertEquals("ISO not recording · not enough free space",
             LiveScreenModel.screen(idle.copy(isoProblem = "Not enough free space for the ISO")).banner)
     }
 }

@@ -44,7 +44,8 @@ class LiveScreenReviewTest {
             val identity = LiveReviewStudioIdentity
             val expectedStudio = if (name == "studio-identity") identity.activeName else identity.incomingName
             val model = LiveScreenModel.screen(facts)
-            val expected = listOfNotNull(expectedStudio, model.chip.text, model.banner, model.noPicture,
+            val visibleActions = model.buttons.filter { it.slot == Slot.GO_LIVE || it.label == "Mic stopped" }.map { it.label }
+            val expected = listOfNotNull(expectedStudio, model.chip.text, model.chip.pill, model.tally?.text, model.banner, model.noPicture,
                 "ISO only".takeIf { model.info?.isoOnly == true }).toSet()
             val controls = model.buttons.filter { it.hold || it.slot == Slot.GO_LIVE }.map { it.label }.toSet()
             val launch = Intent(app, LiveActivity::class.java)
@@ -65,7 +66,31 @@ class LiveScreenReviewTest {
                         val visible = labels.filter { fullyVisible(it) && fullyReadable(it) }.map { it.text.toString() }.toSet()
                         val actions = views.filter { fullyVisible(it) }.mapNotNull { it.contentDescription?.toString() }.toSet()
                         check(actions.containsAll(controls)) { "$name missing controls: ${controls - actions}" }
-                        check(visible.containsAll(expected)) { "$name missing visible text: ${expected - visible}" }
+                        val missing = (expected + visibleActions) - visible
+                        check(missing.isEmpty()) { "$name missing visible text: $missing" }
+                        val overlays = listOfNotNull(expectedStudio, model.tally?.text, model.chip.text,
+                            model.chip.pill, model.rec, model.noPicture, model.banner).map { text ->
+                            val view = labels.single { it.text.toString() == text }
+                            text to android.graphics.Rect().apply {
+                                check(view.getGlobalVisibleRect(this)) { "$name hidden overlay: $text" }
+                            }
+                        }
+                        overlays.forEachIndexed { i, (label, bounds) ->
+                            overlays.drop(i + 1).forEach { (other, otherBounds) ->
+                                check(!android.graphics.Rect.intersects(bounds, otherBounds)) { "$name overlaps: $label / $other" }
+                            }
+                        }
+                        if (facts.isoWanted && model.noPicture == null) {
+                            val storage = labels.single { it.text.startsWith("ISO · ") }
+                            check(fullyVisible(storage) && fullyReadable(storage)) { "$name clipped ISO storage" }
+                            model.banner?.let { note ->
+                                val warning = labels.single { it.text.toString() == note }
+                                val storageBounds = android.graphics.Rect()
+                                val warningBounds = android.graphics.Rect()
+                                check(storage.getGlobalVisibleRect(storageBounds) && warning.getGlobalVisibleRect(warningBounds))
+                                check(!android.graphics.Rect.intersects(storageBounds, warningBounds)) { "$name warning covers ISO storage" }
+                            }
+                        }
                         if (name == "studio-identity") check(labels.none { it.text.toString() == identity.incomingName })
                     }
                     instrumentation.waitForIdleSync()

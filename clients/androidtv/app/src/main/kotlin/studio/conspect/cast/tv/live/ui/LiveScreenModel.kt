@@ -199,8 +199,10 @@ internal object LiveScreenModel {
             f.phase != LivePhase.IDLE && f.personHold != null -> studio.conspect.cast.tv.live.session.PersonWords.line(f.personHold, f.isoWanted)
             f.phase != LivePhase.IDLE && f.otherDevice -> studio.conspect.cast.tv.live.session.PersonWords.OTHER_DEVICE
             f.phase != LivePhase.IDLE && f.refusal != null -> f.refusal
+            !f.iso && !f.isoWanted && f.isoProblem == "Not enough free space for the ISO" ->
+                "ISO not recording · not enough free space"
             f.isoProblem != null -> f.isoProblem
-            f.isoWanted && !f.iso -> "ISO opening, retrying or stalled"
+            f.isoWanted && !f.iso -> "ISO recording not confirmed"
             cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
             f.phase != LivePhase.IDLE && f.switchNotice != null -> f.switchNotice
             (f.phase != LivePhase.IDLE || f.isoWanted) && f.batteryWarning != null -> f.batteryWarning
@@ -213,7 +215,7 @@ internal object LiveScreenModel {
         val live = f.phase != LivePhase.IDLE
         val cameraOk = f.camera && f.cameraProblem == null && !f.interruptionPreview
         val canSend = cameraOk || f.micWanted
-        val micOff = !f.micWanted || micMuted || f.inCall
+        val micOff = !f.micWanted || micMuted || f.inCall || micStopNote != null
         val buttons = listOf(
             if (f.isoWanted) Button(Slot.STOP_ISO, "Hold to stop ISO", hold = true, icon = Icon.STOP)
             else Button(Slot.RECORD_ISO, when {
@@ -221,7 +223,13 @@ internal object LiveScreenModel {
                 cameraOk -> "Record ISO"
                 else -> "ISO needs the camera"
             }, enabled = !live && cameraOk, icon = Icon.RECORD),
-            Button(Slot.MIC, when { !f.micWanted -> "Mic off"; f.inCall -> "Mic in call"; micMuted -> "Mic muted"; else -> "Mic on" },
+            Button(Slot.MIC, when {
+                !f.micWanted -> "Mic off"
+                f.inCall -> "Mic in call"
+                micMuted -> "Mic muted"
+                micStopNote != null -> "Mic stopped"
+                else -> "Mic on"
+            },
                 enabled = f.micAvailable && (live || !f.isoWanted) && !f.inCall && !f.interruptionPreview,
                 amber = micMuted || f.inCall, icon = if (micOff) Icon.MIC_OFF else Icon.MIC, active = !micOff),
             when (f.phase) {
