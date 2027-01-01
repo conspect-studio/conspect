@@ -616,18 +616,20 @@ internal class MoqReturnPlayer(
                 for (u in g.forceSwitch()) { audioUnitsAdmitted++; if (audio?.push(u as Coded) == false) audioUnitsRefused++ }
                 renewalFailures++
                 renewalLog += "forced t=${nowMs()} gap_ms=${(g.renewalGapUs - before) / 1000}"
-                g.switched()?.let(::promotePendingLocked)
+                g.switched()?.let { promotePendingLocked(it, forced = true) }
                 return
             }
         }
         lost(failure, from = leg)
     }
 
-    private fun promotePendingLocked(retiredId: Int) {
+    private fun promotePendingLocked(retiredId: Int, forced: Boolean = false) {
         val old = current?.takeIf { it.id == retiredId } ?: return
         val next = pending?.takeIf { it.id == gate?.active } ?: return
         current = next
         pending = null
+        // The replacement may still be subscribing. Give it one stall window from the handover.
+        if (forced) lastMediaMs = nowMs()
         if (machine.state is LegState.Connecting) mediaFlowEpoch.begin(next.id.toLong())
         old.close()
         renewals++

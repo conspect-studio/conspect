@@ -30,6 +30,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -41,14 +42,17 @@ class MoqReturnRenewalTest {
         override fun cancel() = Unit
     }
 
-    private class Session(private val media: Media) : MoqSession(NoHandle) {
+    private class Session(private val media: Media, private val beforeSubscribe: suspend () -> Unit = {}) : MoqSession(NoHandle) {
         override fun consume(): MoqOriginConsumer = object : MoqOriginConsumer(NoHandle) {
             override fun announcedBroadcast(path: String): MoqAnnouncedBroadcast = object : MoqAnnouncedBroadcast(NoHandle) {
                 override suspend fun available(): MoqBroadcastConsumer = object : MoqBroadcastConsumer(NoHandle) {
                     override suspend fun subscribeCatalog(): MoqCatalogConsumer = object : MoqCatalogConsumer(NoHandle) {
                         override suspend fun next() = CATALOG
                     }
-                    override suspend fun subscribeMedia(name: String, container: MoqContainer, subscription: MoqSubscription?) = media
+                    override suspend fun subscribeMedia(name: String, container: MoqContainer, subscription: MoqSubscription?): MoqMediaConsumer {
+                        beforeSubscribe()
+                        return media
+                    }
                 }
             }
         }
@@ -58,6 +62,61 @@ class MoqReturnRenewalTest {
 
     @Test fun pendingEofRetriesOnTheOldLease() = retriesOnTheOldLease(fail = false)
     @Test fun pendingReadErrorRetriesOnTheOldLease() = retriesOnTheOldLease(fail = true)
+
+    @Test fun forcedPromotionGivesDelayedSubscriptionAFreshBoundedStallWindow() {
+        val initialMs = 20_000L
+        val clock = AtomicLong(initialMs)
+        val acquired = AtomicInteger()
+        val oldReleased = CountDownLatch(1)
+        val replacementReleased = CountDownLatch(1)
+        val subscribing = CountDownLatch(1)
+        val subscribed = CompletableDeferred<Unit>()
+        // The first callback could follow an idle check that sampled the clock before it advanced.
+        val watchedPastOldDeadline = CountDownLatch(2)
+        val oldMedia = Media()
+        val replacementMedia = Media()
+        val leases = object : LeaseSource {
+            override fun acquire(): Lease {
+                val n = acquired.incrementAndGet()
+                return Lease("lease-$n", n.toLong(), "https://relay.invalid/$n", "return",
+                    30_000, clock.get() - (if (n == 1) 15_000 else 0))
+            }
+
+            override fun release(lease: Lease) {
+                if (lease.id == "lease-1") oldReleased.countDown()
+                if (lease.id == "lease-2") replacementReleased.countDown()
+            }
+        }
+        val player = MoqReturnPlayer(leases, null, MoqTls(), onState = {}, nowMs = clock::get, stallMs = 3_000,
+            stats = { if (it.renewals == 1 && clock.get() > initialMs + 3_000) watchedPastOldDeadline.countDown() },
+            surfaceSlot = ReturnSurfaceSlot<Surface>(), connect = { url, _ ->
+                val session = when (url.substringAfterLast('/')) {
+                    "1" -> Session(oldMedia)
+                    "2" -> Session(replacementMedia) { subscribing.countDown(); subscribed.await() }
+                    else -> error("no further sessions")
+                }
+                moq(session)
+            })
+        try {
+            player.start()
+            assertTrue("initial track", oldMedia.reading.await(5, TimeUnit.SECONDS))
+            assertTrue("replacement is still subscribing", subscribing.await(5, TimeUnit.SECONDS))
+            clock.set(initialMs + 2_900)
+            oldMedia.end.complete(Unit)
+            assertTrue("old leg retired", oldReleased.await(5, TimeUnit.SECONDS))
+
+            clock.set(initialMs + 3_100)
+            assertTrue("watchdog kept replacement past the old deadline", watchedPastOldDeadline.await(5, TimeUnit.SECONDS))
+            subscribed.complete(Unit)
+            assertTrue("replacement began to read", replacementMedia.reading.await(5, TimeUnit.SECONDS))
+
+            // No frame arrives: the replacement can still stall after its own deadline.
+            clock.set(initialMs + 6_000)
+            assertTrue("watchdog retired the stalled replacement", replacementReleased.await(5, TimeUnit.SECONDS))
+        } finally {
+            player.stop()
+        }
+    }
 
     private fun retriesOnTheOldLease(fail: Boolean) {
         val acquired = AtomicInteger()
@@ -79,10 +138,7 @@ class MoqReturnRenewalTest {
         val player = MoqReturnPlayer(leases, null, MoqTls(), onState = {}, nowMs = clock, stallMs = 60_000,
             // Subscribe to video without creating a decoder: no surface is attached to this slot.
             surfaceSlot = ReturnSurfaceSlot<Surface>(), connect = { url, _ ->
-                val session = Session(media[url.substringAfterLast('/').toInt() - 1])
-                val client = object : MoqClient(NoHandle) { override fun cancel() = Unit }
-                Moq::class.java.getDeclaredConstructor(MoqSession::class.java, MoqClient::class.java)
-                    .apply { isAccessible = true }.newInstance(session, client)
+                moq(Session(media[url.substringAfterLast('/').toInt() - 1]))
             })
         try {
             player.start()
@@ -98,6 +154,12 @@ class MoqReturnRenewalTest {
         } finally {
             player.stop()
         }
+    }
+
+    private fun moq(session: Session): Moq {
+        val client = object : MoqClient(NoHandle) { override fun cancel() = Unit }
+        return Moq::class.java.getDeclaredConstructor(MoqSession::class.java, MoqClient::class.java)
+            .apply { isAccessible = true }.newInstance(session, client)
     }
 
     private companion object {
