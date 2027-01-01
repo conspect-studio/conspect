@@ -1,6 +1,7 @@
 package studio.conspect.cast.tv.live.service
 
 import android.app.Application
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.Intent
 import android.os.SystemClock
@@ -55,6 +56,41 @@ class LiveStopPromptTest {
             send(shadowOf(confirmation()).savedIntent)
             assertEquals(LiveMode.Ended(Outcome.STOPPED_BY_YOU), service.state().mode)
         } finally {
+            service.stopAll()
+            life.destroy()
+        }
+    }
+
+    @Test fun duplicateStartKeepsNotificationStopBoundToRunningBroadcast() {
+        val life = buildService(LiveService::class.java).create()
+        val service = life.get()
+        val previousFactory = LiveService.rigFactory
+        service.state().on(LiveEvent.UserStart(broadcast, 0))
+        val original = service.state().mode as LiveMode.Running
+        shadowOf(service.application).grantPermissions(android.Manifest.permission.CAMERA)
+        LiveService.rigFactory = { _, _, _ -> error("duplicate start must not open media") }
+        val duplicate = Intent(service, LiveService::class.java).setAction(LiveService.ACTION_START)
+            .putExtra(LiveService.EXTRA_INTENT, broadcast.copy(startedAtMs = broadcast.startedAtMs + 1).toJson())
+        val manager = service.getSystemService(NotificationManager::class.java)!!
+        fun posted() = manager.activeNotifications.single { it.id == LiveNotifications.ID_LIVE }.notification
+        fun Notification.action(name: String): Intent = actions.map { shadowOf(it.actionIntent).savedIntent }
+            .single { it.action == name }
+        try {
+            service.onStartCommand(duplicate, 0, 1)
+            assertEquals(original, service.state().mode)
+            val ask = shadowOf(service).lastForegroundNotification.action(LiveService.ACTION_STOP_ASK)
+            service.onStartCommand(ask, 0, 2)
+            assertTrue(service.state().confirmingStop)
+            val confirmation = posted().action(LiveService.ACTION_STOP_CONFIRMED)
+
+            service.onStartCommand(duplicate, 0, 3)
+            val renewed = shadowOf(service).lastForegroundNotification
+            assertEquals(confirmation.data, renewed.action(LiveService.ACTION_STOP_CONFIRMED).data)
+            assertEquals(confirmation.data, renewed.action(LiveService.ACTION_STOP_CANCEL).data)
+            service.onStartCommand(renewed.action(LiveService.ACTION_STOP_CONFIRMED), 0, 4)
+            assertEquals(LiveMode.Ended(Outcome.STOPPED_BY_YOU), service.state().mode)
+        } finally {
+            LiveService.rigFactory = previousFactory
             service.stopAll()
             life.destroy()
         }

@@ -291,16 +291,21 @@ class LiveService : Service() {
         when (intent.action) {
             // Both come from startForegroundService: startForeground is called on EVERY path, first (lead: a stop before
             // it is ForegroundServiceDidNotStartInTime, a process kill), and before camera/mic open.
-            ACTION_START -> intent.getStringExtra(EXTRA_INTENT)?.let(LiveIntent::parse).let { parsed ->
+            ACTION_START -> {
+                val running = controller.mode as? LiveMode.Running
+                if (running != null) {
+                    // A duplicate still owes Android a foreground notification, bound to the running broadcast.
+                    promise(running.intent)
+                    return START_STICKY
+                }
+                val parsed = intent.getStringExtra(EXTRA_INTENT)?.let(LiveIntent::parse)
                 // The selected session can be discarded after the activity queues this start.
                 if (parsed != null && !LiveConnection.installForStart(parsed.engineId, parsed.objectId)) {
                     keepPromiseAndStop(if (LiveConnection.isConnecting(parsed.engineId, parsed.objectId))
                         "Wait for the connection to finish, then try Go live again."
                     else "Connect to the studio again to go live.")
-                    if (controller.mode !is LiveMode.Running) {
-                        // The screen released its preview before queuing this start. No rig owns it now.
-                        publish()
-                    }
+                    // The screen released its preview before queuing this start. No rig owns it now.
+                    publish()
                 } else if (promise(parsed)) {
                     val fresh = checkNotNull(parsed).copy(watchId = java.util.UUID.randomUUID().toString())
                     apply(controller.on(LiveEvent.UserStart(fresh, SystemClock.elapsedRealtime())))
