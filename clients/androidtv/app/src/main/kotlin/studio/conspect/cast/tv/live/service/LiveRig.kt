@@ -964,9 +964,8 @@ internal class LiveRig(
     private fun handedOver() = h.post {
         if (!running) return@post
         stepRetry.succeeded()
-        val c = configFor(step)
         val cur = venc ?: return@post
-        if (cur.cfg.width != c.width || cur.cfg.height != c.height) applyStep()
+        finishHandover(cur.cfg, configFor(step), { cur.setBitrate(it) }, ::applyStep)
     }.let {}
 
     /** The working encoder stays; its bitrate follows the step; the step is tried again later. */
@@ -1011,6 +1010,12 @@ internal class LiveRig(
     }
 
     internal companion object {
+        /** The pending encoder missed in-place updates to the old one. Replay the latest rate, not its startup rate. */
+        fun finishHandover(current: LiveVideoConfig, target: LiveVideoConfig, setBitrate: (Int) -> Unit, reapply: () -> Unit) {
+            if (current.width != target.width || current.height != target.height || current.fps != target.fps) reapply()
+            else setBitrate(target.bitrateBps)
+        }
+
         /** The smallest picture any step sends: 320x180 (or 180x320 held upright), at the full rate. */
         const val LOWEST_SHORT = 180
         /** A size step's overlap: the new encoder's first keyframe is due within one GOP (1 s) at most. */

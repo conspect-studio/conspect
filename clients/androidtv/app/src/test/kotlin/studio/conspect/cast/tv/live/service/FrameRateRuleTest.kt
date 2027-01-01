@@ -26,6 +26,19 @@ class FrameRateRuleTest {
             }
     }
 
+    @Test fun heatDuringGrowBackAppliesTheLatestBitrateWithoutAnotherHandover() {
+        val full = LiveRig.deviceConfig(configs.first(), DeviceStep.FULL)
+        // The pending encoder was built at FULL. Heat changed before its first usable keyframe.
+        val hot = LiveRig.deviceConfig(full, DeviceStep.LOWER_BITRATE)
+        val requests = mutableListOf<Int>()
+        LiveRig.finishHandover(full, hot, { requests.add(it) }, { error("same size must not restart") })
+        assertEquals(listOf(1_250_000), requests)
+        var reapplied = false
+        LiveRig.finishHandover(full, LiveRig.deviceConfig(full, DeviceStep.LOWER_RESOLUTION),
+            { error("wrong size must not just change bitrate") }, { reapplied = true })
+        assertTrue(reapplied)
+    }
+
     @Test fun heatAndBatteryGiveUpBitrateThenSizeDownTo320x180() {
         val cfg = LiveVideoConfig(1280, 720, 30, 2_500_000)
         val g = DeviceGovernor()
