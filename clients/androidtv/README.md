@@ -244,7 +244,7 @@ resource id with its exact text inside the 96,54–1824,1026 safe area, and the 
 The dump cannot show ellipsis or overlap; the image review covers those.
 
 The capture also passes `--srt-log` and `--head` to `smoke`, which then runs `SrtMessagesInstrumentedTest` by itself after the
-2-test class (#834). It must report exactly five different passing tests of that class and a final `INSTRUMENTATION_CODE: -1`;
+2-test class (#834). It must report exactly six different passing tests of that class and a final `INSTRUMENTATION_CODE: -1`;
 a skipped test is a failure. Its output is kept in `srt-messages.log` either way, and `provenance.json` `srt_messages`
 records the tests, commit, installed app ABI and debug APK digests, read back from that log. A plain `smoke` does not run it.
 
