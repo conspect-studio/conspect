@@ -28,6 +28,7 @@ import studio.conspect.cast.tv.live.session.LeaseRefused
 import studio.conspect.cast.tv.live.session.LeaseSource
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -38,6 +39,27 @@ import java.util.concurrent.atomic.AtomicLong
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class LiveRigBackoffTest {
+    @Test fun stopDuringFaultBackoffWaitsForDetachedFileAcknowledgement() = withRig(iso = true, mic = false) {
+        // The first fault restarts immediately. The second detaches the take for a 500 ms backoff.
+        checkNotNull(takes.last().onFault).invoke()
+        queue.idle()
+        val detached = takes.last()
+        val closing = CountDownLatch(1)
+        var publish: (() -> Unit)? = null
+        detached.delayFault = { done -> publish = done; closing.countDown() }
+        checkNotNull(detached.onFault).invoke()
+        queue.idle()
+        assertTrue(closing.await(5, TimeUnit.SECONDS))
+        val saved = CountDownLatch(1)
+        rig.stopIso { saved.countDown() }
+        queue.idle()
+        assertEquals(1L, saved.count)
+        checkNotNull(publish).invoke()
+        assertTrue(saved.await(5, TimeUnit.SECONDS))
+        advance(1_000)
+        assertEquals(2, takes.size)
+    }
+
     @Test fun videoEncoderRebuildIsForgivenAfterAHealthyRun() = withRig(iso = false, mic = false) {
         val swapField = LiveRig::class.java.getDeclaredField("swap").apply { isAccessible = true }
         @Suppress("UNCHECKED_CAST")
@@ -173,6 +195,8 @@ class LiveRigBackoffTest {
     }
 
     private class Take : LiveRig.IsoTake {
+        var delayFault: ((() -> Unit) -> Unit)? = null
+        override fun closeAfterFault(done: () -> Unit) = delayFault?.invoke(done) ?: done()
         private var listener: (() -> Unit)? = null
         private var fired = false
         override var onFault: (() -> Unit)?

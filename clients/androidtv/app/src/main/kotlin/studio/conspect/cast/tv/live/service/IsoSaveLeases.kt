@@ -1,5 +1,26 @@
 package studio.conspect.cast.tv.live.service
 
+import java.util.concurrent.CompletableFuture
+
+/** Register on the rig thread before detaching a take. Only publication, never a join timeout, completes it. */
+internal class IsoClosures {
+    private val pending = mutableSetOf<CompletableFuture<Unit>>()
+
+    fun begin(): () -> Unit {
+        val token = CompletableFuture<Unit>()
+        synchronized(pending) { pending.add(token) }
+        return {
+            token.complete(Unit)
+            synchronized(pending) { pending.remove(token) }
+        }
+    }
+
+    fun afterCurrent(saved: () -> Unit) {
+        val snapshot = synchronized(pending) { pending.toTypedArray() }
+        CompletableFuture.allOf(*snapshot).thenRun { saved() }
+    }
+}
+
 /** Main-thread only. Publication and timeout share one completion token per take. */
 internal class IsoSaveLeases(
     private val cancelTimeout: (Runnable) -> Unit,

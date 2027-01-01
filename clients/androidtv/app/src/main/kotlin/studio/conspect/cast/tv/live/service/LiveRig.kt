@@ -122,6 +122,10 @@ internal class LiveRig(
             close(status)
             onPublished(true)
         }
+        fun closeAfterFault(done: () -> Unit) {
+            close(IsoClipStore.Status.INTERRUPTED)
+            done()
+        }
         val framesDropped: Long
         val bytes: Long
         /** The take's size on disk now (what [isoRecording] is judged by, with [written]). */
@@ -200,10 +204,10 @@ internal class LiveRig(
         stopIsoForTake(take, IsoClipStore.Status.LOW_SPACE)
     }
 
-    /** One camera/encoder teardown policy for user stop and storage stop; never touch supervisor ownership. */
-    // Low storage can detach the take before the controller's StopIso reaches this handler.
-    private val closingTakes = java.util.concurrent.ConcurrentHashMap.newKeySet<java.util.concurrent.CompletableFuture<Unit>>()
+    // Storage stops and faults can detach takes before the controller's StopIso reaches this handler.
+    private val closingTakes = IsoClosures()
 
+    /** One camera/encoder teardown policy for user stop and storage stop; never touch supervisor ownership. */
     private fun stopIsoForTake(take: IsoTake?, status: IsoClipStore.Status, saved: () -> Unit = {}) {
         isoWantedIntent = null
         isoThen = null
@@ -214,7 +218,7 @@ internal class LiveRig(
         isoFaultRetry.cancel()
         h.removeCallbacks(watchIsoRunnable)
         if (take == null) {
-            java.util.concurrent.CompletableFuture.allOf(*closingTakes.toTypedArray()).thenRun { saved() }
+            closingTakes.afterCurrent(saved)
             if (publisher != null && liveVideoWanted()) startVideo()
             else if (publisher == null) stopAll()
             else stopCamera()
@@ -224,14 +228,11 @@ internal class LiveRig(
         val finalStatus = if (growth?.pictureLost == true) IsoClipStore.Status.INTERRUPTED else status
         iso = null
         growth = null
-        val closing = java.util.concurrent.CompletableFuture<Unit>()
-        closingTakes.add(closing)
-        val outstanding = java.util.concurrent.CompletableFuture.allOf(*closingTakes.toTypedArray())
-        outstanding.thenRun { saved() }
+        val complete = closingTakes.begin()
+        closingTakes.afterCurrent(saved)
         Thread({
             take.close(finalStatus) { published ->
-                closing.complete(Unit)
-                closingTakes.remove(closing)
+                complete()
                 h.post {
                     if (!published && iso == null && !isoLifecycle.wanted) {
                         isoProblem = LiveNotifications.ISO_SAVE_FAILURE
@@ -845,7 +846,8 @@ internal class LiveRig(
             onIsoStalled?.invoke()
         }
         android.util.Log.w("LiveRig", "iso take faulted; opening a new take")
-        Thread({ take.close(IsoClipStore.Status.INTERRUPTED) }, "rig-iso-close").start()
+        val complete = closingTakes.begin()
+        Thread({ take.closeAfterFault(complete) }, "rig-iso-close").start()
         val generation = isoLifecycle.restart()
         isoRestartPending?.let(h::removeCallbacks)
         isoFaultRetry.schedule(generation, microphone)

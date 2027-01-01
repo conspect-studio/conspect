@@ -160,6 +160,7 @@ class LiveService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private val controller = LiveController()
+    private var latestStartId: Int? = null
     private val pendingSaves = IsoSaveLeases({ main.removeCallbacks(it) }, { controller.mode is LiveMode.Running }) {
         releaseLocks()
         stopSelfIfIdle()
@@ -260,11 +261,12 @@ class LiveService : Service() {
     override fun onBind(intent: Intent?): IBinder = Local()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         if (intent == null) {
             // A sticky restart after the system killed us while live. Android 14+ does not allow camera or mic to be
             // reopened from here, so the persisted intent becomes "Broadcast interrupted, tap to resume".
             if (controller.mode == LiveMode.Idle) checkInterrupted(this, by = "sticky-restart")
-            if (!pendingSaves.active) stopSelf(startId)
+            stopSelfIfIdle()
             return START_NOT_STICKY
         }
         when (intent.action) {
@@ -279,7 +281,6 @@ class LiveService : Service() {
                     if (controller.mode !is LiveMode.Running) {
                         // The screen released its preview before queuing this start. No rig owns it now.
                         publish()
-                        if (!pendingSaves.active) stopSelf(startId)
                     }
                 } else if (promise(parsed)) {
                     apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
@@ -289,7 +290,6 @@ class LiveService : Service() {
                 // The notification routes through ShellActivity. A direct service start grants no capture consent.
                 // The debug promise probe still starts this action as a foreground service.
                 keepPromiseAndStop(null)
-                if (controller.mode !is LiveMode.Running && !pendingSaves.active) stopSelf(startId)
             }
             // The activity already opened preview. Never turn an interruption alert into capture consent.
             ACTION_LATE_TAP -> readLiveIntent("late tap")?.let { kept ->
@@ -749,8 +749,13 @@ class LiveService : Service() {
 
     private fun stopSelfIfIdle() {
         if (controller.mode is LiveMode.Running || pendingSaves.active) return
-        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        // A newer startForegroundService request may still be queued in Android, not yet delivered here.
+        // Never drop its foreground protection or cancel that start from an old publication callback.
+        val id = latestStartId ?: return
+        if (stopSelfResult(id)) {
+            latestStartId = null
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+        }
     }
 
     private fun acquireLocks() {

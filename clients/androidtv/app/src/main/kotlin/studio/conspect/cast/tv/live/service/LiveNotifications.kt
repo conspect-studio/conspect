@@ -141,7 +141,7 @@ internal object LiveNotifications {
         else @Suppress("DEPRECATION") Notification.Builder(context)
 
     fun savingIso(context: Context): Notification = builder(context, CHANNEL_LIVE)
-        .setSmallIcon(R.drawable.ic_cast_inline).setContentTitle("Saving ISO")
+        .setSmallIcon(R.drawable.ic_cast_inline).setContentTitle(context.getString(R.string.live_iso_saving))
         .setOngoing(true).setOnlyAlertOnce(true).build()
 
     private fun service(context: Context, action: String, code: Int): PendingIntent =

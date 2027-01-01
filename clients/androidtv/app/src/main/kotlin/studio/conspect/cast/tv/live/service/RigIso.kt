@@ -78,10 +78,14 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
         // Abandoned reservations and fault retries already have their own lifecycle alerts.
         override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status) = finishTake(status, null)
 
+        override fun closeAfterFault(done: () -> Unit) =
+            finishTake(studio.conspect.cast.tv.iso.store.IsoClipStore.Status.INTERRUPTED, null, done)
+
         override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status, onPublished: (Boolean) -> Unit) =
             finishTake(status, onPublished)
 
-        private fun finishTake(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status, onPublished: ((Boolean) -> Unit)?) {
+        private fun finishTake(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status, onPublished: ((Boolean) -> Unit)?,
+                               afterFault: (() -> Unit)? = null) {
             val done = CountDownLatch(1)
             rec.finish { clean ->
                 // Only the file-thread acknowledgement permits publication. A timed-out waiter
@@ -95,7 +99,7 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
                         if (shouldAlertIsoSave(onPublished != null, published)) {
                             LiveNotifications.reportIsoSaveFailure(context.applicationContext)
                         }
-                        try { onPublished?.invoke(published) } finally { done.countDown() }
+                        try { onPublished?.invoke(published); afterFault?.invoke() } finally { done.countDown() }
                     }
                 }
             }
