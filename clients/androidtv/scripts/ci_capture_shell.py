@@ -48,7 +48,7 @@ RECORDINGS = "Recordings"
 FIXTURE = es.APP_ID + "/.link.FixtureShellActivity"
 FIXTURE_CLASS = b"FixtureShellActivity"
 # Debug-only classes that must never reach a release APK (#1070 LiveLab: the emulator process-kill check).
-DEBUG_ONLY_CLASSES = (FIXTURE_CLASS, b"LiveLabActivity", b"LiveLabInstaller", b"live/lab/")
+DEBUG_ONLY_CLASSES = (FIXTURE_CLASS, b"LiveLabActivity", b"LiveLabInstaller", b"live/lab/", b"LiveLayoutFixture")
 DEBUG_APK = es.APKS[es.APP_APK]
 RELEASE_STATE = "release launcher shell: unlinked, unconfigured, no fixture"
 TEST_APK = es.APKS[es.TEST_APK]

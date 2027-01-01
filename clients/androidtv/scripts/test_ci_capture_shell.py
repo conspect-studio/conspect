@@ -192,6 +192,13 @@ class ReleaseTests(unittest.TestCase):
                     with self.assertRaises(cs.es.Fail):
                         cs.release_is_fixture_free(self.apk(tmp, **{member: b".." + marker + b".."}))
 
+    def test_live_layout_fixture_is_refused_but_release_provider_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cs.release_is_fixture_free(self.apk(tmp, classes_dex=b"LiveLayoutOverrides LiveLayoutOverride"))
+            for member in ("classes_dex", "classes2_dex", "AndroidManifest_xml"):
+                with self.assertRaises(cs.es.Fail):
+                    cs.release_is_fixture_free(self.apk(tmp, **{member: b"Lstudio/conspect/cast/tv/live/ui/LiveLayoutFixture;"}))
+
     def test_fixture_source_only_in_debug_or_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
