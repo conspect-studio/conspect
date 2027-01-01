@@ -220,7 +220,7 @@ class MoqPublisherStaleLegTest {
                 config = byteArrayOf(1, 3) // the second encoder wins during the switch
                 subject.video(idr, config)
             } }
-            scheduler.advanceTimeBy(3_000)
+            scheduler.advanceTimeBy(StallPolicy.SWITCH_MS + 1_000)
             scheduler.runCurrent()
             assertEquals(1L, subject.stallSwitches)
             assertEquals(1L, subject.droppedOffline)
@@ -286,7 +286,7 @@ class MoqPublisherStaleLegTest {
             subject.audio(unit)
             assertEquals(1L, subject.sentAudio)
             first.noReplies = true
-            scheduler.advanceTimeBy(3_000)
+            scheduler.advanceTimeBy(StallPolicy.SWITCH_MS + 1_000)
             assertEquals(1L, subject.stallSwitches)
             assertTrue(sessions.last().broadcast.description.contentEquals(initial))
             subject.audio(unit)
