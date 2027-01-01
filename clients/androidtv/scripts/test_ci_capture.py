@@ -274,7 +274,9 @@ def complete_record(staged):
         (staged / f"{name}.png").write_bytes(name.encode())
         playback.append({"file": f"{name}.png", "sha256": cc.hashlib.sha256(name.encode()).hexdigest()})
     return {"run_url": "u", "device": {"leanback": "true", "locale": "en-US", "play_services_installed": False},
-            "smoke": {"result": "passed"}, "screenshots": shots, "playback": {"kind": "k", "screenshots": playback}}
+            "captured_build": {"variant": "release", "debuggable": False, "signed_apk_sha256": "a" * 64},
+            "smoke": {"result": "passed"}, "screenshots": shots,
+            "playback": {"kind": "k", "screenshots": playback, "target_sha256": "a" * 64, "test_apk_sha256": "b" * 64}}
 
 
 class PublicationTests(unittest.TestCase):
@@ -316,6 +318,8 @@ class PublicationTests(unittest.TestCase):
             "no run url": self.collector(lambda r, s: r.update(run_url="")),
             "not leanback": self.collector(lambda r, s: r["device"].update(leanback="false")),
             "smoke failed": self.collector(lambda r, s: r["smoke"].update(result="failed")),
+            "debug target": self.collector(lambda r, s: r["captured_build"].update(debuggable=True)),
+            "changed target": self.collector(lambda r, s: r["playback"].update(target_sha256="c" * 64)),
             "missing shot": self.collector(drop),
             "missing playback shot": self.collector(lambda r, s: r["playback"]["screenshots"].pop()),
             "changed playback image": self.collector(lambda r, s: (s / f"{cc.PLAYBACK_SHOTS[1]}.png").write_bytes(b"x")),
@@ -684,55 +688,51 @@ class FeedTests(unittest.TestCase):
     def test_capture_script_acknowledges_after_the_switch_capture(self):
         import inspect
         source = inspect.getsource(cc.playback_captures)
-        self.assertLess(source.index("PLAYBACK_SHOTS[2]"), source.index("acknowledge_capture(device)"))
-        self.assertLess(source.index("acknowledge_capture(device)"), source.index("instrument.finish()"))
-        for name in ("PLAYBACK_SHOTS[3]", "PLAYBACK_SHOTS[4]", "PLAYBACK_SHOTS[5]"):
-            self.assertIn(name, source)
-        self.assertIn("frames_2", source)  # position and frames still gated after the enlarged restart
+        for n, shot in enumerate((2, 3, 4, 5), 1):
+            self.assertLess(source.index(f"PLAYBACK_SHOTS[{shot}]"), source.index(f"feed.acknowledge({n})"))
+            self.assertLess(source.index(f"feed.acknowledge({n})"), source.index("instrument.finish()"))
+        self.assertIn("frames_2", source)
         self.assertNotIn("focused", source)
-        self.assertIn("acknowledge_capture(device)", source)
+        self.assertNotIn("run-as", source)
+        self.assertNotIn("uninstall", source)
+        self.assertNotIn("es.APP_APK", source)
         test = (pathlib.Path(__file__).resolve().parents[1] / "app/src/androidTest/kotlin/studio/conspect/cast/tv/"
                 "PlaybackCaptureInstrumentedTest.kt").read_text()
-        self.assertIn("instrumentation.targetContext.filesDir", test)
-        self.assertNotIn("instrumentation.context.filesDir", test)
+        self.assertIn("FLAG_DEBUGGABLE", test)
+        self.assertIn("LoadUrl.parse(", test)
+        self.assertNotIn("ParsedLoad(", test)
+        self.assertNotIn("run-as", test)
+        self.assertNotIn("HostnameVerifier", test)
+        self.assertNotIn("capture-ack", test)
+        self.assertIn("ack-$", test)
 
 
-class AcknowledgementTests(unittest.TestCase):
-    """Models `adb shell`: the arguments are joined with spaces into one remote line, which the device's sh re-splits."""
+class ReleasePlaybackTests(unittest.TestCase):
+    def test_signer_mismatch_or_multiple_signers_refused(self):
+        valid = "Signer #1 certificate SHA-256 digest: " + "a" * 64
+        self.assertEqual(cc.single_signer(valid), "a" * 64)
+        for wrong in ("", valid + "\n" + valid, valid.replace("a" * 64, "a" * 63)):
+            with self.assertRaises(cc.es.Fail):
+                cc.single_signer(wrong)
 
-    def run_ack(self, files_exist=True, package_ok=True):
-        remote = []
-
-        def answer(args):
-            self.assertEqual(args[0], "shell")
-            line = " ".join(args[1:])  # quotes are gone by here
-            remote.append(line)
-            words = line.split()
-            if len(words) != 4 or words[:3] != ["run-as", cc.es.APP_ID, "touch"] or not package_ok:
-                return 1, ""
-            return (0, "") if files_exist and words[3] == "files/capture-ack" else (1, "")
-
-        cc.acknowledge_capture(FakeDevice(answer))
-        return remote
-
-    def test_one_plain_run_as_touch_for_the_debug_target_package(self):
-        self.assertEqual(self.run_ack(), [f"run-as {cc.es.APP_ID} touch files/capture-ack"])
-        self.assertNotEqual(cc.es.APP_ID, cc.es.TEST_APP_ID)
-
-    def test_no_shell_syntax_that_adb_would_unquote(self):
-        line = self.run_ack()[0]
-        for token in ("sh -c", "&&", ";", "|", '"', "'"):
-            self.assertNotIn(token, line)
-
-    def test_remote_failure_is_a_failure(self):
-        with self.assertRaises(cc.es.Fail):
-            self.run_ack(files_exist=False)
-
-    def test_wrong_package_or_shell_chained_form_fails_the_model(self):
-        for argv in (("run-as", cc.es.TEST_APP_ID, "touch", "files/capture-ack"),
-                     ("run-as", cc.es.APP_ID, "sh", "-c", "mkdir -p files && touch files/capture-ack")):
-            words = " ".join(argv).split()
-            self.assertFalse(len(words) == 4 and words[:3] == ["run-as", cc.es.APP_ID, "touch"])
+    def test_companion_sign_failure_always_deletes_ephemeral_key(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"JAVA_HOME": tmp}):
+            root = pathlib.Path(tmp)
+            apk = root / "fixture.apk"
+            apk.write_bytes(b"placeholder")
+            key = root / "test-only.p12"
+            def tool(*args, **kw):
+                if "badging" in args:
+                    return BADGING
+                if "-genkeypair" in args:
+                    key.touch()
+                if args[-1] == str(apk) and "sign" in args and "androidTest" in args[args.index("--out") + 1]:
+                    raise cc.fail("companion failed")
+                return ""
+            with mock.patch.object(cc, "RELEASE_APK", apk), mock.patch.object(cc, "tool", tool):
+                with self.assertRaisesRegex(cc.es.Fail, "companion failed"):
+                    cc.sign_release(root, root, apk)
+                self.assertFalse(key.exists())
 
 
 class RefusalTests(unittest.TestCase):
