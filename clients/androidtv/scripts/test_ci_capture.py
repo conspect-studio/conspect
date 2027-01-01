@@ -264,11 +264,17 @@ class HomeTests(unittest.TestCase):
             self.leave(LAUNCHER, key_exit=1)
 
 
+def srt_log():
+    from test_emulator_smoke import srt_run
+    values = (cc.es.SRT_TEST_CLASS, 'a' * 40, 'x86_64', 'd' * 64, 'e' * 64, '0')
+    return ''.join(f'{key}: {value}\n' for key, value in zip(cc.es.SRT_LOG_HEADER, values)) + '\n' + srt_run()
+
+
 def srt_record():
     return {"result": "passed", "test_class": cc.es.SRT_TEST_CLASS, "tests": sorted(cc.es.SRT_METHODS), "app_abi": "x86_64",
             "head_sha": "a" * 40, "app_apk_sha256": "d" * 64, "test_apk_sha256": "e" * 64,
             "variant": "debug (not the captured build)", "log": "srt-messages.log",
-            "log_sha256": cc.hashlib.sha256(b"srt").hexdigest()}
+            "log_sha256": cc.hashlib.sha256(srt_log().encode()).hexdigest()}
 
 
 def complete_record(staged):
@@ -302,13 +308,22 @@ class PublicationTests(unittest.TestCase):
     def collector(self, change=lambda record, staged: None, error=None):
         def collect(head, work, staged, logs):
             (logs / "smoke.log").write_text("smoke")
-            (logs / "srt-messages.log").write_text("srt")
+            (logs / "srt-messages.log").write_text(srt_log())
             record = complete_record(staged)
             change(record, staged)
+            if "replacement" in record:
+                (logs / cc.SRT_LOG).write_bytes(record.pop("replacement"))
             if error:
                 raise error
             return record
         return collect
+
+    def test_rehashed_bad_measurement_is_not_publishable(self):
+        def corrupt(record, staged):
+            data = srt_log().replace('srt_stall=4800', 'srt_stall=1').encode()
+            record['replacement'] = data
+            record['srt_messages']['log_sha256'] = cc.hashlib.sha256(data).hexdigest()
+        self.assertEqual(self.run_main(self.collector(corrupt)), (1, ['logs/smoke.log', 'logs/srt-messages.log']))
 
     def test_success_publishes_screenshots_and_provenance(self):
         code, files = self.run_main(self.collector())

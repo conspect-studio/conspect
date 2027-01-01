@@ -886,7 +886,7 @@ def require_srt(record: dict, staged: pathlib.Path) -> None:
             or srt.get("head_sha") != record["head_sha"] or srt.get("app_abi") != record["device"]["abi"]
             or sorted(smoke_apks) != sorted([f"{srt.get('app_apk_sha256')}  {es.APP_APK}",
                                              f"{srt.get('test_apk_sha256')}  {es.TEST_APK}"])
-            or hashlib.sha256((staged / SRT_LOG).read_bytes()).hexdigest() != srt.get("log_sha256")):
+            or srt_attestation(staged / SRT_LOG, record["head_sha"]) != srt):
         raise fail("SRT receive qualification is not attested for this head, ABI and APK pair")
 
 
