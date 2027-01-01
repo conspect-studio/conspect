@@ -2,11 +2,7 @@ package studio.conspect.cast.tv.live.ui
 
 import studio.conspect.cast.tv.live.service.LiveIntent
 
-internal interface LiveLayoutFixture {
+internal interface LiveLayoutOverride {
     val facts: ScreenFacts
     val active: LiveIntent?
-}
-
-internal object LiveLayoutFixtures {
-    val current: LiveLayoutFixture? get() = null
 }

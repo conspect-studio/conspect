@@ -226,11 +226,11 @@ class LiveActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
-    private var layoutFixture: LiveLayoutFixture? = null
+    private var layoutFixture: LiveLayoutOverride? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        layoutFixture = LiveLayoutFixtures.current
+        layoutFixture = LiveLayoutOverrides.current
         if (layoutFixture != null) {
             build()
             return

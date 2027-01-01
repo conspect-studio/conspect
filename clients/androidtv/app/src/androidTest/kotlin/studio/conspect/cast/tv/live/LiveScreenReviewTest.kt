@@ -19,7 +19,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import studio.conspect.cast.tv.live.ui.LiveActivity
 import studio.conspect.cast.tv.live.ui.LiveLayoutFixture
-import studio.conspect.cast.tv.live.ui.LiveLayoutFixtures
+import studio.conspect.cast.tv.live.ui.LiveLayoutOverrides
 import studio.conspect.cast.tv.live.ui.LiveScreenModel
 import studio.conspect.cast.tv.live.ui.Slot
 
@@ -52,8 +52,8 @@ class LiveScreenReviewTest {
                 .putExtra(LiveActivity.EXTRA_OBJECT, identity.incomingSource)
                 .putExtra(LiveActivity.EXTRA_DESTINATION, identity.incomingName)
             instrumentation.runOnMainSync {
-                check(LiveLayoutFixtures.current == null)
-                LiveLayoutFixtures.current = LiveLayoutFixture(facts, identity.active.takeIf { name == "studio-identity" })
+                check(LiveLayoutOverrides.current == null)
+                LiveLayoutOverrides.current = LiveLayoutFixture(facts, identity.active.takeIf { name == "studio-identity" })
             }
             try {
                 ActivityScenario.launch<LiveActivity>(launch).use { scenario ->
@@ -85,7 +85,7 @@ class LiveScreenReviewTest {
                     }
                 }
             } finally {
-                instrumentation.runOnMainSync { LiveLayoutFixtures.current = null }
+                instrumentation.runOnMainSync { LiveLayoutOverrides.current = null }
             }
         }
     }
