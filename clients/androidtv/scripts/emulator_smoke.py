@@ -52,7 +52,14 @@ LEANBACK = "android.intent.category.LEANBACK_LAUNCHER"
 TEST_CLASS = "studio.conspect.cast.tv.TsExtractorInstrumentedTest"
 EXPECTED_TESTS = 2
 SRT_TEST_CLASS = "studio.conspect.cast.tv.SrtMessagesInstrumentedTest"
-SRT_EXPECTED_TESTS = 5
+SRT_METHODS = frozenset({
+    "theProductionSourceUsesSequencesOnEveryConnection",
+    "aRealGapThatTheCounterHidesRestartsAtTheNextKeyframeOnce",
+    "aSilentPeerKeepsTheReadWaitingAndCloseEndsIt",
+    "aRefusedSetupStillPlaysThroughSrtdroid",
+    "sequencesAreConsecutiveAndATimeoutIsATimeout",
+})
+SRT_EXPECTED_TESTS = len(SRT_METHODS)
 SRT_TIMEOUT = 300
 API_LEVEL = "36"
 EXPECTED_ABIS = ("arm64-v8a", "x86_64")
@@ -446,7 +453,7 @@ def parse_srt(out: str, rc: int) -> list[str]:
             fields = {}
     if active is not None or fields:
         raise Fail("instrument-status", "unfinished SRT status record")
-    if len(set(passed)) != SRT_EXPECTED_TESTS:
+    if set(passed) != SRT_METHODS:
         raise Fail("instrument-count", f"the passing tests are not {SRT_EXPECTED_TESTS} different ones: {passed}")
     return sorted(passed)
 

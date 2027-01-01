@@ -265,7 +265,7 @@ class HomeTests(unittest.TestCase):
 
 
 def srt_record():
-    return {"result": "passed", "test_class": cc.es.SRT_TEST_CLASS, "tests": ["a", "b", "c", "d", "e"], "app_abi": "x86_64",
+    return {"result": "passed", "test_class": cc.es.SRT_TEST_CLASS, "tests": sorted(cc.es.SRT_METHODS), "app_abi": "x86_64",
             "head_sha": "a" * 40, "app_apk_sha256": "d" * 64, "test_apk_sha256": "e" * 64,
             "variant": "debug (not the captured build)", "log": "srt-messages.log",
             "log_sha256": cc.hashlib.sha256(b"srt").hexdigest()}

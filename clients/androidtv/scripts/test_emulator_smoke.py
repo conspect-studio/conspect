@@ -34,7 +34,7 @@ OK_RUN = (
     "INSTRUMENTATION_CODE: -1\n"
 )
 
-SRT_NAMES = ("opens", "gap", "silent", "refused", "sequences")
+SRT_NAMES = tuple(sorted(es.SRT_METHODS))
 HEAD = "a" * 40
 
 
@@ -689,9 +689,10 @@ class SrtResultTests(unittest.TestCase):
 
     def test_anything_but_five_passes_is_refused(self):
         cases = {
+            "substitute method": srt_run(SRT_NAMES[:4] + ("substitute",)),
             "wrong advertised count": srt_run(total=6),
             "missing start": srt_run().split("INSTRUMENTATION_STATUS_CODE: 1\n", 1)[1],
-            "mismatched start": srt_run().replace("test=opens", "test=other", 1),
+            "mismatched start": srt_run().replace(f"test={SRT_NAMES[0]}", "test=other", 1),
             "extra start": srt_run().split("INSTRUMENTATION_STATUS_CODE: 0\n", 1)[0] + srt_run(),
             "skipped by assumption": srt_run(code="-4"),
             "ignored": srt_run(code="-3"),
@@ -715,6 +716,8 @@ class SrtResultTests(unittest.TestCase):
         """A test added or removed there must change the expected count here, before an emulator run finds out."""
         path = HERE.parent / "app/src/androidTest/kotlin" / (es.SRT_TEST_CLASS.replace(".", "/") + ".kt")
         source = path.read_text()
+        import re
+        self.assertEqual(set(re.findall(r"@Test\s+fun\s+(\w+)\(", source)), es.SRT_METHODS)
         self.assertEqual(source.count("@Test "), es.SRT_EXPECTED_TESTS)
         self.assertEqual(es.SRT_EXPECTED_TESTS, 5)
         self.assertNotIn("@Ignore", source)
