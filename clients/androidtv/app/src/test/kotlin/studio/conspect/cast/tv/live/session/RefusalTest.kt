@@ -139,6 +139,7 @@ class RefusalTest {
         assertEquals(listOf(SupEffect.RenewSession), s.on(SupEvent.Tick(2_010)))
         s.on(SupEvent.Renewed(RenewOutcome.OK, 2_020))
         assertEquals(listOf(SupEffect.ScheduleTick(7_020)), denied(2_021))
+        s.on(SupEvent.LegLive(LegId.PUBLISH, 2_030))
         s.on(SupEvent.PublishAccepted(2_030))
         assertEquals(listOf(SupEffect.RenewSession), denied(2_031))
     }
