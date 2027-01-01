@@ -75,7 +75,8 @@ class SrtMessagesInstrumentedTest {
     }
 
     /** One picture as one message of seven TS packets; every tenth is an IDR. */
-    private fun picture(id: Int): ByteArray = ByteArray(7 * 188) { 0xff.toByte() }.also { m ->
+    private fun picture(id: Int, m: ByteArray = ByteArray(7 * 188) { 0xff.toByte() }): ByteArray {
+        val bytes = ByteBuffer.wrap(m)
         for (part in 0 until 7) {
             val at = part * 188
             m[at] = 0x47
@@ -84,8 +85,9 @@ class SrtMessagesInstrumentedTest {
             m[at + 3] = (0x10 or ((id * 7 + part) and 15)).toByte()
             if (part == 0) byteArrayOf(0, 0, 1, 0xe0.toByte(), 0, 0, 1, if (id % 10 == 0) 5 else 1).copyInto(m, at + 4)
             m[at + 20] = id.toByte()
-            ByteBuffer.wrap(m).putInt(at + 24, id) // a ten-second run wraps the one-byte marker many times
+            bytes.putInt(at + 24, id) // a ten-second run wraps the one-byte marker many times
         }
+        return m
     }
 
     private fun send(peer: SrtSocket, ids: IntRange) = workers.submit {
@@ -146,8 +148,9 @@ class SrtMessagesInstrumentedTest {
         assertEquals(2 * 1024 * 1024, SrtConfig.RCVBUF_BYTES)
         val sent = AtomicInteger()
         val sender = workers.submit {
+            val buffer = ByteArray(7 * 188) { 0xff.toByte() }
             while (!Thread.currentThread().isInterrupted) {
-                val message = picture(sent.get())
+                val message = picture(sent.get(), buffer)
                 check(c.peer.send(message) == message.size) { "short SRT send" }
                 sent.incrementAndGet()
                 Thread.sleep(2)
@@ -167,12 +170,13 @@ class SrtMessagesInstrumentedTest {
             do {
                 Thread.sleep(250)
                 peak = maxOf(peak, used())
+                if (sender.isDone) sender.soon()
                 val now = sent.get()
                 assertTrue("sender stopped during the stall at $now", now > previous)
                 previous = now
             } while (android.os.SystemClock.elapsedRealtime() - start < 10_000L)
             val count = previous - before
-            assertTrue("only $count messages during the stall", count.toLong() * 7 * 188 > SrtConfig.RCVBUF_BYTES)
+            assertTrue("stall load precondition not met: $count messages", count.toLong() * 7 * 188 > SrtConfig.RCVBUF_BYTES)
             val recovered = workers.submit(Callable {
                 val packet = ByteArray(188)
                 val bytes = ByteBuffer.wrap(packet)
@@ -194,7 +198,9 @@ class SrtMessagesInstrumentedTest {
                         }
                     }
                     last = id
-                    check(last < previous + 1000) { "no bounded keyframe recovery after stall" }
+                    check(last < previous + 1000) {
+                        if (restart < 0) "stall did not produce an observable gap" else "no bounded recovery after gap"
+                    }
                 }
                 restart
             }).soon()
