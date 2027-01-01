@@ -1,0 +1,95 @@
+package studio.conspect.cast.tv.live.ui
+
+import android.content.Intent
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
+import studio.conspect.cast.tv.live.service.LiveController
+import studio.conspect.cast.tv.live.service.LiveEvent
+import studio.conspect.cast.tv.live.service.LiveIntent
+import studio.conspect.cast.tv.live.service.LiveMode
+import studio.conspect.cast.tv.live.service.LiveService
+import studio.conspect.cast.tv.live.service.ReadinessProbe
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+@LooperMode(LooperMode.Mode.PAUSED)
+class LiveStopHoldTest {
+    @Test fun statusPublishDoesNotBreakAHoldButPauseCancelsIt() {
+        val serviceLife = Robolectric.buildService(LiveService::class.java).create()
+        val screenIntent = Intent(RuntimeEnvironment.getApplication(), LiveActivity::class.java)
+            .putExtra(LiveActivity.EXTRA_INTERRUPTED, true) // Never open the pre-live camera in this test.
+        val activityLife = Robolectric.buildActivity(LiveActivity::class.java, screenIntent).setup()
+        val activity = activityLife.get()
+        val main = shadowOf(Looper.getMainLooper())
+        main.idle()
+        ReadinessProbe.takeShownOnce(activity, "first_leave") // Keep pause cleanup independent of the education dialog.
+        val service = serviceLife.get()
+        val state = service.state()
+        val intent = LiveIntent("engine", "source", camera = false, mic = true, iso = false,
+            returnOn = false, startedAtMs = 42)
+        state.on(LiveEvent.UserStart(intent, 100))
+        LiveActivity::class.java.getDeclaredField("service").apply { isAccessible = true }.set(activity, service)
+        @Suppress("UNCHECKED_CAST")
+        val observer = LiveActivity::class.java.getDeclaredField("listener").apply { isAccessible = true }
+            .get(activity) as (LiveController) -> Unit
+        try {
+            service.observe(observer)
+            main.idle()
+            val stop = checkNotNull(findStop(activity.findViewById(android.R.id.content)))
+            assertTrue(stop.isAttachedToWindow)
+
+            press(stop)
+            main.idleFor(500, TimeUnit.MILLISECONDS)
+            // The publisher now reports a prior send, so the status changes from Connecting to Not sending.
+            service.everSent = true
+            observer(state)
+            assertSame(stop, findStop(activity.findViewById(android.R.id.content)))
+            activityLife.pause()
+            activityLife.resume()
+            main.idleFor(HoldButton.HOLD_MS, TimeUnit.MILLISECONDS)
+            assertTrue((state.mode as? LiveMode.Running)?.live == true)
+
+            val current = checkNotNull(findStop(activity.findViewById(android.R.id.content)))
+            assertSame(stop, current)
+            press(current)
+            main.idleFor(500, TimeUnit.MILLISECONDS)
+            observer(state)
+            assertSame(current, findStop(activity.findViewById(android.R.id.content)))
+            main.idleFor(HoldButton.HOLD_MS, TimeUnit.MILLISECONDS)
+            assertFalse(state.mode is LiveMode.Running)
+            assertNotSame(current, findStop(activity.findViewById(android.R.id.content)))
+        } finally {
+            service.unobserve(observer)
+            activityLife.pause().stop().destroy()
+            serviceLife.destroy()
+        }
+    }
+
+    private fun press(button: HoldButton) {
+        val now = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 1f, 1f, 0)
+        try { assertTrue(button.dispatchTouchEvent(down)) } finally { down.recycle() }
+    }
+
+    private fun findStop(view: View): HoldButton? = when (view) {
+        is HoldButton -> view.takeIf { it.glyph == HoldButton.Glyph.STOP_LIVE }
+        is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { findStop(view.getChildAt(it)) }
+        else -> null
+    }
+}

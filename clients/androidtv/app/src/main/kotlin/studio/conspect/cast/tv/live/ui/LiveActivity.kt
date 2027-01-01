@@ -148,7 +148,7 @@ class LiveActivity : Activity() {
             if (!resumed) return
             paintMeter()
             // Once a second: what each medium really sends changes without any event (a source that went quiet).
-            // Re-rendered only when that changes: a rebuild of the slots would cut a hold-to-stop in progress.
+            // Re-render the screen when the flow changes; otherwise update just the live status.
             if (++n % 10 == 0) {
                 val flow = (service?.rig as? studio.conspect.cast.tv.live.service.LiveRig)
                     ?.takeIf { service?.state()?.mode is LiveMode.Running }?.stopped()
@@ -296,6 +296,9 @@ class LiveActivity : Activity() {
     }
 
     override fun onPause() {
+        shownControls.forEach { (_, control) -> (control as? HoldButton)?.cancelHold() }
+        stopConfirmation?.dismiss()
+        stopConfirmation = null
         if (layoutFixture != null) { super.onPause(); return }
         resumed = false
         studio.conspect.cast.tv.live.service.LivePreview.unlistenForCameraRelease(serviceCameraReleased)
@@ -788,40 +791,69 @@ class LiveActivity : Activity() {
         }
         paintReturnPreview()
         paintMeter()
+        renderControls(s.buttons)
+        if (fixture == null) {
+            if (::previewView.isInitialized) fitPreview(previewView)
+            stateLine(s, why, note)
+            if (studio.conspect.cast.tv.BuildConfig.DEBUG) slots.post { controlsLine() }
+        }
+    }
+
+    private data class BroadcastTarget(val service: LiveService, val engine: String, val source: String,
+        val sinceMs: Long, val startedAtMs: Long)
+
+    private fun broadcastTarget(): BroadcastTarget? {
+        val bound = service ?: return null
+        val running = bound.state().mode as? LiveMode.Running ?: return null
+        return BroadcastTarget(bound, running.intent.engineId, running.intent.objectId,
+            running.sinceMs, running.intent.startedAtMs)
+    }
+
+    private data class Controls(val buttons: List<studio.conspect.cast.tv.live.ui.Button>, val target: BroadcastTarget?,
+        val side: Boolean, val widthDp: Int, val heightDp: Int, val density: Float, val fontScale: Float)
+
+    private var renderedControls: Controls? = null
+    private var stopConfirmation: AlertDialog? = null
+
+    private fun renderControls(buttons: List<studio.conspect.cast.tv.live.ui.Button>) {
+        val density = resources.displayMetrics.density
+        val widthDp = if (side) sideWidthDp() - 16
+            else ((resources.displayMetrics.widthPixels / density - 24) / buttons.size).toInt()
+        val heightDp = if (!side) 0 else if (slots.height > 0) (slots.height / density).toInt()
+            else resources.configuration.screenHeightDp - 140
+        val controls = Controls(buttons, broadcastTarget(), side, widthDp, heightDp, density, resources.configuration.fontScale)
+        // A status-only update must not detach the control midway through a hold.
+        if (renderedControls == controls) return
+        if (renderedControls?.target != controls.target) {
+            stopConfirmation?.dismiss()
+            stopConfirmation = null
+        }
+        renderedControls = controls
         slots.removeAllViews()
         shownControls.clear(); shownLabels.clear()
         if (side) {
-            val density = resources.displayMetrics.density
-            val availH = if (slots.height > 0) (slots.height / density).toInt()
-                else resources.configuration.screenHeightDp - 140
             // One label line at the person's font (13 sp label): its real line height from the paint, in dp.
             val lineDp = run {
                 val p = android.graphics.Paint().apply { textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics); isFakeBoldText = true }
                 kotlin.math.ceil(p.fontMetrics.let { it.descent - it.ascent } / density).toInt()
             }
-            val plan = LiveLayout.sidePlan(availH, sideWidthDp() - 16, s.buttons.size, labelLineDp = lineDp)
+            val plan = LiveLayout.sidePlan(heightDp, widthDp, buttons.size, labelLineDp = lineDp)
             // More than one column: the label goes under its box on ONE line (a beside label would get ~20 dp). Run
             // 775f24d0, font 2.0: two-line labels under 48 dp boxes were cut in half, Stop's included. The plan keeps
             // the label's line height in each row; if less is left, the label's text shrinks to fit it.
             val two = plan.cols > 1
             val labelHpx = if (two) dp(plan.labelHdp).toFloat() else Float.MAX_VALUE
             val sizes = LiveLayout.SlotSizes(plan.boxDp, plan.boxDp)
-            for (row in LiveLayout.sideRows(s.buttons.size, plan.cols)) {
+            for (row in LiveLayout.sideRows(buttons.size, plan.cols)) {
                 val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                for (i in row) line.addView(slot(s.buttons[i], sizes, plan.cellWdp, beside = !two,
+                for (i in row) line.addView(slot(controls, buttons[i], sizes, plan.cellWdp, beside = !two,
                     labelLines = if (two) 2 else 3, labelHpx = labelHpx), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 if (row.size < plan.cols) line.addView(View(this), LinearLayout.LayoutParams(0, 1, (plan.cols - row.size).toFloat()))
                 slots.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             }
         } else {
-            val widthDp = ((resources.displayMetrics.widthPixels / resources.displayMetrics.density) - 24) / s.buttons.size
-            val sizes = LiveLayout.slotSizes(widthDp.toInt(), side)
-            for (b in s.buttons) slots.addView(slot(b, sizes, widthDp.toInt()), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        }
-        if (fixture == null) {
-            if (::previewView.isInitialized) fitPreview(previewView)
-            stateLine(s, why, note)
-            if (studio.conspect.cast.tv.BuildConfig.DEBUG) slots.post { controlsLine() }
+            val sizes = LiveLayout.slotSizes(widthDp, side)
+            for (b in buttons) slots.addView(slot(controls, b, sizes, widthDp), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
     }
 
@@ -912,7 +944,7 @@ class LiveActivity : Activity() {
      * label), pressed (a ripple-like fill), amber (muted / in call).
      */
     /** [beside]: the label stands beside the control (one landscape column); otherwise under it. */
-    private fun slot(b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int, beside: Boolean = side,
+    private fun slot(controls: Controls, b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int, beside: Boolean = side,
                      labelLines: Int = 3, labelHpx: Float = Float.MAX_VALUE): View {
         val cell = LinearLayout(this).apply {
             orientation = if (beside) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -921,7 +953,8 @@ class LiveActivity : Activity() {
         val size = dp(if (b.primary) sizes.primary else sizes.control)
         val ink = when { !b.enabled -> DIM; b.amber -> AMBER; else -> WHITE }
         val control: View = if (b.hold) HoldButton(this, if (b.slot == Slot.STOP_LIVE) RED else WHITE,
-            onHeld = { held(b.slot) }, onAccessibleClick = { confirm(b.slot) }).apply {
+            onHeld = { if (renderedControls === controls) held(b.slot, controls.target) },
+            onAccessibleClick = { if (renderedControls === controls) confirm(b.slot, controls.target) }).apply {
             glyph = if (b.slot == Slot.STOP_ISO) HoldButton.Glyph.STOP_ISO else HoldButton.Glyph.STOP_LIVE
             contentDescription = b.label
         } else LinearLayout(this).apply {
@@ -945,7 +978,7 @@ class LiveActivity : Activity() {
                 LinearLayout.LayoutParams(dp(if (b.primary) 30 else 26), dp(if (b.primary) 30 else 26)))
             if (b.icon == Icon.SPINNER) (getChildAt(0)).animate().rotationBy(360f * 1000).setDuration(1_000L * 1000)
                 .setInterpolator(android.view.animation.LinearInterpolator()).start()
-            setOnClickListener { tap(b.slot) }
+            setOnClickListener { if (renderedControls === controls) tap(b.slot) }
         }
         // Equal cells: each control centred in a box as tall as the largest one, so tops and labels line up.
         val box = FrameLayout(this)
@@ -1003,25 +1036,27 @@ class LiveActivity : Activity() {
         }
     }
 
-    private fun held(slot: Slot) {
-        if (layoutFixture != null) return
+    private fun held(slot: Slot, target: BroadcastTarget?) {
+        if (!resumed || target == null || target != broadcastTarget()) return
+        val running = target.service.state().mode as? LiveMode.Running ?: return
         when (slot) {
-            Slot.STOP_LIVE -> service?.stopLive()
-            Slot.STOP_ISO -> startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_STOP_ISO))
+            Slot.STOP_LIVE -> if (running.live) target.service.stopLive()
+            Slot.STOP_ISO -> if (running.iso) target.service.stopIso()
             else -> {}
         }
     }
 
     /** Assistive technology cannot hold: it gets a plain confirm, with Keep sending as the default. */
-    private fun confirm(slot: Slot) {
-        if (layoutFixture != null) return
+    private fun confirm(slot: Slot, target: BroadcastTarget?) {
+        if (!resumed || target == null || target != broadcastTarget()) return
         val live = slot == Slot.STOP_LIVE
         val running = service?.state()?.mode as? LiveMode.Running
-        AlertDialog.Builder(this)
+        stopConfirmation?.dismiss()
+        stopConfirmation = AlertDialog.Builder(this)
             .setTitle(if (live) "Stop live now?" else "Stop recording now?")
             .setMessage(if (live) (if (running?.iso == true) "Recording continues." else "Nothing more is sent.")
                 else if (running?.live == true) "The take is saved. Live continues." else "The take is saved.")
-            .setPositiveButton(if (live) "Stop live now" else "Stop recording") { _, _ -> held(slot) }
+            .setPositiveButton(if (live) "Stop live now" else "Stop recording") { _, _ -> held(slot, target) }
             .setNegativeButton(if (live) "Keep sending" else "Keep recording", null)
             .show()
     }

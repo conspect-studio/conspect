@@ -310,7 +310,7 @@ class LiveService : Service() {
                 }
                 apply(controller.on(LiveEvent.StopLiveConfirmed))
             }
-            ACTION_STOP_ISO -> apply(controller.on(LiveEvent.StopIso))
+            ACTION_STOP_ISO -> stopIso()
             ACTION_DISMISSED -> apply(controller.on(LiveEvent.NotificationDismissed))
         }
         if (controller.mode !is LiveMode.Running) stopSelfIfIdle()
@@ -356,6 +356,7 @@ class LiveService : Service() {
 
     /** In-app hold-to-stop (live only) and Stop all. */
     internal fun stopLive() = apply(controller.on(LiveEvent.StopLiveConfirmed))
+    internal fun stopIso() = apply(controller.on(LiveEvent.StopIso))
     internal fun stopAll() = apply(controller.on(LiveEvent.StopAll))
     internal fun toggleMute() = apply(controller.on(LiveEvent.ToggleMute))
     internal fun setReturn(on: Boolean) = apply(controller.on(LiveEvent.SetReturn(on)))

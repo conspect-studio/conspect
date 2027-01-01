@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -48,15 +49,31 @@ internal class HoldButton(context: Context, private val ringColor: Int, private 
         }
     }
 
-    private fun press() { downAt = SystemClock.uptimeMillis(); postOnAnimation(tick) }
-    private fun release() { downAt = 0; invalidate() }
+    private fun press() { cancelHold(); downAt = SystemClock.uptimeMillis(); postOnAnimation(tick) }
+
+    fun cancelHold() { downAt = 0; removeCallbacks(tick); invalidate() }
+
+    override fun onDetachedFromWindow() {
+        cancelHold()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) cancelHold()
+    }
+
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        if (!gainFocus) cancelHold()
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (!isEnabled) return false
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> { press(); parent?.requestDisallowInterceptTouchEvent(true) }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> release()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> cancelHold()
         }
         return true
     }
@@ -69,7 +86,7 @@ internal class HoldButton(context: Context, private val ringColor: Int, private 
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_SPACE) {
-            release(); return true
+            cancelHold(); return true
         }
         return super.onKeyUp(keyCode, event)
     }
